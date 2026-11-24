@@ -117,6 +117,10 @@ const ACTION_API_KEY_CREATED: &str = "auth.api_key.created";
 const ACTION_API_KEY_REVOKED: &str = "auth.api_key.revoked";
 #[cfg(all(feature = "mfa", feature = "session"))]
 const ACTION_MFA_DENIED: &str = "auth.mfa.denied";
+#[cfg(feature = "mfa")]
+const ACTION_MFA_ENROLLED: &str = "auth.mfa.enrolled";
+#[cfg(feature = "mfa")]
+const ACTION_MFA_ENABLED: &str = "auth.mfa.enabled";
 
 #[cfg(feature = "password")]
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
@@ -497,13 +501,36 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         key_id: &str,
         key: &[u8; 32],
     ) -> Result<Secret, AuthError> {
+        self.enroll_totp_with(None, user, key_id, key, Timestamp::now_utc())
+            .await
+    }
+
+    #[cfg(feature = "mfa")]
+    async fn enroll_totp_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        user: Id,
+        key_id: &str,
+        key: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<Secret, AuthError> {
         if key_id.is_empty() || key_id.len() > 64 {
             return Err(AuthError::Invalid);
         }
         let mut raw = Zeroizing::new([0u8; 20]);
         getrandom::fill(raw.as_mut()).map_err(|_| AuthError::Store)?;
         let ciphertext = mfa::encrypt_secret(key, raw.as_ref(), user.as_bytes())?;
-        self.store.save_mfa(user, &ciphertext, key_id).await?;
+        let audit = self.audit_event(
+            meta,
+            None,
+            Some(user),
+            ACTION_MFA_ENROLLED,
+            Some(("user", user)),
+            "ok",
+        );
+        self.store
+            .save_mfa(user, &ciphertext, key_id, audit, now)
+            .await?;
         Ok(Secret(Zeroizing::new(URL_SAFE_NO_PAD.encode(raw.as_ref()))))
     }
 
@@ -523,6 +550,20 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         code: &str,
         now: Timestamp,
     ) -> Result<(), AuthError> {
+        self.confirm_totp_with(None, user, key_id, key, code, now)
+            .await
+    }
+
+    #[cfg(feature = "mfa")]
+    async fn confirm_totp_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        user: Id,
+        key_id: &str,
+        key: &[u8; 32],
+        code: &str,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
         let factor = self.store.load_mfa(user).await?;
         if factor.key_id != key_id || factor.enabled_at.is_some() || now.unix_timestamp() < 0 {
             return Err(AuthError::Unauthorized);
@@ -531,7 +572,17 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if !mfa::verify_totp(&secret, code, now.unix_timestamp().cast_unsigned()) {
             return Err(AuthError::Unauthorized);
         }
-        self.store.enable_mfa(user, &factor.secret_crypt, now).await
+        let audit = self.audit_event(
+            meta,
+            None,
+            Some(user),
+            ACTION_MFA_ENABLED,
+            Some(("user", user)),
+            "ok",
+        );
+        self.store
+            .enable_mfa(user, &factor.secret_crypt, audit, now)
+            .await
     }
 
     /// Issue a one-use recovery code for an enabled factor. Caller authorizes access
@@ -1086,6 +1137,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             .store
             .complete_mfa_login(
                 &digest,
+                self.policy.failure_limit,
                 &session,
                 recovery.as_deref(),
                 totp_step,
@@ -3202,6 +3254,45 @@ impl<S: AuthStore> Call<'_, S> {
     pub async fn verify_email(&self, token: &str, now: Timestamp) -> Result<Id, AuthError> {
         self.auth
             .verify_email_with(Some(self.meta()), token, now)
+            .await
+    }
+
+    /// [`Auth::enroll_totp`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::enroll_totp`].
+    #[cfg(feature = "mfa")]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn enroll_totp(
+        &self,
+        user: Id,
+        key_id: &str,
+        key: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<Secret, AuthError> {
+        self.auth
+            .enroll_totp_with(Some(self.meta()), user, key_id, key, now)
+            .await
+    }
+
+    /// [`Auth::confirm_totp`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::confirm_totp`].
+    #[cfg(feature = "mfa")]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn confirm_totp(
+        &self,
+        user: Id,
+        key_id: &str,
+        key: &[u8; 32],
+        code: &str,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .confirm_totp_with(Some(self.meta()), user, key_id, key, code, now)
             .await
     }
 

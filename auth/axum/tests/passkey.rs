@@ -188,6 +188,30 @@ fn der_int(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "mfa")]
+fn b64url_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("invalid base64url byte"),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
 fn b64url(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -237,6 +261,7 @@ async fn database() -> Database {
 
 fn router(database: &Database, tenant: Id) -> Router {
     AuthRouter::new(Arc::clone(&database.store), tenant, [9; 32], false)
+        .auditing(true)
         .passkey(RP_ID, ORIGIN)
         .into_router()
 }
@@ -319,6 +344,21 @@ async fn passkey_register_and_login() {
     let credentials = json!({"email": email, "password": PASSWORD});
     let (status, _, body) = send(&app, post("/sign-up", &credentials, None, &csrf)).await;
     expect_status(status, &body, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).expect("created user");
+    let user_id = Id::parse_str(created["user"]["id"].as_str().expect("user id")).expect("uuid");
+    neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    )
+    .create_membership(
+        tenant,
+        user_id,
+        neotales_x_auth_core::MembershipStatus::Active,
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("active membership");
     let (status, headers, body) = send(&app, post("/sign-in", &credentials, None, &csrf)).await;
     expect_status(status, &body, StatusCode::OK);
     let session = set_cookie(&headers, "neotales.session").expect("session cookie");
@@ -358,6 +398,14 @@ async fn passkey_register_and_login() {
         .await
         .expect("passkey row");
     assert_eq!(stored, 1);
+    let passkey_audit_tenants: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_audit WHERE action='auth.passkey.registered' AND tenant_id=?",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .fetch_one(&database.pool)
+    .await
+    .expect("passkey audit");
+    assert_eq!(passkey_audit_tenants, 1);
     let ceremony: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM auth_webauthn_challenge WHERE kind='passkey_register'",
     )
@@ -442,4 +490,151 @@ async fn passkey_routes_fail_closed_when_not_configured() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[cfg(feature = "mfa")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn passkey_login_enforces_mfa_challenge_and_membership_on_registration() {
+    let database = database().await;
+    let tenant = Id::now_v7();
+    database
+        .store
+        .create_tenant(tenant, "passkey-mfa", Timestamp::now_utc())
+        .await
+        .expect("tenant");
+    let app = router(&database, tenant);
+    let (_, headers, _) = send(&app, get("/session", None)).await;
+    let csrf = set_cookie(&headers, "neotales.csrf").expect("csrf cookie");
+
+    let email = "mfa-passkey@example.test";
+    let credentials = json!({"email": email, "password": PASSWORD});
+    let (status, _, body) = send(&app, post("/sign-up", &credentials, None, &csrf)).await;
+    expect_status(status, &body, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).expect("created user");
+    let user_id = Id::parse_str(created["user"]["id"].as_str().expect("user id")).expect("uuid");
+    let (status, headers, body) = send(&app, post("/sign-in", &credentials, None, &csrf)).await;
+    expect_status(status, &body, StatusCode::OK);
+    let session = set_cookie(&headers, "neotales.session").expect("session cookie");
+
+    // Without active membership, registration and MFA enrollment are forbidden.
+    let (status, _, _) = send(
+        &app,
+        post("/passkey/register/begin", &json!({}), Some(&session), &csrf),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(&app, post("/mfa/enroll", &json!({}), Some(&session), &csrf)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    auth.create_membership(
+        tenant,
+        user_id,
+        neotales_x_auth_core::MembershipStatus::Active,
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("active membership");
+
+    // Register passkey.
+    let (status, _, body) = send(
+        &app,
+        post("/passkey/register/begin", &json!({}), Some(&session), &csrf),
+    )
+    .await;
+    expect_status(status, &body, StatusCode::OK);
+    let started: Value = serde_json::from_slice(&body).expect("challenge json");
+    let reg_challenge = started["publicKey"]["challenge"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    let authenticator = SoftPasskey::generate();
+    let (status, _, body) = send(
+        &app,
+        post(
+            "/passkey/register/finish",
+            &json!({"credential": authenticator.register(&reg_challenge)}),
+            Some(&session),
+            &csrf,
+        ),
+    )
+    .await;
+    expect_status(status, &body, StatusCode::NO_CONTENT);
+
+    // Enroll and confirm MFA.
+    let (status, _, body) =
+        send(&app, post("/mfa/enroll", &json!({}), Some(&session), &csrf)).await;
+    expect_status(status, &body, StatusCode::OK);
+    let enrolled: Value = serde_json::from_slice(&body).expect("mfa secret");
+    let raw_secret = b64url_decode(enrolled["secret"].as_str().expect("secret"));
+    let unix_now = u64::try_from(Timestamp::now_utc().unix_timestamp()).expect("unix now");
+    let code = neotales_x_auth::mfa::totp_code(&raw_secret, unix_now);
+    let (status, _, body) = send(
+        &app,
+        post("/mfa/confirm", &json!({"code": code}), Some(&session), &csrf),
+    )
+    .await;
+    expect_status(status, &body, StatusCode::NO_CONTENT);
+
+    let recovery = auth.issue_recovery_code(user_id).await.expect("recovery code");
+
+    // Passkey login must return 202 mfa_required instead of issuing a session cookie.
+    let (status, _, body) = send(
+        &app,
+        post("/passkey/login/begin", &json!({"email": email}), None, &csrf),
+    )
+    .await;
+    expect_status(status, &body, StatusCode::OK);
+    let started: Value = serde_json::from_slice(&body).expect("login challenge");
+    let login_challenge = started["publicKey"]["challenge"]
+        .as_str()
+        .expect("login challenge")
+        .to_owned();
+    let (status, headers, body) = send(
+        &app,
+        post(
+            "/passkey/login/finish",
+            &json!({"credential": authenticator.login(&login_challenge)}),
+            None,
+            &csrf,
+        ),
+    )
+    .await;
+    expect_status(status, &body, StatusCode::ACCEPTED);
+    assert!(set_cookie(&headers, "neotales.session").is_none());
+    let pending: Value = serde_json::from_slice(&body).expect("pending body");
+    assert_eq!(pending["mfa_required"], true);
+    let mfa_token = pending["token"].as_str().expect("mfa token");
+
+    let (status, headers, body) = send(
+        &app,
+        post(
+            "/mfa/finish",
+            &json!({"token": mfa_token, "code": recovery.expose()}),
+            None,
+            &csrf,
+        ),
+    )
+    .await;
+    expect_status(status, &body, StatusCode::OK);
+    let mfa_session = set_cookie(&headers, "neotales.session").expect("mfa session");
+    let (status, _, _) = send(
+        &app,
+        get("/session", Some(&format!("neotales.session={mfa_session}"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mfa_audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_audit WHERE action IN ('auth.mfa.enrolled','auth.mfa.enabled') AND tenant_id=?",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .fetch_one(&database.pool)
+    .await
+    .expect("mfa audit rows");
+    assert_eq!(mfa_audits, 2);
 }
