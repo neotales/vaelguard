@@ -68,13 +68,13 @@ pub enum SmtpSecurity {
 #[cfg(feature = "smtp")]
 pub struct SmtpCredentials {
     username: String,
-    password: String,
+    password: Zeroizing<String>,
 }
 
 #[cfg(feature = "smtp")]
 impl std::fmt::Debug for SmtpCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SmtpCredentials([REDACTED])")
+        f.write_str("SmtpCredentials([redacted])")
     }
 }
 
@@ -85,7 +85,7 @@ impl SmtpCredentials {
     pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
         Self {
             username: username.into(),
-            password: password.into(),
+            password: Zeroizing::new(password.into()),
         }
     }
 }
@@ -133,8 +133,10 @@ impl SmtpSender {
         }
         .port(port);
         if let Some(credentials) = credentials {
-            builder =
-                builder.credentials(Credentials::new(credentials.username, credentials.password));
+            builder = builder.credentials(Credentials::new(
+                credentials.username,
+                credentials.password.as_str().to_owned(),
+            ));
         }
         Ok(Self {
             transport: builder.build(),
