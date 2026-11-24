@@ -70,7 +70,11 @@ function readCookie(name: string): string | null {
 	for (const part of document.cookie.split(';')) {
 		const entry = part.trim();
 		if (entry.startsWith(prefix)) {
-			return decodeURIComponent(entry.slice(prefix.length));
+			try {
+				return decodeURIComponent(entry.slice(prefix.length));
+			} catch {
+				return null;
+			}
 		}
 	}
 	return null;

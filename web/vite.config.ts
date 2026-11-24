@@ -16,7 +16,19 @@ const API_TARGET = 'http://127.0.0.1:8787';
  * Paths the page calls as same-origin relative URLs. The proxy keeps the
  * session cookie first-party on whatever host and port serves the page.
  */
-const API_PATHS = ['/health', '/session', '/sign-in', '/sign-up', '/users', '/groups', '/permissions'];
+const API_PATHS = [
+	'/health',
+	'/session',
+	'/sessions',
+	'/sign-in',
+	'/sign-up',
+	'/sign-out',
+	'/users',
+	'/roles',
+	'/memberships',
+	'/groups',
+	'/permissions'
+];
 
 const apiProxy = Object.fromEntries(API_PATHS.map((path) => [path, { target: API_TARGET }]));
 
