@@ -77,7 +77,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     );
 
     let recovery = auth.issue_recovery_code(user.id).await.unwrap();
-    assert!(!recovery.expose().is_empty());
+    assert_ne!(recovery.expose(), "");
     assert!(!format!("{recovery:?}").contains(recovery.expose()));
     let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
     let SignInResult::Pending(pending) = auth
@@ -175,10 +175,12 @@ async fn recovery_digest_is_consumed_once_for_its_owner() {
 }
 
 #[tokio::test]
-async fn enroll_does_not_store_plaintext_and_cannot_replace_factor() {
+async fn enroll_does_not_store_plaintext_allows_unconfirmed_restart_and_blocks_confirmed_replace() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
     let file = tempfile::NamedTempFile::new().unwrap();
     let store = open(file.path().to_str().unwrap()).await.unwrap();
-    let now = Timestamp::from_unix_timestamp(1_800_000_000).unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
     let tenant = Id::now_v7();
     store.create_tenant(tenant, "mfa", now).await.unwrap();
     let auth = Auth::new(&store, [1; 32], Policy::default());
@@ -187,17 +189,29 @@ async fn enroll_does_not_store_plaintext_and_cannot_replace_factor() {
         .sign_up(tenant, "user@example.test", &hash, now)
         .await
         .unwrap();
-    let secret = auth
+    let secret_1 = auth
         .enroll_totp(user.id, "test-key", &[2; 32])
         .await
         .unwrap();
     let factor = store.load_mfa(user.id).await.unwrap();
+    assert!(factor.enabled_at.is_none());
     assert!(
         !factor
             .secret_crypt
-            .windows(secret.expose().len())
-            .any(|w| w == secret.expose().as_bytes())
+            .windows(secret_1.expose().len())
+            .any(|w| w == secret_1.expose().as_bytes())
     );
+    // Restarting enrollment while unconfirmed succeeds and replaces the secret.
+    let secret_2 = auth
+        .enroll_totp(user.id, "test-key", &[2; 32])
+        .await
+        .unwrap();
+    let decoded_2 = URL_SAFE_NO_PAD.decode(secret_2.expose()).unwrap();
+    let code_2 = mfa::totp_code(&decoded_2, u64::try_from(now.unix_timestamp()).unwrap());
+    auth.confirm_totp(user.id, "test-key", &[2; 32], &code_2, now)
+        .await
+        .unwrap();
+    // Once confirmed, re-enrolling must be refused with Conflict.
     assert!(matches!(
         auth.enroll_totp(user.id, "test-key", &[2; 32]).await,
         Err(AuthError::Conflict)
@@ -260,4 +274,311 @@ async fn password_change_invalidates_pending_mfa() {
         .await
         .unwrap();
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = open(path).await.unwrap();
+    let t0 = Timestamp::from_unix_timestamp(35).unwrap();
+    let tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "mfa-lockout", t0)
+        .await
+        .unwrap();
+    let policy = Policy {
+        failure_limit: 3,
+        ..Policy::default()
+    };
+    let auth = Auth::new(&store, [1; 32], policy);
+    let hash = hash_password(b"a sufficient password").unwrap();
+    let user = auth
+        .sign_up(tenant, "mfa-lock@example.test", &hash, t0)
+        .await
+        .unwrap();
+    let key = [2; 32];
+    let ciphertext =
+        mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
+    store
+        .save_mfa(user.id, &ciphertext, "test-key")
+        .await
+        .unwrap();
+    // At t=35 (step 1), RFC 6238 sample code for 12345678901234567890 is 287082.
+    auth.confirm_totp(user.id, "test-key", &key, "287082", t0)
+        .await
+        .unwrap();
+
+    // 1. Wrong attempts exhaust the challenge limit, then even the valid code is rejected.
+    let attempt = auth.begin_sign_in(tenant, &user.email, t0).await.unwrap();
+    let SignInResult::Pending(pending) = auth
+        .finish_sign_in(
+            attempt,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            t0,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending");
+    };
+    for _ in 0..3 {
+        assert!(matches!(
+            auth.finish_mfa(pending.token().expose(), "000000", "test-key", &key, t0)
+                .await,
+            Err(AuthError::Unauthorized)
+        ));
+    }
+    assert!(matches!(
+        auth.finish_mfa(pending.token().expose(), "287082", "test-key", &key, t0)
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // 2. TOTP step replay denial within the same 30-second window (t=35 and t=45 are both step 1).
+    let attempt_1 = auth.begin_sign_in(tenant, &user.email, t0).await.unwrap();
+    let SignInResult::Pending(pending_1) = auth
+        .finish_sign_in(
+            attempt_1,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            t0,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending_1");
+    };
+    auth.finish_mfa(pending_1.token().expose(), "287082", "test-key", &key, t0)
+        .await
+        .expect("first use of TOTP step 1 succeeds");
+
+    let t_same_step = Timestamp::from_unix_timestamp(45).unwrap();
+    let attempt_2 = auth
+        .begin_sign_in(tenant, &user.email, t_same_step)
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending_2) = auth
+        .finish_sign_in(
+            attempt_2,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            t_same_step,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending_2");
+    };
+    assert!(matches!(
+        auth.finish_mfa(
+            pending_2.token().expose(),
+            "287082",
+            "test-key",
+            &key,
+            t_same_step
+        )
+        .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    // Next 30s window (t=65 -> step 2) succeeds.
+    let t_next_step = Timestamp::from_unix_timestamp(65).unwrap();
+    let next_code = mfa::totp_code(
+        b"12345678901234567890",
+        u64::try_from(t_next_step.unix_timestamp()).unwrap(),
+    );
+    let attempt_3 = auth
+        .begin_sign_in(tenant, &user.email, t_next_step)
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending_3) = auth
+        .finish_sign_in(
+            attempt_3,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            t_next_step,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending_3");
+    };
+    auth.finish_mfa(
+        pending_3.token().expose(),
+        &next_code,
+        "test-key",
+        &key,
+        t_next_step,
+    )
+    .await
+    .expect("next 30s window TOTP succeeds");
+}
+
+#[tokio::test]
+async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = open(path).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store.create_tenant(tenant, "mfa-email", now).await.unwrap();
+    let auth = Auth::new(&store, [1; 32], Policy::default());
+    let hash = hash_password(b"a sufficient password").unwrap();
+    let user = auth
+        .sign_up(tenant, "email-mfa@example.test", &hash, now)
+        .await
+        .unwrap();
+    let key = [2; 32];
+    let ciphertext =
+        mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
+    store
+        .save_mfa(user.id, &ciphertext, "test-key")
+        .await
+        .unwrap();
+    auth.confirm_totp(user.id, "test-key", &key, "287082", now)
+        .await
+        .unwrap();
+
+    // Insert a 6-digit recovery code ("999888") to verify 6-char recovery codes are NOT misclassified.
+    let mut rec_digest = vec![1_u8];
+    rec_digest.extend_from_slice(
+        &auth
+            .proof_digest(neotales_x_auth_core::Purpose::EmailOtp, "dummy")
+            .0,
+    );
+    // Use store directly via auth's internal recovery digest scheme: compute token_digest-like digest?
+    // Even simpler: use Auth::digest indirectly? Not pub, so let's insert a known blake3 digest OR check
+    // Wait: issue_recovery_code returns 16-char base64url; to test 6-char recovery, test the exact digest
+    // computed by `neotales_x_auth::token_digest(&[1; 32], "recovery", "999888")`.
+    let (keyed, _) = neotales_x_auth::token_digest(&[1; 32], "mfa-recovery", "999888");
+    let mut six_char_digest = Vec::with_capacity(33);
+    six_char_digest.push(1);
+    six_char_digest.extend_from_slice(&keyed);
+    store
+        .insert_recovery_code(Id::now_v7(), user.id, &six_char_digest)
+        .await
+        .unwrap();
+
+    // Email OTP sign-in MUST return Pending when MFA is enabled and NOT issue a session yet.
+    let proof = auth
+        .issue_proof(
+            tenant,
+            &user.email,
+            neotales_x_auth_core::Purpose::EmailOtp,
+            now,
+        )
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending) = auth
+        .sign_in_with_email_proof(proof.expose(), now)
+        .await
+        .unwrap()
+    else {
+        panic!("email OTP sign-in must enforce MFA challenge");
+    };
+    let sessions_before: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_session")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions_before, 0);
+
+    // Complete MFA via the 6-char recovery code ("999888" != TOTP "287082").
+    let session = auth
+        .finish_mfa(pending.token().expose(), "999888", "test-key", &key, now)
+        .await
+        .expect("6-char recovery code must succeed");
+    auth.resolve_session(session.token().expose(), now)
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "social")]
+#[tokio::test]
+async fn social_sign_in_enforces_mfa_challenge() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = open(path).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "mfa-social", now)
+        .await
+        .unwrap();
+    let auth = Auth::new(&store, [1; 32], Policy::default());
+    let state = auth
+        .start_social_state(tenant, "github", time::Duration::minutes(10), now)
+        .await
+        .unwrap();
+    let SignInResult::Session(first) = auth
+        .complete_social_sign_in(
+            tenant,
+            "github",
+            "gh-subj-1",
+            "social-mfa@example.test",
+            true,
+            state.expose(),
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected initial session before MFA enrollment");
+    };
+    let user_id = auth
+        .resolve_session(first.token().expose(), now)
+        .await
+        .unwrap()
+        .user_id;
+    let key = [2; 32];
+    let ciphertext =
+        mfa::encrypt_secret(&key, b"12345678901234567890", user_id.as_bytes()).unwrap();
+    store
+        .save_mfa(user_id, &ciphertext, "test-key")
+        .await
+        .unwrap();
+    auth.confirm_totp(user_id, "test-key", &key, "287082", now)
+        .await
+        .unwrap();
+
+    let state2 = auth
+        .start_social_state(tenant, "github", time::Duration::minutes(10), now)
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending) = auth
+        .complete_social_sign_in(
+            tenant,
+            "github",
+            "gh-subj-1",
+            "social-mfa@example.test",
+            true,
+            state2.expose(),
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("social sign-in must enforce MFA challenge once enrolled");
+    };
+    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_session")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1, "only initial pre-MFA session exists");
+
+    let second = auth
+        .finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        .await
+        .unwrap();
+    auth.resolve_session(second.token().expose(), now)
+        .await
+        .unwrap();
 }

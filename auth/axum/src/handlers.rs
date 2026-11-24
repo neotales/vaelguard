@@ -96,10 +96,20 @@ struct TokenBody {
 }
 
 #[cfg(feature = "password")]
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct PasswordResetBody {
     token: String,
     password: Password,
+}
+
+#[cfg(feature = "password")]
+impl std::fmt::Debug for PasswordResetBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordResetBody")
+            .field("token", &"[redacted]")
+            .field("password", &self.password)
+            .finish()
+    }
 }
 
 #[cfg(all(feature = "password", feature = "session"))]
@@ -241,6 +251,47 @@ pub async fn sign_up<S: AuthStore + 'static>(
     }
 }
 
+#[cfg(all(
+    feature = "session",
+    any(feature = "password", feature = "email-signin", feature = "social")
+))]
+pub(crate) async fn sign_in_completion_response<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    result: Result<neotales_x_auth::SignInCompletion, AuthError>,
+) -> Response {
+    match result {
+        #[cfg(feature = "mfa")]
+        Ok(neotales_x_auth::SignInResult::Session(issued)) => {
+            let token = issued.token().expose().to_owned();
+            let auth = state.auth();
+            let mut response = match auth.resolve_session(&token, now()).await {
+                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
+                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+            };
+            append_cookie(&mut response, &session_cookie(state, &token));
+            response
+        }
+        #[cfg(not(feature = "mfa"))]
+        Ok(issued) => {
+            let token = issued.token().expose().to_owned();
+            let auth = state.auth();
+            let mut response = match auth.resolve_session(&token, now()).await {
+                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
+                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+            };
+            append_cookie(&mut response, &session_cookie(state, &token));
+            response
+        }
+        #[cfg(feature = "mfa")]
+        Ok(neotales_x_auth::SignInResult::Pending(pending)) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"mfa_required":true,"token":pending.token().expose()})),
+        )
+            .into_response(),
+        Err(error) => auth_error(error),
+    }
+}
+
 /// Authenticate and set the session cookie.
 #[cfg(all(feature = "password", feature = "session"))]
 pub async fn sign_in<S: AuthStore + 'static>(
@@ -285,37 +336,8 @@ pub async fn sign_in<S: AuthStore + 'static>(
     } else {
         SignInOutcome::Failed
     };
-    match call.finish_sign_in(attempt, outcome, now()).await {
-        #[cfg(feature = "mfa")]
-        Ok(neotales_x_auth::SignInResult::Session(issued)) => {
-            let token = issued.token().expose().to_owned();
-            let auth = state.auth();
-            let mut response = match auth.resolve_session(&token, now()).await {
-                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
-                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-            };
-            append_cookie(&mut response, &session_cookie(&state, &token));
-            response
-        }
-        #[cfg(not(feature = "mfa"))]
-        Ok(issued) => {
-            let token = issued.token().expose().to_owned();
-            let auth = state.auth();
-            let mut response = match auth.resolve_session(&token, now()).await {
-                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
-                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-            };
-            append_cookie(&mut response, &session_cookie(&state, &token));
-            response
-        }
-        #[cfg(feature = "mfa")]
-        Ok(neotales_x_auth::SignInResult::Pending(pending)) => (
-            StatusCode::ACCEPTED,
-            Json(json!({"mfa_required":true,"token":pending.token().expose()})),
-        )
-            .into_response(),
-        Err(error) => auth_error(error),
-    }
+    let result = call.finish_sign_in(attempt, outcome, now()).await;
+    sign_in_completion_response(&state, result).await
 }
 
 #[cfg(all(feature = "mfa", feature = "session"))]
@@ -888,19 +910,8 @@ pub async fn email_signin<S: AuthStore + 'static>(
         Ok(body) => body,
         Err(response) => return response,
     };
-    match call.sign_in_with_email_proof(&body.token, now()).await {
-        Ok(issued) => {
-            let token = issued.token().expose().to_owned();
-            let auth = state.auth();
-            let mut response = match auth.resolve_session(&token, now()).await {
-                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
-                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-            };
-            append_cookie(&mut response, &session_cookie(&state, &token));
-            response
-        }
-        Err(error) => auth_error(error),
-    }
+    let result = call.sign_in_with_email_proof(&body.token, now()).await;
+    sign_in_completion_response(&state, result).await
 }
 
 /// Issue a password-reset proof and hand it to the application's hook.
@@ -1338,7 +1349,9 @@ pub async fn verify_api_key<S: AuthStore + 'static>(
             Json(json!({
                 "id": key.id.to_string(),
                 "tenant_id": key.tenant_id.to_string(),
-                "user_id": key.user_id.to_string(),
+                "user_id": key.user_id().map(|id| id.to_string()),
+                "service_account_id": key.service_account_id().map(|id| id.to_string()),
+                "name": key.name,
                 "prefix": key.prefix,
                 "scopes": key.scopes,
                 "expires_at": key.expires_at.unix_timestamp(),
@@ -1430,7 +1443,7 @@ mod tests {
             password: Password::from(String::from(SECRET)),
         };
         let reset = PasswordResetBody {
-            token: String::from("token"),
+            token: String::from("sentinel-reset-token"),
             password: Password::from(String::from(SECRET)),
         };
 
@@ -1449,7 +1462,11 @@ mod tests {
                 !debug.contains(SECRET),
                 "a body's Debug must not print a password"
             );
-            assert!(debug.contains("[redacted]"), "the password field is marked");
+            assert!(
+                !debug.contains("sentinel-reset-token"),
+                "a body's Debug must not print a reset token"
+            );
+            assert!(debug.contains("[redacted]"), "the secret field is marked");
         }
     }
 }

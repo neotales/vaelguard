@@ -128,6 +128,7 @@ impl<S: AuthStore> Auth<'_, S> {
             None,
             Some(user),
             crate::ACTION_PASSKEY_REGISTERED,
+            Some(("user", user)),
             "ok",
         );
         self.store
@@ -177,6 +178,7 @@ impl<S: AuthStore> Auth<'_, S> {
                     Some(tenant),
                     None,
                     crate::ACTION_SESSION_DENIED,
+                    None,
                     "denied",
                     now,
                 )
@@ -192,6 +194,7 @@ impl<S: AuthStore> Auth<'_, S> {
                 Some(tenant),
                 Some(user.id),
                 crate::ACTION_SESSION_DENIED,
+                Some(("user", user.id)),
                 "denied",
                 now,
             )
@@ -267,6 +270,7 @@ impl<S: AuthStore> Auth<'_, S> {
                 tenant,
                 Some(user),
                 crate::ACTION_SESSION_DENIED,
+                Some(("user", user)),
                 "denied",
                 now,
             )
@@ -306,6 +310,7 @@ impl<S: AuthStore> Auth<'_, S> {
             Some(tenant),
             Some(user),
             crate::ACTION_SESSION_ISSUED,
+            Some(("session", session.id)),
             "ok",
         );
         self.store

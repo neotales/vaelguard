@@ -512,8 +512,6 @@ pub struct AuthState<S: 'static> {
     key: Zeroizing<[u8; 32]>,
     policy: Policy,
     audit: bool,
-    #[cfg(feature = "session")]
-    session_cache: Arc<neotales_x_auth::SessionCache>,
     tenant: Id,
     settings: Settings,
     #[cfg(feature = "apikeys")]
@@ -540,8 +538,6 @@ impl<S: 'static> Clone for AuthState<S> {
             key: self.key.clone(),
             policy: self.policy,
             audit: self.audit,
-            #[cfg(feature = "session")]
-            session_cache: Arc::clone(&self.session_cache),
             tenant: self.tenant,
             settings: self.settings.clone(),
             #[cfg(feature = "apikeys")]
@@ -561,10 +557,7 @@ impl<S: AuthStore + 'static> AuthState<S> {
     /// policy. Nothing is leaked, and the borrow ends with the state.
     #[must_use]
     pub fn auth(&self) -> Auth<'_, S> {
-        let auth = Auth::new(&*self.store, *self.key, self.policy).auditing(self.audit);
-        #[cfg(feature = "session")]
-        let auth = auth.session_cache(Arc::clone(&self.session_cache));
-        auth
+        Auth::new(&*self.store, *self.key, self.policy).auditing(self.audit)
     }
 
     /// The tenant a default handler uses when the route has no tenant in its body.
@@ -723,8 +716,6 @@ pub struct AuthRouter<S: 'static> {
     key: Zeroizing<[u8; 32]>,
     policy: Policy,
     audit: bool,
-    #[cfg(feature = "session")]
-    session_cache: Arc<neotales_x_auth::SessionCache>,
     tenant: Id,
     settings: Settings,
     paths: Paths,
@@ -840,8 +831,6 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
             key: Zeroizing::new(digest_key),
             policy: Policy::default(),
             audit: false,
-            #[cfg(feature = "session")]
-            session_cache: Arc::new(neotales_x_auth::SessionCache::default()),
             tenant,
             settings: Settings::new(cookie_secure),
             paths: Paths::default(),
@@ -861,14 +850,6 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
     #[must_use]
     pub fn policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
-        self
-    }
-
-    /// Set the process-local cookie cache lifetime; zero disables it. Default: five seconds.
-    #[cfg(feature = "session")]
-    #[must_use]
-    pub fn session_cache_duration(mut self, duration: Duration) -> Self {
-        self.session_cache = Arc::new(neotales_x_auth::SessionCache::new(duration));
         self
     }
 
@@ -1426,8 +1407,6 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
             key: self.key,
             policy: self.policy,
             audit: self.audit,
-            #[cfg(feature = "session")]
-            session_cache: self.session_cache,
             tenant: self.tenant,
             settings: self.settings,
             #[cfg(feature = "apikeys")]

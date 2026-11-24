@@ -12,9 +12,20 @@ use sha1::Sha1;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-/// Encrypt a TOTP secret using AES-256-GCM. The output is a 12-byte random
-/// nonce followed by authenticated ciphertext. Bind it to its owning user by
-/// supplying that user's stable identifier as `associated_data`.
+const MFA_KEY_DOMAIN: &[u8] = b"neotales-x-auth/mfa-totp-aes256gcm/v1";
+
+/// Derive a domain-separated 256-bit AES-GCM key from a root 256-bit key using keyed BLAKE3.
+///
+/// This prevents reusing a raw token-digest key directly as an AES-256-GCM cipher key.
+#[must_use]
+pub fn derive_encryption_key(root_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let derived = blake3::keyed_hash(root_key, MFA_KEY_DOMAIN);
+    Zeroizing::new(*derived.as_bytes())
+}
+
+/// Encrypt a TOTP secret using AES-256-GCM with a domain-separated key derived from `key`.
+/// The output is a 12-byte random nonce followed by authenticated ciphertext. Bind it to its
+/// owning user by supplying that user's stable identifier as `associated_data`.
 ///
 /// # Errors
 /// Returns `Store` if randomness or encryption fails.
@@ -25,7 +36,8 @@ pub fn encrypt_secret(
 ) -> Result<Vec<u8>, AuthError> {
     let mut nonce = [0; 12];
     getrandom::fill(&mut nonce).map_err(|_| AuthError::Store)?;
-    let cipher = Aes256Gcm::new(key.into());
+    let derived = derive_encryption_key(key);
+    let cipher = Aes256Gcm::new((&*derived).into());
     let encrypted = cipher
         .encrypt(
             &Nonce::from(nonce),
@@ -53,7 +65,8 @@ pub fn decrypt_secret(
     if ciphertext.len() < 12 + 16 {
         return Err(AuthError::Store);
     }
-    let cipher = Aes256Gcm::new(key.into());
+    let derived = derive_encryption_key(key);
+    let cipher = Aes256Gcm::new((&*derived).into());
     let nonce = Nonce::try_from(&ciphertext[..12]).map_err(|_| AuthError::Store)?;
     let secret = cipher
         .decrypt(
@@ -138,6 +151,30 @@ mod tests {
         );
         assert!(decrypt_secret(&key, &ciphertext, b"other").is_err());
         assert!(decrypt_secret(&[8; 32], &ciphertext, b"user").is_err());
+    }
+
+    #[test]
+    // Case 3 from code-ergonomics § Testing: exact cryptographic key-separation assertion.
+    fn mfa_key_is_domain_separated_from_root_key() {
+        let root_key = [7; 32];
+        let derived = derive_encryption_key(&root_key);
+        assert_ne!(&*derived, &root_key);
+        let secret = b"12345678901234567890";
+        let ciphertext = encrypt_secret(&root_key, secret, b"user").unwrap();
+        let raw_cipher = Aes256Gcm::new((&root_key).into());
+        let nonce = Nonce::try_from(&ciphertext[..12]).unwrap();
+        assert!(
+            raw_cipher
+                .decrypt(
+                    &nonce,
+                    Payload {
+                        msg: &ciphertext[12..],
+                        aad: b"user",
+                    },
+                )
+                .is_err(),
+            "raw root key must not decrypt MFA ciphertext directly"
+        );
     }
 
     #[test]
