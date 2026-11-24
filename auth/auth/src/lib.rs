@@ -67,6 +67,7 @@ const DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAA
 const ACTION_USER_CREATED: &str = "auth.user.created";
 #[cfg(any(
     all(feature = "password", feature = "session"),
+    all(feature = "mfa", feature = "session"),
     feature = "email-signin",
     feature = "social",
     feature = "passkey"

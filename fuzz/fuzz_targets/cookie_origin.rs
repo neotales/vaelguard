@@ -73,7 +73,10 @@ fuzz_target!(|data: &[u8]| {
             .header(header::COOKIE, value)
             .body(Body::empty())
             .expect("a request with split cookie headers");
-        let _ = navault_server::cookie(&split, "neotales.session");
+        if let Some(parsed) = navault_server::cookie(&split, "neotales.session") {
+            assert!(!parsed.contains(';'));
+            assert_eq!(parsed, parsed.trim());
+        }
     }
 
     if let Ok(text) = std::str::from_utf8(data) {

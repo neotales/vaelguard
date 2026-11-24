@@ -1809,7 +1809,16 @@ impl RateLimiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         counts.retain(|_, entry| now.duration_since(entry.started) < self.window);
         if !counts.contains_key(&key) && counts.len() >= self.max_entries {
-            return false;
+            if self.max_entries == 0 {
+                return false;
+            }
+            if let Some(oldest_key) = counts
+                .iter()
+                .min_by_key(|(_, entry)| entry.started)
+                .map(|(k, _)| *k)
+            {
+                counts.remove(&oldest_key);
+            }
         }
         let entry = counts.entry(key).or_insert(WindowCount {
             started: now,
@@ -1996,11 +2005,11 @@ pub(crate) fn origin_guard<S>(state: &AuthState<S>, request: &Request) -> Result
 }
 
 fn origin_ok(settings: &Settings, request: &Request) -> bool {
-    let Some(origin) = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
+    let mut headers = request.headers().get_all(header::ORIGIN).iter();
+    let Some(origin) = (match (headers.next(), headers.next()) {
+        (Some(value), None) => value.to_str().ok(),
+        _ => None,
+    }) else {
         return false;
     };
     match &settings.origins {
@@ -2063,23 +2072,24 @@ fn is_valid_origin(origin: &str) -> bool {
     }
 }
 
-/// Whether `origin` matches `host` strictly.
+/// Whether `origin` matches `allowed_origin` strictly.
 ///
-/// Both values are untrusted text. Rejects `:0`, leading-zero ports (`:00080`),
-/// paths, queries, fragments, userinfo, and trailing text. When `host` already
-/// carries a port, only an exact match is accepted.
+/// Both `allowed_origin` and `origin` require an `http://` or `https://` scheme without
+/// any path, query, fragment, userinfo, or backslash. Rejects `:0` and leading-zero ports
+/// (`:00080`). When `allowed_origin` already carries a port, only an exact match is
+/// accepted; when it omits a port, any valid port on that scheme and host is accepted.
 #[must_use]
-pub fn origin_matches(host: &str, origin: &str) -> bool {
-    if !is_valid_origin(host) || !is_valid_origin(origin) {
+pub fn origin_matches(allowed_origin: &str, origin: &str) -> bool {
+    if !is_valid_origin(allowed_origin) || !is_valid_origin(origin) {
         return false;
     }
-    let Some(rest) = origin.strip_prefix(host) else {
+    let Some(rest) = origin.strip_prefix(allowed_origin) else {
         return false;
     };
     if rest.is_empty() {
         return true;
     }
-    if origin_has_port(host) {
+    if origin_has_port(allowed_origin) {
         return false;
     }
     rest.strip_prefix(':').is_some_and(is_valid_port)
@@ -2121,11 +2131,11 @@ fn csrf_ok(settings: &Settings, request: &Request) -> bool {
             let Some(cookie) = cookie(request, &settings.csrf_cookie) else {
                 return false;
             };
-            let Some(header) = request
-                .headers()
-                .get(&settings.csrf_header)
-                .and_then(|value| value.to_str().ok())
-            else {
+            let mut headers = request.headers().get_all(&settings.csrf_header).iter();
+            let Some(header) = (match (headers.next(), headers.next()) {
+                (Some(value), None) => value.to_str().ok(),
+                _ => None,
+            }) else {
                 return false;
             };
             !cookie.is_empty() && constant_time_eq(cookie.as_bytes(), header.as_bytes())
@@ -2143,8 +2153,8 @@ pub fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|text| text.split(';'))
         .find_map(|pair| {
-            let (key, value) = pair.trim().split_once('=')?;
-            (key == name).then_some(value)
+            let (key, value) = pair.split_once('=')?;
+            (key.trim() == name).then_some(value.trim())
         })
 }
 
@@ -2383,7 +2393,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limiter_caps_map_entries() {
+    fn rate_limiter_evicts_oldest_entry_at_capacity() {
         use std::net::{IpAddr, Ipv4Addr};
         use std::time::Duration;
         let limiter = super::RateLimiter::new(5, Duration::from_secs(60), 2);
@@ -2392,8 +2402,40 @@ mod tests {
         let ip3 = super::ClientKey::Address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
         assert!(limiter.allow(ip1));
         assert!(limiter.allow(ip2));
-        assert!(!limiter.allow(ip3));
-        assert_eq!(limiter.counts.lock().unwrap().len(), 2);
+        assert!(limiter.allow(ip3));
+        let counts = limiter.counts.lock().unwrap();
+        assert_eq!(counts.len(), 2);
+        assert!(!counts.contains_key(&ip1));
+        assert!(counts.contains_key(&ip2));
+        assert!(counts.contains_key(&ip3));
+    }
+
+    #[test]
+    fn cookie_trims_key_and_value_separately() {
+        let req = axum::extract::Request::builder()
+            .header(axum::http::header::COOKIE, "neotales.session= a")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        assert_eq!(super::cookie(&req, "neotales.session"), Some("a"));
+    }
+
+    #[test]
+    fn duplicate_origin_and_csrf_headers_are_rejected() {
+        let settings = super::Settings::new(false);
+        let dup_origin = axum::extract::Request::builder()
+            .header(axum::http::header::ORIGIN, "http://localhost:3000")
+            .header(axum::http::header::ORIGIN, "http://evil.test")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        assert!(!super::origin_ok(&settings, &dup_origin));
+
+        let dup_csrf = axum::extract::Request::builder()
+            .header(axum::http::header::COOKIE, "neotales.csrf=tok123")
+            .header("x-csrf-token", "tok123")
+            .header("x-csrf-token", "tok123")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        assert!(!super::csrf_ok(&settings, &dup_csrf));
     }
 
     #[test]

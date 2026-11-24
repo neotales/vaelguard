@@ -3,6 +3,7 @@
 //! Each function is a normal axum handler over [`crate::AuthState`], so an application
 //! can pass it to the matching [`crate::AuthRouter`] override method unchanged.
 
+#[cfg(feature = "password")]
 use std::fmt;
 
 use axum::Json;
@@ -25,7 +26,7 @@ use serde_json::json;
 #[cfg(feature = "password")]
 use zeroize::Zeroizing;
 
-#[cfg(any(feature = "password", feature = "email-signin", feature = "passkey"))]
+#[cfg(feature = "session")]
 use crate::session_cookie;
 use crate::{
     AuthState, TokenKind, accepted, auth_error, call_for, fail, guard, json_body, now, parse_id,
@@ -692,7 +693,7 @@ async fn presented<S: AuthStore>(
     {
         *refresh = Some(format!(
             "{}; Max-Age={}",
-            crate::session_cookie(state, &token),
+            session_cookie(state, &token),
             state.policy.session_ttl.whole_seconds()
         ));
     }
