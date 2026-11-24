@@ -1,9 +1,7 @@
 //! Sign-in through a caller-configured `OpenID` Connect issuer.
 
-use crate::handlers::session_json;
 use crate::social::{SocialConfig, query_param};
-use crate::{AuthState, append_cookie, auth_error, call_for, fail, now, session_cookie};
-use axum::Json;
+use crate::{AuthState, auth_error, call_for, fail, now};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -171,7 +169,7 @@ pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
     let Some(email) = user.email else {
         return auth_error(AuthError::Invalid);
     };
-    match call
+    let result = call
         .complete_social_sign_in(
             state.tenant(),
             provider.as_str(),
@@ -181,18 +179,6 @@ pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
             &state_value,
             now(),
         )
-        .await
-    {
-        Ok(issued) => {
-            let token = issued.token().expose().to_owned();
-            let auth = state.auth();
-            let mut response = match auth.resolve_session(&token, now()).await {
-                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
-                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-            };
-            append_cookie(&mut response, &session_cookie(&state, &token));
-            response
-        }
-        Err(error) => auth_error(error),
-    }
+        .await;
+    crate::handlers::sign_in_completion_response(&state, result).await
 }

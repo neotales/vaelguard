@@ -37,78 +37,32 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use neotales_x_auth_core::PasswordCredential;
 #[cfg(feature = "session")]
 use neotales_x_auth_core::Session;
+#[cfg(any(feature = "email-signin", feature = "social"))]
+use neotales_x_auth_core::SignInTransition;
 #[cfg(any(feature = "password", feature = "apikeys"))]
 use neotales_x_auth_core::User;
 use neotales_x_auth_core::{
     AuditEvent, AuthError, AuthStore, Id, Invitation, Membership, MembershipStatus, OneTime,
-    Purpose, Timestamp,
+    Purpose, ServiceAccount, ServiceAccountStatus, Timestamp,
 };
 use time::Duration;
 use zeroize::Zeroizing;
 
-#[cfg(feature = "session")]
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
-};
+/// Minimum accepted password length in bytes for newly hashed passwords.
+#[cfg(feature = "password")]
+pub const MIN_PASSWORD_LEN: usize = 12;
 
-#[cfg(feature = "session")]
-static SESSION_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Maximum accepted password length in bytes.
+#[cfg(feature = "password")]
+pub const MAX_PASSWORD_LEN: usize = 1024;
 
-// Invalidating both on entry and drop also covers cancellation of an in-flight
-// mutation. A concurrent old read can only populate an already-stale generation.
-#[cfg(feature = "session")]
-struct InvalidateSessions;
-#[cfg(feature = "session")]
-impl InvalidateSessions {
-    fn new() -> Self {
-        SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-#[cfg(feature = "session")]
-impl Drop for InvalidateSessions {
-    fn drop(&mut self) {
-        SESSION_GENERATION.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Per-router session cache. Another process may serve a revoked session for up to
-/// its cache duration. Share this value among every local workflow that revokes a
-/// session. It stores keyed digests and session snapshots, never bearer values.
-#[cfg(feature = "session")]
-#[derive(Debug)]
-pub struct SessionCache {
-    duration: std::time::Duration,
-    entries: tokio::sync::Mutex<HashMap<Vec<u8>, (Session, Instant, u64)>>,
-}
-
-#[cfg(feature = "session")]
-impl SessionCache {
-    /// Create a cache with the supplied lifetime. Zero disables caching.
-    #[must_use]
-    pub fn new(duration: std::time::Duration) -> Self {
-        Self {
-            duration,
-            entries: tokio::sync::Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-#[cfg(feature = "session")]
-impl Default for SessionCache {
-    fn default() -> Self {
-        Self::new(std::time::Duration::from_secs(5))
-    }
-}
+// Precomputed valid Argon2id PHC string matching `argon2::Params::default()` (m=19456,t=2,p=1)
+// used to equalize verification work for unknown, locked, or suspended accounts.
+#[cfg(all(feature = "password", feature = "session"))]
+const DUMMY_ARGON2_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 // Stable action names. An application filters audit rows on these strings, so they
-// do not change when a workflow is refactored. Catalogue writes (permission and role)
-// and tenant status have no action in this set and write no event.
+// do not change when a workflow is refactored.
 #[cfg(feature = "password")]
 const ACTION_USER_CREATED: &str = "auth.user.created";
 #[cfg(any(
@@ -145,8 +99,23 @@ const ACTION_MEMBERSHIP_CREATED: &str = "auth.membership.created";
 const ACTION_MEMBERSHIP_UPDATED: &str = "auth.membership.updated";
 const ACTION_INVITATION_ISSUED: &str = "auth.invitation.issued";
 const ACTION_INVITATION_ACCEPTED: &str = "auth.invitation.accepted";
+const ACTION_ROLE_CREATED: &str = "auth.role.created";
+const ACTION_PERMISSION_CREATED: &str = "auth.permission.created";
+const ACTION_ROLE_PERMISSION_ASSIGNED: &str = "auth.role.permission.assigned";
+const ACTION_GROUP_CREATED: &str = "auth.group.created";
+const ACTION_GROUP_MEMBER_ADDED: &str = "auth.group.member.added";
+const ACTION_GROUP_MEMBER_REMOVED: &str = "auth.group.member.removed";
+const ACTION_GROUP_ROLE_ASSIGNED: &str = "auth.group.role.assigned";
+const ACTION_SERVICE_ACCOUNT_CREATED: &str = "auth.service_account.created";
+const ACTION_SERVICE_ACCOUNT_UPDATED: &str = "auth.service_account.updated";
+const ACTION_SERVICE_ACCOUNT_ROLE_ASSIGNED: &str = "auth.service_account.role.assigned";
+const ACTION_GROUP_SERVICE_ACCOUNT_ADDED: &str = "auth.group.service_account.added";
+#[cfg(feature = "apikeys")]
+const ACTION_API_KEY_CREATED: &str = "auth.api_key.created";
 #[cfg(all(feature = "apikeys", feature = "session"))]
 const ACTION_API_KEY_REVOKED: &str = "auth.api_key.revoked";
+#[cfg(all(feature = "mfa", feature = "session"))]
+const ACTION_MFA_DENIED: &str = "auth.mfa.denied";
 
 #[cfg(feature = "password")]
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
@@ -202,10 +171,12 @@ pub enum SignInResult {
     /// Second-factor challenge required.
     Pending(PendingSignIn),
 }
+/// Result of a sign-in workflow: [`SignInResult`] when `mfa` is enabled, [`IssuedSession`] otherwise.
 #[cfg(feature = "mfa")]
-type SignInCompletion = SignInResult;
+pub type SignInCompletion = SignInResult;
+/// Result of a sign-in workflow: [`SignInResult`] when `mfa` is enabled, [`IssuedSession`] otherwise.
 #[cfg(not(feature = "mfa"))]
-type SignInCompletion = IssuedSession;
+pub type SignInCompletion = IssuedSession;
 
 #[cfg(feature = "mfa")]
 impl std::fmt::Debug for PendingSignIn {
@@ -247,40 +218,61 @@ pub struct SessionInfo {
     pub current: bool,
 }
 
+#[cfg(all(feature = "password", feature = "session"))]
+#[derive(Debug)]
+enum AttemptKind {
+    Live {
+        user: User,
+        credential: PasswordCredential,
+    },
+    Denied {
+        actor: Option<Id>,
+    },
+}
+
 /// A sign-in's loaded account and credential, waiting for the caller's password check.
 ///
 /// [`Auth::begin_sign_in`] returns this instead of verifying, so the Argon2 work can
-/// happen off the async worker. The caller reads [`Self::password_hash`], verifies
-/// with [`verify_password`], rehashes with [`hash_password`] when
-/// [`Self::needs_rehash`] says the stored hash is legacy bcrypt, and hands the result
-/// to [`Auth::finish_sign_in`]. The value holds no token and no store handle.
+/// happen off the async worker. Even for unknown, locked, or suspended accounts, a dummy
+/// Argon2id PHC hash is returned so callers run constant-cost verification and hand the
+/// result to [`Auth::finish_sign_in`], eliminating account-existence timing leaks.
 #[cfg(all(feature = "password", feature = "session"))]
 #[derive(Debug)]
 pub struct SignInAttempt {
     tenant: Id,
-    user: User,
-    credential: PasswordCredential,
+    kind: AttemptKind,
 }
 
 #[cfg(all(feature = "password", feature = "session"))]
 impl SignInAttempt {
-    /// The account the lookup found.
+    /// The account the lookup found, or `None` when the attempt is for an unknown,
+    /// locked, or suspended account.
     #[must_use]
-    pub fn user(&self) -> &User {
-        &self.user
+    pub fn user(&self) -> Option<&User> {
+        match &self.kind {
+            AttemptKind::Live { user, .. } => Some(user),
+            AttemptKind::Denied { .. } => None,
+        }
     }
 
-    /// The stored hash to verify: an Argon2id PHC string, or a legacy bcrypt hash.
+    /// The stored hash to verify: an Argon2id PHC string, a legacy bcrypt hash, or a
+    /// dummy Argon2id PHC string for unknown/locked/suspended accounts.
     #[must_use]
     pub fn password_hash(&self) -> &str {
-        &self.credential.password_hash
+        match &self.kind {
+            AttemptKind::Live { credential, .. } => &credential.password_hash,
+            AttemptKind::Denied { .. } => DUMMY_ARGON2_HASH,
+        }
     }
 
     /// Whether the stored hash is legacy bcrypt and should be replaced after a
     /// successful verification. The library never writes bcrypt.
     #[must_use]
     pub fn needs_rehash(&self) -> bool {
-        self.credential.password_hash.starts_with("$2")
+        match &self.kind {
+            AttemptKind::Live { credential, .. } => credential.password_hash.starts_with("$2"),
+            AttemptKind::Denied { .. } => false,
+        }
     }
 }
 
@@ -354,8 +346,8 @@ pub fn hash_password(password: &[u8]) -> Result<String, AuthError> {
 /// [`argon2::Params::new`] but has no opinion about the right cost for a deployment.
 ///
 /// # Errors
-/// Returns `Invalid` for an empty/oversized password or a cost Argon2 rejects
-/// (`parallelism` of zero, `memory_kib` below `8 * parallelism`, and similar),
+/// Returns `Invalid` for a password outside `MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN` or a cost
+/// Argon2 rejects (`parallelism` of zero, `memory_kib` below `8 * parallelism`, and similar),
 /// or `Store` if hashing fails.
 #[cfg(feature = "password")]
 pub fn hash_password_with(
@@ -364,7 +356,7 @@ pub fn hash_password_with(
     iterations: u32,
     parallelism: u32,
 ) -> Result<String, AuthError> {
-    if password.is_empty() || password.len() > 1024 {
+    if password.len() < MIN_PASSWORD_LEN || password.len() > MAX_PASSWORD_LEN {
         return Err(AuthError::Invalid);
     }
     let params = argon2::Params::new(memory_kib, iterations, parallelism, None)
@@ -382,7 +374,7 @@ pub fn hash_password_with(
 /// Returns `Unauthorized` for malformed hashes.
 #[cfg(feature = "password")]
 pub fn verify_password(password: &[u8], encoded_hash: &str) -> Result<bool, AuthError> {
-    if password.is_empty() || password.len() > 1024 {
+    if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
         return Ok(false);
     }
     if encoded_hash.starts_with("$2") {
@@ -396,6 +388,15 @@ pub fn verify_password(password: &[u8], encoded_hash: &str) -> Result<bool, Auth
         return Err(AuthError::Unauthorized);
     }
     Ok(Argon2::default().verify_password(password, &hash).is_ok())
+}
+
+/// Perform a dummy Argon2id verification at the default cost to equalize timing when
+/// rejecting an unknown, locked, or suspended account.
+#[cfg(all(feature = "password", feature = "session"))]
+#[must_use]
+pub fn dummy_verify_password(password: &[u8]) -> bool {
+    let _ = verify_password(password, DUMMY_ARGON2_HASH);
+    false
 }
 
 /// Session, lockout, and proof policy.
@@ -442,8 +443,6 @@ pub struct Auth<'a, S> {
     key: Zeroizing<[u8; 32]>,
     policy: Policy,
     audit: bool,
-    #[cfg(feature = "session")]
-    cache: Option<Arc<SessionCache>>,
 }
 
 impl<S> std::fmt::Debug for Auth<'_, S> {
@@ -463,8 +462,6 @@ impl<S> Clone for Auth<'_, S> {
             key: self.key.clone(),
             policy: self.policy,
             audit: self.audit,
-            #[cfg(feature = "session")]
-            cache: self.cache.clone(),
         }
     }
 }
@@ -563,17 +560,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             key: Zeroizing::new(digest_key),
             policy,
             audit: false,
-            #[cfg(feature = "session")]
-            cache: None,
         }
-    }
-
-    /// Share a session cache with other local workflows using the same store and key.
-    #[cfg(feature = "session")]
-    #[must_use]
-    pub fn session_cache(mut self, cache: Arc<SessionCache>) -> Self {
-        self.cache = Some(cache);
-        self
     }
 
     /// Turn audit on or off for this value. Off is the default.
@@ -617,12 +604,13 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     /// The returned event is handed to the store method that writes the mutation, so
     /// the row and the mutation commit in one transaction. A workflow that only
     /// refuses a request writes no mutation and uses [`Self::record`] instead.
-    fn audit_event(
+    pub(crate) fn audit_event(
         &self,
         meta: Option<Meta<'_>>,
         tenant: Option<Id>,
         actor: Option<Id>,
         action: &str,
+        subject: Option<(&str, Id)>,
         outcome: &str,
     ) -> Option<AuditEvent> {
         if !self.audit {
@@ -642,6 +630,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             tenant_id: tenant,
             actor_id: actor,
             action: action.to_owned(),
+            subject_kind: subject.map(|(kind, _)| kind.to_owned()),
+            subject_id: subject.map(|(_, id)| id),
             outcome: outcome.to_owned(),
             fields,
         })
@@ -649,16 +639,18 @@ impl<'a, S: AuthStore> Auth<'a, S> {
 
     /// Append one audit row for a denial that writes no mutation, unless audit is off.
     /// A failed insert is the call's error.
-    async fn record(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record(
         &self,
         meta: Option<Meta<'_>>,
         tenant: Option<Id>,
         actor: Option<Id>,
         action: &str,
+        subject: Option<(&str, Id)>,
         outcome: &str,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let Some(event) = self.audit_event(meta, tenant, actor, action, outcome) else {
+        let Some(event) = self.audit_event(meta, tenant, actor, action, subject, outcome) else {
             return Ok(());
         };
         self.store.insert_audit(&event, now).await
@@ -736,7 +728,14 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             tenant_id: tenant,
             email,
         };
-        let audit = self.audit_event(meta, Some(tenant), Some(user.id), ACTION_USER_CREATED, "ok");
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            Some(user.id),
+            ACTION_USER_CREATED,
+            Some(("user", user.id)),
+            "ok",
+        );
         self.store
             .create_user(&user, password_hash, audit, now)
             .await?;
@@ -745,15 +744,13 @@ impl<'a, S: AuthStore> Auth<'a, S> {
 
     /// Load the account and credential for a password check: the first half of sign-in.
     ///
-    /// This resolves the account, reads the credential, and refuses an unknown or
-    /// locked account, auditing that refusal exactly as a rejected password is
-    /// audited. It returns the stored hash so the caller can run [`verify_password`]
-    /// — and [`hash_password`] for a legacy bcrypt hash — on a blocking executor,
-    /// outside the async workflow, and then call [`Auth::finish_sign_in`].
+    /// This resolves the account, reads the credential, and returns a [`SignInAttempt`].
+    /// For unknown, locked, or suspended-membership accounts, a dummy Argon2id hash is
+    /// returned so the caller still performs constant-cost password verification before
+    /// [`Auth::finish_sign_in`] records the denial and rejects the login.
     ///
     /// # Errors
-    /// Returns `Unauthorized` for unknown, inactive, or locked accounts, or `Store`
-    /// on I/O failure.
+    /// Returns `Store` on I/O failure.
     #[cfg(all(feature = "password", feature = "session"))]
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
@@ -769,7 +766,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     #[cfg(all(feature = "password", feature = "session"))]
     async fn begin_sign_in_with(
         &self,
-        meta: Option<Meta<'_>>,
+        _meta: Option<Meta<'_>>,
         tenant: Id,
         email: &str,
         now: Timestamp,
@@ -782,36 +779,48 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         {
             Ok(user) => user,
             Err(AuthError::Unauthorized) => {
-                self.record(
-                    meta,
-                    Some(tenant),
-                    None,
-                    ACTION_SESSION_DENIED,
-                    "denied",
-                    now,
-                )
-                .await?;
-                return Err(AuthError::Unauthorized);
+                return Ok(SignInAttempt {
+                    tenant,
+                    kind: AttemptKind::Denied { actor: None },
+                });
             }
             Err(error) => return Err(error),
         };
-        let credential = self.store.password(user.id).await?;
+        match self.store.find_membership(tenant, user.id).await {
+            Ok(membership) if membership.status == MembershipStatus::Suspended => {
+                return Ok(SignInAttempt {
+                    tenant,
+                    kind: AttemptKind::Denied {
+                        actor: Some(user.id),
+                    },
+                });
+            }
+            Ok(_) | Err(AuthError::NotFound | AuthError::Unsupported) => {}
+            Err(error) => return Err(error),
+        }
+        let credential = match self.store.password(user.id).await {
+            Ok(credential) => credential,
+            Err(AuthError::NotFound) => {
+                return Ok(SignInAttempt {
+                    tenant,
+                    kind: AttemptKind::Denied {
+                        actor: Some(user.id),
+                    },
+                });
+            }
+            Err(error) => return Err(error),
+        };
         if credential.locked_until.is_some_and(|until| until > now) {
-            self.record(
-                meta,
-                Some(tenant),
-                Some(user.id),
-                ACTION_SESSION_DENIED,
-                "denied",
-                now,
-            )
-            .await?;
-            return Err(AuthError::Unauthorized);
+            return Ok(SignInAttempt {
+                tenant,
+                kind: AttemptKind::Denied {
+                    actor: Some(user.id),
+                },
+            });
         }
         Ok(SignInAttempt {
             tenant,
-            user,
-            credential,
+            kind: AttemptKind::Live { user, credential },
         })
     }
 
@@ -882,11 +891,22 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         outcome: SignInOutcome<'_>,
         now: Timestamp,
     ) -> Result<SignInCompletion, AuthError> {
-        let SignInAttempt {
-            tenant,
-            user,
-            credential,
-        } = attempt;
+        let (tenant, user, credential) = match attempt.kind {
+            AttemptKind::Denied { actor } => {
+                self.record(
+                    meta,
+                    Some(attempt.tenant),
+                    actor,
+                    ACTION_SESSION_DENIED,
+                    actor.map(|id| ("user", id)),
+                    "denied",
+                    now,
+                )
+                .await?;
+                return Err(AuthError::Unauthorized);
+            }
+            AttemptKind::Live { user, credential } => (attempt.tenant, user, credential),
+        };
         let replacement_hash = match outcome {
             SignInOutcome::Verified { replacement_hash } => replacement_hash,
             SignInOutcome::Failed => {
@@ -895,6 +915,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     Some(tenant),
                     Some(user.id),
                     ACTION_SESSION_DENIED,
+                    Some(("user", user.id)),
                     "denied",
                 );
                 self.store
@@ -919,8 +940,9 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                         &digest,
                         user.id,
                         tenant,
-                        &credential.password_hash,
+                        Some(&credential.password_hash),
                         now + Duration::minutes(5),
+                        now,
                     )
                     .await?;
                 return Ok(SignInResult::Pending(PendingSignIn(token)));
@@ -947,6 +969,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     Some(tenant),
                     Some(user.id),
                     ACTION_SESSION_ISSUED,
+                    Some(("session", session.id)),
                     "ok",
                 ),
                 now,
@@ -966,8 +989,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     /// Complete a pending login using a TOTP or one-use recovery code.
     ///
     /// # Errors
-    /// Returns `Unauthorized` for an invalid, expired, or already-consumed pending token
-    /// or code; `Store` on an I/O or cryptographic failure.
+    /// Returns `Unauthorized` for an invalid, expired, locked, or already-consumed pending
+    /// token or code; `Store` on an I/O or cryptographic failure.
     #[cfg(all(feature = "mfa", feature = "session"))]
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
@@ -979,30 +1002,66 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         key: &[u8; 32],
         now: Timestamp,
     ) -> Result<IssuedSession, AuthError> {
+        self.finish_mfa_with(None, pending_token, code, key_id, key, now)
+            .await
+    }
+
+    #[cfg(all(feature = "mfa", feature = "session"))]
+    async fn finish_mfa_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        pending_token: &str,
+        code: &str,
+        key_id: &str,
+        key: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<IssuedSession, AuthError> {
+        let unix = u64::try_from(now.unix_timestamp()).map_err(|_| AuthError::Unauthorized)?;
         let digest = versioned(keyed(&self.key, "mfa-pending", pending_token));
-        // The challenge identifies user; consume path is bound to the factor's owner by
-        // looking up candidates through the challenge store in complete_mfa_login.
-        let session_token = random_secret()?;
-        let (keyed_session, digest_hex) = self.session_digest(session_token.expose());
-        // Use recovery digest namespace as a second credential option. TOTP auth uses
-        // the caller's key identifier and a user id carried by challenge completion.
-        let user = self.store.mfa_pending_user(&digest, now).await?;
+        let user = match self
+            .store
+            .mfa_pending_user(&digest, self.policy.failure_limit, now)
+            .await
+        {
+            Ok(user) => user,
+            Err(AuthError::Unauthorized) => {
+                self.record(meta, None, None, ACTION_MFA_DENIED, None, "denied", now)
+                    .await?;
+                return Err(AuthError::Unauthorized);
+            }
+            Err(error) => return Err(error),
+        };
         let factor = self.store.load_mfa(user).await?;
+        let tenant = self.store.user_tenant(user).await.map_err(hide_missing)?;
         if factor.enabled_at.is_none() || factor.key_id != key_id {
+            self.store
+                .record_mfa_failure(&digest, self.policy.failure_limit, now)
+                .await?;
+            self.record(
+                meta,
+                Some(tenant),
+                Some(user),
+                ACTION_MFA_DENIED,
+                Some(("user", user)),
+                "denied",
+                now,
+            )
+            .await?;
             return Err(AuthError::Unauthorized);
         }
         let secret = mfa::decrypt_secret(key, &factor.secret_crypt, user.as_bytes())?;
-        let recovery = if code.len() == 6 {
-            if now.unix_timestamp() < 0
-                || !mfa::verify_totp(&secret, code, now.unix_timestamp().cast_unsigned())
-            {
-                return Err(AuthError::Unauthorized);
-            }
-            None
+        // Verify TOTP when valid; otherwise check recovery code (never misclassify 6-char recovery codes).
+        let (recovery, totp_step) = if mfa::verify_totp(&secret, code, unix) {
+            let step = i64::try_from(unix / 30).map_err(|_| AuthError::Unauthorized)?;
+            (None, Some(step))
         } else {
-            Some(versioned(keyed(&self.key, "mfa-recovery", code)))
+            (
+                Some(versioned(keyed(&self.key, "mfa-recovery", code))),
+                None,
+            )
         };
-        let tenant = self.store.user_tenant(user).await?;
+        let session_token = random_secret()?;
+        let (keyed_session, digest_hex) = self.session_digest(session_token.expose());
         let session = Session {
             id: Id::now_v7(),
             user_id: user,
@@ -1010,13 +1069,48 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             token_digest: versioned(keyed_session),
             expires_at: now + self.policy.session_ttl,
         };
-        self.store
-            .complete_mfa_login(&digest, &session, recovery.as_deref(), now)
-            .await?;
-        Ok(IssuedSession {
-            token: session_token,
-            digest_hex,
-        })
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            Some(user),
+            ACTION_SESSION_ISSUED,
+            Some(("session", session.id)),
+            "ok",
+        );
+        match self
+            .store
+            .complete_mfa_login(
+                &digest,
+                &session,
+                recovery.as_deref(),
+                totp_step,
+                audit,
+                now,
+            )
+            .await
+        {
+            Ok(()) => Ok(IssuedSession {
+                token: session_token,
+                digest_hex,
+            }),
+            Err(AuthError::Unauthorized) => {
+                self.store
+                    .record_mfa_failure(&digest, self.policy.failure_limit, now)
+                    .await?;
+                self.record(
+                    meta,
+                    Some(tenant),
+                    Some(user),
+                    ACTION_MFA_DENIED,
+                    Some(("user", user)),
+                    "denied",
+                    now,
+                )
+                .await?;
+                Err(AuthError::Unauthorized)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolve an active, unexpired session. The bearer value is never sent to storage.
@@ -1052,22 +1146,6 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(Session, bool), AuthError> {
         let digest = self.digest("session", token);
-        let mut entries = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        let generation = SESSION_GENERATION.load(Ordering::SeqCst);
-        if let Some(entries) = entries.as_mut() {
-            if let Some((session, until, cached_generation)) = entries.get(&digest)
-                && *cached_generation == generation
-                && *until > Instant::now()
-                && session.expires_at > now
-                && session.expires_at - now >= self.policy.session_ttl / 2
-            {
-                return Ok((session.clone(), false));
-            }
-            entries.remove(&digest);
-        }
         let mut session = self
             .store
             .find_session(&digest, now)
@@ -1086,6 +1164,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                         Some(session.tenant_id),
                         Some(session.user_id),
                         ACTION_SESSION_EXTENDED,
+                        Some(("session", session.id)),
                         "ok",
                     ),
                     now,
@@ -1094,18 +1173,49 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 .map_err(hide_missing)?;
             session.expires_at = expires_at;
         }
-        if let (Some(cache), Some(entries)) = (&self.cache, entries.as_mut())
-            && !cache.duration.is_zero()
-        {
-            let instant = Instant::now();
-            entries.retain(|_, (_, until, cached_generation)| {
-                *until > instant && *cached_generation == generation
-            });
-            if let Some(until) = instant.checked_add(cache.duration) {
-                entries.insert(digest, (session.clone(), until, generation));
-            }
-        }
         Ok((session, extended))
+    }
+
+    /// Resolve a session token and verify that its owner holds an active membership in the
+    /// session's tenant.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthorized`] if the session is invalid/expired/revoked or if
+    /// the user does not have an [`MembershipStatus::Active`] membership in the session's
+    /// tenant, or [`AuthError::Store`] / [`AuthError::Unsupported`] on storage failure.
+    #[cfg(feature = "session")]
+    pub async fn resolve_active_member_session(
+        &self,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<(Session, Membership), AuthError> {
+        let session = self.resolve_session(token, now).await?;
+        let membership = self
+            .require_active_membership(session.tenant_id, session.user_id)
+            .await?;
+        Ok((session, membership))
+    }
+
+    /// Verify that `user` holds an [`MembershipStatus::Active`] membership in `tenant`.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthorized`] when no membership exists or its status is not
+    /// [`MembershipStatus::Active`] (including `Invited` and `Suspended`), or
+    /// [`AuthError::Store`] / [`AuthError::Unsupported`] on storage failure.
+    pub async fn require_active_membership(
+        &self,
+        tenant: Id,
+        user: Id,
+    ) -> Result<Membership, AuthError> {
+        let membership = match self.store.find_membership(tenant, user).await {
+            Ok(membership) => membership,
+            Err(AuthError::NotFound) => return Err(AuthError::Unauthorized),
+            Err(error) => return Err(error),
+        };
+        if !membership.status.is_authority() {
+            return Err(AuthError::Unauthorized);
+        }
+        Ok(membership)
     }
 
     /// Revoke the presented session. Safe to repeat, including for unknown tokens.
@@ -1129,14 +1239,6 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         token: &str,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         let digest = self.digest("session", token);
         let session = if self.audit {
             self.store.find_session(&digest, now).await.ok()
@@ -1148,6 +1250,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             session.as_ref().map(|session| session.tenant_id),
             session.as_ref().map(|session| session.user_id),
             ACTION_SESSION_REVOKED,
+            session.as_ref().map(|session| ("session", session.id)),
             "ok",
         );
         self.store.revoke_session(&digest, audit, now).await
@@ -1219,16 +1322,13 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         id: Id,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         self.store
-            .revoke_session_by_id(current.user_id, id, self.revoke_audit(meta, current), now)
+            .revoke_session_by_id(
+                current.user_id,
+                id,
+                self.revoke_audit(meta, current, Some(("session", id))),
+                now,
+            )
             .await
     }
 
@@ -1260,19 +1360,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         current: &Session,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         self.store
             .revoke_sessions(
                 current.user_id,
                 Some(current.id),
-                self.revoke_audit(meta, current),
+                self.revoke_audit(meta, current, Some(("user", current.user_id))),
                 now,
             )
             .await
@@ -1305,27 +1397,30 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         current: &Session,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         self.store
-            .revoke_sessions(current.user_id, None, self.revoke_audit(meta, current), now)
+            .revoke_sessions(
+                current.user_id,
+                None,
+                self.revoke_audit(meta, current, Some(("user", current.user_id))),
+                now,
+            )
             .await
     }
 
     /// The audit row a revoke writes, in the revoking session's tenant and account.
     #[cfg(feature = "session")]
-    fn revoke_audit(&self, meta: Option<Meta<'_>>, current: &Session) -> Option<AuditEvent> {
+    fn revoke_audit(
+        &self,
+        meta: Option<Meta<'_>>,
+        current: &Session,
+        subject: Option<(&str, Id)>,
+    ) -> Option<AuditEvent> {
         self.audit_event(
             meta,
             Some(current.tenant_id),
             Some(current.user_id),
             ACTION_SESSION_REVOKED,
+            subject,
             "ok",
         )
     }
@@ -1384,14 +1479,6 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         new_hash: &str,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         self.store
             .change_password(
                 current.user_id,
@@ -1403,6 +1490,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     Some(current.tenant_id),
                     Some(current.user_id),
                     ACTION_PASSWORD_CHANGED,
+                    Some(("user", current.user_id)),
                     "ok",
                 ),
                 now,
@@ -1452,6 +1540,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     Some(current.tenant_id),
                     Some(current.user_id),
                     ACTION_EMAIL_CHANGED,
+                    Some(("user", current.user_id)),
                     "ok",
                 ),
                 now,
@@ -1484,14 +1573,6 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         current: &Session,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _invalidate = InvalidateSessions::new();
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         self.store
             .delete_user(
                 current.user_id,
@@ -1500,6 +1581,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     Some(current.tenant_id),
                     Some(current.user_id),
                     ACTION_USER_DELETED,
+                    Some(("user", current.user_id)),
                     "ok",
                 ),
                 now,
@@ -1548,7 +1630,14 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     token_digest,
                     expires_at: now + self.policy.proof_ttl,
                 },
-                self.audit_event(meta, Some(tenant), Some(user.id), ACTION_PROOF_ISSUED, "ok"),
+                self.audit_event(
+                    meta,
+                    Some(tenant),
+                    Some(user.id),
+                    ACTION_PROOF_ISSUED,
+                    Some(("user", user.id)),
+                    "ok",
+                ),
                 now,
             )
             .await?;
@@ -1588,19 +1677,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         password_hash: &str,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        #[cfg(feature = "session")]
-        let _invalidate = InvalidateSessions::new();
-        #[cfg(feature = "session")]
-        let mut cache = match &self.cache {
-            Some(cache) => Some(cache.entries.lock().await),
-            None => None,
-        };
-        #[cfg(feature = "session")]
-        if let Some(cache) = cache.as_mut() {
-            cache.clear();
-        }
         let token_digest = versioned(self.proof_digest(Purpose::ResetPassword, token).0);
-        let audit = self.audit_event(meta, None, None, ACTION_PASSWORD_RESET, "ok");
+        let audit = self.audit_event(meta, None, None, ACTION_PASSWORD_RESET, None, "ok");
         match self
             .store
             .consume_one_time(
@@ -1614,7 +1692,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         {
             Ok(_user) => Ok(()),
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_PASSWORD_RESET, "denied", now)
+                self.record(meta, None, None, ACTION_PASSWORD_RESET, None, "denied", now)
                     .await?;
                 Err(AuthError::Unauthorized)
             }
@@ -1642,7 +1720,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<Id, AuthError> {
         let token_digest = versioned(self.proof_digest(Purpose::VerifyEmail, token).0);
-        let audit = self.audit_event(meta, None, None, ACTION_EMAIL_VERIFIED, "ok");
+        let audit = self.audit_event(meta, None, None, ACTION_EMAIL_VERIFIED, None, "ok");
         match self
             .store
             .consume_one_time(Purpose::VerifyEmail, &token_digest, None, audit, now)
@@ -1650,7 +1728,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         {
             Ok(user) => Ok(user),
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_EMAIL_VERIFIED, "denied", now)
+                self.record(meta, None, None, ACTION_EMAIL_VERIFIED, None, "denied", now)
                     .await?;
                 Err(AuthError::Unauthorized)
             }
@@ -1675,10 +1753,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             .await
     }
 
-    /// Spend an email sign-in proof once and issue its session.
+    /// Spend an email sign-in proof once and issue its session (or MFA challenge when MFA is
+    /// enabled).
     ///
     /// The proof is the `EmailOtp` one-time token [`Auth::issue_proof`] mints; this
-    /// workflow does not introduce a second proof. Consumption and the session insert
+    /// workflow does not introduce a second proof. Consumption and the session/challenge insert
     /// happen in one store call, so a second spend is `Unauthorized` and a failed
     /// audit insert leaves neither the consumed proof nor the session behind.
     ///
@@ -1697,7 +1776,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         &self,
         token: &str,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         self.sign_in_with_email_proof_with(None, token, now).await
     }
 
@@ -1707,25 +1786,64 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         meta: Option<Meta<'_>>,
         token: &str,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         let proof_digest = versioned(self.proof_digest(Purpose::EmailOtp, token).0);
+        let session_id = Id::now_v7();
         let token = random_secret()?;
-        let (keyed, digest_hex) = self.session_digest(token.expose());
+        let (keyed_session, digest_hex) = self.session_digest(token.expose());
+        #[cfg(feature = "mfa")]
+        let mfa_token = random_secret()?;
+        #[cfg(feature = "mfa")]
+        let mfa_digest = versioned(keyed(&self.key, "mfa-pending", mfa_token.expose()));
+        #[cfg(feature = "mfa")]
+        let mfa_expires = now + Duration::minutes(5);
+        #[cfg(feature = "mfa")]
+        let mfa_challenge = Some((mfa_digest.as_slice(), mfa_expires));
+        #[cfg(not(feature = "mfa"))]
+        let mfa_challenge: Option<(&[u8], Timestamp)> = None;
         match self
             .store
             .complete_email_sign_in(
                 &proof_digest,
-                Id::now_v7(),
-                &versioned(keyed),
+                session_id,
+                &versioned(keyed_session),
                 now + self.policy.session_ttl,
-                self.audit_event(meta, None, None, ACTION_SESSION_ISSUED, "ok"),
+                mfa_challenge,
+                self.audit_event(
+                    meta,
+                    None,
+                    None,
+                    ACTION_SESSION_ISSUED,
+                    Some(("session", session_id)),
+                    "ok",
+                ),
                 now,
             )
             .await
         {
-            Ok(_session) => Ok(IssuedSession { token, digest_hex }),
+            Ok(SignInTransition::Session(_session)) => {
+                let issued = IssuedSession { token, digest_hex };
+                #[cfg(feature = "mfa")]
+                {
+                    Ok(SignInResult::Session(issued))
+                }
+                #[cfg(not(feature = "mfa"))]
+                {
+                    Ok(issued)
+                }
+            }
+            Ok(SignInTransition::MfaPending { .. }) => {
+                #[cfg(feature = "mfa")]
+                {
+                    Ok(SignInResult::Pending(PendingSignIn(mfa_token)))
+                }
+                #[cfg(not(feature = "mfa"))]
+                {
+                    Err(AuthError::Unauthorized)
+                }
+            }
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_SESSION_DENIED, "denied", now)
+                self.record(meta, None, None, ACTION_SESSION_DENIED, None, "denied", now)
                     .await?;
                 Err(AuthError::Unauthorized)
             }
@@ -1831,7 +1949,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         email_verified: bool,
         state: &str,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         self.complete_social_sign_in_with(
             None,
             tenant,
@@ -1857,15 +1975,26 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         email_verified: bool,
         state: &str,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         let subject = subject.trim();
         if subject.is_empty() || subject.len() > 255 {
             return Err(AuthError::Invalid);
         }
         let email = normalized_email(email)?;
         let state_digest = self.digest("social_state", state);
+        let session_id = Id::now_v7();
         let token = random_secret()?;
-        let (keyed, digest_hex) = self.session_digest(token.expose());
+        let (keyed_session, digest_hex) = self.session_digest(token.expose());
+        #[cfg(feature = "mfa")]
+        let mfa_token = random_secret()?;
+        #[cfg(feature = "mfa")]
+        let mfa_digest = versioned(keyed(&self.key, "mfa-pending", mfa_token.expose()));
+        #[cfg(feature = "mfa")]
+        let mfa_expires = now + Duration::minutes(5);
+        #[cfg(feature = "mfa")]
+        let mfa_challenge = Some((mfa_digest.as_slice(), mfa_expires));
+        #[cfg(not(feature = "mfa"))]
+        let mfa_challenge: Option<(&[u8], Timestamp)> = None;
         match self
             .store
             .complete_social_sign_in(
@@ -1875,21 +2004,50 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 subject,
                 &email,
                 email_verified,
-                Id::now_v7(),
-                &versioned(keyed),
+                session_id,
+                &versioned(keyed_session),
                 now + self.policy.session_ttl,
-                self.audit_event(meta, Some(tenant), None, ACTION_SESSION_ISSUED, "ok"),
+                mfa_challenge,
+                self.audit_event(
+                    meta,
+                    Some(tenant),
+                    None,
+                    ACTION_SESSION_ISSUED,
+                    Some(("session", session_id)),
+                    "ok",
+                ),
                 now,
             )
             .await
         {
-            Ok(_session) => Ok(IssuedSession { token, digest_hex }),
+            Ok(SignInTransition::Session(_session)) => {
+                let issued = IssuedSession { token, digest_hex };
+                #[cfg(feature = "mfa")]
+                {
+                    Ok(SignInResult::Session(issued))
+                }
+                #[cfg(not(feature = "mfa"))]
+                {
+                    Ok(issued)
+                }
+            }
+            Ok(SignInTransition::MfaPending { .. }) => {
+                #[cfg(feature = "mfa")]
+                {
+                    Ok(SignInResult::Pending(PendingSignIn(mfa_token)))
+                }
+                #[cfg(not(feature = "mfa"))]
+                {
+                    Err(AuthError::Unauthorized)
+                }
+            }
             Err(AuthError::Unauthorized) => {
                 self.record(
                     meta,
                     Some(tenant),
                     None,
                     ACTION_SESSION_DENIED,
+                    None,
                     "denied",
                     now,
                 )
@@ -1902,6 +2060,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                     Some(tenant),
                     None,
                     ACTION_SESSION_DENIED,
+                    None,
                     "denied",
                     now,
                 )
@@ -1966,7 +2125,14 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         self.store
             .create_membership(
                 &membership,
-                self.audit_event(meta, Some(tenant), None, ACTION_MEMBERSHIP_CREATED, "ok"),
+                self.audit_event(
+                    meta,
+                    Some(tenant),
+                    None,
+                    ACTION_MEMBERSHIP_CREATED,
+                    Some(("membership", membership.id)),
+                    "ok",
+                ),
                 now,
             )
             .await?;
@@ -2010,7 +2176,14 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             .set_membership_status(
                 membership,
                 status,
-                self.audit_event(meta, None, None, ACTION_MEMBERSHIP_UPDATED, "ok"),
+                self.audit_event(
+                    meta,
+                    None,
+                    None,
+                    ACTION_MEMBERSHIP_UPDATED,
+                    Some(("membership", membership)),
+                    "ok",
+                ),
                 now,
             )
             .await
@@ -2019,9 +2192,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     /// Store a permission under a name the caller supplies.
     ///
     /// The library has no permission catalogue: an empty or whitespace-only name is
-    /// refused, and every other name is stored as given. Nothing is inserted unless
-    /// the caller asks for it. Catalogue writes have no action in this version's
-    /// audit set, so this call writes no event.
+    /// refused, and every other name is stored as given. When auditing is enabled,
+    /// commits `auth.permission.created` atomically.
     ///
     /// # Errors
     /// Returns `Invalid` for an empty name, `Conflict` for one already used in the
@@ -2029,9 +2201,30 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn create_permission(&self, tenant: Id, name: &str) -> Result<Id, AuthError> {
+        self.create_permission_with(None, tenant, name, Timestamp::now_utc())
+            .await
+    }
+
+    async fn create_permission_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
         let name = catalogue_name(name)?;
         let id = Id::now_v7();
-        self.store.create_permission(id, tenant, name).await?;
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_PERMISSION_CREATED,
+            Some(("permission", id)),
+            "ok",
+        );
+        self.store
+            .create_permission(id, tenant, name, audit, now)
+            .await?;
         Ok(id)
     }
 
@@ -2039,9 +2232,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// `owner`, `admin`, and `member` are inserted with the tenant by
     /// [`AuthStore::create_tenant`], so creating one of those names in that tenant is
-    /// `Conflict` like any duplicate. They are not otherwise reserved, and any other
-    /// name is still caller-supplied. Catalogue writes have no action in this version's
-    /// audit set, so this call writes no event.
+    /// `Conflict` like any duplicate. When auditing is enabled, commits `auth.role.created`
+    /// atomically.
     ///
     /// # Errors
     /// Returns `Invalid` for an empty name, `Conflict` for one already used in the
@@ -2049,18 +2241,75 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn create_role(&self, tenant: Id, name: &str) -> Result<Id, AuthError> {
+        self.create_role_with(None, tenant, name, Timestamp::now_utc())
+            .await
+    }
+
+    async fn create_role_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
         let name = catalogue_name(name)?;
         let id = Id::now_v7();
-        self.store.create_role(id, tenant, name).await?;
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_ROLE_CREATED,
+            Some(("role", id)),
+            "ok",
+        );
+        self.store.create_role(id, tenant, name, audit, now).await?;
         Ok(id)
+    }
+
+    /// Attach a permission to a role within `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// # Errors
+    /// Returns `NotFound` or `Conflict` if the role or permission is missing or belongs to
+    /// another tenant, or `Store` on I/O failure.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn assign_role_permission(
+        &self,
+        tenant: Id,
+        role: Id,
+        permission: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.assign_role_permission_with(None, tenant, role, permission, now)
+            .await
+    }
+
+    async fn assign_role_permission_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        role: Id,
+        permission: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_ROLE_PERMISSION_ASSIGNED,
+            Some(("role", role)),
+            "ok",
+        );
+        self.store
+            .assign_role_permission(tenant, role, permission, audit, now)
+            .await
     }
 
     /// Create a group in `tenant` under a name the caller supplies.
     ///
     /// A group belongs to one tenant, and its members are memberships of that same
     /// tenant; see [`Self::add_group_member`]. An empty or whitespace-only name is
-    /// `Invalid`, and a duplicate name in the tenant is `Conflict`. Group writes have
-    /// no action in this version's audit set, so this call writes no event.
+    /// `Invalid`, and a duplicate name in the tenant is `Conflict`.
     ///
     /// # Errors
     /// Returns `Invalid` for an empty or over-long name, `Conflict` for one already
@@ -2073,19 +2322,33 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         name: &str,
         now: Timestamp,
     ) -> Result<Id, AuthError> {
+        self.create_group_with(None, tenant, name, now).await
+    }
+
+    async fn create_group_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
         let name = catalogue_name(name)?;
         let id = Id::now_v7();
-        self.store.create_group(id, tenant, name, now).await?;
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_GROUP_CREATED,
+            Some(("group", id)),
+            "ok",
+        );
+        self.store
+            .create_group(id, tenant, name, audit, now)
+            .await?;
         Ok(id)
     }
 
     /// Add a membership to a group in `tenant`.
-    ///
-    /// There is no group read, so `tenant` is how the caller names its tenant. A group
-    /// that is not in it is `NotFound`, including one that exists elsewhere. The
-    /// membership must be in that same tenant. Adding the same membership again
-    /// succeeds, as [`Self::assign_role`] does. Group writes have no action in this
-    /// version's audit set, so this call writes no event.
     ///
     /// # Errors
     /// Returns `NotFound` for a group outside `tenant` or a missing membership,
@@ -2099,13 +2362,32 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         group: Id,
         membership: Id,
     ) -> Result<(), AuthError> {
-        self.store.add_group_member(tenant, group, membership).await
+        self.add_group_member_with(None, tenant, group, membership, Timestamp::now_utc())
+            .await
+    }
+
+    async fn add_group_member_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        group: Id,
+        membership: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_GROUP_MEMBER_ADDED,
+            Some(("group", group)),
+            "ok",
+        );
+        self.store
+            .add_group_member(tenant, group, membership, audit, now)
+            .await
     }
 
     /// Remove a membership from a group in `tenant`.
-    ///
-    /// A group outside `tenant` looks missing, so the call does not remove a link that
-    /// belongs to another tenant.
     ///
     /// # Errors
     /// Returns `NotFound` when the group is outside `tenant`, or when the membership or
@@ -2118,8 +2400,275 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         group: Id,
         membership: Id,
     ) -> Result<(), AuthError> {
+        self.remove_group_member_with(None, tenant, group, membership, Timestamp::now_utc())
+            .await
+    }
+
+    async fn remove_group_member_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        group: Id,
+        membership: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_GROUP_MEMBER_REMOVED,
+            Some(("group", group)),
+            "ok",
+        );
         self.store
-            .remove_group_member(tenant, group, membership)
+            .remove_group_member(tenant, group, membership, audit, now)
+            .await
+    }
+
+    /// Attach a role to a group in `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// # Errors
+    /// Returns `NotFound` or `Conflict` if the group or role is missing or belongs to
+    /// another tenant, or `Store` on I/O failure.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn assign_group_role(
+        &self,
+        tenant: Id,
+        group: Id,
+        role: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.assign_group_role_with(None, tenant, group, role, now)
+            .await
+    }
+
+    async fn assign_group_role_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        group: Id,
+        role: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_GROUP_ROLE_ASSIGNED,
+            Some(("group", group)),
+            "ok",
+        );
+        self.store
+            .assign_group_role(tenant, group, role, audit, now)
+            .await
+    }
+
+    /// Create an active service account in `tenant`.
+    ///
+    /// # Errors
+    /// Returns `Invalid` for an empty/overlong name, `Conflict` for duplicate name or
+    /// inactive tenant, or `Store` on I/O failure.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn create_service_account(
+        &self,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<ServiceAccount, AuthError> {
+        self.create_service_account_with(None, tenant, name, now)
+            .await
+    }
+
+    async fn create_service_account_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<ServiceAccount, AuthError> {
+        let name = catalogue_name(name)?.to_owned();
+        let sa = ServiceAccount {
+            id: Id::now_v7(),
+            tenant_id: tenant,
+            name,
+            status: ServiceAccountStatus::Active,
+        };
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_SERVICE_ACCOUNT_CREATED,
+            Some(("service_account", sa.id)),
+            "ok",
+        );
+        self.store.create_service_account(&sa, audit, now).await?;
+        Ok(sa)
+    }
+
+    /// Update a service account's status in `tenant`.
+    ///
+    /// # Errors
+    /// Returns `NotFound` if the service account is missing or outside `tenant`, or `Store`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn set_service_account_status(
+        &self,
+        tenant: Id,
+        service_account: Id,
+        status: ServiceAccountStatus,
+        now: Timestamp,
+    ) -> Result<ServiceAccount, AuthError> {
+        self.set_service_account_status_with(None, tenant, service_account, status, now)
+            .await
+    }
+
+    async fn set_service_account_status_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        service_account: Id,
+        status: ServiceAccountStatus,
+        now: Timestamp,
+    ) -> Result<ServiceAccount, AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_SERVICE_ACCOUNT_UPDATED,
+            Some(("service_account", service_account)),
+            "ok",
+        );
+        self.store
+            .set_service_account_status(tenant, service_account, status, audit, now)
+            .await
+    }
+
+    /// Attach a role to a service account in `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// # Errors
+    /// Returns `NotFound` or `Conflict` if either is missing or outside `tenant`, or `Store`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn assign_service_account_role(
+        &self,
+        tenant: Id,
+        service_account: Id,
+        role: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.assign_service_account_role_with(None, tenant, service_account, role, now)
+            .await
+    }
+
+    async fn assign_service_account_role_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        service_account: Id,
+        role: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_SERVICE_ACCOUNT_ROLE_ASSIGNED,
+            Some(("service_account", service_account)),
+            "ok",
+        );
+        self.store
+            .assign_service_account_role(tenant, service_account, role, audit, now)
+            .await
+    }
+
+    /// Add a service account to a group in `tenant`. Repeating the same add succeeds.
+    ///
+    /// # Errors
+    /// Returns `NotFound` or `Conflict` if either is missing or outside `tenant`, or `Store`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn add_group_service_account(
+        &self,
+        tenant: Id,
+        group: Id,
+        service_account: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.add_group_service_account_with(None, tenant, group, service_account, now)
+            .await
+    }
+
+    async fn add_group_service_account_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        tenant: Id,
+        group: Id,
+        service_account: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let audit = self.audit_event(
+            meta,
+            Some(tenant),
+            None,
+            ACTION_GROUP_SERVICE_ACCOUNT_ADDED,
+            Some(("group", group)),
+            "ok",
+        );
+        self.store
+            .add_group_service_account(tenant, group, service_account, audit, now)
+            .await
+    }
+
+    /// Resolve effective role names held by `user` in `tenant` (direct + group-inherited).
+    ///
+    /// # Errors
+    /// Returns `Unsupported` or `Store` on failure.
+    pub async fn user_roles(&self, tenant: Id, user: Id) -> Result<Vec<String>, AuthError> {
+        self.store.user_roles(tenant, user).await
+    }
+
+    /// Resolve effective permission names held by `user` in `tenant` (direct + group-inherited).
+    ///
+    /// # Errors
+    /// Returns `Unsupported` or `Store` on failure.
+    pub async fn user_permissions(&self, tenant: Id, user: Id) -> Result<Vec<String>, AuthError> {
+        self.store.user_permissions(tenant, user).await
+    }
+
+    /// Check whether `user` holds effective `role` in `tenant` with an active membership.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` or `Store` on failure.
+    pub async fn has_role(&self, tenant: Id, user: Id, role: &str) -> Result<bool, AuthError> {
+        self.store.has_role(tenant, user, role).await
+    }
+
+    /// Check whether `user` holds effective `permission` in `tenant` with an active membership.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` or `Store` on failure.
+    pub async fn has_permission(
+        &self,
+        tenant: Id,
+        user: Id,
+        permission: &str,
+    ) -> Result<bool, AuthError> {
+        self.store.has_permission(tenant, user, permission).await
+    }
+
+    /// Resolve effective permission names held by an active `service_account` in `tenant`.
+    ///
+    /// # Errors
+    /// Returns `Unsupported` or `Store` on failure.
+    pub async fn service_account_permissions(
+        &self,
+        tenant: Id,
+        service_account: Id,
+    ) -> Result<Vec<String>, AuthError> {
+        self.store
+            .service_account_permissions(tenant, service_account)
             .await
     }
 
@@ -2152,7 +2701,14 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             .assign_role(
                 membership,
                 role,
-                self.audit_event(meta, None, None, ACTION_MEMBERSHIP_UPDATED, "ok"),
+                self.audit_event(
+                    meta,
+                    None,
+                    None,
+                    ACTION_MEMBERSHIP_UPDATED,
+                    Some(("membership", membership)),
+                    "ok",
+                ),
                 now,
             )
             .await
@@ -2197,18 +2753,26 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if expires_at <= now {
             return Err(AuthError::Invalid);
         }
+        let invitation_id = Id::now_v7();
         let token = random_secret()?;
         self.store
             .create_invitation(
                 &Invitation {
-                    id: Id::now_v7(),
+                    id: invitation_id,
                     tenant_id: tenant,
                     email,
                     token_digest: self.digest("invitation", token.expose()),
                     expires_at,
                     role_ids,
                 },
-                self.audit_event(meta, Some(tenant), None, ACTION_INVITATION_ISSUED, "ok"),
+                self.audit_event(
+                    meta,
+                    Some(tenant),
+                    None,
+                    ACTION_INVITATION_ISSUED,
+                    Some(("invitation", invitation_id)),
+                    "ok",
+                ),
                 now,
             )
             .await?;
@@ -2218,16 +2782,16 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     /// Spend an invitation once and return the membership it produced.
     ///
     /// The membership is created when the user has none in that tenant and set to
-    /// [`MembershipStatus::Active`] when one exists, so an invitation activates a
-    /// suspended or previously invited membership. The user is the live account with
-    /// the invited email in that tenant; this workflow does not create accounts, so
-    /// the account must be registered first. The invitation's roles are attached to
-    /// the membership.
+    /// [`MembershipStatus::Active`] when one exists in [`MembershipStatus::Invited`].
+    /// A [`MembershipStatus::Suspended`] membership is never reactivated and fails with
+    /// [`AuthError::Unauthorized`]. The user is the live account with the invited email in
+    /// that tenant; this workflow does not create accounts, so the account must be
+    /// registered first. The invitation's roles are attached to the membership.
     ///
     /// # Errors
-    /// Returns `Unauthorized` for an unknown, spent, or expired token, `NotFound` when
-    /// no user holds the invited email in that tenant, `Store` on I/O failure. A
-    /// second acceptance with the same token is `Unauthorized`.
+    /// Returns `Unauthorized` for an unknown, spent, expired, or suspended-member token,
+    /// `NotFound` when no user holds the invited email in that tenant, `Store` on I/O
+    /// failure. A second acceptance with the same token is `Unauthorized`.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn accept_invitation(
@@ -2244,16 +2808,25 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         token: &str,
         now: Timestamp,
     ) -> Result<Membership, AuthError> {
-        let audit = self.audit_event(meta, None, None, ACTION_INVITATION_ACCEPTED, "ok");
+        let membership_id = Id::now_v7();
+        let audit = self.audit_event(meta, None, None, ACTION_INVITATION_ACCEPTED, None, "ok");
         match self
             .store
-            .accept_invitation(Id::now_v7(), &self.digest("invitation", token), audit, now)
+            .accept_invitation(membership_id, &self.digest("invitation", token), audit, now)
             .await
         {
             Ok(membership) => Ok(membership),
             Err(AuthError::Unauthorized) => {
-                self.record(meta, None, None, ACTION_INVITATION_ACCEPTED, "denied", now)
-                    .await?;
+                self.record(
+                    meta,
+                    None,
+                    None,
+                    ACTION_INVITATION_ACCEPTED,
+                    None,
+                    "denied",
+                    now,
+                )
+                .await?;
                 Err(AuthError::Unauthorized)
             }
             Err(error) => Err(error),
@@ -2273,7 +2846,11 @@ fn hide_missing(error: AuthError) -> AuthError {
 /// Trimmed lowercase account email, or `Invalid` when it cannot be one.
 fn normalized_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim().to_lowercase();
-    if email.len() > 254 || !email.contains('@') || email.chars().any(char::is_whitespace) {
+    if email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(AuthError::Invalid);
+    }
+    let (local, domain) = email.split_once('@').ok_or(AuthError::Invalid)?;
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
         return Err(AuthError::Invalid);
     }
     Ok(email)
@@ -2609,6 +3186,26 @@ impl<S: AuthStore> Call<'_, S> {
             .await
     }
 
+    /// [`Auth::finish_mfa`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::finish_mfa`].
+    #[cfg(all(feature = "mfa", feature = "session"))]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn finish_mfa(
+        &self,
+        pending_token: &str,
+        code: &str,
+        key_id: &str,
+        key: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<IssuedSession, AuthError> {
+        self.auth
+            .finish_mfa_with(Some(self.meta()), pending_token, code, key_id, key, now)
+            .await
+    }
+
     /// [`Auth::sign_in_with_email_proof`] with this call's request metadata in the
     /// audit row.
     ///
@@ -2621,7 +3218,7 @@ impl<S: AuthStore> Call<'_, S> {
         &self,
         token: &str,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         self.auth
             .sign_in_with_email_proof_with(Some(self.meta()), token, now)
             .await
@@ -2645,7 +3242,7 @@ impl<S: AuthStore> Call<'_, S> {
         email_verified: bool,
         state: &str,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         self.auth
             .complete_social_sign_in_with(
                 Some(self.meta()),
@@ -2746,6 +3343,180 @@ impl<S: AuthStore> Call<'_, S> {
             .accept_invitation_with(Some(self.meta()), token, now)
             .await
     }
+
+    /// [`Auth::create_permission`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::create_permission`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn create_permission(&self, tenant: Id, name: &str) -> Result<Id, AuthError> {
+        self.auth
+            .create_permission_with(Some(self.meta()), tenant, name, Timestamp::now_utc())
+            .await
+    }
+
+    /// [`Auth::create_role`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn create_role(&self, tenant: Id, name: &str) -> Result<Id, AuthError> {
+        self.auth
+            .create_role_with(Some(self.meta()), tenant, name, Timestamp::now_utc())
+            .await
+    }
+
+    /// [`Auth::assign_role_permission`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::assign_role_permission`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn assign_role_permission(
+        &self,
+        tenant: Id,
+        role: Id,
+        permission: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .assign_role_permission_with(Some(self.meta()), tenant, role, permission, now)
+            .await
+    }
+
+    /// [`Auth::create_group`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::create_group`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn create_group(
+        &self,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
+        self.auth
+            .create_group_with(Some(self.meta()), tenant, name, now)
+            .await
+    }
+
+    /// [`Auth::add_group_member`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::add_group_member`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn add_group_member(
+        &self,
+        tenant: Id,
+        group: Id,
+        membership: Id,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .add_group_member_with(
+                Some(self.meta()),
+                tenant,
+                group,
+                membership,
+                Timestamp::now_utc(),
+            )
+            .await
+    }
+
+    /// [`Auth::remove_group_member`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::remove_group_member`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn remove_group_member(
+        &self,
+        tenant: Id,
+        group: Id,
+        membership: Id,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .remove_group_member_with(
+                Some(self.meta()),
+                tenant,
+                group,
+                membership,
+                Timestamp::now_utc(),
+            )
+            .await
+    }
+
+    /// [`Auth::assign_group_role`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::assign_group_role`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn assign_group_role(
+        &self,
+        tenant: Id,
+        group: Id,
+        role: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .assign_group_role_with(Some(self.meta()), tenant, group, role, now)
+            .await
+    }
+
+    /// [`Auth::create_service_account`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::create_service_account`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn create_service_account(
+        &self,
+        tenant: Id,
+        name: &str,
+        now: Timestamp,
+    ) -> Result<ServiceAccount, AuthError> {
+        self.auth
+            .create_service_account_with(Some(self.meta()), tenant, name, now)
+            .await
+    }
+
+    /// [`Auth::assign_service_account_role`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::assign_service_account_role`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn assign_service_account_role(
+        &self,
+        tenant: Id,
+        service_account: Id,
+        role: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .assign_service_account_role_with(Some(self.meta()), tenant, service_account, role, now)
+            .await
+    }
+
+    /// [`Auth::add_group_service_account`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::add_group_service_account`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn add_group_service_account(
+        &self,
+        tenant: Id,
+        group: Id,
+        service_account: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .add_group_service_account_with(Some(self.meta()), tenant, group, service_account, now)
+            .await
+    }
 }
 
 /// API-key issuer, authenticator, and revoker.
@@ -2790,8 +3561,8 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     /// Turn audit on or off for this issuer. Off is the default, including for a value
     /// the router builds.
     ///
-    /// When on, a successful revoke writes one `auth.api_key.revoked` row in the same
-    /// store call as the revocation. Issuing and looking up a key write no row.
+    /// When on, a successful issue or revoke writes one audit row in the same store call as
+    /// the mutation. Looking up a key writes no row.
     #[must_use]
     pub fn auditing(mut self, enabled: bool) -> Self {
         self.auth = self.auth.auditing(enabled);
@@ -2802,7 +3573,8 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     /// The raw key is returned once; no session is required or copied.
     ///
     /// # Errors
-    /// Returns `Invalid` for a past expiry, or `Store` on storage/crypto failure.
+    /// Returns `Invalid` for an invalid scope or past expiry, or `Store` on storage/crypto
+    /// failure.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn issue(
@@ -2812,9 +3584,86 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         expires_at: Timestamp,
         now: Timestamp,
     ) -> Result<Secret, AuthError> {
+        self.issue_named(user, "api-key", scopes, expires_at, now)
+            .await
+    }
+
+    /// Issue a named user-owned key with validated scopes and exclusive expiry.
+    ///
+    /// # Errors
+    /// Returns `Invalid` for an empty/oversized name, invalid scope, or past expiry;
+    /// `Unauthorized` if the owner or tenant is disabled/suspended; or `Store` on storage/crypto
+    /// failure.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn issue_named(
+        &self,
+        user: &User,
+        name: &str,
+        scopes: Vec<String>,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<Secret, AuthError> {
+        self.issue_owner(
+            user.tenant_id,
+            neotales_x_auth_core::ApiKeyOwner::User(user.id),
+            Some(user.id),
+            name,
+            scopes,
+            expires_at,
+            now,
+        )
+        .await
+    }
+
+    /// Issue a named service-account-owned key with validated scopes and exclusive expiry.
+    ///
+    /// # Errors
+    /// Returns `Invalid` for an empty/oversized name, invalid scope, or past expiry;
+    /// `Unauthorized` if the service account or tenant is disabled; or `Store` on
+    /// storage/crypto failure.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn issue_service_account(
+        &self,
+        account: &ServiceAccount,
+        actor_id: Option<Id>,
+        name: &str,
+        scopes: Vec<String>,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<Secret, AuthError> {
+        if account.status != ServiceAccountStatus::Active {
+            return Err(AuthError::Unauthorized);
+        }
+        self.issue_owner(
+            account.tenant_id,
+            neotales_x_auth_core::ApiKeyOwner::ServiceAccount(account.id),
+            actor_id,
+            name,
+            scopes,
+            expires_at,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn issue_owner(
+        &self,
+        tenant_id: Id,
+        owner: neotales_x_auth_core::ApiKeyOwner,
+        actor_id: Option<Id>,
+        name: &str,
+        scopes: Vec<String>,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) -> Result<Secret, AuthError> {
         if expires_at <= now {
             return Err(AuthError::Invalid);
         }
+        let name = validate_api_key_name(name)?;
+        validate_api_key_scopes(&scopes)?;
         let id = Id::now_v7();
         let secret = random_secret()?;
         let token = Secret(Zeroizing::new(format!(
@@ -2828,14 +3677,23 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
             .create_api_key(
                 &neotales_x_auth_core::ApiKey {
                     id,
-                    tenant_id: user.tenant_id,
-                    user_id: user.id,
+                    tenant_id,
+                    owner,
+                    name,
                     prefix: self.prefix.as_str().to_owned(),
                     secret_digest: self.auth.digest("api_key", token.expose()),
                     scopes,
                     expires_at,
                     last_used_at: None,
                 },
+                self.auth.audit_event(
+                    None,
+                    Some(tenant_id),
+                    actor_id,
+                    ACTION_API_KEY_CREATED,
+                    Some(("api_key", id)),
+                    "ok",
+                ),
                 now,
             )
             .await?;
@@ -2892,9 +3750,9 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     /// Returns `NotFound` for a key the caller does not own or one that is no longer
     /// usable, `Unsupported` for a store that does not implement revoking, or `Store` on
     /// I/O failure.
-    #[cfg(feature = "session")]
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[cfg(feature = "session")]
     pub async fn revoke(&self, session: &Session, id: Id, now: Timestamp) -> Result<(), AuthError> {
         self.auth
             .store
@@ -2906,12 +3764,73 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
                     Some(session.tenant_id),
                     Some(session.user_id),
                     ACTION_API_KEY_REVOKED,
+                    Some(("api_key", id)),
                     "ok",
                 ),
                 now,
             )
             .await
     }
+
+    /// Revoke a service-account API key by identifier.
+    ///
+    /// # Errors
+    /// Returns `NotFound` for an unknown, wrong-owner, revoked, or expired key;
+    /// `Unsupported` if the store does not implement service-account key revocation; or
+    /// `Store` on storage failure.
+    pub async fn revoke_service_account(
+        &self,
+        tenant_id: Id,
+        service_account_id: Id,
+        id: Id,
+        actor_id: Option<Id>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        self.auth
+            .store
+            .revoke_service_account_api_key(
+                tenant_id,
+                service_account_id,
+                id,
+                self.auth.audit_event(
+                    None,
+                    Some(tenant_id),
+                    actor_id,
+                    ACTION_API_KEY_REVOKED,
+                    Some(("api_key", id)),
+                    "ok",
+                ),
+                now,
+            )
+            .await
+    }
+}
+
+#[cfg(feature = "apikeys")]
+fn validate_api_key_name(name: &str) -> Result<String, AuthError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(AuthError::Invalid);
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(feature = "apikeys")]
+fn validate_api_key_scopes(scopes: &[String]) -> Result<(), AuthError> {
+    if scopes.len() > 64 {
+        return Err(AuthError::Invalid);
+    }
+    for scope in scopes {
+        if scope.is_empty()
+            || scope.len() > 128
+            || scope
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(AuthError::Invalid);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "password"))]
@@ -2952,6 +3871,12 @@ mod tests {
             Err(AuthError::Invalid),
             "empty password"
         );
+        // Unit test case: pure invariant on minimum password length without store I/O.
+        assert_eq!(
+            hash_password_with(b"short-11-by", 64, 1, 1),
+            Err(AuthError::Invalid),
+            "password shorter than MIN_PASSWORD_LEN"
+        );
         assert_eq!(
             hash_password_with(PASSWORD, 64, 1, 0),
             Err(AuthError::Invalid),
@@ -2962,6 +3887,76 @@ mod tests {
             Err(AuthError::Invalid),
             "memory below eight blocks per lane"
         );
+    }
+
+    // Unit test case: pure validation boundary on normalized_email unreachable via store alone.
+    #[test]
+    fn normalized_email_rejects_control_chars_and_malformed_addresses() {
+        assert_eq!(
+            super::normalized_email("user\n@example.com"),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            super::normalized_email("user\x00@example.com"),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            super::normalized_email("@example.com"),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(super::normalized_email("user@"), Err(AuthError::Invalid));
+        assert_eq!(
+            super::normalized_email("a@b@example.com"),
+            Err(AuthError::Invalid)
+        );
+        assert_eq!(
+            super::normalized_email(" User.Name@Example.COM "),
+            Ok("user.name@example.com".to_owned())
+        );
+    }
+
+    // Unit test case: pure security invariant verifying Debug output never leaks secret digests.
+    #[test]
+    fn core_secret_bearing_structs_redact_debug_output() {
+        let now = neotales_x_auth_core::Timestamp::UNIX_EPOCH;
+        let id = neotales_x_auth_core::Id::now_v7();
+        let sentinel_bytes = b"sentinel-digest-value-never-print".to_vec();
+        let session = neotales_x_auth_core::Session {
+            id,
+            user_id: id,
+            tenant_id: id,
+            token_digest: sentinel_bytes.clone(),
+            expires_at: now,
+        };
+        let session_dbg = format!("{session:?}");
+        assert!(session_dbg.contains("[redacted]"), "{session_dbg}");
+        assert!(!session_dbg.contains("115, 101, 110"), "{session_dbg}");
+
+        let one_time = neotales_x_auth_core::OneTime {
+            id,
+            user_id: id,
+            purpose: neotales_x_auth_core::Purpose::VerifyEmail,
+            token_digest: sentinel_bytes.clone(),
+            expires_at: now,
+        };
+        let one_time_dbg = format!("{one_time:?}");
+        assert!(one_time_dbg.contains("[redacted]"), "{one_time_dbg}");
+        assert!(!one_time_dbg.contains("115, 101, 110"), "{one_time_dbg}");
+
+        let api_key = neotales_x_auth_core::ApiKey {
+            id,
+            tenant_id: id,
+            owner: neotales_x_auth_core::ApiKeyOwner::User(id),
+            name: "ci-key".to_owned(),
+            prefix: "nav".to_owned(),
+            secret_digest: sentinel_bytes,
+            scopes: vec!["read".to_owned()],
+            expires_at: now,
+            last_used_at: None,
+        };
+        let api_key_dbg = format!("{api_key:?}");
+        assert!(api_key_dbg.contains("[redacted]"), "{api_key_dbg}");
+        assert!(!api_key_dbg.contains("115, 101, 110"), "{api_key_dbg}");
     }
 }
 
@@ -3067,7 +4062,12 @@ mod digest_tests {
             unimplemented!("a digest never reaches the store")
         }
 
-        async fn create_api_key(&self, _key: &ApiKey, _now: Timestamp) -> Result<(), AuthError> {
+        async fn create_api_key(
+            &self,
+            _key: &ApiKey,
+            _audit: Option<AuditEvent>,
+            _now: Timestamp,
+        ) -> Result<(), AuthError> {
             unimplemented!("a digest never reaches the store")
         }
 

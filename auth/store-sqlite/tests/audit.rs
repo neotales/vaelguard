@@ -118,7 +118,8 @@ async fn audit_off_writes_nothing() {
         .issue_proof(tenant, &user.email, Purpose::EmailOtp, now)
         .await
         .expect("email sign-in proof");
-    auth.sign_in_with_email_proof(proof.expose(), now)
+    let _ = auth
+        .sign_in_with_email_proof(proof.expose(), now)
         .await
         .expect("email sign-in");
     assert!(matches!(
@@ -279,6 +280,103 @@ async fn invitation_accepts_once_and_the_seed_is_roles_only() {
         events(&database.pool).await.is_empty(),
         "audit stays off by default"
     );
+    drop(database.store);
+    database.pool.close().await;
+    drop(database.file);
+}
+
+#[tokio::test]
+async fn audited_rbac_and_api_key_mutations_record_subject_kind_and_id() {
+    let database = database().await;
+    let now = Timestamp::from_unix_timestamp(1_800_000_000).expect("instant");
+    let tenant = tenant(&database.store, now).await;
+    let auth = Auth::new(&database.store, [24; 32], Policy::default()).auditing(true);
+    let user = auth
+        .sign_up(tenant, "subject-audit@example.test", &hashed(PASSWORD), now)
+        .await
+        .expect("register");
+    let membership = auth
+        .create_membership(tenant, user.id, MembershipStatus::Active, now)
+        .await
+        .expect("membership");
+    let role = auth.create_role(tenant, "auditor").await.expect("role");
+    let perm = auth
+        .create_permission(tenant, "audit.read")
+        .await
+        .expect("permission");
+    auth.assign_role_permission(tenant, role, perm, now)
+        .await
+        .expect("role perm");
+    let group = auth
+        .create_group(tenant, "auditors", now)
+        .await
+        .expect("group");
+    auth.assign_group_role(tenant, group, role, now)
+        .await
+        .expect("group role");
+    auth.add_group_member(tenant, group, membership.id)
+        .await
+        .expect("group member");
+    let keys = neotales_x_auth::ApiKeys::new(&database.store, [24; 32], None)
+        .expect("keys")
+        .auditing(true);
+    let key_secret = keys
+        .issue_named(&user, "audited-key", vec![], now + Duration::hours(1), now)
+        .await
+        .expect("issue key");
+    let key = keys.lookup(key_secret.expose(), now).await.expect("lookup");
+    let session = sign_in(&auth, tenant, &user.email, PASSWORD, now)
+        .await
+        .expect("sign in");
+    let session_record = auth
+        .resolve_session(session.token().expose(), now)
+        .await
+        .expect("session");
+    keys.revoke(&session_record, key.id, now)
+        .await
+        .expect("revoke key");
+
+    let rows: Vec<(String, Option<String>, Option<Vec<u8>>)> =
+        sqlx::query("SELECT action, subject_kind, subject_id FROM auth_audit ORDER BY rowid ASC")
+            .fetch_all(&database.pool)
+            .await
+            .expect("audit rows")
+            .into_iter()
+            .map(|row| {
+                (
+                    row.try_get("action").expect("action"),
+                    row.try_get("subject_kind").expect("subject_kind"),
+                    row.try_get("subject_id").expect("subject_id"),
+                )
+            })
+            .collect();
+
+    assert!(rows.iter().any(|(a, k, id)| {
+        a == "auth.role.created"
+            && k.as_deref() == Some("role")
+            && id.as_deref() == Some(role.as_bytes().as_slice())
+    }));
+    assert!(rows.iter().any(|(a, k, id)| {
+        a == "auth.permission.created"
+            && k.as_deref() == Some("permission")
+            && id.as_deref() == Some(perm.as_bytes().as_slice())
+    }));
+    assert!(rows.iter().any(|(a, k, id)| {
+        a == "auth.group.created"
+            && k.as_deref() == Some("group")
+            && id.as_deref() == Some(group.as_bytes().as_slice())
+    }));
+    assert!(rows.iter().any(|(a, k, id)| {
+        a == "auth.api_key.created"
+            && k.as_deref() == Some("api_key")
+            && id.as_deref() == Some(key.id.as_bytes().as_slice())
+    }));
+    assert!(rows.iter().any(|(a, k, id)| {
+        a == "auth.api_key.revoked"
+            && k.as_deref() == Some("api_key")
+            && id.as_deref() == Some(key.id.as_bytes().as_slice())
+    }));
+
     drop(database.store);
     database.pool.close().await;
     drop(database.file);

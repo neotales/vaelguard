@@ -49,12 +49,20 @@ pub(crate) async fn sign_in<S: AuthStore>(
         SignInOutcome::Failed
     };
     let result = auth.finish_sign_in(attempt, outcome, now).await?;
-    #[cfg(feature = "mfa")]
-    let result = match result {
+    Ok(unwrap_session(result))
+}
+
+#[cfg(feature = "mfa")]
+fn unwrap_session(result: neotales_x_auth::SignInCompletion) -> neotales_x_auth::IssuedSession {
+    match result {
         neotales_x_auth::SignInResult::Session(session) => session,
         neotales_x_auth::SignInResult::Pending(_) => panic!("unexpected MFA challenge"),
-    };
-    Ok(result)
+    }
+}
+
+#[cfg(not(feature = "mfa"))]
+fn unwrap_session(result: neotales_x_auth::SignInCompletion) -> neotales_x_auth::IssuedSession {
+    result
 }
 
 pub(crate) async fn conformance<S: AuthStore>(store: &S) {
@@ -73,6 +81,8 @@ pub(crate) async fn conformance<S: AuthStore>(store: &S) {
     seeded_roles(store, &auth, now).await;
     memberships(&auth, &user, other, role, other_role, now).await;
     groups(&auth, &user, other, now).await;
+    rbac_and_service_accounts(store, now).await;
+    suspended_membership_denial(store, now).await;
     let accepted = invitations(&auth, &user, role, other_role, now).await;
     reinvitation(&auth, &user, accepted, now).await;
     suspended_tenant(store, &auth, now).await;
@@ -172,7 +182,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
     );
 
     let recovery = auth.issue_recovery_code(user.id).await.expect("recovery");
-    assert!(!recovery.expose().is_empty());
+    assert_ne!(recovery.expose(), "");
     assert!(!format!("{recovery:?}").contains(recovery.expose()));
     let pending = pending_login(&auth, tenant, &user.email, now).await;
     auth.finish_mfa(
@@ -222,7 +232,7 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
         .enroll_totp(user.id, "enrolled-key", &key)
         .await
         .expect("enrollment");
-    assert!(!secret.expose().is_empty());
+    assert_ne!(secret.expose(), "");
     assert!(!format!("{secret:?}").contains(secret.expose()));
     // Decode the caller-visible value exactly as an application would before showing it to
     // an authenticator or computing a code.
@@ -1069,7 +1079,7 @@ async fn proofs<S: AuthStore>(
     assert_eq!(
         auth.reset_password(
             expired.expose(),
-            &hashed(b"replacement"),
+            &hashed(b"replacement123"),
             now + Duration::minutes(30)
         )
         .await,
@@ -1144,10 +1154,11 @@ async fn email_sign_in<S: AuthStore>(store: &S, user: &User, now: Timestamp) {
         .issue_proof(tenant, &user.email, Purpose::EmailOtp, now)
         .await
         .expect("email sign-in proof");
-    let issued = auth
-        .sign_in_with_email_proof(proof.expose(), now)
-        .await
-        .expect("email sign-in");
+    let issued = unwrap_session(
+        auth.sign_in_with_email_proof(proof.expose(), now)
+            .await
+            .expect("email sign-in"),
+    );
     let session = auth
         .resolve_session(issued.token().expose(), now)
         .await
@@ -1210,7 +1221,9 @@ async fn api_keys<S: AuthStore>(store: &S, user: &User, later: Timestamp) {
         .expect("old prefix still parses");
     assert_eq!(record.prefix, "custom");
     assert_eq!(record.scopes, vec!["application.scope"]);
-    assert_eq!(record.user_id, user.id);
+    assert_eq!(record.user_id(), Some(user.id));
+    assert_eq!(record.service_account_id(), None);
+    assert_eq!(record.name, "api-key");
     assert_ne!(record.secret_digest, token.expose().as_bytes());
     assert_eq!(
         record.last_used_at,
@@ -1341,6 +1354,8 @@ async fn audit<S: AuthStore>(store: &S, user: &User, later: Timestamp) {
         tenant_id: Some(user.tenant_id),
         actor_id: Some(user.id),
         action: "auth.session.issued".to_owned(),
+        subject_kind: None,
+        subject_id: None,
         outcome: "ok".to_owned(),
         fields: vec![],
     };
@@ -1397,6 +1412,8 @@ async fn reserve_audit<S: AuthStore>(store: &S, tenant: Id, now: Timestamp) -> I
         tenant_id: Some(tenant),
         actor_id: None,
         action: "conformance.atomic".to_owned(),
+        subject_kind: None,
+        subject_id: None,
         outcome: "ok".to_owned(),
         fields: vec![],
     };
@@ -1413,6 +1430,8 @@ fn collision(id: Id, tenant: Id, actor: Id, action: &str) -> AuditEvent {
         tenant_id: Some(tenant),
         actor_id: Some(actor),
         action: action.to_owned(),
+        subject_kind: None,
+        subject_id: None,
         outcome: "ok".to_owned(),
         fields: vec![],
     }
@@ -1602,7 +1621,8 @@ async fn atomic_api_key_revoke<S: AuthStore>(
     let key = neotales_x_auth_core::ApiKey {
         id: Id::now_v7(),
         tenant_id: tenant,
-        user_id: user.id,
+        owner: neotales_x_auth_core::ApiKeyOwner::User(user.id),
+        name: "atomic-key".to_owned(),
         prefix: "atomic".to_owned(),
         secret_digest: vec![0xA1; 33],
         scopes: vec![],
@@ -1610,7 +1630,7 @@ async fn atomic_api_key_revoke<S: AuthStore>(
         last_used_at: None,
     };
     store
-        .create_api_key(&key, now)
+        .create_api_key(&key, None, now)
         .await
         .expect("key without audit");
     assert_eq!(
@@ -1634,6 +1654,8 @@ async fn atomic_api_key_revoke<S: AuthStore>(
         tenant_id: Some(tenant),
         actor_id: Some(user.id),
         action: "auth.api_key.revoked".to_owned(),
+        subject_kind: Some("api_key".to_owned()),
+        subject_id: Some(key.id),
         outcome: "ok".to_owned(),
         fields: vec![],
     };
@@ -1720,7 +1742,7 @@ async fn atomic_membership_and_roles<S: AuthStore>(
     // links to `ATOMIC_ROLE` after the suite.
     let role = Id::now_v7();
     store
-        .create_role(role, tenant, ATOMIC_ROLE)
+        .create_role(role, tenant, ATOMIC_ROLE, None, now)
         .await
         .expect("role");
     assert_eq!(
@@ -1832,6 +1854,7 @@ async fn atomic_email_sign_in<S: AuthStore>(
                 session_id,
                 &session_digest,
                 expires_at,
+                None,
                 Some(collision(blocked, tenant, user.id, "auth.session.issued")),
                 now,
             )
@@ -1844,10 +1867,21 @@ async fn atomic_email_sign_in<S: AuthStore>(
         Err(AuthError::NotFound),
         "a failed audit insert leaves no session"
     );
-    let session = store
-        .complete_email_sign_in(&digest, session_id, &session_digest, expires_at, None, now)
+    let transition = store
+        .complete_email_sign_in(
+            &digest,
+            session_id,
+            &session_digest,
+            expires_at,
+            None,
+            None,
+            now,
+        )
         .await
         .expect("a failed audit insert leaves the proof unspent");
+    let neotales_x_auth_core::SignInTransition::Session(session) = transition else {
+        panic!("expected session without MFA");
+    };
     assert_eq!(session.id, session_id);
     assert_eq!(session.user_id, user.id);
     store
@@ -1936,6 +1970,7 @@ async fn atomic_invitations<S: AuthStore>(store: &S, tenant: Id, blocked: Id, no
 }
 
 /// Every optional default body reports `Unsupported`, never a storage failure.
+#[allow(clippy::too_many_lines)]
 async fn unsupported_defaults(now: Timestamp) {
     let store = RequiredOnly;
     let id = Id::now_v7();
@@ -1969,27 +2004,93 @@ async fn unsupported_defaults(now: Timestamp) {
         Err(AuthError::Unsupported)
     );
     assert_eq!(
-        store.create_permission(id, id, "name").await,
+        store.create_permission(id, id, "name", None, now).await,
         Err(AuthError::Unsupported)
     );
     assert_eq!(
-        store.create_role(id, id, "name").await,
+        store.create_role(id, id, "name", None, now).await,
         Err(AuthError::Unsupported)
     );
     assert_eq!(
-        store.create_group(id, id, "name", now).await,
+        store.assign_role_permission(id, id, id, None, now).await,
         Err(AuthError::Unsupported)
     );
     assert_eq!(
-        store.add_group_member(id, id, id).await,
+        store.create_group(id, id, "name", None, now).await,
         Err(AuthError::Unsupported)
     );
     assert_eq!(
-        store.remove_group_member(id, id, id).await,
+        store.add_group_member(id, id, id, None, now).await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.remove_group_member(id, id, id, None, now).await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.assign_group_role(id, id, id, None, now).await,
         Err(AuthError::Unsupported)
     );
     assert_eq!(
         store.assign_role(id, id, None, now).await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store
+            .create_service_account(
+                &neotales_x_auth_core::ServiceAccount {
+                    id,
+                    tenant_id: id,
+                    name: "svc".to_owned(),
+                    status: neotales_x_auth_core::ServiceAccountStatus::Active,
+                },
+                None,
+                now,
+            )
+            .await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.find_service_account(id, id).await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store
+            .set_service_account_status(
+                id,
+                id,
+                neotales_x_auth_core::ServiceAccountStatus::Disabled,
+                None,
+                now,
+            )
+            .await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store
+            .assign_service_account_role(id, id, id, None, now)
+            .await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.add_group_service_account(id, id, id, None, now).await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(store.user_roles(id, id).await, Err(AuthError::Unsupported));
+    assert_eq!(
+        store.user_permissions(id, id).await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.has_role(id, id, "admin").await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.has_permission(id, id, "vault:read").await,
+        Err(AuthError::Unsupported)
+    );
+    assert_eq!(
+        store.service_account_permissions(id, id).await,
         Err(AuthError::Unsupported)
     );
     assert_eq!(
@@ -2116,6 +2217,7 @@ impl AuthStore for RequiredOnly {
     async fn create_api_key(
         &self,
         _key: &neotales_x_auth_core::ApiKey,
+        _audit: Option<AuditEvent>,
         _now: Timestamp,
     ) -> Result<(), AuthError> {
         Err(AuthError::Unsupported)
@@ -2282,6 +2384,9 @@ async fn memberships<S: AuthStore>(
         Err(AuthError::Conflict),
         "a role from another tenant"
     );
+    auth.set_membership_status(membership.id, MembershipStatus::Active, now)
+        .await
+        .expect("restore active membership for downstream tests");
 }
 
 /// A group belongs to one tenant and holds memberships of that tenant. The caller
@@ -2373,6 +2478,318 @@ async fn groups<S: AuthStore>(auth: &Auth<'_, S>, user: &User, other: Id, now: T
     );
 }
 
+/// Group->role->permission resolution, service accounts, and service-account API keys.
+#[allow(clippy::too_many_lines)]
+async fn rbac_and_service_accounts<S: AuthStore>(store: &S, now: Timestamp) {
+    let auth = Auth::new(store, KEY, Policy::default());
+    let tenant = Id::now_v7();
+    let other_tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "rbac-primary", now)
+        .await
+        .expect("tenant");
+    store
+        .create_tenant(other_tenant, "rbac-other", now)
+        .await
+        .expect("other tenant");
+
+    let user = auth
+        .sign_up(tenant, "rbac-user@example.test", &hashed(PASSWORD), now)
+        .await
+        .expect("user");
+    let membership = auth
+        .create_membership(tenant, user.id, MembershipStatus::Active, now)
+        .await
+        .expect("membership");
+
+    let direct_role = auth
+        .create_role(tenant, "conformance.direct-reader")
+        .await
+        .expect("direct role");
+    let group_role = auth
+        .create_role(tenant, "conformance.group-writer")
+        .await
+        .expect("group role");
+    let foreign_role = auth
+        .create_role(other_tenant, "conformance.foreign-role")
+        .await
+        .expect("foreign role");
+    let perm_read = auth
+        .create_permission(tenant, "conformance.vault.secret.read")
+        .await
+        .expect("read perm");
+    let perm_write = auth
+        .create_permission(tenant, "conformance.vault.secret.write")
+        .await
+        .expect("write perm");
+    let foreign_perm = auth
+        .create_permission(other_tenant, "conformance.vault.foreign.admin")
+        .await
+        .expect("foreign perm");
+
+    auth.assign_role_permission(tenant, direct_role, perm_read, now)
+        .await
+        .expect("assign direct perm");
+    auth.assign_role_permission(tenant, group_role, perm_write, now)
+        .await
+        .expect("assign group perm");
+    assert_eq!(
+        auth.assign_role_permission(tenant, direct_role, foreign_perm, now)
+            .await,
+        Err(AuthError::Conflict),
+        "cross-tenant role-permission assignment is refused"
+    );
+    assert_eq!(
+        auth.assign_role_permission(tenant, foreign_role, perm_read, now)
+            .await,
+        Err(AuthError::Conflict)
+    );
+
+    auth.assign_role(membership.id, direct_role, now)
+        .await
+        .expect("assign direct role");
+    let group = auth
+        .create_group(tenant, "writers", now)
+        .await
+        .expect("group");
+    auth.assign_group_role(tenant, group, group_role, now)
+        .await
+        .expect("assign group role");
+    auth.add_group_member(tenant, group, membership.id)
+        .await
+        .expect("add member to group");
+
+    assert_eq!(
+        auth.user_roles(tenant, user.id).await.expect("roles"),
+        vec!["conformance.direct-reader", "conformance.group-writer"]
+    );
+    assert_eq!(
+        auth.user_permissions(tenant, user.id)
+            .await
+            .expect("permissions"),
+        vec![
+            "conformance.vault.secret.read",
+            "conformance.vault.secret.write"
+        ]
+    );
+    assert!(
+        auth.has_role(tenant, user.id, "conformance.group-writer")
+            .await
+            .unwrap()
+    );
+    assert!(!auth.has_role(tenant, user.id, "owner").await.unwrap());
+    assert!(
+        auth.has_permission(tenant, user.id, "conformance.vault.secret.write")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !auth
+            .has_permission(tenant, user.id, "conformance.vault.foreign.admin")
+            .await
+            .unwrap()
+    );
+
+    // Service account inherits roles both directly and via group membership.
+    let sa = auth
+        .create_service_account(tenant, "ci-runner", now)
+        .await
+        .expect("service account");
+    let fetched = store
+        .find_service_account(tenant, sa.id)
+        .await
+        .expect("find service account");
+    assert_eq!(fetched.name, "ci-runner");
+    assert_eq!(
+        fetched.status,
+        neotales_x_auth_core::ServiceAccountStatus::Active
+    );
+    auth.assign_service_account_role(tenant, sa.id, direct_role, now)
+        .await
+        .expect("direct sa role");
+    auth.add_group_service_account(tenant, group, sa.id, now)
+        .await
+        .expect("group sa");
+    assert_eq!(
+        auth.service_account_permissions(tenant, sa.id)
+            .await
+            .expect("sa perms"),
+        vec![
+            "conformance.vault.secret.read",
+            "conformance.vault.secret.write"
+        ]
+    );
+
+    let keys = ApiKeys::new(store, KEY, Some("svc")).expect("svc prefix");
+    let sa_token = keys
+        .issue_service_account(
+            &sa,
+            Some(user.id),
+            "deploy-token",
+            vec!["vault:read".to_owned()],
+            now + Duration::hours(1),
+            now,
+        )
+        .await
+        .expect("issue sa key");
+    let sa_key = keys
+        .lookup(sa_token.expose(), now)
+        .await
+        .expect("lookup sa key");
+    assert_eq!(sa_key.service_account_id(), Some(sa.id));
+    assert_eq!(sa_key.user_id(), None);
+    assert_eq!(sa_key.name, "deploy-token");
+
+    // Validation bounds on API key names and scopes.
+    assert_eq!(
+        keys.issue_named(&user, "  ", vec![], now + Duration::hours(1), now)
+            .await
+            .unwrap_err(),
+        AuthError::Invalid
+    );
+    assert_eq!(
+        keys.issue_named(
+            &user,
+            "good-name",
+            vec!["bad scope".to_owned()],
+            now + Duration::hours(1),
+            now
+        )
+        .await
+        .unwrap_err(),
+        AuthError::Invalid
+    );
+
+    // Disabling the service account immediately invalidates its key and effective permissions.
+    auth.set_service_account_status(
+        tenant,
+        sa.id,
+        neotales_x_auth_core::ServiceAccountStatus::Disabled,
+        now,
+    )
+    .await
+    .expect("disable sa");
+    assert_eq!(
+        keys.lookup(sa_token.expose(), now).await,
+        Err(AuthError::Unauthorized)
+    );
+    assert_eq!(
+        auth.service_account_permissions(tenant, sa.id)
+            .await
+            .expect("disabled sa perms"),
+        Vec::<String>::new()
+    );
+
+    // Re-enabling lets revocation proceed cleanly.
+    auth.set_service_account_status(
+        tenant,
+        sa.id,
+        neotales_x_auth_core::ServiceAccountStatus::Active,
+        now,
+    )
+    .await
+    .expect("enable sa");
+    keys.revoke_service_account(tenant, sa.id, sa_key.id, Some(user.id), now)
+        .await
+        .expect("revoke sa key");
+    assert_eq!(
+        keys.lookup(sa_token.expose(), now).await,
+        Err(AuthError::Unauthorized)
+    );
+}
+
+/// Suspended tenant memberships deny sessions, logins, email proofs, API keys, and
+/// active-membership helpers immediately.
+async fn suspended_membership_denial<S: AuthStore>(store: &S, now: Timestamp) {
+    let auth = Auth::new(store, KEY, Policy::default());
+    let tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "suspended-member-tenant", now)
+        .await
+        .expect("tenant");
+    let user = auth
+        .sign_up(tenant, "suspended@example.test", &hashed(PASSWORD), now)
+        .await
+        .expect("user");
+    let no_member = auth
+        .sign_up(tenant, "no-member@example.test", &hashed(PASSWORD), now)
+        .await
+        .expect("user without membership");
+
+    let no_member_session = sign_in(&auth, tenant, &no_member.email, PASSWORD, now)
+        .await
+        .expect("no-member sign in");
+    assert_eq!(
+        auth.resolve_active_member_session(no_member_session.token().expose(), now)
+            .await,
+        Err(AuthError::Unauthorized),
+        "resolve_active_member_session requires an active membership row"
+    );
+
+    let membership = auth
+        .create_membership(tenant, user.id, MembershipStatus::Active, now)
+        .await
+        .expect("active membership");
+    let issued = sign_in(&auth, tenant, &user.email, PASSWORD, now)
+        .await
+        .expect("active member signs in");
+    auth.resolve_active_member_session(issued.token().expose(), now)
+        .await
+        .expect("active member resolves");
+    let keys = ApiKeys::new(store, KEY, None).expect("keys");
+    let api_key = keys
+        .issue_named(
+            &user,
+            "user-key",
+            vec!["read".to_owned()],
+            now + Duration::hours(1),
+            now,
+        )
+        .await
+        .expect("user key");
+    let email_proof = auth
+        .issue_proof(tenant, &user.email, Purpose::EmailOtp, now)
+        .await
+        .expect("email proof");
+
+    auth.set_membership_status(membership.id, MembershipStatus::Suspended, now)
+        .await
+        .expect("suspend membership");
+
+    assert_eq!(
+        auth.resolve_session(issued.token().expose(), now).await,
+        Err(AuthError::Unauthorized),
+        "suspended membership denies existing session"
+    );
+    assert_eq!(
+        auth.resolve_active_member_session(issued.token().expose(), now)
+            .await,
+        Err(AuthError::Unauthorized)
+    );
+    assert!(matches!(
+        sign_in(&auth, tenant, &user.email, PASSWORD, now).await,
+        Err(AuthError::Unauthorized)
+    ));
+    assert_eq!(
+        keys.lookup(api_key.expose(), now).await,
+        Err(AuthError::Unauthorized),
+        "suspended membership denies user API key"
+    );
+    assert!(matches!(
+        auth.sign_in_with_email_proof(email_proof.expose(), now)
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
+    assert_eq!(
+        auth.user_roles(tenant, user.id).await.expect("roles"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        auth.user_permissions(tenant, user.id).await.expect("perms"),
+        Vec::<String>::new()
+    );
+}
+
 /// An invitation is issued once, spent once, and leaves an active membership for the
 /// account that holds its email.
 async fn invitations<S: AuthStore>(
@@ -2451,8 +2868,8 @@ async fn invitations<S: AuthStore>(
     accepted
 }
 
-/// A second invitation activates a suspended membership instead of adding a row, and
-/// an expired one is refused.
+/// A second invitation never reactivates a suspended membership, and an expired one is
+/// refused. Also verify active-membership enforcement on `require_active_membership`.
 async fn reinvitation<S: AuthStore>(
     auth: &Auth<'_, S>,
     user: &User,
@@ -2473,12 +2890,23 @@ async fn reinvitation<S: AuthStore>(
     auth.set_membership_status(accepted.id, MembershipStatus::Suspended, now)
         .await
         .expect("suspend the invitee");
-    let reactivated = auth
-        .accept_invitation(second.expose(), now)
-        .await
-        .expect("acceptance activates an existing membership");
-    assert_eq!(reactivated.id, accepted.id, "no second membership");
-    assert_eq!(reactivated.status, MembershipStatus::Active);
+    assert_eq!(
+        auth.accept_invitation(second.expose(), now).await,
+        Err(AuthError::Unauthorized),
+        "accept_invitation must never reactivate a suspended membership"
+    );
+    assert_eq!(
+        auth.membership(tenant, accepted.user_id)
+            .await
+            .expect("suspended membership persists")
+            .status,
+        MembershipStatus::Suspended
+    );
+    assert_eq!(
+        auth.require_active_membership(tenant, accepted.user_id)
+            .await,
+        Err(AuthError::Unauthorized)
+    );
 
     let expired = auth
         .issue_invitation(
@@ -2669,8 +3097,8 @@ pub(crate) async fn social<S: AuthStore>(store: &S, now: Timestamp) -> Vec<u8> {
         .await
         .expect("state");
     let raw_state = state.expose().as_bytes().to_vec();
-    let first = auth
-        .complete_social_sign_in(
+    let first = unwrap_session(
+        auth.complete_social_sign_in(
             tenant,
             SocialProvider::GitHub.as_str(),
             "subject-1",
@@ -2680,7 +3108,8 @@ pub(crate) async fn social<S: AuthStore>(store: &S, now: Timestamp) -> Vec<u8> {
             now,
         )
         .await
-        .expect("first social session");
+        .expect("first social session"),
+    );
     let first_session = auth
         .resolve_session(first.token().expose(), now)
         .await
@@ -2697,8 +3126,8 @@ pub(crate) async fn social<S: AuthStore>(store: &S, now: Timestamp) -> Vec<u8> {
         )
         .await
         .expect("second state");
-    let second = auth
-        .complete_social_sign_in(
+    let second = unwrap_session(
+        auth.complete_social_sign_in(
             tenant,
             SocialProvider::GitHub.as_str(),
             "subject-1",
@@ -2708,7 +3137,8 @@ pub(crate) async fn social<S: AuthStore>(store: &S, now: Timestamp) -> Vec<u8> {
             now,
         )
         .await
-        .expect("second social session");
+        .expect("second social session"),
+    );
     let second_session = auth
         .resolve_session(second.token().expose(), now)
         .await
@@ -2807,6 +3237,7 @@ pub(crate) async fn social<S: AuthStore>(store: &S, now: Timestamp) -> Vec<u8> {
                 session_id,
                 &session_digest,
                 now + Duration::hours(1),
+                None,
                 Some(event),
                 now,
             )
@@ -2843,18 +3274,20 @@ pub(crate) async fn social<S: AuthStore>(store: &S, now: Timestamp) -> Vec<u8> {
         )
         .await
         .expect("quiet state");
-    let quiet_issued = quiet
-        .complete_social_sign_in(
-            quiet_tenant,
-            SocialProvider::Google.as_str(),
-            "quiet-subject",
-            "social-quiet@example.test",
-            true,
-            quiet_state.expose(),
-            now,
-        )
-        .await
-        .expect("quiet session");
+    let quiet_issued = unwrap_session(
+        quiet
+            .complete_social_sign_in(
+                quiet_tenant,
+                SocialProvider::Google.as_str(),
+                "quiet-subject",
+                "social-quiet@example.test",
+                true,
+                quiet_state.expose(),
+                now,
+            )
+            .await
+            .expect("quiet session"),
+    );
     quiet
         .resolve_session(quiet_issued.token().expose(), now)
         .await

@@ -779,9 +779,7 @@ async fn fresh_cookie_is_not_rewritten_and_revoke_invalidates_cached_session() {
 async fn zero_cache_duration_reads_the_store_each_time() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
-    let app = router(&database, tenant, false)
-        .session_cache_duration(std::time::Duration::ZERO)
-        .into_router();
+    let app = router(&database, tenant, false).into_router();
     let csrf = csrf(&app).await;
     register(&app, "no-cache@example.test", &csrf).await;
     let token = sign_in(&app, "no-cache@example.test", &csrf).await;
@@ -1655,7 +1653,7 @@ async fn email_sign_in_issues_a_session_once_and_keeps_the_token_out_of_the_body
     .await;
     assert_eq!(status, StatusCode::OK);
     let session_token = set_cookie(&headers, "neotales.session").expect("session cookie");
-    assert!(!session_token.is_empty());
+    assert_ne!(session_token, "");
     let body: Value = serde_json::from_slice(&bytes).expect("json");
     assert_eq!(
         body.get("user_id").and_then(Value::as_str),

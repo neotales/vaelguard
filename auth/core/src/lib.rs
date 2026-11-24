@@ -97,7 +97,7 @@ pub struct User {
 }
 
 /// Session snapshot. Stores must exclude revoked and expired sessions on lookup.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     /// `UUIDv7` identifier.
     pub id: Id,
@@ -109,6 +109,18 @@ pub struct Session {
     pub token_digest: Vec<u8>,
     /// Exclusive expiry instant.
     pub expires_at: Timestamp,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("token_digest", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// One-time purpose; digests are domain-separated by purpose.
@@ -214,7 +226,7 @@ impl OidcProvider {
 }
 
 /// Single-use proof stored only as a digest.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OneTime {
     /// `UUIDv7` identifier.
     pub id: Id,
@@ -228,15 +240,89 @@ pub struct OneTime {
     pub expires_at: Timestamp,
 }
 
-/// User-owned API key, independent of browser sessions.
+impl std::fmt::Debug for OneTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OneTime")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("purpose", &self.purpose)
+            .field("token_digest", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Service account state. Only [`ServiceAccountStatus::Active`] carries authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAccountStatus {
+    /// Active service account able to authenticate and hold permissions.
+    Active,
+    /// Disabled service account; API keys and permission checks are denied.
+    Disabled,
+}
+
+impl ServiceAccountStatus {
+    /// Stable database label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Parse a stored label.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Store`] for a label outside the closed set.
+    pub fn parse(value: &str) -> Result<Self, AuthError> {
+        match value {
+            "active" => Ok(Self::Active),
+            "disabled" => Ok(Self::Disabled),
+            _ => Err(AuthError::Store),
+        }
+    }
+
+    /// Whether this status carries authority.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// Non-human service account scoped to a single tenant.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceAccount {
+    /// `UUIDv7` identifier.
+    pub id: Id,
+    /// Owning tenant.
+    pub tenant_id: Id,
+    /// Unique non-empty name within the tenant.
+    pub name: String,
+    /// Current account status.
+    pub status: ServiceAccountStatus,
+}
+
+/// Principal owning an [`ApiKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyOwner {
+    /// Human user account (`auth_user`).
+    User(Id),
+    /// Non-human service account (`auth_service_account`).
+    ServiceAccount(Id),
+}
+
+/// User- or service-account-owned API key, independent of browser sessions.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey {
     /// `UUIDv7` identifier.
     pub id: Id,
     /// Owning tenant.
     pub tenant_id: Id,
-    /// Owning user.
-    pub user_id: Id,
+    /// Principal owning this key.
+    pub owner: ApiKeyOwner,
+    /// Non-secret descriptive name persisted in `auth_api_key.name`.
+    pub name: String,
     /// Non-secret label selected at issuance, retained across configuration changes.
     pub prefix: String,
     /// Versioned keyed digest of the complete presented key.
@@ -248,6 +334,56 @@ pub struct ApiKey {
     /// When a successful lookup last presented this key, or `None` when it never has.
     /// A refused lookup does not move it.
     pub last_used_at: Option<Timestamp>,
+}
+
+impl ApiKey {
+    /// Owning user identifier when this key belongs to a user account.
+    #[must_use]
+    pub const fn user_id(&self) -> Option<Id> {
+        match self.owner {
+            ApiKeyOwner::User(id) => Some(id),
+            ApiKeyOwner::ServiceAccount(_) => None,
+        }
+    }
+
+    /// Owning service-account identifier when this key belongs to a service account.
+    #[must_use]
+    pub const fn service_account_id(&self) -> Option<Id> {
+        match self.owner {
+            ApiKeyOwner::User(_) => None,
+            ApiKeyOwner::ServiceAccount(id) => Some(id),
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKey")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("owner", &self.owner)
+            .field("name", &self.name)
+            .field("prefix", &self.prefix)
+            .field("secret_digest", &"[redacted]")
+            .field("scopes", &self.scopes)
+            .field("expires_at", &self.expires_at)
+            .field("last_used_at", &self.last_used_at)
+            .finish()
+    }
+}
+
+/// Outcome of a passwordless sign-in transition (email proof or social login).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInTransition {
+    /// No confirmed MFA factor exists; a session was issued.
+    Session(Session),
+    /// A confirmed MFA factor exists; a pending MFA challenge was created instead of a session.
+    MfaPending {
+        /// Resolved user identifier.
+        user_id: Id,
+        /// Resolved tenant identifier.
+        tenant_id: Id,
+    },
 }
 
 /// Membership state. Only [`MembershipStatus::Active`] is authority.
@@ -349,6 +485,10 @@ pub struct AuditEvent {
     pub actor_id: Option<Id>,
     /// Stable application action name.
     pub action: String,
+    /// Optional subject entity domain (`user`, `session`, `api_key`, `role`, `group`, etc.).
+    pub subject_kind: Option<String>,
+    /// Optional subject entity identifier.
+    pub subject_id: Option<Id>,
     /// `ok`, `denied`, or `error`.
     pub outcome: String,
     /// Optional `ip` (64 bytes) and `user_agent` (512 bytes), each at most once.
@@ -365,6 +505,13 @@ impl AuditEvent {
         if self.action.is_empty()
             || self.action.len() > 128
             || !matches!(self.outcome.as_str(), "ok" | "denied" | "error")
+        {
+            return Err(AuthError::Conflict);
+        }
+        if let Some(kind) = &self.subject_kind
+            && (kind.is_empty()
+                || kind.len() > 64
+                || kind.chars().any(|c| c.is_control() || c.is_whitespace()))
         {
             return Err(AuthError::Conflict);
         }
@@ -397,7 +544,7 @@ impl AuditEvent {
 /// them keeps compiling and an adapter that supports them overrides the defaults.
 #[async_trait::async_trait]
 pub trait AuthStore: Send + Sync {
-    /// Insert an unconfirmed factor; never replace an existing factor.
+    /// Insert or replace an unconfirmed factor; never replace a confirmed factor.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn save_mfa(&self, user: Id, secret_crypt: &[u8], key_id: &str) -> Result<(), AuthError> {
@@ -442,19 +589,39 @@ pub trait AuthStore: Send + Sync {
     }
     /// Store a short-lived pending-login digest mapped to its session identity.
     ///
+    /// `expected_hash` is `Some` for password sign-in (so a password change invalidates
+    /// the challenge) and `None` for passwordless (email-OTP / social) challenges.
+    ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn create_mfa_pending(
         &self,
         digest: &[u8],
         user: Id,
         tenant: Id,
-        expected_hash: &str,
+        expected_hash: Option<&str>,
         expires: Timestamp,
+        now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (digest, user, tenant, expected_hash, expires);
+        let _ = (digest, user, tenant, expected_hash, expires, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Increment the failed MFA verification counter on an active challenge, consuming/locking it
+    /// once `limit` attempts are reached.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn record_mfa_failure(
+        &self,
+        digest: &[u8],
+        limit: i32,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (digest, limit, now);
         Err(AuthError::Unsupported)
     }
     /// Consume a pending digest and atomically insert its session. Invalid/expired tokens are unauthorized.
+    ///
+    /// When `totp_step` is `Some`, atomically verifies `last_used_totp_step < totp_step` and updates it.
+    /// When `audit` is `Some`, its row commits in the same transaction.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn complete_mfa_login(
@@ -462,14 +629,21 @@ pub trait AuthStore: Send + Sync {
         digest: &[u8],
         session: &Session,
         recovery_digest: Option<&[u8]>,
+        totp_step: Option<i64>,
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (digest, session, recovery_digest, now);
+        let _ = (digest, session, recovery_digest, totp_step, audit, now);
         Err(AuthError::Unsupported)
     }
-    /// Resolve the user associated with an unexpired MFA challenge without consuming it.
-    async fn mfa_pending_user(&self, digest: &[u8], now: Timestamp) -> Result<Id, AuthError> {
-        let _ = (digest, now);
+    /// Resolve the user associated with an unexpired, unlocked MFA challenge without consuming it.
+    async fn mfa_pending_user(
+        &self,
+        digest: &[u8],
+        max_attempts: i32,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
+        let _ = (digest, max_attempts, now);
         Err(AuthError::Unsupported)
     }
     /// Store a passkey ceremony. `challenge` is the raw challenge bytes. `ceremony` is the
@@ -766,16 +940,16 @@ pub trait AuthStore: Send + Sync {
         now: Timestamp,
     ) -> Result<Id, AuthError>;
 
-    /// Consume an [`Purpose::EmailOtp`] proof and insert the session it signs in, in
-    /// one transaction.
+    /// Consume an [`Purpose::EmailOtp`] proof and either issue a session or, if the user has
+    /// MFA enabled, create a pending MFA challenge in one transaction.
     ///
     /// The store resolves the account from the proof, so neither its identifier nor
     /// its tenant is known to the caller before the spend. `session_id`,
-    /// `session_digest`, and `expires_at` describe the session to insert; the
-    /// returned [`Session`] carries the resolved account and tenant. A second spend of
-    /// the same proof is `Unauthorized`.
+    /// `session_digest`, and `expires_at` describe the session to insert when no MFA factor
+    /// is enabled; `mfa_challenge` provides `(challenge_digest, challenge_expires_at)` when
+    /// MFA is enabled. A second spend of the same proof is `Unauthorized`.
     ///
-    /// When `audit` is `Some`, its row commits with the consumption and the session
+    /// When `audit` is `Some`, its row commits with the consumption and the session/challenge
     /// insert. The store fills `tenant_id` and `actor_id` from the resolved account
     /// when the event leaves them `None`, and a failed insert leaves neither the
     /// consumed proof nor the session behind.
@@ -784,16 +958,26 @@ pub trait AuthStore: Send + Sync {
     /// operation keeps compiling.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_email_sign_in(
         &self,
         digest: &[u8],
         session_id: Id,
         session_digest: &[u8],
         expires_at: Timestamp,
+        mfa_challenge: Option<(&[u8], Timestamp)>,
         audit: Option<AuditEvent>,
         now: Timestamp,
-    ) -> Result<Session, AuthError> {
-        let _ = (digest, session_id, session_digest, expires_at, audit, now);
+    ) -> Result<SignInTransition, AuthError> {
+        let _ = (
+            digest,
+            session_id,
+            session_digest,
+            expires_at,
+            mfa_challenge,
+            audit,
+            now,
+        );
         Err(AuthError::Unsupported)
     }
 
@@ -842,8 +1026,8 @@ pub trait AuthStore: Send + Sync {
         Err(AuthError::Unsupported)
     }
 
-    /// Spend a social sign-in state and issue the session it signs in, in one
-    /// transaction.
+    /// Spend a social sign-in state and issue the session (or MFA challenge when MFA is
+    /// enabled) in one transaction.
     ///
     /// The state is spent only when `state_digest`, `tenant`, and `provider` all match
     /// an unexpired, unconsumed row, so a mismatch, a replay, or a state minted for
@@ -880,9 +1064,10 @@ pub trait AuthStore: Send + Sync {
         session_id: Id,
         session_digest: &[u8],
         expires_at: Timestamp,
+        mfa_challenge: Option<(&[u8], Timestamp)>,
         audit: Option<AuditEvent>,
         now: Timestamp,
-    ) -> Result<Session, AuthError> {
+    ) -> Result<SignInTransition, AuthError> {
         let _ = (
             state_digest,
             tenant,
@@ -893,16 +1078,23 @@ pub trait AuthStore: Send + Sync {
             session_id,
             session_digest,
             expires_at,
+            mfa_challenge,
             audit,
             now,
         );
         Err(AuthError::Unsupported)
     }
 
-    /// Insert a user-owned key; prefix is persisted, not inferred from configuration.
+    /// Insert a user- or service-account-owned key; prefix and name are persisted.
+    /// When `audit` is `Some`, its row commits in the same transaction.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
-    async fn create_api_key(&self, key: &ApiKey, now: Timestamp) -> Result<(), AuthError>;
+    async fn create_api_key(
+        &self,
+        key: &ApiKey,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError>;
     /// Lookup active key by digest and its stored prefix, independent of sessions.
     ///
     /// The returned value carries the stored `last_used_at`; this read does not move it.
@@ -932,6 +1124,20 @@ pub trait AuthStore: Send + Sync {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let _ = (user, key, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Revoke one live service-account key by identifier within `tenant`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn revoke_service_account_api_key(
+        &self,
+        tenant: Id,
+        service_account: Id,
+        key: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (tenant, service_account, key, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Record that `key` authenticated a request at `now`, writing `last_used_at`.
@@ -1003,8 +1209,15 @@ pub trait AuthStore: Send + Sync {
     /// Store a permission under a caller-supplied name. No name is decided here.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
-    async fn create_permission(&self, id: Id, tenant: Id, name: &str) -> Result<(), AuthError> {
-        let _ = (id, tenant, name);
+    async fn create_permission(
+        &self,
+        id: Id,
+        tenant: Id,
+        name: &str,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (id, tenant, name, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Store a role under a caller-supplied name. [`SEEDED_ROLES`] arrived with the
@@ -1012,15 +1225,35 @@ pub trait AuthStore: Send + Sync {
     /// caller's.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
-    async fn create_role(&self, id: Id, tenant: Id, name: &str) -> Result<(), AuthError> {
-        let _ = (id, tenant, name);
+    async fn create_role(
+        &self,
+        id: Id,
+        tenant: Id,
+        name: &str,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (id, tenant, name, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Attach a permission to a role within `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn assign_role_permission(
+        &self,
+        tenant: Id,
+        role: Id,
+        permission: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (tenant, role, permission, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Store a group under a caller-supplied name in one tenant.
     ///
     /// A group belongs to one tenant and holds memberships of that same tenant. No
-    /// name is decided here, and this call writes no audit event. The default body
-    /// reports `Unsupported`.
+    /// name is decided here. The default body reports `Unsupported`.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn create_group(
@@ -1028,9 +1261,10 @@ pub trait AuthStore: Send + Sync {
         id: Id,
         tenant: Id,
         name: &str,
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (id, tenant, name, now);
+        let _ = (id, tenant, name, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Add a membership to a group in `tenant`.
@@ -1047,8 +1281,10 @@ pub trait AuthStore: Send + Sync {
         tenant: Id,
         group: Id,
         membership: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (tenant, group, membership);
+        let _ = (tenant, group, membership, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Remove a membership from a group in `tenant`.
@@ -1063,8 +1299,120 @@ pub trait AuthStore: Send + Sync {
         tenant: Id,
         group: Id,
         membership: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (tenant, group, membership);
+        let _ = (tenant, group, membership, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Attach a role to a group in `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn assign_group_role(
+        &self,
+        tenant: Id,
+        group: Id,
+        role: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (tenant, group, role, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Create a service account scoped to a tenant.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn create_service_account(
+        &self,
+        service_account: &ServiceAccount,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (service_account, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Load a service account in `tenant`.
+    async fn find_service_account(&self, tenant: Id, id: Id) -> Result<ServiceAccount, AuthError> {
+        let _ = (tenant, id);
+        Err(AuthError::Unsupported)
+    }
+    /// Replace a service account status in `tenant`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn set_service_account_status(
+        &self,
+        tenant: Id,
+        service_account: Id,
+        status: ServiceAccountStatus,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<ServiceAccount, AuthError> {
+        let _ = (tenant, service_account, status, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Attach a role to a service account in `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn assign_service_account_role(
+        &self,
+        tenant: Id,
+        service_account: Id,
+        role: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (tenant, service_account, role, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Add a service account to a group in `tenant`. Repeating the same assignment succeeds.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn add_group_service_account(
+        &self,
+        tenant: Id,
+        group: Id,
+        service_account: Id,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (tenant, group, service_account, audit, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Resolve effective role names held by `user` in `tenant` (direct + group-inherited)
+    /// when the tenant, user, and membership are active.
+    async fn user_roles(&self, tenant: Id, user: Id) -> Result<Vec<String>, AuthError> {
+        let _ = (tenant, user);
+        Err(AuthError::Unsupported)
+    }
+    /// Resolve effective permission names held by `user` in `tenant` (direct + group-inherited)
+    /// when the tenant, user, and membership are active.
+    async fn user_permissions(&self, tenant: Id, user: Id) -> Result<Vec<String>, AuthError> {
+        let _ = (tenant, user);
+        Err(AuthError::Unsupported)
+    }
+    /// Check whether `user` holds effective `role` in `tenant` with an active membership.
+    async fn has_role(&self, tenant: Id, user: Id, role: &str) -> Result<bool, AuthError> {
+        let _ = (tenant, user, role);
+        Err(AuthError::Unsupported)
+    }
+    /// Check whether `user` holds effective `permission` in `tenant` with an active membership.
+    async fn has_permission(
+        &self,
+        tenant: Id,
+        user: Id,
+        permission: &str,
+    ) -> Result<bool, AuthError> {
+        let _ = (tenant, user, permission);
+        Err(AuthError::Unsupported)
+    }
+    /// Resolve effective permission names held by an active `service_account` in `tenant`
+    /// (direct + group-inherited).
+    async fn service_account_permissions(
+        &self,
+        tenant: Id,
+        service_account: Id,
+    ) -> Result<Vec<String>, AuthError> {
+        let _ = (tenant, service_account);
         Err(AuthError::Unsupported)
     }
     /// Attach a role to a membership and return the membership. A role from another
@@ -1101,10 +1449,11 @@ pub trait AuthStore: Send + Sync {
     /// user with that email in that tenant, carrying the invitation's roles.
     ///
     /// `id` names the membership when one has to be created; it is ignored when the
-    /// user already has a membership in that tenant, which is activated instead. When
-    /// `audit` is `Some`, its row commits in the same transaction and the store fills
-    /// `tenant_id` and `actor_id` from the membership it resolved when the event leaves
-    /// them `None`.
+    /// user already has an invited or active membership in that tenant (an invited
+    /// membership is activated). A `Suspended` membership is NEVER reactivated and
+    /// fails with [`AuthError::Unauthorized`]. When `audit` is `Some`, its row commits
+    /// in the same transaction and the store fills `tenant_id` and `actor_id` from the
+    /// membership it resolved when the event leaves them `None`.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn accept_invitation(
