@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use neotales_x_auth_core::{AuthError, AuthStore, OidcProvider, SocialProvider, Timestamp};
 use serde_json::Value;
+use url::Url;
 
 use crate::social::{
     SocialConfig, base64url_decode, extract_oauth_callback_params, hmac_sha256,
@@ -23,6 +24,8 @@ pub struct OidcConfig {
     provider: OidcProvider,
     issuer: String,
     inner: SocialConfig,
+    allow_insecure_http: bool,
+    trust_direct_tls_id_token: bool,
 }
 
 impl OidcConfig {
@@ -66,6 +69,8 @@ impl OidcConfig {
             provider,
             issuer,
             inner,
+            allow_insecure_http: false,
+            trust_direct_tls_id_token: false,
         }
     }
 
@@ -87,10 +92,61 @@ impl OidcConfig {
         self.inner = self.inner.user_info_url(url);
         self
     }
+    /// Allow `http://` loopback endpoints (`127.0.0.1`, `localhost`, `[::1]`) for tests.
+    ///
+    /// Production deployments must leave this disabled (`false`) so issuer, authorization,
+    /// token, and user-info URLs require `https://`.
+    #[must_use]
+    pub fn allow_insecure_http_for_tests(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
+    /// Trust asymmetric `id_token` algorithms (`RS256`, `RS384`, `RS512`, `ES256`,
+    /// `ES384`, `PS256`, `EdDSA`) when received directly from the token endpoint over TLS.
+    ///
+    /// By default (`false`), asymmetric `id_token` signatures fail closed (`401`) because
+    /// this crate does not fetch or verify JWKS keys; only `HS256` (using `client_secret`)
+    /// is verified cryptographically. Setting `true` opts into direct-TLS token-endpoint
+    /// trust per `OpenID` Connect Core 1.0 §3.1.3.7 (step 6).
+    #[must_use]
+    pub fn trust_direct_tls_id_token(mut self, trust: bool) -> Self {
+        self.trust_direct_tls_id_token = trust;
+        self
+    }
     /// The configured provider.
     #[must_use]
     pub fn provider(&self) -> OidcProvider {
         self.provider
+    }
+
+    fn validate_urls(&self) -> Result<(), AuthError> {
+        for raw in [
+            self.issuer.as_str(),
+            self.inner.authorization_url_str(),
+            self.inner.token_url_str(),
+            self.inner.user_info_url_str(),
+        ] {
+            if !is_allowed_oidc_url(raw, self.allow_insecure_http) {
+                return Err(AuthError::Invalid);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_allowed_oidc_url(raw: &str, allow_insecure_http: bool) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => !host.is_empty(),
+        "http" if allow_insecure_http => {
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+        }
+        _ => false,
     }
 }
 
@@ -99,6 +155,7 @@ fn validate_id_token_header_and_sig(
     payload_b64: &str,
     sig_b64: &str,
     client_secret: &str,
+    trust_direct_tls_id_token: bool,
 ) -> Result<(), AuthError> {
     let header_bytes = base64url_decode(header_b64).map_err(|()| AuthError::Unauthorized)?;
     let header: Value =
@@ -107,12 +164,7 @@ fn validate_id_token_header_and_sig(
         .get("alg")
         .and_then(Value::as_str)
         .ok_or(AuthError::Unauthorized)?;
-    if alg.eq_ignore_ascii_case("none")
-        || !matches!(
-            alg,
-            "HS256" | "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "PS256" | "EdDSA"
-        )
-    {
+    if alg.eq_ignore_ascii_case("none") {
         return Err(AuthError::Unauthorized);
     }
 
@@ -126,10 +178,19 @@ fn validate_id_token_header_and_sig(
         if !constant_time_eq(&expected_mac, &sig_bytes) {
             return Err(AuthError::Unauthorized);
         }
+        return Ok(());
     }
-    Ok(())
+    if matches!(
+        alg,
+        "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "PS256" | "EdDSA"
+    ) && trust_direct_tls_id_token
+    {
+        return Ok(());
+    }
+    Err(AuthError::Unauthorized)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_id_token(
     id_token: &str,
     expected_issuer: &str,
@@ -137,6 +198,7 @@ fn validate_id_token(
     client_secret: &str,
     expected_nonce: &str,
     expected_subject: &str,
+    trust_direct_tls_id_token: bool,
     now: Timestamp,
 ) -> Result<(), AuthError> {
     let mut parts = id_token.split('.');
@@ -157,7 +219,13 @@ fn validate_id_token(
         return Err(AuthError::Unauthorized);
     }
 
-    validate_id_token_header_and_sig(header_b64, payload_b64, sig_b64, client_secret)?;
+    validate_id_token_header_and_sig(
+        header_b64,
+        payload_b64,
+        sig_b64,
+        client_secret,
+        trust_direct_tls_id_token,
+    )?;
 
     let payload_bytes = base64url_decode(payload_b64).map_err(|()| AuthError::Unauthorized)?;
     let claims: Value =
@@ -247,15 +315,18 @@ pub(crate) async fn oidc_start<S: AuthStore + 'static>(
             "OIDC sign-in is not configured",
         );
     };
+    if let Err(error) = config.validate_urls() {
+        return auth_error(error);
+    }
     start_oauth_redirect(&state, &config.inner, provider.as_str(), true).await
 }
 
-/// Spend the state, exchange the code, validate `id_token` if returned, and set the session cookie.
+/// Spend the state, exchange the code, validate the required `id_token`, and set the session cookie.
 ///
 /// A missing, unknown, expired, or already-spent state, missing/mismatched state cookie,
-/// unverified email, or invalid `id_token` is 401 and issues no session. A provider email
-/// that belongs to another live account is 409 and also issues none. The response body is
-/// the session shape; no access token, refresh token, or client secret is placed in it.
+/// unverified email, missing `id_token`, or invalid `id_token` is 401 and issues no session. A
+/// provider email that belongs to another live account is 409 and also issues none. The response
+/// body is the session shape; no access token, refresh token, or client secret is placed in it.
 pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     Path(provider): Path<String>,
@@ -270,6 +341,11 @@ pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
             "OIDC sign-in is not configured",
         );
     };
+    if let Err(error) = config.validate_urls() {
+        let mut response = auth_error(error);
+        append_cookie(&mut response, &cleared_oauth_state_cookie(&state));
+        return response;
+    }
     let params = match extract_oauth_callback_params(&state, provider.as_str(), &request) {
         Ok(params) => params,
         Err(mut response) => {
@@ -281,21 +357,25 @@ pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
     let mut response =
         match validate_oauth_callback(&state, &config.inner, provider.as_str(), params).await {
             Ok(validated) => {
-                if let Some(id_token) = validated.token.id_token.as_deref() {
-                    let expected_nonce = validated.nonce.as_deref().unwrap_or("");
-                    if let Err(error) = validate_id_token(
-                        id_token,
-                        &config.issuer,
-                        config.inner.client_id(),
-                        config.inner.client_secret(),
-                        expected_nonce,
-                        &validated.user.subject,
-                        now(),
-                    ) {
-                        let mut err_response = auth_error(error);
-                        append_cookie(&mut err_response, &cleared_oauth_state_cookie(&state));
-                        return err_response;
-                    }
+                let Some(id_token) = validated.token.id_token.as_deref() else {
+                    let mut err_response = auth_error(AuthError::Unauthorized);
+                    append_cookie(&mut err_response, &cleared_oauth_state_cookie(&state));
+                    return err_response;
+                };
+                let expected_nonce = validated.nonce.as_deref().unwrap_or("");
+                if let Err(error) = validate_id_token(
+                    id_token,
+                    &config.issuer,
+                    config.inner.client_id(),
+                    config.inner.client_secret(),
+                    expected_nonce,
+                    &validated.user.subject,
+                    config.trust_direct_tls_id_token,
+                    now(),
+                ) {
+                    let mut err_response = auth_error(error);
+                    append_cookie(&mut err_response, &cleared_oauth_state_cookie(&state));
+                    return err_response;
                 }
                 let result = call
                     .complete_social_sign_in(
