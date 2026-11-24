@@ -1,15 +1,31 @@
 # Repository constraints
 
-Rust code lives in `server/`. The human client lives in `web/`. The workspace
-uses Rust 1.100, edition 2024, and the MIT license. `publish` stays false until
-a release is an explicit decision.
+Shared Rust libraries live in `crates/` (with vendored auth crates in `auth/`).
+The API server lives in `server/`, the CLI lives in `cli/`, the human web
+client lives in `web/`, the native Rust desktop client lives in `desktop/`,
+and future browser extensions live in `browser/`. The workspace uses Rust
+1.100, edition 2024, and the MIT license. `publish` stays false until a
+release is an explicit decision.
+
+This is a standalone project. Crossover with `neo-keepass`,
+`neo-vault`/`rs-vaults`, and `skyship` happens through explicit formats,
+versioned APIs, or standalone adapters — never monorepo coupling.
 
 The web client is SvelteKit, Tailwind CSS, and shadcn-svelte, installed with
-pnpm on Node. It is not a second store. The API process is Axum. The binary is `navault-server`. It may listen
-on `127.0.0.1:8787` and answer `/health`. That listener is not a vault.
-The CLI binary is `navault`. It is not this process. The desktop app ships
-separately. The human client stays in `web/`. Do not invent a longer binary
-name.
+pnpm on Node. It is not a second store. The API process is Axum. The binary is
+`navault-server`. It may listen on `127.0.0.1:8787` and answer `/health`. That
+listener is not a vault until the vault milestone lands. The CLI binary is
+`navault`. It is not the server process and never opens the server database
+directly. The desktop app is native Rust (Rune or GPUI), themeable, and ships
+separately. Browser plugins follow later via Native Messaging. Do not invent a
+longer binary name.
+
+Multiple database providers are supported (SQLite first, PostgreSQL next,
+additional providers behind dialect-native migrations and a shared conformance
+suite). Keeping identity (`auth_*`) and vault material (`vault_*`) in the same
+database or in separate databases is a configuration option across every
+provider; `vault_*` tables must not carry hard SQL foreign keys into `auth_*`
+tables.
 
 Do not add a cipher, a database, or a route that accepts or returns a secret
 until the milestone that names that step. A secret value must not be a bare
