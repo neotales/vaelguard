@@ -236,7 +236,9 @@ async fn database() -> Database {
 }
 
 fn router(database: &Database, tenant: Id) -> Router {
-    AuthRouter::new(Arc::clone(&database.store), tenant, [9; 32], false).into_router()
+    AuthRouter::new(Arc::clone(&database.store), tenant, [9; 32], false)
+        .passkey(RP_ID, ORIGIN)
+        .into_router()
 }
 
 fn get(path: &str, cookie: Option<&str>) -> Request<Body> {
@@ -308,9 +310,7 @@ async fn passkey_register_and_login() {
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::COOKIE, format!("neotales.csrf={csrf}"))
         .header("x-csrf-token", &csrf)
-        .body(Body::from(
-            json!({"rp_id": RP_ID, "origin": ORIGIN, "email": "ada@example.test"}).to_string(),
-        ))
+        .body(Body::from(json!({"email": "ada@example.test"}).to_string()))
         .expect("request");
     let (status, _, body) = send(&app, refused).await;
     expect_status(status, &body, StatusCode::FORBIDDEN);
@@ -323,7 +323,8 @@ async fn passkey_register_and_login() {
     expect_status(status, &body, StatusCode::OK);
     let session = set_cookie(&headers, "neotales.session").expect("session cookie");
 
-    let party = json!({"rp_id": RP_ID, "origin": ORIGIN});
+    // Client-supplied rp_id/origin must be ignored in favor of server-configured party.
+    let party = json!({"rp_id": "evil.example", "origin": "https://evil.example"});
     let (status, _, body) = send(
         &app,
         post("/passkey/register/begin", &party, Some(&session), &csrf),
@@ -343,8 +344,6 @@ async fn passkey_register_and_login() {
         post(
             "/passkey/register/finish",
             &json!({
-                "rp_id": RP_ID,
-                "origin": ORIGIN,
                 "credential": authenticator.register(&challenge),
             }),
             Some(&session),
@@ -371,7 +370,7 @@ async fn passkey_register_and_login() {
         &app,
         post(
             "/passkey/login/begin",
-            &json!({"rp_id": RP_ID, "origin": ORIGIN, "email": email}),
+            &json!({"email": email}),
             None,
             &csrf,
         ),
@@ -389,8 +388,6 @@ async fn passkey_register_and_login() {
         post(
             "/passkey/login/finish",
             &json!({
-                "rp_id": RP_ID,
-                "origin": ORIGIN,
                 "credential": authenticator.login(&challenge),
             }),
             None,
@@ -419,4 +416,30 @@ async fn passkey_register_and_login() {
     .await
     .expect("login ceremony");
     assert_eq!(login_rows, 0, "finish deletes the login ceremony");
+}
+
+#[tokio::test]
+async fn passkey_routes_fail_closed_when_not_configured() {
+    let database = database().await;
+    let tenant = Id::now_v7();
+    database
+        .store
+        .create_tenant(tenant, "passkey-unconfigured", Timestamp::now_utc())
+        .await
+        .expect("tenant");
+    let app = AuthRouter::new(Arc::clone(&database.store), tenant, [9; 32], false).into_router();
+    let (_, headers, _) = send(&app, get("/session", None)).await;
+    let csrf = set_cookie(&headers, "neotales.csrf").expect("csrf cookie");
+
+    let (status, _, _) = send(
+        &app,
+        post(
+            "/passkey/login/begin",
+            &json!({"email": "ada@example.test"}),
+            None,
+            &csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }

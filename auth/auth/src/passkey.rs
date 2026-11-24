@@ -59,7 +59,13 @@ impl<S: AuthStore> Auth<'_, S> {
                 .start_passkey_registration(user, &user.to_string(), &user.to_string(), exclude)
                 .map_err(|_| AuthError::Unauthorized)?;
             let challenge = response.public_key.challenge.as_ref().to_vec();
-            let ceremony = serde_json::to_string(&state).map_err(|_| AuthError::Store)?;
+            let state_value = serde_json::to_value(&state).map_err(|_| AuthError::Store)?;
+            let ceremony = serde_json::json!({
+                "rp_id": rp_id,
+                "origin": origin,
+                "state": state_value,
+            })
+            .to_string();
             let response = serde_json::to_value(response).map_err(|_| AuthError::Store)?;
             (challenge, ceremony, response)
         };
@@ -114,7 +120,8 @@ impl<S: AuthStore> Auth<'_, S> {
         }
         let record = {
             let state: PasskeyRegistration =
-                serde_json::from_str(&ceremony).map_err(|_| AuthError::Store)?;
+                serde_json::from_value(unwrap_ceremony(&ceremony, rp_id, origin)?)
+                    .map_err(|_| AuthError::Store)?;
             let reg: RegisterPublicKeyCredential =
                 serde_json::from_value(credential).map_err(|_| AuthError::Invalid)?;
             let webauthn = webauthn(rp_id, origin)?;
@@ -208,7 +215,13 @@ impl<S: AuthStore> Auth<'_, S> {
                 .start_passkey_authentication(&passkeys)
                 .map_err(|_| AuthError::Unauthorized)?;
             let challenge = response.public_key.challenge.as_ref().to_vec();
-            let ceremony = serde_json::to_string(&state).map_err(|_| AuthError::Store)?;
+            let state_value = serde_json::to_value(&state).map_err(|_| AuthError::Store)?;
+            let ceremony = serde_json::json!({
+                "rp_id": rp_id,
+                "origin": origin,
+                "state": state_value,
+            })
+            .to_string();
             let response = serde_json::to_value(response).map_err(|_| AuthError::Store)?;
             (challenge, ceremony, response)
         };
@@ -257,7 +270,8 @@ impl<S: AuthStore> Auth<'_, S> {
             .await?;
         let verified = {
             let state: PasskeyAuthentication =
-                serde_json::from_str(&ceremony).map_err(|_| AuthError::Store)?;
+                serde_json::from_value(unwrap_ceremony(&ceremony, rp_id, origin)?)
+                    .map_err(|_| AuthError::Store)?;
             let assertion: PublicKeyCredential =
                 serde_json::from_value(credential).map_err(|_| AuthError::Invalid)?;
             let webauthn = webauthn(rp_id, origin)?;
@@ -403,6 +417,27 @@ impl<S: AuthStore> crate::Call<'_, S> {
     }
 }
 
+fn unwrap_ceremony(
+    ceremony: &str,
+    rp_id: &str,
+    origin: &str,
+) -> Result<serde_json::Value, AuthError> {
+    let envelope: serde_json::Value =
+        serde_json::from_str(ceremony).map_err(|_| AuthError::Store)?;
+    let bound_rp_id = envelope
+        .get("rp_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(AuthError::Unauthorized)?;
+    let bound_origin = envelope
+        .get("origin")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(AuthError::Unauthorized)?;
+    if bound_rp_id != rp_id || bound_origin != origin {
+        return Err(AuthError::Unauthorized);
+    }
+    envelope.get("state").cloned().ok_or(AuthError::Store)
+}
+
 fn webauthn(rp_id: &str, origin: &str) -> Result<webauthn_rs::Webauthn, AuthError> {
     let origin = Url::parse(origin).map_err(|_| AuthError::Invalid)?;
     WebauthnBuilder::new(rp_id, &origin)
@@ -456,4 +491,41 @@ fn client_challenge(credential: &serde_json::Value) -> Result<Vec<u8>, AuthError
         .decode(challenge)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(challenge))
         .map_err(|_| AuthError::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unwrap_ceremony;
+    use neotales_x_auth_core::AuthError;
+
+    #[test]
+    fn ceremony_envelope_binds_rp_id_and_origin() {
+        let raw = serde_json::json!({
+            "rp_id": "vault.example.test",
+            "origin": "https://vault.example.test",
+            "state": { "nonce": "abc" }
+        })
+        .to_string();
+
+        let state = unwrap_ceremony(&raw, "vault.example.test", "https://vault.example.test")
+            .expect("matching party");
+        assert_eq!(state, serde_json::json!({ "nonce": "abc" }));
+
+        assert_eq!(
+            unwrap_ceremony(&raw, "evil.example.test", "https://vault.example.test"),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            unwrap_ceremony(&raw, "vault.example.test", "https://evil.example.test"),
+            Err(AuthError::Unauthorized)
+        );
+        assert_eq!(
+            unwrap_ceremony(
+                r#"{"legacy":true}"#,
+                "vault.example.test",
+                "https://vault.example.test"
+            ),
+            Err(AuthError::Unauthorized)
+        );
+    }
 }

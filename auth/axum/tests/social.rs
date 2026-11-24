@@ -158,7 +158,7 @@ fn router(database: &Database, tenant: Id, config: SocialConfig) -> Router {
         .into_router()
 }
 
-async fn start_state(app: &Router, provider: &str) -> String {
+async fn start_state(app: &Router, provider: &str) -> (String, String) {
     let (status, headers, _) = send(app, get(&format!("/social/{provider}/start"))).await;
     assert_eq!(status, StatusCode::FOUND);
     let location = headers
@@ -168,7 +168,20 @@ async fn start_state(app: &Router, provider: &str) -> String {
         .expect("location text");
     let url = Url::parse(location).expect("authorization url");
     let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-    params.get("state").expect("state").clone()
+    assert_eq!(
+        params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    assert!(
+        params
+            .get("code_challenge")
+            .is_some_and(|challenge| !challenge.is_empty())
+    );
+    let state_cookie = set_cookie(&headers, "neotales.oauth_state").expect("oauth state cookie");
+    (
+        params.get("state").expect("state").clone(),
+        format!("neotales.oauth_state={state_cookie}"),
+    )
 }
 
 #[tokio::test]
@@ -237,11 +250,22 @@ async fn callback_issues_the_session_cookie_and_refuses_a_reused_state() {
         tenant,
         config(SocialProvider::GitHub, &token_url, &user_url),
     );
-    let state = start_state(&app, "github").await;
+    let (state, oauth_cookie) = start_state(&app, "github").await;
+
+    // Login CSRF: callback without the HttpOnly state cookie must fail closed.
+    let (status, _, _) = send(
+        &app,
+        get(&format!("/social/github/callback?code=abc&state={state}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let (status, headers, bytes) = send(
         &app,
-        get(&format!("/social/github/callback?code=abc&state={state}")),
+        get_with_cookie(
+            &format!("/social/github/callback?code=abc&state={state}"),
+            &oauth_cookie,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -277,7 +301,10 @@ async fn callback_issues_the_session_cookie_and_refuses_a_reused_state() {
     // The same state cannot be spent again, and no second session appears.
     let (status, _, _) = send(
         &app,
-        get(&format!("/social/github/callback?code=abc&state={state}")),
+        get_with_cookie(
+            &format!("/social/github/callback?code=abc&state={state}"),
+            &oauth_cookie,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -321,15 +348,22 @@ async fn a_provider_email_owned_by_another_live_account_is_conflict() {
             tenant,
             config(SocialProvider::Google, &token_url, &user_url),
         );
-        let state = start_state(&app, "google").await;
+        let (state, oauth_cookie) = start_state(&app, "google").await;
         let (status, _, _) = send(
             &app,
-            get(&format!("/social/google/callback?code=abc&state={state}")),
+            get_with_cookie(
+                &format!("/social/google/callback?code=abc&state={state}"),
+                &oauth_cookie,
+            ),
         )
         .await;
+        let expected = if verified {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
         assert_eq!(
-            status,
-            StatusCode::CONFLICT,
+            status, expected,
             "verified={verified} never takes over a live account"
         );
         token_server.join().expect("token server");
@@ -374,4 +408,38 @@ async fn unknown_and_unconfigured_providers_do_not_redirect() {
     assert_eq!(status, StatusCode::NOT_FOUND, "the provider set is closed");
     let (status, _, _) = send(&app, get("/social/google/start")).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn unverified_email_is_refused_and_never_auto_provisions() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let (token_url, token_server) = serve_once(r#"{"access_token":"access"}"#);
+    let (user_url, user_server) = serve_once(
+        r#"{"sub":"unverified-sub","email":"unverified@example.test","email_verified":false}"#,
+    );
+    let app = router(
+        &database,
+        tenant,
+        config(SocialProvider::Google, &token_url, &user_url),
+    );
+    let (state, oauth_cookie) = start_state(&app, "google").await;
+    let (status, headers, _) = send(
+        &app,
+        get_with_cookie(
+            &format!("/social/google/callback?code=abc&state={state}"),
+            &oauth_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&headers, "neotales.session").is_none());
+
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_user")
+        .fetch_one(&database.pool)
+        .await
+        .expect("users");
+    assert_eq!(users, 0, "unverified email must not auto-provision");
+    token_server.join().expect("token server");
+    user_server.join().expect("user server");
 }

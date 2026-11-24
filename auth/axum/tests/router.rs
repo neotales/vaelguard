@@ -73,17 +73,21 @@ async fn rate_limit_rejects_request_after_configured_max() {
 
 #[cfg(feature = "session")]
 #[tokio::test]
-async fn rate_limit_does_not_limit_safe_get() {
+async fn rate_limit_applies_to_get_endpoints() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
     let app = router(&database, tenant, false)
         .rate_limit(1, std::time::Duration::from_secs(60))
         .into_router();
 
-    for _ in 0..2 {
-        let (status, _, _) = send(&app, get("/session", None)).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-    }
+    let (status, _, _) = send(&app, get("/session", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, body) = send(&app, get("/session", None)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"error":"rate limit"})
+    );
 }
 
 async fn tenant(store: &SqliteStore) -> Id {
@@ -293,7 +297,59 @@ async fn the_default_handler_can_be_passed_back() {
 /// leaves the default unregistered. Cross-tenant refusal and a repeated add are the
 /// store suite's job.
 #[cfg(all(feature = "password", feature = "session"))]
+async fn create_admin_session(
+    database: &Database,
+    app: &Router,
+    tenant: Id,
+    email: &str,
+    csrf: &str,
+) -> String {
+    let admin_id = Id::now_v7();
+    let admin_user = neotales_x_auth_core::User {
+        id: admin_id,
+        tenant_id: tenant,
+        email: email.to_owned(),
+    };
+    database
+        .store
+        .create_user(
+            &admin_user,
+            &neotales_x_auth::hash_password(PASSWORD.as_bytes()).expect("hash"),
+            None,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("admin user");
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    let admin_membership = auth
+        .create_membership(
+            tenant,
+            admin_id,
+            neotales_x_auth_core::MembershipStatus::Active,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("admin membership");
+    let admin_role_raw: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM auth_role WHERE tenant_id=? AND name='admin'")
+            .bind(tenant.as_bytes().as_slice())
+            .fetch_one(&database.pool)
+            .await
+            .expect("admin role");
+    let admin_role = Id::from_slice(&admin_role_raw).expect("role id");
+    auth.assign_role(admin_membership.id, admin_role, Timestamp::now_utc())
+        .await
+        .expect("assign admin");
+    sign_in(app, email, csrf).await
+}
+
+#[cfg(all(feature = "password", feature = "session"))]
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn group_routes_are_opt_in_and_their_paths_move() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
@@ -315,6 +371,9 @@ async fn group_routes_are_opt_in_and_their_paths_move() {
         .roles(true)
         .paths(Paths::new().groups("/catalog/groups"))
         .into_router();
+
+    let admin_session =
+        create_admin_session(&database, &app, tenant, "admin-groups@example.test", &csrf).await;
 
     let (status, _, _) = send(
         &app,
@@ -341,11 +400,11 @@ async fn group_routes_are_opt_in_and_their_paths_move() {
 
     let (status, _, bytes) = send(
         &app,
-        post(
+        post_signed(
             "/catalog/groups",
             &json!({ "name": "platform" }),
-            Some(&csrf),
-            None,
+            &admin_session,
+            &csrf,
         ),
     )
     .await;
@@ -355,11 +414,11 @@ async fn group_routes_are_opt_in_and_their_paths_move() {
 
     let (status, _, _) = send(
         &app,
-        post(
+        post_signed(
             "/catalog/groups",
             &json!({ "name": "platform" }),
-            Some(&csrf),
-            None,
+            &admin_session,
+            &csrf,
         ),
     )
     .await;
@@ -376,11 +435,11 @@ async fn group_routes_are_opt_in_and_their_paths_move() {
     let user = body["user"]["id"].as_str().expect("user id").to_owned();
     let (status, _, bytes) = send(
         &app,
-        post(
+        post_signed(
             "/memberships",
             &json!({ "user_id": user }),
-            Some(&csrf),
-            None,
+            &admin_session,
+            &csrf,
         ),
     )
     .await;
@@ -391,15 +450,23 @@ async fn group_routes_are_opt_in_and_their_paths_move() {
     // Only the create path moved; the two member paths keep their defaults.
     let add = format!("/groups/{group}/members");
     let member = json!({ "membership_id": membership });
-    let (status, _, _) = send(&app, post(&add, &member, Some(&csrf), None)).await;
+    let (status, _, _) = send(&app, post_signed(&add, &member, &admin_session, &csrf)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the membership is added");
-    let (status, _, _) = send(&app, post(&add, &member, Some(&csrf), None)).await;
+    let (status, _, _) = send(&app, post_signed(&add, &member, &admin_session, &csrf)).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "a repeated add succeeds");
 
     let remove = format!("/groups/{group}/members/{membership}");
-    let (status, _, _) = send(&app, delete(&remove, None, Some(&csrf), None)).await;
+    let (status, _, _) = send(
+        &app,
+        delete(&remove, Some(&admin_session), Some(&csrf), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the membership is removed");
-    let (status, _, _) = send(&app, delete(&remove, None, Some(&csrf), None)).await;
+    let (status, _, _) = send(
+        &app,
+        delete(&remove, Some(&admin_session), Some(&csrf), None),
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "the pair is gone");
 }
 
@@ -504,8 +571,8 @@ async fn a_configured_origin_list_accepts_only_its_entry() {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
-        "the listed origin reaches the handler and fails on its empty body"
+        StatusCode::UNAUTHORIZED,
+        "the listed origin passes the origin check and reaches the session check"
     );
 
     for origin in [
@@ -1490,12 +1557,12 @@ async fn token_routes_are_absent_without_a_proof_hook() {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
-        "mounted, so the body is checked"
+        StatusCode::UNAUTHORIZED,
+        "mounted, so the auth check runs before body parsing"
     );
 }
 
-#[cfg(feature = "session")]
+#[cfg(all(feature = "password", feature = "session"))]
 #[tokio::test]
 async fn invitation_issue_delivers_the_token_and_returns_none() {
     let database = database().await;
@@ -1512,12 +1579,18 @@ async fn invitation_issue_delivers_the_token_and_returns_none() {
 
     let (_, headers, _) = send(&app, get("/session", None)).await;
     let csrf = set_cookie(&headers, "neotales.csrf").expect("csrf cookie");
+    let admin_session =
+        create_admin_session(&database, &app, tenant, "invite-admin@example.test", &csrf).await;
 
     let expires = (Timestamp::now_utc() + time::Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp");
     let body = json!({ "email": "invite@example.test", "expires_at": expires });
-    let (status, _, bytes) = send(&app, post("/invitations", &body, Some(&csrf), None)).await;
+    let (status, _, bytes) = send(
+        &app,
+        post_signed("/invitations", &body, &admin_session, &csrf),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::ACCEPTED,
@@ -1878,15 +1951,62 @@ async fn key_user(database: &Database, tenant: Id) -> Id {
         )
         .await
         .expect("user");
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    auth.create_membership(
+        tenant,
+        id,
+        neotales_x_auth_core::MembershipStatus::Active,
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("membership");
     id
 }
 
-#[cfg(feature = "apikeys")]
+#[cfg(all(feature = "apikeys", feature = "session"))]
+async fn key_user_session(database: &Database, tenant: Id, user_id: Id) -> String {
+    let raw = format!("session-token-{}", Id::now_v7());
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    let (digest, _) = auth.session_digest(&raw);
+    let mut versioned = Vec::with_capacity(33);
+    versioned.push(1);
+    versioned.extend_from_slice(&digest);
+    let now_str = Timestamp::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("now");
+    let exp_str = (Timestamp::now_utc() + Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("exp");
+    sqlx::query(
+        "INSERT INTO auth_session(id,user_id,tenant_id,token_digest,expires_at,created_at) VALUES(?,?,?,?,?,?)",
+    )
+    .bind(Id::now_v7().as_bytes().as_slice())
+    .bind(user_id.as_bytes().as_slice())
+    .bind(tenant.as_bytes().as_slice())
+    .bind(versioned)
+    .bind(exp_str)
+    .bind(now_str)
+    .execute(&database.pool)
+    .await
+    .expect("session");
+    raw
+}
+
+#[cfg(all(feature = "apikeys", feature = "session"))]
 #[tokio::test]
 async fn api_key_route_issues_the_key_once() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
     let user = key_user(&database, tenant).await;
+    let session = key_user_session(&database, tenant, user).await;
     let app = router(&database, tenant, false)
         .api_keys(None)
         .expect("api-key prefix")
@@ -1896,16 +2016,18 @@ async fn api_key_route_issues_the_key_once() {
     let expires = (Timestamp::now_utc() + Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp");
-    let (status, _, bytes) = send(
-        &app,
-        post(
-            "/api-keys",
-            &json!({ "user_id": user.to_string(), "scopes": ["read"], "expires_at": expires }),
-            None,
-            None,
-        ),
-    )
-    .await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api-keys")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, format!("neotales.session={session}"))
+        .body(Body::from(
+            json!({ "user_id": user.to_string(), "scopes": ["read"], "expires_at": expires })
+                .to_string(),
+        ))
+        .expect("request");
+    let (status, _, bytes) = send(&app, request).await;
     assert_eq!(status, StatusCode::CREATED);
     let body: Value = serde_json::from_slice(&bytes).expect("json");
     let key = body.get("key").and_then(Value::as_str).expect("key");
@@ -1941,17 +2063,17 @@ impl WithKey for Request<Body> {
 }
 
 #[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
-async fn issue_key(app: &Router, user_id: &str, csrf: &str) -> String {
+async fn issue_key(app: &Router, user_id: &str, session: &str, csrf: &str) -> String {
     let expires = (Timestamp::now_utc() + Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp");
     let (status, _, bytes) = send(
         app,
-        post(
+        post_signed(
             "/api-keys",
             &json!({ "user_id": user_id, "scopes": [], "expires_at": expires }),
-            Some(csrf),
-            None,
+            session,
+            csrf,
         ),
     )
     .await;
@@ -1987,6 +2109,25 @@ async fn session_user(app: &Router, session: &str) -> String {
 }
 
 #[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
+async fn activate_memberships(database: &Database, tenant: Id, user_ids: &[&str]) {
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    for id in user_ids {
+        auth.create_membership(
+            tenant,
+            Id::parse_str(id).expect("user id"),
+            neotales_x_auth_core::MembershipStatus::Active,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("membership");
+    }
+}
+
+#[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
 #[tokio::test]
 async fn api_key_revoke_is_owner_scoped_and_not_repeatable() {
     let database = database().await;
@@ -2002,10 +2143,11 @@ async fn api_key_revoke_is_owner_scoped_and_not_repeatable() {
     let stranger = sign_in(&app, "key-stranger@example.test", &csrf).await;
     let owner = session_user(&app, &session).await;
     let stranger_id = session_user(&app, &stranger).await;
+    activate_memberships(&database, tenant, &[&owner, &stranger_id]).await;
 
-    let key = issue_key(&app, &owner, &csrf).await;
+    let key = issue_key(&app, &owner, &session, &csrf).await;
     let key_id = verified_key_id(&app, &key).await;
-    let stranger_key = issue_key(&app, &stranger_id, &csrf).await;
+    let stranger_key = issue_key(&app, &stranger_id, &stranger, &csrf).await;
     let stranger_key_id = verified_key_id(&app, &stranger_key).await;
 
     // CSRF guards the revoke, and the caller must be signed in.
@@ -2112,7 +2254,20 @@ async fn api_key_revoke_path_moves_and_the_default_stops_answering() {
     register(&app, "key-moved@example.test", &csrf).await;
     let session = sign_in(&app, "key-moved@example.test", &csrf).await;
     let owner = session_user(&app, &session).await;
-    let key = issue_key(&app, &owner, &csrf).await;
+    neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    )
+    .create_membership(
+        tenant,
+        Id::parse_str(&owner).expect("user id"),
+        neotales_x_auth_core::MembershipStatus::Active,
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("membership");
+    let key = issue_key(&app, &owner, &session, &csrf).await;
     let key_id = verified_key_id(&app, &key).await;
 
     let (status, _, _) = send(
@@ -2167,12 +2322,13 @@ async fn the_api_key_revoke_handler_is_overridable() {
     );
 }
 
-#[cfg(all(feature = "apikeys", not(feature = "password")))]
+#[cfg(all(feature = "apikeys", feature = "session", not(feature = "password")))]
 #[tokio::test]
 async fn a_disabled_feature_route_is_not_registered() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
     let user = key_user(&database, tenant).await;
+    let session = key_user_session(&database, tenant, user).await;
     let app = router(&database, tenant, false)
         .api_keys(None)
         .expect("api-key prefix")
@@ -2189,16 +2345,17 @@ async fn a_disabled_feature_route_is_not_registered() {
     let expires = (Timestamp::now_utc() + Duration::hours(1))
         .format(&time::format_description::well_known::Rfc3339)
         .expect("timestamp");
-    let (status, _, _) = send(
-        &app,
-        post(
-            "/api-keys",
-            &json!({ "user_id": user.to_string(), "scopes": [], "expires_at": expires }),
-            None,
-            None,
-        ),
-    )
-    .await;
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api-keys")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, format!("neotales.session={session}"))
+        .body(Body::from(
+            json!({ "user_id": user.to_string(), "scopes": [], "expires_at": expires }).to_string(),
+        ))
+        .expect("request");
+    let (status, _, _) = send(&app, request).await;
     assert_eq!(status, StatusCode::CREATED, "the API-key route is present");
 }
 
@@ -2697,4 +2854,247 @@ async fn the_account_changes_work_with_password_compiled_out() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(all(feature = "password", feature = "session"))]
+#[tokio::test]
+async fn csrf_rotates_on_sign_in_and_sign_out_and_split_cookie_headers_work() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false).into_router();
+    let initial_csrf = csrf(&app).await;
+
+    register(&app, "rotate@example.test", &initial_csrf).await;
+
+    let (status, headers, _) = send(
+        &app,
+        post(
+            "/sign-in",
+            &json!({ "email": "rotate@example.test", "password": PASSWORD }),
+            Some(&initial_csrf),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = set_cookie(&headers, "neotales.session").expect("session cookie");
+    let login_csrf = set_cookie(&headers, "neotales.csrf").expect("rotated csrf on sign-in");
+    assert_ne!(login_csrf, initial_csrf, "CSRF rotates on sign-in");
+
+    // HTTP/2 split Cookie headers must both be read.
+    let split_get = Request::builder()
+        .method("GET")
+        .uri("/session")
+        .header(header::COOKIE, "other=1")
+        .header(header::COOKIE, format!("neotales.session={session}"))
+        .header(header::COOKIE, format!("neotales.csrf={login_csrf}"))
+        .body(Body::empty())
+        .expect("request");
+    let (status, _, _) = send(&app, split_get).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let split_sign_out = Request::builder()
+        .method("POST")
+        .uri("/sign-out")
+        .header(header::ORIGIN, "http://localhost")
+        .header(header::COOKIE, format!("neotales.session={session}"))
+        .header(header::COOKIE, format!("neotales.csrf={login_csrf}"))
+        .header("x-csrf-token", &login_csrf)
+        .body(Body::empty())
+        .expect("request");
+    let (status, headers, _) = send(&app, split_sign_out).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let logout_csrf = set_cookie(&headers, "neotales.csrf").expect("rotated csrf on sign-out");
+    assert_ne!(logout_csrf, login_csrf, "CSRF rotates on sign-out");
+}
+
+#[cfg(all(feature = "password", feature = "session", feature = "apikeys"))]
+#[tokio::test]
+async fn issue_api_key_rejects_unauthenticated_and_non_admin_cross_user_requests() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false)
+        .api_keys(None)
+        .expect("api-key prefix")
+        .into_router();
+    let csrf = csrf(&app).await;
+
+    register(&app, "member1@example.test", &csrf).await;
+    register(&app, "member2@example.test", &csrf).await;
+    let s1 = sign_in(&app, "member1@example.test", &csrf).await;
+    let s2 = sign_in(&app, "member2@example.test", &csrf).await;
+    let u1 = session_user(&app, &s1).await;
+    let u2 = session_user(&app, &s2).await;
+
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    let m1 = auth
+        .create_membership(
+            tenant,
+            Id::parse_str(&u1).expect("u1"),
+            neotales_x_auth_core::MembershipStatus::Active,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("m1");
+    auth.create_membership(
+        tenant,
+        Id::parse_str(&u2).expect("u2"),
+        neotales_x_auth_core::MembershipStatus::Active,
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("m2");
+
+    let expires = (Timestamp::now_utc() + Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("timestamp");
+    let body_for_u2 = json!({ "user_id": u2, "scopes": [], "expires_at": expires });
+
+    // 1. Unauthenticated caller -> 401
+    let (status, _, _) = send(&app, post("/api-keys", &body_for_u2, Some(&csrf), None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. Non-admin caller requesting key for another user -> 403
+    let (status, _, _) = send(&app, post_signed("/api-keys", &body_for_u2, &s1, &csrf)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 3. Same caller requesting key for themselves -> 201
+    let body_for_u1 = json!({ "user_id": u1, "scopes": [], "expires_at": expires });
+    let (status, _, _) = send(&app, post_signed("/api-keys", &body_for_u1, &s1, &csrf)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // 4. Admin caller requesting key for u2 -> 201
+    let role_raw: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM auth_role WHERE tenant_id=? AND name='admin'")
+            .bind(tenant.as_bytes().as_slice())
+            .fetch_one(&database.pool)
+            .await
+            .expect("admin role");
+    auth.assign_role(
+        m1.id,
+        Id::from_slice(&role_raw).expect("role"),
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("assign admin");
+    let (status, _, _) = send(&app, post_signed("/api-keys", &body_for_u2, &s1, &csrf)).await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[cfg(all(feature = "password", feature = "session"))]
+#[tokio::test]
+async fn default_management_handlers_enforce_active_membership_and_admin_role() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false)
+        .roles(true)
+        .on_proof(|_, _, _| {})
+        .into_router();
+    let csrf = csrf(&app).await;
+
+    register(&app, "unassigned@example.test", &csrf).await;
+    register(&app, "member@example.test", &csrf).await;
+    register(&app, "suspended@example.test", &csrf).await;
+
+    let unassigned_s = sign_in(&app, "unassigned@example.test", &csrf).await;
+    let member_s = sign_in(&app, "member@example.test", &csrf).await;
+    let suspended_s = sign_in(&app, "suspended@example.test", &csrf).await;
+
+    let auth = neotales_x_auth::Auth::new(
+        &*database.store,
+        [9; 32],
+        neotales_x_auth::Policy::default(),
+    );
+    let member_uid = Id::parse_str(&session_user_id(&app, &member_s).await).expect("uid");
+    let suspended_uid = Id::parse_str(&session_user_id(&app, &suspended_s).await).expect("uid");
+    let m_member = auth
+        .create_membership(
+            tenant,
+            member_uid,
+            neotales_x_auth_core::MembershipStatus::Active,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("member");
+    let member_role_raw: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM auth_role WHERE tenant_id=? AND name='member'")
+            .bind(tenant.as_bytes().as_slice())
+            .fetch_one(&database.pool)
+            .await
+            .expect("member role");
+    auth.assign_role(
+        m_member.id,
+        Id::from_slice(&member_role_raw).expect("role"),
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("assign member");
+    auth.create_membership(
+        tenant,
+        suspended_uid,
+        neotales_x_auth_core::MembershipStatus::Suspended,
+        Timestamp::now_utc(),
+    )
+    .await
+    .expect("suspended");
+
+    let expires = (Timestamp::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("timestamp");
+    let endpoints = [
+        ("POST", "/roles".to_owned(), json!({ "name": "r" })),
+        ("POST", "/permissions".to_owned(), json!({ "name": "p" })),
+        ("POST", "/groups".to_owned(), json!({ "name": "g" })),
+        (
+            "POST",
+            format!("/groups/{}/members", Id::now_v7()),
+            json!({ "membership_id": Id::now_v7().to_string() }),
+        ),
+        (
+            "DELETE",
+            format!("/groups/{}/members/{}", Id::now_v7(), Id::now_v7()),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/memberships".to_owned(),
+            json!({ "user_id": Id::now_v7().to_string() }),
+        ),
+        (
+            "POST",
+            "/invitations".to_owned(),
+            json!({ "email": "inv@example.test", "expires_at": expires }),
+        ),
+    ];
+
+    for (method, path, body) in &endpoints {
+        for caller in [&unassigned_s, &member_s, &suspended_s] {
+            let req = if *method == "POST" {
+                post_signed(path, body, caller, &csrf)
+            } else {
+                delete(path, Some(caller), Some(&csrf), None)
+            };
+            let (status, _, _) = send(&app, req).await;
+            assert!(
+                status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED,
+                "{method} {path} returned {status}"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "password", feature = "session"))]
+async fn session_user_id(app: &Router, session: &str) -> String {
+    let cookie = format!("neotales.session={session}");
+    let (status, _, bytes) = send(app, get("/session", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    body.get("user_id")
+        .and_then(Value::as_str)
+        .expect("user id")
+        .to_owned()
 }

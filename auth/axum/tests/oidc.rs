@@ -53,6 +53,15 @@ fn get(path: &str) -> Request<Body> {
         .expect("request")
 }
 
+fn get_with_cookie(path: &str, cookie: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("request")
+}
+
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let response = app.clone().oneshot(request).await.expect("response");
     let status = response.status();
@@ -125,6 +134,7 @@ fn serve_expected(body: impl Into<String>, path: Option<&str>) -> (String, JoinH
         if let Some(path) = path {
             assert!(request.starts_with(&format!("POST {path} ")));
             assert!(request.contains("redirect_uri="));
+            assert!(request.contains("code_verifier="));
         }
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -137,7 +147,7 @@ fn serve_expected(body: impl Into<String>, path: Option<&str>) -> (String, JoinH
     (url, handle)
 }
 
-async fn begin(app: &Router, name: &str) -> String {
+async fn begin(app: &Router, name: &str) -> (String, String, String) {
     let (status, headers, _) = send(
         app,
         get(&format!(
@@ -149,7 +159,13 @@ async fn begin(app: &Router, name: &str) -> String {
     let url = Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap();
     let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
     assert_eq!(params["redirect_uri"], "http://app.test/callback");
-    params["state"].clone()
+    assert_eq!(params["code_challenge_method"], "S256");
+    let cookie = set_cookie(&headers, "neotales.oauth_state").expect("oauth state cookie");
+    (
+        params["state"].clone(),
+        format!("neotales.oauth_state={cookie}"),
+        params["nonce"].clone(),
+    )
 }
 
 #[tokio::test]
@@ -215,7 +231,7 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
                 .auditing(true)
                 .oidc(config)
                 .into_router();
-            let state = begin(&app, name).await;
+            let (state, oauth_cookie, _) = begin(&app, name).await;
             let digest: Vec<u8> = sqlx::query_scalar(
                 "SELECT token_digest FROM auth_social_state ORDER BY rowid DESC LIMIT 1",
             )
@@ -224,7 +240,7 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
             .unwrap();
             assert_ne!(digest, state.as_bytes());
             let path = format!("/oidc/{name}/callback?code=abc&state={state}");
-            let (status, headers, body) = send(&app, get(&path)).await;
+            let (status, headers, body) = send(&app, get_with_cookie(&path, &oauth_cookie)).await;
             if attempt == 2 {
                 assert_eq!(status, StatusCode::CONFLICT);
                 assert!(set_cookie(&headers, "neotales.session").is_none());
@@ -241,7 +257,10 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
                     first_user = Some(user);
                 }
                 assert!(set_cookie(&headers, "neotales.session").is_some());
-                assert_eq!(send(&app, get(&path)).await.0, StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    send(&app, get_with_cookie(&path, &oauth_cookie)).await.0,
+                    StatusCode::UNAUTHORIZED
+                );
             }
             token_thread.join().unwrap();
             user_thread.join().unwrap();
@@ -287,10 +306,13 @@ async fn audit_insert_failure_rolls_back_session() {
         .auditing(true)
         .oidc(config)
         .into_router();
-    let state = begin(&app, "zitadel").await;
+    let (state, oauth_cookie, _) = begin(&app, "zitadel").await;
     let (status, headers, _) = send(
         &app,
-        get(&format!("/oidc/zitadel/callback?code=abc&state={state}")),
+        get_with_cookie(
+            &format!("/oidc/zitadel/callback?code=abc&state={state}"),
+            &oauth_cookie,
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -302,4 +324,138 @@ async fn audit_insert_failure_rolls_back_session() {
     assert_eq!(sessions, 0);
     token_thread.join().unwrap();
     user_thread.join().unwrap();
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        let w =
+            (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8) | u32::from(bytes[i + 2]);
+        out.push(char::from(TABLE[((w >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((w >> 12) & 63) as usize]));
+        out.push(char::from(TABLE[((w >> 6) & 63) as usize]));
+        out.push(char::from(TABLE[(w & 63) as usize]));
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let w = u32::from(bytes[i]) << 16;
+        out.push(char::from(TABLE[((w >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((w >> 12) & 63) as usize]));
+    } else if rem == 2 {
+        let w = (u32::from(bytes[i]) << 16) | (u32::from(bytes[i + 1]) << 8);
+        out.push(char::from(TABLE[((w >> 18) & 63) as usize]));
+        out.push(char::from(TABLE[((w >> 12) & 63) as usize]));
+        out.push(char::from(TABLE[((w >> 6) & 63) as usize]));
+    }
+    out
+}
+
+#[tokio::test]
+async fn id_token_rejects_alg_none_and_mismatched_claims() {
+    let db = database().await;
+    let tenant = tenant(&db.store).await;
+    let future_exp = Timestamp::now_utc().unix_timestamp() + 600;
+    let past_exp = Timestamp::now_utc().unix_timestamp() - 60;
+
+    for (label, alg, iss_override, aud, exp, nonce_override) in [
+        ("alg none", "none", None, "client", future_exp, None),
+        (
+            "wrong issuer",
+            "RS256",
+            Some("https://evil.example"),
+            "client",
+            future_exp,
+            None,
+        ),
+        (
+            "wrong audience",
+            "RS256",
+            None,
+            "other-client",
+            future_exp,
+            None,
+        ),
+        ("expired", "RS256", None, "client", past_exp, None),
+        (
+            "wrong nonce",
+            "RS256",
+            None,
+            "client",
+            future_exp,
+            Some("wrong-nonce"),
+        ),
+    ] {
+        let (token_base, token_thread) = serve_once(String::new());
+        drop(token_thread);
+        // Wait: rebind a server per case with the dynamic id_token containing the issued nonce.
+        let _ = token_base;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake provider");
+        let address = listener.local_addr().expect("address");
+        let issuer = format!("http://{address}");
+        let (user_url, user_thread) =
+            serve_once(r#"{"sub":"oidc-sub","email":"oidc@example.test","email_verified":true}"#);
+        let config = OidcConfig::new(
+            OidcProvider::Authentik,
+            &issuer,
+            "client",
+            "fake-secret",
+            "http://app.test/callback",
+        )
+        .user_info_url(user_url);
+        let app = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
+            .oidc(config)
+            .into_router();
+        let (state, oauth_cookie, issued_nonce) = begin(&app, "authentik").await;
+        let header_json = serde_json::json!({ "alg": alg, "typ": "JWT" }).to_string();
+        let payload_json = serde_json::json!({
+            "iss": iss_override.unwrap_or(&issuer),
+            "aud": aud,
+            "exp": exp,
+            "nonce": nonce_override.unwrap_or(&issued_nonce),
+            "sub": "oidc-sub",
+            "email_verified": true,
+        })
+        .to_string();
+        let id_token = format!(
+            "{}.{}.{}",
+            b64url(header_json.as_bytes()),
+            b64url(payload_json.as_bytes()),
+            b64url(b"signature")
+        );
+        let token_body = serde_json::json!({
+            "access_token": "fake",
+            "id_token": id_token,
+        })
+        .to_string();
+        let token_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            read_request(&mut stream);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                token_body.len(),
+                token_body
+            );
+            stream.write_all(response.as_bytes()).expect("write");
+            stream.flush().expect("flush");
+        });
+
+        let (status, headers, _) = send(
+            &app,
+            get_with_cookie(
+                &format!("/oidc/authentik/callback?code=abc&state={state}"),
+                &oauth_cookie,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+        assert!(
+            set_cookie(&headers, "neotales.session").is_none(),
+            "{label}"
+        );
+        token_thread.join().unwrap();
+        user_thread.join().unwrap();
+    }
 }
