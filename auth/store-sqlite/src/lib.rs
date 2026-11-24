@@ -531,10 +531,33 @@ async fn audit_row(
     Ok(())
 }
 
+async fn backfill_user_tenant_and_audit(
+    tx: &mut (dyn Transaction<'_> + '_),
+    user: Id,
+    audit: Option<AuditEvent>,
+    now: Timestamp,
+) -> Result<(), AuthError> {
+    let Some(mut event) = audit else {
+        return Ok(());
+    };
+    if event.tenant_id.is_none() {
+        let row = tx
+            .fetch_one_async(
+                "SELECT tenant_id FROM auth_user WHERE id=?",
+                QueryOptions::new().bind(id(user)),
+            )
+            .await
+            .map_err(error)?;
+        event.tenant_id = Some(read_id(&row, "tenant_id")?);
+    }
+    audit_row(tx, Some(&event), now).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn consume_mfa_login_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     digest: &[u8],
+    max_attempts: i32,
     value: &Session,
     recovery_digest: Option<&[u8]>,
     totp_step: Option<i64>,
@@ -545,10 +568,11 @@ async fn consume_mfa_login_tx(
         id(value.user_id),
         id(value.tenant_id),
         now_time.clone(),
+        integer(i64::from(max_attempts)),
     ];
     let challenge = tx
         .fetch_first_async(
-            "SELECT c.expected_password_hash FROM auth_mfa_challenge c JOIN auth_user u ON u.id=c.user_id AND u.tenant_id=c.tenant_id JOIN auth_tenant t ON t.id=u.tenant_id WHERE c.token_digest=? AND c.user_id=? AND c.tenant_id=? AND c.consumed_at IS NULL AND c.expires_at>? AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND NOT EXISTS(SELECT 1 FROM auth_membership m WHERE m.tenant_id=u.tenant_id AND m.user_id=u.id AND m.status='suspended')",
+            "SELECT c.expected_password_hash FROM auth_mfa_challenge c JOIN auth_user u ON u.id=c.user_id AND u.tenant_id=c.tenant_id JOIN auth_tenant t ON t.id=u.tenant_id WHERE c.token_digest=? AND c.user_id=? AND c.tenant_id=? AND c.consumed_at IS NULL AND c.expires_at>? AND c.attempt_count<? AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND NOT EXISTS(SELECT 1 FROM auth_membership m WHERE m.tenant_id=u.tenant_id AND m.user_id=u.id AND m.status='suspended')",
             QueryOptions::new().bind_all(&parameters),
         )
         .await
@@ -601,10 +625,11 @@ async fn consume_mfa_login_tx(
         id(value.user_id),
         id(value.tenant_id),
         now_time.clone(),
+        integer(i64::from(max_attempts)),
     ];
     let n = tx
         .execute_async(
-            "UPDATE auth_mfa_challenge SET consumed_at=? WHERE token_digest=? AND user_id=? AND tenant_id=? AND consumed_at IS NULL AND expires_at>?",
+            "UPDATE auth_mfa_challenge SET consumed_at=? WHERE token_digest=? AND user_id=? AND tenant_id=? AND consumed_at IS NULL AND expires_at>? AND attempt_count<?",
             QueryOptions::new().bind_all(&parameters),
         )
         .await
@@ -821,7 +846,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         )
         .await
         .map_err(error)?;
-        audit_row(&mut *tx, audit.as_ref(), now).await?;
+        backfill_user_tenant_and_audit(&mut *tx, user, audit, now).await?;
         tx.commit_async().await.map_err(error)
     }
 
@@ -851,9 +876,10 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         challenge: &[u8],
         session: &Session,
         passkey: &PasskeyRecord,
+        mfa_challenge: Option<(&[u8], Timestamp)>,
         audit: Option<AuditEvent>,
         now: Timestamp,
-    ) -> Result<(), AuthError> {
+    ) -> Result<SignInTransition, AuthError> {
         let now_time = time(now)?;
         let mut connection = self.acquire_configured().await?;
         let mut tx = connection
@@ -864,7 +890,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             text(kind),
             bytes(challenge),
             id(session.user_id),
-            now_time.clone(),
+            now_time,
         ];
         let n = tx
             .execute_async(
@@ -905,23 +931,27 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         if live != 1 {
             return Err(AuthError::Unauthorized);
         }
-        let parameters = [
-            id(session.id),
-            id(session.user_id),
-            id(session.tenant_id),
-            bytes(&session.token_digest),
-            time(session.expires_at)?,
-            now_time.clone(),
-            now_time,
-        ];
-        tx.execute_async(
-            "INSERT INTO auth_session(id,user_id,tenant_id,token_digest,expires_at,created_at,last_seen_at) VALUES(?,?,?,?,?,?,?)",
-            QueryOptions::new().bind_all(&parameters),
+        let mfa_enabled = finish_passwordless_sign_in(
+            &mut *tx,
+            session.user_id,
+            session.tenant_id,
+            session.id,
+            &session.token_digest,
+            session.expires_at,
+            mfa_challenge,
+            audit,
+            now,
         )
-        .await
-        .map_err(error)?;
-        audit_row(&mut *tx, audit.as_ref(), now).await?;
-        tx.commit_async().await.map_err(error)
+        .await?;
+        tx.commit_async().await.map_err(error)?;
+        if mfa_enabled {
+            Ok(SignInTransition::MfaPending {
+                user_id: session.user_id,
+                tenant_id: session.tenant_id,
+            })
+        } else {
+            Ok(SignInTransition::Session(session.clone()))
+        }
     }
 
     async fn user_tenant(&self, user: Id) -> Result<Id, AuthError> {
@@ -984,6 +1014,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
     async fn complete_mfa_login(
         &self,
         digest: &[u8],
+        max_attempts: i32,
         value: &Session,
         recovery_digest: Option<&[u8]>,
         totp_step: Option<i64>,
@@ -999,6 +1030,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         consume_mfa_login_tx(
             &mut *tx,
             digest,
+            max_attempts,
             value,
             recovery_digest,
             totp_step,
@@ -1031,10 +1063,21 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         tx.commit_async().await.map_err(error)
     }
 
-    async fn save_mfa(&self, user: Id, secret_crypt: &[u8], key_id: &str) -> Result<(), AuthError> {
+    async fn save_mfa(
+        &self,
+        user: Id,
+        secret_crypt: &[u8],
+        key_id: &str,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let mut connection = self.acquire_configured().await?;
+        let mut tx = connection
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(error)?;
         let parameters = [id(user), bytes(secret_crypt), text(key_id)];
-        let count = self
-            .provider
+        let count = tx
             .execute_async(
                 "INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at,last_used_totp_step) VALUES(?,?,?,NULL,NULL) ON CONFLICT(user_id) DO UPDATE SET totp_secret_crypt=excluded.totp_secret_crypt,key_id=excluded.key_id,last_used_totp_step=NULL WHERE auth_mfa.enabled_at IS NULL",
                 QueryOptions::new().bind_all(&parameters),
@@ -1044,7 +1087,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         if count != 1 {
             return Err(AuthError::Conflict);
         }
-        Ok(())
+        backfill_user_tenant_and_audit(&mut *tx, user, audit, now).await?;
+        tx.commit_async().await.map_err(error)
     }
 
     async fn load_mfa(&self, user: Id) -> Result<neotales_x_auth_core::MfaFactor, AuthError> {
@@ -1067,14 +1111,19 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         &self,
         user: Id,
         secret_crypt: &[u8],
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
         if now <= Timestamp::UNIX_EPOCH {
             return Err(AuthError::Invalid);
         }
+        let mut connection = self.acquire_configured().await?;
+        let mut tx = connection
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(error)?;
         let parameters = [time(now)?, id(user), bytes(secret_crypt)];
-        let n = self
-            .provider
+        let n = tx
             .execute_async(
                 "UPDATE auth_mfa SET enabled_at=? WHERE user_id=? AND totp_secret_crypt=? AND enabled_at IS NULL",
                 QueryOptions::new().bind_all(&parameters),
@@ -1084,7 +1133,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         if n != 1 {
             return Err(AuthError::Conflict);
         }
-        Ok(())
+        backfill_user_tenant_and_audit(&mut *tx, user, audit, now).await?;
+        tx.commit_async().await.map_err(error)
     }
 
     async fn insert_recovery_code(

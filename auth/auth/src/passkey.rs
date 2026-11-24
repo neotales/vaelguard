@@ -6,7 +6,9 @@
 //! deletes that row.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use neotales_x_auth_core::{AuthError, AuthStore, Id, PasskeyRecord, Session, Timestamp};
+use neotales_x_auth_core::{
+    AuthError, AuthStore, Id, PasskeyRecord, Session, SignInTransition, Timestamp,
+};
 use time::Duration;
 use url::Url;
 use webauthn_rs::prelude::{
@@ -14,7 +16,7 @@ use webauthn_rs::prelude::{
     RegisterPublicKeyCredential, WebauthnBuilder,
 };
 
-use crate::{Auth, IssuedSession, Meta};
+use crate::{Auth, IssuedSession, Meta, SignInCompletion};
 
 const KIND_REGISTER: &str = "passkey_register";
 const KIND_LOGIN: &str = "passkey_login";
@@ -237,7 +239,7 @@ impl<S: AuthStore> Auth<'_, S> {
         Ok(response)
     }
 
-    /// Finish passkey login and issue a session.
+    /// Finish passkey login and issue a session (or an MFA challenge when MFA is enabled).
     ///
     /// # Errors
     /// Returns `Invalid` for a malformed client response, `Unauthorized` for a missing
@@ -250,7 +252,7 @@ impl<S: AuthStore> Auth<'_, S> {
         origin: &str,
         credential: serde_json::Value,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         self.finish_passkey_login_with(None, rp_id, origin, credential, now)
             .await
     }
@@ -262,7 +264,7 @@ impl<S: AuthStore> Auth<'_, S> {
         origin: &str,
         credential: serde_json::Value,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         let challenge = client_challenge(&credential)?;
         let (user, ceremony) = self
             .store
@@ -311,14 +313,24 @@ impl<S: AuthStore> Auth<'_, S> {
             .await
             .map_err(crate::hide_missing)?;
         let token = crate::random_secret()?;
-        let (keyed, digest_hex) = self.session_digest(token.expose());
+        let (keyed_session, digest_hex) = self.session_digest(token.expose());
         let session = Session {
             id: Id::now_v7(),
             user_id: user,
             tenant_id: tenant,
-            token_digest: crate::versioned(keyed),
+            token_digest: crate::versioned(keyed_session),
             expires_at: now + self.policy.session_ttl,
         };
+        #[cfg(feature = "mfa")]
+        let mfa_token = crate::random_secret()?;
+        #[cfg(feature = "mfa")]
+        let mfa_digest = crate::versioned(crate::keyed(&self.key, "mfa-pending", mfa_token.expose()));
+        #[cfg(feature = "mfa")]
+        let mfa_expires = now + Duration::minutes(5);
+        #[cfg(feature = "mfa")]
+        let mfa_challenge = Some((mfa_digest.as_slice(), mfa_expires));
+        #[cfg(not(feature = "mfa"))]
+        let mfa_challenge: Option<(&[u8], Timestamp)> = None;
         let audit = self.audit_event(
             meta,
             Some(tenant),
@@ -327,10 +339,41 @@ impl<S: AuthStore> Auth<'_, S> {
             Some(("session", session.id)),
             "ok",
         );
-        self.store
-            .complete_passkey_login(KIND_LOGIN, &challenge, &session, &record, audit, now)
-            .await?;
-        Ok(IssuedSession { token, digest_hex })
+        match self
+            .store
+            .complete_passkey_login(
+                KIND_LOGIN,
+                &challenge,
+                &session,
+                &record,
+                mfa_challenge,
+                audit,
+                now,
+            )
+            .await?
+        {
+            SignInTransition::Session(_) => {
+                let issued = IssuedSession { token, digest_hex };
+                #[cfg(feature = "mfa")]
+                {
+                    Ok(crate::SignInResult::Session(issued))
+                }
+                #[cfg(not(feature = "mfa"))]
+                {
+                    Ok(issued)
+                }
+            }
+            SignInTransition::MfaPending { .. } => {
+                #[cfg(feature = "mfa")]
+                {
+                    Ok(crate::SignInResult::Pending(crate::PendingSignIn(mfa_token)))
+                }
+                #[cfg(not(feature = "mfa"))]
+                {
+                    Err(AuthError::Unauthorized)
+                }
+            }
+        }
     }
 }
 
@@ -410,7 +453,7 @@ impl<S: AuthStore> crate::Call<'_, S> {
         origin: &str,
         credential: serde_json::Value,
         now: Timestamp,
-    ) -> Result<IssuedSession, AuthError> {
+    ) -> Result<SignInCompletion, AuthError> {
         self.auth
             .finish_passkey_login_with(Some(self.meta()), rp_id, origin, credential, now)
             .await

@@ -546,9 +546,18 @@ impl AuditEvent {
 pub trait AuthStore: Send + Sync {
     /// Insert or replace an unconfirmed factor; never replace a confirmed factor.
     ///
+    /// When `audit` is `Some`, its row commits in the same transaction.
+    ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
-    async fn save_mfa(&self, user: Id, secret_crypt: &[u8], key_id: &str) -> Result<(), AuthError> {
-        let _ = (user, secret_crypt, key_id);
+    async fn save_mfa(
+        &self,
+        user: Id,
+        secret_crypt: &[u8],
+        key_id: &str,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (user, secret_crypt, key_id, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Load the factor, including an unconfirmed enrollment.
@@ -558,14 +567,17 @@ pub trait AuthStore: Send + Sync {
     }
     /// Enable the exact factor that was verified, refusing concurrent replacement.
     ///
+    /// When `audit` is `Some`, its row commits in the same transaction.
+    ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn enable_mfa(
         &self,
         user: Id,
         secret_crypt: &[u8],
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (user, secret_crypt, now);
+        let _ = (user, secret_crypt, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Insert a keyed digest of a recovery code.
@@ -618,22 +630,34 @@ pub trait AuthStore: Send + Sync {
         let _ = (digest, limit, now);
         Err(AuthError::Unsupported)
     }
-    /// Consume a pending digest and atomically insert its session. Invalid/expired tokens are unauthorized.
+    /// Consume a pending digest and atomically insert its session. Invalid/expired/locked tokens
+    /// are unauthorized.
     ///
+    /// Enforces `attempt_count < max_attempts` atomically in the transaction.
     /// When `totp_step` is `Some`, atomically verifies `last_used_totp_step < totp_step` and updates it.
     /// When `audit` is `Some`, its row commits in the same transaction.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_mfa_login(
         &self,
         digest: &[u8],
+        max_attempts: i32,
         session: &Session,
         recovery_digest: Option<&[u8]>,
         totp_step: Option<i64>,
         audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (digest, session, recovery_digest, totp_step, audit, now);
+        let _ = (
+            digest,
+            max_attempts,
+            session,
+            recovery_digest,
+            totp_step,
+            audit,
+            now,
+        );
         Err(AuthError::Unsupported)
     }
     /// Resolve the user associated with an unexpired, unlocked MFA challenge without consuming it.
@@ -697,22 +721,33 @@ pub trait AuthStore: Send + Sync {
         let _ = user;
         Err(AuthError::Unsupported)
     }
-    /// Delete the ceremony row, update the credential, and insert the session, in one transaction.
+    /// Delete the ceremony row, update the credential, and either insert the session or open an
+    /// MFA challenge when enabled, in one transaction.
     ///
     /// The ceremony's user must be `session.user_id`. A missing or expired ceremony, or a
     /// credential that is not that user's, is `Unauthorized` and leaves the session unwritten.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[allow(clippy::too_many_arguments)]
     async fn complete_passkey_login(
         &self,
         kind: &str,
         challenge: &[u8],
         session: &Session,
         passkey: &PasskeyRecord,
+        mfa_challenge: Option<(&[u8], Timestamp)>,
         audit: Option<AuditEvent>,
         now: Timestamp,
-    ) -> Result<(), AuthError> {
-        let _ = (kind, challenge, session, passkey, audit, now);
+    ) -> Result<SignInTransition, AuthError> {
+        let _ = (
+            kind,
+            challenge,
+            session,
+            passkey,
+            mfa_challenge,
+            audit,
+            now,
+        );
         Err(AuthError::Unsupported)
     }
     /// Resolve an account's tenant for session issuance.

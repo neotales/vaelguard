@@ -26,7 +26,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     let secret = b"12345678901234567890";
     let ciphertext = mfa::encrypt_secret(&key, secret, user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key")
+        .save_mfa(user.id, &ciphertext, "test-key", None, now)
         .await
         .unwrap();
     assert!(store.load_mfa(user.id).await.unwrap().enabled_at.is_none());
@@ -237,7 +237,7 @@ async fn password_change_invalidates_pending_mfa() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key")
+        .save_mfa(user.id, &ciphertext, "test-key", None, now)
         .await
         .unwrap();
     auth.confirm_totp(user.id, "test-key", &key, "287082", now)
@@ -302,7 +302,7 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key")
+        .save_mfa(user.id, &ciphertext, "test-key", None, t0)
         .await
         .unwrap();
     // At t=35 (step 1), RFC 6238 sample code for 12345678901234567890 is 287082.
@@ -440,7 +440,7 @@ async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key")
+        .save_mfa(user.id, &ciphertext, "test-key", None, now)
         .await
         .unwrap();
     auth.confirm_totp(user.id, "test-key", &key, "287082", now)
@@ -448,16 +448,6 @@ async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
         .unwrap();
 
     // Insert a 6-digit recovery code ("999888") to verify 6-char recovery codes are NOT misclassified.
-    let mut rec_digest = vec![1_u8];
-    rec_digest.extend_from_slice(
-        &auth
-            .proof_digest(neotales_x_auth_core::Purpose::EmailOtp, "dummy")
-            .0,
-    );
-    // Use store directly via auth's internal recovery digest scheme: compute token_digest-like digest?
-    // Even simpler: use Auth::digest indirectly? Not pub, so let's insert a known blake3 digest OR check
-    // Wait: issue_recovery_code returns 16-char base64url; to test 6-char recovery, test the exact digest
-    // computed by `neotales_x_auth::token_digest(&[1; 32], "recovery", "999888")`.
     let (keyed, _) = neotales_x_auth::token_digest(&[1; 32], "mfa-recovery", "999888");
     let mut six_char_digest = Vec::with_capacity(33);
     six_char_digest.push(1);
@@ -542,7 +532,7 @@ async fn social_sign_in_enforces_mfa_challenge() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user_id.as_bytes()).unwrap();
     store
-        .save_mfa(user_id, &ciphertext, "test-key")
+        .save_mfa(user_id, &ciphertext, "test-key", None, now)
         .await
         .unwrap();
     auth.confirm_totp(user_id, "test-key", &key, "287082", now)
@@ -581,4 +571,85 @@ async fn social_sign_in_enforces_mfa_challenge() {
     auth.resolve_session(second.token().expose(), now)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_audits_mfa() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = open(path).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store.create_tenant(tenant, "mfa-audit", now).await.unwrap();
+    let auth = Auth::new(&store, [1; 32], Policy::default()).auditing(true);
+    let hash = hash_password(b"a sufficient password").unwrap();
+    let user = auth
+        .sign_up(tenant, "audit-mfa@example.test", &hash, now)
+        .await
+        .unwrap();
+    let key = [2; 32];
+
+    let call = auth.call().actor(user.id).ip("127.0.0.1");
+    let secret = call.enroll_totp(user.id, "test-key", &key, now).await.unwrap();
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, secret.expose()).unwrap();
+    let code = mfa::totp_code(&raw, 59);
+    call.confirm_totp(user.id, "test-key", &key, &code, now)
+        .await
+        .unwrap();
+
+    let enrolled_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_audit WHERE action='auth.mfa.enrolled' AND tenant_id=? AND actor_id=?",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .bind(user.id.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enrolled_rows, 1);
+
+    let enabled_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_audit WHERE action='auth.mfa.enabled' AND tenant_id=? AND actor_id=?",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .bind(user.id.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(enabled_rows, 1);
+
+    // Direct store call to complete_mfa_login must refuse when attempt_count == max_attempts.
+    let mut challenge_digest = vec![1_u8];
+    challenge_digest.extend_from_slice(&[9_u8; 32]);
+    store
+        .create_mfa_pending(
+            &challenge_digest,
+            user.id,
+            tenant,
+            None,
+            now + time::Duration::minutes(5),
+            now,
+        )
+        .await
+        .unwrap();
+    store
+        .record_mfa_failure(&challenge_digest, 2, now)
+        .await
+        .unwrap();
+    store
+        .record_mfa_failure(&challenge_digest, 2, now)
+        .await
+        .unwrap();
+    let session = neotales_x_auth_core::Session {
+        id: Id::now_v7(),
+        user_id: user.id,
+        tenant_id: tenant,
+        token_digest: vec![1_u8; 33],
+        expires_at: now + time::Duration::hours(1),
+    };
+    let err = store
+        .complete_mfa_login(&challenge_digest, 2, &session, None, None, None, now)
+        .await
+        .unwrap_err();
+    assert_eq!(err, AuthError::Unauthorized);
 }

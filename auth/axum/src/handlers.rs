@@ -254,7 +254,12 @@ pub async fn sign_up<S: AuthStore + 'static>(
 
 #[cfg(all(
     feature = "session",
-    any(feature = "password", feature = "email-signin", feature = "social")
+    any(
+        feature = "password",
+        feature = "email-signin",
+        feature = "social",
+        feature = "passkey"
+    )
 ))]
 pub(crate) async fn sign_in_completion_response<S: AuthStore + 'static>(
     state: &AuthState<S>,
@@ -356,18 +361,6 @@ struct MfaFinish {
 }
 
 #[cfg(all(feature = "mfa", feature = "session"))]
-async fn mfa_user<S: AuthStore + 'static>(
-    state: &AuthState<S>,
-    token: String,
-) -> Result<neotales_x_auth_core::Id, Response> {
-    state
-        .auth()
-        .resolve_session(&token, now())
-        .await
-        .map(|s| s.user_id)
-        .map_err(auth_error)
-}
-#[cfg(all(feature = "mfa", feature = "session"))]
 pub(crate) async fn mfa_enroll<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -375,15 +368,14 @@ pub(crate) async fn mfa_enroll<S: AuthStore + 'static>(
     if let Err(r) = guard(&state, &request) {
         return r;
     }
-    let token = match cookie(&request, state.session_cookie()) {
-        Some(token) => token.to_owned(),
-        None => return fail(StatusCode::UNAUTHORIZED, "unauthorized"),
-    };
-    let user = match mfa_user(&state, token).await {
-        Ok(u) => u,
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_active_member_session(&state, check).await {
+        Ok(session) => session,
         Err(r) => return r,
     };
-    match state.auth().enroll_totp(user, "primary", &state.key).await {
+    let call = call.actor(session.user_id);
+    match call.enroll_totp(session.user_id, "primary", &state.key, now()).await {
         Ok(secret) => (StatusCode::OK, Json(json!({"secret":secret.expose()}))).into_response(),
         Err(e) => auth_error(e),
     }
@@ -396,21 +388,19 @@ pub(crate) async fn mfa_confirm<S: AuthStore + 'static>(
     if let Err(r) = guard(&state, &request) {
         return r;
     }
-    let token = match cookie(&request, state.session_cookie()) {
-        Some(token) => token.to_owned(),
-        None => return fail(StatusCode::UNAUTHORIZED, "unauthorized"),
-    };
-    let user = match mfa_user(&state, token).await {
-        Ok(u) => u,
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_active_member_session(&state, check).await {
+        Ok(session) => session,
         Err(r) => return r,
     };
+    let call = call.actor(session.user_id);
     let body: MfaCode = match json_body(request, &state).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    match state
-        .auth()
-        .confirm_totp(user, "primary", &state.key, &body.code, now())
+    match call
+        .confirm_totp(session.user_id, "primary", &state.key, &body.code, now())
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -425,12 +415,12 @@ pub(crate) async fn mfa_finish<S: AuthStore + 'static>(
     if let Err(r) = guard(&state, &request) {
         return r;
     }
+    let call = call_for(&state, &request);
     let body: MfaFinish = match json_body(request, &state).await {
         Ok(v) => v,
         Err(r) => return r,
     };
-    match state
-        .auth()
+    match call
         .finish_mfa(&body.token, &body.code, "primary", &state.key, now())
         .await
     {
@@ -455,29 +445,6 @@ struct PasskeyLoginBegin {
 #[derive(Deserialize)]
 struct PasskeyFinish {
     credential: serde_json::Value,
-}
-
-#[cfg(feature = "passkey")]
-async fn session_user<S: AuthStore + 'static>(
-    state: &AuthState<S>,
-    token: String,
-) -> Result<neotales_x_auth_core::Id, Response> {
-    state
-        .auth()
-        .resolve_session(&token, now())
-        .await
-        .map(|session| session.user_id)
-        .map_err(auth_error)
-}
-
-#[cfg(feature = "passkey")]
-fn session_token<S: AuthStore + 'static>(
-    state: &AuthState<S>,
-    request: &Request,
-) -> Result<String, Response> {
-    cookie(request, state.session_cookie())
-        .map(str::to_owned)
-        .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
 #[cfg(feature = "passkey")]
@@ -506,17 +473,15 @@ pub(crate) async fn passkey_register_begin<S: AuthStore + 'static>(
         Ok(party) => party,
         Err(response) => return response,
     };
-    let token = match session_token(&state, &request) {
-        Ok(token) => token,
-        Err(response) => return response,
-    };
-    let user = match session_user(&state, token).await {
-        Ok(user) => user,
-        Err(response) => return response,
-    };
+    let check = session_check(&state, &request);
     let call = call_for(&state, &request);
+    let session = match require_active_member_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     match call
-        .begin_passkey_registration(user, rp_id, origin, now())
+        .begin_passkey_registration(session.user_id, rp_id, origin, now())
         .await
     {
         Ok(challenge) => (StatusCode::OK, Json(challenge)).into_response(),
@@ -537,15 +502,13 @@ pub(crate) async fn passkey_register_finish<S: AuthStore + 'static>(
         Ok(party) => party,
         Err(response) => return response,
     };
-    let token = match session_token(&state, &request) {
-        Ok(token) => token,
-        Err(response) => return response,
-    };
-    let user = match session_user(&state, token).await {
-        Ok(user) => user,
-        Err(response) => return response,
-    };
+    let check = session_check(&state, &request);
     let call = call_for(&state, &request);
+    let session = match require_active_member_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let rp_id = rp_id.to_owned();
     let origin = origin.to_owned();
     let body: PasskeyFinish = match json_body(request, &state).await {
@@ -553,7 +516,7 @@ pub(crate) async fn passkey_register_finish<S: AuthStore + 'static>(
         Err(response) => return response,
     };
     match call
-        .finish_passkey_registration(user, &rp_id, &origin, body.credential, now())
+        .finish_passkey_registration(session.user_id, &rp_id, &origin, body.credential, now())
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -610,22 +573,10 @@ pub(crate) async fn passkey_login_finish<S: AuthStore + 'static>(
         Ok(body) => body,
         Err(response) => return response,
     };
-    match call
+    let result = call
         .finish_passkey_login(&rp_id, &origin, body.credential, now())
-        .await
-    {
-        Ok(issued) => {
-            let token = issued.token().expose().to_owned();
-            let mut response = match state.auth().resolve_session(&token, now()).await {
-                Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
-                Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
-            };
-            append_cookie(&mut response, &session_cookie(&state, &token));
-            rotate_csrf_cookie(&state, &mut response);
-            response
-        }
-        Err(error) => auth_error(error),
-    }
+        .await;
+    sign_in_completion_response(&state, result).await
 }
 
 /// Revoke the presented session and clear its cookie.

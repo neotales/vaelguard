@@ -118,7 +118,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
     let secret = b"12345678901234567890";
     let ciphertext = totp::encrypt_secret(&key, secret, user.id.as_bytes()).expect("enrollment");
     store
-        .save_mfa(user.id, &ciphertext, "conformance-key")
+        .save_mfa(user.id, &ciphertext, "conformance-key", None, now)
         .await
         .expect("factor");
     let factor = store.load_mfa(user.id).await.expect("factor");
