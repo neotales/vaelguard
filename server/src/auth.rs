@@ -1,10 +1,11 @@
 //! The authenticated application: a SQLite-backed auth store, a bootstrap
-//! administrator, and the signed-in write routes.
+//! administrator, and the signed-in admin and list routes.
 //!
 //! The store is opened through `neotales-x-auth-store-sqlite`, which speaks
-//! `neotales-dbapi`; this crate does not open a second `SQLx` pool. The session
-//! cookie, the CSRF cookie, and the CSRF header keep the x-auth defaults:
-//! `neotales.session`, `neotales.csrf`, and `x-csrf-token`.
+//! `neotales-dbapi`; this crate does not open a second `SQLx` pool. By default on
+//! loopback HTTP (`cookie_secure = false`), the session cookie, CSRF cookie, and
+//! CSRF header keep the x-auth defaults (`neotales.session`, `neotales.csrf`,
+//! `x-csrf-token`); when `cookie_secure = true`, cookies use `__Host-` prefixes.
 //!
 //! The accounts, groups, and permissions the routes create are not secrets. The
 //! lists select identifiers and names only: no password hash, session token
@@ -16,24 +17,30 @@
 #![allow(clippy::result_large_err)]
 
 use std::fmt;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{FromRequest, Path as AxumPath, Request, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{FromRequest, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, Pool, QueryOptions, Row, Value};
-use neotales_x_auth::{Auth, Policy, hash_password};
-use neotales_x_auth_axum::{AuthRouter, AuthState};
-use neotales_x_auth_core::{AuthError, AuthStore, Id, MembershipStatus, Timestamp};
+use neotales_dbapi::{
+    DbType, Parameter, Pool, QueryOptions, Row, SqlitePool as _, Transaction as DbTransaction,
+    Value,
+};
+use neotales_x_auth::{hash_password, normalized_email};
+use neotales_x_auth_axum::{AuthRouter, AuthState, call_for, guard};
+use neotales_x_auth_core::{AuthError, AuthStore, Id, MembershipStatus, SEEDED_ROLES, Timestamp};
 use neotales_x_auth_store_sqlite::{OpenError, SqliteStore};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use zeroize::Zeroizing;
+
+pub use neotales_x_auth_axum::{cookie, origin_matches};
 
 /// Database file the process opens when no other path is given.
 pub const DEFAULT_DATABASE: &str = "nav.sqlite";
@@ -51,23 +58,41 @@ const KEY_VARIABLE: &str = "NAV_AUTH_KEY";
 const ADMIN_EMAIL_VARIABLE: &str = "NAV_ADMIN_EMAIL";
 /// Environment variable holding the first administrator's password.
 const ADMIN_PASSWORD_VARIABLE: &str = "NAV_ADMIN_PASSWORD";
-/// The header a state-changing request echoes the CSRF cookie in.
-const CSRF_HEADER: &str = "x-csrf-token";
-/// The origin names the x-auth router accepts by default, on any port.
-const LOCAL_ORIGINS: [&str; 3] = ["http://localhost", "http://127.0.0.1", "http://[::1]"];
+/// Optional environment toggle (`1`/`true`) to include Vite's loopback dev origins.
+const VITE_DEV_ORIGIN_VARIABLE: &str = "NAV_VITE_DEV_ORIGIN";
+/// Default `Host` header values accepted by the loopback listener.
+const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"];
+/// Default exact `Origin` values accepted on state-changing requests.
+const DEFAULT_ALLOWED_ORIGINS: [&str; 3] = [
+    "http://127.0.0.1:8787",
+    "http://localhost:8787",
+    "http://[::1]:8787",
+];
+/// Vite development origins enabled when `with_vite_dev_origin(true)` or `NAV_VITE_DEV_ORIGIN` is set.
+const VITE_DEV_ORIGINS: [&str; 3] = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://[::1]:5173",
+];
 /// Tenant name used when the store has no tenant yet. Not a secret.
 const TENANT_NAME: &str = "navault";
+const CSP_HEADER_VALUE: &str =
+    "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
 
-/// How [`app`] and [`app_with`] find the database, the digest key, and the first
-/// administrator.
+/// How [`app`] and [`app_with`] find the database, the digest key, the first
+/// administrator, and HTTP transport security policies.
 ///
 /// A key or administrator supplied here wins over the environment. The
 /// environment is read only for what is missing, and the administrator
-/// variables are read only when the store has no user yet.
+/// variables are read only when the store has no user yet (or during single-user
+/// recovery verification).
 pub struct Settings {
     database: PathBuf,
-    key: Option<[u8; KEY_LEN]>,
+    key: Option<Zeroizing<[u8; KEY_LEN]>>,
     admin: Option<Admin>,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    cookie_secure: bool,
 }
 
 /// The first administrator's credentials, held only long enough to hash them.
@@ -77,21 +102,39 @@ struct Admin {
 }
 
 impl Settings {
-    /// Settings for the database at `database`, with the key and administrator
-    /// taken from the environment when they are needed.
+    /// Settings for the database at `database`, with loopback port `8787` Host/Origin
+    /// allowlists and `cookie_secure = false` for local HTTP.
     #[must_use]
     pub fn new(database: impl Into<PathBuf>) -> Self {
+        let mut allowed_origins: Vec<String> = DEFAULT_ALLOWED_ORIGINS
+            .iter()
+            .map(|origin| (*origin).to_owned())
+            .collect();
+        if std::env::var(VITE_DEV_ORIGIN_VARIABLE)
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        {
+            for origin in VITE_DEV_ORIGINS {
+                allowed_origins.push(origin.to_owned());
+            }
+        }
         Self {
             database: database.into(),
             key: None,
             admin: None,
+            allowed_hosts: DEFAULT_ALLOWED_HOSTS
+                .iter()
+                .map(|host| (*host).to_owned())
+                .collect(),
+            allowed_origins,
+            cookie_secure: false,
         }
     }
 
     /// Use `key` as the digest key instead of `NAV_AUTH_KEY` or `auth.key`.
     #[must_use]
-    pub fn with_key(mut self, key: [u8; KEY_LEN]) -> Self {
-        self.key = Some(key);
+    pub fn with_key(mut self, mut key: [u8; KEY_LEN]) -> Self {
+        self.key = Some(Zeroizing::new(key));
+        zeroize::Zeroize::zeroize(&mut key);
         self
     }
 
@@ -102,6 +145,55 @@ impl Settings {
             email: email.into(),
             password: Zeroizing::new(password.into()),
         });
+        self
+    }
+
+    /// Replace the accepted `Host` header values (host and port).
+    #[must_use]
+    pub fn with_allowed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_hosts = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Replace the exact `Origin` values accepted on state-changing requests.
+    #[must_use]
+    pub fn with_allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_origins = origins.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Include or exclude Vite's loopback dev origins (`:5173`) in `allowed_origins`.
+    #[must_use]
+    pub fn with_vite_dev_origin(mut self, enabled: bool) -> Self {
+        if enabled {
+            for origin in VITE_DEV_ORIGINS {
+                if !self
+                    .allowed_origins
+                    .iter()
+                    .any(|existing| existing == origin)
+                {
+                    self.allowed_origins.push(origin.to_owned());
+                }
+            }
+        } else {
+            self.allowed_origins
+                .retain(|existing| !VITE_DEV_ORIGINS.contains(&existing.as_str()));
+        }
+        self
+    }
+
+    /// Configure whether cookies carry `Secure` and `__Host-` prefixes (for TLS).
+    #[must_use]
+    pub fn with_cookie_secure(mut self, secure: bool) -> Self {
+        self.cookie_secure = secure;
         self
     }
 
@@ -172,59 +264,37 @@ impl From<AuthError> for StartupError {
 /// Build the application: open the store at `NAV_AUTH_KEY`'s default location,
 /// bootstrap the tenant and administrator, and mount the auth and list routes.
 ///
-/// The database is [`DEFAULT_DATABASE`] (`./nav.sqlite`). The digest key comes
-/// from `NAV_AUTH_KEY` (64 hexadecimal characters) or from `auth.key` beside the
-/// database, created with 32 random bytes when absent. The administrator
-/// variables are read only when the store has no user.
-///
 /// # Errors
-///
 /// Returns [`StartupError`] when the store cannot be opened, the key is
-/// malformed, or a new store has no administrator variables. The error never
-/// contains a password or the key.
+/// malformed, or a new store has no administrator variables.
 pub async fn app() -> Result<Router, StartupError> {
     app_with(Settings::new(DEFAULT_DATABASE)).await
 }
 
 /// Build the application from explicit [`Settings`].
 ///
-/// Routes: `GET /health`, the x-auth defaults (`POST /sign-in`, `POST /sign-out`,
-/// `GET /session`, ...), `POST /sign-up`, `POST /roles`, `POST /permissions`,
+/// Every management route (`POST /sign-up`, `POST /roles`, `POST /permissions`,
 /// `POST /groups`, `POST /groups/{id}/members`,
-/// `DELETE /groups/{id}/members/{membership_id}`, `POST /memberships`,
-/// `POST /invitations`, `POST /invitations/accept`, `POST /email/verify/request`,
-/// `POST /email/verify`, `POST /password/reset/request`, `POST /password/reset`,
-/// and `GET /users`, `GET /groups`, `GET /permissions`.
-///
-/// Every state-changing route requires a live session cookie, except
-/// `POST /sign-in`. An anonymous call is refused with `401` before its body is
-/// read, even when the origin and CSRF pair are valid. That covers the group
-/// member add and remove, the invitation issue and accept, email verification,
-/// password reset, and sign-out. The three lists require the same session.
-/// `POST /sign-in` stays available to an anonymous caller that presents a valid
-/// origin and CSRF pair.
-///
-/// `/health` remains the only vault claim, and it is always false. The
-/// `embed-ui` file handler is set after these routes, so it answers only paths
-/// no route matched. It serves a built file, or `index.html` for `/` and an
-/// empty path. Any other missing path is 404.
-///
-/// The first administrator is bootstrapped once. The server creates a
-/// `nav_bootstrap` table in the same database and records that user's id there
-/// after the membership and the admin role are written. A start that finds the
-/// row changes no memberships or roles.
+/// `DELETE /groups/{id}/members/{membership_id}`, `POST /memberships`) and
+/// every list route (`GET /users`, `GET /groups`, `GET /permissions`) requires an
+/// active membership and the `admin` or `owner` role before parsing any body.
+/// Proof-issuing routes (`POST /invitations`, `POST /email/verify/request`,
+/// `POST /password/reset/request`) are not registered until a real delivery sink
+/// exists, so they answer `404`.
 ///
 /// # Errors
-///
 /// Returns [`StartupError`] when the store cannot be opened, the key is
-/// malformed, or a new store has no administrator variables.
+/// malformed, or bootstrap/recovery fails closed.
 pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
-    let key = match settings.key {
-        Some(key) => key,
+    let key: Zeroizing<[u8; KEY_LEN]> = match &settings.key {
+        Some(key) => key.clone(),
         None => match std::env::var(KEY_VARIABLE) {
-            Ok(value) => decode_hex(&value).ok_or(StartupError::Key(
-                "NAV_AUTH_KEY must be 64 hexadecimal characters",
-            ))?,
+            Ok(value) => {
+                let value = Zeroizing::new(value);
+                decode_hex(&value).ok_or(StartupError::Key(
+                    "NAV_AUTH_KEY must be 64 hexadecimal characters",
+                ))?
+            }
             Err(std::env::VarError::NotPresent) => load_or_create_key(&settings.database)?,
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(StartupError::Key("NAV_AUTH_KEY is not valid text"));
@@ -233,168 +303,135 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
     };
 
     let store = neotales_x_auth_store_sqlite::open(&settings.database).await?;
-    let tenant = bootstrap(&store, &settings, key).await?;
+    let tenant = bootstrap(&store, &settings).await?;
     let store = Arc::new(store);
-    let shared = Arc::new(Shared {
-        store: Arc::clone(&store),
-        tenant,
-        key: Zeroizing::new(key),
-    });
 
-    let auth = AuthRouter::new(Arc::clone(&store), tenant, key, false)
-        .roles(true)
-        // Tokens this application never issues are discarded. They are not logged.
-        .on_proof(|_email, _kind, _token| {})
-        .sign_up(create_user::<SqliteStore>)
-        .sign_out(sign_out::<SqliteStore>)
-        .role(create_role::<SqliteStore>)
-        .permission(create_permission::<SqliteStore>)
-        .group(create_group::<SqliteStore>)
-        .group_member(add_group_member::<SqliteStore>)
-        .group_member_remove(remove_group_member::<SqliteStore>)
-        .memberships(create_membership::<SqliteStore>)
-        .invitations(issue_invitation::<SqliteStore>)
-        .accept_invitation(accept_invitation::<SqliteStore>)
-        .email_verify_request(email_verify_request::<SqliteStore>)
-        .email_verify(email_verify::<SqliteStore>)
-        .password_reset_request(password_reset_request::<SqliteStore>)
-        .password_reset(password_reset::<SqliteStore>)
-        .into_router();
+    let mut auth_builder =
+        AuthRouter::new(Arc::clone(&store), tenant, *key, settings.cookie_secure)
+            .auditing(true)
+            .roles(true)
+            .allowed_origins(settings.allowed_origins.iter().map(String::as_str))
+            .sign_up(create_user::<SqliteStore>)
+            .sign_out(sign_out::<SqliteStore>)
+            .role(create_role::<SqliteStore>)
+            .permission(create_permission::<SqliteStore>)
+            .group(create_group::<SqliteStore>)
+            .memberships(create_membership::<SqliteStore>)
+            .accept_invitation(accept_invitation::<SqliteStore>)
+            .email_verify(email_verify::<SqliteStore>)
+            .password_reset(password_reset::<SqliteStore>)
+            .route("/users", get(list_users))
+            .route("/groups", get(list_groups))
+            .route("/permissions", get(list_permissions));
 
-    let lists = Router::new()
-        .route("/users", get(list_users))
-        .route("/groups", get(list_groups))
-        .route("/permissions", get(list_permissions))
-        .with_state(shared);
+    if settings.cookie_secure {
+        auth_builder = auth_builder
+            .session_cookie("__Host-neotales.session")
+            .csrf_cookie("__Host-neotales.csrf");
+    }
+
+    let auth = auth_builder.into_router();
+    let allowed_hosts: Arc<[String]> = Arc::from(settings.allowed_hosts);
 
     let router = Router::new()
         .route("/health", get(crate::health))
-        .merge(auth)
-        .merge(lists);
+        .merge(auth);
     #[cfg(feature = "embed-ui")]
     let router = router.fallback(crate::ui::file);
-    Ok(router)
+
+    Ok(router
+        .layer(middleware::from_fn_with_state(
+            allowed_hosts,
+            host_allowlist,
+        ))
+        .layer(middleware::from_fn(security_headers)))
 }
 
-/// State the list routes need: the shared store, the tenant, and the digest key
-/// the session check uses.
-struct Shared {
-    store: Arc<SqliteStore>,
-    tenant: Id,
-    key: Zeroizing<[u8; KEY_LEN]>,
+/// Ensure the store has a tenant and, once, a bootstrapped administrator inside a
+/// single `BEGIN IMMEDIATE` transaction over `nav_system_bootstrap`.
+async fn bootstrap(store: &SqliteStore, settings: &Settings) -> Result<Id, StartupError> {
+    let mut conn = store
+        .provider()
+        .acquire_sqlite_async()
+        .await
+        .map_err(|_| StartupError::Query)?;
+    conn.execute_async("PRAGMA foreign_keys = ON", QueryOptions::new())
+        .await
+        .map_err(|_| StartupError::Query)?;
+    conn.fetch_scalar_async("PRAGMA secure_delete = ON", QueryOptions::new())
+        .await
+        .map_err(|_| StartupError::Query)?;
+    let mut tx = conn
+        .begin_immediate_async()
+        .await
+        .map_err(|_| StartupError::Query)?;
+
+    match bootstrap_tx(&mut *tx, settings).await {
+        Ok(tenant) => {
+            tx.commit_async().await.map_err(|_| StartupError::Query)?;
+            Ok(tenant)
+        }
+        Err(error) => {
+            let _ = tx.rollback_async().await;
+            Err(error)
+        }
+    }
 }
 
-/// Ensure the store has a tenant and, once, a bootstrapped administrator.
-///
-/// Completion is a row in `nav_bootstrap`, a table this server creates through
-/// `neotales-dbapi` in the same SQLite file. The row names the user and is
-/// written only after that user's membership and admin role are in place. Once
-/// it exists, every later start leaves memberships and roles alone, so a revoked
-/// membership stays revoked and a deleted administrator is not replaced.
-///
-/// Without the row:
-///
-/// * an empty store creates the administrator from the settings or the
-///   environment, grants the membership and the admin role, then writes the row;
-/// * a store whose users already include someone holding the admin role records
-///   the earliest such user and changes no status;
-/// * otherwise, when exactly one account row exists and it is live, a missing
-///   membership or admin role is finished and the row is written. That is the
-///   only recovery path; it exists so a start that stopped between `sign_up`,
-///   the membership, and the role can be completed for that same user.
-///
-/// Recovery needs a live single account. A deleted original administrator
-/// alongside some other live user is not recovered into, so the other user is
-/// never promoted. A suspended membership is not missing and is not reactivated.
-///
-/// The password, when it is used at all, is hashed on a blocking executor and
-/// neither it nor the hash is printed.
-async fn bootstrap(
-    store: &SqliteStore,
+async fn bootstrap_tx(
+    conn: &mut dyn DbTransaction<'_>,
     settings: &Settings,
-    key: [u8; KEY_LEN],
 ) -> Result<Id, StartupError> {
-    let tenant = tenant_for(store).await?;
-    ensure_bootstrap_table(store).await?;
+    let tenant = tenant_for_tx(conn).await?;
 
-    // The row is the decision. Once it exists, this start changes nothing about
-    // who belongs or who is an administrator, even when that user is deleted or
-    // its membership is revoked.
-    if bootstrap_row(store).await?.is_some() {
+    if bootstrap_row_tx(conn).await?.is_some() {
         return Ok(tenant);
     }
 
-    if count_users(store, tenant).await? == 0 {
-        create_administrator(store, settings, key, tenant).await?;
+    if count_users_tx(conn, tenant).await? == 0 {
+        create_administrator_tx(conn, settings, tenant).await?;
         return Ok(tenant);
     }
 
-    if adopt_existing_administrator(store, tenant).await? {
+    if adopt_existing_administrator_tx(conn, tenant).await? {
         return Ok(tenant);
     }
 
-    if recover_single_user(store, key, tenant).await? {
-        return Ok(tenant);
-    }
-
+    let _ = recover_single_user_tx(conn, settings, tenant).await?;
     Ok(tenant)
 }
 
-/// Create the completion table when the database does not have it yet.
-///
-/// The table belongs to this server, not to the imported x-auth migration. It
-/// has at most one row: [`write_bootstrap_row`] inserts only into an empty table.
-async fn ensure_bootstrap_table(store: &SqliteStore) -> Result<(), StartupError> {
-    store
-        .provider()
-        .execute_async(
-            "CREATE TABLE IF NOT EXISTS nav_bootstrap(user_id BLOB NOT NULL, completed_at TEXT NOT NULL)",
-            QueryOptions::new(),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
+async fn bootstrap_row_tx(conn: &mut dyn DbTransaction<'_>) -> Result<Option<Id>, StartupError> {
+    conn.fetch_first_async(
+        "SELECT user_id FROM nav_system_bootstrap WHERE singleton=1",
+        QueryOptions::new(),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?
+    .map(|row| {
+        let raw: Vec<u8> = row.read("user_id").map_err(|_| StartupError::Query)?;
+        Id::from_slice(&raw).map_err(|_| StartupError::Query)
+    })
+    .transpose()
+}
+
+async fn write_bootstrap_row_tx(
+    conn: &mut dyn DbTransaction<'_>,
+    user: Id,
+) -> Result<(), StartupError> {
+    conn.execute_async(
+        "INSERT INTO nav_system_bootstrap(singleton,user_id,completed_at) \
+         SELECT 1,?,strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+         WHERE NOT EXISTS (SELECT 1 FROM nav_system_bootstrap WHERE singleton=1)",
+        QueryOptions::new().bind(id_parameter(user)),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?;
     Ok(())
 }
 
-/// The user id the bootstrap table records, when a start completed it.
-async fn bootstrap_row(store: &SqliteStore) -> Result<Option<Id>, StartupError> {
-    store
-        .provider()
-        .fetch_first_async(
-            "SELECT user_id FROM nav_bootstrap LIMIT 1",
-            QueryOptions::new(),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?
-        .map(|row| {
-            let raw: Vec<u8> = row.read("user_id").map_err(|_| StartupError::Query)?;
-            Id::from_slice(&raw).map_err(|_| StartupError::Query)
-        })
-        .transpose()
-}
-
-/// Record `user` as the bootstrapped administrator.
-///
-/// The insert selects from `WHERE NOT EXISTS`, so a repeated or overlapping
-/// start that already wrote the row inserts nothing and the table keeps one row.
-async fn write_bootstrap_row(store: &SqliteStore, user: Id) -> Result<(), StartupError> {
-    store
-        .provider()
-        .execute_async(
-            "INSERT INTO nav_bootstrap(user_id,completed_at) \
-             SELECT ?,strftime('%Y-%m-%dT%H:%M:%fZ','now') \
-             WHERE NOT EXISTS (SELECT 1 FROM nav_bootstrap)",
-            QueryOptions::new().bind(id_parameter(user)),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
-    Ok(())
-}
-
-/// Load the first tenant, creating it on a store that has none.
-async fn tenant_for(store: &SqliteStore) -> Result<Id, StartupError> {
-    let tenant = store
-        .provider()
+async fn tenant_for_tx(conn: &mut dyn DbTransaction<'_>) -> Result<Id, StartupError> {
+    let existing = conn
         .fetch_first_async(
             "SELECT id FROM auth_tenant ORDER BY created_at LIMIT 1",
             QueryOptions::new(),
@@ -403,56 +440,71 @@ async fn tenant_for(store: &SqliteStore) -> Result<Id, StartupError> {
         .map_err(|_| StartupError::Query)?
         .map(|row| read_id(&row).map_err(|_| StartupError::Query))
         .transpose()?;
-    if let Some(tenant) = tenant {
+    if let Some(tenant) = existing {
         return Ok(tenant);
     }
     let tenant = Id::now_v7();
-    store
-        .create_tenant(tenant, TENANT_NAME, Timestamp::now_utc())
-        .await?;
+    conn.execute_async(
+        "INSERT INTO auth_tenant(id,name,status,created_at,updated_at) \
+         VALUES(?,?,'active',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        QueryOptions::new()
+            .bind(id_parameter(tenant))
+            .bind(text_parameter(TENANT_NAME)),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?;
+    for role in SEEDED_ROLES {
+        conn.execute_async(
+            "INSERT INTO auth_role(id,tenant_id,name) VALUES(?,?,?)",
+            QueryOptions::new()
+                .bind(id_parameter(Id::now_v7()))
+                .bind(id_parameter(tenant))
+                .bind(text_parameter(role)),
+        )
+        .await
+        .map_err(|_| StartupError::Query)?;
+    }
     Ok(tenant)
 }
 
-/// Number of accounts in `tenant`, whether live or deleted.
-async fn count_users(store: &SqliteStore, tenant: Id) -> Result<i64, StartupError> {
-    store
-        .provider()
-        .fetch_first_async(
-            "SELECT COUNT(*) AS n FROM auth_user WHERE tenant_id=?",
-            QueryOptions::new().bind(id_parameter(tenant)),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?
-        .ok_or(StartupError::Query)?
-        .read::<i64>("n")
-        .map_err(|_| StartupError::Query)
+async fn count_users_tx(conn: &mut dyn DbTransaction<'_>, tenant: Id) -> Result<i64, StartupError> {
+    conn.fetch_first_async(
+        "SELECT COUNT(*) AS n FROM auth_user WHERE tenant_id=?",
+        QueryOptions::new().bind(id_parameter(tenant)),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?
+    .ok_or(StartupError::Query)?
+    .read::<i64>("n")
+    .map_err(|_| StartupError::Query)
 }
 
-/// The first live account in `tenant`.
-async fn first_live_user(store: &SqliteStore, tenant: Id) -> Result<Option<Id>, StartupError> {
-    store
-        .provider()
-        .fetch_first_async(
-            "SELECT id FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
-            QueryOptions::new().bind(id_parameter(tenant)),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?
-        .map(|row| read_id(&row).map_err(|_| StartupError::Query))
-        .transpose()
+async fn first_live_user_tx(
+    conn: &mut dyn DbTransaction<'_>,
+    tenant: Id,
+) -> Result<Option<(Id, String)>, StartupError> {
+    conn.fetch_first_async(
+        "SELECT id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
+        QueryOptions::new().bind(id_parameter(tenant)),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?
+    .map(|row| {
+        let id = read_id(&row).map_err(|_| StartupError::Query)?;
+        let email: String = row.read("email").map_err(|_| StartupError::Query)?;
+        Ok((id, email))
+    })
+    .transpose()
 }
 
-/// Create the administrator on an empty store: settings first, then the
-/// environment. The password is hashed away from the async worker, and neither
-/// it nor the hash is printed.
-///
-/// The completion row is written last. A start that fails before it leaves the
-/// new account as the only one, which the recovery path finishes for that same
-/// user on the next start.
-async fn create_administrator(
-    store: &SqliteStore,
+fn password_profile(hash: &str) -> String {
+    let phc_parameters = hash.split('$').nth(3).unwrap_or("");
+    json!({ "phc_parameters": phc_parameters }).to_string()
+}
+
+async fn create_administrator_tx(
+    conn: &mut dyn DbTransaction<'_>,
     settings: &Settings,
-    key: [u8; KEY_LEN],
     tenant: Id,
 ) -> Result<(), StartupError> {
     let admin = match &settings.admin {
@@ -463,60 +515,80 @@ async fn create_administrator(
         None => admin_from_env()?,
     };
     let Admin { email, password } = admin;
+    let email = normalized_email(&email)?;
     let hash = tokio::task::spawn_blocking(move || hash_password(password.as_bytes()))
         .await
         .map_err(|_| StartupError::Task)?
         .map_err(StartupError::Auth)?;
-    let user = Auth::new(store, key, Policy::default())
-        .sign_up(tenant, &email, &hash, Timestamp::now_utc())
-        .await?;
-    complete_administrator_access(store, tenant, user.id, key).await?;
-    write_bootstrap_row(store, user.id).await
+    let user_id = Id::now_v7();
+    conn.execute_async(
+        "INSERT INTO auth_user(id,tenant_id,email,status,created_at,updated_at) \
+         VALUES(?,?,?,'active',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        QueryOptions::new()
+            .bind(id_parameter(user_id))
+            .bind(id_parameter(tenant))
+            .bind(text_parameter(&email)),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?;
+    conn.execute_async(
+        "INSERT INTO auth_password(user_id,password_hash,algorithm,parameters,password_changed_at) \
+         VALUES(?,?,'argon2id',?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+        QueryOptions::new()
+            .bind(id_parameter(user_id))
+            .bind(text_parameter(&hash))
+            .bind(text_parameter(&password_profile(&hash))),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?;
+    complete_administrator_access_tx(conn, tenant, user_id).await?;
+    write_bootstrap_row_tx(conn, user_id).await
 }
 
-/// The only recovery path: no completion row, exactly one account row in the
-/// tenant, and that account is live.
-///
-/// A start that stopped after `sign_up` or after the membership left exactly
-/// that. A missing membership or admin role is finished for this user alone, and
-/// the row is written. A suspended membership is not missing and is not
-/// reactivated. When the single row is deleted, nothing is recovered.
-///
-/// Returns whether access was finished and the row written.
-async fn recover_single_user(
-    store: &SqliteStore,
-    key: [u8; KEY_LEN],
+fn configured_admin_email(settings: &Settings) -> Result<Option<String>, StartupError> {
+    let raw = settings
+        .admin
+        .as_ref()
+        .map(|admin| admin.email.clone())
+        .or_else(|| std::env::var(ADMIN_EMAIL_VARIABLE).ok());
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let normalized = normalized_email(&raw).map_err(StartupError::Auth)?;
+    Ok(Some(normalized))
+}
+
+async fn recover_single_user_tx(
+    conn: &mut dyn DbTransaction<'_>,
+    settings: &Settings,
     tenant: Id,
 ) -> Result<bool, StartupError> {
-    if count_users(store, tenant).await? != 1 {
+    if count_users_tx(conn, tenant).await? != 1 {
         return Ok(false);
     }
-    let Some(user) = first_live_user(store, tenant).await? else {
+    let Some((user_id, user_email)) = first_live_user_tx(conn, tenant).await? else {
         return Ok(false);
     };
-    complete_administrator_access(store, tenant, user, key).await?;
-    write_bootstrap_row(store, user).await?;
+    let Some(expected_email) = configured_admin_email(settings)? else {
+        return Err(StartupError::MissingAdmin);
+    };
+    if user_email != expected_email {
+        return Err(StartupError::Auth(AuthError::Unauthorized));
+    }
+    complete_administrator_access_tx(conn, tenant, user_id).await?;
+    write_bootstrap_row_tx(conn, user_id).await?;
     Ok(true)
 }
 
-/// Adopt a store that already has memberships but no completion row, as it is.
-///
-/// The row records the earliest user who already holds the admin role, live or
-/// deleted. Nothing is granted and nobody else is chosen when no user holds it.
-/// Recording a deleted administrator keeps a later live user from being
-/// promoted in its place.
-///
-/// Returns whether an administrator was recorded.
-async fn adopt_existing_administrator(
-    store: &SqliteStore,
+async fn adopt_existing_administrator_tx(
+    conn: &mut dyn DbTransaction<'_>,
     tenant: Id,
 ) -> Result<bool, StartupError> {
-    let user = store
-        .provider()
+    let user = conn
         .fetch_first_async(
             "SELECT u.id FROM auth_user u \
              JOIN auth_membership m ON m.user_id=u.id AND m.tenant_id=u.tenant_id \
-             JOIN auth_membership_role mr ON mr.membership_id=m.id \
+             JOIN auth_membership_role mr ON mr.membership_id=m.id AND mr.tenant_id=m.tenant_id \
              JOIN auth_role r ON r.id=mr.role_id AND r.tenant_id=u.tenant_id \
              WHERE u.tenant_id=? AND r.name='admin' \
              ORDER BY u.created_at LIMIT 1",
@@ -529,34 +601,43 @@ async fn adopt_existing_administrator(
     let Some(user) = user else {
         return Ok(false);
     };
-    write_bootstrap_row(store, user).await?;
+    write_bootstrap_row_tx(conn, user).await?;
     Ok(true)
 }
 
-/// Give `user` a membership in `tenant` and the tenant's `admin` role.
-///
-/// A missing membership is created active. An existing membership keeps its
-/// status, so a suspended membership is never reactivated here. The role
-/// assignment ignores a duplicate. Neither the password nor its hash is read
-/// here, and nothing is printed.
-async fn complete_administrator_access(
-    store: &SqliteStore,
+async fn complete_administrator_access_tx(
+    conn: &mut dyn DbTransaction<'_>,
     tenant: Id,
     user: Id,
-    key: [u8; KEY_LEN],
 ) -> Result<(), StartupError> {
-    let auth = Auth::new(store, key, Policy::default());
-    let now = Timestamp::now_utc();
-    let membership = match auth.membership(tenant, user).await {
-        Ok(membership) => membership,
-        Err(AuthError::NotFound) => {
-            auth.create_membership(tenant, user, MembershipStatus::Active, now)
-                .await?
-        }
-        Err(error) => return Err(StartupError::Auth(error)),
+    let existing = conn
+        .fetch_first_async(
+            "SELECT id FROM auth_membership WHERE tenant_id=? AND user_id=?",
+            QueryOptions::new()
+                .bind(id_parameter(tenant))
+                .bind(id_parameter(user)),
+        )
+        .await
+        .map_err(|_| StartupError::Query)?
+        .map(|row| read_id(&row).map_err(|_| StartupError::Query))
+        .transpose()?;
+    let membership_id = if let Some(id) = existing {
+        id
+    } else {
+        let id = Id::now_v7();
+        conn.execute_async(
+            "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?,?,?,?)",
+            QueryOptions::new()
+                .bind(id_parameter(id))
+                .bind(id_parameter(tenant))
+                .bind(id_parameter(user))
+                .bind(text_parameter(MembershipStatus::Active.as_str())),
+        )
+        .await
+        .map_err(|_| StartupError::Query)?;
+        id
     };
-    let role = store
-        .provider()
+    let role_id = conn
         .fetch_first_async(
             "SELECT id FROM auth_role WHERE tenant_id=? AND name='admin'",
             QueryOptions::new().bind(id_parameter(tenant)),
@@ -565,7 +646,16 @@ async fn complete_administrator_access(
         .map_err(|_| StartupError::Query)?
         .ok_or(StartupError::Query)
         .and_then(|row| read_id(&row).map_err(|_| StartupError::Query))?;
-    auth.assign_role(membership.id, role, now).await?;
+    conn.execute_async(
+        "INSERT INTO auth_membership_role(tenant_id,membership_id,role_id) \
+         VALUES(?,?,?) ON CONFLICT(membership_id,role_id) DO NOTHING",
+        QueryOptions::new()
+            .bind(id_parameter(tenant))
+            .bind(id_parameter(membership_id))
+            .bind(id_parameter(role_id)),
+    )
+    .await
+    .map_err(|_| StartupError::Query)?;
     Ok(())
 }
 
@@ -583,14 +673,15 @@ fn admin_from_env() -> Result<Admin, StartupError> {
     })
 }
 
-/// Decode 64 hexadecimal characters into the 32-byte digest key.
-fn decode_hex(value: &str) -> Option<[u8; KEY_LEN]> {
+/// Decode 64 hexadecimal characters into the 32-byte digest key held in [`Zeroizing`].
+#[must_use]
+pub fn decode_hex(value: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
     let bytes = value.as_bytes();
     if bytes.len() != KEY_LEN * 2 {
         return None;
     }
-    let mut key = [0u8; KEY_LEN];
-    for (pair, slot) in bytes.chunks(2).zip(key.iter_mut()) {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    for (pair, slot) in bytes.as_chunks::<2>().0.iter().zip(key.iter_mut()) {
         let pair = std::str::from_utf8(pair).ok()?;
         *slot = u8::from_str_radix(pair, 16).ok()?;
     }
@@ -611,32 +702,124 @@ fn key_path(database: &Path) -> PathBuf {
     beside_database(database, KEY_FILE)
 }
 
-/// Read the key file, or create it with 32 random bytes.
-fn load_or_create_key(database: &Path) -> Result<[u8; KEY_LEN], StartupError> {
+/// Read the key file, or create it atomically with 32 random bytes.
+fn load_or_create_key(database: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
     let path = key_path(database);
-    match std::fs::metadata(&path) {
+    match std::fs::symlink_metadata(&path) {
         Ok(_) => read_key(&path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => create_key(&path),
         Err(error) => Err(StartupError::Io(error)),
     }
 }
 
-/// Read an existing key file; it must be exactly 32 bytes.
-fn read_key(path: &Path) -> Result<[u8; KEY_LEN], StartupError> {
-    let bytes = std::fs::read(path).map_err(StartupError::Io)?;
-    <[u8; KEY_LEN]>::try_from(bytes.as_slice())
-        .map_err(|_| StartupError::Key("auth.key must contain exactly 32 bytes"))
+/// Read an existing key file; rejects symlinks, group/world permissions, and wrong lengths.
+fn read_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
+    let meta = std::fs::symlink_metadata(path).map_err(StartupError::Io)?;
+    if meta.file_type().is_symlink() {
+        return Err(StartupError::Key("auth.key must not be a symlink"));
+    }
+    if !meta.file_type().is_file() {
+        return Err(StartupError::Key("auth.key must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StartupError::Key(
+                "auth.key permissions must not allow group or world access",
+            ));
+        }
+    }
+
+    let mut file = std::fs::File::open(path).map_err(StartupError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let fd_meta = file.metadata().map_err(StartupError::Io)?;
+        if !fd_meta.file_type().is_file()
+            || fd_meta.dev() != meta.dev()
+            || fd_meta.ino() != meta.ino()
+            || fd_meta.permissions().mode() & 0o077 != 0
+        {
+            return Err(StartupError::Key(
+                "auth.key metadata changed or permissions are too permissive",
+            ));
+        }
+    }
+
+    let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_LEN + 1));
+    file.read_to_end(&mut bytes).map_err(StartupError::Io)?;
+    if bytes.len() != KEY_LEN {
+        return Err(StartupError::Key("auth.key must contain exactly 32 bytes"));
+    }
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    key.copy_from_slice(&bytes);
+    Ok(key)
 }
 
-/// Create the key file for this machine and return the key. Nothing is logged.
-fn create_key(path: &Path) -> Result<[u8; KEY_LEN], StartupError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(StartupError::Io)?;
+#[cfg(unix)]
+fn prepare_key_dir(parent: &Path) -> Result<(), StartupError> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let mut missing = Vec::new();
+    let mut current = parent;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(StartupError::Key(
+                        "auth.key parent directory must be a real directory",
+                    ));
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.to_path_buf());
+                let Some(next) = current.parent() else {
+                    break;
+                };
+                if next.as_os_str().is_empty() {
+                    break;
+                }
+                current = next;
+            }
+            Err(error) => return Err(StartupError::Io(error)),
+        }
     }
-    let mut key = [0u8; KEY_LEN];
-    getrandom::fill(&mut key).map_err(|_| StartupError::Key("the random source failed"))?;
+    for dir in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(StartupError::Io)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(StartupError::Io(error)),
+        }
+    }
+    Ok(())
+}
+
+/// Create the key file atomically via temp file (`0o600` in `0o700` dir) + `hard_link`.
+fn create_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    prepare_key_dir(parent)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(parent).map_err(StartupError::Io)?;
+
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    getrandom::fill(&mut *key).map_err(|_| StartupError::Key("the random source failed"))?;
+
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|_| StartupError::Key("the random source failed"))?;
+    let suffix = u64::from_le_bytes(nonce);
+    let tmp_path = parent.join(format!(
+        ".auth.key.{}.{suffix:016x}.tmp",
+        std::process::id()
+    ));
+
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -644,14 +827,149 @@ fn create_key(path: &Path) -> Result<[u8; KEY_LEN], StartupError> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return read_key(path),
-        Err(error) => return Err(StartupError::Io(error)),
+    let mut file = options.open(&tmp_path).map_err(StartupError::Io)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) =
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(StartupError::Io(error));
+        }
+    }
+    if let Err(error) = file.write_all(&*key).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(StartupError::Io(error));
+    }
+    drop(file);
+
+    let link_result = std::fs::hard_link(&tmp_path, path);
+    let _ = std::fs::remove_file(&tmp_path);
+    match link_result {
+        Ok(()) => Ok(key),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_key(path),
+        Err(error) => Err(StartupError::Io(error)),
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn split_host_authority(value: &str) -> Option<(&str, Option<&str>)> {
+    if value.is_empty()
+        || value.bytes().any(|byte| {
+            matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\')
+                || byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+        })
+    {
+        return None;
+    }
+    if let Some(after_bracket) = value.strip_prefix('[') {
+        let (host, rest) = after_bracket.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((&value[..host.len() + 2], None));
+        }
+        let port = rest.strip_prefix(':')?;
+        if !is_valid_port(port) {
+            return None;
+        }
+        return Some((&value[..host.len() + 2], Some(port)));
+    }
+    match value.split_once(':') {
+        Some((host, port)) => {
+            if host.is_empty() || host.contains(':') || !is_valid_port(port) {
+                None
+            } else {
+                Some((host, Some(port)))
+            }
+        }
+        None => Some((value, None)),
+    }
+}
+
+/// Whether an untrusted HTTP `Host` header value matches `allowed` (host case-insensitive, exact port).
+#[must_use]
+pub fn host_matches(allowed: &str, host: &str) -> bool {
+    let Some((allowed_name, allowed_port)) = split_host_authority(allowed) else {
+        return false;
     };
-    file.write_all(&key).map_err(StartupError::Io)?;
-    file.sync_all().map_err(StartupError::Io)?;
-    Ok(key)
+    let Some((host_name, host_port)) = split_host_authority(host) else {
+        return false;
+    };
+    allowed_name.eq_ignore_ascii_case(host_name) && allowed_port == host_port
+}
+
+async fn host_allowlist(
+    State(allowed_hosts): State<Arc<[String]>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut host_headers = request.headers().get_all(header::HOST).iter();
+    let header_host = match (host_headers.next(), host_headers.next()) {
+        (Some(value), None) => match value.to_str() {
+            Ok(host) => Some(host),
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "host"),
+        },
+        (Some(_), Some(_)) => return fail(StatusCode::BAD_REQUEST, "host"),
+        (None, _) => None,
+    };
+    let uri_authority = request
+        .uri()
+        .authority()
+        .map(axum::http::uri::Authority::as_str);
+
+    let presented = match (header_host, uri_authority) {
+        (Some(host), Some(authority)) if !host.eq_ignore_ascii_case(authority) => {
+            return fail(StatusCode::BAD_REQUEST, "host");
+        }
+        (Some(host), _) | (None, Some(host)) => host,
+        (None, None) => return fail(StatusCode::BAD_REQUEST, "host"),
+    };
+
+    if allowed_hosts
+        .iter()
+        .any(|allowed| host_matches(allowed, presented))
+    {
+        next.run(request).await
+    } else {
+        fail(StatusCode::MISDIRECTED_REQUEST, "host")
+    }
+}
+
+/// Apply strict HTTP security headers to every response and `Cache-Control: no-store` on
+/// API, auth, and health responses.
+pub(crate) async fn security_headers(request: Request, next: Next) -> Response {
+    let is_static_asset = request.uri().path().starts_with("/_app/");
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(CSP_HEADER_VALUE),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    if !is_static_asset && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 /// A password from a request body, wiped when it drops and never printed.
@@ -718,95 +1036,16 @@ fn auth_error(error: AuthError) -> Response {
     fail(status, message)
 }
 
-/// Read one named cookie from the request.
-///
-/// The cookie header is untrusted text. A missing or non-text header, a pair
-/// without `=`, and a name that does not match all return `None`; nothing is
-/// indexed past the end of the value.
-#[must_use]
-pub fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers()
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|pair| {
-            let (key, value) = pair.trim().split_once('=')?;
-            (key == name).then_some(value)
-        })
-}
-
-/// Whether `origin` is one of the loopback names on a valid port.
-///
-/// Both values are untrusted text. The comparison is a prefix match followed by
-/// an optional numeric port, so an empty host, a non-numeric port, a port above
-/// `u16::MAX`, or trailing text after the port is refused.
-#[must_use]
-pub fn origin_matches(host: &str, origin: &str) -> bool {
-    origin.strip_prefix(host).is_some_and(|rest| {
-        rest.is_empty()
-            || rest.strip_prefix(':').is_some_and(|port| {
-                !port.is_empty()
-                    && port.bytes().all(|byte| byte.is_ascii_digit())
-                    && port.parse::<u16>().is_ok()
-            })
-    })
-}
-
-/// The origin check the x-auth defaults use: loopback over plain HTTP, any port.
-fn origin_permitted(request: &Request) -> bool {
-    let Some(origin) = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    LOCAL_ORIGINS
-        .iter()
-        .any(|host| origin_matches(host, origin))
-}
-
-/// The double-submit check against the router's CSRF cookie and header.
-fn csrf_permitted<S: AuthStore + 'static>(state: &AuthState<S>, request: &Request) -> bool {
-    let Some(cookie) = cookie(request, state.csrf_cookie()) else {
-        return false;
-    };
-    let Some(header) = request
-        .headers()
-        .get(CSRF_HEADER)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    !cookie.is_empty() && cookie == header
-}
-
-/// Refuse an unlisted origin, then a mismatched CSRF pair.
-fn guard<S: AuthStore + 'static>(state: &AuthState<S>, request: &Request) -> Result<(), Response> {
-    if !origin_permitted(request) {
-        return Err(fail(StatusCode::FORBIDDEN, "origin"));
-    }
-    if !csrf_permitted(state, request) {
-        return Err(fail(StatusCode::FORBIDDEN, "csrf"));
-    }
-    Ok(())
-}
-
 /// The presented session bearer, when the request carries one.
 fn session_token(request: &Request, name: &str) -> Option<String> {
     cookie(request, name).map(str::to_owned)
 }
 
 /// Refuse a request whose session token is absent, invalid, or expired.
-///
-/// The token is passed by value: holding `&Request` across an await would make the
-/// handler future non-`Send`, because the request body is not `Sync`.
 async fn require_session<S: AuthStore + 'static>(
     state: &AuthState<S>,
     token: Option<String>,
-) -> Result<(), Response> {
+) -> Result<neotales_x_auth_core::Session, Response> {
     let Some(token) = token else {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
@@ -814,8 +1053,37 @@ async fn require_session<S: AuthStore + 'static>(
         .auth()
         .resolve_session(&token, Timestamp::now_utc())
         .await
-        .map(|_| ())
         .map_err(auth_error)
+}
+
+/// Refuse a request unless the caller holds a live session, an active membership in the
+/// router's tenant, and the `admin` or `owner` role.
+async fn require_admin<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    token: Option<String>,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    let session = require_session(state, token).await?;
+    if session.tenant_id != state.tenant() {
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    match state
+        .auth()
+        .require_active_membership(state.tenant(), session.user_id)
+        .await
+    {
+        Ok(_) => {}
+        Err(AuthError::Unauthorized) => return Err(fail(StatusCode::FORBIDDEN, "forbidden")),
+        Err(error) => return Err(auth_error(error)),
+    }
+    let roles = state
+        .auth()
+        .user_roles(state.tenant(), session.user_id)
+        .await
+        .map_err(auth_error)?;
+    if !roles.iter().any(|role| role == "admin" || role == "owner") {
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok(session)
 }
 
 /// Read a JSON body, answering `400` when it does not parse.
@@ -839,7 +1107,7 @@ async fn hash_on_blocking(password: Zeroizing<Vec<u8>>) -> Result<String, Respon
     }
 }
 
-/// `POST /sign-up` behind a live session.
+/// `POST /sign-up` behind an admin session.
 async fn create_user<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -848,9 +1116,12 @@ async fn create_user<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
+    let call = call_for(&state, &request);
+    let session = match require_admin(&state, token).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: Credentials = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -859,8 +1130,7 @@ async fn create_user<S: AuthStore + 'static>(
         Ok(hash) => hash,
         Err(response) => return response,
     };
-    match state
-        .auth()
+    match call
         .sign_up(state.tenant(), &body.email, &hash, Timestamp::now_utc())
         .await
     {
@@ -873,7 +1143,7 @@ async fn create_user<S: AuthStore + 'static>(
     }
 }
 
-/// `POST /roles` behind a live session.
+/// `POST /roles` behind an admin session.
 async fn create_role<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -882,20 +1152,23 @@ async fn create_role<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
+    let call = call_for(&state, &request);
+    let session = match require_admin(&state, token).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: NameBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    match state.auth().create_role(state.tenant(), &body.name).await {
+    match call.create_role(state.tenant(), &body.name).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id.to_string() }))).into_response(),
         Err(error) => auth_error(error),
     }
 }
 
-/// `POST /permissions` behind a live session.
+/// `POST /permissions` behind an admin session.
 async fn create_permission<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -904,24 +1177,23 @@ async fn create_permission<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
+    let call = call_for(&state, &request);
+    let session = match require_admin(&state, token).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: NameBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    match state
-        .auth()
-        .create_permission(state.tenant(), &body.name)
-        .await
-    {
+    match call.create_permission(state.tenant(), &body.name).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id.to_string() }))).into_response(),
         Err(error) => auth_error(error),
     }
 }
 
-/// `POST /groups` behind a live session.
+/// `POST /groups` behind an admin session.
 async fn create_group<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -930,15 +1202,17 @@ async fn create_group<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
+    let call = call_for(&state, &request);
+    let session = match require_admin(&state, token).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: NameBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    match state
-        .auth()
+    match call
         .create_group(state.tenant(), &body.name, Timestamp::now_utc())
         .await
     {
@@ -947,7 +1221,7 @@ async fn create_group<S: AuthStore + 'static>(
     }
 }
 
-/// `POST /memberships` behind a live session.
+/// `POST /memberships` behind an admin session.
 async fn create_membership<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -956,9 +1230,12 @@ async fn create_membership<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
+    let call = call_for(&state, &request);
+    let session = match require_admin(&state, token).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: MembershipBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -973,8 +1250,7 @@ async fn create_membership<S: AuthStore + 'static>(
             Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid status"),
         },
     };
-    match state
-        .auth()
+    match call
         .create_membership(state.tenant(), user, status, Timestamp::now_utc())
         .await
     {
@@ -992,10 +1268,6 @@ async fn create_membership<S: AuthStore + 'static>(
 }
 
 /// `POST /sign-out` behind a live session.
-///
-/// The x-auth default revokes a presented session and answers `204` even when
-/// none is presented. This wrapper refuses the anonymous request with `401`
-/// first, so no state-changing route but `POST /sign-in` is open to it.
 async fn sign_out<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
@@ -1008,58 +1280,6 @@ async fn sign_out<S: AuthStore + 'static>(
         return response;
     }
     neotales_x_auth_axum::default::sign_out::<S>(State(state), request).await
-}
-
-/// `POST /groups/{id}/members` behind a live session.
-///
-/// The x-auth default checks the origin and CSRF pair only. This wrapper adds
-/// the session check its sibling write routes already have.
-async fn add_group_member<S: AuthStore + 'static>(
-    State(state): State<AuthState<S>>,
-    AxumPath(group): AxumPath<String>,
-    request: Request,
-) -> Response {
-    if let Err(response) = guard(&state, &request) {
-        return response;
-    }
-    let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
-    neotales_x_auth_axum::default::add_group_member::<S>(State(state), AxumPath(group), request)
-        .await
-}
-
-/// `DELETE /groups/{id}/members/{membership_id}` behind a live session.
-async fn remove_group_member<S: AuthStore + 'static>(
-    State(state): State<AuthState<S>>,
-    AxumPath(ids): AxumPath<(String, String)>,
-    request: Request,
-) -> Response {
-    if let Err(response) = guard(&state, &request) {
-        return response;
-    }
-    let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
-    neotales_x_auth_axum::default::remove_group_member::<S>(State(state), AxumPath(ids), request)
-        .await
-}
-
-/// `POST /invitations` behind a live session.
-async fn issue_invitation<S: AuthStore + 'static>(
-    State(state): State<AuthState<S>>,
-    request: Request,
-) -> Response {
-    if let Err(response) = guard(&state, &request) {
-        return response;
-    }
-    let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
-    neotales_x_auth_axum::default::issue_invitation::<S>(State(state), request).await
 }
 
 /// `POST /invitations/accept` behind a live session.
@@ -1077,21 +1297,6 @@ async fn accept_invitation<S: AuthStore + 'static>(
     neotales_x_auth_axum::default::accept_invitation::<S>(State(state), request).await
 }
 
-/// `POST /email/verify/request` behind a live session.
-async fn email_verify_request<S: AuthStore + 'static>(
-    State(state): State<AuthState<S>>,
-    request: Request,
-) -> Response {
-    if let Err(response) = guard(&state, &request) {
-        return response;
-    }
-    let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
-    neotales_x_auth_axum::default::email_verify_request::<S>(State(state), request).await
-}
-
 /// `POST /email/verify` behind a live session.
 async fn email_verify<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
@@ -1105,21 +1310,6 @@ async fn email_verify<S: AuthStore + 'static>(
         return response;
     }
     neotales_x_auth_axum::default::email_verify::<S>(State(state), request).await
-}
-
-/// `POST /password/reset/request` behind a live session.
-async fn password_reset_request<S: AuthStore + 'static>(
-    State(state): State<AuthState<S>>,
-    request: Request,
-) -> Response {
-    if let Err(response) = guard(&state, &request) {
-        return response;
-    }
-    let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
-        return response;
-    }
-    neotales_x_auth_axum::default::password_reset_request::<S>(State(state), request).await
 }
 
 /// `POST /password/reset` behind a live session.
@@ -1143,6 +1333,11 @@ fn id_parameter(value: Id) -> Parameter {
         .expect("matching bytes parameter")
 }
 
+/// A text parameter for SQLite queries.
+fn text_parameter(value: &str) -> Parameter {
+    Parameter::new(DbType::Text, Value::Text(value.to_owned())).expect("matching text parameter")
+}
+
 /// Read a 16-byte identifier column.
 fn read_id(row: &Row) -> Result<Id, AuthError> {
     let raw: Vec<u8> = row.read("id").map_err(|_| AuthError::Store)?;
@@ -1150,35 +1345,23 @@ fn read_id(row: &Row) -> Result<Id, AuthError> {
 }
 
 /// Fetch the rows for one tenant-scoped, identifier-and-name-only query.
-async fn tenant_rows(shared: &Shared, sql: &str) -> Result<Vec<Row>, AuthError> {
-    shared
-        .store
+async fn tenant_rows(state: &AuthState<SqliteStore>, sql: &str) -> Result<Vec<Row>, AuthError> {
+    state
+        .store()
         .provider()
-        .fetch_all_async(sql, QueryOptions::new().bind(id_parameter(shared.tenant)))
+        .fetch_all_async(sql, QueryOptions::new().bind(id_parameter(state.tenant())))
         .await
         .map_err(|_| AuthError::Store)
 }
 
-/// Refuse a list request without a live session.
-async fn list_session(shared: &Shared, token: Option<String>) -> Result<(), Response> {
-    let Some(token) = token else {
-        return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
-    };
-    Auth::new(&*shared.store, *shared.key, Policy::default())
-        .resolve_session(&token, Timestamp::now_utc())
-        .await
-        .map(|_| ())
-        .map_err(auth_error)
-}
-
-/// `GET /users`: each account's identifier and email, nothing else.
-async fn list_users(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    let token = session_token(&request, neotales_x_auth_axum::DEFAULT_SESSION_COOKIE);
-    if let Err(response) = list_session(&shared, token).await {
+/// `GET /users`: each account's identifier and email, behind an admin session.
+async fn list_users(State(state): State<AuthState<SqliteStore>>, request: Request) -> Response {
+    let token = session_token(&request, state.session_cookie());
+    if let Err(response) = require_admin(&state, token).await {
         return response;
     }
     let rows = match tenant_rows(
-        &shared,
+        &state,
         "SELECT id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL ORDER BY created_at",
     )
     .await
@@ -1201,14 +1384,14 @@ async fn list_users(State(shared): State<Arc<Shared>>, request: Request) -> Resp
     (StatusCode::OK, Json(json!({ "users": users }))).into_response()
 }
 
-/// `GET /groups`: each group's identifier and name.
-async fn list_groups(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    let token = session_token(&request, neotales_x_auth_axum::DEFAULT_SESSION_COOKIE);
-    if let Err(response) = list_session(&shared, token).await {
+/// `GET /groups`: each group's identifier and name, behind an admin session.
+async fn list_groups(State(state): State<AuthState<SqliteStore>>, request: Request) -> Response {
+    let token = session_token(&request, state.session_cookie());
+    if let Err(response) = require_admin(&state, token).await {
         return response;
     }
     let rows = match tenant_rows(
-        &shared,
+        &state,
         "SELECT id,name FROM auth_group WHERE tenant_id=? ORDER BY name",
     )
     .await
@@ -1231,14 +1414,17 @@ async fn list_groups(State(shared): State<Arc<Shared>>, request: Request) -> Res
     (StatusCode::OK, Json(json!({ "groups": groups }))).into_response()
 }
 
-/// `GET /permissions`: each permission's identifier and name.
-async fn list_permissions(State(shared): State<Arc<Shared>>, request: Request) -> Response {
-    let token = session_token(&request, neotales_x_auth_axum::DEFAULT_SESSION_COOKIE);
-    if let Err(response) = list_session(&shared, token).await {
+/// `GET /permissions`: each permission's identifier and name, behind an admin session.
+async fn list_permissions(
+    State(state): State<AuthState<SqliteStore>>,
+    request: Request,
+) -> Response {
+    let token = session_token(&request, state.session_cookie());
+    if let Err(response) = require_admin(&state, token).await {
         return response;
     }
     let rows = match tenant_rows(
-        &shared,
+        &state,
         "SELECT id,name FROM auth_permission WHERE tenant_id=? ORDER BY name",
     )
     .await
@@ -1263,13 +1449,18 @@ async fn list_permissions(State(shared): State<Arc<Shared>>, request: Request) -
 
 #[cfg(test)]
 mod tests {
-    use super::{KEY_LEN, Settings, app_with, decode_hex, load_or_create_key};
+    use super::{
+        KEY_LEN, Settings, StartupError, app_with, decode_hex, host_matches, load_or_create_key,
+    };
 
     #[test]
     fn a_sixty_four_character_hex_key_decodes() {
         let key = decode_hex(&"ab".repeat(32)).expect("valid hex");
-        assert_eq!(key, [0xab; KEY_LEN]);
-        assert_eq!(decode_hex(&"AB".repeat(32)).expect("uppercase"), [0xab; 32]);
+        assert_eq!(*key, [0xab; KEY_LEN]);
+        assert_eq!(
+            *decode_hex(&"AB".repeat(32)).expect("uppercase"),
+            [0xab; 32]
+        );
     }
 
     #[test]
@@ -1286,16 +1477,58 @@ mod tests {
         let database = directory.path().join("nav.sqlite");
         let first = load_or_create_key(&database).expect("created key");
         let second = load_or_create_key(&database).expect("reused key");
-        assert_eq!(first, second);
+        assert_eq!(*first, *second);
         let stored = std::fs::read(directory.path().join("auth.key")).expect("key file");
         assert_eq!(stored.len(), KEY_LEN);
     }
 
-    /// An anonymous caller with a valid origin and CSRF pair still gets `401`
-    /// from every state-changing route the task names, because a session is
-    /// missing. `POST /sign-in` is the only state-changing route left open.
+    #[cfg(unix)]
+    #[test]
+    fn auth_key_refuses_symlinks_and_group_or_world_permissions() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().expect("temp dir");
+        let db = directory.path().join("nav.sqlite");
+        let key_path = directory.path().join("auth.key");
+        let target = directory.path().join("other.key");
+        std::fs::write(&target, [0x55u8; KEY_LEN]).expect("target");
+        symlink(&target, &key_path).expect("symlink");
+        assert!(matches!(load_or_create_key(&db), Err(StartupError::Key(_))));
+        std::fs::remove_file(&key_path).expect("remove symlink");
+
+        std::fs::write(&key_path, [0x44u8; KEY_LEN]).expect("write key");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).expect("0644");
+        assert!(matches!(load_or_create_key(&db), Err(StartupError::Key(_))));
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("0600");
+        assert_eq!(
+            *load_or_create_key(&db).expect("0600 allowed"),
+            [0x44u8; KEY_LEN]
+        );
+    }
+
+    #[test]
+    fn host_matches_rejects_ports_paths_and_userinfo() {
+        assert!(host_matches("127.0.0.1:8787", "127.0.0.1:8787"));
+        assert!(host_matches("localhost:8787", "LOCALHOST:8787"));
+        assert!(host_matches("[::1]:8787", "[::1]:8787"));
+        for bad in [
+            "127.0.0.1",
+            "127.0.0.1:3000",
+            "127.0.0.1:0",
+            "127.0.0.1:0008787",
+            "127.0.0.1:8787/path",
+            "127.0.0.1:8787?q=1",
+            "127.0.0.1:8787@evil.test",
+            "evil.test:8787",
+            "",
+        ] {
+            assert!(!host_matches("127.0.0.1:8787", bad), "{bad}");
+        }
+    }
+
     #[tokio::test]
-    async fn anonymous_state_changing_routes_are_unauthorized_with_a_csrf_pair() {
+    async fn anonymous_state_changing_routes_are_unauthorized_and_proof_routes_are_absent() {
         use axum::body::Body;
         use axum::http::{Method, Request, StatusCode, header};
         use neotales_x_auth_core::Id;
@@ -1310,11 +1543,11 @@ mod tests {
         .await
         .expect("app");
 
-        // A safe GET hands the page the CSRF cookie the POSTs must echo.
         let response = app
             .clone()
             .oneshot(
                 Request::get("/session")
+                    .header(header::HOST, "127.0.0.1:8787")
                     .body(Body::empty())
                     .expect("request"),
             )
@@ -1333,25 +1566,23 @@ mod tests {
 
         let group = Id::now_v7();
         let membership = Id::now_v7();
-        let routes = [
+        let mounted_routes = [
             (Method::POST, format!("/groups/{group}/members")),
             (
                 Method::DELETE,
                 format!("/groups/{group}/members/{membership}"),
             ),
             (Method::POST, "/password/reset".to_owned()),
-            (Method::POST, "/password/reset/request".to_owned()),
             (Method::POST, "/email/verify".to_owned()),
-            (Method::POST, "/email/verify/request".to_owned()),
-            (Method::POST, "/invitations".to_owned()),
             (Method::POST, "/invitations/accept".to_owned()),
             (Method::POST, "/sign-out".to_owned()),
         ];
-        for (method, path) in routes {
+        for (method, path) in mounted_routes {
             let request = Request::builder()
                 .method(method.clone())
                 .uri(&path)
-                .header(header::ORIGIN, "http://localhost")
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "http://127.0.0.1:8787")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::COOKIE, format!("neotales.csrf={csrf}"))
                 .header("x-csrf-token", &csrf)
@@ -1363,6 +1594,26 @@ mod tests {
                 StatusCode::UNAUTHORIZED,
                 "{method} {path} needs a session"
             );
+        }
+
+        // Without a real proof-delivery sink, token-issuing routes are unregistered (404).
+        for path in [
+            "/password/reset/request",
+            "/email/verify/request",
+            "/invitations",
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "http://127.0.0.1:8787")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::COOKIE, format!("neotales.csrf={csrf}"))
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("{}"))
+                .expect("request");
+            let response = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} is absent");
         }
     }
 }
