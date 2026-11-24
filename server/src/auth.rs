@@ -95,6 +95,20 @@ pub struct Settings {
     cookie_secure: bool,
 }
 
+impl fmt::Debug for Settings {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Settings")
+            .field("database", &self.database)
+            .field("key", &self.key.as_ref().map(|_| "[redacted]"))
+            .field("admin", &self.admin.as_ref().map(|_| "[redacted]"))
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("allowed_origins", &self.allowed_origins)
+            .field("cookie_secure", &self.cookie_secure)
+            .finish()
+    }
+}
+
 /// The first administrator's credentials, held only long enough to hash them.
 struct Admin {
     email: String,
@@ -677,7 +691,7 @@ fn admin_from_env() -> Result<Admin, StartupError> {
 #[must_use]
 pub fn decode_hex(value: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
     let bytes = value.as_bytes();
-    if bytes.len() != KEY_LEN * 2 {
+    if bytes.len() != KEY_LEN * 2 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -1468,7 +1482,20 @@ mod tests {
         assert!(decode_hex(&"ab".repeat(31)).is_none());
         assert!(decode_hex(&"ab".repeat(33)).is_none());
         assert!(decode_hex(&"zz".repeat(32)).is_none());
+        assert!(decode_hex(&format!("+a{}", "00".repeat(31))).is_none());
         assert!(decode_hex("").is_none());
+    }
+
+    #[test]
+    fn settings_debug_redacts_key_and_admin() {
+        let settings = Settings::new("nav.sqlite")
+            .with_key([0xab; KEY_LEN])
+            .with_admin("secret-admin@example.test", "secret-passphrase");
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains("secret-admin@example.test"));
+        assert!(!debug.contains("secret-passphrase"));
+        assert!(!debug.contains("171"));
+        assert!(debug.contains("[redacted]"));
     }
 
     #[test]
