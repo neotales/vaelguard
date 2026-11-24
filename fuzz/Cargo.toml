@@ -11,6 +11,8 @@ cargo-fuzz = true
 axum = "0.8"
 libfuzzer-sys = "0.4"
 navault-server = { path = "../server" }
+neotales-x-auth = { path = "../auth/auth" }
+neotales-x-auth-axum = { path = "../auth/axum", default-features = false, features = ["apikeys"] }
 
 # Its own workspace so the root `cargo test --workspace` does not try to build
 # the fuzz binaries on the stable toolchain.
@@ -19,6 +21,13 @@ navault-server = { path = "../server" }
 [[bin]]
 name = "cookie_origin"
 path = "fuzz_targets/cookie_origin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_token_and_hex"
+path = "fuzz_targets/auth_token_and_hex.rs"
 test = false
 doc = false
 bench = false
