@@ -3,8 +3,8 @@
 //! Each function is a normal axum handler over [`crate::AuthState`], so an application
 //! can pass it to the matching [`crate::AuthRouter`] override method unchanged.
 
-#[cfg(feature = "password")]
 use std::fmt;
+use std::ops::Deref;
 
 use axum::Json;
 use axum::extract::Path;
@@ -23,7 +23,6 @@ use neotales_x_auth_core::User;
 use neotales_x_auth_core::{AuthError, AuthStore, Membership, MembershipStatus, Purpose};
 use serde::Deserialize;
 use serde_json::json;
-#[cfg(feature = "password")]
 use zeroize::Zeroizing;
 
 #[cfg(feature = "session")]
@@ -91,26 +90,43 @@ struct EmailBody {
     email: String,
 }
 
+/// A secret text value carried by a request body (bearer token, reset proof, or MFA code).
+///
+/// Held in [`Zeroizing`], so its bytes are wiped on drop, with [`fmt::Debug`] redacted.
 #[derive(Deserialize)]
-struct TokenBody {
-    token: String,
-}
+#[serde(from = "String")]
+struct SecretText(Zeroizing<String>);
 
-#[cfg(feature = "password")]
-#[derive(Deserialize)]
-struct PasswordResetBody {
-    token: String,
-    password: Password,
-}
-
-#[cfg(feature = "password")]
-impl std::fmt::Debug for PasswordResetBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PasswordResetBody")
-            .field("token", &"[redacted]")
-            .field("password", &self.password)
-            .finish()
+impl From<String> for SecretText {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
     }
+}
+
+impl Deref for SecretText {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenBody {
+    token: SecretText,
+}
+
+#[cfg(feature = "password")]
+#[derive(Debug, Deserialize)]
+struct PasswordResetBody {
+    token: SecretText,
+    password: Password,
 }
 
 #[cfg(all(feature = "password", feature = "session"))]
@@ -268,7 +284,7 @@ pub(crate) async fn sign_in_completion_response<S: AuthStore + 'static>(
     match result {
         #[cfg(feature = "mfa")]
         Ok(neotales_x_auth::SignInResult::Session(issued)) => {
-            let token = issued.token().expose().to_owned();
+            let token = Zeroizing::new(issued.token().expose().to_owned());
             let auth = state.auth();
             let mut response = match auth.resolve_session(&token, now()).await {
                 Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
@@ -280,7 +296,7 @@ pub(crate) async fn sign_in_completion_response<S: AuthStore + 'static>(
         }
         #[cfg(not(feature = "mfa"))]
         Ok(issued) => {
-            let token = issued.token().expose().to_owned();
+            let token = Zeroizing::new(issued.token().expose().to_owned());
             let auth = state.auth();
             let mut response = match auth.resolve_session(&token, now()).await {
                 Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
@@ -349,15 +365,15 @@ pub async fn sign_in<S: AuthStore + 'static>(
 }
 
 #[cfg(all(feature = "mfa", feature = "session"))]
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct MfaCode {
-    code: String,
+    code: SecretText,
 }
 #[cfg(all(feature = "mfa", feature = "session"))]
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct MfaFinish {
-    token: String,
-    code: String,
+    token: SecretText,
+    code: SecretText,
 }
 
 #[cfg(all(feature = "mfa", feature = "session"))]
@@ -589,7 +605,7 @@ pub async fn sign_out<S: AuthStore + 'static>(
         return response;
     }
     let call = call_for(&state, &request);
-    let token = cookie(&request, state.session_cookie()).map(str::to_owned);
+    let token = cookie(&request, state.session_cookie()).map(|value| Zeroizing::new(value.to_owned()));
     let result = match token {
         Some(token) => call.sign_out(&token, now()).await,
         None => Ok(()),
@@ -627,7 +643,7 @@ pub async fn session<S: AuthStore + 'static>(
 #[cfg(feature = "session")]
 async fn presented<S: AuthStore>(
     state: &AuthState<S>,
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
     refresh: Option<crate::SessionRefresh>,
 ) -> Result<neotales_x_auth_core::Session, Response> {
     let Some(token) = token else {
@@ -642,19 +658,22 @@ async fn presented<S: AuthStore>(
         && let Some(refresh) = refresh
         && let Ok(mut refresh) = refresh.lock()
     {
-        *refresh = Some(format!(
+        *refresh = Some(Zeroizing::new(format!(
             "{}; Max-Age={}",
-            session_cookie(state, &token),
+            session_cookie(state, &token).as_str(),
             state.policy.session_ttl.whole_seconds()
-        ));
+        )));
     }
     Ok(session)
 }
 
 /// The presented session's bearer value, when the request's cookies carry one.
 #[cfg(feature = "session")]
-fn presented_token<S: AuthStore>(state: &AuthState<S>, request: &Request) -> Option<String> {
-    cookie(request, state.session_cookie()).map(str::to_owned)
+fn presented_token<S: AuthStore>(
+    state: &AuthState<S>,
+    request: &Request,
+) -> Option<Zeroizing<String>> {
+    cookie(request, state.session_cookie()).map(|value| Zeroizing::new(value.to_owned()))
 }
 
 /// The caller's sessions, with an identifier and an expiry each and no token.
@@ -1057,7 +1076,7 @@ pub async fn delete_user<S: AuthStore + 'static>(
 
 #[cfg(feature = "session")]
 struct SessionCheck {
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
     refresh: Option<crate::SessionRefresh>,
 }
 
@@ -1518,9 +1537,12 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
 
 #[cfg(all(test, feature = "password"))]
 mod tests {
+    #[cfg(feature = "mfa")]
+    #[cfg(feature = "session")]
+    use super::{MfaCode, MfaFinish};
     #[cfg(feature = "session")]
     use super::ChangePasswordBody;
-    use super::{Credentials, Password, PasswordResetBody};
+    use super::{Credentials, Password, PasswordResetBody, SecretText, TokenBody};
 
     /// A fixture that must never reach a `Debug` string or a failure message.
     const SECRET: &str = "fixture-password-not-for-output";
@@ -1532,17 +1554,24 @@ mod tests {
     }
 
     #[test]
-    fn every_password_body_redacts_its_password() {
+    fn every_password_and_token_body_redacts_its_secrets() {
         let credentials = Credentials {
             email: String::from("redaction@example.test"),
             password: Password::from(String::from(SECRET)),
         };
         let reset = PasswordResetBody {
-            token: String::from("sentinel-reset-token"),
+            token: SecretText::from(String::from("sentinel-reset-token")),
             password: Password::from(String::from(SECRET)),
         };
+        let token_body = TokenBody {
+            token: SecretText::from(String::from("sentinel-reset-token")),
+        };
 
-        let mut bodies = vec![format!("{credentials:?}"), format!("{reset:?}")];
+        let mut bodies = vec![
+            format!("{credentials:?}"),
+            format!("{reset:?}"),
+            format!("{token_body:?}"),
+        ];
         #[cfg(feature = "session")]
         bodies.push(format!(
             "{:?}",
@@ -1551,6 +1580,22 @@ mod tests {
                 new_password: Password::from(String::from(SECRET)),
             }
         ));
+        #[cfg(all(feature = "mfa", feature = "session"))]
+        {
+            bodies.push(format!(
+                "{:?}",
+                MfaCode {
+                    code: SecretText::from(String::from("sentinel-reset-token")),
+                }
+            ));
+            bodies.push(format!(
+                "{:?}",
+                MfaFinish {
+                    token: SecretText::from(String::from("sentinel-reset-token")),
+                    code: SecretText::from(String::from("sentinel-reset-token")),
+                }
+            ));
+        }
 
         for debug in bodies {
             assert!(

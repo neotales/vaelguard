@@ -1413,3 +1413,90 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
     assert_eq!(admin_roles(&database, tenant, stopped.id).await, 0);
     assert_eq!(bootstrap_rows(&database).await, Vec::<Id>::new());
 }
+
+#[tokio::test]
+async fn bootstrap_refuses_suspended_single_user_and_deleted_or_suspended_admin_adoption() {
+    // 1. Suspended single-user recovery fails closed rather than promoting a suspended membership.
+    let directory = tempfile::tempdir().expect("temp dir");
+    let database = directory.path().join("nav.sqlite");
+    let key = random_key();
+    let admin_password = random_password();
+    {
+        let store = neotales_x_auth_store_sqlite::open(&database)
+            .await
+            .expect("store");
+        let tenant = Id::now_v7();
+        store
+            .create_tenant(tenant, "navault", Timestamp::now_utc())
+            .await
+            .expect("tenant");
+        let auth = Auth::new(&store, key, Policy::default());
+        let hash = hash_password(admin_password.as_bytes()).expect("hash");
+        let user = auth
+            .sign_up(tenant, "admin@example.test", &hash, Timestamp::now_utc())
+            .await
+            .expect("user");
+        auth.create_membership(
+            tenant,
+            user.id,
+            MembershipStatus::Suspended,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("suspended membership");
+    }
+    let err = app_with(
+        Settings::new(&database)
+            .with_key(key)
+            .with_admin("admin@example.test", &admin_password),
+    )
+    .await
+    .expect_err("suspended single-user recovery must fail closed");
+    assert!(matches!(
+        err,
+        navault_server::StartupError::Auth(AuthError::Unauthorized)
+    ));
+    assert_eq!(bootstrap_rows(&database).await, Vec::<Id>::new());
+
+    // 2. Deleted or suspended admin without bootstrap row is not adopted, and >1 user without an
+    // active admin fails closed.
+    let directory2 = tempfile::tempdir().expect("temp dir");
+    let database2 = directory2.path().join("nav.sqlite");
+    let router = boot(&directory2, "admin@example.test", &admin_password).await;
+    drop(router);
+    let (tenant2, admin_id) = tenant_and_first_user(&database2).await;
+    {
+        let store = neotales_x_auth_store_sqlite::open(&database2)
+            .await
+            .expect("store");
+        let auth = Auth::new(&store, key, Policy::default());
+        let hash = hash_password(random_password().as_bytes()).expect("hash");
+        auth.sign_up(tenant2, "member@example.test", &hash, Timestamp::now_utc())
+            .await
+            .expect("second user");
+        let membership = auth
+            .membership(tenant2, admin_id)
+            .await
+            .expect("admin membership");
+        auth.set_membership_status(
+            membership.id,
+            MembershipStatus::Suspended,
+            Timestamp::now_utc(),
+        )
+        .await
+        .expect("suspend admin");
+    }
+    clear_bootstrap_row(&database2).await;
+    let err = app_with(
+        Settings::new(&database2)
+            .with_key(key)
+            .with_admin("admin@example.test", &admin_password),
+    )
+    .await
+    .expect_err("suspended admin adoption and >1-user unbootstrapped store must fail closed");
+    assert!(matches!(
+        err,
+        navault_server::StartupError::Auth(AuthError::Unauthorized)
+    ));
+    assert_eq!(bootstrap_rows(&database2).await, Vec::<Id>::new());
+}

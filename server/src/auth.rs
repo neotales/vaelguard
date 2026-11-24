@@ -411,8 +411,11 @@ async fn bootstrap_tx(
         return Ok(tenant);
     }
 
-    let _ = recover_single_user_tx(conn, settings, tenant).await?;
-    Ok(tenant)
+    if recover_single_user_tx(conn, settings, tenant).await? {
+        return Ok(tenant);
+    }
+
+    Err(StartupError::Auth(AuthError::Unauthorized))
 }
 
 async fn bootstrap_row_tx(conn: &mut dyn DbTransaction<'_>) -> Result<Option<Id>, StartupError> {
@@ -604,7 +607,7 @@ async fn adopt_existing_administrator_tx(
              JOIN auth_membership m ON m.user_id=u.id AND m.tenant_id=u.tenant_id \
              JOIN auth_membership_role mr ON mr.membership_id=m.id AND mr.tenant_id=m.tenant_id \
              JOIN auth_role r ON r.id=mr.role_id AND r.tenant_id=u.tenant_id \
-             WHERE u.tenant_id=? AND r.name='admin' \
+             WHERE u.tenant_id=? AND u.deleted_at IS NULL AND u.status='active' AND m.status='active' AND r.name='admin' \
              ORDER BY u.created_at LIMIT 1",
             QueryOptions::new().bind(id_parameter(tenant)),
         )
@@ -626,30 +629,51 @@ async fn complete_administrator_access_tx(
 ) -> Result<(), StartupError> {
     let existing = conn
         .fetch_first_async(
-            "SELECT id FROM auth_membership WHERE tenant_id=? AND user_id=?",
+            "SELECT id,status FROM auth_membership WHERE tenant_id=? AND user_id=?",
             QueryOptions::new()
                 .bind(id_parameter(tenant))
                 .bind(id_parameter(user)),
         )
         .await
         .map_err(|_| StartupError::Query)?
-        .map(|row| read_id(&row).map_err(|_| StartupError::Query))
+        .map(|row| {
+            let id = read_id(&row).map_err(|_| StartupError::Query)?;
+            let status: String = row.read("status").map_err(|_| StartupError::Query)?;
+            let status = MembershipStatus::parse(&status).map_err(|_| StartupError::Query)?;
+            Ok::<_, StartupError>((id, status))
+        })
         .transpose()?;
-    let membership_id = if let Some(id) = existing {
-        id
-    } else {
-        let id = Id::now_v7();
-        conn.execute_async(
-            "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?,?,?,?)",
-            QueryOptions::new()
-                .bind(id_parameter(id))
-                .bind(id_parameter(tenant))
-                .bind(id_parameter(user))
-                .bind(text_parameter(MembershipStatus::Active.as_str())),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
-        id
+    let membership_id = match existing {
+        Some((id, MembershipStatus::Active)) => id,
+        Some((id, MembershipStatus::Invited)) => {
+            conn.execute_async(
+                "UPDATE auth_membership SET status=? WHERE id=? AND tenant_id=?",
+                QueryOptions::new()
+                    .bind(text_parameter(MembershipStatus::Active.as_str()))
+                    .bind(id_parameter(id))
+                    .bind(id_parameter(tenant)),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?;
+            id
+        }
+        Some((_, MembershipStatus::Suspended)) => {
+            return Err(StartupError::Auth(AuthError::Unauthorized));
+        }
+        None => {
+            let id = Id::now_v7();
+            conn.execute_async(
+                "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?,?,?,?)",
+                QueryOptions::new()
+                    .bind(id_parameter(id))
+                    .bind(id_parameter(tenant))
+                    .bind(id_parameter(user))
+                    .bind(text_parameter(MembershipStatus::Active.as_str())),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?;
+            id
+        }
     };
     let role_id = conn
         .fetch_first_async(
@@ -1051,14 +1075,14 @@ fn auth_error(error: AuthError) -> Response {
 }
 
 /// The presented session bearer, when the request carries one.
-fn session_token(request: &Request, name: &str) -> Option<String> {
-    cookie(request, name).map(str::to_owned)
+fn session_token(request: &Request, name: &str) -> Option<Zeroizing<String>> {
+    cookie(request, name).map(|value| Zeroizing::new(value.to_owned()))
 }
 
 /// Refuse a request whose session token is absent, invalid, or expired.
 async fn require_session<S: AuthStore + 'static>(
     state: &AuthState<S>,
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
 ) -> Result<neotales_x_auth_core::Session, Response> {
     let Some(token) = token else {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
@@ -1074,7 +1098,7 @@ async fn require_session<S: AuthStore + 'static>(
 /// router's tenant, and the `admin` or `owner` role.
 async fn require_admin<S: AuthStore + 'static>(
     state: &AuthState<S>,
-    token: Option<String>,
+    token: Option<Zeroizing<String>>,
 ) -> Result<neotales_x_auth_core::Session, Response> {
     let session = require_session(state, token).await?;
     if session.tenant_id != state.tenant() {

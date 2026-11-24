@@ -1900,13 +1900,13 @@ pub(crate) fn api_keys_for<'a, S: AuthStore>(
 /// Read an API key presented via `x-api-key` or `Authorization: Bearer ...`.
 #[cfg(feature = "apikeys")]
 #[must_use]
-pub fn presented_key(request: &Request) -> Option<String> {
+pub fn presented_key(request: &Request) -> Option<Zeroizing<String>> {
     if let Some(value) = request
         .headers()
         .get("x-api-key")
         .and_then(|value| value.to_str().ok())
     {
-        return Some(value.to_owned());
+        return Some(Zeroizing::new(value.to_owned()));
     }
     let value = request
         .headers()
@@ -1916,7 +1916,7 @@ pub fn presented_key(request: &Request) -> Option<String> {
     value
         .strip_prefix("Bearer ")
         .or_else(|| value.strip_prefix("bearer "))
-        .map(str::to_owned)
+        .map(|key| Zeroizing::new(key.to_owned()))
 }
 
 fn client_ip(settings: &Settings, request: &Request) -> Option<String> {
@@ -2186,8 +2186,13 @@ pub(crate) fn oauth_state_cookie_name<S>(state: &AuthState<S>) -> &'static str {
 }
 
 #[cfg(feature = "social")]
-pub(crate) fn oauth_state_cookie<S>(state: &AuthState<S>, value: &str) -> String {
-    cookie_value(&state.settings, oauth_state_cookie_name(state), value, true)
+pub(crate) fn oauth_state_cookie<S>(state: &AuthState<S>, value: &str) -> Zeroizing<String> {
+    Zeroizing::new(cookie_value(
+        &state.settings,
+        oauth_state_cookie_name(state),
+        value,
+        true,
+    ))
 }
 
 #[cfg(feature = "social")]
@@ -2196,12 +2201,17 @@ pub(crate) fn cleared_oauth_state_cookie<S>(state: &AuthState<S>) -> String {
 }
 
 #[cfg(feature = "session")]
-pub(crate) fn session_cookie<S>(state: &AuthState<S>, token: &str) -> String {
-    cookie_value(&state.settings, &state.settings.session_cookie, token, true)
+pub(crate) fn session_cookie<S>(state: &AuthState<S>, token: &str) -> Zeroizing<String> {
+    Zeroizing::new(cookie_value(
+        &state.settings,
+        &state.settings.session_cookie,
+        token,
+        true,
+    ))
 }
 
 #[cfg(feature = "session")]
-type SessionRefresh = Arc<Mutex<Option<String>>>;
+type SessionRefresh = Arc<Mutex<Option<Zeroizing<String>>>>;
 
 // A handler records a renewal only after resolving the session. A later handler may
 // clear or replace the cookie, in which case that explicit response wins.
