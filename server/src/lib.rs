@@ -10,9 +10,9 @@
 mod auth;
 
 pub use auth::{DEFAULT_DATABASE, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with};
-// The two header parsers are public so the fuzz target can call them; nothing
+// The header and hex parsers are public so the fuzz targets can call them; nothing
 // else in this module is exported.
-pub use auth::{cookie, origin_matches};
+pub use auth::{cookie, decode_hex, host_matches, origin_matches};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -52,7 +52,7 @@ pub fn router() -> Router {
     let router = Router::new().route("/health", get(health));
     #[cfg(feature = "embed-ui")]
     let router = router.fallback(ui::file);
-    router
+    router.layer(axum::middleware::from_fn(auth::security_headers))
 }
 
 #[cfg(feature = "embed-ui")]
@@ -117,9 +117,14 @@ pub async fn serve() -> Result<(), StartupError> {
     let listener = tokio::net::TcpListener::bind(LISTEN_ADDR)
         .await
         .map_err(StartupError::Listen)?;
-    axum::serve(listener, app().await?)
-        .await
-        .map_err(StartupError::Listen)
+    axum::serve(
+        listener,
+        app()
+            .await?
+            .into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .map_err(StartupError::Listen)
 }
 
 #[cfg(test)]
