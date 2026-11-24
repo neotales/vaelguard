@@ -24,6 +24,7 @@ zeroize.workspace = true
 # Only compiled when `social` is on; no provider URL is hard-coded into a request
 # the application cannot point somewhere else.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+sha2 = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [features]
@@ -39,7 +40,7 @@ apikeys = ["neotales-x-auth/apikeys"]
 email-signin = ["session", "neotales-x-auth/email-signin"]
 # Sign in with a GitHub, Google, or Microsoft identity through the same session
 # cookie as password sign-in. This does not enable `password`.
-social = ["session", "neotales-x-auth/social", "neotales-x-auth-core/social", "dep:reqwest", "dep:url"]
+social = ["session", "neotales-x-auth/social", "neotales-x-auth-core/social", "dep:reqwest", "dep:sha2", "dep:url"]
 
 
 [lints]

@@ -14,6 +14,7 @@ use neotales_x_auth_axum::{AuthRouter, OidcConfig};
 use neotales_x_auth_core::{AuthStore, Id, OidcProvider, Timestamp, User};
 use neotales_x_auth_store_sqlite::{SqliteStore, open};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use sqlx::SqlitePool;
 use tower::ServiceExt;
 use url::Url;
@@ -117,21 +118,22 @@ fn read_request(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&buffer).into_owned()
 }
 
-/// A loopback HTTP server that answers one request with `body` and closes.
-fn serve_once(body: impl Into<String>) -> (String, JoinHandle<()>) {
-    serve_expected(body, None)
-}
-
-fn serve_expected(body: impl Into<String>, path: Option<&str>) -> (String, JoinHandle<()>) {
-    let path = path.map(str::to_owned);
+/// Bind a loopback listener and spawn a single-response thread after `begin()` supplies `nonce`.
+fn bind_once() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("fake provider");
     let address = listener.local_addr().expect("address");
-    let url = format!("http://{address}/");
-    let body = body.into();
-    let handle = std::thread::spawn(move || {
+    (listener, format!("http://{address}/"))
+}
+
+fn spawn_token_once(
+    listener: TcpListener,
+    body: String,
+    expected_path: Option<String>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         let request = read_request(&mut stream);
-        if let Some(path) = path {
+        if let Some(path) = expected_path {
             assert!(request.starts_with(&format!("POST {path} ")));
             assert!(request.contains("redirect_uri="));
             assert!(request.contains("code_verifier="));
@@ -143,8 +145,59 @@ fn serve_expected(body: impl Into<String>, path: Option<&str>) -> (String, JoinH
         );
         stream.write_all(response.as_bytes()).expect("write");
         stream.flush().expect("flush");
-    });
-    (url, handle)
+    })
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed: [u8; 32] = Sha256::digest(key).into();
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner_pad = [0u8; 64];
+    let mut outer_pad = [0u8; 64];
+    for i in 0..64 {
+        inner_pad[i] = k_block[i] ^ 0x36;
+        outer_pad[i] = k_block[i] ^ 0x5c;
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn hs256_id_token(
+    secret: &str,
+    iss: &str,
+    aud: &str,
+    exp: i64,
+    nonce: &str,
+    sub: &str,
+) -> String {
+    let header = serde_json::json!({ "alg": "HS256", "typ": "JWT" }).to_string();
+    let payload = serde_json::json!({
+        "iss": iss,
+        "aud": aud,
+        "exp": exp,
+        "nonce": nonce,
+        "sub": sub,
+        "email_verified": true,
+    })
+    .to_string();
+    let signing_input = format!(
+        "{}.{}",
+        b64url(header.as_bytes()),
+        b64url(payload.as_bytes())
+    );
+    let mac = hmac_sha256(secret.as_bytes(), signing_input.as_bytes());
+    format!("{signing_input}.{}", b64url(&mac))
 }
 
 async fn begin(app: &Router, name: &str) -> (String, String, String) {
@@ -168,6 +221,13 @@ async fn begin(app: &Router, name: &str) -> (String, String, String) {
     )
 }
 
+/// A loopback HTTP server that answers one request with `body` and closes.
+fn serve_once(body: impl Into<String>) -> (String, JoinHandle<()>) {
+    let (listener, url) = bind_once();
+    let handle = spawn_token_once(listener, body.into(), None);
+    (url, handle)
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Three issuers, replay, and takeover in one fixture.
 async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
@@ -186,10 +246,7 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
             } else {
                 "/configured-token"
             };
-            let (token_base, token_thread) = serve_expected(
-                r#"{"access_token":"fake-access","refresh_token":"fake-refresh"}"#,
-                Some(expected),
-            );
+            let (token_listener, token_base) = bind_once();
             let token = format!("{token_base}configured-token");
             let email = if attempt == 2 {
                 "taken@example.test"
@@ -223,7 +280,8 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
                 "fake-secret",
                 "http://app.test/callback",
             )
-            .user_info_url(userinfo);
+            .user_info_url(userinfo)
+            .allow_insecure_http_for_tests(true);
             if provider != OidcProvider::Keycloak {
                 config = config.token_url(token);
             }
@@ -231,7 +289,22 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
                 .auditing(true)
                 .oidc(config)
                 .into_router();
-            let (state, oauth_cookie, _) = begin(&app, name).await;
+            let (state, oauth_cookie, nonce) = begin(&app, name).await;
+            let id_token = hs256_id_token(
+                "fake-secret",
+                issuer,
+                "client",
+                Timestamp::now_utc().unix_timestamp() + 600,
+                &nonce,
+                subject,
+            );
+            let token_body = serde_json::json!({
+                "access_token": "fake-access",
+                "refresh_token": "fake-refresh",
+                "id_token": id_token,
+            })
+            .to_string();
+            let token_thread = spawn_token_once(token_listener, token_body, Some(expected.to_owned()));
             let digest: Vec<u8> = sqlx::query_scalar(
                 "SELECT token_digest FROM auth_social_state ORDER BY rowid DESC LIMIT 1",
             )
@@ -290,23 +363,38 @@ async fn audit_insert_failure_rolls_back_session() {
     let db = database().await;
     let tenant = tenant(&db.store).await;
     sqlx::query("CREATE TRIGGER fail_audit BEFORE INSERT ON auth_audit BEGIN SELECT RAISE(ABORT, 'rejected'); END").execute(&db.pool).await.unwrap();
-    let (token, token_thread) = serve_once(r#"{"access_token":"fake"}"#);
+    let (token_listener, token) = bind_once();
+    let issuer = token.trim_end_matches('/');
     let (user, user_thread) =
         serve_once(r#"{"sub":"new","email":"new@example.test","email_verified":true}"#);
     let config = OidcConfig::new(
         OidcProvider::Zitadel,
-        &token,
+        issuer,
         "client",
         "fake-secret",
         "http://app.test/callback",
     )
     .token_url(token.clone())
-    .user_info_url(user);
+    .user_info_url(user)
+    .allow_insecure_http_for_tests(true);
     let app = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
         .auditing(true)
         .oidc(config)
         .into_router();
-    let (state, oauth_cookie, _) = begin(&app, "zitadel").await;
+    let (state, oauth_cookie, nonce) = begin(&app, "zitadel").await;
+    let id_token = hs256_id_token(
+        "fake-secret",
+        issuer,
+        "client",
+        Timestamp::now_utc().unix_timestamp() + 600,
+        &nonce,
+        "new",
+    );
+    let token_thread = spawn_token_once(
+        token_listener,
+        serde_json::json!({ "access_token": "fake", "id_token": id_token }).to_string(),
+        None,
+    );
     let (status, headers, _) = send(
         &app,
         get_with_cookie(
@@ -353,18 +441,57 @@ fn b64url(bytes: &[u8]) -> String {
     out
 }
 
+fn unverified_id_token(alg: &str, iss: &str, aud: &str, exp: i64, nonce: &str) -> String {
+    let header_json = serde_json::json!({ "alg": alg, "typ": "JWT" }).to_string();
+    let payload_json = serde_json::json!({
+        "iss": iss,
+        "aud": aud,
+        "exp": exp,
+        "nonce": nonce,
+        "sub": "oidc-sub",
+        "email_verified": true,
+    })
+    .to_string();
+    format!(
+        "{}.{}.{}",
+        b64url(header_json.as_bytes()),
+        b64url(payload_json.as_bytes()),
+        b64url(b"signature")
+    )
+}
+
 #[tokio::test]
-async fn id_token_rejects_alg_none_and_mismatched_claims() {
+#[allow(clippy::too_many_lines)]
+async fn id_token_rejects_alg_none_asymmetric_without_opt_in_bad_sig_and_mismatched_claims() {
     let db = database().await;
     let tenant = tenant(&db.store).await;
     let future_exp = Timestamp::now_utc().unix_timestamp() + 600;
     let past_exp = Timestamp::now_utc().unix_timestamp() - 60;
 
-    for (label, alg, iss_override, aud, exp, nonce_override) in [
-        ("alg none", "none", None, "client", future_exp, None),
+    for (label, alg, secret, iss_override, aud, exp, nonce_override) in [
+        ("alg none", "none", "fake-secret", None, "client", future_exp, None),
+        (
+            "rs256 without direct-tls opt-in",
+            "RS256",
+            "fake-secret",
+            None,
+            "client",
+            future_exp,
+            None,
+        ),
+        (
+            "hs256 bad signature",
+            "HS256",
+            "wrong-secret",
+            None,
+            "client",
+            future_exp,
+            None,
+        ),
         (
             "wrong issuer",
-            "RS256",
+            "HS256",
+            "fake-secret",
             Some("https://evil.example"),
             "client",
             future_exp,
@@ -372,75 +499,65 @@ async fn id_token_rejects_alg_none_and_mismatched_claims() {
         ),
         (
             "wrong audience",
-            "RS256",
+            "HS256",
+            "fake-secret",
             None,
             "other-client",
             future_exp,
             None,
         ),
-        ("expired", "RS256", None, "client", past_exp, None),
+        ("expired", "HS256", "fake-secret", None, "client", past_exp, None),
         (
             "wrong nonce",
-            "RS256",
+            "HS256",
+            "fake-secret",
             None,
             "client",
             future_exp,
             Some("wrong-nonce"),
         ),
     ] {
-        let (token_base, token_thread) = serve_once(String::new());
-        drop(token_thread);
-        // Wait: rebind a server per case with the dynamic id_token containing the issued nonce.
-        let _ = token_base;
-        let listener = TcpListener::bind("127.0.0.1:0").expect("fake provider");
-        let address = listener.local_addr().expect("address");
-        let issuer = format!("http://{address}");
+        let (listener, base_url) = bind_once();
+        let issuer = base_url.trim_end_matches('/');
         let (user_url, user_thread) =
             serve_once(r#"{"sub":"oidc-sub","email":"oidc@example.test","email_verified":true}"#);
         let config = OidcConfig::new(
             OidcProvider::Authentik,
-            &issuer,
+            issuer,
             "client",
             "fake-secret",
             "http://app.test/callback",
         )
-        .user_info_url(user_url);
+        .user_info_url(user_url)
+        .allow_insecure_http_for_tests(true);
         let app = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
             .oidc(config)
             .into_router();
         let (state, oauth_cookie, issued_nonce) = begin(&app, "authentik").await;
-        let header_json = serde_json::json!({ "alg": alg, "typ": "JWT" }).to_string();
-        let payload_json = serde_json::json!({
-            "iss": iss_override.unwrap_or(&issuer),
-            "aud": aud,
-            "exp": exp,
-            "nonce": nonce_override.unwrap_or(&issued_nonce),
-            "sub": "oidc-sub",
-            "email_verified": true,
-        })
-        .to_string();
-        let id_token = format!(
-            "{}.{}.{}",
-            b64url(header_json.as_bytes()),
-            b64url(payload_json.as_bytes()),
-            b64url(b"signature")
-        );
+        let id_token = if alg == "HS256" {
+            hs256_id_token(
+                secret,
+                iss_override.unwrap_or(issuer),
+                aud,
+                exp,
+                nonce_override.unwrap_or(&issued_nonce),
+                "oidc-sub",
+            )
+        } else {
+            unverified_id_token(
+                alg,
+                iss_override.unwrap_or(issuer),
+                aud,
+                exp,
+                nonce_override.unwrap_or(&issued_nonce),
+            )
+        };
         let token_body = serde_json::json!({
             "access_token": "fake",
             "id_token": id_token,
         })
         .to_string();
-        let token_thread = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            read_request(&mut stream);
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                token_body.len(),
-                token_body
-            );
-            stream.write_all(response.as_bytes()).expect("write");
-            stream.flush().expect("flush");
-        });
+        let token_thread = spawn_token_once(listener, token_body, None);
 
         let (status, headers, _) = send(
             &app,
@@ -458,4 +575,129 @@ async fn id_token_rejects_alg_none_and_mismatched_claims() {
         token_thread.join().unwrap();
         user_thread.join().unwrap();
     }
+}
+
+#[tokio::test]
+async fn missing_id_token_is_unauthorized() {
+    let db = database().await;
+    let tenant = tenant(&db.store).await;
+    let (token_listener, base_url) = bind_once();
+    let issuer = base_url.trim_end_matches('/');
+    let (user_url, user_thread) =
+        serve_once(r#"{"sub":"missing-idt","email":"missing@example.test","email_verified":true}"#);
+    let config = OidcConfig::new(
+        OidcProvider::Authentik,
+        issuer,
+        "client",
+        "fake-secret",
+        "http://app.test/callback",
+    )
+    .user_info_url(user_url)
+    .allow_insecure_http_for_tests(true);
+    let app = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
+        .oidc(config)
+        .into_router();
+    let (state, oauth_cookie, _) = begin(&app, "authentik").await;
+    let token_thread = spawn_token_once(
+        token_listener,
+        r#"{"access_token":"fake"}"#.to_owned(),
+        None,
+    );
+    let (status, headers, _) = send(
+        &app,
+        get_with_cookie(
+            &format!("/oidc/authentik/callback?code=abc&state={state}"),
+            &oauth_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&headers, "neotales.session").is_none());
+    token_thread.join().unwrap();
+    user_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn rs256_succeeds_with_trust_direct_tls_id_token_opt_in() {
+    let db = database().await;
+    let tenant = tenant(&db.store).await;
+    let (token_listener, base_url) = bind_once();
+    let issuer = base_url.trim_end_matches('/');
+    let (user_url, user_thread) =
+        serve_once(r#"{"sub":"oidc-sub","email":"rs@example.test","email_verified":true}"#);
+    let config = OidcConfig::new(
+        OidcProvider::Authentik,
+        issuer,
+        "client",
+        "fake-secret",
+        "http://app.test/callback",
+    )
+    .user_info_url(user_url)
+    .allow_insecure_http_for_tests(true)
+    .trust_direct_tls_id_token(true);
+    let app = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
+        .oidc(config)
+        .into_router();
+    let (state, oauth_cookie, nonce) = begin(&app, "authentik").await;
+    let rs_id_token = unverified_id_token(
+        "RS256",
+        issuer,
+        "client",
+        Timestamp::now_utc().unix_timestamp() + 600,
+        &nonce,
+    );
+    let token_thread = spawn_token_once(
+        token_listener,
+        serde_json::json!({"access_token":"fake","id_token":rs_id_token}).to_string(),
+        None,
+    );
+    let (status, headers, _) = send(
+        &app,
+        get_with_cookie(
+            &format!("/oidc/authentik/callback?code=abc&state={state}"),
+            &oauth_cookie,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(set_cookie(&headers, "neotales.session").is_some());
+    token_thread.join().unwrap();
+    user_thread.join().unwrap();
+}
+
+#[tokio::test]
+async fn oidc_requires_https_unless_loopback_test_opt_in_is_set() {
+    let db = database().await;
+    let tenant = tenant(&db.store).await;
+
+    let no_opt_in = OidcConfig::new(
+        OidcProvider::Authentik,
+        "http://127.0.0.1:9999",
+        "client",
+        "fake-secret",
+        "http://app.test/callback",
+    );
+    let app_no_opt_in = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
+        .oidc(no_opt_in)
+        .into_router();
+    assert_eq!(
+        send(&app_no_opt_in, get("/oidc/authentik/start")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let non_loopback = OidcConfig::new(
+        OidcProvider::Authentik,
+        "http://issuer.example.test",
+        "client",
+        "fake-secret",
+        "http://app.test/callback",
+    )
+    .allow_insecure_http_for_tests(true);
+    let app_non_loopback = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
+        .oidc(non_loopback)
+        .into_router();
+    assert_eq!(
+        send(&app_non_loopback, get("/oidc/authentik/start")).await.0,
+        StatusCode::BAD_REQUEST
+    );
 }
