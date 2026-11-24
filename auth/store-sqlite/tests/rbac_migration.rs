@@ -423,3 +423,178 @@ async fn fresh_schema_enforces_bootstrap_singleton_and_tenant_aligned_fks() {
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn upgrade_from_v1_with_foreign_keys_on_drops_cross_tenant_edge_rows() {
+    let file = tempfile::NamedTempFile::new().expect("temp db");
+    let path = file.path().to_str().expect("utf8 path");
+
+    // 1. Initialize database at v1.
+    let provider = SqlitePoolProvider::connect(SqliteConfig::new(path))
+        .await
+        .expect("connect");
+    let v1_migrations = Migrations::new(vec![
+        Migration::new(1, "auth_schema", SCHEMA, None).expect("v1 migration"),
+    ])
+    .expect("v1 collection");
+    let backend = SqliteBackend::new("auth_schema_history", 5_000).expect("backend");
+    backend
+        .up_with_pool(
+            &provider,
+            "auth",
+            &v1_migrations,
+            "neotales-auth/sqlite/v1",
+            &V1_MANAGED_OBJECTS,
+        )
+        .await
+        .expect("apply v1");
+    drop(provider);
+
+    // 2. Seed two tenants plus same-tenant and cross-tenant edge rows in v1.
+    let pool = SqlitePool::connect(path).await.expect("sqlx pool");
+    let tenant_a = Id::now_v7();
+    let tenant_b = Id::now_v7();
+    let user_a = Id::now_v7();
+    let user_b = Id::now_v7();
+    let membership_a = Id::now_v7();
+    let membership_b = Id::now_v7();
+    let role_a = Id::now_v7();
+    let role_b = Id::now_v7();
+    let perm_a = Id::now_v7();
+    let perm_b = Id::now_v7();
+    let group_a = Id::now_v7();
+    let now_str = "2026-11-24T00:00:00.000000000Z";
+
+    for (tid, name) in [(tenant_a, "ta"), (tenant_b, "tb")] {
+        sqlx::query("INSERT INTO auth_tenant(id,name,status,created_at,updated_at) VALUES(?,?,'active',?,?)")
+            .bind(tid.as_bytes().as_slice())
+            .bind(name)
+            .bind(now_str)
+            .bind(now_str)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for (uid, tid, email) in [
+        (user_a, tenant_a, "a@example.test"),
+        (user_b, tenant_b, "b@example.test"),
+    ] {
+        sqlx::query("INSERT INTO auth_user(id,tenant_id,email,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)")
+            .bind(uid.as_bytes().as_slice())
+            .bind(tid.as_bytes().as_slice())
+            .bind(email)
+            .bind(now_str)
+            .bind(now_str)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for (mid, tid, uid) in [
+        (membership_a, tenant_a, user_a),
+        (membership_b, tenant_b, user_b),
+    ] {
+        sqlx::query(
+            "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?,?,?,'active')",
+        )
+        .bind(mid.as_bytes().as_slice())
+        .bind(tid.as_bytes().as_slice())
+        .bind(uid.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    for (rid, tid, name) in [(role_a, tenant_a, "ra"), (role_b, tenant_b, "rb")] {
+        sqlx::query("INSERT INTO auth_role(id,tenant_id,name) VALUES(?,?,?)")
+            .bind(rid.as_bytes().as_slice())
+            .bind(tid.as_bytes().as_slice())
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for (pid, tid, name) in [(perm_a, tenant_a, "pa"), (perm_b, tenant_b, "pb")] {
+        sqlx::query("INSERT INTO auth_permission(id,tenant_id,name) VALUES(?,?,?)")
+            .bind(pid.as_bytes().as_slice())
+            .bind(tid.as_bytes().as_slice())
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO auth_group(id,tenant_id,name,created_at) VALUES(?,?,?,?)")
+        .bind(group_a.as_bytes().as_slice())
+        .bind(tenant_a.as_bytes().as_slice())
+        .bind("ga")
+        .bind(now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Same-tenant edges (must survive) and cross-tenant edges (must be dropped).
+    sqlx::query("INSERT INTO auth_group_member(group_id,membership_id) VALUES(?,?)")
+        .bind(group_a.as_bytes().as_slice())
+        .bind(membership_a.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_group_member(group_id,membership_id) VALUES(?,?)")
+        .bind(group_a.as_bytes().as_slice())
+        .bind(membership_b.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("INSERT INTO auth_membership_role(membership_id,role_id) VALUES(?,?)")
+        .bind(membership_a.as_bytes().as_slice())
+        .bind(role_a.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_membership_role(membership_id,role_id) VALUES(?,?)")
+        .bind(membership_a.as_bytes().as_slice())
+        .bind(role_b.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("INSERT INTO auth_role_permission(role_id,permission_id) VALUES(?,?)")
+        .bind(role_a.as_bytes().as_slice())
+        .bind(perm_a.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_role_permission(role_id,permission_id) VALUES(?,?)")
+        .bind(role_a.as_bytes().as_slice())
+        .bind(perm_b.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // 3. Upgrade v1 -> v2 via open() with PRAGMA foreign_keys = ON enforced on every connection.
+    let store = open(path).await.expect("upgrade v1 -> v2 with FK ON");
+    drop(store);
+
+    // 4. Verify FK integrity and that only same-tenant edges remain.
+    let fk_violations = sqlx::query("PRAGMA foreign_key_check")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert!(fk_violations.is_empty());
+
+    let gm_count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_group_member")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mr_count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_membership_role")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let rp_count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_role_permission")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(gm_count, 1);
+    assert_eq!(mr_count, 1);
+    assert_eq!(rp_count, 1);
+}

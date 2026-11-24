@@ -324,7 +324,8 @@ impl<S: AuthStore> Auth<'_, S> {
         #[cfg(feature = "mfa")]
         let mfa_token = crate::random_secret()?;
         #[cfg(feature = "mfa")]
-        let mfa_digest = crate::versioned(crate::keyed(&self.key, "mfa-pending", mfa_token.expose()));
+        let mfa_digest =
+            crate::versioned(crate::keyed(&self.key, "mfa-pending", mfa_token.expose()));
         #[cfg(feature = "mfa")]
         let mfa_expires = now + Duration::minutes(5);
         #[cfg(feature = "mfa")]
@@ -366,7 +367,9 @@ impl<S: AuthStore> Auth<'_, S> {
             SignInTransition::MfaPending { .. } => {
                 #[cfg(feature = "mfa")]
                 {
-                    Ok(crate::SignInResult::Pending(crate::PendingSignIn(mfa_token)))
+                    Ok(crate::SignInResult::Pending(crate::PendingSignIn(
+                        mfa_token,
+                    )))
                 }
                 #[cfg(not(feature = "mfa"))]
                 {
@@ -541,6 +544,7 @@ mod tests {
     use super::unwrap_ceremony;
     use neotales_x_auth_core::AuthError;
 
+    // Unit-test exception: pure JSON envelope boundary unreachable through normal begin_passkey_*.
     #[test]
     fn ceremony_envelope_binds_rp_id_and_origin() {
         let raw = serde_json::json!({

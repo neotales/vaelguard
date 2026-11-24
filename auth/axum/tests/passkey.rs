@@ -576,17 +576,30 @@ async fn passkey_login_enforces_mfa_challenge_and_membership_on_registration() {
     let code = neotales_x_auth::mfa::totp_code(&raw_secret, unix_now);
     let (status, _, body) = send(
         &app,
-        post("/mfa/confirm", &json!({"code": code}), Some(&session), &csrf),
+        post(
+            "/mfa/confirm",
+            &json!({"code": code}),
+            Some(&session),
+            &csrf,
+        ),
     )
     .await;
     expect_status(status, &body, StatusCode::NO_CONTENT);
 
-    let recovery = auth.issue_recovery_code(user_id).await.expect("recovery code");
+    let recovery = auth
+        .issue_recovery_code(user_id)
+        .await
+        .expect("recovery code");
 
     // Passkey login must return 202 mfa_required instead of issuing a session cookie.
     let (status, _, body) = send(
         &app,
-        post("/passkey/login/begin", &json!({"email": email}), None, &csrf),
+        post(
+            "/passkey/login/begin",
+            &json!({"email": email}),
+            None,
+            &csrf,
+        ),
     )
     .await;
     expect_status(status, &body, StatusCode::OK);

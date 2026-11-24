@@ -2620,11 +2620,12 @@ async fn rbac_and_service_accounts<S: AuthStore>(store: &S, now: Timestamp) {
         ]
     );
 
-    let keys = ApiKeys::new(store, KEY, Some("svc")).expect("svc prefix");
+    let keys = ApiKeys::new(store, KEY, Some("svc"))
+        .expect("svc prefix")
+        .actor(user.id);
     let sa_token = keys
         .issue_service_account(
             &sa,
-            Some(user.id),
             "deploy-token",
             vec!["vault:read".to_owned()],
             now + Duration::hours(1),
@@ -2689,7 +2690,7 @@ async fn rbac_and_service_accounts<S: AuthStore>(store: &S, now: Timestamp) {
     )
     .await
     .expect("enable sa");
-    keys.revoke_service_account(tenant, sa.id, sa_key.id, Some(user.id), now)
+    keys.revoke_service_account(tenant, sa.id, sa_key.id, now)
         .await
         .expect("revoke sa key");
     assert_eq!(
