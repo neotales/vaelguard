@@ -1,22 +1,33 @@
 //! GitHub, Google, and Microsoft sign-in through the router's session cookie.
 //!
 //! The provider set is closed. Configuration chooses the endpoints and the client
-//! credentials; it cannot add a provider. The raw state value lives only in the
-//! redirect and the callback query string; the store receives its keyed digest.
+//! credentials; it cannot add a provider. The raw state value is bound to both a
+//! server-stored keyed digest and an `HttpOnly; SameSite=Lax` browser state cookie
+//! carrying the PKCE `code_verifier` (and OIDC `nonce`) protected by a keyed MAC.
 
 use std::fmt;
+use std::time::Duration as StdDuration;
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use neotales_x_auth::token_digest;
 use neotales_x_auth_core::{AuthError, AuthStore, SocialProvider};
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::Duration;
 use url::Url;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{AuthState, auth_error, call_for, fail, now};
+use crate::{
+    AuthState, append_cookie, auth_error, call_for, cleared_oauth_state_cookie, constant_time_eq,
+    cookie, fail, now, oauth_state_cookie, oauth_state_cookie_name,
+};
+
+const HTTP_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const HTTP_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+const OAUTH_COOKIE_MAC_DOMAIN: &str = "oauth-state-cookie";
 
 /// A provider's endpoints and the application's client credentials.
 ///
@@ -114,6 +125,12 @@ impl SocialConfig {
                 ],
             ),
         };
+        let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             provider,
             client_id: client_id.into(),
@@ -125,7 +142,7 @@ impl SocialConfig {
             email_url: None,
             scopes,
             state_ttl: Duration::minutes(10),
-            client: Client::new(),
+            client,
         }
     }
 
@@ -189,21 +206,48 @@ impl SocialConfig {
         self.state_ttl
     }
 
+    #[cfg(feature = "oidc")]
+    pub(crate) fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    #[cfg(feature = "oidc")]
+    pub(crate) fn client_secret(&self) -> &str {
+        &self.client_secret
+    }
+
     /// The authorization URL the start route redirects to, with the configured
-    /// callback and the one-time state.
-    pub(crate) fn authorization_redirect(&self, state: &str) -> Result<String, AuthError> {
+    /// callback, one-time state, PKCE S256 challenge, and optional OIDC nonce.
+    pub(crate) fn authorization_redirect(
+        &self,
+        state: &str,
+        code_challenge: &str,
+        nonce: Option<&str>,
+    ) -> Result<String, AuthError> {
         let mut url = Url::parse(&self.authorization_url).map_err(|_| AuthError::Store)?;
-        url.query_pairs_mut()
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect_uri)
-            .append_pair("scope", &self.scopes.join(" "))
-            .append_pair("state", state);
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri)
+                .append_pair("scope", &self.scopes.join(" "))
+                .append_pair("state", state)
+                .append_pair("code_challenge", code_challenge)
+                .append_pair("code_challenge_method", "S256");
+            if let Some(nonce) = nonce {
+                pairs.append_pair("nonce", nonce);
+            }
+        }
         Ok(url.into())
     }
 
-    /// Exchange the code at the configured token endpoint. No other host is called.
-    pub(crate) async fn exchange_code(&self, code: &str) -> Result<String, AuthError> {
+    /// Exchange the code at the configured token endpoint using PKCE `code_verifier`.
+    pub(crate) async fn exchange_code(
+        &self,
+        code: &str,
+        code_verifier: &str,
+    ) -> Result<TokenResponse, AuthError> {
         let response = self
             .client
             .post(&self.token_url)
@@ -214,6 +258,7 @@ impl SocialConfig {
                 ("redirect_uri", self.redirect_uri.as_str()),
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
+                ("code_verifier", code_verifier),
             ])
             .send()
             .await
@@ -222,11 +267,21 @@ impl SocialConfig {
             return Err(AuthError::Unauthorized);
         }
         let body: Value = response.json().await.map_err(|_| AuthError::Unauthorized)?;
-        body.get("access_token")
+        let access_token = body
+            .get("access_token")
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
             .map(str::to_owned)
-            .ok_or(AuthError::Unauthorized)
+            .ok_or(AuthError::Unauthorized)?;
+        let id_token = body
+            .get("id_token")
+            .and_then(Value::as_str)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned);
+        Ok(TokenResponse {
+            access_token,
+            id_token,
+        })
     }
 
     /// Read the provider's subject and email. GitHub's public user object can omit the
@@ -295,6 +350,12 @@ impl SocialConfig {
     }
 }
 
+pub(crate) struct TokenResponse {
+    pub(crate) access_token: String,
+    #[cfg_attr(not(feature = "oidc"), allow(dead_code))]
+    pub(crate) id_token: Option<String>,
+}
+
 /// The provider fields the library signs in with.
 #[derive(Debug)]
 pub(crate) struct SocialUser {
@@ -341,6 +402,198 @@ pub(crate) fn query_param(request: &Request, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
+pub(crate) struct BoundOAuthCookie {
+    pub(crate) code_verifier: String,
+    pub(crate) nonce: Option<String>,
+}
+
+fn random_b64_token() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    base64url_encode(&bytes)
+}
+
+fn sign_oauth_cookie<S>(
+    state: &AuthState<S>,
+    provider: &str,
+    state_secret: &str,
+    code_verifier: &str,
+    nonce: Option<&str>,
+) -> String {
+    let payload = json!({
+        "p": provider,
+        "s": state_secret,
+        "v": code_verifier,
+        "n": nonce,
+    })
+    .to_string();
+    let payload_b64 = base64url_encode(payload.as_bytes());
+    let (_, tag) = token_digest(&state.key, OAUTH_COOKIE_MAC_DOMAIN, &payload_b64);
+    format!("{payload_b64}.{tag}")
+}
+
+fn verify_oauth_cookie<S>(
+    state: &AuthState<S>,
+    request: &Request,
+    expected_provider: &str,
+    expected_state: &str,
+) -> Option<BoundOAuthCookie> {
+    let raw = cookie(request, oauth_state_cookie_name(state))?;
+    let (payload_b64, tag) = raw.split_once('.')?;
+    if payload_b64.is_empty() || tag.is_empty() {
+        return None;
+    }
+    let (_, expected_tag) = token_digest(&state.key, OAUTH_COOKIE_MAC_DOMAIN, payload_b64);
+    if !constant_time_eq(tag.as_bytes(), expected_tag.as_bytes()) {
+        return None;
+    }
+    let payload_bytes = base64url_decode(payload_b64).ok()?;
+    let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    let provider = payload.get("p").and_then(Value::as_str)?;
+    let bound_state = payload.get("s").and_then(Value::as_str)?;
+    let code_verifier = payload.get("v").and_then(Value::as_str)?;
+    if provider != expected_provider
+        || code_verifier.is_empty()
+        || !constant_time_eq(bound_state.as_bytes(), expected_state.as_bytes())
+    {
+        return None;
+    }
+    let nonce = payload
+        .get("n")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(BoundOAuthCookie {
+        code_verifier: code_verifier.to_owned(),
+        nonce,
+    })
+}
+
+pub(crate) async fn start_oauth_redirect<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    config: &SocialConfig,
+    provider_name: &str,
+    with_nonce: bool,
+) -> Response {
+    let state_secret = match state
+        .auth()
+        .start_social_state(
+            state.tenant(),
+            provider_name,
+            config.state_ttl_value(),
+            now(),
+        )
+        .await
+    {
+        Ok(secret) => secret,
+        Err(error) => return auth_error(error),
+    };
+    let code_verifier = random_b64_token();
+    let code_challenge = base64url_encode(&sha256(code_verifier.as_bytes()));
+    let nonce = with_nonce.then(random_b64_token);
+    let location = match config.authorization_redirect(
+        state_secret.expose(),
+        &code_challenge,
+        nonce.as_deref(),
+    ) {
+        Ok(location) => location,
+        Err(error) => return auth_error(error),
+    };
+    let cookie_value = sign_oauth_cookie(
+        state,
+        provider_name,
+        state_secret.expose(),
+        &code_verifier,
+        nonce.as_deref(),
+    );
+    let mut response = StatusCode::FOUND.into_response();
+    if let Ok(value) = HeaderValue::from_str(&location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    append_cookie(&mut response, &oauth_state_cookie(state, &cookie_value));
+    response
+}
+
+pub(crate) struct CallbackValidated {
+    pub(crate) state_value: String,
+    pub(crate) token: TokenResponse,
+    pub(crate) user: SocialUser,
+    pub(crate) email: String,
+    pub(crate) nonce: Option<String>,
+}
+
+pub(crate) struct ExtractedOAuthParams {
+    pub(crate) code: String,
+    pub(crate) state_value: String,
+    pub(crate) bound: BoundOAuthCookie,
+}
+
+pub(crate) fn extract_oauth_callback_params<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    provider_name: &str,
+    request: &Request,
+) -> Result<ExtractedOAuthParams, Response> {
+    let Some(code) = query_param(request, "code") else {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid request"));
+    };
+    let Some(state_value) = query_param(request, "state") else {
+        return Err(auth_error(AuthError::Unauthorized));
+    };
+    let Some(bound) = verify_oauth_cookie(state, request, provider_name, &state_value) else {
+        return Err(auth_error(AuthError::Unauthorized));
+    };
+    Ok(ExtractedOAuthParams {
+        code,
+        state_value,
+        bound,
+    })
+}
+
+pub(crate) async fn validate_oauth_callback<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    config: &SocialConfig,
+    provider_name: &str,
+    params: ExtractedOAuthParams,
+) -> Result<CallbackValidated, Response> {
+    let ExtractedOAuthParams {
+        code,
+        state_value,
+        bound,
+    } = params;
+    if let Err(error) = state
+        .auth()
+        .check_social_state(state.tenant(), provider_name, &state_value, now())
+        .await
+    {
+        return Err(auth_error(error));
+    }
+    let token = match config.exchange_code(&code, &bound.code_verifier).await {
+        Ok(token) => token,
+        Err(AuthError::Unauthorized) => return Err(auth_error(AuthError::Unauthorized)),
+        Err(_) => return Err(auth_error(AuthError::Store)),
+    };
+    let user = match config.user_info(&token.access_token).await {
+        Ok(user) => user,
+        Err(AuthError::Unauthorized) => return Err(auth_error(AuthError::Unauthorized)),
+        Err(AuthError::Invalid) => return Err(auth_error(AuthError::Invalid)),
+        Err(_) => return Err(auth_error(AuthError::Store)),
+    };
+    if !user.email_verified {
+        return Err(auth_error(AuthError::Unauthorized));
+    }
+    let Some(email) = user.email.clone() else {
+        return Err(auth_error(AuthError::Invalid));
+    };
+    Ok(CallbackValidated {
+        state_value,
+        token,
+        user,
+        email,
+        nonce: bound.nonce,
+    })
+}
+
 /// Redirect to the provider's authorization endpoint.
 ///
 /// The configured callback is the `redirect_uri`; a value in the query string is
@@ -359,36 +612,15 @@ pub async fn social_start<S: AuthStore + 'static>(
             "social sign-in is not configured",
         );
     };
-    let state_secret = match state
-        .auth()
-        .start_social_state(
-            state.tenant(),
-            provider.as_str(),
-            config.state_ttl_value(),
-            now(),
-        )
-        .await
-    {
-        Ok(secret) => secret,
-        Err(error) => return auth_error(error),
-    };
-    let location = match config.authorization_redirect(state_secret.expose()) {
-        Ok(location) => location,
-        Err(error) => return auth_error(error),
-    };
-    let mut response = StatusCode::FOUND.into_response();
-    if let Ok(value) = HeaderValue::from_str(&location) {
-        response.headers_mut().insert(header::LOCATION, value);
-    }
-    response
+    start_oauth_redirect(&state, config, provider.as_str(), false).await
 }
 
 /// Spend the state, exchange the code, and set the session cookie.
 ///
-/// A missing, unknown, expired, or already-spent state is 401 and issues no session. A
-/// provider email that belongs to another live account is 409 and also issues none.
-/// The response body is the session shape; no access token, refresh token, or client
-/// secret is placed in it.
+/// A missing, unknown, expired, or already-spent state, missing/mismatched state
+/// cookie, or unverified email is 401 and issues no session. A provider email that
+/// belongs to another live account is 409 and also issues none. The response body is
+/// the session shape; no access token, refresh token, or client secret is placed in it.
 pub async fn social_callback<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     Path(provider): Path<String>,
@@ -403,44 +635,306 @@ pub async fn social_callback<S: AuthStore + 'static>(
             "social sign-in is not configured",
         );
     };
-    let Some(code) = query_param(&request, "code") else {
-        return fail(StatusCode::BAD_REQUEST, "invalid request");
+    let params = match extract_oauth_callback_params(&state, provider.as_str(), &request) {
+        Ok(params) => params,
+        Err(mut response) => {
+            append_cookie(&mut response, &cleared_oauth_state_cookie(&state));
+            return response;
+        }
     };
-    let Some(state_value) = query_param(&request, "state") else {
-        return auth_error(AuthError::Unauthorized);
-    };
-    if let Err(error) = state
-        .auth()
-        .check_social_state(state.tenant(), provider.as_str(), &state_value, now())
-        .await
-    {
-        return auth_error(error);
-    }
     let call = call_for(&state, &request);
-    let access_token = match config.exchange_code(&code).await {
-        Ok(token) => token,
-        Err(AuthError::Unauthorized) => return auth_error(AuthError::Unauthorized),
-        Err(_) => return auth_error(AuthError::Store),
-    };
-    let user = match config.user_info(&access_token).await {
-        Ok(user) => user,
-        Err(AuthError::Unauthorized) => return auth_error(AuthError::Unauthorized),
-        Err(AuthError::Invalid) => return auth_error(AuthError::Invalid),
-        Err(_) => return auth_error(AuthError::Store),
-    };
-    let Some(email) = user.email else {
-        return auth_error(AuthError::Invalid);
-    };
-    let result = call
-        .complete_social_sign_in(
-            state.tenant(),
-            provider.as_str(),
-            &user.subject,
-            &email,
-            user.email_verified,
-            &state_value,
-            now(),
-        )
-        .await;
-    crate::handlers::sign_in_completion_response(&state, result).await
+    let mut response =
+        match validate_oauth_callback(&state, config, provider.as_str(), params).await {
+            Ok(validated) => {
+                let result = call
+                    .complete_social_sign_in(
+                        state.tenant(),
+                        provider.as_str(),
+                        &validated.user.subject,
+                        &validated.email,
+                        validated.user.email_verified,
+                        &validated.state_value,
+                        now(),
+                    )
+                    .await;
+                crate::handlers::sign_in_completion_response(&state, result).await
+            }
+            Err(response) => response,
+        };
+    append_cookie(&mut response, &cleared_oauth_state_cookie(&state));
+    response
+}
+
+const B64_URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+pub(crate) fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut index = 0;
+    while index + 3 <= input.len() {
+        let word = (u32::from(input[index]) << 16)
+            | (u32::from(input[index + 1]) << 8)
+            | u32::from(input[index + 2]);
+        out.push(char::from(B64_URL[((word >> 18) & 63) as usize]));
+        out.push(char::from(B64_URL[((word >> 12) & 63) as usize]));
+        out.push(char::from(B64_URL[((word >> 6) & 63) as usize]));
+        out.push(char::from(B64_URL[(word & 63) as usize]));
+        index += 3;
+    }
+    let rem = input.len() - index;
+    if rem == 1 {
+        let word = u32::from(input[index]) << 16;
+        out.push(char::from(B64_URL[((word >> 18) & 63) as usize]));
+        out.push(char::from(B64_URL[((word >> 12) & 63) as usize]));
+    } else if rem == 2 {
+        let word = (u32::from(input[index]) << 16) | (u32::from(input[index + 1]) << 8);
+        out.push(char::from(B64_URL[((word >> 18) & 63) as usize]));
+        out.push(char::from(B64_URL[((word >> 12) & 63) as usize]));
+        out.push(char::from(B64_URL[((word >> 6) & 63) as usize]));
+    }
+    out
+}
+
+pub(crate) fn base64url_decode(input: &str) -> Result<Vec<u8>, ()> {
+    let input = input.trim_end_matches('=');
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => u32::from(byte - b'A'),
+            b'a'..=b'z' => u32::from(byte - b'a') + 26,
+            b'0'..=b'9' => u32::from(byte - b'0') + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return Err(()),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    if bits >= 6 || (bits > 0 && (buf & ((1 << bits) - 1)) != 0) {
+        return Err(());
+    }
+    Ok(out)
+}
+
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (blocks, _) = padded.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
+    }
+
+    let mut digest = [0u8; 32];
+    let (chunks, _) = digest.as_chunks_mut::<4>();
+    for (chunk, word) in chunks.iter_mut().zip(state) {
+        *chunk = word.to_be_bytes();
+    }
+    digest
+}
+
+const SHA256_ROUND_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut schedule = [0u32; 64];
+    let (words, _) = block.as_chunks::<4>();
+    for (index, chunk) in words.iter().enumerate() {
+        schedule[index] = u32::from_be_bytes(*chunk);
+    }
+    for index in 16..64 {
+        let s0 = schedule[index - 15].rotate_right(7)
+            ^ schedule[index - 15].rotate_right(18)
+            ^ (schedule[index - 15] >> 3);
+        let s1 = schedule[index - 2].rotate_right(17)
+            ^ schedule[index - 2].rotate_right(19)
+            ^ (schedule[index - 2] >> 10);
+        schedule[index] = schedule[index - 16]
+            .wrapping_add(s0)
+            .wrapping_add(schedule[index - 7])
+            .wrapping_add(s1);
+    }
+    let [
+        mut va,
+        mut vb,
+        mut vc,
+        mut vd,
+        mut ve,
+        mut vf,
+        mut vg,
+        mut vh,
+    ] = *state;
+    for index in 0..64 {
+        let s1 = ve.rotate_right(6) ^ ve.rotate_right(11) ^ ve.rotate_right(25);
+        let ch = (ve & vf) ^ ((!ve) & vg);
+        let temp1 = vh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_ROUND_K[index])
+            .wrapping_add(schedule[index]);
+        let s0 = va.rotate_right(2) ^ va.rotate_right(13) ^ va.rotate_right(22);
+        let maj = (va & vb) ^ (va & vc) ^ (vb & vc);
+        let temp2 = s0.wrapping_add(maj);
+        vh = vg;
+        vg = vf;
+        vf = ve;
+        ve = vd.wrapping_add(temp1);
+        vd = vc;
+        vc = vb;
+        vb = va;
+        va = temp1.wrapping_add(temp2);
+    }
+    state[0] = state[0].wrapping_add(va);
+    state[1] = state[1].wrapping_add(vb);
+    state[2] = state[2].wrapping_add(vc);
+    state[3] = state[3].wrapping_add(vd);
+    state[4] = state[4].wrapping_add(ve);
+    state[5] = state[5].wrapping_add(vf);
+    state[6] = state[6].wrapping_add(vg);
+    state[7] = state[7].wrapping_add(vh);
+}
+
+#[cfg(feature = "oidc")]
+pub(crate) fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Zeroizing::new(Vec::with_capacity(64 + data.len()));
+    for &byte in k_block.iter() {
+        inner.push(byte ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = Zeroizing::new(Vec::with_capacity(64 + 32));
+    for &byte in k_block.iter() {
+        outer.push(byte ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base64url_decode, base64url_encode, sha256};
+
+    #[test]
+    fn sha256_matches_nist_and_rfc7636_vectors() {
+        use sha2::{Digest as _, Sha256};
+        for sample in [
+            b"".as_slice(),
+            b"abc".as_slice(),
+            b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".as_slice(),
+        ] {
+            let expected: [u8; 32] = Sha256::digest(sample).into();
+            assert_eq!(sha256(sample), expected);
+        }
+        let challenge = base64url_encode(&sha256(b"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"));
+        assert_eq!(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    }
+
+    #[test]
+    fn base64url_round_trips() {
+        for sample in [
+            b"".as_slice(),
+            b"f".as_slice(),
+            b"fo".as_slice(),
+            b"foo".as_slice(),
+            b"foobar".as_slice(),
+            b"\xff\x00\xfe\x01".as_slice(),
+        ] {
+            let encoded = base64url_encode(sample);
+            assert!(!encoded.contains('='));
+            assert_eq!(base64url_decode(&encoded).expect("decode"), sample);
+        }
+    }
 }

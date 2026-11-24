@@ -123,6 +123,9 @@ pub mod default {
 pub const DEFAULT_SESSION_COOKIE: &str = "neotales.session";
 /// The cookie used for the double-submit token unless the application replaces it.
 pub const DEFAULT_CSRF_COOKIE: &str = "neotales.csrf";
+#[cfg(feature = "social")]
+pub(crate) const DEFAULT_OAUTH_STATE_COOKIE: &str = "neotales.oauth_state";
+const MAX_RATE_LIMIT_ENTRIES: usize = 10_000;
 
 /// GitHub, Google, or Microsoft endpoints and the application's client credentials.
 ///
@@ -130,6 +133,13 @@ pub const DEFAULT_CSRF_COOKIE: &str = "neotales.csrf";
 /// `social` feature and [`AuthRouter::social`].
 #[cfg(feature = "social")]
 pub use social::SocialConfig;
+
+#[cfg(feature = "passkey")]
+#[derive(Clone, Debug)]
+pub(crate) struct PasskeyConfig {
+    pub(crate) rp_id: String,
+    pub(crate) origin: String,
+}
 
 /// What a token handed to [`AuthRouter::on_proof`] is for.
 ///
@@ -151,6 +161,7 @@ pub enum TokenKind {
 }
 
 type TokenSink = dyn Fn(&str, TokenKind, &Secret) + Send + Sync;
+type AdminPolicy = dyn Fn(&neotales_x_auth_core::Session, &[String]) -> bool + Send + Sync;
 
 #[derive(Clone)]
 enum CsrfMode {
@@ -170,6 +181,7 @@ struct Settings {
     /// `None` accepts the three local origins; `Some([])` refuses every origin.
     origins: Option<Vec<String>>,
     token_sink: Option<Arc<TokenSink>>,
+    admin_policy: Option<Arc<AdminPolicy>>,
 }
 
 impl fmt::Debug for Settings {
@@ -182,6 +194,7 @@ impl fmt::Debug for Settings {
             .field("trust_proxy", &self.trust_proxy)
             .field("origins", &self.origins)
             .field("token_sink", &self.token_sink.is_some())
+            .field("admin_policy", &self.admin_policy.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -199,6 +212,7 @@ impl Settings {
             csrf: CsrfMode::DoubleSubmit,
             origins: None,
             token_sink: None,
+            admin_policy: None,
         }
     }
 }
@@ -516,6 +530,8 @@ pub struct AuthState<S: 'static> {
     settings: Settings,
     #[cfg(feature = "apikeys")]
     api_keys: Option<neotales_x_auth_core::ApiKeyPrefix>,
+    #[cfg(feature = "passkey")]
+    passkey: Option<PasskeyConfig>,
     #[cfg(feature = "social")]
     social: Vec<SocialConfig>,
     #[cfg(feature = "oidc")]
@@ -542,6 +558,8 @@ impl<S: 'static> Clone for AuthState<S> {
             settings: self.settings.clone(),
             #[cfg(feature = "apikeys")]
             api_keys: self.api_keys.clone(),
+            #[cfg(feature = "passkey")]
+            passkey: self.passkey.clone(),
             #[cfg(feature = "social")]
             social: self.social.clone(),
             #[cfg(feature = "oidc")]
@@ -560,6 +578,12 @@ impl<S: AuthStore + 'static> AuthState<S> {
         Auth::new(&*self.store, *self.key, self.policy).auditing(self.audit)
     }
 
+    /// The shared auth store handle.
+    #[must_use]
+    pub fn store(&self) -> &Arc<S> {
+        &self.store
+    }
+
     /// The tenant a default handler uses when the route has no tenant in its body.
     #[must_use]
     pub fn tenant(&self) -> Id {
@@ -576,6 +600,29 @@ impl<S: AuthStore + 'static> AuthState<S> {
     #[must_use]
     pub fn csrf_cookie(&self) -> &str {
         &self.settings.csrf_cookie
+    }
+
+    /// Whether the configured authorization policy permits `session` holding `roles`.
+    #[must_use]
+    pub(crate) fn permits_admin(
+        &self,
+        session: &neotales_x_auth_core::Session,
+        roles: &[String],
+    ) -> bool {
+        if let Some(policy) = &self.settings.admin_policy {
+            policy(session, roles)
+        } else {
+            roles.iter().any(|role| role == "admin" || role == "owner")
+        }
+    }
+
+    /// The server-configured WebAuthn relying party and allowed origin, if set.
+    #[cfg(feature = "passkey")]
+    #[must_use]
+    pub(crate) fn passkey_config(&self) -> Option<&PasskeyConfig> {
+        self.passkey
+            .as_ref()
+            .filter(|cfg| !cfg.rp_id.is_empty() && !cfg.origin.is_empty())
     }
 
     /// The configuration for one OIDC provider, if supplied.
@@ -720,10 +767,13 @@ pub struct AuthRouter<S: 'static> {
     settings: Settings,
     paths: Paths,
     handlers: Handlers<S>,
+    extra_routes: Vec<(String, MethodRouter<AuthState<S>>)>,
     roles: bool,
     rate_limit: (usize, Duration),
     #[cfg(feature = "apikeys")]
     api_keys: Option<neotales_x_auth_core::ApiKeyPrefix>,
+    #[cfg(feature = "passkey")]
+    passkey: Option<PasskeyConfig>,
     #[cfg(feature = "social")]
     social: Vec<SocialConfig>,
     #[cfg(feature = "oidc")]
@@ -835,10 +885,13 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
             settings: Settings::new(cookie_secure),
             paths: Paths::default(),
             handlers: Handlers::new(),
+            extra_routes: Vec::new(),
             roles: false,
             rate_limit: (30, Duration::from_secs(60)),
             #[cfg(feature = "apikeys")]
             api_keys: None,
+            #[cfg(feature = "passkey")]
+            passkey: None,
             #[cfg(feature = "social")]
             social: Vec::new(),
             #[cfg(feature = "oidc")]
@@ -863,10 +916,10 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
         self
     }
 
-    /// Set the fixed-window request limit for state-changing requests. Defaults to
-    /// 30 requests per 60 seconds per connection IP (or one shared key without
-    /// `ConnectInfo`). A maximum of zero fails closed and returns 429 for every
-    /// state-changing request. Safe GET requests are not limited.
+    /// Set the fixed-window request limit for all auth routes (including `GET`).
+    /// Defaults to 30 requests per 60 seconds per connection IP (or one shared key
+    /// without `ConnectInfo`). A maximum of zero fails closed and returns 429 for every
+    /// request.
     #[must_use]
     pub fn rate_limit(mut self, max: usize, window: Duration) -> Self {
         self.rate_limit = (max, window);
@@ -985,6 +1038,40 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
     #[must_use]
     pub fn roles(mut self, enabled: bool) -> Self {
         self.roles = enabled;
+        self
+    }
+
+    /// Supply a custom authorization predicate for management routes.
+    ///
+    /// Every management route still requires a valid live session in the router's tenant
+    /// and an active membership before this hook is consulted. Absent this hook, the
+    /// caller must hold the `admin` or `owner` role.
+    #[must_use]
+    pub fn admin_policy<F>(mut self, policy: F) -> Self
+    where
+        F: Fn(&neotales_x_auth_core::Session, &[String]) -> bool + Send + Sync + 'static,
+    {
+        self.settings.admin_policy = Some(Arc::new(policy));
+        self
+    }
+
+    /// Mount an extra route on this router sharing its [`AuthState`] and middleware.
+    #[must_use]
+    pub fn route(mut self, path: impl Into<String>, handler: MethodRouter<AuthState<S>>) -> Self {
+        self.extra_routes.push((path.into(), handler));
+        self
+    }
+
+    /// Configure the server-side WebAuthn relying party identifier and allowed origin.
+    ///
+    /// Passkey routes fail closed (`503 Service Unavailable`) until this is set.
+    #[cfg(feature = "passkey")]
+    #[must_use]
+    pub fn passkey(mut self, rp_id: impl Into<String>, origin: impl Into<String>) -> Self {
+        self.passkey = Some(PasskeyConfig {
+            rp_id: rp_id.into(),
+            origin: origin.into(),
+        });
         self
     }
 
@@ -1411,6 +1498,8 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
             settings: self.settings,
             #[cfg(feature = "apikeys")]
             api_keys: self.api_keys,
+            #[cfg(feature = "passkey")]
+            passkey: self.passkey,
             #[cfg(feature = "social")]
             social: self.social,
             #[cfg(feature = "oidc")]
@@ -1664,7 +1753,15 @@ impl<S: AuthStore + 'static> AuthRouter<S> {
             );
         }
 
-        let limiter = Arc::new(RateLimiter::new(self.rate_limit.0, self.rate_limit.1));
+        for (path, handler) in self.extra_routes {
+            router = router.route(&path, handler);
+        }
+
+        let limiter = Arc::new(RateLimiter::new(
+            self.rate_limit.0,
+            self.rate_limit.1,
+            MAX_RATE_LIMIT_ENTRIES,
+        ));
         #[cfg(feature = "session")]
         let router = router.layer(middleware::from_fn(session_refresh));
         router
@@ -1687,14 +1784,16 @@ struct WindowCount {
 struct RateLimiter {
     max: usize,
     window: Duration,
+    max_entries: usize,
     counts: Mutex<HashMap<ClientKey, WindowCount>>,
 }
 
 impl RateLimiter {
-    fn new(max: usize, window: Duration) -> Self {
+    fn new(max: usize, window: Duration, max_entries: usize) -> Self {
         Self {
             max,
             window,
+            max_entries,
             counts: Mutex::new(HashMap::new()),
         }
     }
@@ -1709,6 +1808,9 @@ impl RateLimiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         counts.retain(|_, entry| now.duration_since(entry.started) < self.window);
+        if !counts.contains_key(&key) && counts.len() >= self.max_entries {
+            return false;
+        }
         let entry = counts.entry(key).or_insert(WindowCount {
             started: now,
             count: 0,
@@ -1730,9 +1832,6 @@ async fn limit_requests(
     request: Request,
     next: middleware::Next,
 ) -> Response {
-    if request.method() == axum::http::Method::GET {
-        return next.run(request).await;
-    }
     let key = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -1751,7 +1850,8 @@ async fn limit_requests(
 }
 
 /// One request's audit metadata and auth workflows.
-pub(crate) fn call_for<'a, S: AuthStore>(
+#[must_use]
+pub fn call_for<'a, S: AuthStore + 'static>(
     state: &'a AuthState<S>,
     request: &Request,
 ) -> Call<'a, S> {
@@ -1771,13 +1871,43 @@ pub(crate) fn call_for<'a, S: AuthStore>(
 /// here. The issuer follows the router's audit switch, so a revoke's row commits with
 /// the revoke when auditing is on.
 #[cfg(feature = "apikeys")]
-pub(crate) fn api_keys_for<S: AuthStore>(
-    state: &AuthState<S>,
-) -> Option<neotales_x_auth::ApiKeys<'_, S>> {
+pub(crate) fn api_keys_for<'a, S: AuthStore>(
+    state: &'a AuthState<S>,
+    request: &Request,
+) -> Option<neotales_x_auth::ApiKeys<'a, S>> {
     let prefix = state.api_keys.as_ref()?;
-    neotales_x_auth::ApiKeys::new(&*state.store, *state.key, Some(prefix.as_str()))
-        .ok()
-        .map(|keys| keys.auditing(state.audit))
+    let mut keys = neotales_x_auth::ApiKeys::new(&*state.store, *state.key, Some(prefix.as_str()))
+        .ok()?
+        .auditing(state.audit);
+    if let Some(ip) = client_ip(&state.settings, request) {
+        keys = keys.ip(&ip);
+    }
+    if let Some(agent) = user_agent(request) {
+        keys = keys.user_agent(&agent);
+    }
+    Some(keys)
+}
+
+/// Read an API key presented via `x-api-key` or `Authorization: Bearer ...`.
+#[cfg(feature = "apikeys")]
+#[must_use]
+pub fn presented_key(request: &Request) -> Option<String> {
+    if let Some(value) = request
+        .headers()
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+    {
+        return Some(value.to_owned());
+    }
+    let value = request
+        .headers()
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .map(str::to_owned)
 }
 
 fn client_ip(settings: &Settings, request: &Request) -> Option<String> {
@@ -1844,10 +1974,14 @@ where
 
 /// Refuse an unlisted origin, then run the CSRF check.
 ///
-/// This is the one guard every state-changing default handler calls first. The origin
+/// This is the one guard every state-changing handler calls first. The origin
 /// check runs before CSRF so a cross-site request is refused even when the CSRF mode was
 /// replaced with something that accepts everything.
-pub(crate) fn guard<S>(state: &AuthState<S>, request: &Request) -> Result<(), Response> {
+///
+/// # Errors
+/// Returns `403 Forbidden` with `{"error":"origin"}` or `{"error":"csrf"}` when either
+/// check fails.
+pub fn guard<S>(state: &AuthState<S>, request: &Request) -> Result<(), Response> {
     origin_guard(state, request)?;
     csrf_guard(state, request)
 }
@@ -1871,27 +2005,104 @@ fn origin_ok(settings: &Settings, request: &Request) -> bool {
     };
     match &settings.origins {
         None => localhost_origin(origin),
-        Some(origins) => origins.iter().any(|allowed| allowed == origin),
+        Some(origins) => is_valid_origin(origin) && origins.iter().any(|allowed| allowed == origin),
     }
 }
 
-/// The default set: the three loopback names over plain HTTP, on any port.
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn origin_has_port(origin: &str) -> bool {
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket
+            .split_once(']')
+            .is_some_and(|(_, rest)| rest.starts_with(':'))
+    } else {
+        authority.contains(':')
+    }
+}
+
+fn is_valid_origin(origin: &str) -> bool {
+    let Some(authority) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.bytes().any(|byte| {
+            matches!(byte, b'/' | b'?' | b'#' | b'@' | b'\\')
+                || byte.is_ascii_whitespace()
+                || byte.is_ascii_control()
+        })
+    {
+        return false;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((host, rest)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        return rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => !host.is_empty() && !host.contains(':') && is_valid_port(port),
+        None => true,
+    }
+}
+
+/// Whether `origin` matches `host` strictly.
 ///
-/// The prefix is matched exactly, so `http://localhost.evil.example`,
-/// `https://localhost`, and `http://localhost:80/path` are all refused.
+/// Both values are untrusted text. Rejects `:0`, leading-zero ports (`:00080`),
+/// paths, queries, fragments, userinfo, and trailing text. When `host` already
+/// carries a port, only an exact match is accepted.
+#[must_use]
+pub fn origin_matches(host: &str, origin: &str) -> bool {
+    if !is_valid_origin(host) || !is_valid_origin(origin) {
+        return false;
+    }
+    let Some(rest) = origin.strip_prefix(host) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if origin_has_port(host) {
+        return false;
+    }
+    rest.strip_prefix(':').is_some_and(is_valid_port)
+}
+
+/// The default set: the three loopback names over plain HTTP, on any valid port.
 fn localhost_origin(origin: &str) -> bool {
     ["http://localhost", "http://127.0.0.1", "http://[::1]"]
         .iter()
-        .any(|host| {
-            origin.strip_prefix(host).is_some_and(|rest| {
-                rest.is_empty()
-                    || rest.strip_prefix(':').is_some_and(|port| {
-                        !port.is_empty()
-                            && port.bytes().all(|byte| byte.is_ascii_digit())
-                            && port.parse::<u16>().is_ok()
-                    })
-            })
-        })
+        .any(|host| origin_matches(host, origin))
+}
+
+/// Constant-time byte-slice equality without short-circuiting on byte contents.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&left, &right) in a.iter().zip(b.iter()) {
+        diff |= left ^ right;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 pub(crate) fn csrf_guard<S>(state: &AuthState<S>, request: &Request) -> Result<(), Response> {
@@ -1917,18 +2128,20 @@ fn csrf_ok(settings: &Settings, request: &Request) -> bool {
             else {
                 return false;
             };
-            !cookie.is_empty() && cookie == header
+            !cookie.is_empty() && constant_time_eq(cookie.as_bytes(), header.as_bytes())
         }
     }
 }
 
-pub(crate) fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+/// Read one named cookie from the request, iterating across split `Cookie` headers.
+#[must_use]
+pub fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
     request
         .headers()
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|text| text.split(';'))
         .find_map(|pair| {
             let (key, value) = pair.trim().split_once('=')?;
             (key == name).then_some(value)
@@ -1942,10 +2155,34 @@ pub(crate) fn ensure_csrf_cookie<S>(
     response: &mut Response,
 ) {
     if cookie(request, &state.settings.csrf_cookie).is_none() {
-        let token = Id::new_v4().simple().to_string();
-        let value = cookie_value(&state.settings, &state.settings.csrf_cookie, &token, false);
-        append_cookie(response, &value);
+        rotate_csrf_cookie(state, response);
     }
+}
+
+#[cfg(feature = "session")]
+pub(crate) fn rotate_csrf_cookie<S>(state: &AuthState<S>, response: &mut Response) {
+    let token = Id::new_v4().simple().to_string();
+    let value = cookie_value(&state.settings, &state.settings.csrf_cookie, &token, false);
+    append_cookie(response, &value);
+}
+
+#[cfg(feature = "social")]
+pub(crate) fn oauth_state_cookie_name<S>(state: &AuthState<S>) -> &'static str {
+    if state.settings.secure {
+        "__Host-neotales.oauth_state"
+    } else {
+        DEFAULT_OAUTH_STATE_COOKIE
+    }
+}
+
+#[cfg(feature = "social")]
+pub(crate) fn oauth_state_cookie<S>(state: &AuthState<S>, value: &str) -> String {
+    cookie_value(&state.settings, oauth_state_cookie_name(state), value, true)
+}
+
+#[cfg(feature = "social")]
+pub(crate) fn cleared_oauth_state_cookie<S>(state: &AuthState<S>) -> String {
+    cleared_cookie(&state.settings, oauth_state_cookie_name(state), true)
 }
 
 #[cfg(feature = "session")]
@@ -2092,15 +2329,71 @@ mod tests {
             "https://127.0.0.1:3000",
             "http://localhost.evil.example",
             "http://127.0.0.1.evil.example",
+            "http://localhost:0",
+            "http://localhost:00080",
             "http://localhost:80/path",
+            "http://localhost?q=1",
+            "http://localhost#frag",
             "http://localhost:",
             "http://localhost:port",
+            "http://[::1]:0",
+            "http://[::1]:00080",
             "http://[::1]x",
             "null",
             "",
         ] {
             assert!(!super::localhost_origin(origin), "{origin} is not loopback");
         }
+    }
+
+    #[test]
+    fn split_cookie_headers_are_all_searched() {
+        let request = Request::builder()
+            .header(axum::http::header::COOKIE, "a=1")
+            .header(axum::http::header::COOKIE, "neotales.csrf=tok123")
+            .header(axum::http::header::COOKIE, "neotales.session=sess456")
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(super::cookie(&request, "neotales.csrf"), Some("tok123"));
+        assert_eq!(super::cookie(&request, "neotales.session"), Some("sess456"));
+        assert_eq!(super::cookie(&request, "missing"), None);
+    }
+
+    #[test]
+    fn origin_matches_rejects_extra_port_when_host_already_has_port() {
+        assert!(super::origin_matches(
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787"
+        ));
+        assert!(!super::origin_matches(
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787:80"
+        ));
+        assert!(!super::origin_matches(
+            "http://[::1]:8787",
+            "http://[::1]:8787:80"
+        ));
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(super::constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!super::constant_time_eq(b"secret-token", b"secret-tokem"));
+        assert!(!super::constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn rate_limiter_caps_map_entries() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::time::Duration;
+        let limiter = super::RateLimiter::new(5, Duration::from_secs(60), 2);
+        let ip1 = super::ClientKey::Address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let ip2 = super::ClientKey::Address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let ip3 = super::ClientKey::Address(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3)));
+        assert!(limiter.allow(ip1));
+        assert!(limiter.allow(ip2));
+        assert!(!limiter.allow(ip3));
+        assert_eq!(limiter.counts.lock().unwrap().len(), 2);
     }
 
     #[test]

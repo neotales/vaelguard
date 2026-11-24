@@ -9,8 +9,6 @@ use axum::Json;
 use axum::extract::Path;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-#[cfg(feature = "apikeys")]
-use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use neotales_x_auth::Secret;
 #[cfg(feature = "session")]
@@ -27,16 +25,18 @@ use serde_json::json;
 #[cfg(feature = "password")]
 use zeroize::Zeroizing;
 
-#[cfg(feature = "apikeys")]
-use crate::api_keys_for;
-#[cfg(any(feature = "password", feature = "email-signin"))]
+#[cfg(any(feature = "password", feature = "email-signin", feature = "passkey"))]
 use crate::session_cookie;
 use crate::{
     AuthState, TokenKind, accepted, auth_error, call_for, fail, guard, json_body, now, parse_id,
     parse_time,
 };
+#[cfg(feature = "apikeys")]
+use crate::{api_keys_for, presented_key};
 #[cfg(feature = "session")]
-use crate::{append_cookie, cleared_session_cookie, cookie, ensure_csrf_cookie};
+use crate::{
+    append_cookie, cleared_session_cookie, cookie, ensure_csrf_cookie, rotate_csrf_cookie,
+};
 
 /// A password carried by a request body.
 ///
@@ -269,6 +269,7 @@ pub(crate) async fn sign_in_completion_response<S: AuthStore + 'static>(
                 Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
             };
             append_cookie(&mut response, &session_cookie(state, &token));
+            rotate_csrf_cookie(state, &mut response);
             response
         }
         #[cfg(not(feature = "mfa"))]
@@ -280,6 +281,7 @@ pub(crate) async fn sign_in_completion_response<S: AuthStore + 'static>(
                 Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
             };
             append_cookie(&mut response, &session_cookie(state, &token));
+            rotate_csrf_cookie(state, &mut response);
             response
         }
         #[cfg(feature = "mfa")]
@@ -435,6 +437,7 @@ pub(crate) async fn mfa_finish<S: AuthStore + 'static>(
             let token = issued.token().expose();
             let mut response = StatusCode::OK.into_response();
             append_cookie(&mut response, &session_cookie(&state, token));
+            rotate_csrf_cookie(&state, &mut response);
             response
         }
         Err(e) => auth_error(e),
@@ -443,24 +446,13 @@ pub(crate) async fn mfa_finish<S: AuthStore + 'static>(
 
 #[cfg(feature = "passkey")]
 #[derive(Deserialize)]
-struct PasskeyParty {
-    rp_id: String,
-    origin: String,
-}
-
-#[cfg(feature = "passkey")]
-#[derive(Deserialize)]
 struct PasskeyLoginBegin {
-    rp_id: String,
-    origin: String,
     email: String,
 }
 
 #[cfg(feature = "passkey")]
 #[derive(Deserialize)]
 struct PasskeyFinish {
-    rp_id: String,
-    origin: String,
     credential: serde_json::Value,
 }
 
@@ -487,6 +479,19 @@ fn session_token<S: AuthStore + 'static>(
         .ok_or_else(|| fail(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
+#[cfg(feature = "passkey")]
+fn passkey_party<S: AuthStore + 'static>(state: &AuthState<S>) -> Result<(&str, &str), Response> {
+    state
+        .passkey_config()
+        .map(|cfg| (cfg.rp_id.as_str(), cfg.origin.as_str()))
+        .ok_or_else(|| {
+            fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "passkeys are not configured",
+            )
+        })
+}
+
 /// Start passkey registration for the signed-in account.
 #[cfg(feature = "passkey")]
 pub(crate) async fn passkey_register_begin<S: AuthStore + 'static>(
@@ -496,6 +501,10 @@ pub(crate) async fn passkey_register_begin<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let (rp_id, origin) = match passkey_party(&state) {
+        Ok(party) => party,
+        Err(response) => return response,
+    };
     let token = match session_token(&state, &request) {
         Ok(token) => token,
         Err(response) => return response,
@@ -505,12 +514,8 @@ pub(crate) async fn passkey_register_begin<S: AuthStore + 'static>(
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
-    let body: PasskeyParty = match json_body(request, &state).await {
-        Ok(body) => body,
-        Err(response) => return response,
-    };
     match call
-        .begin_passkey_registration(user, &body.rp_id, &body.origin, now())
+        .begin_passkey_registration(user, rp_id, origin, now())
         .await
     {
         Ok(challenge) => (StatusCode::OK, Json(challenge)).into_response(),
@@ -527,6 +532,10 @@ pub(crate) async fn passkey_register_finish<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let (rp_id, origin) = match passkey_party(&state) {
+        Ok(party) => party,
+        Err(response) => return response,
+    };
     let token = match session_token(&state, &request) {
         Ok(token) => token,
         Err(response) => return response,
@@ -536,12 +545,14 @@ pub(crate) async fn passkey_register_finish<S: AuthStore + 'static>(
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
+    let rp_id = rp_id.to_owned();
+    let origin = origin.to_owned();
     let body: PasskeyFinish = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
     match call
-        .finish_passkey_registration(user, &body.rp_id, &body.origin, body.credential, now())
+        .finish_passkey_registration(user, &rp_id, &origin, body.credential, now())
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -549,7 +560,7 @@ pub(crate) async fn passkey_register_finish<S: AuthStore + 'static>(
     }
 }
 
-/// Start passkey login. The body names the account and the relying party.
+/// Start passkey login. The body names the account.
 #[cfg(feature = "passkey")]
 pub(crate) async fn passkey_login_begin<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
@@ -558,19 +569,19 @@ pub(crate) async fn passkey_login_begin<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let (rp_id, origin) = match passkey_party(&state) {
+        Ok(party) => party,
+        Err(response) => return response,
+    };
     let call = call_for(&state, &request);
+    let rp_id = rp_id.to_owned();
+    let origin = origin.to_owned();
     let body: PasskeyLoginBegin = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
     match call
-        .begin_passkey_login(
-            state.tenant(),
-            &body.email,
-            &body.rp_id,
-            &body.origin,
-            now(),
-        )
+        .begin_passkey_login(state.tenant(), &body.email, &rp_id, &origin, now())
         .await
     {
         Ok(challenge) => (StatusCode::OK, Json(challenge)).into_response(),
@@ -587,13 +598,19 @@ pub(crate) async fn passkey_login_finish<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let (rp_id, origin) = match passkey_party(&state) {
+        Ok(party) => party,
+        Err(response) => return response,
+    };
     let call = call_for(&state, &request);
+    let rp_id = rp_id.to_owned();
+    let origin = origin.to_owned();
     let body: PasskeyFinish = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
     match call
-        .finish_passkey_login(&body.rp_id, &body.origin, body.credential, now())
+        .finish_passkey_login(&rp_id, &origin, body.credential, now())
         .await
     {
         Ok(issued) => {
@@ -603,6 +620,7 @@ pub(crate) async fn passkey_login_finish<S: AuthStore + 'static>(
                 Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
             };
             append_cookie(&mut response, &session_cookie(&state, &token));
+            rotate_csrf_cookie(&state, &mut response);
             response
         }
         Err(error) => auth_error(error),
@@ -629,6 +647,7 @@ pub async fn sign_out<S: AuthStore + 'static>(
         Err(error) => auth_error(error),
     };
     append_cookie(&mut response, &cleared_session_cookie(&state));
+    rotate_csrf_cookie(&state, &mut response);
     response
 }
 
@@ -815,6 +834,7 @@ pub async fn revoke_all<S: AuthStore + 'static>(
         Ok(()) => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             append_cookie(&mut response, &cleared_session_cookie(&state));
+            rotate_csrf_cookie(&state, &mut response);
             response
         }
         Err(error) => auth_error(error),
@@ -1076,10 +1096,91 @@ pub async fn delete_user<S: AuthStore + 'static>(
         Ok(()) => {
             let mut response = StatusCode::NO_CONTENT.into_response();
             append_cookie(&mut response, &cleared_session_cookie(&state));
+            rotate_csrf_cookie(&state, &mut response);
             response
         }
         Err(error) => auth_error(error),
     }
+}
+
+#[cfg(feature = "session")]
+struct SessionCheck {
+    token: Option<String>,
+    refresh: Option<crate::SessionRefresh>,
+}
+
+#[cfg(not(feature = "session"))]
+struct SessionCheck;
+
+fn session_check<S: AuthStore + 'static>(state: &AuthState<S>, request: &Request) -> SessionCheck {
+    #[cfg(feature = "session")]
+    {
+        SessionCheck {
+            token: presented_token(state, request),
+            refresh: request.extensions().get::<crate::SessionRefresh>().cloned(),
+        }
+    }
+    #[cfg(not(feature = "session"))]
+    {
+        let _ = (state, request);
+        SessionCheck
+    }
+}
+
+#[cfg(feature = "session")]
+async fn require_active_member_session<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    check: SessionCheck,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    let Some(token) = check.token else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let session = presented(state, Some(token), check.refresh).await?;
+    if session.tenant_id != state.tenant() {
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    match state
+        .auth()
+        .require_active_membership(state.tenant(), session.user_id)
+        .await
+    {
+        Ok(_) => Ok(session),
+        Err(AuthError::Unauthorized) => Err(fail(StatusCode::FORBIDDEN, "forbidden")),
+        Err(error) => Err(auth_error(error)),
+    }
+}
+
+#[cfg(feature = "session")]
+async fn require_admin_session<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    check: SessionCheck,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    let session = require_active_member_session(state, check).await?;
+    let roles = state
+        .auth()
+        .user_roles(state.tenant(), session.user_id)
+        .await
+        .map_err(auth_error)?;
+    if !state.permits_admin(&session, &roles) {
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok(session)
+}
+
+#[cfg(not(feature = "session"))]
+async fn require_active_member_session<S: AuthStore + 'static>(
+    _state: &AuthState<S>,
+    _check: SessionCheck,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+#[cfg(not(feature = "session"))]
+async fn require_admin_session<S: AuthStore + 'static>(
+    _state: &AuthState<S>,
+    _check: SessionCheck,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"))
 }
 
 /// Create a membership for a user already in the router's tenant.
@@ -1090,7 +1191,13 @@ pub async fn create_membership<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
     let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: MembershipBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -1126,7 +1233,13 @@ pub async fn issue_invitation<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
     let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: InvitationBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -1183,12 +1296,18 @@ pub async fn create_role<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: NameBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let auth = state.auth();
-    match auth.create_role(state.tenant(), &body.name).await {
+    match call.create_role(state.tenant(), &body.name).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id.to_string() }))).into_response(),
         Err(error) => auth_error(error),
     }
@@ -1202,12 +1321,18 @@ pub async fn create_permission<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: NameBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let auth = state.auth();
-    match auth.create_permission(state.tenant(), &body.name).await {
+    match call.create_permission(state.tenant(), &body.name).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id.to_string() }))).into_response(),
         Err(error) => auth_error(error),
     }
@@ -1221,12 +1346,18 @@ pub async fn create_group<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let body: NameBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
     };
-    let auth = state.auth();
-    match auth.create_group(state.tenant(), &body.name, now()).await {
+    match call.create_group(state.tenant(), &body.name, now()).await {
         Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id.to_string() }))).into_response(),
         Err(error) => auth_error(error),
     }
@@ -1241,6 +1372,13 @@ pub async fn add_group_member<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let group = match parse_id(&group) {
         Ok(group) => group,
         Err(response) => return response,
@@ -1253,8 +1391,7 @@ pub async fn add_group_member<S: AuthStore + 'static>(
         Ok(membership) => membership,
         Err(response) => return response,
     };
-    let auth = state.auth();
-    match auth
+    match call
         .add_group_member(state.tenant(), group, membership)
         .await
     {
@@ -1272,6 +1409,13 @@ pub async fn remove_group_member<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
+    let check = session_check(&state, &request);
+    let call = call_for(&state, &request);
+    let session = match require_admin_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let call = call.actor(session.user_id);
     let group = match parse_id(&group) {
         Ok(group) => group,
         Err(response) => return response,
@@ -1280,8 +1424,7 @@ pub async fn remove_group_member<S: AuthStore + 'static>(
         Ok(membership) => membership,
         Err(response) => return response,
     };
-    let auth = state.auth();
-    match auth
+    match call
         .remove_group_member(state.tenant(), group, membership)
         .await
     {
@@ -1299,12 +1442,19 @@ pub async fn issue_api_key<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let Some(keys) = api_keys_for(&state) else {
+    let check = session_check(&state, &request);
+    let keys = api_keys_for(&state, &request);
+    let session = match require_active_member_session(&state, check).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    let Some(keys) = keys else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "api keys are not configured",
         );
     };
+    let keys = keys.actor(session.user_id);
     let body: ApiKeyBody = match json_body(request, &state).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -1313,6 +1463,19 @@ pub async fn issue_api_key<S: AuthStore + 'static>(
         Ok(user_id) => user_id,
         Err(response) => return response,
     };
+    if user_id != session.user_id {
+        let roles = match state
+            .auth()
+            .user_roles(state.tenant(), session.user_id)
+            .await
+        {
+            Ok(roles) => roles,
+            Err(error) => return auth_error(error),
+        };
+        if !state.permits_admin(&session, &roles) {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
+    }
     let expires_at = match parse_time(&body.expires_at) {
         Ok(expires_at) => expires_at,
         Err(response) => return response,
@@ -1334,7 +1497,7 @@ pub async fn verify_api_key<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
 ) -> Response {
-    let Some(keys) = api_keys_for(&state) else {
+    let Some(keys) = api_keys_for(&state, &request) else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "api keys are not configured",
@@ -1389,7 +1552,7 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
         Ok(id) => id,
         Err(response) => return response,
     };
-    let Some(keys) = api_keys_for(&state) else {
+    let Some(keys) = api_keys_for(&state, &request) else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "api keys are not configured",
@@ -1399,26 +1562,6 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => auth_error(error),
     }
-}
-
-#[cfg(feature = "apikeys")]
-fn presented_key(request: &Request) -> Option<String> {
-    if let Some(value) = request
-        .headers()
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
-    {
-        return Some(value.to_owned());
-    }
-    let value = request
-        .headers()
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .map(str::to_owned)
 }
 
 #[cfg(all(test, feature = "password"))]

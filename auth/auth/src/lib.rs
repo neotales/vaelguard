@@ -471,6 +471,7 @@ impl<S> Clone for Auth<'_, S> {
 struct Meta<'m> {
     ip: Option<&'m str>,
     user_agent: Option<&'m str>,
+    actor: Option<Id>,
 }
 
 impl<'a, S: AuthStore> Auth<'a, S> {
@@ -588,6 +589,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             auth: self.clone(),
             ip: None,
             user_agent: None,
+            actor: None,
         }
     }
 
@@ -616,6 +618,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         if !self.audit {
             return None;
         }
+        let actor = actor.or_else(|| meta.and_then(|meta| meta.actor));
         let mut fields = Vec::new();
         if let Some(meta) = meta {
             if let Some(ip) = meta.ip {
@@ -728,10 +731,11 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             tenant_id: tenant,
             email,
         };
+        let actor = meta.and_then(|meta| meta.actor).or(Some(user.id));
         let audit = self.audit_event(
             meta,
             Some(tenant),
-            Some(user.id),
+            actor,
             ACTION_USER_CREATED,
             Some(("user", user.id)),
             "ok",
@@ -2844,7 +2848,12 @@ fn hide_missing(error: AuthError) -> AuthError {
 }
 
 /// Trimmed lowercase account email, or `Invalid` when it cannot be one.
-fn normalized_email(email: &str) -> Result<String, AuthError> {
+///
+/// # Errors
+/// Returns [`AuthError::Invalid`] if the email is empty, exceeds 254 bytes, contains
+/// whitespace or control characters, or does not contain a single `@` with non-empty
+/// local and domain parts.
+pub fn normalized_email(email: &str) -> Result<String, AuthError> {
     let email = email.trim().to_lowercase();
     if email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(AuthError::Invalid);
@@ -2932,6 +2941,7 @@ pub struct Call<'a, S> {
     auth: Auth<'a, S>,
     ip: Option<String>,
     user_agent: Option<String>,
+    actor: Option<Id>,
 }
 
 impl<S> std::fmt::Debug for Call<'_, S> {
@@ -2958,6 +2968,13 @@ impl<S> Call<'_, S> {
         self.user_agent = Some(user_agent.to_owned());
         self
     }
+
+    /// Record the authenticated acting user on audit rows emitted by this call.
+    #[must_use]
+    pub fn actor(mut self, actor: Id) -> Self {
+        self.actor = Some(actor);
+        self
+    }
 }
 
 impl<S> Call<'_, S> {
@@ -2965,6 +2982,7 @@ impl<S> Call<'_, S> {
         Meta {
             ip: self.ip.as_deref(),
             user_agent: self.user_agent.as_deref(),
+            actor: self.actor,
         }
     }
 }
@@ -3527,6 +3545,9 @@ impl<S: AuthStore> Call<'_, S> {
 pub struct ApiKeys<'a, S> {
     auth: Auth<'a, S>,
     prefix: neotales_x_auth_core::ApiKeyPrefix,
+    ip: Option<String>,
+    user_agent: Option<String>,
+    actor: Option<Id>,
 }
 
 #[cfg(feature = "apikeys")]
@@ -3555,6 +3576,9 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         Ok(Self {
             auth: Auth::new(store, digest_key, Policy::default()),
             prefix: neotales_x_auth_core::ApiKeyPrefix::new(prefix)?,
+            ip: None,
+            user_agent: None,
+            actor: None,
         })
     }
 
@@ -3567,6 +3591,35 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     pub fn auditing(mut self, enabled: bool) -> Self {
         self.auth = self.auth.auditing(enabled);
         self
+    }
+
+    /// Record the client IP address on audit rows emitted by this issuer.
+    #[must_use]
+    pub fn ip(mut self, ip: &str) -> Self {
+        self.ip = Some(ip.to_owned());
+        self
+    }
+
+    /// Record the client user agent on audit rows emitted by this issuer.
+    #[must_use]
+    pub fn user_agent(mut self, user_agent: &str) -> Self {
+        self.user_agent = Some(user_agent.to_owned());
+        self
+    }
+
+    /// Override the acting user recorded on audit rows emitted by this issuer.
+    #[must_use]
+    pub fn actor(mut self, actor: Id) -> Self {
+        self.actor = Some(actor);
+        self
+    }
+
+    fn meta(&self) -> Meta<'_> {
+        Meta {
+            ip: self.ip.as_deref(),
+            user_agent: self.user_agent.as_deref(),
+            actor: self.actor,
+        }
     }
 
     /// Issue a user-owned key with caller-selected scopes and exclusive expiry.
@@ -3687,9 +3740,9 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
                     last_used_at: None,
                 },
                 self.auth.audit_event(
-                    None,
+                    Some(self.meta()),
                     Some(tenant_id),
-                    actor_id,
+                    self.actor.or(actor_id),
                     ACTION_API_KEY_CREATED,
                     Some(("api_key", id)),
                     "ok",
@@ -3760,7 +3813,7 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
                 session.user_id,
                 id,
                 self.auth.audit_event(
-                    None,
+                    Some(self.meta()),
                     Some(session.tenant_id),
                     Some(session.user_id),
                     ACTION_API_KEY_REVOKED,
@@ -3793,9 +3846,9 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
                 service_account_id,
                 id,
                 self.auth.audit_event(
-                    None,
+                    Some(self.meta()),
                     Some(tenant_id),
-                    actor_id,
+                    self.actor.or(actor_id),
                     ACTION_API_KEY_REVOKED,
                     Some(("api_key", id)),
                     "ok",
