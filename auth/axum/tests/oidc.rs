@@ -173,14 +173,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     outer.finalize().into()
 }
 
-fn hs256_id_token(
-    secret: &str,
-    iss: &str,
-    aud: &str,
-    exp: i64,
-    nonce: &str,
-    sub: &str,
-) -> String {
+fn hs256_id_token(secret: &str, iss: &str, aud: &str, exp: i64, nonce: &str, sub: &str) -> String {
     let header = serde_json::json!({ "alg": "HS256", "typ": "JWT" }).to_string();
     let payload = serde_json::json!({
         "iss": iss,
@@ -304,7 +297,8 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
                 "id_token": id_token,
             })
             .to_string();
-            let token_thread = spawn_token_once(token_listener, token_body, Some(expected.to_owned()));
+            let token_thread =
+                spawn_token_once(token_listener, token_body, Some(expected.to_owned()));
             let digest: Vec<u8> = sqlx::query_scalar(
                 "SELECT token_digest FROM auth_social_state ORDER BY rowid DESC LIMIT 1",
             )
@@ -469,7 +463,15 @@ async fn id_token_rejects_alg_none_asymmetric_without_opt_in_bad_sig_and_mismatc
     let past_exp = Timestamp::now_utc().unix_timestamp() - 60;
 
     for (label, alg, secret, iss_override, aud, exp, nonce_override) in [
-        ("alg none", "none", "fake-secret", None, "client", future_exp, None),
+        (
+            "alg none",
+            "none",
+            "fake-secret",
+            None,
+            "client",
+            future_exp,
+            None,
+        ),
         (
             "rs256 without direct-tls opt-in",
             "RS256",
@@ -506,7 +508,15 @@ async fn id_token_rejects_alg_none_asymmetric_without_opt_in_bad_sig_and_mismatc
             future_exp,
             None,
         ),
-        ("expired", "HS256", "fake-secret", None, "client", past_exp, None),
+        (
+            "expired",
+            "HS256",
+            "fake-secret",
+            None,
+            "client",
+            past_exp,
+            None,
+        ),
         (
             "wrong nonce",
             "HS256",
@@ -697,7 +707,9 @@ async fn oidc_requires_https_unless_loopback_test_opt_in_is_set() {
         .oidc(non_loopback)
         .into_router();
     assert_eq!(
-        send(&app_non_loopback, get("/oidc/authentik/start")).await.0,
+        send(&app_non_loopback, get("/oidc/authentik/start"))
+            .await
+            .0,
         StatusCode::BAD_REQUEST
     );
 }

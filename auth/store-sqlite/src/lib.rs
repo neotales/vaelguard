@@ -886,12 +886,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             .begin_async(TxOptions::default())
             .await
             .map_err(error)?;
-        let parameters = [
-            text(kind),
-            bytes(challenge),
-            id(session.user_id),
-            now_time,
-        ];
+        let parameters = [text(kind), bytes(challenge), id(session.user_id), now_time];
         let n = tx
             .execute_async(
                 "DELETE FROM auth_webauthn_challenge WHERE kind=? AND challenge=? AND user_id=? AND expires_at>?",

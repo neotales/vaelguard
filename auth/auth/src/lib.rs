@@ -3763,6 +3763,8 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
 
     /// Issue a named service-account-owned key with validated scopes and exclusive expiry.
     ///
+    /// Attach the acting user with [`ApiKeys::actor`] when auditing.
+    ///
     /// # Errors
     /// Returns `Invalid` for an empty/oversized name, invalid scope, or past expiry;
     /// `Unauthorized` if the service account or tenant is disabled; or `Store` on
@@ -3772,7 +3774,6 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     pub async fn issue_service_account(
         &self,
         account: &ServiceAccount,
-        actor_id: Option<Id>,
         name: &str,
         scopes: Vec<String>,
         expires_at: Timestamp,
@@ -3784,7 +3785,7 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         self.issue_owner(
             account.tenant_id,
             neotales_x_auth_core::ApiKeyOwner::ServiceAccount(account.id),
-            actor_id,
+            None,
             name,
             scopes,
             expires_at,
@@ -3887,9 +3888,9 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
     /// When audit is on, a successful revoke writes one `auth.api_key.revoked` row in
     /// the same store call as the revoke, carrying the calling session's tenant and
     /// account. The row never carries the key's secret or any presented value. A failed
-    /// insert is the call's error and leaves the key usable. The issuer holds no request
-    /// state, so that row's IP and user agent columns are null; a workflow run on the
-    /// shared [`Auth`] writes them null for the same reason.
+    /// insert is the call's error and leaves the key usable. Any IP and user agent attached
+    /// through [`ApiKeys::ip`] and [`ApiKeys::user_agent`] are recorded on the row (and remain
+    /// null when omitted).
     ///
     /// # Errors
     /// Returns `NotFound` for a key the caller does not own or one that is no longer
@@ -3919,6 +3920,8 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
 
     /// Revoke a service-account API key by identifier.
     ///
+    /// Attach the acting user with [`ApiKeys::actor`] when auditing.
+    ///
     /// # Errors
     /// Returns `NotFound` for an unknown, wrong-owner, revoked, or expired key;
     /// `Unsupported` if the store does not implement service-account key revocation; or
@@ -3928,7 +3931,6 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         tenant_id: Id,
         service_account_id: Id,
         id: Id,
-        actor_id: Option<Id>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
         self.auth
@@ -3940,7 +3942,7 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
                 self.auth.audit_event(
                     Some(self.meta()),
                     Some(tenant_id),
-                    self.actor.or(actor_id),
+                    self.actor,
                     ACTION_API_KEY_REVOKED,
                     Some(("api_key", id)),
                     "ok",

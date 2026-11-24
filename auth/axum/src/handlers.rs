@@ -391,7 +391,10 @@ pub(crate) async fn mfa_enroll<S: AuthStore + 'static>(
         Err(r) => return r,
     };
     let call = call.actor(session.user_id);
-    match call.enroll_totp(session.user_id, "primary", &state.key, now()).await {
+    match call
+        .enroll_totp(session.user_id, "primary", &state.key, now())
+        .await
+    {
         Ok(secret) => (StatusCode::OK, Json(json!({"secret":secret.expose()}))).into_response(),
         Err(e) => auth_error(e),
     }
@@ -605,7 +608,8 @@ pub async fn sign_out<S: AuthStore + 'static>(
         return response;
     }
     let call = call_for(&state, &request);
-    let token = cookie(&request, state.session_cookie()).map(|value| Zeroizing::new(value.to_owned()));
+    let token =
+        cookie(&request, state.session_cookie()).map(|value| Zeroizing::new(value.to_owned()));
     let result = match token {
         Some(token) => call.sign_out(&token, now()).await,
         None => Ok(()),
@@ -1537,12 +1541,12 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
 
 #[cfg(all(test, feature = "password"))]
 mod tests {
-    #[cfg(feature = "mfa")]
-    #[cfg(feature = "session")]
-    use super::{MfaCode, MfaFinish};
     #[cfg(feature = "session")]
     use super::ChangePasswordBody;
     use super::{Credentials, Password, PasswordResetBody, SecretText, TokenBody};
+    #[cfg(feature = "mfa")]
+    #[cfg(feature = "session")]
+    use super::{MfaCode, MfaFinish};
 
     /// A fixture that must never reach a `Debug` string or a failure message.
     const SECRET: &str = "fixture-password-not-for-output";

@@ -739,15 +739,7 @@ pub trait AuthStore: Send + Sync {
         audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<SignInTransition, AuthError> {
-        let _ = (
-            kind,
-            challenge,
-            session,
-            passkey,
-            mfa_challenge,
-            audit,
-            now,
-        );
+        let _ = (kind, challenge, session, passkey, mfa_challenge, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Resolve an account's tenant for session issuance.

@@ -591,8 +591,15 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
     let key = [2; 32];
 
     let call = auth.call().actor(user.id).ip("127.0.0.1");
-    let secret = call.enroll_totp(user.id, "test-key", &key, now).await.unwrap();
-    let raw = base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, secret.expose()).unwrap();
+    let secret = call
+        .enroll_totp(user.id, "test-key", &key, now)
+        .await
+        .unwrap();
+    let raw = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        secret.expose(),
+    )
+    .unwrap();
     let code = mfa::totp_code(&raw, 59);
     call.confirm_totp(user.id, "test-key", &key, &code, now)
         .await
