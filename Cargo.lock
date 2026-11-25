@@ -1860,6 +1860,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "navault-core"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "pem-rfc7468",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "time",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "navault-server"
 version = "0.0.0-alpha.0"
 dependencies = [
