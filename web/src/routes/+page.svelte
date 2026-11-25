@@ -1,22 +1,104 @@
 <script lang="ts">
-	import { describe, session, type Session } from '$lib/api';
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import SignedIn from '$lib/components/signed-in.svelte';
+	/**
+	 * Vaelsguard Web UI MVP:
+	 * - Top header bar (brand, seal status, identity/role badges, theme toggle, sign out)
+	 * - Prominent Sealed Banner / Unseal Card when server KEK is sealed
+	 * - Workspace tabs: Vaults & Entries, API Keys, Access & Roles, Audit Log
+	 */
+	import { describe, session, signOut, type Session } from '$lib/api';
+	import AccessRolesPanel from '$lib/components/AccessRolesPanel.svelte';
+	import ApiKeysPanel from '$lib/components/ApiKeysPanel.svelte';
+	import AuditLogPanel from '$lib/components/AuditLogPanel.svelte';
+	import HeaderBar from '$lib/components/HeaderBar.svelte';
+	import SealBanner from '$lib/components/SealBanner.svelte';
 	import SignedOut from '$lib/components/signed-out.svelte';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import VaultWorkspace from '$lib/components/VaultWorkspace.svelte';
 	import { parseHealth, type Health } from '$lib/health';
+	import {
+		describeVaultError,
+		getMe,
+		getVaultStatus,
+		isSealedError,
+		isUnauthorizedError,
+		listMembers,
+		listVaults,
+		sealVault,
+		type MeResponseDto,
+		type VaultDto,
+		type VaultStatusDto
+	} from '$lib/vault-api';
 	import { onMount } from 'svelte';
+
+	type WorkspaceTab = 'vaults' | 'api-keys' | 'access' | 'audit';
+
+	const TABS: Array<{ id: WorkspaceTab; label: string }> = [
+		{ id: 'vaults', label: 'Vaults & Entries' },
+		{ id: 'api-keys', label: 'API Keys' },
+		{ id: 'access', label: 'Access & Roles' },
+		{ id: 'audit', label: 'Audit Log' }
+	];
 
 	let health = $state<Health>({ kind: 'down' });
 	let phase = $state<'checking' | Session>('checking');
-	let failure = $state<string | null>(null);
+	let authFailure = $state<string | null>(null);
+
+	let me = $state<MeResponseDto | null>(null);
+	let userEmail = $state<string | null>(null);
+	let vaultStatus = $state<VaultStatusDto | null>(null);
+	let vaults = $state<VaultDto[]>([]);
+	let selectedVaultId = $state<string | null>(null);
+	let loadingVaults = $state(false);
+
+	let activeTab = $state<WorkspaceTab>('vaults');
+	let theme = $state<'dark' | 'light'>('dark');
+	let sealing = $state(false);
+	let signingOut = $state(false);
+	let announcement = $state('');
+	let workspaceError = $state<string | null>(null);
+
+	const isSealed = $derived(vaultStatus?.sealed ?? false);
+
+	function applyTheme(next: 'dark' | 'light') {
+		theme = next;
+		if (typeof document !== 'undefined') {
+			document.documentElement.classList.toggle('dark', next === 'dark');
+		}
+	}
+
+	function toggleTheme() {
+		applyTheme(theme === 'dark' ? 'light' : 'dark');
+	}
+
+	function announce(message: string) {
+		announcement = '';
+		queueMicrotask(() => {
+			announcement = message;
+		});
+	}
+
+	function resetSignedInState() {
+		me = null;
+		userEmail = null;
+		vaultStatus = null;
+		vaults = [];
+		selectedVaultId = null;
+		workspaceError = null;
+		activeTab = 'vaults';
+	}
+
+	function handleUnauthorized() {
+		resetSignedInState();
+		phase = 'out';
+		authFailure = 'Your session expired. Sign in again to continue.';
+	}
 
 	async function checkHealth() {
 		try {
 			const response = await fetch('/health', {
 				headers: { accept: 'application/json' },
 				redirect: 'error',
-				signal: AbortSignal.timeout(750)
+				signal: AbortSignal.timeout(1500)
 			});
 			health = response.ok ? parseHealth(await response.json()) : { kind: 'mismatch' };
 		} catch {
@@ -24,95 +106,260 @@
 		}
 	}
 
+	async function loadVaultList() {
+		if (!vaultStatus || vaultStatus.sealed) {
+			vaults = [];
+			selectedVaultId = null;
+			return;
+		}
+		loadingVaults = true;
+		workspaceError = null;
+		try {
+			const list = await listVaults();
+			vaults = list;
+			if (selectedVaultId === null || !list.some((v) => v.id === selectedVaultId)) {
+				selectedVaultId = list[0]?.id ?? null;
+			}
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				handleUnauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				await refreshVaultStatus();
+				return;
+			}
+			workspaceError = describeVaultError(error);
+		} finally {
+			loadingVaults = false;
+		}
+	}
+
+	async function refreshVaultStatus() {
+		try {
+			vaultStatus = await getVaultStatus();
+			if (vaultStatus.sealed) {
+				vaults = [];
+				selectedVaultId = null;
+			} else {
+				await loadVaultList();
+			}
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				handleUnauthorized();
+				return;
+			}
+			workspaceError = describeVaultError(error);
+		}
+	}
+
+	async function bootstrapSignedInSession(signedInEmail?: string) {
+		workspaceError = null;
+		if (signedInEmail) {
+			userEmail = signedInEmail;
+		}
+		try {
+			const [profile, status] = await Promise.all([getMe(), getVaultStatus()]);
+			me = profile;
+			vaultStatus = status;
+
+			if (profile.is_admin) {
+				try {
+					const members = await listMembers();
+					const found = members.find((m) => m.user_id === profile.user_id);
+					if (found) userEmail = found.email;
+				} catch {
+					// Non-fatal: header gracefully falls back to short user_id.
+				}
+			}
+
+			if (!status.sealed) {
+				await loadVaultList();
+			} else {
+				vaults = [];
+				selectedVaultId = null;
+			}
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				handleUnauthorized();
+				return;
+			}
+			workspaceError = describeVaultError(error);
+		}
+	}
+
 	async function checkSession() {
 		try {
-			phase = await session();
-			failure = null;
+			const s = await session();
+			phase = s;
+			authFailure = null;
+			if (s === 'in') {
+				await bootstrapSignedInSession();
+			}
 		} catch (error) {
-			// An unreachable API is not a session. Show the form and say why.
 			phase = 'out';
-			failure = describe(error);
+			authFailure = describe(error);
+		}
+	}
+
+	async function handleSeal() {
+		if (sealing) return;
+		sealing = true;
+		workspaceError = null;
+		try {
+			vaultStatus = await sealVault();
+			vaults = [];
+			selectedVaultId = null;
+			announce('Vault sealed. Server KEK wiped from memory.');
+			void checkHealth();
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				handleUnauthorized();
+				return;
+			}
+			workspaceError = describeVaultError(error);
+		} finally {
+			sealing = false;
+		}
+	}
+
+	async function handleSignOut() {
+		if (signingOut) return;
+		signingOut = true;
+		try {
+			await signOut();
+		} catch {
+			// Clear client session view even if server already expired it.
+		} finally {
+			resetSignedInState();
+			phase = 'out';
+			signingOut = false;
+			announce('Signed out.');
 		}
 	}
 
 	onMount(() => {
+		const prefersDark =
+			typeof window !== 'undefined' &&
+			window.matchMedia &&
+			window.matchMedia('(prefers-color-scheme: dark)').matches;
+		applyTheme(prefersDark ? 'dark' : 'light');
 		void checkHealth();
 		void checkSession();
 	});
-
-	const healthLabel = $derived(
-		health.kind === 'not-a-vault'
-			? 'API is up. It is not a vault.'
-			: health.kind === 'down'
-				? 'API is not running on 127.0.0.1:8787.'
-				: 'API responded, but not with the health contract.'
-	);
-
-	const healthBadge = $derived(
-		health.kind === 'not-a-vault' ? 'API up' : health.kind === 'down' ? 'API down' : 'API mismatch'
-	);
-
-	const signedIn = $derived(phase === 'in');
 </script>
 
 <svelte:head>
 	<title>vaelsguard</title>
 </svelte:head>
 
-<main class="mx-auto flex min-h-screen w-full max-w-3xl flex-col gap-8 px-6 py-12">
-	<header class="flex flex-col gap-3">
-		<div class="flex flex-wrap items-center gap-3">
-			<h1 class="text-2xl font-semibold tracking-tight">vaelsguard</h1>
-			<Badge variant="outline">not a vault</Badge>
-			<Badge
-				variant={health.kind === 'down'
-					? 'destructive'
-					: health.kind === 'mismatch'
-						? 'secondary'
-						: 'default'}
-			>
-				{healthBadge}
-			</Badge>
-			{#if signedIn}
-				<Badge variant="secondary">signed in</Badge>
+<div class="min-h-screen bg-background text-foreground">
+	<HeaderBar
+		{health}
+		{me}
+		{userEmail}
+		{vaultStatus}
+		{theme}
+		{sealing}
+		{signingOut}
+		ontoggletheme={toggleTheme}
+		onseal={() => void handleSeal()}
+		onsignout={() => void handleSignOut()}
+	/>
+
+	<main class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
+		<div class="sr-only" aria-live="polite" role="status">{announcement}</div>
+
+		{#if phase === 'checking'}
+			<p class="text-sm text-muted-foreground">Checking session…</p>
+		{:else if phase === 'out'}
+			{#if authFailure !== null}
+				<p class="mx-auto text-sm text-destructive" role="alert">{authFailure}</p>
 			{/if}
-		</div>
-		<p class="text-sm text-balance text-muted-foreground">
-			Human client for a credential store that is not built yet. It signs in, and it lists and
-			creates users, groups, and permissions. It does not unlock a vault and it never holds a
-			secret.
-		</p>
-	</header>
+			<SignedOut
+				onauthenticated={(signedInEmail: string) => {
+					phase = 'in';
+					authFailure = null;
+					void bootstrapSignedInSession(signedInEmail);
+					void checkHealth();
+				}}
+			/>
+		{:else}
+			{#if workspaceError}
+				<p
+					class="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+					role="alert"
+				>
+					{workspaceError}
+				</p>
+			{/if}
 
-	<Card.Root>
-		<Card.Header>
-			<Card.Title>API</Card.Title>
-			<Card.Description>
-				Loopback only. The page reaches it through same-origin paths.
-			</Card.Description>
-		</Card.Header>
-		<Card.Content>
-			<p>{healthLabel}</p>
-		</Card.Content>
-	</Card.Root>
+			{#if vaultStatus?.sealed && me}
+				<SealBanner
+					isAdmin={me.is_admin}
+					{vaultStatus}
+					onunsealed={(status: VaultStatusDto) => {
+						vaultStatus = status;
+						announce('Vault unsealed.');
+						void checkHealth();
+						void loadVaultList();
+					}}
+					onunauthorized={handleUnauthorized}
+				/>
+			{/if}
 
-	{#if phase === 'checking'}
-		<p class="text-sm text-muted-foreground">Checking the session…</p>
-	{:else if signedIn}
-		<SignedIn
-			onunauthorized={() => {
-				phase = 'out';
-			}}
-		/>
-	{:else}
-		{#if failure !== null}
-			<p class="text-sm text-destructive" role="alert">{failure}</p>
+			<nav class="flex flex-wrap gap-2 border-b border-border pb-3" aria-label="Workspace sections">
+				{#each TABS as tab (tab.id)}
+					<Button
+						type="button"
+						size="sm"
+						variant={activeTab === tab.id ? 'default' : 'ghost'}
+						aria-current={activeTab === tab.id ? 'page' : undefined}
+						onclick={() => {
+							activeTab = tab.id;
+						}}
+					>
+						{tab.label}
+					</Button>
+				{/each}
+			</nav>
+
+			{#if activeTab === 'vaults'}
+				<VaultWorkspace
+					{vaults}
+					{selectedVaultId}
+					{loadingVaults}
+					sealed={isSealed}
+					isAdmin={me?.is_admin ?? false}
+					onselectvault={(id: string | null) => {
+						selectedVaultId = id;
+					}}
+					onvaultschanged={() => void loadVaultList()}
+					onannounce={announce}
+					onsealed={() => void refreshVaultStatus()}
+					onunauthorized={handleUnauthorized}
+				/>
+			{:else if activeTab === 'api-keys'}
+				<ApiKeysPanel onannounce={announce} onunauthorized={handleUnauthorized} />
+			{:else if activeTab === 'access' && me}
+				<AccessRolesPanel
+					{me}
+					{vaults}
+					{selectedVaultId}
+					sealed={isSealed}
+					onannounce={announce}
+					onsealed={() => void refreshVaultStatus()}
+					onunauthorized={handleUnauthorized}
+				/>
+			{:else if activeTab === 'audit'}
+				<AuditLogPanel
+					isAdmin={me?.is_admin ?? false}
+					{vaults}
+					sealed={isSealed}
+					onsealed={() => void refreshVaultStatus()}
+					onunauthorized={handleUnauthorized}
+				/>
+			{/if}
 		{/if}
-		<SignedOut
-			onauthenticated={() => {
-				phase = 'in';
-				failure = null;
-			}}
-		/>
-	{/if}
-</main>
+	</main>
+</div>

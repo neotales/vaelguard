@@ -121,16 +121,27 @@ async function primeCsrf(): Promise<void> {
 	}
 }
 
-function readCsrfCookie(): string | null {
+/**
+ * Read the non-HttpOnly CSRF cookie (`__Host-neotales.csrf` or `neotales.csrf`).
+ */
+export function readCsrfCookie(): string | null {
 	return readCookie(SECURE_CSRF_COOKIE) ?? readCookie(CSRF_COOKIE);
 }
 
-async function post(path: string, body: Record<string, string>): Promise<Response> {
+/**
+ * Ensure the CSRF cookie is primed by performing a safe `GET /session` if absent.
+ */
+export async function ensureCsrfToken(): Promise<string | null> {
 	let token = readCsrfCookie();
 	if (token === null) {
 		await primeCsrf();
 		token = readCsrfCookie();
 	}
+	return token;
+}
+
+async function post(path: string, body: Record<string, string>): Promise<Response> {
+	const token = await ensureCsrfToken();
 
 	const headers: Record<string, string> = {
 		accept: 'application/json',
@@ -200,6 +211,12 @@ export async function signIn(email: string, password: string): Promise<void> {
 	if (!response.ok) throw new ApiError(response.status);
 }
 
+/** POST `/sign-out`. Clears the current session cookie and rotates CSRF. */
+export async function signOut(): Promise<void> {
+	const response = await post('/sign-out', {});
+	if (!response.ok && response.status !== 401) throw new ApiError(response.status);
+}
+
 /** POST `/sign-up`. 201 returns the created user; only id and email are kept. */
 export async function signUp(email: string, password: string): Promise<User> {
 	const response = await post('/sign-up', { email, password });
@@ -208,6 +225,26 @@ export async function signUp(email: string, password: string): Promise<User> {
 	const body = await readJson(response);
 	if (!isRecord(body) || !isRecord(body.user)) throw new ContractError();
 	return parseUser(body.user);
+}
+
+/** Membership summary returned by `POST /memberships`. */
+export type MembershipSummary = { id: string; user_id: string; status: string };
+
+/** POST `/memberships`. 201 creates an active (or invited/suspended) membership for `userId`. */
+export async function createMembership(
+	userId: string,
+	status: 'active' | 'invited' | 'suspended' = 'active'
+): Promise<MembershipSummary> {
+	const response = await post('/memberships', { user_id: userId, status });
+	if (!response.ok) throw new ApiError(response.status);
+
+	const body = await readJson(response);
+	if (!isRecord(body)) throw new ContractError();
+	const id = text(body.id);
+	const user_id = text(body.user_id);
+	const resolvedStatus = text(body.status);
+	if (id === null || user_id === null || resolvedStatus === null) throw new ContractError();
+	return { id, user_id, status: resolvedStatus };
 }
 
 /** POST `/groups`. 201 returns the new id. */
