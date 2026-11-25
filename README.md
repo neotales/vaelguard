@@ -1,62 +1,91 @@
 # vaelsguard
 
-vaelsguard is an early-stage credential and secrets-store project for
-people, service accounts, and agents. The current server provides account,
-group, and permission management; it does not store or encrypt secrets. The
-process is still not a vault.
+`vaelsguard` is a credential and secrets manager for people, service accounts,
+and automation agents. It uses Rust 1.100 (edition 2024) and is licensed under
+MIT.
 
-It uses Rust 1.100 and is licensed under MIT.
+## Components
 
-The server binary is `vaelsguard-server`. The CLI binary will be `vaelsguard`
-(users may symlink or rename the single CLI binary to `vguard`, `vg`, or `vgd`).
-The human client is `web/`. Neither stores a secret. `/health` reports
-`vault: false`. Do not point a workload at either.
+- **`vaelsguard-server`** (`server/`): Loopback Axum HTTP API (`127.0.0.1:8787`)
+  with envelope-encrypted vault storage, tenant RBAC, API keys, audit logging,
+  and an optional embedded SvelteKit web client (`--features embed-ui`).
+- **`vaelsguard`** (`cli/`): Standalone CLI binary (users may symlink or rename
+  it to `vguard`, `vg`, or `vgd`). Works against a remote `vaelsguard-server`
+  or a standalone 1-file local SQLite vault (`--local-db`), supports `vg://` URI
+  resolution, `vaelsguard run` env injection with `VAELSGUARD_*` scrubbing,
+  bidirectional `vaelsguard sync`, `VACUUM INTO` backups, and Litestream config
+  generation.
+- **`web/`**: SvelteKit + Tailwind CSS + shadcn-svelte web client (built
+  statically via `VAELSGUARD_UI=static` for embedding in `vaelsguard-server` or
+  run via Vite dev/preview).
+- **`vaelsguard-desktop`** (`desktop/`): Standalone native Rust desktop client
+  built with Rune.
 
-## Build
+Typed vault items cover five resource kinds: **Secret** (opaque or KV fields
+with version history), **Certificate** (PEM/DER/OpenSSH with `cert_key` links),
+**Key** (SSH/TLS/generic), **Login**, and **Note**. Server storage supports
+single-DB SQLite (`vaelsguard.sqlite`) or split auth/vault SQLite via
+`VAELSGUARD_VAULT_DB`. Local single-user vaults support 1..=8 composite unlock
+factors (passphrase, keyfile, keyring, FIDO2 PRF, recovery key) and
+Litestream-managed WAL mode (`--litestream`).
 
-From this directory, with the pinned toolchain:
+## Quick Start (Build, Test, Live Demo)
+
+Zero-dependency TypeScript automation scripts live in `eng/` and run directly
+with `pnpm`, `node` (`--experimental-strip-types`), or `bun`. Pass `--offline`
+(or set `VAELSGUARD_OFFLINE=1`) for air-gapped Cargo builds and tests.
 
 ```sh
-cargo test --workspace --locked
+# Build web static bundle, Rust workspace, embed-ui server, CLI, and Rune desktop
+pnpm run build
+pnpm run build:offline
+
+# Run full verification (cargo fmt, web check/lint/build, clippy, rustdoc, tests, desktop)
+pnpm run test
+pnpm run test:offline
+
+# Start an interactive local demo server + seeded vaults/items/local 2FA SQLite vault
+pnpm run demo
+pnpm run demo:offline
+pnpm run demo:reset
+
+# Run automated end-to-end smoke check (seeds, verifies API/UI/CLI/local backup, cleans .demo/)
+pnpm run demo:smoke
+
+# Build and test everything
+pnpm run all
 ```
 
-This default test gate checks the workspace without enabling the `embed-ui`
-fallback.
-
-The web shell, from `web/`:
+You can also invoke the scripts directly without `pnpm`:
 
 ```sh
-pnpm install
-pnpm check
-pnpm dev
+node --experimental-strip-types eng/build.ts --offline
+bun eng/test.ts --offline
+bun eng/demo.ts --offline --split-db
 ```
 
-The API, from this directory:
+## Server Bootstrap & Configuration
 
-```sh
-cargo run -p vaelsguard-server
-cargo build -p vaelsguard-server --features embed-ui
-```
-
-On first run, when the store has no user, set `VAELSGUARD_ADMIN_EMAIL` and
-`VAELSGUARD_ADMIN_PASSWORD` to bootstrap the administrator. `VAELSGUARD_AUTH_KEY` is
-optional; if provided it must be 64 hexadecimal characters. Otherwise the
-server creates `auth.key` beside the database (`vaelsguard.sqlite` by default).
-
-After signing in with `POST /sign-in`, a session-gated caller can create and
-list users, groups, and permissions (`POST /sign-up`, `POST /groups`,
-`POST /permissions`, `GET /users`, `GET /groups`, and `GET /permissions`).
-Anonymous state-changing requests are refused except for `POST /sign-in`.
-`/health` is not the only route. The process is still not a vault.
+- **`VAELSGUARD_ADMIN_EMAIL` / `VAELSGUARD_ADMIN_PASSWORD`**: Required on first
+  run before any user exists in `vaelsguard.sqlite` to bootstrap the initial
+  administrator.
+- **`VAELSGUARD_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the
+  server creates `auth.key` beside `vaelsguard.sqlite`).
+- **`VAELSGUARD_VAULT_DB`**: Optional path to a separate SQLite database for
+  `vault_*` tables (split-DB mode).
+- **`VAELSGUARD_VAULT_KEK`**: Optional 64-hex 32-byte server KEK at startup
+  (otherwise the server boots locked until unlocked via `/api/v1/system/unlock`
+  or `vaelsguard server unlock`).
+- **`VAELSGUARD_LITESTREAM`**: Set to `1` or `true` to enable Litestream-managed
+  WAL mode on the server database.
+- **`VAELSGUARD_VITE_DEV_ORIGIN`**: Set to `1` or `true` to allow Vite loopback
+  dev origins (`5173`).
 
 ## What this is not
 
-- Not a vault: callers can sign in and manage accounts, groups, and
-  permissions, but the process does not store secrets.
 - Not a FIPS-validated module.
 - Not a post-quantum-secure vault.
-- Not a client for Bitwarden, 1Password, KeePass, Vault, OpenBao, Azure Key
-  Vault, Dashlane, Proton Pass, Infisical, or Vaultwarden.
+- Not a drop-in client for Bitwarden, 1Password, KeePass, HashiCorp Vault,
+  OpenBao, Azure Key Vault, Dashlane, Proton Pass, Infisical, or Vaultwarden.
 
-Vault storage and secret-management functionality have not been implemented.
-Do not point a workload at this repository.
+See [SECURITY.md](SECURITY.md) for security policy and reporting guidelines.
