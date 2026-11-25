@@ -4,11 +4,19 @@ use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
+use clap::parser::ValueSource;
+use vaelsguard::error::CliError;
+use vaelsguard::fs_safe::read_bounded_regular_file;
 use vaelsguard_core::{KeyBytes, SecretBytes, SecretText};
 use vaelsguard_seal::{LocalFactorInput, MAX_LOCAL_FACTORS};
 use zeroize::Zeroizing;
 
-use crate::error::CliError;
+/// Maximum API key file size (`4 KiB`).
+pub const MAX_API_KEY_FILE_BYTES: usize = 4096;
+/// Maximum stdin password size (`16 KiB`).
+pub const MAX_PASSWORD_STDIN_BYTES: usize = 16 * 1024;
+/// Maximum stdin secret/note body size (`256 KiB`).
+pub const MAX_SECRET_STDIN_BYTES: usize = 256 * 1024;
 
 /// Owned representation of a single local unlock factor so [`LocalFactorInput`]
 /// borrows can be built safely across async calls.
@@ -107,15 +115,51 @@ pub fn read_env_hex_32(var_name: &str) -> Result<KeyBytes, CliError> {
         .ok_or_else(|| CliError::InvalidArgs(format!("{var_name} must decode to 32 bytes")))
 }
 
-/// Read raw bytes from `stdin` into a zeroizing [`SecretBytes`] buffer.
+/// Read trimmed 64-hex text from `var_name` into a [`SecretText`] after validating hex & length.
+pub fn read_env_hex_32_text(var_name: &str) -> Result<SecretText, CliError> {
+    let raw = Zeroizing::new(
+        std::env::var(var_name)
+            .map_err(|_| CliError::EnvVar(format!("missing or invalid env var {var_name}")))?,
+    );
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 {
+        return Err(CliError::InvalidArgs(format!(
+            "{var_name} must contain exactly 64 hex characters"
+        )));
+    }
+    let decoded = Zeroizing::new(
+        hex::decode(trimmed)
+            .map_err(|_| CliError::InvalidArgs(format!("{var_name} is not valid hex")))?,
+    );
+    if decoded.len() != 32 {
+        return Err(CliError::InvalidArgs(format!(
+            "{var_name} must decode to 32 bytes"
+        )));
+    }
+    Ok(SecretText::new(trimmed))
+}
+
+/// Read raw bytes from `stdin` (bounded by `max_bytes`) into a zeroizing [`SecretBytes`] buffer.
 ///
 /// When `strip_trailing_newline` is `true`, strips a single trailing `\r\n` or `\n`
 /// (appropriate for line-oriented `--password-stdin`).
-pub fn read_stdin_bytes(strip_trailing_newline: bool) -> Result<SecretBytes, CliError> {
-    let mut buf = Zeroizing::new(Vec::new());
+pub fn read_stdin_bytes(
+    strip_trailing_newline: bool,
+    max_bytes: usize,
+) -> Result<SecretBytes, CliError> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(4096)));
+    let cap_plus_one = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
     std::io::stdin()
+        .take(cap_plus_one)
         .read_to_end(&mut buf)
         .map_err(|e| CliError::Io(format!("failed reading stdin: {}", e.kind())))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::InvalidArgs(format!(
+            "stdin input exceeds {max_bytes} byte limit"
+        )));
+    }
     if strip_trailing_newline {
         if buf.ends_with(b"\r\n") {
             let new_len = buf.len() - 2;
@@ -127,9 +171,12 @@ pub fn read_stdin_bytes(strip_trailing_newline: bool) -> Result<SecretBytes, Cli
     Ok(SecretBytes::from_zeroizing(buf))
 }
 
-/// Read UTF-8 text from `stdin` into [`SecretText`].
-pub fn read_stdin_text(strip_trailing_newline: bool) -> Result<SecretText, CliError> {
-    let bytes = read_stdin_bytes(strip_trailing_newline)?;
+/// Read UTF-8 text from `stdin` (bounded by `max_bytes`) into [`SecretText`].
+pub fn read_stdin_text(
+    strip_trailing_newline: bool,
+    max_bytes: usize,
+) -> Result<SecretText, CliError> {
+    let bytes = read_stdin_bytes(strip_trailing_newline, max_bytes)?;
     SecretText::from_utf8(bytes.expose())
         .map_err(|_| CliError::InvalidArgs("stdin input is not valid UTF-8".to_owned()))
 }
@@ -154,41 +201,61 @@ pub fn prompt_secret_bytes(prompt: &str) -> Result<SecretBytes, CliError> {
     Ok(SecretBytes::from_slice(text.as_bytes()))
 }
 
-/// Read an API key from `--api-key` (or `VAELSGUARD_API_KEY`) or `--api-key-file`.
+/// Read an API key from `--api-key`, `--api-key-file`, or `VAELSGUARD_API_KEY` env var.
+///
+/// `VAELSGUARD_API_KEY` is read directly from `std::env::var` into [`Zeroizing`] so `clap`
+/// never retains the key as a bare `String`.
 pub fn resolve_api_key(matches: &ArgMatches) -> Result<Option<SecretText>, CliError> {
-    let api_key_arg = matches.get_one::<String>("api-key");
+    let api_key_cli = matches
+        .value_source("api-key")
+        .is_some_and(|s| s == ValueSource::CommandLine);
     let api_key_file = matches.get_one::<PathBuf>("api-key-file");
 
+    if api_key_cli && api_key_file.is_some() {
+        return Err(CliError::InvalidArgs(
+            "specify either --api-key or --api-key-file, not both".to_owned(),
+        ));
+    }
+
     if let Some(path) = api_key_file {
-        if matches!(
-            matches.value_source("api-key"),
-            Some(clap::parser::ValueSource::CommandLine)
-        ) {
-            return Err(CliError::InvalidArgs(
-                "specify either --api-key or --api-key-file, not both".to_owned(),
-            ));
-        }
         return Ok(Some(read_secret_file_line(path)?));
     }
 
-    if let Some(raw) = api_key_arg {
+    if let Some(raw) = matches.get_one::<String>("api-key") {
         if raw.is_empty() {
             return Err(CliError::InvalidArgs(
-                "--api-key / VAELSGUARD_API_KEY must not be empty".to_owned(),
+                "--api-key must not be empty".to_owned(),
             ));
         }
         return Ok(Some(SecretText::new(raw.as_str())));
     }
 
-    Ok(None)
+    match std::env::var("VAELSGUARD_API_KEY") {
+        Ok(val) => {
+            let wrapped = Zeroizing::new(val);
+            if wrapped.is_empty() {
+                return Err(CliError::EnvVar(
+                    "env var VAELSGUARD_API_KEY must not be empty".to_owned(),
+                ));
+            }
+            Ok(Some(SecretText::new(wrapped.as_str())))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(CliError::EnvVar(
+            "env var VAELSGUARD_API_KEY is not valid Unicode".to_owned(),
+        )),
+    }
 }
 
 fn read_secret_file_line(path: &Path) -> Result<SecretText, CliError> {
-    let raw =
-        Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
-            CliError::Io(format!("failed reading {}: {}", path.display(), e.kind()))
-        })?);
-    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    let raw = read_bounded_regular_file(path, MAX_API_KEY_FILE_BYTES, "API key file")?;
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        CliError::InvalidArgs(format!(
+            "API key file {} must be valid UTF-8",
+            path.display()
+        ))
+    })?;
+    let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
     if trimmed.is_empty() {
         return Err(CliError::InvalidArgs(format!(
             "API key file {} is empty",
@@ -220,19 +287,40 @@ pub fn collect_unlock_factors(
 ) -> Result<Vec<OwnedFactor>, CliError> {
     let mut factors = Vec::new();
 
+    let unlock_pw_env = matches.get_one::<String>("unlock-password-env");
+    let unlock_pw_stdin = matches.get_flag("unlock-password-stdin");
+    if unlock_pw_env.is_some() && unlock_pw_stdin {
+        return Err(CliError::InvalidArgs(
+            "cannot combine --unlock-password-env and --unlock-password-stdin".to_owned(),
+        ));
+    }
+
     match password_override {
         UnlockPasswordOverride::Force(PasswordSource::Env(var)) => {
             factors.push(OwnedFactor::Password(read_env_secret_bytes(var)?));
         }
         UnlockPasswordOverride::Force(PasswordSource::Stdin) => {
-            factors.push(OwnedFactor::Password(read_stdin_bytes(true)?));
+            factors.push(OwnedFactor::Password(read_stdin_bytes(
+                true,
+                MAX_PASSWORD_STDIN_BYTES,
+            )?));
         }
         UnlockPasswordOverride::SkipGlobalPassword => {}
         UnlockPasswordOverride::UseGlobalFlags => {
-            if let Some(var) = matches.get_one::<String>("unlock-password-env") {
+            let has_pw_env = matches.contains_id("password-env");
+            let has_pw_stdin = matches.get_count("password-stdin") > 0;
+            if (unlock_pw_env.is_some() || unlock_pw_stdin) && (has_pw_env || has_pw_stdin) {
+                return Err(CliError::InvalidArgs(
+                    "cannot combine --unlock-password-* with --password-* here".to_owned(),
+                ));
+            }
+            if let Some(var) = unlock_pw_env {
                 factors.push(OwnedFactor::Password(read_env_secret_bytes(var)?));
-            } else if matches.get_flag("unlock-password-stdin") {
-                factors.push(OwnedFactor::Password(read_stdin_bytes(true)?));
+            } else if unlock_pw_stdin {
+                factors.push(OwnedFactor::Password(read_stdin_bytes(
+                    true,
+                    MAX_PASSWORD_STDIN_BYTES,
+                )?));
             } else if let Some(vars) = matches.get_many::<String>("password-env") {
                 let list: Vec<&String> = vars.collect();
                 if list.len() > 1 {
@@ -240,14 +328,17 @@ pub fn collect_unlock_factors(
                         "at most one unlock --password-env is allowed".to_owned(),
                     ));
                 }
-                if matches.get_count("password-stdin") > 0 {
+                if has_pw_stdin {
                     return Err(CliError::InvalidArgs(
                         "cannot combine --password-env and --password-stdin for unlock".to_owned(),
                     ));
                 }
                 factors.push(OwnedFactor::Password(read_env_secret_bytes(list[0])?));
-            } else if matches.get_count("password-stdin") > 0 {
-                factors.push(OwnedFactor::Password(read_stdin_bytes(true)?));
+            } else if has_pw_stdin {
+                factors.push(OwnedFactor::Password(read_stdin_bytes(
+                    true,
+                    MAX_PASSWORD_STDIN_BYTES,
+                )?));
             }
         }
     }
@@ -313,7 +404,10 @@ pub fn collect_new_slot_factors(sub: &ArgMatches) -> Result<Vec<OwnedFactor>, Cl
     if let Some(var) = pw_env {
         factors.push(OwnedFactor::Password(read_env_secret_bytes(var)?));
     } else if pw_stdin {
-        factors.push(OwnedFactor::Password(read_stdin_bytes(true)?));
+        factors.push(OwnedFactor::Password(read_stdin_bytes(
+            true,
+            MAX_PASSWORD_STDIN_BYTES,
+        )?));
     }
 
     if let Some(keyfiles) = sub.get_many::<PathBuf>("new-keyfile") {

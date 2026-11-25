@@ -25,10 +25,8 @@ pub fn build_cli() -> Command {
             Arg::new("api-key")
                 .long("api-key")
                 .value_name("KEY")
-                .env("VAELSGUARD_API_KEY")
                 .global(true)
-                .hide_env_values(true)
-                .help("Remote API key (prefer VAELSGUARD_API_KEY or --api-key-file)"),
+                .help("Remote API key (prefer VAELSGUARD_API_KEY env var or --api-key-file)"),
         )
         .arg(
             Arg::new("api-key-file")

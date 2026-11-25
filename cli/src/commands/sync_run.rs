@@ -1,17 +1,17 @@
 //! `vaelsguard sync` and `vaelsguard run` command handlers.
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 use clap::ArgMatches;
 use serde::Serialize;
+use vaelsguard::error::CliError;
 use vaelsguard_client::sync_vault;
 use vaelsguard_core::{Id, SecretBytes, VgUri};
 
 use crate::commands::{
     SlotOverride, TargetClient, connect_remote, open_local, open_target, resolve_remote_vault,
 };
-use crate::error::CliError;
 use crate::factors::UnlockPasswordOverride;
 use crate::output::emit;
 
@@ -165,6 +165,11 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         }
     }
 
+    // Scrub any custom-named factor env vars passed on the CLI before applying --env injections.
+    for var_name in collect_factor_env_var_names(root) {
+        child.env_remove(var_name);
+    }
+
     for (name, secret) in &resolved {
         let val = bytes_to_os_str(secret.expose())?;
         child.env(name, val);
@@ -179,8 +184,42 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     if status.success() {
         Ok(())
     } else {
-        Err(CliError::ChildExit(status.code().unwrap_or(1)))
+        Err(CliError::ChildExit(extract_exit_code(status)))
     }
+}
+
+fn collect_factor_env_var_names(root: &ArgMatches) -> Vec<&str> {
+    let mut vars = Vec::new();
+    for flag in [
+        "password-env",
+        "keyring-key-env",
+        "fido2-prf-env",
+        "recovery-key-env",
+    ] {
+        if let Some(vals) = root.get_many::<String>(flag) {
+            vars.extend(vals.map(String::as_str));
+        }
+    }
+    if let Some(val) = root.get_one::<String>("unlock-password-env") {
+        vars.push(val.as_str());
+    }
+    vars
+}
+
+#[cfg(unix)]
+fn extract_exit_code(status: ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.code().unwrap_or_else(|| {
+        status
+            .signal()
+            .map_or(1, |sig| 128_i32.saturating_add(sig))
+            .clamp(1, 255)
+    })
+}
+
+#[cfg(not(unix))]
+fn extract_exit_code(status: ExitStatus) -> i32 {
+    status.code().unwrap_or(1)
 }
 
 #[cfg(unix)]
