@@ -158,6 +158,28 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert!(!bad_out.status.success(), "wrong keyfile must fail");
 
+    // Typo in --local-db path must fail without creating an empty SQLite file
+    let typo_db = dir.path().join("does-not-exist.sqlite");
+    let typo_out = run_cli(
+        &[
+            "--local-db",
+            typo_db.to_str().unwrap(),
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "vault",
+            "list",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert!(!typo_out.status.success(), "missing DB must fail");
+    assert!(
+        !typo_db.exists(),
+        "missing --local-db must not silently create an empty file"
+    );
+
     // 2. Multi-vault: create personal + work vaults
     let out = run_cli(
         &[
@@ -674,13 +696,13 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://my-vault-bucket/replica"));
 
-    // 12. vaelsguard run --env ... -- sh -c ... (proves injection + VAELSGUARD_* scrubbing!)
+    // 12. vaelsguard run --env ... -- sh -c ... (proves injection + VAELSGUARD_* & factor env scrubbing!)
     let out = run_cli(
         &[
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "CUSTOM_UNLOCK_PASS",
             "--keyfile",
             kf_str,
             "run",
@@ -691,9 +713,10 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELSGUARD_API_KEY:-SCRUBBED}\" \"${VAELSGUARD_TEST_PASS:-SCRUBBED}\"",
+            "printf '%s|%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELSGUARD_API_KEY:-SCRUBBED}\" \"${VAELSGUARD_TEST_PASS:-SCRUBBED}\" \"${CUSTOM_UNLOCK_PASS:-SCRUBBED}\"",
         ],
         &[
+            ("CUSTOM_UNLOCK_PASS", pw),
             ("VAELSGUARD_TEST_PASS", pw),
             ("VAELSGUARD_API_KEY", "leak-check-api-key"),
             ("VAELSGUARD_LOCAL_DB", db_str),
@@ -701,7 +724,10 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         None,
     );
     assert_ok(&out, "vaelsguard run");
-    assert_eq!(out.stdout, b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED");
+    assert_eq!(
+        out.stdout,
+        b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED|SCRUBBED"
+    );
 
     // Verify child non-zero exit code is forwarded cleanly
     let exit_out = run_cli(

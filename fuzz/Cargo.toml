@@ -11,6 +11,7 @@ cargo-fuzz = true
 axum = "0.8"
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
+vaelsguard = { path = "../cli" }
 vaelsguard-core = { path = "../crates/core" }
 vaelsguard-seal = { path = "../crates/seal", features = ["fuzzing"] }
 vaelsguard-store-sqlite = { path = "../crates/store-sqlite", default-features = false }
@@ -79,6 +80,13 @@ bench = false
 [[bin]]
 name = "api_filter_and_bounds"
 path = "fuzz_targets/api_filter_and_bounds.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_import_parsers"
+path = "fuzz_targets/key_import_parsers.rs"
 test = false
 doc = false
 bench = false

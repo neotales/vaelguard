@@ -1,11 +1,18 @@
 //! Typed item commands (`secret`, `cert`, `key`, `login`, `note`) and `resolve`.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::ArgMatches;
 use serde::Serialize;
+use vaelsguard::error::CliError;
+use vaelsguard::fs_safe::read_bounded_regular_file;
+use vaelsguard::key_import::{
+    load_certificate_payload, load_key_payload, parse_cert_encoding, parse_key_usage,
+    parse_key_visibility,
+};
 use vaelsguard_client::{ClientError, LocalVaultClient, RemoteClient};
 use vaelsguard_core::api::{
     CertMetaInputDto, CreateItemLinkRequestDto, CreateItemRequestDto, ItemPayloadDto,
@@ -14,8 +21,8 @@ use vaelsguard_core::api::{
     WireSecretText,
 };
 use vaelsguard_core::{
-    Id, ItemLinkKind, StoreError, VaultItemKind, VaultPath, VaultStore as _, VgUri,
-    format_rfc3339_micros,
+    CertEncoding, Id, ItemLinkKind, SecretText, StoreError, VaultItemKind, VaultPath,
+    VaultStore as _, VgUri, format_rfc3339_micros,
 };
 use zeroize::Zeroizing;
 
@@ -23,16 +30,13 @@ use crate::commands::{
     TargetClient, open_target, resolve_local_item, resolve_local_vault, resolve_remote_vault,
     resolve_remote_vault_ref,
 };
-use crate::error::CliError;
 use crate::factors::{
-    PasswordSource, UnlockPasswordOverride, read_env_secret_bytes, read_env_secret_text,
-    read_stdin_bytes, read_stdin_text,
-};
-use crate::key_import::{
-    load_certificate_payload, load_key_payload, parse_cert_encoding, parse_key_usage,
-    parse_key_visibility,
+    MAX_PASSWORD_STDIN_BYTES, MAX_SECRET_STDIN_BYTES, PasswordSource, UnlockPasswordOverride,
+    read_env_secret_bytes, read_env_secret_text, read_stdin_bytes, read_stdin_text,
 };
 use crate::output::{emit, write_raw_stdout};
+
+const MAX_NOTE_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
 struct DeleteItemOut {
@@ -105,7 +109,7 @@ async fn handle_secret_set(
         }
     } else if value_stdin {
         SecretPayloadDto::Opaque {
-            value: WireSecretBytes::new(read_stdin_bytes(false)?),
+            value: WireSecretBytes::new(read_stdin_bytes(false, MAX_SECRET_STDIN_BYTES)?),
         }
     } else {
         let mut fields = Vec::with_capacity(kv_args.len());
@@ -193,12 +197,27 @@ async fn handle_secret_reveal(
                 let wrap = ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields });
                 emit(true, &wrap, |_| {})
             } else {
+                let mut stdout = std::io::stdout().lock();
                 for f in fields {
-                    let val = std::str::from_utf8(f.value.as_secret().expose())
-                        .map_or_else(|_| B64.encode(f.value.as_secret().expose()), str::to_owned);
-                    println!("{}={val}", f.name);
+                    let raw = f.value.as_secret().expose();
+                    stdout
+                        .write_all(f.name.as_bytes())
+                        .and_then(|()| stdout.write_all(b"="))
+                        .map_err(|e| {
+                            CliError::Io(format!("failed writing stdout: {}", e.kind()))
+                        })?;
+                    if std::str::from_utf8(raw).is_ok() {
+                        stdout.write_all(raw)
+                    } else {
+                        let b64 = Zeroizing::new(B64.encode(raw));
+                        stdout.write_all(b64.as_bytes())
+                    }
+                    .and_then(|()| stdout.write_all(b"\n"))
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
                 }
-                Ok(())
+                stdout
+                    .flush()
+                    .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
             }
         }
     }
@@ -326,6 +345,29 @@ pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
             };
             if json {
                 emit(true, &cert, |_| {})
+            } else if cert.encoding == CertEncoding::Pem && !cert.chain.is_empty() {
+                let mut stdout = std::io::stdout().lock();
+                stdout
+                    .write_all(&cert.leaf.0)
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+                if !cert.leaf.0.ends_with(b"\n") {
+                    stdout.write_all(b"\n").map_err(|e| {
+                        CliError::Io(format!("failed writing stdout: {}", e.kind()))
+                    })?;
+                }
+                for link_cert in &cert.chain {
+                    stdout.write_all(&link_cert.0).map_err(|e| {
+                        CliError::Io(format!("failed writing stdout: {}", e.kind()))
+                    })?;
+                    if !link_cert.0.ends_with(b"\n") {
+                        stdout.write_all(b"\n").map_err(|e| {
+                            CliError::Io(format!("failed writing stdout: {}", e.kind()))
+                        })?;
+                    }
+                }
+                stdout
+                    .flush()
+                    .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
             } else {
                 write_raw_stdout(&cert.leaf.0)
             }
@@ -506,10 +548,7 @@ async fn handle_key_reveal(
                     algorithm: key.algorithm,
                     body: other,
                 };
-                let out = serde_json::to_string_pretty(&wrap)
-                    .map_err(|e| CliError::Json(format!("failed serializing key: {e}")))?;
-                println!("{out}");
-                Ok(())
+                emit(true, &wrap, |_| {})
             }
         }
     }
@@ -589,7 +628,7 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
 
             let item_password = match item_pw_source {
                 PasswordSource::Env(var) => read_env_secret_text(&var)?,
-                PasswordSource::Stdin => read_stdin_text(true)?,
+                PasswordSource::Stdin => read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?,
             };
 
             let login_payload = LoginPayloadDto {
@@ -671,10 +710,39 @@ fn split_login_set_passwords(
         && (root.value_source("local-db") == Some(clap::parser::ValueSource::CommandLine)
             || !root.contains_id("server"));
 
-    if !is_local
-        || root.contains_id("unlock-password-env")
-        || root.get_flag("unlock-password-stdin")
-    {
+    let unlock_pw_env = root.get_one::<String>("unlock-password-env");
+    let unlock_pw_stdin = root.get_flag("unlock-password-stdin");
+    if unlock_pw_env.is_some() && unlock_pw_stdin {
+        return Err(CliError::InvalidArgs(
+            "cannot combine --unlock-password-env and --unlock-password-stdin".to_owned(),
+        ));
+    }
+
+    if let Some(var) = unlock_pw_env {
+        if events.len() > 1 {
+            return Err(CliError::InvalidArgs(
+                "expected a single --password-env or --password-stdin for login set".to_owned(),
+            ));
+        }
+        return Ok((
+            UnlockPasswordOverride::Force(PasswordSource::Env(var.clone())),
+            events.pop().expect("len == 1").1,
+        ));
+    }
+
+    if unlock_pw_stdin {
+        if events.len() > 1 {
+            return Err(CliError::InvalidArgs(
+                "expected a single --password-env or --password-stdin for login set".to_owned(),
+            ));
+        }
+        return Ok((
+            UnlockPasswordOverride::Force(PasswordSource::Stdin),
+            events.pop().expect("len == 1").1,
+        ));
+    }
+
+    if !is_local {
         if events.len() > 1 {
             return Err(CliError::InvalidArgs(
                 "expected a single --password-env or --password-stdin for login set".to_owned(),
@@ -720,12 +788,12 @@ pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
                 ));
             }
             let body_text = if let Some(file) = body_file {
-                let raw = Zeroizing::new(std::fs::read_to_string(file).map_err(|e| {
-                    CliError::Io(format!("failed reading {}: {}", file.display(), e.kind()))
-                })?);
-                vaelsguard_core::SecretText::new(raw.as_str())
+                let raw = read_bounded_regular_file(file, MAX_NOTE_FILE_BYTES, "note body file")?;
+                SecretText::from_utf8(&raw).map_err(|_| {
+                    CliError::InvalidArgs("note body file must be valid UTF-8".to_owned())
+                })?
             } else {
-                read_stdin_text(false)?
+                read_stdin_text(false, MAX_SECRET_STDIN_BYTES)?
             };
             let tags: Vec<WireSecretText> = args
                 .get_many::<String>("tag")
@@ -781,7 +849,7 @@ pub async fn handle_resolve(
     if json {
         let utf8 = std::str::from_utf8(secret.expose())
             .ok()
-            .map(vaelsguard_core::SecretText::new)
+            .map(SecretText::new)
             .map(WireSecretText::new);
         let out = ResolveJsonOut {
             uri: uri.to_string(),

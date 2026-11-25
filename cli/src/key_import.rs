@@ -13,8 +13,17 @@ use vaelsguard_core::{CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretByt
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
+use crate::fs_safe::read_bounded_regular_file;
+
+/// Maximum certificate file size accepted by `cert import` (`2 MiB`, covers leaf + up to 16 chain certs).
+pub const MAX_CERT_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum key / public-key file size accepted by `key import` (`1 MiB`).
+pub const MAX_KEY_FILE_BYTES: usize = 1024 * 1024;
 
 /// Parse `--encoding` value for `cert import`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not a recognized certificate encoding.
 pub fn parse_cert_encoding(raw: &str) -> Result<CertEncoding, CliError> {
     match raw.to_ascii_lowercase().as_str() {
         "pem" | "x509_pem" => Ok(CertEncoding::Pem),
@@ -27,6 +36,9 @@ pub fn parse_cert_encoding(raw: &str) -> Result<CertEncoding, CliError> {
 }
 
 /// Parse `--usage` value for `key import`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not a recognized key usage.
 pub fn parse_key_usage(raw: &str) -> Result<KeyUsage, CliError> {
     match raw.to_ascii_lowercase().as_str() {
         "ssh" | "ssh_auth" => Ok(KeyUsage::Ssh),
@@ -42,6 +54,9 @@ pub fn parse_key_usage(raw: &str) -> Result<KeyUsage, CliError> {
 }
 
 /// Parse `--visibility` value for `key import`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not `public` or `private`.
 pub fn parse_key_visibility(raw: &str) -> Result<KeyVisibility, CliError> {
     match raw.to_ascii_lowercase().as_str() {
         "public" => Ok(KeyVisibility::Public),
@@ -54,17 +69,14 @@ pub fn parse_key_visibility(raw: &str) -> Result<KeyVisibility, CliError> {
 
 /// Load a certificate file into a [`CertificatePayloadDto`], splitting PEM chains if present
 /// and decoding text-line OpenSSH certificates into SSH wire bytes.
+///
+/// # Errors
+/// Returns [`CliError`] if the file is missing/oversized/symlinked or fails certificate parsing.
 pub fn load_certificate_payload(
     file: &Path,
     encoding_opt: Option<CertEncoding>,
 ) -> Result<CertificatePayloadDto, CliError> {
-    let raw = std::fs::read(file).map_err(|e| {
-        CliError::Io(format!(
-            "failed reading certificate file {}: {}",
-            file.display(),
-            e.kind()
-        ))
-    })?;
+    let raw = read_bounded_regular_file(file, MAX_CERT_FILE_BYTES, "certificate file")?;
     if raw.is_empty() {
         return Err(CliError::InvalidArgs(
             "certificate file is empty".to_owned(),
@@ -91,7 +103,7 @@ pub fn load_certificate_payload(
         }
         CertEncoding::Der => Ok(CertificatePayloadDto {
             encoding: CertEncoding::Der,
-            leaf: Base64Bytes(raw),
+            leaf: Base64Bytes(raw.to_vec()),
             chain: Vec::new(),
         }),
         CertEncoding::OpensshCert => {
@@ -105,7 +117,9 @@ pub fn load_certificate_payload(
     }
 }
 
-fn detect_cert_encoding(raw: &[u8]) -> CertEncoding {
+/// Infer certificate encoding (`PEM`, `OpenSSH`, or `DER`) from raw untrusted bytes.
+#[must_use]
+pub fn detect_cert_encoding(raw: &[u8]) -> CertEncoding {
     let trimmed = raw.trim_ascii();
     if trimmed.starts_with(b"-----BEGIN CERTIFICATE-----") {
         return CertEncoding::Pem;
@@ -118,7 +132,7 @@ fn detect_cert_encoding(raw: &[u8]) -> CertEncoding {
     }
     if raw.len() > 4 {
         let len = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-        if let Some(tag) = raw.get(4..4 + len)
+        if let Some(tag) = 4usize.checked_add(len).and_then(|end| raw.get(4..end))
             && tag.ends_with(b"-cert-v01@openssh.com")
         {
             return CertEncoding::OpensshCert;
@@ -127,7 +141,11 @@ fn detect_cert_encoding(raw: &[u8]) -> CertEncoding {
     CertEncoding::Der
 }
 
-fn split_pem_cert_blocks(text: &str) -> Result<Vec<Vec<u8>>, CliError> {
+/// Split concatenated `-----BEGIN CERTIFICATE-----` PEM blocks into individual block byte slices.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if any `BEGIN CERTIFICATE` block lacks a matching `END`.
+pub fn split_pem_cert_blocks(text: &str) -> Result<Vec<Vec<u8>>, CliError> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
     let mut out = Vec::new();
@@ -144,13 +162,23 @@ fn split_pem_cert_blocks(text: &str) -> Result<Vec<Vec<u8>>, CliError> {
     Ok(out)
 }
 
-fn decode_openssh_cert_bytes(raw: &[u8]) -> Result<Vec<u8>, CliError> {
+/// Decode an OpenSSH certificate from either text `<alg>-cert-v01@openssh.com <b64>` format
+/// or raw SSH wire bytes.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if an OpenSSH text certificate is truncated or has invalid base64.
+pub fn decode_openssh_cert_bytes(raw: &[u8]) -> Result<Vec<u8>, CliError> {
     let trimmed = raw.trim_ascii();
     if let Ok(text) = std::str::from_utf8(trimmed) {
         let mut parts = text.split_whitespace();
-        if let (Some(key_type), Some(b64_part)) = (parts.next(), parts.next())
+        if let Some(key_type) = parts.next()
             && key_type.ends_with("-cert-v01@openssh.com")
         {
+            let b64_part = parts.next().ok_or_else(|| {
+                CliError::InvalidArgs(
+                    "truncated OpenSSH certificate: missing base64 payload".to_owned(),
+                )
+            })?;
             return B64.decode(b64_part).map_err(|_| {
                 CliError::InvalidArgs("invalid base64 in OpenSSH certificate".to_owned())
             });
@@ -160,6 +188,9 @@ fn decode_openssh_cert_bytes(raw: &[u8]) -> Result<Vec<u8>, CliError> {
 }
 
 /// Load a key file (and optional public key file) into a [`KeyPayloadDto`].
+///
+/// # Errors
+/// Returns [`CliError`] if the file is missing/oversized/symlinked or fails key parsing.
 pub fn load_key_payload(
     file: &Path,
     public_file: Option<&Path>,
@@ -168,12 +199,11 @@ pub fn load_key_payload(
     algorithm: &str,
     comment_override: Option<&str>,
 ) -> Result<KeyPayloadDto, CliError> {
-    let secret = read_secret_file(file)?;
-    if secret.is_empty() {
-        return Err(CliError::InvalidArgs("key file is empty".to_owned()));
-    }
-
     if usage != KeyUsage::Ssh {
+        let secret = read_secret_file(file)?;
+        if secret.is_empty() {
+            return Err(CliError::InvalidArgs("key file is empty".to_owned()));
+        }
         return Ok(KeyPayloadDto {
             key_usage: usage,
             visibility,
@@ -203,6 +233,10 @@ pub fn load_key_payload(
             })
         }
         KeyVisibility::Private => {
+            let secret = read_secret_file(file)?;
+            if secret.is_empty() {
+                return Err(CliError::InvalidArgs("key file is empty".to_owned()));
+            }
             load_ssh_private_payload(&secret, public_file, alg, comment_override)
         }
     }
@@ -300,13 +334,7 @@ fn load_ssh_private_payload(
 }
 
 fn read_secret_file(path: &Path) -> Result<SecretBytes, CliError> {
-    let raw = Zeroizing::new(std::fs::read(path).map_err(|e| {
-        CliError::Io(format!(
-            "failed reading key file {}: {}",
-            path.display(),
-            e.kind()
-        ))
-    })?);
+    let raw = read_bounded_regular_file(path, MAX_KEY_FILE_BYTES, "key file")?;
     Ok(SecretBytes::from_zeroizing(raw))
 }
 
@@ -342,13 +370,18 @@ fn ed25519_pub_blob_from_seed(seed: &KeyBytes) -> Vec<u8> {
 }
 
 fn load_openssh_public_blob(path: &Path) -> Result<(Vec<u8>, String), CliError> {
-    let raw = std::fs::read(path).map_err(|e| {
-        CliError::Io(format!(
-            "failed reading public key file {}: {}",
-            path.display(),
-            e.kind()
-        ))
-    })?;
+    let raw = read_bounded_regular_file(path, MAX_KEY_FILE_BYTES, "public key file")?;
+    if raw.is_empty() {
+        return Err(CliError::InvalidArgs("public key file is empty".to_owned()));
+    }
+    parse_openssh_public_blob(&raw)
+}
+
+/// Parse an OpenSSH public key line (`<key_type> <base64> [comment]`) or raw wire blob.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if an OpenSSH text public key has invalid base64.
+pub fn parse_openssh_public_blob(raw: &[u8]) -> Result<(Vec<u8>, String), CliError> {
     let trimmed = raw.trim_ascii();
     if let Ok(text) = std::str::from_utf8(trimmed) {
         let mut parts = text.splitn(3, char::is_whitespace);
@@ -362,7 +395,7 @@ fn load_openssh_public_blob(path: &Path) -> Result<(Vec<u8>, String), CliError> 
             return Ok((blob, comment));
         }
     }
-    Ok((raw, String::new()))
+    Ok((raw.to_vec(), String::new()))
 }
 
 struct WireReader<'a> {
@@ -405,19 +438,28 @@ impl<'a> WireReader<'a> {
     }
 }
 
-fn parse_openssh_private_key(
+/// Parse an unencrypted `OPENSSH PRIVATE KEY` PEM into `(alg, pub_blob, comment, private_dto)`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if the PEM is oversized, encrypted, malformed, or unsupported.
+pub fn parse_openssh_private_key(
     pem_bytes: &[u8],
 ) -> Result<(SshKeyAlgDto, Vec<u8>, String, SshPrivateKeyDto), CliError> {
-    let (label, der) = pem_rfc7468::decode_vec(pem_bytes)
+    if pem_bytes.len() > MAX_KEY_FILE_BYTES {
+        return Err(CliError::InvalidArgs(
+            "OPENSSH PRIVATE KEY PEM exceeds 1 MiB limit".to_owned(),
+        ));
+    }
+    let mut der_buf = Zeroizing::new(vec![0u8; pem_bytes.len()]);
+    let (label, der) = pem_rfc7468::decode(pem_bytes, &mut der_buf)
         .map_err(|_| CliError::InvalidArgs("invalid OPENSSH PRIVATE KEY PEM".to_owned()))?;
-    let der = Zeroizing::new(der);
     if label != "OPENSSH PRIVATE KEY" {
         return Err(CliError::InvalidArgs(
             "expected OPENSSH PRIVATE KEY PEM block".to_owned(),
         ));
     }
 
-    let mut r = WireReader::new(&der);
+    let mut r = WireReader::new(der);
     let magic = r.take(15)?;
     if magic != b"openssh-key-v1\0" {
         return Err(CliError::InvalidArgs(
@@ -532,4 +574,23 @@ fn strip_leading_zero_bytes(mut bytes: &[u8]) -> &[u8] {
         bytes = rest;
     }
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_openssh_cert_bytes, detect_cert_encoding};
+    use vaelsguard_core::CertEncoding;
+
+    #[test]
+    fn truncated_openssh_text_cert_is_rejected() {
+        assert!(decode_openssh_cert_bytes(b"ssh-ed25519-cert-v01@openssh.com").is_err());
+        assert!(decode_openssh_cert_bytes(b"ssh-ed25519-cert-v01@openssh.com   ").is_err());
+    }
+
+    #[test]
+    fn detect_cert_encoding_handles_huge_length_prefix_without_overflow() {
+        let mut buf = vec![0xFF, 0xFF, 0xFF, 0xFF];
+        buf.extend_from_slice(b"ssh-ed25519-cert-v01@openssh.com");
+        assert_eq!(detect_cert_encoding(&buf), CertEncoding::Der);
+    }
 }

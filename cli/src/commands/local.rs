@@ -4,13 +4,14 @@ use std::path::PathBuf;
 
 use clap::ArgMatches;
 use serde::Serialize;
+use vaelsguard::error::CliError;
+use vaelsguard::fs_safe::ensure_existing_local_db_file;
 use vaelsguard_client::{ClientError, LocalVaultClient, generate_litestream_config};
 use vaelsguard_core::{Id, StoreKind, VaultStore as _, format_rfc3339_micros};
 use vaelsguard_seal::{FactorManifest, LocalPasswordParams, OpenLimits};
 use vaelsguard_store_sqlite::{OpenOptions, open_with_options};
 
 use crate::commands::{SlotOverride, open_local, resolve_local_db_path};
-use crate::error::CliError;
 use crate::factors::{
     UnlockPasswordOverride, collect_new_slot_factors, collect_unlock_factors,
     has_any_unlock_factor_flags,
@@ -132,6 +133,7 @@ async fn handle_list_slots(
     json: bool,
 ) -> Result<(), CliError> {
     let db_path = resolve_local_db_path(root, args)?;
+    ensure_existing_local_db_file(&db_path)?;
     let litestream = root.get_flag("litestream");
     let slots = if has_any_unlock_factor_flags(root) {
         let client = open_local(
@@ -181,6 +183,11 @@ async fn handle_revoke_slot(
     let slot_ids: Vec<&String> = root
         .get_many::<String>("slot-id")
         .map_or_default(Iterator::collect);
+    if slot_ids.len() > 2 || (args.contains_id("unlock-slot-id") && slot_ids.len() > 1) {
+        return Err(CliError::InvalidArgs(
+            "too many --slot-id flags for local revoke-slot".to_owned(),
+        ));
+    }
     let unlock_override = if let Some(u) = args.get_one::<String>("unlock-slot-id") {
         Some(
             Id::parse_str(u)

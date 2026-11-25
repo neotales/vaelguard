@@ -10,11 +10,12 @@ use std::path::PathBuf;
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
+use vaelsguard::error::CliError;
+use vaelsguard::fs_safe::ensure_existing_local_db_file;
 use vaelsguard_client::{ClientError, LocalVaultClient, RemoteClient};
 use vaelsguard_core::api::{ItemDetailDto, VaultDto};
 use vaelsguard_core::{Id, Vault, VaultItemKind, VaultPath, VaultStore as _};
 
-use crate::error::CliError;
 use crate::factors::{UnlockPasswordOverride, collect_unlock_factors, resolve_api_key};
 
 /// How [`open_local`] selects the unlock slot ID.
@@ -97,6 +98,7 @@ pub async fn open_local(
                 )
             })?,
     };
+    ensure_existing_local_db_file(&db_path)?;
     let slot_id = match slot_override {
         SlotOverride::Explicit(s) => s,
         SlotOverride::FromGlobal => parse_first_slot_id(root)?,
@@ -108,10 +110,16 @@ pub async fn open_local(
 }
 
 fn parse_first_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
-    let Some(mut vals) = root.get_many::<String>("slot-id") else {
+    let Some(vals) = root.get_many::<String>("slot-id") else {
         return Ok(None);
     };
-    let Some(first) = vals.next() else {
+    let list: Vec<&String> = vals.collect();
+    if list.len() > 1 {
+        return Err(CliError::InvalidArgs(
+            "at most one --slot-id unlock override is allowed".to_owned(),
+        ));
+    }
+    let Some(first) = list.first() else {
         return Ok(None);
     };
     let id = Id::parse_str(first)
