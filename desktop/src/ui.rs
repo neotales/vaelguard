@@ -1,0 +1,2700 @@
+//! Native Rune UI hierarchy for `vaelsguard-desktop`.
+//!
+//! Renders a 3-pane desktop layout (sidebar, searchable entry list, inspector/action pane)
+//! under a unified top header bar using [`rune`] and [`rune_kit`]. All secret inputs use
+//! [`TextInput::secure`] and [`TextEdit::secure`], clipboard writes use [`Tx::copy_secret`]
+//! with [`SecretCopy`], and `lock()` immediately zeroizes all decrypted state and inputs.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rune::{
+    AppSpec, Cx, El, Key, KeyEvent, ScrollSpec, SecretCopy, SecretState, TextEdit, TextStyle, Tx,
+    col, el, row, text,
+};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, Divider, Field, Kit,
+    SegmentedControl, Select, SelectAppearance, TextInput, glyphs, root,
+};
+use vaelsguard_core::api::{
+    Base64Bytes, CertMetaInputDto, CreateItemRequestDto, ItemPayloadDto, KeyFormatDto,
+    KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretPayloadDto, UpdateItemRequestDto,
+    WireSecretBytes, WireSecretText,
+};
+use vaelsguard_core::{
+    CertEncoding, Id, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, VaultItemKind,
+    VaultKind,
+};
+use vaelsguard_seal::LocalPasswordParams;
+
+use crate::backend::{BackendMode, DesktopBackend, ExpiryState, classify_expiry};
+use crate::theme::{ThemePreset, ThemeState};
+
+const DEFAULT_SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
+
+/// Active view shown in the right-hand detail/action pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RightPaneView {
+    /// Selected entry metadata + masked secret viewer.
+    #[default]
+    Detail,
+    /// Local 1-file SQLite init/unlock & recovery slot manager.
+    LocalUnlock,
+    /// Create a new vault.
+    NewVault,
+    /// Create a new typed entry.
+    NewEntry,
+    /// Append a new encrypted version to the selected entry.
+    NewVersion,
+    /// Local `VACUUM INTO` backup, Litestream YAML, and Cloud Sync panel.
+    BackupAndSync,
+    /// Remote server connection, Seal/Unseal, API keys, Roles/Members, and Audit panel.
+    RemoteAdmin,
+    /// Custom OKLCH/JSON theme editor and loader.
+    CustomTheme,
+}
+
+/// Complete Rune application state for `vaelsguard-desktop`.
+pub struct DesktopApp {
+    /// Dedicated Tokio runtime for executing async `DesktopBackend` operations.
+    tokio_rt: Arc<tokio::runtime::Runtime>,
+    /// Unified backend controller (Local SQLite + Remote HTTP + Sync).
+    pub backend: DesktopBackend,
+    /// OKLCH / JSON theme manager.
+    pub theme: ThemeState,
+    /// Active right-hand pane.
+    pub pane: RightPaneView,
+    /// Status banner `(is_error, message)` (never contains secrets).
+    pub status_banner: Option<(bool, String)>,
+    /// Active timed clipboard copy handle.
+    pub active_copy: Option<SecretCopy>,
+    /// Whether the header theme dropdown is open.
+    pub theme_select_open: bool,
+    /// Whether the new-entry kind dropdown is open.
+    pub entry_kind_select_open: bool,
+    /// Whether the sync target remote vault dropdown is open.
+    pub sync_remote_select_open: bool,
+
+    // Search & filter inputs
+    pub search_edit: TextEdit,
+
+    // Local unlock / init inputs
+    pub local_db_path_edit: TextEdit,
+    pub local_slot_label_edit: TextEdit,
+    pub local_passphrase_edit: TextEdit,
+    pub local_keyfile_path_edit: TextEdit,
+    pub local_recovery_hex_edit: TextEdit,
+    pub local_litestream_managed: bool,
+
+    // New vault inputs
+    pub vault_slug_edit: TextEdit,
+    pub vault_name_edit: TextEdit,
+    pub vault_desc_edit: TextEdit,
+    pub vault_kind_index: usize,
+
+    // Entry create / new version inputs
+    pub entry_kind: VaultItemKind,
+    pub entry_path_edit: TextEdit,
+    pub entry_title_edit: TextEdit,
+    pub entry_expires_edit: TextEdit,
+    pub entry_secret_edit: TextEdit,
+    pub entry_username_edit: TextEdit,
+    pub entry_url_edit: TextEdit,
+    pub cert_subject_edit: TextEdit,
+    pub cert_issuer_edit: TextEdit,
+    pub cert_serial_edit: TextEdit,
+    pub cert_not_before_edit: TextEdit,
+    pub cert_not_after_edit: TextEdit,
+    pub key_algorithm_edit: TextEdit,
+
+    // Backup / Litestream / Sync inputs
+    pub backup_dest_edit: TextEdit,
+    pub litestream_url_edit: TextEdit,
+    pub selected_sync_remote_vault_id: Option<Id>,
+
+    // Remote connect / unseal / API key inputs
+    pub remote_url_edit: TextEdit,
+    pub remote_email_edit: TextEdit,
+    pub remote_auth_secret_edit: TextEdit,
+    pub remote_auth_use_api_key: bool,
+    pub remote_unseal_secret_edit: TextEdit,
+    pub remote_unseal_is_hex: bool,
+    pub api_key_name_edit: TextEdit,
+
+    // Custom JSON theme editor
+    pub custom_theme_json_edit: TextEdit,
+    pub custom_theme_dark: bool,
+}
+
+impl fmt::Debug for DesktopApp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopApp")
+            .field("backend", &self.backend)
+            .field("theme", &self.theme.active_label())
+            .field("pane", &self.pane)
+            .field("local_passphrase_edit", &"[redacted]")
+            .field("local_recovery_hex_edit", &"[redacted]")
+            .field("entry_secret_edit", &"[redacted]")
+            .field("entry_username_edit", &"[redacted]")
+            .field("remote_auth_secret_edit", &"[redacted]")
+            .field("remote_unseal_secret_edit", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DesktopApp {
+    fn drop(&mut self) {
+        self.backend.lock();
+        self.clear_secret_inputs();
+        if let Some(copy) = self.active_copy.take() {
+            copy.clear_now();
+        }
+    }
+}
+
+impl Default for DesktopApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DesktopApp {
+    /// Construct a fresh, locked [`DesktopApp`] ready for startup.
+    #[must_use]
+    pub fn new() -> Self {
+        let tokio_rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio multi-thread runtime must initialize"),
+        );
+        Self::with_runtime(tokio_rt, DesktopBackend::new())
+    }
+
+    /// Construct a [`DesktopApp`] from an existing [`DesktopBackend`] and Tokio runtime.
+    #[must_use]
+    pub fn with_runtime(tokio_rt: Arc<tokio::runtime::Runtime>, backend: DesktopBackend) -> Self {
+        let pane = if backend.is_active_ready() {
+            RightPaneView::Detail
+        } else {
+            RightPaneView::LocalUnlock
+        };
+        Self {
+            tokio_rt,
+            backend,
+            theme: ThemeState::default(),
+            pane,
+            status_banner: None,
+            active_copy: None,
+            theme_select_open: false,
+            entry_kind_select_open: false,
+            sync_remote_select_open: false,
+            search_edit: TextEdit::new(""),
+            local_db_path_edit: TextEdit::new("vaelsguard-local.sqlite"),
+            local_slot_label_edit: TextEdit::new("primary-passphrase"),
+            local_passphrase_edit: TextEdit::new("").secure(),
+            local_keyfile_path_edit: TextEdit::new(""),
+            local_recovery_hex_edit: TextEdit::new("").secure(),
+            local_litestream_managed: false,
+            vault_slug_edit: TextEdit::new("personal"),
+            vault_name_edit: TextEdit::new("Personal"),
+            vault_desc_edit: TextEdit::new(""),
+            vault_kind_index: 0,
+            entry_kind: VaultItemKind::Secret,
+            entry_path_edit: TextEdit::new("app/api-token"),
+            entry_title_edit: TextEdit::new("API Token"),
+            entry_expires_edit: TextEdit::new(""),
+            entry_secret_edit: TextEdit::new("").secure(),
+            entry_username_edit: TextEdit::new(""),
+            entry_url_edit: TextEdit::new(""),
+            cert_subject_edit: TextEdit::new("CN=service.internal"),
+            cert_issuer_edit: TextEdit::new("CN=vaelsguard-ca"),
+            cert_serial_edit: TextEdit::new("01"),
+            cert_not_before_edit: TextEdit::new("2026-01-01T00:00:00.000000Z"),
+            cert_not_after_edit: TextEdit::new("2027-01-01T00:00:00.000000Z"),
+            key_algorithm_edit: TextEdit::new("aes-256-gcm"),
+            backup_dest_edit: TextEdit::new("vaelsguard-backup.sqlite"),
+            litestream_url_edit: TextEdit::new("s3://vaelsguard-backups/local-vault"),
+            selected_sync_remote_vault_id: None,
+            remote_url_edit: TextEdit::new("http://127.0.0.1:8787"),
+            remote_email_edit: TextEdit::new("owner@example.com"),
+            remote_auth_secret_edit: TextEdit::new("").secure(),
+            remote_auth_use_api_key: false,
+            remote_unseal_secret_edit: TextEdit::new("").secure(),
+            remote_unseal_is_hex: false,
+            api_key_name_edit: TextEdit::new("desktop-client"),
+            custom_theme_json_edit: TextEdit::new(crate::theme::preset_theme_json(
+                ThemePreset::Dark,
+            )),
+            custom_theme_dark: true,
+        }
+    }
+
+    /// Zeroize all sensitive [`TextEdit`] input buffers in place.
+    pub fn clear_secret_inputs(&mut self) {
+        self.local_passphrase_edit.replace_text("");
+        self.local_recovery_hex_edit.replace_text("");
+        self.entry_secret_edit.replace_text("");
+        self.entry_username_edit.replace_text("");
+        self.remote_auth_secret_edit.replace_text("");
+        self.remote_unseal_secret_edit.replace_text("");
+    }
+
+    /// Alias for [`Self::lock_all`]: lock vault, wipe secret inputs, and clear secret clipboard.
+    pub fn on_lock(&mut self, tx: &mut Tx) {
+        self.lock_all(tx);
+    }
+
+    /// Lock local/decrypted state, wipe secret inputs, and clear any active secret clipboard copy.
+    pub fn lock_all(&mut self, tx: &mut Tx) {
+        self.backend.lock();
+        self.clear_secret_inputs();
+        if let Some(copy) = self.active_copy.take() {
+            copy.clear_now();
+        }
+        tx.clear_secret_clipboard();
+        self.pane = if self.backend.mode() == BackendMode::Local {
+            RightPaneView::LocalUnlock
+        } else {
+            RightPaneView::RemoteAdmin
+        };
+        self.status_banner = Some((
+            false,
+            "Vault locked and decrypted buffers wiped.".to_owned(),
+        ));
+    }
+
+    fn set_error(&mut self, err: impl std::fmt::Display) {
+        self.status_banner = Some((true, err.to_string()));
+    }
+
+    fn set_info(&mut self, msg: impl Into<String>) {
+        self.status_banner = Some((false, msg.into()));
+    }
+
+    /// Switch right-hand pane while wiping revealed secrets, issued API keys, and secret inputs.
+    pub fn switch_pane(&mut self, pane: RightPaneView) {
+        self.backend.hide_revealed();
+        self.backend.clear_created_api_key();
+        self.clear_secret_inputs();
+        self.pane = pane;
+    }
+
+    fn switch_mode(&mut self, mode: BackendMode) {
+        self.backend.clear_created_api_key();
+        self.clear_secret_inputs();
+        self.backend.set_mode(mode);
+        self.pane = match mode {
+            BackendMode::Local => {
+                if self.backend.is_local_unlocked() {
+                    let rt = Arc::clone(&self.tokio_rt);
+                    if let Err(e) = rt.block_on(self.backend.refresh_active()) {
+                        self.set_error(e);
+                    }
+                    RightPaneView::Detail
+                } else {
+                    RightPaneView::LocalUnlock
+                }
+            }
+            BackendMode::Remote => {
+                if self.backend.is_remote_connected() {
+                    let rt = Arc::clone(&self.tokio_rt);
+                    if let Err(e) = rt.block_on(self.backend.refresh_active()) {
+                        self.set_error(e);
+                    }
+                    RightPaneView::Detail
+                } else {
+                    RightPaneView::RemoteAdmin
+                }
+            }
+        };
+    }
+
+    fn refresh_items_from_search(&mut self) {
+        self.backend.hide_revealed();
+        self.backend.clear_created_api_key();
+        self.clear_secret_inputs();
+        self.backend.set_search_query(self.search_edit.text.clone());
+        let rt = Arc::clone(&self.tokio_rt);
+        if let Err(e) = rt.block_on(self.backend.refresh_items()) {
+            self.set_error(e);
+        }
+    }
+
+    fn select_kind_filter(&mut self, kind: Option<VaultItemKind>) {
+        self.backend.hide_revealed();
+        self.backend.clear_created_api_key();
+        self.clear_secret_inputs();
+        self.backend.set_kind_filter(kind);
+        let rt = Arc::clone(&self.tokio_rt);
+        if self.backend.is_active_ready()
+            && let Err(e) = rt.block_on(self.backend.refresh_items())
+        {
+            self.set_error(e);
+        }
+    }
+
+    fn select_vault(&mut self, vault_id: Id) {
+        self.backend.clear_created_api_key();
+        self.clear_secret_inputs();
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.select_vault(vault_id)) {
+            Ok(()) => self.pane = RightPaneView::Detail,
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn select_item(&mut self, vault_id: Id, item_id: Id) {
+        self.backend.clear_created_api_key();
+        self.clear_secret_inputs();
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.select_item(vault_id, item_id)) {
+            Ok(_) => self.pane = RightPaneView::Detail,
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn toggle_reveal(&mut self) {
+        if self.backend.revealed().is_some() {
+            self.backend.hide_revealed();
+            self.set_info("Secret hidden and wiped from memory.");
+            return;
+        }
+        let Some(detail) = self.backend.selected_detail() else {
+            return;
+        };
+        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.reveal_item(vault_id, item_id, None)) {
+            Ok(_) => self.set_info("Secret decrypted into zeroizing buffer."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn copy_revealed_secret(&mut self, tx: &mut Tx) {
+        let secret = if let Some(revealed) = self.backend.revealed() {
+            revealed.primary_secret_text()
+        } else {
+            let Some(detail) = self.backend.selected_detail() else {
+                return;
+            };
+            let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+            let rt = Arc::clone(&self.tokio_rt);
+            match rt.block_on(self.backend.reveal_item(vault_id, item_id, None)) {
+                Ok(r) => {
+                    let s = r.primary_secret_text();
+                    self.backend.hide_revealed();
+                    s
+                }
+                Err(e) => {
+                    self.set_error(e);
+                    return;
+                }
+            }
+        };
+        if let Some(sec) = secret {
+            let copy = tx.copy_secret(sec.as_str(), DEFAULT_SECRET_CLIPBOARD_TTL);
+            self.active_copy = Some(copy);
+            self.set_info("Secret copied to clipboard (auto-clears in 30s).");
+        } else {
+            self.set_info("No copyable secret text in this entry.");
+        }
+    }
+
+    fn init_or_unlock_local(&mut self, create_new: bool) {
+        let db_path = PathBuf::from(self.local_db_path_edit.text.trim());
+        if db_path.as_os_str().is_empty() {
+            self.set_error("SQLite database path is required.");
+            return;
+        }
+        let slot_label = self.local_slot_label_edit.text.trim().to_owned();
+        let passphrase = (!self.local_passphrase_edit.text.is_empty())
+            .then(|| SecretBytes::from_slice(self.local_passphrase_edit.text.as_bytes()));
+        let keyfile_trimmed = self.local_keyfile_path_edit.text.trim().to_owned();
+        let keyfile_path = (!keyfile_trimmed.is_empty()).then(|| PathBuf::from(&keyfile_trimmed));
+        let recovery_key = parse_hex_32(self.local_recovery_hex_edit.text.trim());
+        if !self.local_recovery_hex_edit.text.trim().is_empty() && recovery_key.is_none() {
+            self.set_error("Recovery key must be 64 hex characters (32 bytes).");
+            return;
+        }
+        let litestream = self.local_litestream_managed;
+        self.clear_secret_inputs();
+
+        let rt = Arc::clone(&self.tokio_rt);
+        let res = rt.block_on(async {
+            if create_new {
+                self.backend
+                    .init_local(
+                        &db_path,
+                        &slot_label,
+                        passphrase.as_ref(),
+                        keyfile_path.as_deref(),
+                        None,
+                        recovery_key.as_ref(),
+                        LocalPasswordParams::default(),
+                        litestream,
+                    )
+                    .await
+            } else {
+                self.backend
+                    .unlock_local(
+                        &db_path,
+                        None,
+                        passphrase.as_ref(),
+                        keyfile_path.as_deref(),
+                        None,
+                        recovery_key.as_ref(),
+                        litestream,
+                    )
+                    .await
+            }
+        });
+        match res {
+            Ok(()) => {
+                self.pane = RightPaneView::Detail;
+                self.set_info(if create_new {
+                    "Local SQLite vault initialized and unlocked."
+                } else {
+                    "Local SQLite vault unlocked."
+                });
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn add_recovery_slot(&mut self) {
+        let label = self.local_slot_label_edit.text.trim().to_owned();
+        let Some(recovery_key) = parse_hex_32(self.local_recovery_hex_edit.text.trim()) else {
+            self.set_error("Recovery key must be 64 hex characters (32 bytes).");
+            return;
+        };
+        self.local_recovery_hex_edit.replace_text("");
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.add_recovery_slot(
+            if label.is_empty() {
+                "recovery-key"
+            } else {
+                &label
+            },
+            &recovery_key,
+            LocalPasswordParams::default(),
+        )) {
+            Ok(_) => self.set_info("Recovery unlock slot added."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn submit_new_vault(&mut self) {
+        let slug = self.vault_slug_edit.text.trim().to_owned();
+        let name = self.vault_name_edit.text.trim().to_owned();
+        let desc_raw = self.vault_desc_edit.text.trim().to_owned();
+        let desc = (!desc_raw.is_empty()).then_some(desc_raw);
+        let kind = match self.vault_kind_index {
+            1 => VaultKind::Shared,
+            2 => VaultKind::Service,
+            _ => VaultKind::Personal,
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(
+            self.backend
+                .create_vault(&slug, &name, desc.as_deref(), kind),
+        ) {
+            Ok(v) => {
+                self.pane = RightPaneView::Detail;
+                self.set_info(format!("Vault '{}' ready.", v.name));
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn build_entry_payload(
+        &mut self,
+    ) -> Result<(ItemPayloadDto, Option<CertMetaInputDto>), String> {
+        let secret_bytes = SecretBytes::from_slice(self.entry_secret_edit.text.as_bytes());
+        let secret_text = SecretText::new(self.entry_secret_edit.text.as_str());
+        self.entry_secret_edit.replace_text("");
+
+        match self.entry_kind {
+            VaultItemKind::Secret => Ok((
+                ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(secret_bytes),
+                }),
+                None,
+            )),
+            VaultItemKind::Login => Ok((
+                ItemPayloadDto::Login(LoginPayloadDto {
+                    username: WireSecretText::new(SecretText::new(
+                        self.entry_username_edit.text.trim(),
+                    )),
+                    password: WireSecretText::new(secret_text),
+                    totp: None,
+                    urls: if self.entry_url_edit.text.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![WireSecretText::new(SecretText::new(
+                            self.entry_url_edit.text.trim(),
+                        ))]
+                    },
+                    recovery_codes: Vec::new(),
+                    custom_fields: Vec::new(),
+                    notes: WireSecretText::new(SecretText::new("")),
+                }),
+                None,
+            )),
+            VaultItemKind::Certificate => {
+                if secret_bytes.is_empty() {
+                    return Err("Certificate PEM, DER, or OpenSSH material is required.".to_owned());
+                }
+                let raw_utf8 = std::str::from_utf8(secret_bytes.expose()).ok();
+                let encoding =
+                    if raw_utf8.is_some_and(|s| s.contains("-----BEGIN CERTIFICATE-----")) {
+                        CertEncoding::Pem
+                    } else if raw_utf8.is_some_and(|s| s.contains("cert-v01@openssh.com")) {
+                        CertEncoding::OpensshCert
+                    } else {
+                        CertEncoding::Der
+                    };
+                let leaf_bytes = secret_bytes.expose().to_vec();
+                let cert_meta = CertMetaInputDto {
+                    encoding: Some(encoding),
+                    fingerprint: None,
+                    subject: self.cert_subject_edit.text.trim().to_owned(),
+                    issuer: self.cert_issuer_edit.text.trim().to_owned(),
+                    serial: self.cert_serial_edit.text.trim().to_owned(),
+                    not_before: self.cert_not_before_edit.text.trim().to_owned(),
+                    not_after: self.cert_not_after_edit.text.trim().to_owned(),
+                };
+                Ok((
+                    ItemPayloadDto::Certificate(vaelsguard_core::api::CertificatePayloadDto {
+                        encoding,
+                        leaf: Base64Bytes(leaf_bytes),
+                        chain: Vec::new(),
+                    }),
+                    Some(cert_meta),
+                ))
+            }
+            VaultItemKind::Key => Ok((
+                ItemPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Symmetric,
+                    visibility: KeyVisibility::Private,
+                    algorithm: if self.key_algorithm_edit.text.trim().is_empty() {
+                        "aes-256-gcm".to_owned()
+                    } else {
+                        self.key_algorithm_edit.text.trim().to_owned()
+                    },
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(secret_bytes),
+                    },
+                }),
+                None,
+            )),
+            VaultItemKind::Note => Ok((
+                ItemPayloadDto::Note(NotePayloadDto {
+                    body: WireSecretText::new(secret_text),
+                    tags: Vec::new(),
+                    custom_fields: Vec::new(),
+                }),
+                None,
+            )),
+        }
+    }
+
+    fn submit_entry(&mut self, is_new_version: bool) {
+        let Some(vault_id) = self.backend.selected_vault_id() else {
+            self.set_error("Select or create a vault first.");
+            return;
+        };
+        let path = self.entry_path_edit.text.trim().to_owned();
+        let title_raw = self.entry_title_edit.text.trim().to_owned();
+        let title = (!title_raw.is_empty()).then_some(title_raw);
+        let exp_raw = self.entry_expires_edit.text.trim().to_owned();
+        let expires_at = (!exp_raw.is_empty()).then_some(exp_raw);
+        let (payload, cert_meta) = match self.build_entry_payload() {
+            Ok(p) => p,
+            Err(e) => {
+                self.set_error(e);
+                return;
+            }
+        };
+
+        let rt = Arc::clone(&self.tokio_rt);
+        if is_new_version {
+            let Some(detail) = self.backend.selected_detail() else {
+                self.set_error("No entry selected.");
+                return;
+            };
+            let item_id = detail.item.id;
+            let row_version = detail.item.row_version;
+            let req = UpdateItemRequestDto {
+                expected_row_version: row_version,
+                version_id: None,
+                path,
+                folder_id: None,
+                title,
+                tags: Vec::new(),
+                summary: None,
+                payload: Some(payload),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta,
+                login_index: Vec::new(),
+            };
+            match rt.block_on(self.backend.update_item(vault_id, item_id, req)) {
+                Ok(s) => {
+                    self.pane = RightPaneView::Detail;
+                    self.set_info(format!("Saved version v{}.", s.current_version_num));
+                }
+                Err(e) => self.set_error(e),
+            }
+        } else {
+            let req = CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: self.entry_kind,
+                path,
+                folder_id: None,
+                title,
+                tags: Vec::new(),
+                summary: None,
+                disabled: false,
+                expires_at,
+                payload: Some(payload),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta,
+                login_index: Vec::new(),
+            };
+            match rt.block_on(self.backend.create_item(vault_id, req)) {
+                Ok(s) => {
+                    self.pane = RightPaneView::Detail;
+                    self.set_info(format!("Created entry '{}'.", s.path));
+                }
+                Err(e) => self.set_error(e),
+            }
+        }
+    }
+
+    fn revoke_selected_key(&mut self) {
+        let Some(detail) = self.backend.selected_detail() else {
+            return;
+        };
+        let Some(km) = detail.key_meta.as_ref() else {
+            return;
+        };
+        let (vault_id, item_id, key_rv) = (detail.item.vault_id, detail.item.id, km.row_version);
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.revoke_key(vault_id, item_id, key_rv)) {
+            Ok(()) => self.set_info("Key revoked."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn trash_selected_entry(&mut self) {
+        let Some(detail) = self.backend.selected_detail() else {
+            return;
+        };
+        let (vault_id, item_id, rv) = (
+            detail.item.vault_id,
+            detail.item.id,
+            detail.item.row_version,
+        );
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.trash_item(vault_id, item_id, rv)) {
+            Ok(()) => self.set_info("Entry moved to trash."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn run_backup(&mut self) {
+        let dest = PathBuf::from(self.backup_dest_edit.text.trim());
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.backup_to(&dest)) {
+            Ok(()) => self.set_info(format!("VACUUM INTO backup written to {}", dest.display())),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn run_litestream_gen(&mut self) {
+        let url = self.litestream_url_edit.text.trim().to_owned();
+        match self.backend.generate_litestream_config(&url) {
+            Ok(_) => self.set_info("Litestream YAML configuration generated."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn run_cloud_sync(&mut self) {
+        let Some(local_id) = self.backend.selected_vault_id() else {
+            self.set_error("Select a local vault first.");
+            return;
+        };
+        let Some(remote_id) = self
+            .selected_sync_remote_vault_id
+            .or_else(|| self.backend.remote_vaults().first().map(|v| v.id))
+        else {
+            self.set_error("Connect to a remote server and select a target remote vault.");
+            return;
+        };
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.sync_vault_with_remote(local_id, remote_id)) {
+            Ok(report) => self.set_info(format!(
+                "Sync complete: pulled {}, pushed {}, conflicts {}.",
+                report.pulled,
+                report.pushed,
+                report.conflicts.len()
+            )),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn connect_remote(&mut self) {
+        let url = self.remote_url_edit.text.trim().to_owned();
+        let email = self.remote_email_edit.text.trim().to_owned();
+        let secret = SecretText::new(self.remote_auth_secret_edit.text.as_str());
+        let use_key = self.remote_auth_use_api_key;
+        self.remote_auth_secret_edit.replace_text("");
+
+        let rt = Arc::clone(&self.tokio_rt);
+        let res = rt.block_on(async {
+            if use_key {
+                self.backend.connect_remote_api_key(&url, secret).await
+            } else {
+                self.backend
+                    .connect_remote_password(&url, &email, &secret)
+                    .await
+            }
+        });
+        match res {
+            Ok(()) => self.set_info("Connected to remote vaelsguard-server."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn unseal_remote(&mut self) {
+        let secret = SecretText::new(self.remote_unseal_secret_edit.text.as_str());
+        let is_hex = self.remote_unseal_is_hex;
+        self.remote_unseal_secret_edit.replace_text("");
+
+        let rt = Arc::clone(&self.tokio_rt);
+        let res = rt.block_on(async {
+            if is_hex {
+                self.backend.unseal_remote_hex(secret, None).await
+            } else {
+                self.backend.unseal_remote_passphrase(secret, None).await
+            }
+        });
+        match res {
+            Ok(status) => self.set_info(format!(
+                "Server status: {}",
+                if status.sealed { "Sealed" } else { "Unsealed" }
+            )),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn seal_remote(&mut self) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.seal_remote()) {
+            Ok(_) => self.set_info("Remote server sealed."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn create_api_key(&mut self) {
+        let name = self.api_key_name_edit.text.trim().to_owned();
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.create_remote_api_key(
+            &name,
+            vec!["vault:read".to_owned(), "vault:write".to_owned()],
+            None,
+        )) {
+            Ok(_) => self.set_info("API key created (copy it now; shown once)."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn revoke_api_key(&mut self, key_id: Id) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.revoke_remote_api_key(key_id)) {
+            Ok(()) => self.set_info("API key revoked."),
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn copy_created_api_key(&mut self, tx: &mut Tx) {
+        let Some(created) = self.backend.last_created_api_key() else {
+            return;
+        };
+        let copy = tx.copy_secret(created.secret_key.as_str(), DEFAULT_SECRET_CLIPBOARD_TTL);
+        self.active_copy = Some(copy);
+        self.set_info("New API key copied to clipboard (auto-clears in 30s).");
+    }
+
+    fn apply_custom_theme(&mut self) {
+        let raw = self.custom_theme_json_edit.text.clone();
+        match self.theme.apply_json(&raw, self.custom_theme_dark) {
+            Ok(()) => self.set_info(format!(
+                "Applied custom theme '{}'.",
+                self.theme.active_label()
+            )),
+            Err(e) => self.set_error(e),
+        }
+    }
+}
+
+fn parse_hex_32(raw: &str) -> Option<KeyBytes> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = KeyBytes::zeroed();
+    let (pairs, _) = trimmed.as_bytes().as_chunks::<2>();
+    for (dst, chunk) in key.expose_mut().iter_mut().zip(pairs.iter()) {
+        let pair = std::str::from_utf8(chunk).ok()?;
+        *dst = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(key)
+}
+
+/// Build the Rune [`AppSpec`] for `vaelsguard-desktop`.
+#[must_use]
+pub fn app_spec() -> AppSpec<DesktopApp> {
+    AppSpec {
+        min_size: Some((900.0, 620.0)),
+        on_key: Some(handle_global_key),
+        ..AppSpec::new("Vaelsguard", (1280.0, 820.0), DesktopApp::new, view)
+    }
+}
+
+fn heading_style() -> TextStyle {
+    TextStyle::new(16.0, 600.0).lh(22.0)
+}
+
+fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.ctrl && matches!(ev.key, Key::Text(ref c) if c.eq_ignore_ascii_case("l")) {
+        s.lock_all(tx);
+        return true;
+    }
+    false
+}
+
+/// Root Rune view builder for `vaelsguard-desktop`.
+pub fn view(s: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
+    let k = s.theme.kit();
+    let mut overlays = Vec::new();
+
+    let header = build_header(s, &k, &mut overlays);
+    let body = row()
+        .key("workspace-panes")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
+        .child(build_sidebar(s, &k))
+        .child(Divider::vertical().build(&k))
+        .child(build_entry_list(s, &k))
+        .child(Divider::vertical().build(&k))
+        .child(build_detail_pane(s, &k, &mut overlays));
+
+    let mut shell = col()
+        .key("desktop-shell")
+        .w_full()
+        .h_full()
+        .fill(k.c.page)
+        .child(header)
+        .child(Divider::horizontal().build(&k));
+
+    if let Some((is_err, msg)) = &s.status_banner {
+        let colors = if *is_err { &k.c.danger } else { &k.c.info };
+        shell = shell.child(
+            row()
+                .key("status-banner")
+                .role("status")
+                .label(msg.clone())
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .fill(colors.bg)
+                .border(1.0, colors.border)
+                .child(
+                    text(msg.clone())
+                        .font(k.ty.small_medium)
+                        .color(colors.fg)
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut DesktopApp| s.status_banner = None)
+                        .build(&k)
+                        .key("dismiss-banner-btn"),
+                ),
+        );
+    }
+
+    shell = shell.child(body);
+    root(shell, overlays)
+}
+
+fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let mode_idx = match s.backend.mode() {
+        BackendMode::Local => 0,
+        BackendMode::Remote => 1,
+    };
+
+    let (status_label, status_variant) = match s.backend.mode() {
+        BackendMode::Local => {
+            if s.backend.is_local_unlocked() {
+                ("Local Unlocked", BadgeVariant::Accent)
+            } else {
+                ("Local Locked", BadgeVariant::Neutral)
+            }
+        }
+        BackendMode::Remote => match s.backend.remote_status() {
+            Some(st) if st.sealed => ("Remote Sealed", BadgeVariant::Neutral),
+            Some(_) => ("Remote Unsealed", BadgeVariant::Accent),
+            None => ("Disconnected", BadgeVariant::Subtle),
+        },
+    };
+
+    let mode_switch = SegmentedControl::new(&["Local", "Remote"], Some(mode_idx))
+        .label("Backend mode")
+        .fit()
+        .as_tabs()
+        .on_pick(|s: &mut DesktopApp, idx, _| {
+            s.switch_mode(if idx == 0 {
+                BackendMode::Local
+            } else {
+                BackendMode::Remote
+            });
+        })
+        .build(k)
+        .key("mode-switcher");
+
+    let theme_select = Select::new("theme-selector", &ThemePreset::LABELS)
+        .label("Theme preset")
+        .current(Some(s.theme.active_label()))
+        .appearance(SelectAppearance::Field)
+        .width(164.0)
+        .open(s.theme_select_open)
+        .on_toggle(|s: &mut DesktopApp| s.theme_select_open = !s.theme_select_open)
+        .on_close(|s: &mut DesktopApp| s.theme_select_open = false)
+        .on_choose(|s: &mut DesktopApp, val: &str, _| {
+            if let Some(preset) = ThemePreset::from_label(val) {
+                s.theme.set_preset(preset);
+            }
+            s.theme_select_open = false;
+        })
+        .build(k, overlays);
+
+    let lock_btn = if s.backend.is_local_unlocked()
+        || s.backend.is_remote_connected()
+        || s.backend.revealed().is_some()
+    {
+        Button::new("Lock")
+            .icon(&glyphs::LOCK)
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Regular)
+            .shortcut("ctrl+l")
+            .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.lock_all(tx))
+            .build(k)
+            .key("lock-toggle-btn")
+    } else {
+        Button::new("Unlock")
+            .icon(&glyphs::LOCK)
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .on_press(|s: &mut DesktopApp| {
+                let target = match s.backend.mode() {
+                    BackendMode::Local => RightPaneView::LocalUnlock,
+                    BackendMode::Remote => RightPaneView::RemoteAdmin,
+                };
+                s.switch_pane(target);
+            })
+            .build(k)
+            .key("lock-toggle-btn")
+    };
+
+    row()
+        .key("header-bar")
+        .role("toolbar")
+        .label("Vaelsguard Toolbar")
+        .w_full()
+        .h(52.0)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .fill(c.bg_base)
+        .child(
+            text("vaelsguard")
+                .key("app-title")
+                .role("heading")
+                .level(1)
+                .font(heading_style())
+                .color(c.text_base),
+        )
+        .child(mode_switch)
+        .child(
+            Badge::new(status_label)
+                .variant(status_variant)
+                .build(k)
+                .key("status-badge"),
+        )
+        .child(el().grow(1.0).a11y_hidden())
+        .child(
+            Button::new("Backup & Sync")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::BackupAndSync))
+                .build(k)
+                .key("backup-sync-btn"),
+        )
+        .child(
+            Button::new("Remote")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::RemoteAdmin))
+                .build(k)
+                .key("remote-admin-btn"),
+        )
+        .child(theme_select)
+        .child(
+            Button::new("Custom JSON")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::CustomTheme))
+                .build(k)
+                .key("custom-theme-btn"),
+        )
+        .child(lock_btn)
+}
+
+fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let kind_items: [(&'static str, Option<VaultItemKind>, &'static str); 6] = [
+        ("kind-all", None, "All Entries"),
+        ("kind-secret", Some(VaultItemKind::Secret), "Secrets"),
+        (
+            "kind-certificate",
+            Some(VaultItemKind::Certificate),
+            "Certs",
+        ),
+        ("kind-key", Some(VaultItemKind::Key), "Keys"),
+        ("kind-login", Some(VaultItemKind::Login), "Logins"),
+        ("kind-note", Some(VaultItemKind::Note), "Notes"),
+    ];
+
+    let mut kind_col = col()
+        .key("kind-tabs")
+        .role("tablist")
+        .label("Resource kinds")
+        .w_full()
+        .gap(4.0);
+    for (key_id, kind_opt, title) in kind_items {
+        let active = s.backend.kind_filter() == kind_opt;
+        let fill = if active { c.layer_03 } else { c.bg_base };
+        let ink = if active { c.text_base } else { c.text_muted };
+        kind_col = kind_col.child(
+            row()
+                .key(key_id)
+                .role("tab")
+                .label(title)
+                .checked(active)
+                .focusable(true)
+                .w_full()
+                .h(28.0)
+                .px(10.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(fill)
+                .hover(c.hover)
+                .focus_ring(2.0, 1.0, c.border_focus)
+                .on_press(move |s: &mut DesktopApp| s.select_kind_filter(kind_opt))
+                .child(text(title).font(k.ty.ui_medium).color(ink).a11y_hidden()),
+        );
+    }
+
+    let mut vaults_col = col()
+        .key("vault-list")
+        .role("list")
+        .label("Vaults")
+        .w_full()
+        .gap(4.0);
+    if s.backend.vaults().is_empty() {
+        vaults_col = vaults_col.child(
+            text(if s.backend.is_active_ready() {
+                "No vaults yet"
+            } else {
+                "Unlock or connect to list vaults"
+            })
+            .font(k.ty.small)
+            .color(c.text_faint)
+            .px(8.0)
+            .py(6.0),
+        );
+    } else {
+        for v in s.backend.vaults() {
+            let vid = v.id;
+            let active = s.backend.selected_vault_id() == Some(vid);
+            let fill = if active { c.layer_03 } else { c.bg_base };
+            let ink = if active { c.text_base } else { c.text_muted };
+            vaults_col = vaults_col.child(
+                row()
+                    .key(format!("vault-{}", v.slug))
+                    .role("button")
+                    .label(v.name.clone())
+                    .checked(active)
+                    .focusable(true)
+                    .w_full()
+                    .h(30.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(fill)
+                    .hover(c.hover)
+                    .focus_ring(2.0, 1.0, c.border_focus)
+                    .on_press(move |s: &mut DesktopApp| s.select_vault(vid))
+                    .child(
+                        text(v.name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(ink)
+                            .grow(1.0)
+                            .truncate()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        Badge::new(v.slug.clone())
+                            .variant(BadgeVariant::Subtle)
+                            .build(k)
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .key("sidebar")
+        .role("navigation")
+        .label("Vault navigation")
+        .w(240.0)
+        .h_full()
+        .padding(12.0)
+        .gap(12.0)
+        .fill(c.bg_deep)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text("VAULTS")
+                        .font(k.ty.small_medium)
+                        .color(c.text_faint)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("+ New")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(!s.backend.is_active_ready())
+                        .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::NewVault))
+                        .build(k)
+                        .key("new-vault-btn"),
+                ),
+        )
+        .child(vaults_col)
+        .child(Divider::horizontal().build(k))
+        .child(
+            text("RESOURCE KINDS")
+                .font(k.ty.small_medium)
+                .color(c.text_faint),
+        )
+        .child(kind_col)
+        .child(el().grow(1.0).a11y_hidden())
+        .child(
+            Button::new("Local Auth & Slots")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::LocalUnlock))
+                .build(k)
+                .key("local-slots-btn"),
+        )
+}
+
+fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let search = TextInput::new(&s.search_edit)
+        .label("Search entries")
+        .placeholder("Filter by path or title…")
+        .leading_icon(&glyphs::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
+        .on_change(|s: &mut DesktopApp, _| s.refresh_items_from_search())
+        .build(k)
+        .key("search-box");
+
+    let mut list_col = col()
+        .key("entries-list")
+        .role("list")
+        .label("Vault entries")
+        .w_full()
+        .gap(6.0);
+    if s.backend.items().is_empty() {
+        list_col = list_col.child(
+            text(if s.backend.selected_vault_id().is_some() {
+                "No matching entries"
+            } else {
+                "Select a vault to inspect entries"
+            })
+            .font(k.ty.body)
+            .color(c.text_faint)
+            .padding(12.0),
+        );
+    } else {
+        for item in s.backend.items() {
+            let item_id = item.id;
+            let vault_id = item.vault_id;
+            let selected = s
+                .backend
+                .selected_detail()
+                .is_some_and(|d| d.item.id == item_id);
+            let fill = if selected { c.layer_02 } else { c.layer_01 };
+            let border = if selected {
+                c.border_focus
+            } else {
+                c.border_base
+            };
+            let title_text = item.title.as_deref().unwrap_or(&item.path);
+            let expiry = classify_expiry(item.expires_at.as_deref());
+
+            let mut badges = row().gap(4.0).center_y();
+            badges = badges.child(
+                Badge::new(kind_badge_label(item.item_kind))
+                    .variant(BadgeVariant::Subtle)
+                    .build(k)
+                    .a11y_hidden(),
+            );
+            badges = badges.child(
+                Badge::new(format!("v{}", item.current_version_num))
+                    .variant(BadgeVariant::Neutral)
+                    .build(k)
+                    .a11y_hidden(),
+            );
+            match expiry {
+                ExpiryState::Expired => {
+                    badges = badges.child(
+                        Badge::new("Expired")
+                            .variant(BadgeVariant::Accent)
+                            .build(k)
+                            .a11y_hidden(),
+                    );
+                }
+                ExpiryState::ExpiringSoon => {
+                    badges = badges.child(
+                        Badge::new("Expiring soon")
+                            .variant(BadgeVariant::Neutral)
+                            .build(k)
+                            .a11y_hidden(),
+                    );
+                }
+                ExpiryState::None | ExpiryState::Active => {}
+            }
+            if item.disabled {
+                badges = badges.child(
+                    Badge::new("Disabled")
+                        .variant(BadgeVariant::Neutral)
+                        .build(k)
+                        .a11y_hidden(),
+                );
+            }
+
+            list_col = list_col.child(
+                col()
+                    .key(format!("entry-{}", item.id))
+                    .role("button")
+                    .label(format!("{title_text} ({})", item.path))
+                    .checked(selected)
+                    .focusable(true)
+                    .w_full()
+                    .padding(10.0)
+                    .gap(4.0)
+                    .radius(k.radius.md)
+                    .fill(fill)
+                    .border(1.0, border)
+                    .hover(c.hover)
+                    .focus_ring(2.0, 1.0, c.border_focus)
+                    .on_press(move |s: &mut DesktopApp| s.select_item(vault_id, item_id))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(title_text.to_owned())
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base)
+                                    .grow(1.0)
+                                    .truncate()
+                                    .a11y_hidden(),
+                            )
+                            .child(badges),
+                    )
+                    .child(
+                        text(item.path.clone())
+                            .font(k.ty.small.mono())
+                            .color(c.text_muted)
+                            .truncate()
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .key("entry-list-pane")
+        .w(340.0)
+        .h_full()
+        .padding(12.0)
+        .gap(10.0)
+        .fill(c.bg_base)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(search.grow(1.0).shrink())
+                .child(
+                    Button::new("+ New Entry")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .disabled(s.backend.selected_vault_id().is_none())
+                        .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::NewEntry))
+                        .build(k)
+                        .key("new-entry-btn"),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .shrink()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list_col),
+        )
+}
+
+fn kind_badge_label(kind: VaultItemKind) -> &'static str {
+    match kind {
+        VaultItemKind::Secret => "Secret",
+        VaultItemKind::Certificate => "Cert",
+        VaultItemKind::Key => "Key",
+        VaultItemKind::Login => "Login",
+        VaultItemKind::Note => "Note",
+    }
+}
+
+fn build_detail_pane(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let inner = match s.pane {
+        RightPaneView::Detail => build_detail_view(s, k),
+        RightPaneView::LocalUnlock => build_local_unlock_panel(s, k),
+        RightPaneView::NewVault => build_new_vault_panel(s, k),
+        RightPaneView::NewEntry => build_entry_editor_panel(s, k, overlays, false),
+        RightPaneView::NewVersion => build_entry_editor_panel(s, k, overlays, true),
+        RightPaneView::BackupAndSync => build_backup_sync_panel(s, k, overlays),
+        RightPaneView::RemoteAdmin => build_remote_admin_panel(s, k),
+        RightPaneView::CustomTheme => build_custom_theme_panel(s, k),
+    };
+
+    col()
+        .key("detail-pane")
+        .w_full()
+        .grow(1.0)
+        .shrink()
+        .h_full()
+        .padding(16.0)
+        .fill(k.c.page)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(inner)
+}
+
+fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(detail) = s.backend.selected_detail() else {
+        return Card::new()
+            .accent(c.info.icon)
+            .title("No Entry Selected", Some(&glyphs::LOCK))
+            .description("Choose a vault entry from the center pane, or create a new entry.")
+            .build(k)
+            .key("empty-detail-card");
+    };
+
+    let item = &detail.item;
+    let title = item.title.as_deref().unwrap_or(&item.path).to_owned();
+    let mut card = col().w_full().gap(14.0);
+
+    // Header + actions
+    let mut header_actions = row().gap(8.0).center_y();
+    header_actions = header_actions
+        .child(
+            Button::new("New Version")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| {
+                    let meta = s.backend.selected_detail().map(|d| {
+                        (
+                            d.item.item_kind,
+                            d.item.path.clone(),
+                            d.item.title.clone().unwrap_or_default(),
+                        )
+                    });
+                    s.switch_pane(RightPaneView::NewVersion);
+                    if let Some((kind, path, title)) = meta {
+                        s.entry_kind = kind;
+                        s.entry_path_edit.replace_text(path);
+                        s.entry_title_edit.replace_text(title);
+                    }
+                })
+                .build(k)
+                .key("new-version-btn"),
+        )
+        .child(
+            Button::new("Trash")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| s.trash_selected_entry())
+                .build(k)
+                .key("trash-entry-btn"),
+        );
+
+    card = card.child(
+        row()
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .gap(2.0)
+                    .child(
+                        text(title)
+                            .key("detail-title")
+                            .role("heading")
+                            .level(2)
+                            .font(heading_style())
+                            .color(c.text_base),
+                    )
+                    .child(
+                        text(format!(
+                            "vg://{}/{}/{}",
+                            s.backend
+                                .selected_vault()
+                                .map_or("vault", |v| v.slug.as_str()),
+                            item.item_kind.uri_segment(),
+                            item.path
+                        ))
+                        .font(k.ty.small.mono())
+                        .color(c.text_muted),
+                    ),
+            )
+            .child(header_actions),
+    );
+
+    // Metadata inspector
+    let mut meta_box = col()
+        .key("metadata-inspector")
+        .w_full()
+        .padding(12.0)
+        .gap(6.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(meta_row(k, "Kind", kind_badge_label(item.item_kind)))
+        .child(meta_row(
+            k,
+            "Version",
+            &format!("v{} (row v{})", item.current_version_num, item.row_version),
+        ))
+        .child(meta_row(k, "Updated", &item.updated_at))
+        .child(meta_row(
+            k,
+            "Expires",
+            item.expires_at.as_deref().unwrap_or("Never"),
+        ));
+
+    if let Some(cert) = &detail.cert_meta {
+        meta_box = meta_box
+            .child(Divider::horizontal().build(k))
+            .child(
+                text("Certificate Metadata")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base),
+            )
+            .child(meta_row(k, "Subject", &cert.subject))
+            .child(meta_row(k, "Issuer", &cert.issuer))
+            .child(meta_row(k, "Serial", &cert.serial))
+            .child(meta_row(k, "Thumbprint", &cert.fingerprint))
+            .child(meta_row(k, "Valid From", &cert.not_before))
+            .child(meta_row(k, "Valid Until", &cert.not_after));
+    }
+
+    if let Some(km) = &detail.key_meta {
+        let is_revoked = km.revoked_at.is_some();
+        meta_box = meta_box
+            .child(Divider::horizontal().build(k))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text("Key Metadata")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(if is_revoked {
+                        Badge::new("Revoked").variant(BadgeVariant::Accent).build(k)
+                    } else {
+                        Button::new("Revoke Key")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut DesktopApp| s.revoke_selected_key())
+                            .build(k)
+                            .key("revoke-key-btn")
+                    }),
+            )
+            .child(meta_row(k, "Usage", km.key_usage.as_str()))
+            .child(meta_row(k, "Visibility", km.visibility.as_str()))
+            .child(meta_row(k, "Algorithm", &km.algorithm))
+            .child(meta_row(k, "Fingerprint", &km.fingerprint))
+            .child(meta_row(
+                k,
+                "Revoked At",
+                km.revoked_at.as_deref().unwrap_or("Active"),
+            ));
+    }
+
+    card = card.child(meta_box);
+
+    // Masked secret viewer + SecretCopy
+    let is_revealed = s.backend.revealed().is_some();
+    let mut secret_panel = col()
+        .key("secret-viewer")
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Secret Material")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new(if is_revealed { "Hide & Wipe" } else { "Reveal" })
+                        .icon(if is_revealed {
+                            &glyphs::EYE_OFF
+                        } else {
+                            &glyphs::EYE
+                        })
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut DesktopApp| s.toggle_reveal())
+                        .build(k)
+                        .key("reveal-toggle-btn"),
+                )
+                .child(
+                    Button::new("Copy Secret")
+                        .icon(&glyphs::COPY)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Regular)
+                        .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.copy_revealed_secret(tx))
+                        .build(k)
+                        .key("copy-secret-btn"),
+                ),
+        );
+
+    if let Some(revealed) = s.backend.revealed() {
+        secret_panel = secret_panel.child(render_revealed_payload(revealed, k));
+    } else {
+        secret_panel = secret_panel.child(
+            text("••••••••••••  (Click Reveal to decrypt temporarily)")
+                .key("masked-secret-placeholder")
+                .font(k.ty.body.mono())
+                .color(c.text_muted),
+        );
+    }
+
+    if let Some(copy) = &s.active_copy {
+        let state_str = match copy.state() {
+            SecretState::Pending => "Clipboard write pending",
+            SecretState::Holding => "Clipboard holds secret (auto-clear armed)",
+            SecretState::Cleared => "Clipboard auto-cleared",
+            SecretState::Replaced => "Clipboard overwritten",
+            SecretState::Failed(_) => "Clipboard unavailable",
+        };
+        secret_panel = secret_panel.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(state_str)
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Clear Clipboard")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
+                            if let Some(c) = s.active_copy.take() {
+                                c.clear_now();
+                            }
+                            tx.clear_secret_clipboard();
+                            s.set_info("Clipboard secret cleared.");
+                        })
+                        .build(k)
+                        .key("clear-clipboard-btn"),
+                ),
+        );
+    }
+
+    card = card.child(secret_panel);
+
+    if !s.backend.selected_versions().is_empty() {
+        let mut ver_col = col()
+            .w_full()
+            .padding(12.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(
+                text("Version History")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base),
+            );
+        for v in s.backend.selected_versions() {
+            ver_col = ver_col.child(meta_row(
+                k,
+                &format!("v{}", v.version_num),
+                &format!("{} (epoch {})", v.created_at, v.dek_epoch),
+            ));
+        }
+        card = card.child(ver_col);
+    }
+
+    card
+}
+
+fn secure_revealed_text(val: &str, label: &str, font: TextStyle, color: rune::Color) -> El {
+    text(val)
+        .secure()
+        .revealed(true)
+        .label(label)
+        .font(font)
+        .color(color)
+        .wrap()
+        .w_full()
+}
+
+fn render_revealed_payload(revealed: &crate::backend::RevealedSecret, k: &Kit) -> El {
+    let c = &k.c;
+    let body_font = match revealed.item_kind {
+        VaultItemKind::Note => k.ty.body,
+        _ => k.ty.body.mono(),
+    };
+    col()
+        .key("revealed-payload-box")
+        .w_full()
+        .padding(10.0)
+        .gap(6.0)
+        .radius(k.radius.sm)
+        .fill(c.layer_02)
+        .border(1.0, c.warning.border)
+        .child(secure_revealed_text(
+            revealed.as_display_text(),
+            "Revealed secret payload",
+            body_font,
+            c.text_base,
+        ))
+}
+
+fn meta_row(k: &Kit, label: &str, value: &str) -> El {
+    row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(label.to_owned())
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted)
+                .w(120.0),
+        )
+        .child(
+            text(value.to_owned())
+                .font(k.ty.small.mono())
+                .color(k.c.text_base)
+                .grow(1.0)
+                .shrink()
+                .wrap(),
+        )
+}
+
+fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
+    let mut panel = col()
+        .key("local-unlock-panel")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Local 1-File SQLite Vault")
+                .role("heading")
+                .level(2)
+                .font(heading_style())
+                .color(k.c.text_base),
+        )
+        .child(
+            Field::new()
+                .label("SQLite Vault Path")
+                .control(
+                    TextInput::new(&s.local_db_path_edit)
+                        .label("SQLite Vault Path")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.local_db_path_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Unlock Slot Label")
+                .control(
+                    TextInput::new(&s.local_slot_label_edit)
+                        .label("Unlock Slot Label")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.local_slot_label_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Master Passphrase (Argon2id)")
+                .control(
+                    TextInput::new(&s.local_passphrase_edit)
+                        .label("Master Passphrase")
+                        .placeholder("At least 12 characters for init")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.local_passphrase_edit)
+                        .build(k)
+                        .key("local-passphrase-input"),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Optional Keyfile Path (2FA AND-Factor)")
+                .control(
+                    TextInput::new(&s.local_keyfile_path_edit)
+                        .label("Optional Keyfile Path")
+                        .placeholder("/path/to/keyfile.bin")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.local_keyfile_path_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Optional 32-Byte Recovery Key (64 Hex Chars)")
+                .control(
+                    TextInput::new(&s.local_recovery_hex_edit)
+                        .label("Recovery Key Hex")
+                        .placeholder("64 hex characters")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.local_recovery_hex_edit)
+                        .build(k)
+                        .key("local-recovery-input"),
+                )
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Unlock Local Vault")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut DesktopApp| s.init_or_unlock_local(false))
+                        .build(k)
+                        .key("unlock-local-btn"),
+                )
+                .child(
+                    Button::new("Initialize New Vault")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut DesktopApp| s.init_or_unlock_local(true))
+                        .build(k)
+                        .key("init-local-btn"),
+                )
+                .child(
+                    Button::new("Add Recovery Slot")
+                        .variant(ButtonVariant::Outline)
+                        .disabled(!s.backend.is_local_unlocked())
+                        .on_press(|s: &mut DesktopApp| s.add_recovery_slot())
+                        .build(k)
+                        .key("add-recovery-btn"),
+                ),
+        );
+
+    if !s.backend.unlock_slots().is_empty() {
+        let mut slots_box = col()
+            .w_full()
+            .padding(12.0)
+            .gap(6.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_base)
+            .child(
+                text("Configured Unlock Slots")
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base),
+            );
+        for slot in s.backend.unlock_slots() {
+            slots_box = slots_box.child(meta_row(
+                k,
+                &slot.slot_label,
+                &format!("{} ({})", slot.status.as_str(), slot.id),
+            ));
+        }
+        panel = panel.child(slots_box);
+    }
+
+    panel
+}
+
+fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
+    let kind_labels = ["Personal", "Shared", "Service"];
+    col()
+        .key("new-vault-panel")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Create Vault")
+                .role("heading")
+                .level(2)
+                .font(heading_style())
+                .color(k.c.text_base),
+        )
+        .child(
+            Field::new()
+                .label("Vault Slug")
+                .control(
+                    TextInput::new(&s.vault_slug_edit)
+                        .label("Vault Slug")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.vault_slug_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Display Name")
+                .control(
+                    TextInput::new(&s.vault_name_edit)
+                        .label("Display Name")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.vault_name_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Description")
+                .control(
+                    TextInput::new(&s.vault_desc_edit)
+                        .label("Description")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.vault_desc_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            SegmentedControl::new(&kind_labels, Some(s.vault_kind_index))
+                .label("Vault Kind")
+                .fit()
+                .on_pick(|s: &mut DesktopApp, idx, _| s.vault_kind_index = idx)
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Create Vault")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut DesktopApp| s.submit_new_vault())
+                        .build(k)
+                        .key("create-vault-btn"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::Detail))
+                        .build(k),
+                ),
+        )
+}
+
+fn build_entry_editor_panel(
+    s: &DesktopApp,
+    k: &Kit,
+    overlays: &mut Vec<El>,
+    is_new_version: bool,
+) -> El {
+    let kind_names = ["Secret", "Login", "Certificate", "Key", "Note"];
+    let current_kind = kind_badge_label(s.entry_kind);
+
+    let mut form = col().key("entry-editor-panel").w_full().gap(12.0).child(
+        text(if is_new_version {
+            "Save New Entry Version"
+        } else {
+            "Create Typed Entry"
+        })
+        .role("heading")
+        .level(2)
+        .font(heading_style())
+        .color(k.c.text_base),
+    );
+
+    if !is_new_version {
+        form = form.child(
+            Field::new()
+                .label("Resource Kind")
+                .control(
+                    Select::new("entry-kind-select", &kind_names)
+                        .label("Entry Kind")
+                        .current(Some(current_kind))
+                        .appearance(SelectAppearance::Field)
+                        .open(s.entry_kind_select_open)
+                        .on_toggle(|s: &mut DesktopApp| {
+                            s.entry_kind_select_open = !s.entry_kind_select_open;
+                        })
+                        .on_close(|s: &mut DesktopApp| s.entry_kind_select_open = false)
+                        .on_choose(|s: &mut DesktopApp, val: &str, _| {
+                            s.entry_kind = match val {
+                                "Login" => VaultItemKind::Login,
+                                "Certificate" => VaultItemKind::Certificate,
+                                "Key" => VaultItemKind::Key,
+                                "Note" => VaultItemKind::Note,
+                                _ => VaultItemKind::Secret,
+                            };
+                            s.entry_kind_select_open = false;
+                        })
+                        .build(k, overlays),
+                )
+                .build(k),
+        );
+    }
+
+    form = form
+        .child(
+            Field::new()
+                .label("Hierarchical Path")
+                .control(
+                    TextInput::new(&s.entry_path_edit)
+                        .label("Path")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.entry_path_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Title")
+                .control(
+                    TextInput::new(&s.entry_title_edit)
+                        .label("Title")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.entry_title_edit)
+                        .build(k),
+                )
+                .build(k),
+        );
+
+    match s.entry_kind {
+        VaultItemKind::Login => {
+            form = form
+                .child(
+                    Field::new()
+                        .label("Username")
+                        .control(
+                            TextInput::new(&s.entry_username_edit)
+                                .label("Username")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopApp| &mut s.entry_username_edit)
+                                .build(k),
+                        )
+                        .build(k),
+                )
+                .child(
+                    Field::new()
+                        .label("URL")
+                        .control(
+                            TextInput::new(&s.entry_url_edit)
+                                .label("URL")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopApp| &mut s.entry_url_edit)
+                                .build(k),
+                        )
+                        .build(k),
+                );
+        }
+        VaultItemKind::Certificate => {
+            form = form
+                .child(
+                    Field::new()
+                        .label("Subject")
+                        .control(
+                            TextInput::new(&s.cert_subject_edit)
+                                .label("Subject")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopApp| &mut s.cert_subject_edit)
+                                .build(k),
+                        )
+                        .build(k),
+                )
+                .child(
+                    Field::new()
+                        .label("Issuer")
+                        .control(
+                            TextInput::new(&s.cert_issuer_edit)
+                                .label("Issuer")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopApp| &mut s.cert_issuer_edit)
+                                .build(k),
+                        )
+                        .build(k),
+                )
+                .child(
+                    Field::new()
+                        .label("Serial")
+                        .control(
+                            TextInput::new(&s.cert_serial_edit)
+                                .label("Serial")
+                                .width(None)
+                                .on_edit(|s: &mut DesktopApp| &mut s.cert_serial_edit)
+                                .build(k),
+                        )
+                        .build(k),
+                );
+        }
+        VaultItemKind::Key => {
+            form = form.child(
+                Field::new()
+                    .label("Algorithm")
+                    .control(
+                        TextInput::new(&s.key_algorithm_edit)
+                            .label("Algorithm")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.key_algorithm_edit)
+                            .build(k),
+                    )
+                    .build(k),
+            );
+        }
+        VaultItemKind::Secret | VaultItemKind::Note => {}
+    }
+
+    form = form
+        .child(
+            Field::new()
+                .label("Secret / Passphrase / Key Material")
+                .control(
+                    TextInput::new(&s.entry_secret_edit)
+                        .label("Secret Value")
+                        .placeholder("Masked input")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.entry_secret_edit)
+                        .build(k)
+                        .key("entry-secret-input"),
+                )
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Save Entry")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |s: &mut DesktopApp| s.submit_entry(is_new_version))
+                        .build(k)
+                        .key("save-entry-btn"),
+                )
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::GhostMuted)
+                        .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::Detail))
+                        .build(k),
+                ),
+        );
+
+    form
+}
+
+fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
+    let c = &k.c;
+    let remote_labels: Vec<String> = s
+        .backend
+        .remote_vaults()
+        .iter()
+        .map(|v| format!("{} ({})", v.name, v.slug))
+        .collect();
+    let current_remote = s
+        .selected_sync_remote_vault_id
+        .and_then(|id| s.backend.remote_vaults().iter().find(|v| v.id == id))
+        .or_else(|| s.backend.remote_vaults().first())
+        .map(|v| format!("{} ({})", v.name, v.slug));
+
+    let mut panel = col()
+        .key("backup-sync-panel")
+        .w_full()
+        .gap(14.0)
+        .child(
+            text("Local Backup, Litestream & Cloud Sync")
+                .role("heading")
+                .level(2)
+                .font(heading_style())
+                .color(c.text_base),
+        )
+        .child(
+            Field::new()
+                .label("1-File VACUUM INTO Backup Path")
+                .control(
+                    TextInput::new(&s.backup_dest_edit)
+                        .label("Backup Destination")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.backup_dest_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Button::new("Backup (VACUUM INTO)")
+                .variant(ButtonVariant::Contrast)
+                .disabled(!s.backend.is_local_unlocked())
+                .on_press(|s: &mut DesktopApp| s.run_backup())
+                .build(k)
+                .key("run-backup-btn"),
+        )
+        .child(Divider::horizontal().build(k))
+        .child(
+            Field::new()
+                .label("Litestream Replica URL")
+                .control(
+                    TextInput::new(&s.litestream_url_edit)
+                        .label("Litestream Replica URL")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.litestream_url_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Button::new("Generate Litestream YAML")
+                .variant(ButtonVariant::Outline)
+                .disabled(s.backend.local_db_path().is_none())
+                .on_press(|s: &mut DesktopApp| s.run_litestream_gen())
+                .build(k)
+                .key("gen-litestream-btn"),
+        );
+
+    if let Some(yaml) = s.backend.last_litestream_yaml() {
+        panel = panel.child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(
+                    text(yaml.to_owned())
+                        .font(k.ty.small.mono())
+                        .color(c.text_base)
+                        .wrap(),
+                ),
+        );
+    }
+
+    panel = panel
+        .child(Divider::horizontal().build(k))
+        .child(
+            text("Cloud Sync (Local <-> Remote)")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(
+            Field::new()
+                .label("Target Remote Vault")
+                .control(
+                    Select::new("sync-remote-vault-select", &remote_labels)
+                        .label("Target Remote Vault")
+                        .current(current_remote.as_deref())
+                        .placeholder("Connect remote server first")
+                        .appearance(SelectAppearance::Field)
+                        .open(s.sync_remote_select_open)
+                        .on_toggle(|s: &mut DesktopApp| {
+                            s.sync_remote_select_open = !s.sync_remote_select_open;
+                        })
+                        .on_close(|s: &mut DesktopApp| s.sync_remote_select_open = false)
+                        .on_choose(|s: &mut DesktopApp, val: &str, _| {
+                            if let Some(v) = s
+                                .backend
+                                .remote_vaults()
+                                .iter()
+                                .find(|v| format!("{} ({})", v.name, v.slug) == val)
+                            {
+                                s.selected_sync_remote_vault_id = Some(v.id);
+                            }
+                            s.sync_remote_select_open = false;
+                        })
+                        .build(k, overlays),
+                )
+                .build(k),
+        )
+        .child(
+            Button::new("Sync Active Local Vault")
+                .variant(ButtonVariant::Contrast)
+                .disabled(!s.backend.is_local_unlocked() || !s.backend.is_remote_connected())
+                .on_press(|s: &mut DesktopApp| s.run_cloud_sync())
+                .build(k)
+                .key("run-sync-btn"),
+        );
+
+    if let Some(report) = s.backend.last_sync_report() {
+        panel = panel.child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(meta_row(k, "Pulled", &report.pulled.to_string()))
+                .child(meta_row(k, "Pushed", &report.pushed.to_string()))
+                .child(meta_row(
+                    k,
+                    "Conflicts",
+                    &report.conflicts.len().to_string(),
+                ))
+                .child(meta_row(
+                    k,
+                    "Pushed Seq",
+                    &report.last_pushed_seq.to_string(),
+                ))
+                .child(meta_row(
+                    k,
+                    "Pulled Seq",
+                    &report.last_pulled_seq.to_string(),
+                )),
+        );
+    }
+
+    panel
+}
+
+fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
+    let c = &k.c;
+    let auth_idx = usize::from(s.remote_auth_use_api_key);
+    let mut panel = col()
+        .key("remote-admin-panel")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Remote vaelsguard-server")
+                .role("heading")
+                .level(2)
+                .font(heading_style())
+                .color(c.text_base),
+        )
+        .child(
+            Field::new()
+                .label("Server Base URL")
+                .control(
+                    TextInput::new(&s.remote_url_edit)
+                        .label("Server Base URL")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.remote_url_edit)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            SegmentedControl::new(&["Email + Password", "API Key"], Some(auth_idx))
+                .label("Remote auth channel")
+                .fit()
+                .on_pick(|s: &mut DesktopApp, idx, _| {
+                    s.remote_auth_use_api_key = idx == 1;
+                    s.remote_auth_secret_edit.replace_text("");
+                })
+                .build(k),
+        );
+
+    if !s.remote_auth_use_api_key {
+        panel = panel.child(
+            Field::new()
+                .label("Account Email")
+                .control(
+                    TextInput::new(&s.remote_email_edit)
+                        .label("Email")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.remote_email_edit)
+                        .build(k),
+                )
+                .build(k),
+        );
+    }
+
+    panel = panel
+        .child(
+            Field::new()
+                .label(if s.remote_auth_use_api_key {
+                    "Bearer API Key"
+                } else {
+                    "Password"
+                })
+                .control(
+                    TextInput::new(&s.remote_auth_secret_edit)
+                        .label("Remote Secret")
+                        .secure()
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.remote_auth_secret_edit)
+                        .build(k)
+                        .key("remote-secret-input"),
+                )
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Connect Remote")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut DesktopApp| s.connect_remote())
+                        .build(k)
+                        .key("connect-remote-btn"),
+                )
+                .child(
+                    Button::new("Disconnect")
+                        .variant(ButtonVariant::GhostMuted)
+                        .disabled(!s.backend.is_remote_connected())
+                        .on_press(|s: &mut DesktopApp| {
+                            s.backend.disconnect_remote();
+                            s.set_info("Disconnected from remote server.");
+                        })
+                        .build(k),
+                ),
+        );
+
+    if let Some(status) = s.backend.remote_status() {
+        panel = panel
+            .child(Divider::horizontal().build(k))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Server Seal Control")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Badge::new(if status.sealed { "Sealed" } else { "Unsealed" })
+                            .variant(if status.sealed {
+                                BadgeVariant::Neutral
+                            } else {
+                                BadgeVariant::Accent
+                            })
+                            .build(k),
+                    ),
+            )
+            .child(
+                SegmentedControl::new(
+                    &["Passphrase", "64-Hex KEK"],
+                    Some(usize::from(s.remote_unseal_is_hex)),
+                )
+                .label("Unseal secret format")
+                .fit()
+                .on_pick(|s: &mut DesktopApp, idx, _| {
+                    s.remote_unseal_is_hex = idx == 1;
+                    s.remote_unseal_secret_edit.replace_text("");
+                })
+                .build(k)
+                .key("unseal-mode-toggle"),
+            )
+            .child(
+                Field::new()
+                    .label(if s.remote_unseal_is_hex {
+                        "64-Hex Server KEK"
+                    } else {
+                        "Argon2id Unseal Passphrase"
+                    })
+                    .control(
+                        TextInput::new(&s.remote_unseal_secret_edit)
+                            .label("Unseal Secret")
+                            .secure()
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.remote_unseal_secret_edit)
+                            .build(k),
+                    )
+                    .build(k),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Unseal")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut DesktopApp| s.unseal_remote())
+                            .build(k)
+                            .key("unseal-remote-btn"),
+                    )
+                    .child(
+                        Button::new("Seal Server")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(|s: &mut DesktopApp| s.seal_remote())
+                            .build(k)
+                            .key("seal-remote-btn"),
+                    ),
+            )
+            .child(Divider::horizontal().build(k))
+            .child(text("API Keys").font(k.ty.ui_medium).color(c.text_base))
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        TextInput::new(&s.api_key_name_edit)
+                            .label("API Key Name")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.api_key_name_edit)
+                            .build(k)
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(
+                        Button::new("Create API Key")
+                            .variant(ButtonVariant::Outline)
+                            .on_press(|s: &mut DesktopApp| s.create_api_key())
+                            .build(k)
+                            .key("create-api-key-btn"),
+                    ),
+            );
+
+        if let Some(created) = s.backend.last_created_api_key() {
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .padding(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .fill(c.warning.bg)
+                    .border(1.0, c.warning.border)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .gap(2.0)
+                            .child(
+                                text("New API key (shown once):")
+                                    .font(k.ty.small_medium)
+                                    .color(c.warning.fg),
+                            )
+                            .child(secure_revealed_text(
+                                created.secret_key.as_str(),
+                                "Newly issued API key",
+                                k.ty.small.mono(),
+                                c.warning.fg,
+                            )),
+                    )
+                    .child(
+                        Button::new("Copy Key")
+                            .variant(ButtonVariant::Contrast)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
+                                s.copy_created_api_key(tx)
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Clear")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut DesktopApp| s.backend.clear_created_api_key())
+                            .build(k),
+                    ),
+            );
+        }
+
+        for key in s.backend.api_keys() {
+            let kid = key.id;
+            panel = panel.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("{} ({}...)", key.name, key.prefix))
+                            .font(k.ty.small)
+                            .color(c.text_base)
+                            .grow(1.0),
+                    )
+                    .child(if key.revoked_at.is_some() {
+                        Badge::new("Revoked").variant(BadgeVariant::Subtle).build(k)
+                    } else {
+                        Button::new("Revoke")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut DesktopApp| s.revoke_api_key(kid))
+                            .build(k)
+                    }),
+            );
+        }
+
+        panel = panel
+            .child(Divider::horizontal().build(k))
+            .child(meta_row(
+                k,
+                "Roles",
+                &s.backend
+                    .roles()
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ))
+            .child(meta_row(
+                k,
+                "Members",
+                &s.backend
+                    .members()
+                    .iter()
+                    .map(|m| format!("{} [{}]", m.email, m.roles.join(",")))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ));
+    }
+
+    if !s.backend.remote_audit().is_empty() {
+        let mut audit_col = col()
+            .w_full()
+            .padding(10.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(text("Audit Log").font(k.ty.ui_medium).color(c.text_base));
+        for entry in s.backend.remote_audit().iter().take(10) {
+            audit_col = audit_col.child(meta_row(
+                k,
+                &format!("#{} {}", entry.chain_seq, entry.action),
+                &format!("{} @ {}", entry.outcome.as_str(), entry.created_at),
+            ));
+        }
+        panel = panel.child(audit_col);
+    }
+
+    panel
+}
+
+fn build_custom_theme_panel(s: &DesktopApp, k: &Kit) -> El {
+    let appearance_idx = usize::from(s.custom_theme_dark);
+    col()
+        .key("custom-theme-panel")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Custom JSON Theme Loader")
+                .role("heading")
+                .level(2)
+                .font(heading_style())
+                .color(k.c.text_base),
+        )
+        .child(
+            SegmentedControl::new(
+                &["Light Appearance", "Dark Appearance"],
+                Some(appearance_idx),
+            )
+            .label("Custom theme appearance")
+            .fit()
+            .on_pick(|s: &mut DesktopApp, idx, _| s.custom_theme_dark = idx == 1)
+            .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Theme JSON (bg, text, accent required)")
+                .control(
+                    TextInput::new(&s.custom_theme_json_edit)
+                        .label("Theme JSON")
+                        .width(None)
+                        .on_edit(|s: &mut DesktopApp| &mut s.custom_theme_json_edit)
+                        .build(k)
+                        .key("custom-theme-json-input"),
+                )
+                .build(k),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Apply Custom Theme")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut DesktopApp| s.apply_custom_theme())
+                        .build(k)
+                        .key("apply-custom-theme-btn"),
+                )
+                .child(
+                    Button::new("Reset to Dark")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|s: &mut DesktopApp| s.theme.set_preset(ThemePreset::Dark))
+                        .build(k),
+                ),
+        )
+}
