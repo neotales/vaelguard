@@ -1068,7 +1068,7 @@ async fn revoke_one_moves_only_the_named_session_of_the_caller() {
     .await;
     assert_eq!(status, StatusCode::OK, "the presented session survives");
 
-    // Revoking the presented session clears its cookie and rotates the CSRF cookie.
+    // Revoking the presented session clears its cookie.
     let (status, headers, _) = send(
         &app,
         delete(
@@ -1084,18 +1084,47 @@ async fn revoke_one_moves_only_the_named_session_of_the_caller() {
         cookie_header(&headers, "neotales.session").is_some_and(|text| text.contains("Max-Age=0")),
         "the current session's cookie is cleared"
     );
-    let rotated_csrf = cookie_header(&headers, "neotales.csrf")
-        .and_then(|text| text.split(';').next())
-        .and_then(|pair| pair.split_once('='))
-        .map(|(_, value)| value.to_owned())
-        .expect("revoking current session must rotate CSRF cookie");
-    assert_ne!(rotated_csrf, csrf);
     let (status, _, _) = send(
         &app,
         get("/session", Some(&format!("neotales.session={first}"))),
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[cfg(all(feature = "password", feature = "session"))]
+#[tokio::test]
+async fn revoke_current_session_rotates_csrf_cookie() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false).into_router();
+    let csrf = csrf(&app).await;
+    register(&app, "rotate-revoke@example.test", &csrf).await;
+    let session = sign_in(&app, "rotate-revoke@example.test", &csrf).await;
+    let current = session_list(&app, "/sessions", &session)
+        .await
+        .iter()
+        .find(|entry| is_current(entry))
+        .map(listed_id)
+        .expect("current session");
+
+    let (status, headers, _) = send(
+        &app,
+        delete(
+            &format!("/sessions/{current}"),
+            Some(&session),
+            Some(&csrf),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let rotated_csrf = cookie_header(&headers, "neotales.csrf")
+        .and_then(|text| text.split(';').next())
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_owned())
+        .expect("revoking current session must rotate CSRF cookie");
+    assert_ne!(rotated_csrf, csrf);
 }
 
 #[cfg(all(feature = "password", feature = "session"))]

@@ -589,7 +589,7 @@ async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
 
 #[cfg(feature = "social")]
 #[tokio::test]
-async fn social_sign_in_enforces_mfa_challenge() {
+async fn direct_social_sign_in_rejects_unverified_new_account() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let path = file.path().to_str().unwrap();
     let store = open(path).await.unwrap();
@@ -597,15 +597,10 @@ async fn social_sign_in_enforces_mfa_challenge() {
     let now = Timestamp::from_unix_timestamp(59).unwrap();
     let tenant = Id::now_v7();
     store
-        .create_tenant(tenant, "mfa-social", now)
+        .create_tenant(tenant, "mfa-social-unverified", now)
         .await
         .unwrap();
     let auth = Auth::new(&store, [1; 32], Policy::default());
-    let state = auth
-        .start_social_state(tenant, "github", time::Duration::minutes(10), now)
-        .await
-        .unwrap();
-    // Direct non-HTTP callers must not auto-provision an unverified email account.
     let unverified_state = auth
         .start_social_state(tenant, "github", time::Duration::minutes(10), now)
         .await
@@ -631,6 +626,26 @@ async fn social_sign_in_enforces_mfa_challenge() {
     .await
     .unwrap();
     assert_eq!(unverified_users, 0);
+}
+
+#[cfg(feature = "social")]
+#[tokio::test]
+async fn social_sign_in_enforces_mfa_challenge() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = open(path).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "mfa-social", now)
+        .await
+        .unwrap();
+    let auth = Auth::new(&store, [1; 32], Policy::default());
+    let state = auth
+        .start_social_state(tenant, "github", time::Duration::minutes(10), now)
+        .await
+        .unwrap();
     let SignInResult::Session(first) = auth
         .complete_social_sign_in(
             tenant,
@@ -755,6 +770,26 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
     .await
     .unwrap();
     assert_eq!(enabled_rows, 1);
+}
+
+#[tokio::test]
+async fn complete_mfa_login_enforces_factor_exclusivity_and_max_attempts() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = open(path).await.unwrap();
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store
+        .create_tenant(tenant, "mfa-factor-excl", now)
+        .await
+        .unwrap();
+    let auth = Auth::new(&store, [1; 32], Policy::default());
+    let hash = hash_password(b"a sufficient password").unwrap();
+    let user = auth
+        .sign_up(tenant, "factor-excl@example.test", &hash, now)
+        .await
+        .unwrap();
 
     // Direct store call to complete_mfa_login must refuse when attempt_count == max_attempts.
     let mut challenge_digest = vec![1_u8];

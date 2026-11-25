@@ -1415,8 +1415,7 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
 }
 
 #[tokio::test]
-async fn bootstrap_refuses_suspended_single_user_and_deleted_or_suspended_admin_adoption() {
-    // 1. Suspended single-user recovery fails closed rather than promoting a suspended membership.
+async fn bootstrap_refuses_suspended_single_user() {
     let directory = tempfile::tempdir().expect("temp dir");
     let database = directory.path().join("nav.sqlite");
     let key = random_key();
@@ -1457,8 +1456,13 @@ async fn bootstrap_refuses_suspended_single_user_and_deleted_or_suspended_admin_
         navault_server::StartupError::Auth(AuthError::Unauthorized)
     ));
     assert_eq!(bootstrap_rows(&database).await, Vec::<Id>::new());
+}
 
-    // 2. Deleted or suspended admin without bootstrap row is not adopted, and >1 user without an
+#[tokio::test]
+async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
+    let key = random_key();
+    let admin_password = random_password();
+    // 1. Deleted or suspended admin without bootstrap row is not adopted, and >1 user without an
     // active admin fails closed.
     let directory2 = tempfile::tempdir().expect("temp dir");
     let database2 = directory2.path().join("nav.sqlite");
@@ -1500,7 +1504,7 @@ async fn bootstrap_refuses_suspended_single_user_and_deleted_or_suspended_admin_
     ));
     assert_eq!(bootstrap_rows(&database2).await, Vec::<Id>::new());
 
-    // 3. Inactive (suspended/pending) auth_user status is refused by single-user recovery.
+    // 2. Inactive (suspended/pending) auth_user status is refused by single-user recovery.
     let directory3 = tempfile::tempdir().expect("temp dir");
     let database3 = directory3.path().join("nav.sqlite");
     {
