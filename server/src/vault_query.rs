@@ -318,6 +318,43 @@ pub fn parse_delete_item_query(raw: &str) -> Result<(bool, Option<u64>), QueryPa
     Ok((purge, ver))
 }
 
+/// Parsed `{version}` selector for typed version endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VersionSelector {
+    /// Current item version (`"latest"`).
+    Latest,
+    /// Specific positive version number (`>= 1`).
+    Num(u64),
+    /// Specific version UUID (`version_id`).
+    Id(Id),
+}
+
+/// Parse a typed route `{version}` path segment (`"latest"`, positive `u64` version number,
+/// or UUID `version_id`).
+///
+/// # Errors
+/// Returns [`QueryParseError`] on empty input, excessive length (`> 64`), control bytes,
+/// leading-zero or zero version numbers, or malformed UUIDs.
+pub fn parse_version_selector(raw: &str) -> Result<VersionSelector, QueryParseError> {
+    if raw.is_empty() || raw.len() > 64 || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(QueryParseError::InvalidEncoding);
+    }
+    if raw == "latest" {
+        return Ok(VersionSelector::Latest);
+    }
+    if raw.bytes().all(|b| b.is_ascii_digit()) {
+        if raw.starts_with('0') {
+            return Err(QueryParseError::InvalidValue);
+        }
+        let num = raw
+            .parse::<u64>()
+            .map_err(|_| QueryParseError::InvalidValue)?;
+        return Ok(VersionSelector::Num(num));
+    }
+    let id = Id::parse_str(raw).map_err(|_| QueryParseError::InvalidValue)?;
+    Ok(VersionSelector::Id(id))
+}
+
 /// Parse optional `?item_id=<uuid>` for `GET /links`.
 ///
 /// # Errors

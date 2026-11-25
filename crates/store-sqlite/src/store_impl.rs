@@ -567,7 +567,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         .await?;
         let child_items = count_rows(
             &mut *tx,
-            "SELECT count(*) AS cnt FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND folder_id = ? AND deleted_at IS NULL",
+            "SELECT count(*) AS cnt FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND folder_id = ? AND deleted_at IS NULL",
             &child_params,
         )
         .await?;
@@ -661,7 +661,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let params = [id(tenant_id), id(vault_id), id(item_id)];
         let row = session
             .fetch_first_async(
-                "SELECT * FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT * FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
@@ -688,7 +688,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         ];
         let row = session
             .fetch_first_async(
-                "SELECT * FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND item_kind = ? AND path = ? AND deleted_at IS NULL",
+                "SELECT * FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND item_kind = ? AND path = ? AND deleted_at IS NULL",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
@@ -708,9 +708,9 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let mut session = self.acquire_configured().await?;
         let params = [id(tenant_id), id(vault_id)];
         let sql = if include_deleted {
-            "SELECT * FROM vault_item WHERE tenant_id = ? AND vault_id = ? ORDER BY created_at ASC, id ASC"
+            "SELECT * FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? ORDER BY created_at ASC, id ASC"
         } else {
-            "SELECT * FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC"
+            "SELECT * FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND deleted_at IS NULL ORDER BY created_at ASC, id ASC"
         };
         let rows = session
             .fetch_all_async(
@@ -746,7 +746,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let item_params = [id(tenant_id), id(vault_id), id(item_id)];
         let item_row = session
             .fetch_first_async(
-                "SELECT item_kind, current_version_num FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT item_kind, current_version_num FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
                 QueryOptions::new()
                     .bind_all(&item_params)
                     .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -784,7 +784,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let ver_params = [id(tenant_id), id(vault_id), id(item_id), u64_p(target_ver)?];
         let ver_row = session
             .fetch_first_async(
-                "SELECT * FROM vault_item_version WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND version_num = ?",
+                "SELECT * FROM vault_secret_versions WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND version_num = ?",
                 QueryOptions::new()
                     .bind_all(&ver_params)
                     .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
@@ -807,7 +807,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .fetch_all_async(
                 "SELECT id, item_id, version_num, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
                  field_manifest, created_by_kind, created_by_id, created_at \
-                 FROM vault_item_version WHERE tenant_id = ? AND vault_id = ? AND item_id = ? \
+                 FROM vault_secret_versions WHERE tenant_id = ? AND vault_id = ? AND item_id = ? \
                  ORDER BY version_num DESC, id DESC",
                 QueryOptions::new()
                     .bind_all(&params)
@@ -979,7 +979,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             id(item_id),
         ];
         tx.execute_async(
-            "UPDATE vault_item SET updated_by_kind = ?, updated_by_id = ?, updated_at = ? \
+            "UPDATE vault_secrets SET updated_by_kind = ?, updated_by_id = ?, updated_at = ? \
              WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new().bind_all(&upd_item),
         )
@@ -988,7 +988,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
 
         let folder_row = tx
             .fetch_first_async(
-                "SELECT folder_id FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT folder_id FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
                 QueryOptions::new()
                     .bind_all(&lookup)
                     .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -1062,7 +1062,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let rows = session
             .fetch_all_async(
                 "SELECT i.* FROM vault_login_index idx \
-                 JOIN vault_item i ON i.tenant_id = idx.tenant_id AND i.vault_id = idx.vault_id AND i.id = idx.item_id \
+                 JOIN vault_secrets i ON i.tenant_id = idx.tenant_id AND i.vault_id = idx.vault_id AND i.id = idx.item_id \
                  WHERE idx.tenant_id = ? AND idx.vault_id = ? AND idx.match_kind = ? AND idx.origin_hmac = ? \
                    AND i.deleted_at IS NULL AND i.disabled = 0 AND (i.expires_at IS NULL OR i.expires_at > ?) \
                  ORDER BY i.updated_at DESC, i.id DESC",
@@ -1098,7 +1098,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             ts_p(link.created_at)?,
         ];
         tx.execute_async(
-            "INSERT INTO vault_item_link (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
+            "INSERT INTO vault_secret_links (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             QueryOptions::new().bind_all(&params),
         )
@@ -1151,7 +1151,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         ];
         let deleted = tx
             .execute_async(
-                "DELETE FROM vault_item_link WHERE tenant_id = ? AND vault_id = ? AND link_kind = ? AND source_id = ? AND target_id = ?",
+                "DELETE FROM vault_secret_links WHERE tenant_id = ? AND vault_id = ? AND link_kind = ? AND source_id = ? AND target_id = ?",
                 QueryOptions::new().bind_all(&params),
             )
             .await
@@ -1190,7 +1190,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let params = [id(tenant_id), id(vault_id), id(item_id), id(item_id)];
         let rows = session
             .fetch_all_async(
-                "SELECT * FROM vault_item_link WHERE tenant_id = ? AND vault_id = ? AND (source_id = ? OR target_id = ?) \
+                "SELECT * FROM vault_secret_links WHERE tenant_id = ? AND vault_id = ? AND (source_id = ? OR target_id = ?) \
                  ORDER BY created_at ASC",
                 QueryOptions::new()
                     .bind_all(&params)
@@ -1210,7 +1210,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let params = [id(tenant_id), id(vault_id)];
         let rows = session
             .fetch_all_async(
-                "SELECT * FROM vault_item_link WHERE tenant_id = ? AND vault_id = ? \
+                "SELECT * FROM vault_secret_links WHERE tenant_id = ? AND vault_id = ? \
                  ORDER BY created_at ASC",
                 QueryOptions::new()
                     .bind_all(&params)
@@ -2589,7 +2589,7 @@ async fn create_item_tx(
         u64_p(req.item.row_version)?,
     ];
     tx.execute_async(
-        "INSERT INTO vault_item \
+        "INSERT INTO vault_secrets \
          (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, \
           current_version_num, dek_epoch, outer_dek_epoch, disabled, expires_at, deleted_at, created_by_kind, \
           created_by_id, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
@@ -2671,7 +2671,7 @@ async fn put_item_version_tx(
     let lookup = [id(req.tenant_id), id(req.vault_id), id(req.item_id)];
     let existing = tx
         .fetch_first_async(
-            "SELECT item_kind, current_version_num, deleted_at, row_version FROM vault_item \
+            "SELECT item_kind, current_version_num, deleted_at, row_version FROM vault_secrets \
              WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new()
                 .bind_all(&lookup)
@@ -2728,7 +2728,7 @@ async fn put_item_version_tx(
     ];
     let affected = tx
         .execute_async(
-            "UPDATE vault_item SET \
+            "UPDATE vault_secrets SET \
              folder_id = ?, path = ?, title = ?, metadata_cipher = ?, current_version_id = ?, \
              current_version_num = ?, dek_epoch = ?, outer_dek_epoch = ?, updated_by_kind = ?, \
              updated_by_id = ?, updated_at = ?, row_version = row_version + 1 \
@@ -2801,7 +2801,7 @@ async fn insert_version_tx(
         ts_p(ver.created_at)?,
     ];
     tx.execute_async(
-        "INSERT INTO vault_item_version \
+        "INSERT INTO vault_secret_versions \
          (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, \
           outer_dek_id, outer_dek_epoch, ciphertext, field_manifest, created_by_kind, created_by_id, created_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2972,7 +2972,7 @@ async fn set_item_trash_state<P: SqlitePool>(
     let lookup = [id(tenant_id), id(vault_id), id(item_id)];
     let row = tx
         .fetch_first_async(
-            "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new()
                 .bind_all(&lookup)
                 .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
@@ -3002,7 +3002,7 @@ async fn set_item_trash_state<P: SqlitePool>(
     ];
     let affected = tx
         .execute_async(
-            "UPDATE vault_item SET deleted_at = ?, updated_at = ? \
+            "UPDATE vault_secrets SET deleted_at = ?, updated_at = ? \
              WHERE tenant_id = ? AND vault_id = ? AND id = ? AND row_version = ?",
             QueryOptions::new().bind_all(&params),
         )
@@ -3049,7 +3049,7 @@ async fn purge_item_tx(
     let lookup = [id(tenant_id), id(vault_id), id(item_id)];
     let item_row = tx
         .fetch_first_async(
-            "SELECT folder_id, item_kind, row_version FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            "SELECT folder_id, item_kind, row_version FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new()
                 .bind_all(&lookup)
                 .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
@@ -3069,7 +3069,7 @@ async fn purge_item_tx(
     let link_params = [id(tenant_id), id(item_id), id(item_id)];
     let link_count = count_rows(
         tx,
-        "SELECT count(*) AS cnt FROM vault_item_link WHERE tenant_id = ? AND (source_id = ? OR target_id = ?)",
+        "SELECT count(*) AS cnt FROM vault_secret_links WHERE tenant_id = ? AND (source_id = ? OR target_id = ?)",
         &link_params,
     )
     .await?;
@@ -3102,7 +3102,7 @@ async fn purge_item_tx(
     .await
     .map_err(map_db_error)?;
     tx.execute_async(
-        "DELETE FROM vault_item_version WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+        "DELETE FROM vault_secret_versions WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
         QueryOptions::new().bind_all(&lookup),
     )
     .await
@@ -3116,7 +3116,7 @@ async fn purge_item_tx(
     ];
     let deleted = tx
         .execute_async(
-            "DELETE FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ? AND row_version = ?",
+            "DELETE FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ? AND row_version = ?",
             QueryOptions::new().bind_all(&del_item_params),
         )
         .await
@@ -3152,7 +3152,7 @@ async fn validate_link_targets_tx(
     let source_params = [id(link.tenant_id), id(link.vault_id), id(link.source_id)];
     let source_row = tx
         .fetch_first_async(
-            "SELECT item_kind, disabled, deleted_at FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            "SELECT item_kind, disabled, deleted_at FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new()
                 .bind_all(&source_params)
                 .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -3175,7 +3175,7 @@ async fn validate_link_targets_tx(
     let params = [id(link.tenant_id), id(link.vault_id), id(link.target_id)];
     let item_row = tx
         .fetch_first_async(
-            "SELECT item_kind, disabled, deleted_at FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            "SELECT item_kind, disabled, deleted_at FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new()
                 .bind_all(&params)
                 .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
