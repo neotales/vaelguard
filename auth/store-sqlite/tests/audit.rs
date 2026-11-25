@@ -381,3 +381,204 @@ async fn audited_rbac_and_api_key_mutations_record_subject_kind_and_id() {
     database.pool.close().await;
     drop(database.file);
 }
+
+#[tokio::test]
+async fn one_time_and_invitation_acceptance_audit_records_tenant_and_subject() {
+    let database = database().await;
+    let now = Timestamp::from_unix_timestamp(1_800_000_000).expect("instant");
+    let tenant = tenant(&database.store, now).await;
+    let auth = Auth::new(&database.store, [25; 32], Policy::default()).auditing(true);
+    let user = auth
+        .sign_up(
+            tenant,
+            "one-time-audit@example.test",
+            &hashed(PASSWORD),
+            now,
+        )
+        .await
+        .expect("register");
+
+    let verify_token = auth
+        .issue_proof(
+            tenant,
+            &user.email,
+            neotales_x_auth_core::Purpose::VerifyEmail,
+            now,
+        )
+        .await
+        .expect("verify proof");
+    auth.verify_email(verify_token.expose(), now)
+        .await
+        .expect("verify email");
+
+    let reset_token = auth
+        .issue_proof(
+            tenant,
+            &user.email,
+            neotales_x_auth_core::Purpose::ResetPassword,
+            now,
+        )
+        .await
+        .expect("reset proof");
+    auth.reset_password(
+        reset_token.expose(),
+        &hashed(b"new-long-password-1234"),
+        now,
+    )
+    .await
+    .expect("reset password");
+
+    let invite_token = auth
+        .issue_invitation(tenant, &user.email, now + Duration::hours(1), vec![], now)
+        .await
+        .expect("issue invitation");
+    let membership = auth
+        .accept_invitation(invite_token.expose(), now)
+        .await
+        .expect("accept invitation");
+
+    let rows: Vec<(String, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>)> = sqlx::query(
+        "SELECT action, tenant_id, subject_kind, subject_id FROM auth_audit ORDER BY rowid ASC",
+    )
+    .fetch_all(&database.pool)
+    .await
+    .expect("audit rows")
+    .into_iter()
+    .map(|row| {
+        (
+            row.try_get("action").expect("action"),
+            row.try_get("tenant_id").expect("tenant_id"),
+            row.try_get("subject_kind").expect("subject_kind"),
+            row.try_get("subject_id").expect("subject_id"),
+        )
+    })
+    .collect();
+
+    for action in ["auth.email.verified", "auth.password.reset"] {
+        assert!(
+            rows.iter().any(|(a, tid, kind, sid)| {
+                a == action
+                    && tid.as_deref() == Some(tenant.as_bytes().as_slice())
+                    && kind.as_deref() == Some("user")
+                    && sid.as_deref() == Some(user.id.as_bytes().as_slice())
+            }),
+            "missing tenant/subject audit metadata for {action}"
+        );
+    }
+    assert!(
+        rows.iter().any(|(a, tid, kind, sid)| {
+            a == "auth.invitation.accepted"
+                && tid.as_deref() == Some(tenant.as_bytes().as_slice())
+                && kind.as_deref() == Some("membership")
+                && sid.as_deref() == Some(membership.id.as_bytes().as_slice())
+        }),
+        "missing membership subject metadata on auth.invitation.accepted"
+    );
+
+    drop(database.store);
+    database.pool.close().await;
+    drop(database.file);
+}
+
+#[cfg(feature = "mfa")]
+#[tokio::test]
+async fn issue_recovery_code_is_audited_atomically_with_request_metadata() {
+    let database = database().await;
+    let now = Timestamp::from_unix_timestamp(1_800_000_000).expect("instant");
+    let tenant = tenant(&database.store, now).await;
+    let auth = Auth::new(&database.store, [26; 32], Policy::default()).auditing(true);
+    let user = auth
+        .sign_up(
+            tenant,
+            "recovery-audit@example.test",
+            &hashed(PASSWORD),
+            now,
+        )
+        .await
+        .expect("register");
+    let mfa_key = [7_u8; 32];
+    let totp_secret = b"12345678901234567890";
+    let ciphertext =
+        neotales_x_auth::mfa::encrypt_secret(&mfa_key, totp_secret, user.id.as_bytes())
+            .expect("encrypt totp");
+    database
+        .store
+        .save_mfa(
+            user.id,
+            &ciphertext,
+            neotales_x_auth::mfa::CURRENT_KEY_ID,
+            None,
+            now,
+        )
+        .await
+        .expect("save mfa");
+    let totp = neotales_x_auth::mfa::totp_code(
+        totp_secret,
+        u64::try_from(now.unix_timestamp()).expect("unix"),
+    );
+    auth.confirm_totp(
+        user.id,
+        neotales_x_auth::mfa::CURRENT_KEY_ID,
+        &mfa_key,
+        &totp,
+        now,
+    )
+    .await
+    .expect("confirm");
+
+    let _code = auth
+        .call()
+        .ip("198.51.100.77")
+        .user_agent("audit-cli/2")
+        .issue_recovery_code(user.id)
+        .await
+        .expect("issue recovery code");
+
+    let row = sqlx::query(
+        "SELECT tenant_id, actor_id, subject_kind, subject_id, outcome, ip, user_agent FROM auth_audit WHERE action = 'auth.mfa.recovery_issued'",
+    )
+    .fetch_one(&database.pool)
+    .await
+    .expect("recovery audit row");
+    assert_eq!(
+        row.try_get::<Option<Vec<u8>>, _>("tenant_id")
+            .expect("tenant_id")
+            .as_deref(),
+        Some(tenant.as_bytes().as_slice())
+    );
+    assert_eq!(
+        row.try_get::<Option<Vec<u8>>, _>("actor_id")
+            .expect("actor_id")
+            .as_deref(),
+        Some(user.id.as_bytes().as_slice())
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("subject_kind")
+            .expect("subject_kind")
+            .as_deref(),
+        Some("user")
+    );
+    assert_eq!(
+        row.try_get::<Option<Vec<u8>>, _>("subject_id")
+            .expect("subject_id")
+            .as_deref(),
+        Some(user.id.as_bytes().as_slice())
+    );
+    assert_eq!(row.try_get::<String, _>("outcome").expect("outcome"), "ok");
+    assert_eq!(
+        row.try_get::<Option<String>, _>("ip")
+            .expect("ip")
+            .as_deref(),
+        Some("198.51.100.77")
+    );
+    assert_eq!(
+        row.try_get::<Option<String>, _>("user_agent")
+            .expect("user_agent")
+            .as_deref(),
+        Some("audit-cli/2")
+    );
+
+    drop(database.store);
+    database.pool.close().await;
+    drop(database.file);
+}
