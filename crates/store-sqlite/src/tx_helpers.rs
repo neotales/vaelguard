@@ -1,0 +1,339 @@
+//! Transactional helpers: `sync_seq` increments, `vault_change_log`, `vault_audit` chaining,
+//! folder ancestor lineage checks, and `vault_grant` ACL evaluation.
+
+use std::collections::{BTreeSet, HashSet};
+
+use navault_core::{
+    ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, Id, StoreError, Timestamp,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultItemKind, parse_canonical_permissions,
+};
+use neotales_dbapi::{QueryOptions, RowLimit, Transaction};
+
+use crate::params::{
+    bytes, i64_p, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_u64, text, ts_p,
+    u64_p,
+};
+
+/// Maximum folder nesting depth (`64`).
+pub const MAX_FOLDER_DEPTH: usize = 64;
+
+/// Atomically increment `vault.sync_seq` inside an active `BEGIN IMMEDIATE` transaction.
+pub async fn bump_sync_seq(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    now: Timestamp,
+) -> Result<u64, StoreError> {
+    let now_p = ts_p(now)?;
+    let params = [now_p, id(tenant_id), id(vault_id)];
+    let row = tx
+        .fetch_first_async(
+            "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+             WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL RETURNING sync_seq",
+            QueryOptions::new()
+                .bind_all(&params)
+                .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+    read_u64(&row, "sync_seq")
+}
+
+/// Insert a metadata-only entry or tombstone into `vault_change_log`.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_change_log(
+    tx: &mut (dyn Transaction<'_> + '_),
+    vault_id: Id,
+    sync_seq: u64,
+    tenant_id: Id,
+    folder_id: Option<Id>,
+    entity_kind: ChangeEntityKind,
+    entity_id: Id,
+    item_kind: Option<VaultItemKind>,
+    op: ChangeOp,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let params = [
+        id(vault_id),
+        u64_p(sync_seq)?,
+        id(tenant_id),
+        opt_id(folder_id),
+        text(entity_kind.as_str()),
+        id(entity_id),
+        opt_text(item_kind.map(VaultItemKind::as_str)),
+        text(op.as_str()),
+        ts_p(now)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_change_log (vault_id, sync_seq, tenant_id, folder_id, entity_kind, entity_id, item_kind, op, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        QueryOptions::new().bind_all(&params),
+    )
+    .await
+    .map_err(map_db_error)?;
+    Ok(())
+}
+
+/// Append a hash-chained row to `vault_audit` inside an active `BEGIN IMMEDIATE` transaction.
+pub async fn insert_audit_in_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    input: VaultAuditInput,
+) -> Result<VaultAudit, StoreError> {
+    input.validate()?;
+    let chain_scope = input.chain_scope();
+    let scope_params = [id(chain_scope)];
+    let tail = tx
+        .fetch_first_async(
+            "SELECT chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ? ORDER BY chain_seq DESC LIMIT 1",
+            QueryOptions::new()
+                .bind_all(&scope_params)
+                .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+
+    let (chain_seq, prev_hash) = if let Some(row) = tail {
+        let prev_seq = read_u64(&row, "chain_seq")?;
+        let raw_hash: Vec<u8> = row.read("entry_hash").map_err(map_db_error)?;
+        let hash: [u8; 32] = raw_hash.try_into().map_err(|_| StoreError::Corrupt)?;
+        (prev_seq.checked_add(1).ok_or(StoreError::Conflict)?, hash)
+    } else {
+        (1u64, [0u8; 32])
+    };
+
+    let entry_hash = VaultAudit::compute_entry_hash(&input, chain_scope, chain_seq, &prev_hash)?;
+    let created_ts = ts_p(input.created_at)?;
+    let params = [
+        id(input.id),
+        id(chain_scope),
+        u64_p(chain_seq)?,
+        opt_id(input.tenant_id),
+        opt_id(input.vault_id),
+        text(input.actor_kind.as_str()),
+        opt_id(input.actor_id),
+        opt_id(input.token_id),
+        text(&input.action),
+        opt_text(input.subject_kind.as_deref()),
+        opt_id(input.subject_id),
+        text(input.outcome.as_str()),
+        opt_text(input.ip.as_deref()),
+        opt_text(input.user_agent.as_deref()),
+        opt_text(input.detail_code.as_deref()),
+        bytes(&prev_hash),
+        bytes(&entry_hash),
+        created_ts,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_audit (id, chain_scope, chain_seq, tenant_id, vault_id, actor_kind, actor_id, token_id, \
+         action, subject_kind, subject_id, outcome, ip, user_agent, detail_code, prev_hash, entry_hash, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        QueryOptions::new().bind_all(&params),
+    )
+    .await
+    .map_err(map_db_error)?;
+
+    Ok(VaultAudit {
+        id: input.id,
+        chain_scope,
+        chain_seq,
+        tenant_id: input.tenant_id,
+        vault_id: input.vault_id,
+        actor_kind: input.actor_kind,
+        actor_id: input.actor_id,
+        token_id: input.token_id,
+        action: input.action,
+        subject_kind: input.subject_kind,
+        subject_id: input.subject_id,
+        outcome: input.outcome,
+        ip: input.ip,
+        user_agent: input.user_agent,
+        detail_code: input.detail_code,
+        prev_hash,
+        entry_hash,
+        created_at: input.created_at,
+    })
+}
+
+/// Verify destination `parent_id` exists in the same `(tenant_id, vault_id)` with `deleted_at IS NULL`,
+/// contains no cycle with `moving_folder_id`, and stays within `MAX_FOLDER_DEPTH = 64`.
+pub async fn verify_folder_lineage(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    parent_id: Id,
+    moving_folder_id: Option<Id>,
+) -> Result<(), StoreError> {
+    let mut visited = HashSet::new();
+    if let Some(moving) = moving_folder_id {
+        if moving == parent_id {
+            return Err(StoreError::Conflict);
+        }
+        visited.insert(moving);
+    }
+
+    let mut current = Some(parent_id);
+    let mut depth = 0usize;
+    while let Some(fid) = current {
+        depth += 1;
+        if depth > MAX_FOLDER_DEPTH || !visited.insert(fid) {
+            return Err(StoreError::Conflict);
+        }
+        let params = [id(tenant_id), id(vault_id), id(fid)];
+        let row = tx
+            .fetch_first_async(
+                "SELECT parent_id, deleted_at FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::Conflict)?;
+        let deleted: Option<String> = row.read("deleted_at").map_err(map_db_error)?;
+        if deleted.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        current = read_opt_id(&row, "parent_id")?;
+    }
+    Ok(())
+}
+
+/// Evaluate effective permissions for `(principal, groups)` across `vault -> folder ancestors -> item`.
+///
+/// Ancestor traversal deliberately does NOT filter `deleted_at IS NULL` so a trashed ancestor
+/// cannot detach a parent `deny` grant. Fails closed with [`StoreError::CorruptAcl`] if any
+/// matching grant row carries unparseable or unknown permission JSON.
+pub async fn eval_grants_in_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: &EvalGrantRequest,
+) -> Result<Vec<VaultCapability>, StoreError> {
+    let mut folder_id = req.folder_id;
+    if let Some(item_id) = req.item_id {
+        let params = [id(req.tenant_id), id(req.vault_id), id(item_id)];
+        if let Some(row) = tx
+            .fetch_first_async(
+                "SELECT folder_id FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+        {
+            folder_id = read_opt_id(&row, "folder_id")?;
+        }
+    }
+
+    // Walk ancestor folder chain WITHOUT filtering `deleted_at IS NULL`.
+    let mut ancestor_folders: Vec<Id> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cur = folder_id;
+    while let Some(fid) = cur {
+        if ancestor_folders.len() >= MAX_FOLDER_DEPTH || !visited.insert(fid) {
+            return Err(StoreError::Conflict);
+        }
+        ancestor_folders.push(fid);
+        let params = [id(req.tenant_id), id(req.vault_id), id(fid)];
+        let row = tx
+            .fetch_first_async(
+                "SELECT parent_id FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        cur = read_opt_id(&row, "parent_id")?;
+    }
+
+    // Fetch all unrevoked, unexpired grants in this vault for this principal or their groups.
+    let now_p = ts_p(req.now)?;
+    let vault_params = [id(req.tenant_id), id(req.vault_id), now_p];
+    let rows = tx
+        .fetch_all_async(
+            "SELECT scope_kind, folder_id, item_id, principal_kind, principal_id, effect, permissions \
+             FROM vault_grant \
+             WHERE tenant_id = ? AND vault_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            QueryOptions::new()
+                .bind_all(&vault_params)
+                .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+
+    let group_set: HashSet<Id> = req.group_ids.iter().copied().collect();
+    let folder_set: HashSet<Id> = ancestor_folders.into_iter().collect();
+
+    let mut allowed = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+
+    for row in rows {
+        let p_kind: String = row.read("principal_kind").map_err(map_db_error)?;
+        let p_id = read_id(&row, "principal_id")?;
+        let principal_matches = match p_kind.as_str() {
+            "group" => group_set.contains(&p_id),
+            other => other == req.principal_kind.as_str() && p_id == req.principal_id,
+        };
+        if !principal_matches {
+            continue;
+        }
+
+        let scope: String = row.read("scope_kind").map_err(map_db_error)?;
+        let scope_matches = match scope.as_str() {
+            "vault" => true,
+            "folder" => {
+                read_opt_id(&row, "folder_id")?.is_some_and(|fid| folder_set.contains(&fid))
+            }
+            "item" => req.item_id.is_some() && read_opt_id(&row, "item_id")? == req.item_id,
+            _ => return Err(StoreError::CorruptAcl),
+        };
+        if !scope_matches {
+            continue;
+        }
+
+        let perms_json: String = row.read("permissions").map_err(map_db_error)?;
+        let caps = parse_canonical_permissions(&perms_json)?;
+        let effect_str: String = row.read("effect").map_err(map_db_error)?;
+        let effect = GrantEffect::parse(&effect_str).map_err(|_| StoreError::CorruptAcl)?;
+        match effect {
+            GrantEffect::Allow => {
+                for c in caps {
+                    allowed.insert(c);
+                }
+            }
+            GrantEffect::Deny => {
+                for c in caps {
+                    denied.insert(c);
+                }
+            }
+        }
+    }
+
+    Ok(allowed.difference(&denied).copied().collect())
+}
+
+/// Helper to bind an `i64` count from a scalar query.
+pub async fn count_rows(
+    tx: &mut (dyn Transaction<'_> + '_),
+    sql: &str,
+    params: &[neotales_dbapi::Parameter],
+) -> Result<i64, StoreError> {
+    let row = tx
+        .fetch_first_async(
+            sql,
+            QueryOptions::new()
+                .bind_all(params)
+                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::Store)?;
+    row.read("cnt").map_err(map_db_error)
+}
+
+/// Dummy helper unused placeholder check.
+pub fn _check_i64(v: i64) -> neotales_dbapi::Parameter {
+    i64_p(v)
+}

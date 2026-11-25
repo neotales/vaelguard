@@ -1980,6 +1980,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "navault-store-sqlite"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "navault-core",
+ "navault-seal",
+ "neotales-dbapi",
+ "neotales-dbapi-sqlite",
+ "neotales-migration",
+ "neotales-migration-sqlite",
+ "neotales-x-auth",
+ "neotales-x-auth-core",
+ "neotales-x-auth-store-sqlite",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "neotales-dbapi"
 version = "0.0.0-alpha.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
