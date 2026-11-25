@@ -145,11 +145,12 @@ fn config(provider: SocialProvider, token_url: &str, user_info_url: &str) -> Soc
         provider,
         "client-id",
         "client-secret",
-        "http://app.test/social/github/callback",
+        "https://app.test/social/github/callback",
     )
     .authorization_url("https://auth.example/authorize")
     .token_url(token_url)
     .user_info_url(user_info_url)
+    .allow_insecure_http_for_tests(true)
 }
 
 fn router(database: &Database, tenant: Id, config: SocialConfig) -> Router {
@@ -193,8 +194,8 @@ async fn start_redirects_with_the_configured_callback_and_a_stored_digest() {
         tenant,
         config(
             SocialProvider::GitHub,
-            "http://unused.test/token",
-            "http://unused.test/user",
+            "https://unused.test/token",
+            "https://unused.test/user",
         ),
     );
 
@@ -219,7 +220,7 @@ async fn start_redirects_with_the_configured_callback_and_a_stored_digest() {
     );
     assert_eq!(
         params.get("redirect_uri").map(String::as_str),
-        Some("http://app.test/social/github/callback"),
+        Some("https://app.test/social/github/callback"),
         "the configured callback is used, not a query parameter"
     );
     let state = params.get("state").expect("state");
@@ -400,8 +401,8 @@ async fn unknown_and_unconfigured_providers_do_not_redirect() {
         tenant,
         config(
             SocialProvider::Microsoft,
-            "http://unused.test/token",
-            "http://unused.test/user",
+            "https://unused.test/token",
+            "https://unused.test/user",
         ),
     );
     let (status, _, _) = send(&app, get("/social/apple/start")).await;
@@ -442,4 +443,54 @@ async fn unverified_email_is_refused_and_never_auto_provisions() {
     assert_eq!(users, 0, "unverified email must not auto-provision");
     token_server.join().expect("token server");
     user_server.join().expect("user server");
+}
+
+#[tokio::test]
+async fn social_requires_https_unless_loopback_test_opt_in_is_set() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+
+    let no_opt_in = SocialConfig::new(
+        SocialProvider::GitHub,
+        "client-id",
+        "client-secret",
+        "http://127.0.0.1:8787/social/github/callback",
+    )
+    .token_url("http://127.0.0.1:9999/token");
+    let app_no_opt_in = router(&database, tenant, no_opt_in);
+    assert_eq!(
+        send(&app_no_opt_in, get("/social/github/start")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(
+            &app_no_opt_in,
+            get("/social/github/callback?code=abc&state=xyz")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let non_loopback_http = SocialConfig::new(
+        SocialProvider::GitHub,
+        "client-id",
+        "client-secret",
+        "http://app.test/social/github/callback",
+    )
+    .allow_insecure_http_for_tests(true);
+    let app_non_loopback = router(&database, tenant, non_loopback_http);
+    assert_eq!(
+        send(&app_non_loopback, get("/social/github/start")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(
+            &app_non_loopback,
+            get("/social/github/callback?code=abc&state=xyz")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
 }

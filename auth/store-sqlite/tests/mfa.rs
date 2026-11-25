@@ -577,6 +577,31 @@ async fn social_sign_in_enforces_mfa_challenge() {
         .start_social_state(tenant, "github", time::Duration::minutes(10), now)
         .await
         .unwrap();
+    // Direct non-HTTP callers must not auto-provision an unverified email account.
+    let unverified_state = auth
+        .start_social_state(tenant, "github", time::Duration::minutes(10), now)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.complete_social_sign_in(
+            tenant,
+            "github",
+            "gh-unverified-1",
+            "unverified-direct@example.test",
+            false,
+            unverified_state.expose(),
+            now,
+        )
+        .await
+        .unwrap_err(),
+        AuthError::Unauthorized
+    );
+    let unverified_users: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM auth_user WHERE email='unverified-direct@example.test'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(unverified_users, 0);
     let SignInResult::Session(first) = auth
         .complete_social_sign_in(
             tenant,

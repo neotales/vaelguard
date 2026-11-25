@@ -48,6 +48,7 @@ pub struct SocialConfig {
     email_url: Option<String>,
     scopes: Vec<String>,
     state_ttl: Duration,
+    allow_insecure_http: bool,
     client: Client,
 }
 
@@ -63,6 +64,7 @@ impl fmt::Debug for SocialConfig {
             .field("email_url", &self.email_url)
             .field("scopes", &self.scopes)
             .field("state_ttl", &self.state_ttl)
+            .field("allow_insecure_http", &self.allow_insecure_http)
             .finish_non_exhaustive()
     }
 }
@@ -80,6 +82,7 @@ impl Clone for SocialConfig {
             email_url: self.email_url.clone(),
             scopes: self.scopes.clone(),
             state_ttl: self.state_ttl,
+            allow_insecure_http: self.allow_insecure_http,
             client: self.client.clone(),
         }
     }
@@ -147,6 +150,7 @@ impl SocialConfig {
             email_url: None,
             scopes,
             state_ttl: Duration::minutes(10),
+            allow_insecure_http: false,
             client,
         }
     }
@@ -199,6 +203,35 @@ impl SocialConfig {
         self
     }
 
+    /// Allow loopback `http://` endpoints (`127.0.0.1`, `localhost`, `[::1]`) for local tests.
+    ///
+    /// Production deployments must keep this `false` (default) so every endpoint and
+    /// `redirect_uri` enforces `https://`.
+    #[must_use]
+    pub fn allow_insecure_http_for_tests(mut self, allow: bool) -> Self {
+        self.allow_insecure_http = allow;
+        self
+    }
+
+    pub(crate) fn validate_urls(&self) -> Result<(), AuthError> {
+        for raw in [
+            self.authorization_url.as_str(),
+            self.token_url.as_str(),
+            self.user_info_url.as_str(),
+            self.redirect_uri.as_str(),
+        ] {
+            if !is_allowed_oauth_url(raw, self.allow_insecure_http) {
+                return Err(AuthError::Invalid);
+            }
+        }
+        if let Some(email_url) = &self.email_url
+            && !is_allowed_oauth_url(email_url, self.allow_insecure_http)
+        {
+            return Err(AuthError::Invalid);
+        }
+        Ok(())
+    }
+
     /// The provider this configuration signs in.
     #[must_use]
     pub fn provider(&self) -> SocialProvider {
@@ -222,18 +255,8 @@ impl SocialConfig {
     }
 
     #[cfg(feature = "oidc")]
-    pub(crate) fn authorization_url_str(&self) -> &str {
-        &self.authorization_url
-    }
-
-    #[cfg(feature = "oidc")]
     pub(crate) fn token_url_str(&self) -> &str {
         &self.token_url
-    }
-
-    #[cfg(feature = "oidc")]
-    pub(crate) fn user_info_url_str(&self) -> &str {
-        &self.user_info_url
     }
 
     /// The authorization URL the start route redirects to, with the configured
@@ -619,6 +642,22 @@ pub(crate) async fn validate_oauth_callback<S: AuthStore + 'static>(
     })
 }
 
+pub(crate) fn is_allowed_oauth_url(raw: &str, allow_insecure_http: bool) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => !host.is_empty(),
+        "http" if allow_insecure_http => {
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+        }
+        _ => false,
+    }
+}
+
 /// Redirect to the provider's authorization endpoint.
 ///
 /// The configured callback is the `redirect_uri`; a value in the query string is
@@ -637,6 +676,9 @@ pub async fn social_start<S: AuthStore + 'static>(
             "social sign-in is not configured",
         );
     };
+    if let Err(error) = config.validate_urls() {
+        return auth_error(error);
+    }
     start_oauth_redirect(&state, config, provider.as_str(), false).await
 }
 
@@ -660,6 +702,11 @@ pub async fn social_callback<S: AuthStore + 'static>(
             "social sign-in is not configured",
         );
     };
+    if let Err(error) = config.validate_urls() {
+        let mut response = auth_error(error);
+        append_cookie(&mut response, &cleared_oauth_state_cookie(&state));
+        return response;
+    }
     let params = match extract_oauth_callback_params(&state, provider.as_str(), &request) {
         Ok(params) => params,
         Err(mut response) => {

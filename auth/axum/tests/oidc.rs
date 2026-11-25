@@ -204,7 +204,7 @@ async fn begin(app: &Router, name: &str) -> (String, String, String) {
     assert_eq!(status, StatusCode::FOUND);
     let url = Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap();
     let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-    assert_eq!(params["redirect_uri"], "http://app.test/callback");
+    assert_eq!(params["redirect_uri"], "https://app.test/callback");
     assert_eq!(params["code_challenge_method"], "S256");
     let cookie = set_cookie(&headers, "neotales.oauth_state").expect("oauth state cookie");
     (
@@ -271,7 +271,7 @@ async fn each_issuer_signs_in_and_refuses_replay_and_email_takeover() {
                 issuer,
                 "client",
                 "fake-secret",
-                "http://app.test/callback",
+                "https://app.test/callback",
             )
             .user_info_url(userinfo)
             .allow_insecure_http_for_tests(true);
@@ -366,7 +366,7 @@ async fn audit_insert_failure_rolls_back_session() {
         issuer,
         "client",
         "fake-secret",
-        "http://app.test/callback",
+        "https://app.test/callback",
     )
     .token_url(token.clone())
     .user_info_url(user)
@@ -536,7 +536,7 @@ async fn id_token_rejects_alg_none_asymmetric_without_opt_in_bad_sig_and_mismatc
             issuer,
             "client",
             "fake-secret",
-            "http://app.test/callback",
+            "https://app.test/callback",
         )
         .user_info_url(user_url)
         .allow_insecure_http_for_tests(true);
@@ -600,7 +600,7 @@ async fn missing_id_token_is_unauthorized() {
         issuer,
         "client",
         "fake-secret",
-        "http://app.test/callback",
+        "https://app.test/callback",
     )
     .user_info_url(user_url)
     .allow_insecure_http_for_tests(true);
@@ -628,7 +628,7 @@ async fn missing_id_token_is_unauthorized() {
 }
 
 #[tokio::test]
-async fn rs256_succeeds_with_trust_direct_tls_id_token_opt_in() {
+async fn rs256_is_rejected_over_plain_http_even_with_direct_tls_opt_in() {
     let db = database().await;
     let tenant = tenant(&db.store).await;
     let (token_listener, base_url) = bind_once();
@@ -640,7 +640,7 @@ async fn rs256_succeeds_with_trust_direct_tls_id_token_opt_in() {
         issuer,
         "client",
         "fake-secret",
-        "http://app.test/callback",
+        "https://app.test/callback",
     )
     .user_info_url(user_url)
     .allow_insecure_http_for_tests(true)
@@ -669,8 +669,8 @@ async fn rs256_succeeds_with_trust_direct_tls_id_token_opt_in() {
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(set_cookie(&headers, "neotales.session").is_some());
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&headers, "neotales.session").is_none());
     token_thread.join().unwrap();
     user_thread.join().unwrap();
 }
@@ -685,7 +685,7 @@ async fn oidc_requires_https_unless_loopback_test_opt_in_is_set() {
         "http://127.0.0.1:9999",
         "client",
         "fake-secret",
-        "http://app.test/callback",
+        "https://app.test/callback",
     );
     let app_no_opt_in = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
         .oidc(no_opt_in)
@@ -700,7 +700,7 @@ async fn oidc_requires_https_unless_loopback_test_opt_in_is_set() {
         "http://issuer.example.test",
         "client",
         "fake-secret",
-        "http://app.test/callback",
+        "https://app.test/callback",
     )
     .allow_insecure_http_for_tests(true);
     let app_non_loopback = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
@@ -708,6 +708,24 @@ async fn oidc_requires_https_unless_loopback_test_opt_in_is_set() {
         .into_router();
     assert_eq!(
         send(&app_non_loopback, get("/oidc/authentik/start"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let bad_redirect = OidcConfig::new(
+        OidcProvider::Authentik,
+        "https://issuer.example.test",
+        "client",
+        "fake-secret",
+        "http://app.test/callback",
+    )
+    .allow_insecure_http_for_tests(true);
+    let app_bad_redirect = AuthRouter::new(Arc::clone(&db.store), tenant, [11; 32], false)
+        .oidc(bad_redirect)
+        .into_router();
+    assert_eq!(
+        send(&app_bad_redirect, get("/oidc/authentik/start"))
             .await
             .0,
         StatusCode::BAD_REQUEST

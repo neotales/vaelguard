@@ -2055,12 +2055,11 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             if taken.is_some() {
                 return Err(AuthError::Conflict);
             }
+            if !email_verified {
+                return Err(AuthError::Unauthorized);
+            }
             let user = Id::now_v7();
-            let verified_at = if email_verified {
-                now_time.clone()
-            } else {
-                Parameter::new(DbType::Text, Value::Null(DbType::Text)).expect("typed null")
-            };
+            let verified_at = now_time.clone();
             let parameters = [
                 id(user),
                 id(tenant),
