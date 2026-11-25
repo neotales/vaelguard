@@ -1235,6 +1235,7 @@ impl DesktopBackend {
         let status = remote.lock_server().await?;
         self.remote_status = Some(status.clone());
         self.remote_vaults.clear();
+        self.clear_created_api_key();
         if self.mode == BackendMode::Remote {
             self.hide_revealed();
             self.vaults.clear();

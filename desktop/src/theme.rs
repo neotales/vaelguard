@@ -538,9 +538,14 @@ fn validate_theme_value(value: &serde_json::Value) -> Result<(), ThemeLoadError>
             ));
         }
         for (k, v) in obj {
-            if let Some(n) = v.as_f64()
-                && !n.is_finite()
-            {
+            let Some(n) = v.as_f64() else {
+                return Err(ThemeLoadError::InvalidTheme(format!(
+                    "non-numeric value for token {k:?}"
+                )));
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let n32 = n as f32;
+            if !n.is_finite() || !n32.is_finite() {
                 return Err(ThemeLoadError::InvalidTheme(format!(
                     "non-finite number for token {k:?}"
                 )));

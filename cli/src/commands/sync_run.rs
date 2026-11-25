@@ -106,6 +106,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         ));
     }
 
+    let factor_env_vars = collect_factor_env_var_names(root);
     let mut parsed_mappings: Vec<(String, VgUri)> = Vec::with_capacity(env_specs.len());
     for spec in env_specs {
         let (name, raw_uri) = spec.split_once('=').ok_or_else(|| {
@@ -117,6 +118,11 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
             return Err(CliError::InvalidArgs(
                 "invalid environment variable name in --env".to_owned(),
             ));
+        }
+        if is_scrubbed_env_dest(name, &factor_env_vars) {
+            return Err(CliError::InvalidArgs(format!(
+                "refusing --env destination '{name}' because VAELSGUARD_* and factor env vars are scrubbed"
+            )));
         }
         let uri = VgUri::parse(raw_uri)?;
         parsed_mappings.push((name.to_owned(), uri));
@@ -166,7 +172,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     }
 
     // Scrub any custom-named factor env vars passed on the CLI before applying --env injections.
-    for var_name in collect_factor_env_var_names(root) {
+    for var_name in factor_env_vars {
         child.env_remove(var_name);
     }
 
@@ -186,6 +192,13 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     } else {
         Err(CliError::ChildExit(extract_exit_code(status)))
     }
+}
+
+fn is_scrubbed_env_dest(name: &str, factor_env_vars: &[&str]) -> bool {
+    name.as_bytes()
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VAELSGUARD_"))
+        || factor_env_vars.contains(&name)
 }
 
 fn collect_factor_env_var_names(root: &ArgMatches) -> Vec<&str> {

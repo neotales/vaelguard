@@ -238,6 +238,7 @@ impl DesktopApp {
         self.local_recovery_hex_edit.replace_text("");
         self.entry_secret_edit.replace_text("");
         self.entry_username_edit.replace_text("");
+        self.entry_url_edit.replace_text("");
         self.remote_auth_secret_edit.replace_text("");
         self.remote_unlock_secret_edit.replace_text("");
     }
@@ -646,7 +647,7 @@ impl DesktopApp {
             };
             match rt.block_on(self.backend.update_item(vault_id, item_id, req)) {
                 Ok(s) => {
-                    self.pane = RightPaneView::Detail;
+                    self.switch_pane(RightPaneView::Detail);
                     self.set_info(format!("Saved version v{}.", s.current_version_num));
                 }
                 Err(e) => self.set_error(e),
@@ -674,7 +675,7 @@ impl DesktopApp {
             };
             match rt.block_on(self.backend.create_item(vault_id, req)) {
                 Ok(s) => {
-                    self.pane = RightPaneView::Detail;
+                    self.switch_pane(RightPaneView::Detail);
                     self.set_info(format!("Created entry '{}'.", s.path));
                 }
                 Err(e) => self.set_error(e),
@@ -802,7 +803,10 @@ impl DesktopApp {
     fn lock_remote(&mut self) {
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.lock_remote()) {
-            Ok(_) => self.set_info("Remote server locked."),
+            Ok(_) => {
+                self.clear_secret_inputs();
+                self.set_info("Remote server locked.");
+            }
             Err(e) => self.set_error(e),
         }
     }
