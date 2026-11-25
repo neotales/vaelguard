@@ -28,10 +28,10 @@ pub use types::{
     PrincipalKind, SlotLayer, StoreKind, Timestamp, Vault, VaultAudit, VaultAuditInput,
     VaultCapability, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant,
     VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta,
-    VaultKeySlot, VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind,
-    VaultPrincipalKey, VaultSyncCursor, VaultSyncRemote, encode_canonical_permissions,
-    floor_micros, format_rfc3339_micros, parse_canonical_permissions, parse_rfc3339_micros,
-    resolve_mode, timestamp_to_unix_micros, validate_uuid_v7,
+    VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl,
+    VaultOwnerKind, VaultPrincipalKey, VaultSyncCursor, VaultSyncRemote,
+    encode_canonical_permissions, floor_micros, format_rfc3339_micros, parse_canonical_permissions,
+    parse_rfc3339_micros, resolve_mode, timestamp_to_unix_micros, validate_uuid_v7,
 };
 pub use uri::{
     MAX_URI_FRAGMENT_BYTES, MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, NvUri, UriError, VaultPath,
