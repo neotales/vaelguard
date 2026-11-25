@@ -155,26 +155,40 @@ async fn second_factor<S: AuthStore>(store: &S) {
         .await,
         Err(AuthError::Unauthorized)
     ));
-    let session = auth
-        .finish_mfa(
-            pending.token().expose(),
-            "287082",
-            totp::CURRENT_KEY_ID,
-            &key,
-            now,
-        )
-        .await
-        .expect("second factor");
-    auth.resolve_session(session.token().expose(), now)
-        .await
-        .expect("MFA session");
-    assert!(
+    // Replaying the confirmation code in the same 30-second window must be rejected.
+    assert!(matches!(
         auth.finish_mfa(
             pending.token().expose(),
             "287082",
             totp::CURRENT_KEY_ID,
             &key,
             now
+        )
+        .await,
+        Err(AuthError::Unauthorized)
+    ));
+    let next_window = Timestamp::from_unix_timestamp(60).expect("next TOTP window");
+    let next_code = totp::totp_code(secret, 60);
+    let session = auth
+        .finish_mfa(
+            pending.token().expose(),
+            &next_code,
+            totp::CURRENT_KEY_ID,
+            &key,
+            next_window,
+        )
+        .await
+        .expect("second factor");
+    auth.resolve_session(session.token().expose(), next_window)
+        .await
+        .expect("MFA session");
+    assert!(
+        auth.finish_mfa(
+            pending.token().expose(),
+            &next_code,
+            totp::CURRENT_KEY_ID,
+            &key,
+            next_window
         )
         .await
         .is_err(),
@@ -266,27 +280,29 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
         Some(now)
     );
 
-    let pending = pending_login(&auth, tenant, &user.email, now).await;
+    let next_window = Timestamp::from_unix_timestamp(60).expect("next TOTP window");
+    let next_code = totp::totp_code(&decoded, 60);
+    let pending = pending_login(&auth, tenant, &user.email, next_window).await;
     let session = auth
         .finish_mfa(
             pending.token().expose(),
-            &code,
+            &next_code,
             totp::CURRENT_KEY_ID,
             &key,
-            now,
+            next_window,
         )
         .await
         .expect("second factor");
-    auth.resolve_session(session.token().expose(), now)
+    auth.resolve_session(session.token().expose(), next_window)
         .await
         .expect("MFA session");
     assert!(
         auth.finish_mfa(
             pending.token().expose(),
-            &code,
+            &next_code,
             totp::CURRENT_KEY_ID,
             &key,
-            now
+            next_window
         )
         .await
         .is_err(),
