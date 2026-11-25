@@ -606,6 +606,13 @@ BEGIN
     SELECT RAISE(ABORT, 'revoked key slot cannot be un-revoked');
 END;
 
+CREATE TRIGGER vault_key_slot_no_delete_revoked
+BEFORE DELETE ON vault_key_slot
+WHEN OLD.status = 'revoked'
+BEGIN
+    SELECT RAISE(ABORT, 'revoked key slot cannot be deleted');
+END;
+
 CREATE TRIGGER vault_key_slot_escrow_guard_upd
 BEFORE UPDATE ON vault_key_slot
 WHEN OLD.slot_layer = 'vault_dek'
@@ -1175,6 +1182,13 @@ BEFORE UPDATE OF status ON vault_local_unlock_slot
 WHEN OLD.status = 'revoked' AND NEW.status <> 'revoked'
 BEGIN
     SELECT RAISE(ABORT, 'revoked local unlock slot cannot be un-revoked');
+END;
+
+CREATE TRIGGER vault_local_unlock_slot_no_delete_revoked
+BEFORE DELETE ON vault_local_unlock_slot
+WHEN OLD.status = 'revoked'
+BEGIN
+    SELECT RAISE(ABORT, 'revoked local unlock slot cannot be deleted');
 END;
 
 CREATE TABLE vault_sync_remote (

@@ -7,13 +7,12 @@ use vaelsguard_core::{
     CustomFieldKind, EncryptionMode, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
     KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, Payload,
     PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody, SecretBytes,
-    SecretField, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError, VaultAudit,
-    VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind, VaultOwnerKind,
-    VaultPath, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody, encode_canonical_permissions,
-    format_rfc3339_micros, parse_canonical_permissions, parse_field_manifest, parse_rfc3339_micros,
-    profile_tag, resolve_mode, validate_uuid_v7,
+    SecretField, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind,
+    VaultOwnerKind, VaultPath, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody,
+    encode_canonical_permissions, format_rfc3339_micros, parse_canonical_permissions,
+    parse_field_manifest, parse_rfc3339_micros, profile_tag, resolve_mode, validate_uuid_v7,
 };
-use zeroize::Zeroizing;
 
 const SENTINEL: &str = "VAELSGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
 
@@ -21,14 +20,21 @@ const SENTINEL: &str = "VAELSGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
 fn secret_wrappers_redact_debug_and_use_ct_eq() {
     let sec = SecretBytes::from_slice(SENTINEL.as_bytes());
     let key = KeyBytes::new([0xA5; 32]);
+    let txt = SecretText::from_utf8(SENTINEL.as_bytes()).expect("valid utf8");
     let sec_dbg = format!("{sec:?}");
     let key_dbg = format!("{key:?}");
+    let txt_dbg = format!("{txt:?}");
     assert_eq!(sec_dbg, "SecretBytes([redacted])");
     assert_eq!(key_dbg, "KeyBytes([redacted])");
+    assert_eq!(txt_dbg, "SecretText([redacted])");
     assert!(!sec_dbg.contains(SENTINEL));
     assert!(!key_dbg.contains("165"));
+    assert!(!txt_dbg.contains(SENTINEL));
+    assert_eq!(txt.as_str(), SENTINEL);
+    assert!(SecretText::from_utf8(&[0xFF, 0xFE]).is_err());
     assert_eq!(sec, SecretBytes::from_slice(SENTINEL.as_bytes()));
     assert_ne!(key, KeyBytes::zeroed());
+    assert_eq!(txt, SecretText::new(SENTINEL));
 }
 
 #[test]
@@ -121,7 +127,7 @@ fn payload_codec_secret_login_and_note() {
             period_secs: 30,
             secret: SecretBytes::from_slice(b"1234567890123456"),
         }),
-        urls: vec![Zeroizing::new("https://app.example.test/login".to_owned())],
+        urls: vec![SecretText::new("https://app.example.test/login")],
         recovery_codes: vec![SecretBytes::from_slice(b"CODE-1111")],
         custom_fields: vec![CustomField {
             name: "pin".to_owned(),
@@ -135,6 +141,9 @@ fn payload_codec_secret_login_and_note() {
         let cf_dbg = format!("{:?}", l.custom_fields[0]);
         assert!(!cf_dbg.contains("pin"));
         assert!(cf_dbg.contains("[redacted]"));
+        let url_dbg = format!("{:?}", l.urls[0]);
+        assert!(!url_dbg.contains("app.example.test"));
+        assert_eq!(url_dbg, "SecretText([redacted])");
     }
     let enc_login = PayloadCodec::encode(&login_payload).expect("encode login");
     let dec_login = PayloadCodec::decode_for_item_kind(enc_login.expose(), VaultItemKind::Login)
@@ -146,12 +155,13 @@ fn payload_codec_secret_login_and_note() {
         enc_login.expose()
     );
 
-    let note = PayloadCodec::encode(&Payload::Note(NoteBody {
+    let note_body = NoteBody {
         body: SecretBytes::from_slice(SENTINEL.as_bytes()),
-        tags: vec![Zeroizing::new("ops".to_owned())],
+        tags: vec![SecretText::new("ops")],
         custom_fields: vec![],
-    }))
-    .expect("encode note");
+    };
+    assert_eq!(format!("{:?}", note_body.tags[0]), "SecretText([redacted])");
+    let note = PayloadCodec::encode(&Payload::Note(note_body)).expect("encode note");
     assert!(PayloadCodec::decode_for_item_kind(note.expose(), VaultItemKind::Note).is_ok());
 }
 
@@ -347,22 +357,29 @@ fn openssh_cert_wire_validation() {
 
 #[test]
 fn payload_codec_metadata_wrappers_and_size_bounds() {
-    let meta = PayloadCodec::encode(&Payload::ItemMetadata(ItemMetadataBody {
+    let meta_body = ItemMetadataBody {
         path: VaultPath::parse("db/prod").expect("path"),
         folder_id: Some(Id::now_v7()),
-        title: Zeroizing::new("Prod DB".to_owned()),
-        tags: vec![Zeroizing::new("prod".to_owned())],
-        summary: Zeroizing::new("primary".to_owned()),
-    }))
-    .expect("encode item meta");
+        title: SecretText::new("Prod DB"),
+        tags: vec![SecretText::new("prod")],
+        summary: SecretText::new("primary"),
+    };
+    assert!(!format!("{:?}", meta_body.title).contains("Prod DB"));
+    assert!(!format!("{:?}", meta_body.tags[0]).contains("prod"));
+    assert!(!format!("{:?}", meta_body.summary).contains("primary"));
+    let meta = PayloadCodec::encode(&Payload::ItemMetadata(meta_body)).expect("encode item meta");
     assert!(PayloadCodec::decode(meta.expose()).is_ok());
 
-    let folder = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
-        name: Zeroizing::new("Production".to_owned()),
-        icon: Zeroizing::new("lock".to_owned()),
-        notes: Zeroizing::new("critical".to_owned()),
-    }))
-    .expect("encode folder label");
+    let folder_body = FolderLabelBody {
+        name: SecretText::new("Production"),
+        icon: SecretText::new("lock"),
+        notes: SecretText::new("critical"),
+    };
+    assert!(!format!("{:?}", folder_body.name).contains("Production"));
+    assert!(!format!("{:?}", folder_body.icon).contains("lock"));
+    assert!(!format!("{:?}", folder_body.notes).contains("critical"));
+    let folder =
+        PayloadCodec::encode(&Payload::FolderLabel(folder_body)).expect("encode folder label");
     assert!(PayloadCodec::decode(folder.expose()).is_ok());
 
     let wdek = PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {

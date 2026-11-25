@@ -676,3 +676,61 @@ fn local_unlock_input_validation_guards() {
         SealError::InvalidInput
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn keyfile_rejects_symlinks_sockets_and_fifos_without_blocking() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_kf = dir.path().join("real.key");
+    std::fs::write(&real_kf, vec![0x5Au8; 64]).expect("write real keyfile");
+
+    let link_kf = dir.path().join("link.key");
+    std::os::unix::fs::symlink(&real_kf, &link_kf).expect("create symlink");
+
+    let sock_kf = dir.path().join("sock.key");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_kf).expect("bind unix socket");
+
+    let mk = KeyBytes::new([0x77; 32]);
+    let slot_id = Id::now_v7();
+    let db_id = [0xD1u8; 16];
+    let fast = LocalPasswordParams {
+        mem_kib: 19_456,
+        time: 1,
+        parallelism: 1,
+    };
+
+    for bad_path in [&link_kf, &sock_kf] {
+        assert_eq!(
+            combine_factors_and_seal_local_mk(
+                &db_id,
+                slot_id,
+                1,
+                &mk,
+                &[LocalFactorInput::KeyFilePath(bad_path)],
+                fast,
+                CipherId::XChaCha20Poly1305,
+            )
+            .unwrap_err(),
+            SealError::InvalidInput
+        );
+    }
+
+    let fifo_kf = dir.path().join("fifo.key");
+    if let Ok(status) = std::process::Command::new("mkfifo").arg(&fifo_kf).status()
+        && status.success()
+    {
+        assert_eq!(
+            combine_factors_and_seal_local_mk(
+                &db_id,
+                slot_id,
+                1,
+                &mk,
+                &[LocalFactorInput::KeyFilePath(&fifo_kf)],
+                fast,
+                CipherId::XChaCha20Poly1305,
+            )
+            .unwrap_err(),
+            SealError::InvalidInput
+        );
+    }
+}

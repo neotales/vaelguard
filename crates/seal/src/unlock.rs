@@ -7,11 +7,11 @@
 //! envelope under `"vaelsguard-local-mk-v1"` AAD.
 
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -482,8 +482,8 @@ fn validate_factor_inputs(
         MIN_OPEN_PASSWORD_BYTES
     };
     let mut password_count = 0usize;
-    let mut key_32_inputs: Vec<&[u8; 32]> = Vec::new();
-    let mut keyfile_paths: Vec<&Path> = Vec::new();
+    let mut key_32_inputs: Vec<&[u8; 32]> = Vec::with_capacity(factors.len());
+    let mut keyfile_paths: Vec<&Path> = Vec::with_capacity(factors.len());
 
     for factor in factors {
         match factor {
@@ -531,7 +531,7 @@ fn derive_slot_kek(
 ) -> Result<KeyBytes, SealError> {
     const DOMAIN: &[u8] = b"vaelsguard-local-unlock-v1\0";
     let mut shares = Zeroizing::new(vec![0u8; manifest.descriptors.len() * 32]);
-    let mut keyfile_hashes: Vec<Zeroizing<[u8; 32]>> = Vec::new();
+    let mut keyfile_hashes: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(factors.len());
 
     for (idx, (desc, input)) in manifest.descriptors.iter().zip(factors.iter()).enumerate() {
         if desc.kind() != input.kind() {
@@ -583,10 +583,11 @@ fn derive_single_factor_share(
         ) => {
             let params = Params::new(*mem_kib, *time, *parallelism, Some(32))
                 .map_err(|_| SealError::Corrupt)?;
+            let mut blocks = Zeroizing::new(vec![Block::new(); params.block_count()]);
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
             let mut raw_pw = Zeroizing::new([0u8; 32]);
             argon2
-                .hash_password_into(pwd.expose(), salt, &mut *raw_pw)
+                .hash_password_into_with_memory(pwd.expose(), salt, &mut *raw_pw, &mut *blocks)
                 .map_err(|_| SealError::Corrupt)?;
             expand_factor_share(
                 salt,
@@ -613,8 +614,9 @@ fn derive_single_factor_share(
         (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFileBytes(bytes)) => {
             let mut hasher = ZeroizingBlake3::new();
             hasher.0.update(bytes.expose());
+            let finalized = Zeroizing::new(hasher.0.finalize());
             let mut file_hash = Zeroizing::new([0u8; 32]);
-            file_hash.copy_from_slice(hasher.0.finalize().as_bytes());
+            file_hash.copy_from_slice(finalized.as_bytes());
             expand_factor_share(
                 salt,
                 b"vaelsguard-local-keyfile-v1\0",
@@ -707,7 +709,16 @@ fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError>
         return Err(SealError::InvalidInput);
     }
 
-    let mut file = File::open(path).map_err(|_| SealError::InvalidInput)?;
+    let mut file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path).map_err(|_| SealError::InvalidInput)?
+    };
     let fd_meta = file.metadata().map_err(|_| SealError::InvalidInput)?;
     if !fd_meta.is_file() {
         return Err(SealError::InvalidInput);
@@ -724,9 +735,13 @@ fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError>
     let mut chunk = Zeroizing::new([0u8; KEYFILE_CHUNK_BYTES]);
     let mut total_read = 0usize;
     loop {
-        let n = file
-            .read(&mut *chunk)
-            .map_err(|_| SealError::InvalidInput)?;
+        let n = match file.read(&mut *chunk) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return Err(SealError::InvalidInput);
+            }
+            Err(_) => return Err(SealError::InvalidInput),
+        };
         if n == 0 {
             break;
         }
@@ -739,7 +754,8 @@ fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError>
     if !(MIN_KEYFILE_BYTES..=MAX_KEYFILE_BYTES).contains(&total_read) {
         return Err(SealError::InvalidInput);
     }
+    let finalized = Zeroizing::new(hasher.0.finalize());
     let mut digest = Zeroizing::new([0u8; 32]);
-    digest.copy_from_slice(hasher.0.finalize().as_bytes());
+    digest.copy_from_slice(finalized.as_bytes());
     Ok(digest)
 }

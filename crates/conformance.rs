@@ -13,7 +13,7 @@ use vaelsguard_core::{
     GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat,
     KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LoginBody, LoginMatchKind, ModePolicy, NoteBody,
     Payload, PayloadCodec, PolicyScopeKind, PrincipalKind, PutItemVersionRequest,
-    RotateVaultDekRequest, SecretBody, SecretBytes, SecretField, SlotLayer, SshKeyAlg,
+    RotateVaultDekRequest, SecretBody, SecretBytes, SecretField, SecretText, SlotLayer, SshKeyAlg,
     SshPrivateKey, StoreError, StoreKind, Timestamp, Vault, VaultAuditInput, VaultCapability,
     VaultCertMeta, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultItem, VaultItemKind,
     VaultItemLink, VaultItemVersion, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex,
@@ -24,7 +24,6 @@ use vaelsguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
     WriteKdfConfig,
 };
-use zeroize::Zeroizing;
 
 /// Deterministic synthetic test timestamp rounded to SQLite microsecond precision.
 pub fn ts(unix_secs: i64) -> Timestamp {
@@ -225,9 +224,9 @@ pub fn seal_item_metadata(
     let meta = Payload::ItemMetadata(ItemMetadataBody {
         path,
         folder_id,
-        title: Zeroizing::new(title.to_owned()),
-        tags: vec![Zeroizing::new("conformance".to_owned())],
-        summary: Zeroizing::new("fixture".to_owned()),
+        title: SecretText::new(title),
+        tags: vec![SecretText::new("conformance")],
+        summary: SecretText::new("fixture"),
     });
     let encoded = PayloadCodec::encode(&meta).expect("encode metadata");
     let aad = ContextAad::item_metadata(
@@ -253,9 +252,9 @@ pub fn seal_item_metadata(
 /// Seal a folder label (`0x11` `FolderLabelBody`) with `vaelsguard-folder-v1` AAD.
 pub fn seal_folder_label(ctx: &TestCtx, folder_id: Id, name: &str, row_version: u64) -> Vec<u8> {
     let body = Payload::FolderLabel(FolderLabelBody {
-        name: Zeroizing::new(name.to_owned()),
-        icon: Zeroizing::new(String::new()),
-        notes: Zeroizing::new(String::new()),
+        name: SecretText::new(name),
+        icon: SecretText::new(""),
+        notes: SecretText::new(""),
     });
     let encoded = PayloadCodec::encode(&body).expect("encode folder label");
     let aad = ContextAad::folder_label(
@@ -464,7 +463,7 @@ async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         username: SecretBytes::from_slice(b"ops@example.test"),
         password: SecretBytes::from_slice(b"fixture-login-pw"),
         totp: None,
-        urls: vec![Zeroizing::new("https://console.example.test".to_owned())],
+        urls: vec![SecretText::new("https://console.example.test")],
         recovery_codes: vec![SecretBytes::from_slice(b"REC-0001")],
         custom_fields: vec![],
         notes: SecretBytes::from_slice(b"prod console"),
@@ -680,7 +679,7 @@ async fn test_all_five_item_kinds<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
     );
     let note_payload = Payload::Note(NoteBody {
         body: SecretBytes::from_slice(b"fixture note text"),
-        tags: vec![Zeroizing::new("ops".to_owned())],
+        tags: vec![SecretText::new("ops")],
         custom_fields: vec![],
     });
     let note_ver = make_item_version(

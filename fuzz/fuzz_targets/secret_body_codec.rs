@@ -6,10 +6,9 @@ use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{
     CustomField, CustomFieldKind, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
     KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, NoteBody, Payload,
-    PayloadCodec, SecretBody, SecretBytes, SecretField, SshKeyAlg, SshPrivateKey, VaultItemKind,
-    VaultPath,
+    PayloadCodec, SecretBody, SecretBytes, SecretField, SecretText, SshKeyAlg, SshPrivateKey,
+    VaultItemKind, VaultPath,
 };
-use zeroize::Zeroizing;
 
 const FUZZ_SENTINEL: &str = "VAELSGUARD_FUZZ_SENTINEL_NEVER_LEAK";
 
@@ -62,7 +61,7 @@ fuzz_target!(|data: &[u8]| {
                 username: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
                 password: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
                 totp: None,
-                urls: vec![Zeroizing::new(format!("https://{FUZZ_SENTINEL}.test"))],
+                urls: vec![SecretText::new(format!("https://{FUZZ_SENTINEL}.test"))],
                 recovery_codes: vec![SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes())],
                 custom_fields: vec![CustomField {
                     name: FUZZ_SENTINEL.to_owned(),
@@ -73,20 +72,20 @@ fuzz_target!(|data: &[u8]| {
             }),
             Payload::Note(NoteBody {
                 body: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
-                tags: vec![Zeroizing::new(FUZZ_SENTINEL.to_owned())],
+                tags: vec![SecretText::new(FUZZ_SENTINEL)],
                 custom_fields: vec![],
             }),
             Payload::ItemMetadata(ItemMetadataBody {
                 path: VaultPath::parse("fuzz/item").expect("valid path"),
                 folder_id: Some(Id::from_bytes([0x01; 16])),
-                title: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
-                tags: vec![Zeroizing::new(FUZZ_SENTINEL.to_owned())],
-                summary: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+                title: SecretText::new(FUZZ_SENTINEL),
+                tags: vec![SecretText::new(FUZZ_SENTINEL)],
+                summary: SecretText::new(FUZZ_SENTINEL),
             }),
             Payload::FolderLabel(FolderLabelBody {
-                name: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
-                icon: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
-                notes: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+                name: SecretText::new(FUZZ_SENTINEL),
+                icon: SecretText::new(FUZZ_SENTINEL),
+                notes: SecretText::new(FUZZ_SENTINEL),
             }),
             Payload::Key(KeyBody {
                 key_usage: KeyUsage::Ssh,

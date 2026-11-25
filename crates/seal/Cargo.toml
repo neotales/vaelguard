@@ -23,6 +23,9 @@ subtle = "2.6.1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [features]
 fuzzing = []
 

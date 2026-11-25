@@ -38,7 +38,7 @@ const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Every database object owned by the `"vault"` migration ledger.
-const MANAGED_OBJECTS: [&str; 93] = [
+const MANAGED_OBJECTS: [&str; 95] = [
     // Tables (20)
     "vault_meta",
     "vault_encryption_policy",
@@ -97,7 +97,7 @@ const MANAGED_OBJECTS: [&str; 93] = [
     "vault_change_log_entity",
     "vault_local_unlock_slot_active",
     "vault_sync_remote_vault",
-    // Triggers (37)
+    // Triggers (39)
     "vault_org_ca_ins_refs",
     "vault_org_ca_immutable_fields",
     "vault_org_ca_crl_monotonic",
@@ -119,6 +119,7 @@ const MANAGED_OBJECTS: [&str; 93] = [
     "vault_key_slot_outer_layer_guard_ins",
     "vault_key_slot_outer_layer_guard_upd",
     "vault_key_slot_no_unrevoke",
+    "vault_key_slot_no_delete_revoked",
     "vault_key_slot_escrow_guard_upd",
     "vault_key_slot_escrow_guard_del",
     "vault_item_no_plaintext_title_in_e2ee_ins",
@@ -135,6 +136,7 @@ const MANAGED_OBJECTS: [&str; 93] = [
     "vault_local_unlock_slot_no_lockout_upd",
     "vault_local_unlock_slot_no_lockout_del",
     "vault_local_unlock_slot_no_unrevoke",
+    "vault_local_unlock_slot_no_delete_revoked",
 ];
 
 /// Options controlling how [`open_with_options`] opens and manages a SQLite vault database.
@@ -452,9 +454,14 @@ pub(crate) async fn configure_session(
 pub(crate) async fn verify_and_init_vault_meta(
     pool: &dyn SqlitePool,
     requested_kind: StoreKind,
+    is_disk: bool,
+    litestream_managed: bool,
 ) -> Result<(), OpenError> {
     let mut session = pool
         .acquire_sqlite_async()
+        .await
+        .map_err(OpenError::Database)?;
+    configure_session(&mut *session, is_disk, litestream_managed)
         .await
         .map_err(OpenError::Database)?;
     let mut tx = session
@@ -567,7 +574,13 @@ pub async fn open_with_options(
             .map_err(OpenError::Database)?;
     }
     migrate(&provider).await?;
-    verify_and_init_vault_meta(&provider, options.store_kind).await?;
+    verify_and_init_vault_meta(
+        &provider,
+        options.store_kind,
+        is_disk,
+        options.litestream_managed,
+    )
+    .await?;
 
     Ok(SqliteVaultStore::with_options(
         provider,
@@ -594,7 +607,13 @@ pub async fn open_with_pool<P: SqlitePool>(
             .map_err(OpenError::Database)?;
     }
     migrate_with_pool(&pool).await?;
-    verify_and_init_vault_meta(&pool, options.store_kind).await?;
+    verify_and_init_vault_meta(
+        &pool,
+        options.store_kind,
+        is_disk,
+        options.litestream_managed,
+    )
+    .await?;
     Ok(SqliteVaultStore::with_options(
         pool,
         options.store_kind,
@@ -613,6 +632,14 @@ impl Drop for StagingCleanupGuard<'_> {
     }
 }
 
+#[cfg(feature = "sqlx-compat")]
+fn dest_parent_dir(dest_path: &Path) -> &Path {
+    dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Perform a crash-safe SQLite backup via `VACUUM INTO` inside a `0o700` staging directory,
 /// enforce `0o600` file permissions, verify `PRAGMA integrity_check`, `PRAGMA foreign_key_check`,
 /// and the `vault_audit` hash chain, `sync_all()` the backup file, atomically rename into
@@ -629,10 +656,7 @@ pub(crate) async fn backup_sqlite_to(
     }
     check_no_symlinks_on_existing(dest_path)?;
 
-    let parent = dest_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let parent = dest_parent_dir(dest_path);
     ensure_dir_0700(parent)?;
 
     let staging_dir = parent.join(format!(".vaelsguard-backup-{}", Id::now_v7()));
@@ -727,11 +751,10 @@ async fn run_staged_backup(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|_| StoreError::Store)?;
-        if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::File::open(parent)
-                .and_then(|d| d.sync_all())
-                .map_err(|_| StoreError::Store)?;
-        }
+        let parent = dest_parent_dir(dest_path);
+        std::fs::File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| StoreError::Store)?;
     }
     Ok(())
 }
