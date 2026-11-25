@@ -1,0 +1,1059 @@
+//! End-to-end integration tests invoking the compiled `vaelsguard` CLI binary.
+
+#![allow(
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines
+)]
+
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use serde_json::Value;
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use vaelsguard_server::{KEY_LEN, Settings, app_with};
+
+fn vg_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_vaelsguard")
+}
+
+fn run_cli(args: &[&str], envs: &[(&str, &str)], stdin_bytes: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(vg_bin());
+    cmd.args(args);
+    cmd.env_remove("VAELSGUARD_SERVER");
+    cmd.env_remove("VAELSGUARD_API_KEY");
+    cmd.env_remove("VAELSGUARD_LOCAL_DB");
+    cmd.env_remove("VAELSGUARD_VAULT");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    if let Some(input) = stdin_bytes {
+        cmd.stdin(Stdio::piped());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn vaelsguard");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(input)
+            .expect("write stdin");
+        child.wait_with_output().expect("wait vaelsguard")
+    } else {
+        cmd.output().expect("run vaelsguard")
+    }
+}
+
+fn assert_ok(out: &Output, ctx: &str) {
+    assert!(
+        out.status.success(),
+        "{ctx} failed (status={}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn minimal_x509_pem() -> String {
+    let der = [
+        0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01, 0x00,
+    ];
+    let b64 = B64.encode(der);
+    format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+}
+
+fn spawn_sealed_server(
+    dir: &std::path::Path,
+) -> (String, tokio::runtime::Runtime, tokio::task::JoinHandle<()>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let (base_url, handle) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let host = format!("127.0.0.1:{port}");
+
+        let mut auth_key = [0u8; KEY_LEN];
+        auth_key[0] = 0x77;
+
+        let settings = Settings::new(dir.join("server.sqlite"))
+            .with_key(auth_key)
+            .with_admin("owner@example.com", "OwnerPassword#2026!")
+            .with_allowed_hosts([host])
+            .with_allowed_origins([base_url.clone()]);
+
+        let router = app_with(settings).await.unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (base_url, handle)
+    });
+
+    (base_url, rt, handle)
+}
+
+#[test]
+fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("local-vault.sqlite");
+    let db_str = db_path.to_str().unwrap();
+
+    let keyfile_path = dir.path().join("usb.key");
+    std::fs::write(&keyfile_path, [0x7Au8; 64]).unwrap();
+    let kf_str = keyfile_path.to_str().unwrap();
+
+    let pw = "correct-horse-battery-staple";
+    let recovery_hex = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+
+    let auth_envs = [
+        ("VAELSGUARD_TEST_PASS", pw),
+        ("VAELSGUARD_API_KEY", "should-be-scrubbed-in-child"),
+    ];
+
+    // 1. local init with 2FA (password + keyfile)
+    let out = run_cli(
+        &[
+            "local",
+            "init",
+            "--db",
+            db_str,
+            "--label",
+            "yubikey+pw",
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "local init");
+    let init_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(init_json["slot_label"], "yubikey+pw");
+
+    // Wrong keyfile must fail unlock
+    let bad_kf = dir.path().join("wrong.key");
+    std::fs::write(&bad_kf, [0x00u8; 64]).unwrap();
+    let bad_out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            bad_kf.to_str().unwrap(),
+            "vault",
+            "list",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert!(!bad_out.status.success(), "wrong keyfile must fail");
+
+    // 2. Multi-vault: create personal + work vaults
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "vault",
+            "create",
+            "personal",
+            "--name",
+            "Personal",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "vault create personal");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "vault",
+            "create",
+            "work",
+            "--name",
+            "Work",
+            "--kind",
+            "shared",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "vault create work");
+
+    // 3. Secret set (KV + opaque v1/v2), get, versions, reveal
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "personal",
+            "secret",
+            "set",
+            "db/prod",
+            "--title",
+            "Prod DB",
+            "--kv",
+            "username=pg_app",
+            "--kv",
+            "password=s3cr3t-pg-pass",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "secret set kv");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "personal",
+            "secret",
+            "get",
+            "db/prod",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "secret get");
+    let sec_get: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sec_get["item"]["path"], "db/prod");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "personal",
+            "secret",
+            "reveal",
+            "db/prod",
+            "--field",
+            "password",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "secret reveal --field");
+    assert_eq!(out.stdout, b"s3cr3t-pg-pass");
+
+    // 4. Cert import / get
+    let cert_file = dir.path().join("edge.pem");
+    std::fs::write(&cert_file, minimal_x509_pem()).unwrap();
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "cert",
+            "import",
+            "tls/edge",
+            "--file",
+            cert_file.to_str().unwrap(),
+            "--encoding",
+            "x509_pem",
+            "--subject",
+            "CN=edge.example",
+            "--issuer",
+            "CN=root.example",
+            "--serial",
+            "01",
+            "--not-before",
+            "2026-01-01T00:00:00Z",
+            "--not-after",
+            "2027-01-01T00:00:00Z",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "cert import");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "cert",
+            "get",
+            "tls/edge",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "cert get");
+    let cert_get: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cert_get["cert_meta"]["subject"], "CN=edge.example");
+
+    // 5. Key import / get / link-key / revoke
+    let ssh_seed_file = dir.path().join("deploy.key");
+    std::fs::write(&ssh_seed_file, [0x22u8; 32]).unwrap();
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "key",
+            "import",
+            "ssh/deploy",
+            "--file",
+            ssh_seed_file.to_str().unwrap(),
+            "--usage",
+            "ssh_auth",
+            "--algorithm",
+            "ssh-ed25519",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "key import ssh");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "key",
+            "get",
+            "ssh/deploy",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "key get");
+    let key_get: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(key_get["key_meta"]["algorithm"], "ssh-ed25519");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "cert",
+            "link-key",
+            "tls/edge",
+            "ssh/deploy",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "cert link-key");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "key",
+            "revoke",
+            "ssh/deploy",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "key revoke");
+
+    let revoked_reveal = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "key",
+            "reveal",
+            "ssh/deploy",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert!(
+        !revoked_reveal.status.success(),
+        "revoked key must not reveal"
+    );
+
+    // 6. Login set / reveal (using unlock-password-env + password-env)
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--unlock-password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "personal",
+            "login",
+            "set",
+            "github/work",
+            "--username",
+            "octocat",
+            "--password-env",
+            "LOGIN_ITEM_PW",
+            "--url",
+            "https://github.com",
+            "--notes",
+            "work acct",
+        ],
+        &[("VAELSGUARD_TEST_PASS", pw), ("LOGIN_ITEM_PW", "gh-pw-99")],
+        None,
+    );
+    assert_ok(&out, "login set");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "personal",
+            "login",
+            "reveal",
+            "github/work",
+            "--json",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "login reveal");
+    let login_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(login_json["username"], "octocat");
+    assert_eq!(login_json["password"], "gh-pw-99");
+
+    // 7. Note set / reveal
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "note",
+            "set",
+            "runbook/failover",
+            "--body-stdin",
+            "--tag",
+            "ops",
+        ],
+        &auth_envs,
+        Some(b"Promote replica first."),
+    );
+    assert_ok(&out, "note set");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "--vault",
+            "work",
+            "note",
+            "reveal",
+            "runbook/failover",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "note reveal");
+    assert_eq!(out.stdout, b"Promote replica first.");
+
+    // 8. resolve vg://... (zero trailing garbage)
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "resolve",
+            "vg://personal/secrets/db/prod#password",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "resolve vg://");
+    assert_eq!(out.stdout, b"s3cr3t-pg-pass");
+
+    // 9. local add-slot (recovery key), local list-slots, local revoke-slot
+    let out = run_cli(
+        &[
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "local",
+            "add-slot",
+            "--db",
+            db_str,
+            "--label",
+            "paper-recovery",
+            "--new-recovery-key-env",
+            "RECOVERY_HEX",
+            "--json",
+        ],
+        &[("VAELSGUARD_TEST_PASS", pw), ("RECOVERY_HEX", recovery_hex)],
+        None,
+    );
+    assert_ok(&out, "local add-slot");
+    let rec_slot: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rec_slot_id = rec_slot["id"].as_str().unwrap().to_owned();
+
+    let out = run_cli(
+        &["local", "list-slots", "--db", db_str, "--json"],
+        &[],
+        None,
+    );
+    assert_ok(&out, "local list-slots");
+    let slots_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(slots_json.as_array().unwrap().len(), 2);
+
+    // 10. local backup + unlock & reveal from backup file using recovery key!
+    let backup_path = dir.path().join("backup-vault.sqlite");
+    let backup_str = backup_path.to_str().unwrap();
+    let out = run_cli(
+        &[
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "local",
+            "backup",
+            "--db",
+            db_str,
+            "--out",
+            backup_str,
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "local backup");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            backup_str,
+            "--recovery-key-env",
+            "RECOVERY_HEX",
+            "resolve",
+            "vg://work/notes/runbook/failover",
+        ],
+        &[("RECOVERY_HEX", recovery_hex)],
+        None,
+    );
+    assert_ok(&out, "resolve from backup via recovery key");
+    assert_eq!(out.stdout, b"Promote replica first.");
+
+    // Revoke recovery slot on primary DB; verify recovery slot no longer unlocks primary DB
+    let out = run_cli(
+        &[
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "local",
+            "revoke-slot",
+            "--db",
+            db_str,
+            "--slot-id",
+            &rec_slot_id,
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_ok(&out, "local revoke-slot");
+    let revoked_unlock = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--recovery-key-env",
+            "RECOVERY_HEX",
+            "vault",
+            "list",
+        ],
+        &[("RECOVERY_HEX", recovery_hex)],
+        None,
+    );
+    assert!(
+        !revoked_unlock.status.success(),
+        "revoked slot must not unlock"
+    );
+
+    // 11. local litestream-config
+    let out = run_cli(
+        &[
+            "local",
+            "litestream-config",
+            "--db",
+            db_str,
+            "--replica",
+            "s3://my-vault-bucket/replica",
+        ],
+        &[],
+        None,
+    );
+    assert_ok(&out, "local litestream-config");
+    let yaml = String::from_utf8(out.stdout).unwrap();
+    assert!(yaml.contains("dbs:"));
+    assert!(yaml.contains("s3://my-vault-bucket/replica"));
+
+    // 12. vaelsguard run --env ... -- sh -c ... (proves injection + VAELSGUARD_* scrubbing!)
+    let out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "run",
+            "--env",
+            "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
+            "--env",
+            "INJECTED_USER=vg://personal/logins/github/work#username",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELSGUARD_API_KEY:-SCRUBBED}\" \"${VAELSGUARD_TEST_PASS:-SCRUBBED}\"",
+        ],
+        &[
+            ("VAELSGUARD_TEST_PASS", pw),
+            ("VAELSGUARD_API_KEY", "leak-check-api-key"),
+            ("VAELSGUARD_LOCAL_DB", db_str),
+        ],
+        None,
+    );
+    assert_ok(&out, "vaelsguard run");
+    assert_eq!(out.stdout, b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED");
+
+    // Verify child non-zero exit code is forwarded cleanly
+    let exit_out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "VAELSGUARD_TEST_PASS",
+            "--keyfile",
+            kf_str,
+            "run",
+            "--env",
+            "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
+            "--",
+            "sh",
+            "-c",
+            "exit 42",
+        ],
+        &auth_envs,
+        None,
+    );
+    assert_eq!(exit_out.status.code(), Some(42));
+}
+
+#[test]
+fn live_server_lifecycle_and_bidirectional_sync() {
+    let dir = tempdir().unwrap();
+    let (base_url, _rt, _handle) = spawn_sealed_server(dir.path());
+    let admin_pw = "OwnerPassword#2026!";
+    let kek_hex = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    // 1. server health (unauthenticated, initially sealed)
+    let out = run_cli(
+        &["--server", &base_url, "server", "health", "--json"],
+        &[],
+        None,
+    );
+    assert_ok(&out, "server health");
+    let health: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(health["vault"], true);
+    assert_eq!(health["sealed"], true);
+
+    // 2. server login --issue-api-key
+    let out = run_cli(
+        &[
+            "--server",
+            &base_url,
+            "server",
+            "login",
+            "--email",
+            "owner@example.com",
+            "--password-env",
+            "ADMIN_PW",
+            "--issue-api-key",
+            "cli-e2e-key",
+            "--scopes",
+            "vault:read,vault:reveal,vault:write,vault:delete,vault:admin,keys:manage",
+            "--json",
+        ],
+        &[("ADMIN_PW", admin_pw)],
+        None,
+    );
+    assert_ok(&out, "server login --issue-api-key");
+    let login_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let api_key = login_json["issued_api_key"]["key"]
+        .as_str()
+        .expect("issued api key")
+        .to_owned();
+
+    let srv_envs = [
+        ("VAELSGUARD_SERVER", base_url.as_str()),
+        ("VAELSGUARD_API_KEY", api_key.as_str()),
+    ];
+
+    // 3. server status (sealed) -> server unseal -> server status (unsealed)
+    let out = run_cli(&["server", "status", "--json"], &srv_envs, None);
+    assert_ok(&out, "server status before unseal");
+    let st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(st["sealed"], true);
+
+    let out = run_cli(
+        &[
+            "server",
+            "unseal",
+            "--kek-hex-env",
+            "VAELSGUARD_KEK_HEX",
+            "--json",
+        ],
+        &[
+            ("VAELSGUARD_SERVER", base_url.as_str()),
+            ("VAELSGUARD_API_KEY", api_key.as_str()),
+            ("VAELSGUARD_KEK_HEX", kek_hex),
+        ],
+        None,
+    );
+    assert_ok(&out, "server unseal");
+    let unseal_st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(unseal_st["sealed"], false);
+
+    // 4. vault create
+    let out = run_cli(
+        &[
+            "vault",
+            "create",
+            "team-shared",
+            "--name",
+            "Team Shared",
+            "--kind",
+            "shared",
+            "--json",
+        ],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "remote vault create");
+
+    // 5. secret set v1 & v2, reveal --version 1 & --version 2
+    let out = run_cli(
+        &[
+            "--vault",
+            "team-shared",
+            "secret",
+            "set",
+            "cloud/token",
+            "--value-env",
+            "SEC_VAL",
+        ],
+        &[
+            ("VAELSGUARD_SERVER", base_url.as_str()),
+            ("VAELSGUARD_API_KEY", api_key.as_str()),
+            ("SEC_VAL", "remote-v1"),
+        ],
+        None,
+    );
+    assert_ok(&out, "remote secret set v1");
+
+    let out = run_cli(
+        &[
+            "--vault",
+            "team-shared",
+            "secret",
+            "set",
+            "cloud/token",
+            "--value-env",
+            "SEC_VAL",
+        ],
+        &[
+            ("VAELSGUARD_SERVER", base_url.as_str()),
+            ("VAELSGUARD_API_KEY", api_key.as_str()),
+            ("SEC_VAL", "remote-v2"),
+        ],
+        None,
+    );
+    assert_ok(&out, "remote secret set v2");
+
+    let out = run_cli(
+        &[
+            "--vault",
+            "team-shared",
+            "secret",
+            "reveal",
+            "cloud/token",
+            "--version",
+            "1",
+        ],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "remote secret reveal v1");
+    assert_eq!(out.stdout, b"remote-v1");
+
+    let out = run_cli(
+        &[
+            "--vault",
+            "team-shared",
+            "secret",
+            "reveal",
+            "cloud/token",
+            "--version",
+            "2",
+        ],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "remote secret reveal v2");
+    assert_eq!(out.stdout, b"remote-v2");
+
+    // 6. cert import & key import on remote server
+    let cert_file = dir.path().join("srv.pem");
+    std::fs::write(&cert_file, minimal_x509_pem()).unwrap();
+    let out = run_cli(
+        &[
+            "--vault",
+            "team-shared",
+            "cert",
+            "import",
+            "tls/srv",
+            "--file",
+            cert_file.to_str().unwrap(),
+            "--subject",
+            "CN=srv.example",
+            "--issuer",
+            "CN=ca.example",
+            "--serial",
+            "02",
+            "--not-before",
+            "2026-01-01T00:00:00Z",
+            "--not-after",
+            "2027-01-01T00:00:00Z",
+        ],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "remote cert import");
+
+    let tls_key_file = dir.path().join("srv-tls.key");
+    std::fs::write(&tls_key_file, b"tls-private-key-material").unwrap();
+    let out = run_cli(
+        &[
+            "--vault",
+            "team-shared",
+            "key",
+            "import",
+            "tls/srv-key",
+            "--file",
+            tls_key_file.to_str().unwrap(),
+            "--usage",
+            "tls_private",
+            "--algorithm",
+            "ecdsa-p256",
+        ],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "remote key import");
+
+    // 7. api-key list & role list
+    let out = run_cli(&["api-key", "list", "--json"], &srv_envs, None);
+    assert_ok(&out, "api-key list");
+    let keys_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(keys_json["api_keys"].as_array().unwrap().len(), 0);
+
+    let out = run_cli(&["role", "list", "--json"], &srv_envs, None);
+    assert_ok(&out, "role list");
+    let roles_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_ne!(roles_json["roles"].as_array().unwrap().len(), 0);
+
+    // 8. Bidirectional sync between local 1-file SQLite and remote server!
+    let local_db = dir.path().join("sync-local.sqlite");
+    let local_str = local_db.to_str().unwrap();
+    let local_pw = "sync-local-password-2026";
+
+    let out = run_cli(
+        &[
+            "local",
+            "init",
+            "--db",
+            local_str,
+            "--password-env",
+            "LOCAL_PW",
+        ],
+        &[("LOCAL_PW", local_pw)],
+        None,
+    );
+    assert_ok(&out, "sync local init");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            local_str,
+            "--password-env",
+            "LOCAL_PW",
+            "vault",
+            "create",
+            "team-shared",
+            "--name",
+            "Team Shared",
+            "--kind",
+            "shared",
+        ],
+        &[("LOCAL_PW", local_pw)],
+        None,
+    );
+    assert_ok(&out, "sync local vault create");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            local_str,
+            "--password-env",
+            "LOCAL_PW",
+            "--vault",
+            "team-shared",
+            "secret",
+            "set",
+            "laptop/key",
+            "--value-env",
+            "LAPTOP_VAL",
+        ],
+        &[("LOCAL_PW", local_pw), ("LAPTOP_VAL", "local-secret-v1")],
+        None,
+    );
+    assert_ok(&out, "sync local secret set");
+
+    let out = run_cli(
+        &[
+            "sync",
+            "--local-db",
+            local_str,
+            "--password-env",
+            "LOCAL_PW",
+            "--local-vault",
+            "team-shared",
+            "--server",
+            &base_url,
+            "--remote-vault",
+            "team-shared",
+            "--json",
+        ],
+        &[
+            ("LOCAL_PW", local_pw),
+            ("VAELSGUARD_API_KEY", api_key.as_str()),
+        ],
+        None,
+    );
+    assert_ok(&out, "cli sync");
+    let sync_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sync_json["pulled"], 3); // cloud/token, tls/srv, tls/srv-key
+    assert_eq!(sync_json["pushed"], 1); // laptop/key
+    assert_eq!(sync_json["conflicts"].as_array().unwrap().len(), 0);
+
+    // Confirm remote has laptop/key and local has cloud/token!
+    let out = run_cli(
+        &["resolve", "vg://team-shared/secrets/laptop/key"],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "resolve pushed secret on remote");
+    assert_eq!(out.stdout, b"local-secret-v1");
+
+    let out = run_cli(
+        &[
+            "--local-db",
+            local_str,
+            "--password-env",
+            "LOCAL_PW",
+            "resolve",
+            "vg://team-shared/secrets/cloud/token",
+        ],
+        &[("LOCAL_PW", local_pw)],
+        None,
+    );
+    assert_ok(&out, "resolve pulled secret on local");
+    assert_eq!(out.stdout, b"remote-v2");
+}
