@@ -3,7 +3,7 @@
  *
  * All calls use `credentials: 'same-origin'` and send `x-csrf-token` on
  * unsafe HTTP methods (`POST`, `PUT`, `DELETE`, `PATCH`). Error handling
- * surfaces closed backend error codes (including `503 vault_sealed`) without
+ * surfaces closed backend error codes (including `503 vault_locked`) without
  * echoing raw secrets or internal server paths.
  */
 
@@ -58,13 +58,13 @@ export const VAULT_CAPABILITIES = [
 
 export type VaultCapability = (typeof VAULT_CAPABILITIES)[number];
 
-export type VaultStatusDto = {
-	sealed: boolean;
+export type SystemStatusDto = {
+	locked: boolean;
 	kek_id: string | null;
 	db_mode: DbModeDto;
 };
 
-export type UnsealRequestDto =
+export type UnlockRequestDto =
 	{ passphrase: string; kek_id?: string } | { kek_hex: string; kek_id?: string };
 
 export type MeResponseDto = {
@@ -438,8 +438,8 @@ export class VaultApiError extends Error {
 	}
 }
 
-export function isSealedError(error: unknown): boolean {
-	return error instanceof VaultApiError && (error.status === 503 || error.code === 'vault_sealed');
+export function isLockedError(error: unknown): boolean {
+	return error instanceof VaultApiError && (error.status === 503 || error.code === 'vault_locked');
 }
 
 export function isUnauthorizedError(error: unknown): boolean {
@@ -447,14 +447,14 @@ export function isUnauthorizedError(error: unknown): boolean {
 }
 
 const ERROR_MESSAGES: Record<string, string> = {
-	vault_sealed: 'Vault is sealed. An administrator must unseal the server before accessing vaults.',
+	vault_locked: 'Vault is locked. An administrator must unlock the server before accessing vaults.',
 	unauthorized: 'Your session has expired. Please sign in again.',
 	forbidden: 'You do not have permission to perform this action.',
 	insufficient_scope: 'Your session or API key lacks the required scope.',
 	not_found: 'The requested vault or item was not found.',
 	conflict: 'The item changed concurrently (row version conflict). Refresh and try again.',
 	key_revoked: 'This key has been revoked and its private material can no longer be revealed.',
-	invalid_unseal_key: 'The passphrase or KEK did not match existing vault key slots.',
+	invalid_unlock_key: 'The passphrase or KEK did not match existing vault key slots.',
 	invalid_kek_hex: 'KEK must be exactly 64 hexadecimal characters (32 bytes).',
 	invalid_passphrase: 'Passphrase could not be used for KEK derivation.',
 	provide_kek_hex_or_passphrase: 'Provide either a passphrase or a 64-hex KEK.',
@@ -490,7 +490,7 @@ export function describeVaultError(error: unknown): string {
 		}
 		if (error.status === 401) return ERROR_MESSAGES.unauthorized;
 		if (error.status === 403) return ERROR_MESSAGES.forbidden;
-		if (error.status === 503) return ERROR_MESSAGES.vault_sealed;
+		if (error.status === 503) return ERROR_MESSAGES.vault_locked;
 		return error.code ? `Request failed (${error.status}: ${error.code}).` : error.message;
 	}
 	if (error instanceof ContractError) return error.message;
@@ -622,19 +622,19 @@ export async function removeMemberRole(userId: string, role: string): Promise<vo
 }
 
 // ---------------------------------------------------------------------------
-// Seal / Unseal
+// System Lock / Unlock
 // ---------------------------------------------------------------------------
 
-export async function getVaultStatus(): Promise<VaultStatusDto> {
-	return requestJson<VaultStatusDto>('GET', '/api/v1/vault/status');
+export async function getSystemStatus(): Promise<SystemStatusDto> {
+	return requestJson<SystemStatusDto>('GET', '/api/v1/system/status');
 }
 
-export async function unsealVault(req: UnsealRequestDto): Promise<VaultStatusDto> {
-	return requestJson<VaultStatusDto>('POST', '/api/v1/vault/unseal', req);
+export async function unlockSystem(req: UnlockRequestDto): Promise<SystemStatusDto> {
+	return requestJson<SystemStatusDto>('POST', '/api/v1/system/unlock', req);
 }
 
-export async function sealVault(): Promise<VaultStatusDto> {
-	return requestJson<VaultStatusDto>('POST', '/api/v1/vault/seal');
+export async function lockSystem(): Promise<SystemStatusDto> {
+	return requestJson<SystemStatusDto>('POST', '/api/v1/system/lock');
 }
 
 // ---------------------------------------------------------------------------

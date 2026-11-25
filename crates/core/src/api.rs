@@ -281,7 +281,7 @@ impl<'de> Deserialize<'de> for Base64Bytes {
 }
 
 // ---------------------------------------------------------------------------
-// Health & Seal / Unseal DTOs
+// Health & System Lock / Unlock DTOs
 // ---------------------------------------------------------------------------
 
 /// `GET /health` response when vault routes are mounted.
@@ -291,12 +291,12 @@ pub struct VaultHealthDto {
     pub status: String,
     /// `true` when vault routes are mounted, `false` on bare `router()`.
     pub vault: bool,
-    /// Present when `vault == true`: whether the server KEK is currently sealed.
+    /// Present when `vault == true`: whether the server KEK is currently locked.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sealed: Option<bool>,
+    pub locked: Option<bool>,
 }
 
-/// Database topology reported by `GET /api/v1/vault/status`.
+/// Database topology reported by `GET /api/v1/system/status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbModeDto {
@@ -306,22 +306,22 @@ pub enum DbModeDto {
     Separate,
 }
 
-/// `GET /api/v1/vault/status` response.
+/// `GET /api/v1/system/status` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VaultStatusDto {
-    /// Whether the server KEK is currently sealed.
-    pub sealed: bool,
-    /// Active KEK identifier when unsealed.
+pub struct SystemStatusDto {
+    /// Whether the server KEK is currently locked.
+    pub locked: bool,
+    /// Active KEK identifier when unlocked.
     pub kek_id: Option<String>,
     /// Shared vs separate database deployment mode.
     pub db_mode: DbModeDto,
 }
 
-/// `POST /api/v1/vault/unseal` request body.
+/// `POST /api/v1/system/unlock` request body.
 ///
 /// Supply either `kek_hex` (64 hex chars) OR `passphrase` (Argon2id-derived), never both.
 #[derive(Deserialize, Serialize)]
-pub struct UnsealRequestDto {
+pub struct UnlockRequestDto {
     /// Optional 64-character hex server KEK.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kek_hex: Option<WireSecretText>,
@@ -333,9 +333,9 @@ pub struct UnsealRequestDto {
     pub kek_id: Option<String>,
 }
 
-impl fmt::Debug for UnsealRequestDto {
+impl fmt::Debug for UnlockRequestDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnsealRequestDto")
+        f.debug_struct("UnlockRequestDto")
             .field("has_kek_hex", &self.kek_hex.is_some())
             .field("has_passphrase", &self.passphrase.is_some())
             .field("kek_id", &self.kek_id)

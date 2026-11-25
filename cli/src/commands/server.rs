@@ -48,26 +48,26 @@ pub async fn handle_server(
             let health = client.health().await?;
             emit(json, &health, |h| {
                 println!(
-                    "status={} vault={} sealed={}",
+                    "status={} vault={} locked={}",
                     h.status,
                     h.vault,
-                    h.sealed.map_or_else(|| "n/a".to_owned(), |s| s.to_string())
+                    h.locked.map_or_else(|| "n/a".to_owned(), |s| s.to_string())
                 );
             })
         }
         Some(("status", _)) => {
             let client = connect_remote(root, true)?;
-            let status = client.vault_status().await?;
+            let status = client.system_status().await?;
             emit(json, &status, |s| {
                 println!(
-                    "sealed={} kek_id={} db_mode={:?}",
-                    s.sealed,
+                    "locked={} kek_id={} db_mode={:?}",
+                    s.locked,
                     s.kek_id.as_deref().unwrap_or("none"),
                     s.db_mode
                 );
             })
         }
-        Some(("unseal", args)) => {
+        Some(("unlock", args)) => {
             let client = connect_remote(root, true)?;
             let kek_id = args.get_one::<String>("kek-id").cloned();
             let kek_hex_env = args.get_one::<String>("kek-hex-env");
@@ -79,27 +79,27 @@ pub async fn handle_server(
             }
             let status = if let Some(var) = kek_hex_env {
                 let kek_hex = read_env_hex_32_text(var)?;
-                client.unseal_with_hex(kek_hex, kek_id).await?
+                client.unlock_with_kek_hex(kek_hex, kek_id).await?
             } else if let Some(var) = pass_env {
                 let passphrase = read_env_secret_text(var)?;
-                client.unseal_with_passphrase(passphrase, kek_id).await?
+                client.unlock_with_passphrase(passphrase, kek_id).await?
             } else {
-                let passphrase = prompt_secret_text("Server unseal passphrase: ")?;
-                client.unseal_with_passphrase(passphrase, kek_id).await?
+                let passphrase = prompt_secret_text("Server unlock passphrase: ")?;
+                client.unlock_with_passphrase(passphrase, kek_id).await?
             };
             emit(json, &status, |s| {
                 println!(
-                    "sealed={} kek_id={}",
-                    s.sealed,
+                    "locked={} kek_id={}",
+                    s.locked,
                     s.kek_id.as_deref().unwrap_or("none")
                 );
             })
         }
-        Some(("seal", _)) => {
+        Some(("lock", _)) => {
             let client = connect_remote(root, true)?;
-            let status = client.seal().await?;
+            let status = client.lock_server().await?;
             emit(json, &status, |s| {
-                println!("sealed={}", s.sealed);
+                println!("locked={}", s.locked);
             })
         }
         Some(("login", args)) => handle_server_login(root, args, json).await,

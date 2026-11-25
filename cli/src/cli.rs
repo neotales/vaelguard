@@ -327,10 +327,10 @@ fn server_cmd() -> Command {
         .about("Manage remote vaelsguard-server lifecycle and authentication")
         .subcommand_required(true)
         .subcommand(Command::new("health").about("Query GET /health"))
-        .subcommand(Command::new("status").about("Query GET /api/v1/vault/status"))
+        .subcommand(Command::new("status").about("Query GET /api/v1/system/status"))
         .subcommand(
-            Command::new("unseal")
-                .about("Unseal the remote server KEK")
+            Command::new("unlock")
+                .about("Unlock the remote server KEK")
                 .arg(
                     Arg::new("kek-hex-env")
                         .long("kek-hex-env")
@@ -341,7 +341,7 @@ fn server_cmd() -> Command {
                     Arg::new("passphrase-env")
                         .long("passphrase-env")
                         .value_name("VAR")
-                        .help("Env var holding server unseal passphrase"),
+                        .help("Env var holding server unlock passphrase"),
                 )
                 .arg(
                     Arg::new("kek-id")
@@ -350,7 +350,7 @@ fn server_cmd() -> Command {
                         .help("Optional KEK identifier"),
                 ),
         )
-        .subcommand(Command::new("seal").about("Seal the remote server KEK"))
+        .subcommand(Command::new("lock").about("Lock the remote server KEK"))
         .subcommand(
             Command::new("login")
                 .about("Sign in with email and password, optionally issuing an API key")

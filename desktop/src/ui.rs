@@ -50,7 +50,7 @@ pub enum RightPaneView {
     NewVersion,
     /// Local `VACUUM INTO` backup, Litestream YAML, and Cloud Sync panel.
     BackupAndSync,
-    /// Remote server connection, Seal/Unseal, API keys, Roles/Members, and Audit panel.
+    /// Remote server connection, Lock/Unlock, API keys, Roles/Members, and Audit panel.
     RemoteAdmin,
     /// Custom OKLCH/JSON theme editor and loader.
     CustomTheme,
@@ -114,13 +114,13 @@ pub struct DesktopApp {
     pub litestream_url_edit: TextEdit,
     pub selected_sync_remote_vault_id: Option<Id>,
 
-    // Remote connect / unseal / API key inputs
+    // Remote connect / unlock / API key inputs
     pub remote_url_edit: TextEdit,
     pub remote_email_edit: TextEdit,
     pub remote_auth_secret_edit: TextEdit,
     pub remote_auth_use_api_key: bool,
-    pub remote_unseal_secret_edit: TextEdit,
-    pub remote_unseal_is_hex: bool,
+    pub remote_unlock_secret_edit: TextEdit,
+    pub remote_unlock_is_hex: bool,
     pub api_key_name_edit: TextEdit,
 
     // Custom JSON theme editor
@@ -139,7 +139,7 @@ impl fmt::Debug for DesktopApp {
             .field("entry_secret_edit", &"[redacted]")
             .field("entry_username_edit", &"[redacted]")
             .field("remote_auth_secret_edit", &"[redacted]")
-            .field("remote_unseal_secret_edit", &"[redacted]")
+            .field("remote_unlock_secret_edit", &"[redacted]")
             .finish_non_exhaustive()
     }
 }
@@ -222,8 +222,8 @@ impl DesktopApp {
             remote_email_edit: TextEdit::new("owner@example.com"),
             remote_auth_secret_edit: TextEdit::new("").secure(),
             remote_auth_use_api_key: false,
-            remote_unseal_secret_edit: TextEdit::new("").secure(),
-            remote_unseal_is_hex: false,
+            remote_unlock_secret_edit: TextEdit::new("").secure(),
+            remote_unlock_is_hex: false,
             api_key_name_edit: TextEdit::new("desktop-client"),
             custom_theme_json_edit: TextEdit::new(crate::theme::preset_theme_json(
                 ThemePreset::Dark,
@@ -239,7 +239,7 @@ impl DesktopApp {
         self.entry_secret_edit.replace_text("");
         self.entry_username_edit.replace_text("");
         self.remote_auth_secret_edit.replace_text("");
-        self.remote_unseal_secret_edit.replace_text("");
+        self.remote_unlock_secret_edit.replace_text("");
     }
 
     /// Alias for [`Self::lock_all`]: lock vault, wipe secret inputs, and clear secret clipboard.
@@ -777,32 +777,32 @@ impl DesktopApp {
         }
     }
 
-    fn unseal_remote(&mut self) {
-        let secret = SecretText::new(self.remote_unseal_secret_edit.text.as_str());
-        let is_hex = self.remote_unseal_is_hex;
-        self.remote_unseal_secret_edit.replace_text("");
+    fn unlock_remote(&mut self) {
+        let secret = SecretText::new(self.remote_unlock_secret_edit.text.as_str());
+        let is_hex = self.remote_unlock_is_hex;
+        self.remote_unlock_secret_edit.replace_text("");
 
         let rt = Arc::clone(&self.tokio_rt);
         let res = rt.block_on(async {
             if is_hex {
-                self.backend.unseal_remote_hex(secret, None).await
+                self.backend.unlock_remote_hex(secret, None).await
             } else {
-                self.backend.unseal_remote_passphrase(secret, None).await
+                self.backend.unlock_remote_passphrase(secret, None).await
             }
         });
         match res {
             Ok(status) => self.set_info(format!(
                 "Server status: {}",
-                if status.sealed { "Sealed" } else { "Unsealed" }
+                if status.locked { "Locked" } else { "Unlocked" }
             )),
             Err(e) => self.set_error(e),
         }
     }
 
-    fn seal_remote(&mut self) {
+    fn lock_remote(&mut self) {
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.seal_remote()) {
-            Ok(_) => self.set_info("Remote server sealed."),
+        match rt.block_on(self.backend.lock_remote()) {
+            Ok(_) => self.set_info("Remote server locked."),
             Err(e) => self.set_error(e),
         }
     }
@@ -963,8 +963,8 @@ fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             }
         }
         BackendMode::Remote => match s.backend.remote_status() {
-            Some(st) if st.sealed => ("Remote Sealed", BadgeVariant::Neutral),
-            Some(_) => ("Remote Unsealed", BadgeVariant::Accent),
+            Some(st) if st.locked => ("Remote Locked", BadgeVariant::Neutral),
+            Some(_) => ("Remote Unlocked", BadgeVariant::Accent),
             None => ("Disconnected", BadgeVariant::Subtle),
         },
     };
@@ -2439,14 +2439,14 @@ fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text("Server Seal Control")
+                        text("Server Lock Control")
                             .font(k.ty.ui_medium)
                             .color(c.text_base)
                             .grow(1.0),
                     )
                     .child(
-                        Badge::new(if status.sealed { "Sealed" } else { "Unsealed" })
-                            .variant(if status.sealed {
+                        Badge::new(if status.locked { "Locked" } else { "Unlocked" })
+                            .variant(if status.locked {
                                 BadgeVariant::Neutral
                             } else {
                                 BadgeVariant::Accent
@@ -2457,30 +2457,30 @@ fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
             .child(
                 SegmentedControl::new(
                     &["Passphrase", "64-Hex KEK"],
-                    Some(usize::from(s.remote_unseal_is_hex)),
+                    Some(usize::from(s.remote_unlock_is_hex)),
                 )
-                .label("Unseal secret format")
+                .label("Unlock secret format")
                 .fit()
                 .on_pick(|s: &mut DesktopApp, idx, _| {
-                    s.remote_unseal_is_hex = idx == 1;
-                    s.remote_unseal_secret_edit.replace_text("");
+                    s.remote_unlock_is_hex = idx == 1;
+                    s.remote_unlock_secret_edit.replace_text("");
                 })
                 .build(k)
-                .key("unseal-mode-toggle"),
+                .key("unlock-mode-toggle"),
             )
             .child(
                 Field::new()
-                    .label(if s.remote_unseal_is_hex {
+                    .label(if s.remote_unlock_is_hex {
                         "64-Hex Server KEK"
                     } else {
-                        "Argon2id Unseal Passphrase"
+                        "Argon2id Unlock Passphrase"
                     })
                     .control(
-                        TextInput::new(&s.remote_unseal_secret_edit)
-                            .label("Unseal Secret")
+                        TextInput::new(&s.remote_unlock_secret_edit)
+                            .label("Unlock Secret")
                             .secure()
                             .width(None)
-                            .on_edit(|s: &mut DesktopApp| &mut s.remote_unseal_secret_edit)
+                            .on_edit(|s: &mut DesktopApp| &mut s.remote_unlock_secret_edit)
                             .build(k),
                     )
                     .build(k),
@@ -2489,18 +2489,18 @@ fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                 row()
                     .gap(8.0)
                     .child(
-                        Button::new("Unseal")
+                        Button::new("Unlock")
                             .variant(ButtonVariant::Contrast)
-                            .on_press(|s: &mut DesktopApp| s.unseal_remote())
+                            .on_press(|s: &mut DesktopApp| s.unlock_remote())
                             .build(k)
-                            .key("unseal-remote-btn"),
+                            .key("unlock-remote-btn"),
                     )
                     .child(
-                        Button::new("Seal Server")
+                        Button::new("Lock")
                             .variant(ButtonVariant::Danger)
-                            .on_press(|s: &mut DesktopApp| s.seal_remote())
+                            .on_press(|s: &mut DesktopApp| s.lock_remote())
                             .build(k)
-                            .key("seal-remote-btn"),
+                            .key("lock-remote-btn"),
                     ),
             )
             .child(Divider::horizontal().build(k))

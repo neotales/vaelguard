@@ -74,7 +74,7 @@ const VITE_DEV_ORIGIN_VARIABLE: &str = "VAELSGUARD_VITE_DEV_ORIGIN";
 const VAULT_DB_VARIABLE: &str = "VAELSGUARD_VAULT_DB";
 /// Environment variable enabling Litestream WAL management (`1`/`true`).
 const LITESTREAM_VARIABLE: &str = "VAELSGUARD_LITESTREAM";
-/// Environment variable holding an optional initial 64-hex server KEK (boots sealed if unset).
+/// Environment variable holding an optional initial 64-hex server KEK (boots locked if unset).
 const VAULT_KEK_VARIABLE: &str = "VAELSGUARD_VAULT_KEK";
 /// Default `Host` header values accepted by the loopback listener.
 const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"];
@@ -214,7 +214,7 @@ impl Settings {
         self
     }
 
-    /// Provide an initial 32-byte server vault KEK so the server boots unsealed.
+    /// Provide an initial 32-byte server vault KEK so the server boots unlocked.
     #[must_use]
     pub fn with_initial_vault_kek(mut self, kek: KeyBytes) -> Self {
         self.initial_vault_kek = Some(kek);
@@ -475,7 +475,7 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
         db_mode,
         initial_vault_kek,
     );
-    if let Some(k) = vault_state.seal_key.read().await.as_ref()
+    if let Some(k) = vault_state.lock_key.read().await.as_ref()
         && vault_state
             .verify_kek_against_existing_slots(&k.kek)
             .await
@@ -534,11 +534,11 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
 }
 
 async fn vault_health(State(state): State<VaultServerState>) -> Json<VaultHealthDto> {
-    let sealed = state.is_sealed().await;
+    let locked = state.is_locked().await;
     Json(VaultHealthDto {
         status: "ok".to_owned(),
         vault: true,
-        sealed: Some(sealed),
+        locked: Some(locked),
     })
 }
 

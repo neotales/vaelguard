@@ -1,24 +1,24 @@
 <script lang="ts">
 	/**
-	 * Prominent sealed-vault banner and Unseal card.
+	 * Prominent locked-vault banner and Unlock card.
 	 *
-	 * Admins/owners may unseal via passphrase (Argon2id-derived) or raw 64-hex KEK.
+	 * Admins/owners may unlock via passphrase (Argon2id-derived) or raw 64-hex KEK.
 	 * Input values live in component state only and are cleared in `finally`.
 	 */
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
-	import { describeVaultError, unsealVault, type VaultStatusDto } from '$lib/vault-api';
+	import { describeVaultError, unlockSystem, type SystemStatusDto } from '$lib/vault-api';
 
 	type Props = {
 		isAdmin: boolean;
-		vaultStatus: VaultStatusDto;
-		onunsealed: (status: VaultStatusDto) => void;
+		systemStatus: SystemStatusDto;
+		onunlocked: (status: SystemStatusDto) => void;
 		onunauthorized: () => void;
 	};
 
-	let { isAdmin, vaultStatus, onunsealed, onunauthorized }: Props = $props();
+	let { isAdmin, systemStatus, onunlocked, onunauthorized }: Props = $props();
 
 	let mode = $state<'passphrase' | 'kek_hex'>('passphrase');
 	let passphrase = $state('');
@@ -27,7 +27,7 @@
 	let busy = $state(false);
 	let errorMsg = $state<string | null>(null);
 
-	async function handleUnseal(event: SubmitEvent) {
+	async function handleUnlock(event: SubmitEvent) {
 		event.preventDefault();
 		if (busy) return;
 		errorMsg = null;
@@ -37,7 +37,7 @@
 
 		if (mode === 'passphrase') {
 			if (passphrase === '') {
-				errorMsg = 'Enter the unseal passphrase.';
+				errorMsg = 'Enter the unlock passphrase.';
 				return;
 			}
 		} else {
@@ -50,12 +50,12 @@
 
 		busy = true;
 		try {
-			const status = await unsealVault(
+			const status = await unlockSystem(
 				mode === 'passphrase'
 					? { passphrase, kek_id: optionalId }
 					: { kek_hex: kekHex.trim(), kek_id: optionalId }
 			);
-			onunsealed(status);
+			onunlocked(status);
 		} catch (error) {
 			if (
 				typeof error === 'object' &&
@@ -78,16 +78,16 @@
 <Card.Root class="border-destructive/40 bg-destructive/5">
 	<Card.Header>
 		<div class="flex flex-wrap items-center gap-2">
-			<Badge variant="destructive">Vault Sealed</Badge>
-			<Badge variant="outline" class="font-mono text-[11px]">db:{vaultStatus.db_mode}</Badge>
+			<Badge variant="destructive">Locked</Badge>
+			<Badge variant="outline" class="font-mono text-[11px]">db:{systemStatus.db_mode}</Badge>
 		</div>
-		<Card.Title class="text-base">Server encryption key is sealed</Card.Title>
+		<Card.Title class="text-base">Server encryption key is locked</Card.Title>
 		<Card.Description>
 			{#if isAdmin}
-				Unseal the server KEK in memory to unlock vault listing, secret reads, and writes. Nothing
+				Unlock the server KEK in memory to enable vault listing, secret reads, and writes. Nothing
 				is written to browser storage.
 			{:else}
-				The vault server is currently sealed. An administrator or owner must unseal it before vault
+				The vault server is currently locked. An administrator or owner must unlock it before vault
 				items can be accessed.
 			{/if}
 		</Card.Description>
@@ -95,8 +95,8 @@
 
 	{#if isAdmin}
 		<Card.Content>
-			<form class="flex flex-col gap-4" onsubmit={handleUnseal}>
-				<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Unseal method">
+			<form class="flex flex-col gap-4" onsubmit={handleUnlock}>
+				<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Unlock method">
 					<Button
 						type="button"
 						size="sm"
@@ -127,21 +127,21 @@
 
 				<div class="grid gap-3 sm:grid-cols-3">
 					<div class="flex flex-col gap-1.5 sm:col-span-2">
-						<label for="unseal-secret" class="text-xs font-medium">
-							{mode === 'passphrase' ? 'Server unseal passphrase' : '64-character hex server KEK'}
+						<label for="unlock-secret" class="text-xs font-medium">
+							{mode === 'passphrase' ? 'Server unlock passphrase' : '64-character hex server KEK'}
 						</label>
 						{#if mode === 'passphrase'}
 							<Input
-								id="unseal-secret"
+								id="unlock-secret"
 								bind:value={passphrase}
 								type="password"
 								autocomplete="off"
-								placeholder="Enter unseal passphrase"
+								placeholder="Enter unlock passphrase"
 								disabled={busy}
 							/>
 						{:else}
 							<Input
-								id="unseal-secret"
+								id="unlock-secret"
 								bind:value={kekHex}
 								type="password"
 								autocomplete="off"
@@ -153,9 +153,9 @@
 					</div>
 
 					<div class="flex flex-col gap-1.5">
-						<label for="unseal-kek-id" class="text-xs font-medium">KEK ID</label>
+						<label for="unlock-kek-id" class="text-xs font-medium">KEK ID</label>
 						<Input
-							id="unseal-kek-id"
+							id="unlock-kek-id"
 							bind:value={kekId}
 							type="text"
 							autocomplete="off"
@@ -167,7 +167,7 @@
 
 				<div class="flex flex-wrap items-center gap-3">
 					<Button type="submit" disabled={busy}>
-						{busy ? 'Unsealing…' : 'Unseal Vault'}
+						{busy ? 'Unlocking…' : 'Unlock'}
 					</Button>
 					{#if errorMsg}
 						<p class="text-sm text-destructive" role="alert">{errorMsg}</p>

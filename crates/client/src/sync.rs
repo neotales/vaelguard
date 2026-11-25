@@ -119,7 +119,7 @@ async fn collect_local_changes_since(
 /// - Persists updated sync watermarks in `vault_sync_remote`.
 ///
 /// # Errors
-/// Returns [`ClientError`] if local is locked, remote is sealed/unreachable, sync history was
+/// Returns [`ClientError`] if local is locked, remote is locked/unreachable, sync history was
 /// truncated (`pull_cursor < min_sync_seq`), remote binding mismatches `remote_vault_id`, or sync
 /// operations fail.
 #[allow(clippy::too_many_lines)]

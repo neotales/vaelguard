@@ -321,7 +321,7 @@ async fn health_stays_the_only_vault_claim() {
 
     let (status, body) = client.get("/health").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, r#"{"status":"ok","vault":true,"sealed":true}"#);
+    assert_eq!(body, r#"{"status":"ok","vault":true,"locked":true}"#);
 }
 
 #[tokio::test]

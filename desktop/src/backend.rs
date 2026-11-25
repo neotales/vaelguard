@@ -18,7 +18,7 @@ use vaelsguard_core::api::{
     ApiKeyMetaDto, AuditEntryDto, CreateApiKeyRequestDto, CreateItemRequestDto,
     CreateVaultRequestDto, FolderDto, ItemDetailDto, ItemPayloadDto, ItemSummaryDto,
     ItemVersionMetaDto, KeyFormatDto, MeResponseDto, MemberDto, RevealItemResponseDto, RoleDto,
-    SshPrivateKeyDto, UpdateItemRequestDto, VaultDto, VaultStatusDto,
+    SshPrivateKeyDto, SystemStatusDto, UpdateItemRequestDto, VaultDto,
 };
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, EncryptionMode, Id, KeyBytes, KeyUsage, KeyVisibility,
@@ -595,7 +595,7 @@ pub struct DesktopBackend {
     local_db_path: Option<PathBuf>,
     remote: Option<RemoteClient>,
     remote_me: Option<MeResponseDto>,
-    remote_status: Option<VaultStatusDto>,
+    remote_status: Option<SystemStatusDto>,
     vaults: Vec<VaultSummary>,
     remote_vaults: Vec<VaultSummary>,
     selected_vault_id: Option<Id>,
@@ -797,9 +797,9 @@ impl DesktopBackend {
         &self.unlock_slots
     }
 
-    /// Remote seal/unseal status.
+    /// Remote system lock/unlock status.
     #[must_use]
-    pub const fn remote_status(&self) -> Option<&VaultStatusDto> {
+    pub const fn remote_status(&self) -> Option<&SystemStatusDto> {
         self.remote_status.as_ref()
     }
 
@@ -1122,7 +1122,7 @@ impl DesktopBackend {
     }
 
     async fn finish_remote_connect(&mut self, client: RemoteClient) -> Result<(), ClientError> {
-        let status = client.vault_status().await?;
+        let status = client.system_status().await?;
         let me = client.me().await?;
         self.remote_status = Some(status);
         self.remote_me = Some(me);
@@ -1134,19 +1134,19 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Refresh remote seal/unseal status, vaults, API keys, roles, members, and audit entries.
+    /// Refresh remote lock/unlock status, vaults, API keys, roles, members, and audit entries.
     ///
     /// # Errors
     /// Returns [`ClientError`] if disconnected or HTTP calls fail.
     pub async fn refresh_remote_metadata(&mut self) -> Result<(), ClientError> {
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-        let status = remote.vault_status().await?;
+        let status = remote.system_status().await?;
         self.remote_status = Some(status.clone());
         if let Ok(me) = remote.me().await {
             self.remote_me = Some(me);
         }
 
-        if !status.sealed {
+        if !status.locked {
             self.remote_vaults = remote
                 .list_vaults()
                 .await?
@@ -1188,17 +1188,17 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Unseal the remote server with an Argon2id-derived passphrase.
+    /// Unlock the remote server with an Argon2id-derived passphrase.
     ///
     /// # Errors
     /// Returns [`ClientError`] on unauthorized/wrong passphrase or HTTP failure.
-    pub async fn unseal_remote_passphrase(
+    pub async fn unlock_remote_passphrase(
         &mut self,
         passphrase: SecretText,
         kek_id: Option<String>,
-    ) -> Result<VaultStatusDto, ClientError> {
+    ) -> Result<SystemStatusDto, ClientError> {
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-        let status = remote.unseal_with_passphrase(passphrase, kek_id).await?;
+        let status = remote.unlock_with_passphrase(passphrase, kek_id).await?;
         self.remote_status = Some(status.clone());
         self.refresh_remote_metadata().await?;
         if self.mode == BackendMode::Remote {
@@ -1207,17 +1207,17 @@ impl DesktopBackend {
         Ok(status)
     }
 
-    /// Unseal the remote server with a 64-character hex KEK.
+    /// Unlock the remote server with a 64-character hex KEK.
     ///
     /// # Errors
     /// Returns [`ClientError`] on invalid KEK, forbidden, or HTTP failure.
-    pub async fn unseal_remote_hex(
+    pub async fn unlock_remote_hex(
         &mut self,
         kek_hex: SecretText,
         kek_id: Option<String>,
-    ) -> Result<VaultStatusDto, ClientError> {
+    ) -> Result<SystemStatusDto, ClientError> {
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-        let status = remote.unseal_with_hex(kek_hex, kek_id).await?;
+        let status = remote.unlock_with_kek_hex(kek_hex, kek_id).await?;
         self.remote_status = Some(status.clone());
         self.refresh_remote_metadata().await?;
         if self.mode == BackendMode::Remote {
@@ -1226,13 +1226,13 @@ impl DesktopBackend {
         Ok(status)
     }
 
-    /// Seal the remote server (`POST /api/v1/vault/seal`).
+    /// Lock the remote server (`POST /api/v1/system/lock`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
-    pub async fn seal_remote(&mut self) -> Result<VaultStatusDto, ClientError> {
+    pub async fn lock_remote(&mut self) -> Result<SystemStatusDto, ClientError> {
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-        let status = remote.seal().await?;
+        let status = remote.lock_server().await?;
         self.remote_status = Some(status.clone());
         self.remote_vaults.clear();
         if self.mode == BackendMode::Remote {
@@ -1343,9 +1343,9 @@ impl DesktopBackend {
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let status = remote.vault_status().await?;
+                let status = remote.system_status().await?;
                 self.remote_status = Some(status.clone());
-                if status.sealed {
+                if status.locked {
                     self.vaults.clear();
                     self.items.clear();
                     self.folders.clear();

@@ -22,7 +22,7 @@
 		deleteTypedItem,
 		describeVaultError,
 		getTypedItem,
-		isSealedError,
+		isLockedError,
 		isUnauthorizedError,
 		listTypedItemVersions,
 		restoreTypedItem,
@@ -47,7 +47,7 @@
 		onannounce: (message: string) => void;
 		onmutated: (message: string) => void;
 		ondeleted: (message: string) => void;
-		onsealed: () => void;
+		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
@@ -90,7 +90,7 @@
 		onannounce,
 		onmutated,
 		ondeleted,
-		onsealed,
+		onlocked,
 		onunauthorized
 	}: Props = $props();
 
@@ -288,8 +288,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -335,8 +335,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -371,8 +371,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -400,8 +400,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -425,8 +425,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -459,8 +459,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -482,8 +482,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);

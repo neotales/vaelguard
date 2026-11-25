@@ -1,4 +1,4 @@
-//! Server vault seal/unseal state, Argon2id passphrase KEK derivation, and shared app state.
+//! Server vault lock/unlock state, Argon2id passphrase KEK derivation, and shared app state.
 
 #![allow(clippy::result_large_err)]
 
@@ -14,7 +14,7 @@ use neotales_x_auth_store_sqlite::SqliteStore;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-use vaelsguard_core::api::{DbModeDto, VaultStatusDto};
+use vaelsguard_core::api::{DbModeDto, SystemStatusDto};
 use vaelsguard_core::{
     AuditOutcome, Id, KeyBytes, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
     VaultAuditInput, VaultStore, floor_micros,
@@ -26,26 +26,26 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::auth::DigestKey;
 use crate::vault_auth::CallerContext;
 
-/// Default `kek_id` used when `unseal` omits an explicit key label.
+/// Default `kek_id` used when `unlock` omits an explicit key label.
 pub const DEFAULT_KEK_ID: &str = "kek-v1";
 
-/// In-memory server master KEK held only while unsealed, zeroized on seal and drop.
-pub struct ServerSealKey {
+/// In-memory server master KEK held only while unlocked, zeroized on lock and drop.
+pub struct ServerLockKey {
     /// Logical key identifier (`"kek-v1"` default).
     pub kek_id: String,
     /// 32-byte server master KEK.
     pub kek: KeyBytes,
 }
 
-impl Drop for ServerSealKey {
+impl Drop for ServerLockKey {
     fn drop(&mut self) {
         self.kek_id.zeroize();
     }
 }
 
-impl fmt::Debug for ServerSealKey {
+impl fmt::Debug for ServerLockKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServerSealKey")
+        f.debug_struct("ServerLockKey")
             .field("kek_id", &self.kek_id)
             .field("kek", &"[redacted]")
             .finish()
@@ -69,8 +69,8 @@ pub struct VaultServerState {
     pub cookie_secure: bool,
     /// Deployment DB topology (`shared` vs `separate`).
     pub db_mode: DbModeDto,
-    /// In-memory server KEK (`None` when sealed).
-    pub seal_key: Arc<RwLock<Option<ServerSealKey>>>,
+    /// In-memory server KEK (`None` when locked).
+    pub lock_key: Arc<RwLock<Option<ServerLockKey>>>,
 }
 
 impl fmt::Debug for VaultServerState {
@@ -83,9 +83,9 @@ impl fmt::Debug for VaultServerState {
     }
 }
 
-/// Error returned when unsealing fails.
+/// Error returned when unlocking fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnsealError {
+pub enum UnlockError {
     /// Invalid `hex` / `passphrase` / `kek_id` input.
     InvalidInput,
     /// Candidate KEK failed to unwrap an existing `ServerKek` key slot.
@@ -95,7 +95,7 @@ pub enum UnsealError {
 }
 
 impl VaultServerState {
-    /// Create new shared state, optionally pre-unsealed with `initial_kek`.
+    /// Create new shared state, optionally pre-unlocked with `initial_kek`.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -108,7 +108,7 @@ impl VaultServerState {
         db_mode: DbModeDto,
         initial_kek: Option<KeyBytes>,
     ) -> Self {
-        let initial = initial_kek.map(|kek| ServerSealKey {
+        let initial = initial_kek.map(|kek| ServerLockKey {
             kek_id: DEFAULT_KEK_ID.to_owned(),
             kek,
         });
@@ -120,57 +120,57 @@ impl VaultServerState {
             allowed_origins,
             cookie_secure,
             db_mode,
-            seal_key: Arc::new(RwLock::new(initial)),
+            lock_key: Arc::new(RwLock::new(initial)),
         }
     }
 
-    /// Return `true` while the server KEK is absent (sealed).
-    pub async fn is_sealed(&self) -> bool {
-        self.seal_key.read().await.is_none()
+    /// Return `true` while the server KEK is absent (locked).
+    pub async fn is_locked(&self) -> bool {
+        self.lock_key.read().await.is_none()
     }
 
-    /// Return current seal status DTO.
-    pub async fn seal_status(&self) -> VaultStatusDto {
-        let guard = self.seal_key.read().await;
+    /// Return current system lock status DTO.
+    pub async fn system_status(&self) -> SystemStatusDto {
+        let guard = self.lock_key.read().await;
         match guard.as_ref() {
-            Some(k) => VaultStatusDto {
-                sealed: false,
+            Some(k) => SystemStatusDto {
+                locked: false,
                 kek_id: Some(k.kek_id.clone()),
                 db_mode: self.db_mode,
             },
-            None => VaultStatusDto {
-                sealed: true,
+            None => SystemStatusDto {
+                locked: true,
                 kek_id: None,
                 db_mode: self.db_mode,
             },
         }
     }
 
-    /// Clone the unsealed KEK `(kek_id, KeyBytes)` or return `503 Service Unavailable`.
+    /// Clone the unlocked KEK `(kek_id, KeyBytes)` or return `503 Service Unavailable`.
     ///
     /// # Errors
-    /// Returns a `503` Axum [`Response`] (`{"error":"vault_sealed"}`) when sealed.
-    pub async fn require_unsealed_kek(&self) -> Result<(String, KeyBytes), Response> {
-        let guard = self.seal_key.read().await;
+    /// Returns a `503` Axum [`Response`] (`{"error":"vault_locked"}`) when locked.
+    pub async fn require_unlocked_kek(&self) -> Result<(String, KeyBytes), Response> {
+        let guard = self.lock_key.read().await;
         match guard.as_ref() {
             Some(k) => Ok((k.kek_id.clone(), KeyBytes::new(*k.kek.expose()))),
             None => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": "vault_sealed" })),
+                Json(json!({ "error": "vault_locked" })),
             )
                 .into_response()),
         }
     }
 
     /// Validate `kek_id` string (`1..=64` ASCII bytes in `[a-zA-Z0-9._-]`).
-    pub fn validate_kek_id(kek_id: &str) -> Result<(), UnsealError> {
+    pub fn validate_kek_id(kek_id: &str) -> Result<(), UnlockError> {
         if kek_id.is_empty()
             || kek_id.len() > 64
             || !kek_id
                 .bytes()
                 .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
         {
-            return Err(UnsealError::InvalidInput);
+            return Err(UnlockError::InvalidInput);
         }
         Ok(())
     }
@@ -181,16 +181,16 @@ impl VaultServerState {
     /// with the same passphrase re-derive the identical KEK without extra schema columns.
     ///
     /// # Errors
-    /// Returns [`UnsealError::InvalidInput`] for an empty passphrase or invalid `kek_id`, or
-    /// [`UnsealError::Internal`] if Argon2id or the blocking task fails.
+    /// Returns [`UnlockError::InvalidInput`] for an empty passphrase or invalid `kek_id`, or
+    /// [`UnlockError::Internal`] if Argon2id or the blocking task fails.
     pub async fn derive_kek_from_passphrase(
         tenant_id: Id,
         kek_id: &str,
         passphrase: SecretText,
-    ) -> Result<KeyBytes, UnsealError> {
+    ) -> Result<KeyBytes, UnlockError> {
         Self::validate_kek_id(kek_id)?;
         if passphrase.is_empty() || passphrase.len() > 4096 {
-            return Err(UnsealError::InvalidInput);
+            return Err(UnlockError::InvalidInput);
         }
         let mut hasher = Sha256::new();
         hasher.update(b"vaelsguard-server-kek-salt-v1\0");
@@ -199,7 +199,7 @@ impl VaultServerState {
         let salt: [u8; 32] = hasher.finalize().into();
 
         tokio::task::spawn_blocking(move || {
-            let params = Params::new(65_536, 3, 1, Some(32)).map_err(|_| UnsealError::Internal)?;
+            let params = Params::new(65_536, 3, 1, Some(32)).map_err(|_| UnlockError::Internal)?;
             let mut blocks = Zeroizing::new(vec![Block::new(); params.block_count()]);
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
             let mut out = Zeroizing::new([0u8; 32]);
@@ -210,23 +210,23 @@ impl VaultServerState {
                     &mut *out,
                     &mut *blocks,
                 )
-                .map_err(|_| UnsealError::Internal)?;
+                .map_err(|_| UnlockError::Internal)?;
             Ok(KeyBytes::from_zeroizing(out))
         })
         .await
-        .map_err(|_| UnsealError::Internal)?
+        .map_err(|_| UnlockError::Internal)?
     }
 
     /// Verify `candidate_kek` against ALL existing non-revoked `ServerKek` key slots in the
     /// tenant (including trashed vaults).
     ///
     /// # Errors
-    /// Returns [`UnsealError::InvalidKey`] if any non-revoked `ServerKek` slot fails AEAD
+    /// Returns [`UnlockError::InvalidKey`] if any non-revoked `ServerKek` slot fails AEAD
     /// authentication or carries a mismatched `kek_id`.
     pub async fn verify_kek_against_existing_slots(
         &self,
         candidate_kek: &KeyBytes,
-    ) -> Result<(), UnsealError> {
+    ) -> Result<(), UnlockError> {
         self.verify_kek_against_existing_slots_with_id(None, candidate_kek)
             .await
     }
@@ -235,12 +235,12 @@ impl VaultServerState {
         &self,
         expected_kek_id: Option<&str>,
         candidate_kek: &KeyBytes,
-    ) -> Result<(), UnsealError> {
+    ) -> Result<(), UnlockError> {
         let slots = self
             .vault_store
             .list_server_kek_slots(self.tenant_id)
             .await
-            .map_err(|_| UnsealError::Internal)?;
+            .map_err(|_| UnlockError::Internal)?;
         for slot in slots {
             let aad = ContextAad::key_slot(
                 slot.tenant_id,
@@ -253,7 +253,7 @@ impl VaultServerState {
                 slot.principal_id,
                 slot.recipient_key_id,
             )
-            .map_err(|_| UnsealError::Internal)?;
+            .map_err(|_| UnlockError::Internal)?;
             let (hdr, pt) = VgEnvelope::open(
                 KeyMaterial::Symmetric(candidate_kek),
                 KeyKind::SymmetricKey,
@@ -261,38 +261,38 @@ impl VaultServerState {
                 &aad,
                 &slot.wrapped_dek,
             )
-            .map_err(|_| UnsealError::InvalidKey)?;
+            .map_err(|_| UnlockError::InvalidKey)?;
             if let Some(expected) = expected_kek_id
                 && let Some(slot_kek_id) = hdr.header_ext.kek_id.as_deref()
                 && slot_kek_id != expected
             {
-                return Err(UnsealError::InvalidKey);
+                return Err(UnlockError::InvalidKey);
             }
             if !matches!(
                 PayloadCodec::decode(pt.expose()),
                 Ok(Payload::WrappedDek(_))
             ) {
-                return Err(UnsealError::Internal);
+                return Err(UnlockError::Internal);
             }
         }
         Ok(())
     }
 
-    /// Verify and install `candidate_kek`, holding `seal_key.write()` across verification,
+    /// Verify and install `candidate_kek`, holding `lock_key.write()` across verification,
     /// `vault_audit` append, and key installation.
     ///
     /// # Errors
-    /// Returns [`UnsealError`] if `kek_id` is invalid, the server is already unsealed with a
+    /// Returns [`UnlockError`] if `kek_id` is invalid, the server is already unlocked with a
     /// different key, verification fails against existing slots, or audit persistence fails.
-    pub async fn unseal(
+    pub async fn unlock(
         &self,
         kek_id: String,
         candidate_kek: KeyBytes,
         caller: &CallerContext,
-    ) -> Result<(), UnsealError> {
+    ) -> Result<(), UnlockError> {
         Self::validate_kek_id(&kek_id)?;
-        let now = floor_micros(Timestamp::now_utc()).map_err(|_| UnsealError::Internal)?;
-        let mut guard = self.seal_key.write().await;
+        let now = floor_micros(Timestamp::now_utc()).map_err(|_| UnlockError::Internal)?;
+        let mut guard = self.lock_key.write().await;
 
         if let Some(existing) = guard.as_ref() {
             let matches_existing = existing.kek_id == kek_id
@@ -306,18 +306,18 @@ impl VaultServerState {
                         actor_kind: caller.principal_kind,
                         actor_id: Some(caller.user_id),
                         token_id: caller.token_id,
-                        action: "vault.unseal".to_owned(),
+                        action: "system.unlock".to_owned(),
                         subject_kind: Some("server_kek".to_owned()),
                         subject_id: None,
                         outcome: AuditOutcome::Denied,
                         ip: caller.ip.clone(),
                         user_agent: caller.user_agent.clone(),
-                        detail_code: Some("invalid_unseal_key".to_owned()),
+                        detail_code: Some("invalid_unlock_key".to_owned()),
                         created_at: now,
                     })
                     .await
-                    .map_err(|_| UnsealError::Internal)?;
-                return Err(UnsealError::InvalidKey);
+                    .map_err(|_| UnlockError::Internal)?;
+                return Err(UnlockError::InvalidKey);
             }
         }
 
@@ -325,7 +325,7 @@ impl VaultServerState {
             .verify_kek_against_existing_slots_with_id(Some(&kek_id), &candidate_kek)
             .await
         {
-            if err == UnsealError::InvalidKey {
+            if err == UnlockError::InvalidKey {
                 self.vault_store
                     .append_audit(VaultAuditInput {
                         id: Id::now_v7(),
@@ -334,17 +334,17 @@ impl VaultServerState {
                         actor_kind: caller.principal_kind,
                         actor_id: Some(caller.user_id),
                         token_id: caller.token_id,
-                        action: "vault.unseal".to_owned(),
+                        action: "system.unlock".to_owned(),
                         subject_kind: Some("server_kek".to_owned()),
                         subject_id: None,
                         outcome: AuditOutcome::Denied,
                         ip: caller.ip.clone(),
                         user_agent: caller.user_agent.clone(),
-                        detail_code: Some("invalid_unseal_key".to_owned()),
+                        detail_code: Some("invalid_unlock_key".to_owned()),
                         created_at: now,
                     })
                     .await
-                    .map_err(|_| UnsealError::Internal)?;
+                    .map_err(|_| UnlockError::Internal)?;
             }
             return Err(err);
         }
@@ -357,7 +357,7 @@ impl VaultServerState {
                 actor_kind: caller.principal_kind,
                 actor_id: Some(caller.user_id),
                 token_id: caller.token_id,
-                action: "vault.unseal".to_owned(),
+                action: "system.unlock".to_owned(),
                 subject_kind: Some("server_kek".to_owned()),
                 subject_id: None,
                 outcome: AuditOutcome::Ok,
@@ -367,22 +367,22 @@ impl VaultServerState {
                 created_at: now,
             })
             .await
-            .map_err(|_| UnsealError::Internal)?;
+            .map_err(|_| UnlockError::Internal)?;
 
-        *guard = Some(ServerSealKey {
+        *guard = Some(ServerLockKey {
             kek_id,
             kek: candidate_kek,
         });
         Ok(())
     }
 
-    /// Seal the server by appending `vault.seal` audit and then dropping and zeroizing the
-    /// in-memory KEK while holding `seal_key.write()`.
+    /// Lock the server by appending `system.lock` audit and then dropping and zeroizing the
+    /// in-memory KEK while holding `lock_key.write()`.
     ///
     /// # Errors
     /// Returns [`StoreError`] if audit persistence fails.
-    pub async fn seal(&self, caller: &CallerContext) -> Result<(), StoreError> {
-        let mut guard = self.seal_key.write().await;
+    pub async fn lock(&self, caller: &CallerContext) -> Result<(), StoreError> {
+        let mut guard = self.lock_key.write().await;
         let now = floor_micros(Timestamp::now_utc())?;
         self.vault_store
             .append_audit(VaultAuditInput {
@@ -392,7 +392,7 @@ impl VaultServerState {
                 actor_kind: caller.principal_kind,
                 actor_id: Some(caller.user_id),
                 token_id: caller.token_id,
-                action: "vault.seal".to_owned(),
+                action: "system.lock".to_owned(),
                 subject_kind: Some("server_kek".to_owned()),
                 subject_id: None,
                 outcome: AuditOutcome::Ok,

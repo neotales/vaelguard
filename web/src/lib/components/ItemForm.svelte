@@ -14,7 +14,7 @@
 		createLink,
 		createTypedItem,
 		describeVaultError,
-		isSealedError,
+		isLockedError,
 		isUnauthorizedError,
 		updateTypedItem,
 		type CertEncoding,
@@ -37,7 +37,7 @@
 		availableKeys: ItemSummaryDto[];
 		onclose: () => void;
 		onsaved: (item: ItemSummaryDto, isNew: boolean) => void;
-		onsealed: () => void;
+		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
@@ -48,7 +48,7 @@
 		availableKeys,
 		onclose,
 		onsaved,
-		onsealed,
+		onlocked,
 		onunauthorized
 	}: Props = $props();
 
@@ -441,9 +441,9 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
+			if (isLockedError(error)) {
 				clearSensitiveInputs();
-				onsealed();
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);

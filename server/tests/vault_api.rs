@@ -23,8 +23,8 @@ use vaelsguard_core::api::{
     KeyPayloadDto, ListAuditResponseDto, ListChangesResponseDto, ListItemVersionsResponseDto,
     ListItemsResponseDto, ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto,
     LoginPayloadDto, MeResponseDto, NotePayloadDto, RevealItemResponseDto, SecretFieldDto,
-    SecretPayloadDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto, UpdateItemRequestDto,
-    VaultDto, VaultStatusDto, WireKeyBytes, WireSecretBytes, WireSecretText,
+    SecretPayloadDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto, SystemStatusDto,
+    UpdateItemRequestDto, VaultDto, WireKeyBytes, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
     CertEncoding, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
@@ -353,10 +353,10 @@ async fn dual_channel_auth_roles_api_keys_and_mixed_auth_rejection() {
 }
 
 #[tokio::test]
-async fn seal_unseal_db_modes_and_wrong_key_rejection() {
+async fn lock_unlock_db_modes_and_wrong_key_rejection() {
     let dir = tempfile::tempdir().expect("tempdir");
 
-    // 1. Shared single-DB mode (vault_database = None) booting sealed
+    // 1. Shared single-DB mode (vault_database = None) booting locked
     let shared_db = dir.path().join("shared.sqlite");
     let shared_router = app_with(
         Settings::new(&shared_db)
@@ -371,32 +371,33 @@ async fn seal_unseal_db_modes_and_wrong_key_rejection() {
         .sign_in("admin@example.test", "admin-pass-1234")
         .await;
 
-    // Health reports vault: true, sealed: true
+    // Health reports vault: true, locked: true
     let (st, health_body) = client.req(Method::GET, "/health", "").await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(health_body, r#"{"status":"ok","vault":true,"sealed":true}"#);
+    assert_eq!(health_body, r#"{"status":"ok","vault":true,"locked":true}"#);
 
-    let (st, status_body) = client.req(Method::GET, "/api/v1/vault/status", "").await;
+    let (st, status_body) = client.req(Method::GET, "/api/v1/system/status", "").await;
     assert_eq!(st, StatusCode::OK);
-    let status: VaultStatusDto = serde_json::from_str(&status_body).unwrap();
-    assert!(status.sealed);
+    let status: SystemStatusDto = serde_json::from_str(&status_body).unwrap();
+    assert!(status.locked);
     assert_eq!(status.db_mode, DbModeDto::Shared);
 
-    // Vault routes return 503 while sealed
-    let (st, _) = client.req(Method::GET, "/api/v1/vaults", "").await;
+    // Vault routes return 503 while locked
+    let (st, locked_body) = client.req(Method::GET, "/api/v1/vaults", "").await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(locked_body.contains("vault_locked"), "{locked_body}");
 
-    // Unseal with passphrase
-    let (st, unseal_body) = client
+    // Unlock with passphrase
+    let (st, unlock_body) = client
         .req(
             Method::POST,
-            "/api/v1/vault/unseal",
-            &json!({ "passphrase": "server-unseal-passphrase-v1" }).to_string(),
+            "/api/v1/system/unlock",
+            &json!({ "passphrase": "server-unlock-passphrase-v1" }).to_string(),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{unseal_body}");
-    let status2: VaultStatusDto = serde_json::from_str(&unseal_body).unwrap();
-    assert!(!status2.sealed);
+    assert_eq!(st, StatusCode::OK, "{unlock_body}");
+    let status2: SystemStatusDto = serde_json::from_str(&unlock_body).unwrap();
+    assert!(!status2.locked);
 
     // Create a ServerSealed vault so a ServerKek slot exists
     let (st, vault_body) = client
@@ -419,8 +420,8 @@ async fn seal_unseal_db_modes_and_wrong_key_rejection() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{vault_body}");
 
-    // Seal again -> 503
-    let (st, _) = client.req(Method::POST, "/api/v1/vault/seal", "").await;
+    // Lock again -> 503
+    let (st, _) = client.req(Method::POST, "/api/v1/system/lock", "").await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = client.req(Method::GET, "/api/v1/vaults", "").await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
@@ -429,7 +430,7 @@ async fn seal_unseal_db_modes_and_wrong_key_rejection() {
     let (st, _) = client
         .req(
             Method::POST,
-            "/api/v1/vault/unseal",
+            "/api/v1/system/unlock",
             &json!({ "passphrase": "wrong-passphrase" }).to_string(),
         )
         .await;
@@ -439,8 +440,8 @@ async fn seal_unseal_db_modes_and_wrong_key_rejection() {
     let (st, _) = client
         .req(
             Method::POST,
-            "/api/v1/vault/unseal",
-            &json!({ "passphrase": "server-unseal-passphrase-v1" }).to_string(),
+            "/api/v1/system/unlock",
+            &json!({ "passphrase": "server-unlock-passphrase-v1" }).to_string(),
         )
         .await;
     assert_eq!(st, StatusCode::OK);
@@ -474,11 +475,11 @@ async fn seal_unseal_db_modes_and_wrong_key_rejection() {
         .sign_in("sep@example.test", "sep-pass-1234")
         .await;
     let (st, sep_status_body) = sep_client
-        .req(Method::GET, "/api/v1/vault/status", "")
+        .req(Method::GET, "/api/v1/system/status", "")
         .await;
     assert_eq!(st, StatusCode::OK);
-    let sep_status: VaultStatusDto = serde_json::from_str(&sep_status_body).unwrap();
-    assert!(!sep_status.sealed);
+    let sep_status: SystemStatusDto = serde_json::from_str(&sep_status_body).unwrap();
+    assert!(!sep_status.locked);
     assert_eq!(sep_status.db_mode, DbModeDto::Separate);
 }
 
@@ -1389,7 +1390,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
 
     for get_uri in [
         "/api/v1/me".to_owned(),
-        "/api/v1/vault/status".to_owned(),
+        "/api/v1/system/status".to_owned(),
         "/api/v1/vaults".to_owned(),
         format!("/api/v1/vaults/{}/folders", vault.id),
         format!("/api/v1/vaults/{}/items", vault.id),
@@ -1406,7 +1407,11 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
             format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
             String::new(),
         ),
-        (Method::POST, "/api/v1/vault/seal".to_owned(), String::new()),
+        (
+            Method::POST,
+            "/api/v1/system/lock".to_owned(),
+            String::new(),
+        ),
         (Method::GET, "/api/v1/api-keys".to_owned(), String::new()),
         (Method::GET, "/api/v1/audit".to_owned(), String::new()),
         (Method::GET, "/api/v1/roles".to_owned(), String::new()),
@@ -2189,8 +2194,8 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     assert_eq!(st, StatusCode::BAD_REQUEST, "{pt_err}");
     assert!(pt_err.contains("plaintext_forbidden_in_client_e2ee_double"));
 
-    // 7. Seal + pre-extraction 503 on malformed JSON + audit 503 + bad kek_id rejected
-    let (st, _) = owner.req(Method::POST, "/api/v1/vault/seal", "").await;
+    // 7. Lock + pre-extraction 503 on malformed JSON + audit 503 + bad kek_id rejected
+    let (st, _) = owner.req(Method::POST, "/api/v1/system/lock", "").await;
     assert_eq!(st, StatusCode::OK);
     let (st, _) = owner
         .req(Method::POST, "/api/v1/vaults", "{not-valid-json")
@@ -2201,7 +2206,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     let (st, _) = owner
         .req(
             Method::POST,
-            "/api/v1/vault/unseal",
+            "/api/v1/system/unlock",
             &json!({ "kek_hex": "0".repeat(64), "kek_id": "bad/kek!" }).to_string(),
         )
         .await;
@@ -2228,7 +2233,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
     let (st, _) = owner
         .req(
             Method::POST,
-            "/api/v1/vault/unseal",
+            "/api/v1/system/unlock",
             &json!({ "kek_hex": kek_hex }).to_string(),
         )
         .await;

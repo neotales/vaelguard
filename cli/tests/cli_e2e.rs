@@ -66,7 +66,7 @@ fn minimal_x509_pem() -> String {
     format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
 }
 
-fn spawn_sealed_server(
+fn spawn_locked_server(
     dir: &std::path::Path,
 ) -> (String, tokio::runtime::Runtime, tokio::task::JoinHandle<()>) {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -755,11 +755,11 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
 #[test]
 fn live_server_lifecycle_and_bidirectional_sync() {
     let dir = tempdir().unwrap();
-    let (base_url, _rt, _handle) = spawn_sealed_server(dir.path());
+    let (base_url, _rt, _handle) = spawn_locked_server(dir.path());
     let admin_pw = "OwnerPassword#2026!";
     let kek_hex = "3333333333333333333333333333333333333333333333333333333333333333";
 
-    // 1. server health (unauthenticated, initially sealed)
+    // 1. server health (unauthenticated, initially locked)
     let out = run_cli(
         &["--server", &base_url, "server", "health", "--json"],
         &[],
@@ -768,7 +768,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     assert_ok(&out, "server health");
     let health: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(health["vault"], true);
-    assert_eq!(health["sealed"], true);
+    assert_eq!(health["locked"], true);
 
     // 2. server login --issue-api-key
     let out = run_cli(
@@ -802,16 +802,16 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         ("VAELSGUARD_API_KEY", api_key.as_str()),
     ];
 
-    // 3. server status (sealed) -> server unseal -> server status (unsealed)
+    // 3. server status (locked) -> server unlock -> server status (unlocked)
     let out = run_cli(&["server", "status", "--json"], &srv_envs, None);
-    assert_ok(&out, "server status before unseal");
+    assert_ok(&out, "server status before unlock");
     let st: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(st["sealed"], true);
+    assert_eq!(st["locked"], true);
 
     let out = run_cli(
         &[
             "server",
-            "unseal",
+            "unlock",
             "--kek-hex-env",
             "VAELSGUARD_KEK_HEX",
             "--json",
@@ -823,9 +823,9 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         ],
         None,
     );
-    assert_ok(&out, "server unseal");
-    let unseal_st: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(unseal_st["sealed"], false);
+    assert_ok(&out, "server unlock");
+    let unlock_st: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(unlock_st["locked"], false);
 
     // 4. vault create
     let out = run_cli(
