@@ -5,25 +5,39 @@
 CREATE UNIQUE INDEX auth_user_tenant_id ON auth_user(tenant_id, id);
 CREATE UNIQUE INDEX auth_role_tenant_id ON auth_role(tenant_id, id);
 CREATE UNIQUE INDEX auth_permission_tenant_id ON auth_permission(tenant_id, id);
-CREATE UNIQUE INDEX auth_membership_tenant_user ON auth_membership(tenant_id, user_id);
-CREATE UNIQUE INDEX auth_membership_tenant_id ON auth_membership(tenant_id, id);
 CREATE UNIQUE INDEX auth_group_tenant_id ON auth_group(tenant_id, id);
 CREATE UNIQUE INDEX auth_service_account_tenant_id ON auth_service_account(tenant_id, id);
+CREATE UNIQUE INDEX auth_invitation_tenant_id ON auth_invitation(tenant_id, id);
 
--- 2. Rebuild join tables with explicit tenant_id and composite tenant-aligned foreign keys.
+-- 2. Rebuild auth_membership and join tables with explicit tenant_id and composite tenant-aligned foreign keys.
+-- auth_membership_new is built first so child tables can reference it before dropping the v1 auth_membership table under foreign_keys=ON.
+CREATE TABLE auth_membership_new(
+    id BLOB PRIMARY KEY CHECK(length(id)=16),
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id)=16) REFERENCES auth_tenant(id),
+    user_id BLOB NOT NULL CHECK(length(user_id)=16),
+    status TEXT NOT NULL,
+    FOREIGN KEY (tenant_id, user_id) REFERENCES auth_user(tenant_id, id)
+);
+CREATE UNIQUE INDEX auth_membership_tenant_user ON auth_membership_new(tenant_id, user_id);
+CREATE UNIQUE INDEX auth_membership_tenant_id ON auth_membership_new(tenant_id, id);
+INSERT INTO auth_membership_new(id, tenant_id, user_id, status)
+SELECT m.id, m.tenant_id, m.user_id, m.status
+FROM auth_membership m
+JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id;
+
 CREATE TABLE auth_group_member_new(
     tenant_id BLOB NOT NULL CHECK(length(tenant_id)=16),
     group_id BLOB NOT NULL CHECK(length(group_id)=16),
     membership_id BLOB NOT NULL CHECK(length(membership_id)=16),
     PRIMARY KEY(group_id, membership_id),
     FOREIGN KEY (tenant_id, group_id) REFERENCES auth_group(tenant_id, id),
-    FOREIGN KEY (tenant_id, membership_id) REFERENCES auth_membership(tenant_id, id)
+    FOREIGN KEY (tenant_id, membership_id) REFERENCES auth_membership_new(tenant_id, id)
 );
 INSERT INTO auth_group_member_new(tenant_id, group_id, membership_id)
 SELECT g.tenant_id, gm.group_id, gm.membership_id
 FROM auth_group_member gm
 JOIN auth_group g ON g.id = gm.group_id
-JOIN auth_membership m ON m.id = gm.membership_id AND m.tenant_id = g.tenant_id;
+JOIN auth_membership_new m ON m.id = gm.membership_id AND m.tenant_id = g.tenant_id;
 DROP TABLE auth_group_member;
 ALTER TABLE auth_group_member_new RENAME TO auth_group_member;
 CREATE INDEX auth_group_member_membership ON auth_group_member(tenant_id, membership_id);
@@ -33,17 +47,20 @@ CREATE TABLE auth_membership_role_new(
     membership_id BLOB NOT NULL CHECK(length(membership_id)=16),
     role_id BLOB NOT NULL CHECK(length(role_id)=16),
     PRIMARY KEY(membership_id, role_id),
-    FOREIGN KEY (tenant_id, membership_id) REFERENCES auth_membership(tenant_id, id),
+    FOREIGN KEY (tenant_id, membership_id) REFERENCES auth_membership_new(tenant_id, id),
     FOREIGN KEY (tenant_id, role_id) REFERENCES auth_role(tenant_id, id)
 );
 INSERT INTO auth_membership_role_new(tenant_id, membership_id, role_id)
 SELECT m.tenant_id, mr.membership_id, mr.role_id
 FROM auth_membership_role mr
-JOIN auth_membership m ON m.id = mr.membership_id
+JOIN auth_membership_new m ON m.id = mr.membership_id
 JOIN auth_role r ON r.id = mr.role_id AND r.tenant_id = m.tenant_id;
 DROP TABLE auth_membership_role;
 ALTER TABLE auth_membership_role_new RENAME TO auth_membership_role;
 CREATE INDEX auth_membership_role_role ON auth_membership_role(tenant_id, role_id);
+
+DROP TABLE auth_membership;
+ALTER TABLE auth_membership_new RENAME TO auth_membership;
 
 CREATE TABLE auth_role_permission_new(
     tenant_id BLOB NOT NULL CHECK(length(tenant_id)=16),
@@ -61,6 +78,23 @@ JOIN auth_permission p ON p.id = rp.permission_id AND p.tenant_id = r.tenant_id;
 DROP TABLE auth_role_permission;
 ALTER TABLE auth_role_permission_new RENAME TO auth_role_permission;
 CREATE INDEX auth_role_permission_perm ON auth_role_permission(tenant_id, permission_id);
+
+CREATE TABLE auth_invitation_role_new(
+    tenant_id BLOB NOT NULL CHECK(length(tenant_id)=16),
+    invitation_id BLOB NOT NULL CHECK(length(invitation_id)=16),
+    role_id BLOB NOT NULL CHECK(length(role_id)=16),
+    PRIMARY KEY(invitation_id, role_id),
+    FOREIGN KEY (tenant_id, invitation_id) REFERENCES auth_invitation(tenant_id, id),
+    FOREIGN KEY (tenant_id, role_id) REFERENCES auth_role(tenant_id, id)
+);
+INSERT INTO auth_invitation_role_new(tenant_id, invitation_id, role_id)
+SELECT i.tenant_id, ir.invitation_id, ir.role_id
+FROM auth_invitation_role ir
+JOIN auth_invitation i ON i.id = ir.invitation_id
+JOIN auth_role r ON r.id = ir.role_id AND r.tenant_id = i.tenant_id;
+DROP TABLE auth_invitation_role;
+ALTER TABLE auth_invitation_role_new RENAME TO auth_invitation_role;
+CREATE INDEX auth_invitation_role_role ON auth_invitation_role(tenant_id, role_id);
 
 -- 3. Group roles, service-account roles, and group service-account memberships.
 CREATE TABLE auth_group_role(

@@ -770,10 +770,21 @@ async fn near_expiry_session_slides_and_sets_cookie() {
         .execute(&database.pool)
         .await
         .unwrap();
-    let app = router(&database, tenant, true).into_router();
+    let app = router(&database, tenant, true)
+        .into_router()
+        .layer(Extension(ConnectInfo(SocketAddr::from((
+            [198, 51, 100, 42],
+            44444,
+        )))));
     let (status, headers, _) = send(
         &app,
-        get("/session", Some(&format!("neotales.session={token}"))),
+        Request::builder()
+            .method("GET")
+            .uri("/session")
+            .header(header::COOKIE, format!("neotales.session={token}"))
+            .header(header::USER_AGENT, "sliding-agent/3")
+            .body(Body::empty())
+            .expect("request"),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -789,12 +800,20 @@ async fn near_expiry_session_slides_and_sets_cookie() {
         Timestamp::parse(&updated, &time::format_description::well_known::Rfc3339).unwrap()
             > Timestamp::now_utc() + time::Duration::hours(23)
     );
-    let audit: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM auth_audit WHERE action='auth.session.extended'")
-            .fetch_one(&database.pool)
+    let audit =
+        sqlx::query("SELECT ip, user_agent FROM auth_audit WHERE action='auth.session.extended'")
+            .fetch_all(&database.pool)
             .await
             .unwrap();
-    assert_eq!(audit, 1);
+    assert_eq!(audit.len(), 1);
+    assert_eq!(
+        audit[0].get::<Option<String>, _>("ip").as_deref(),
+        Some("198.51.100.42")
+    );
+    assert_eq!(
+        audit[0].get::<Option<String>, _>("user_agent").as_deref(),
+        Some("sliding-agent/3")
+    );
 }
 
 #[cfg(all(feature = "password", feature = "session"))]
@@ -3185,12 +3204,7 @@ async fn revoke_api_key_requires_active_membership_before_parsing_id() {
     // Even with a malformed id, a non-member session is rejected 403 before parse_id.
     let (status, _, _) = send(
         &app,
-        delete(
-            "/api-keys/not-a-uuid",
-            Some(&session),
-            Some(&csrf),
-            None,
-        ),
+        delete("/api-keys/not-a-uuid", Some(&session), Some(&csrf), None),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);

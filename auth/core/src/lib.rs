@@ -585,9 +585,18 @@ pub trait AuthStore: Send + Sync {
     }
     /// Insert a keyed digest of a recovery code.
     ///
+    /// When `audit` is `Some`, its row commits in the same transaction.
+    ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
-    async fn insert_recovery_code(&self, id: Id, user: Id, digest: &[u8]) -> Result<(), AuthError> {
-        let _ = (id, user, digest);
+    async fn insert_recovery_code(
+        &self,
+        id: Id,
+        user: Id,
+        digest: &[u8],
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (id, user, digest, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Atomically consume one unspent recovery code belonging to the user.

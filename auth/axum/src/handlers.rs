@@ -646,13 +646,8 @@ pub async fn session<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
 ) -> Response {
-    let mut response = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let mut response = match presented(&state, check).await {
         Ok(session) => (StatusCode::OK, Json(session_json(&session))).into_response(),
         Err(response) => response,
     };
@@ -711,14 +706,21 @@ async fn extend_checked_session<S: AuthStore>(
 #[cfg(feature = "session")]
 async fn presented<S: AuthStore>(
     state: &AuthState<S>,
-    token: Option<Zeroizing<String>>,
-    refresh: Option<crate::SessionRefresh>,
+    check: SessionCheck,
 ) -> Result<neotales_x_auth_core::Session, Response> {
-    let Some(token) = token else {
+    let Some(token) = check.token else {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
     let mut session = presented_readonly(state, &token).await?;
-    extend_checked_session(state, &token, &mut session, refresh, None, None).await?;
+    extend_checked_session(
+        state,
+        &token,
+        &mut session,
+        check.refresh,
+        check.ip.as_deref(),
+        check.user_agent.as_deref(),
+    )
+    .await?;
     Ok(session)
 }
 
@@ -752,13 +754,8 @@ pub async fn sessions<S: AuthStore + 'static>(
     State(state): State<AuthState<S>>,
     request: Request,
 ) -> Response {
-    let mut response = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let mut response = match presented(&state, check).await {
         Ok(session) => match state.auth().list_sessions(&session, now()).await {
             Ok(sessions) => (StatusCode::OK, Json(session_list_json(&sessions))).into_response(),
             Err(error) => auth_error(error),
@@ -782,13 +779,8 @@ pub async fn revoke_session<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let session = match presented(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -819,13 +811,8 @@ pub async fn revoke_others<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let session = match presented(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -846,13 +833,8 @@ pub async fn revoke_all<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let session = match presented(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1020,13 +1002,8 @@ pub async fn change_password<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let session = match presented(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1075,13 +1052,8 @@ pub async fn change_email<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let session = match presented(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1108,13 +1080,8 @@ pub async fn delete_user<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let session = match presented(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };

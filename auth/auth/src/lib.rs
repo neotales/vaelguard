@@ -121,6 +121,8 @@ const ACTION_MFA_DENIED: &str = "auth.mfa.denied";
 const ACTION_MFA_ENROLLED: &str = "auth.mfa.enrolled";
 #[cfg(feature = "mfa")]
 const ACTION_MFA_ENABLED: &str = "auth.mfa.enabled";
+#[cfg(feature = "mfa")]
+const ACTION_MFA_RECOVERY_ISSUED: &str = "auth.mfa.recovery_issued";
 
 #[cfg(feature = "password")]
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
@@ -519,7 +521,8 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         }
         let mut raw = Zeroizing::new([0u8; 20]);
         getrandom::fill(raw.as_mut()).map_err(|_| AuthError::Store)?;
-        let ciphertext = mfa::encrypt_secret_for_key_id(key_id, key, raw.as_ref(), user.as_bytes())?;
+        let ciphertext =
+            mfa::encrypt_secret_for_key_id(key_id, key, raw.as_ref(), user.as_bytes())?;
         let audit = self.audit_event(
             meta,
             None,
@@ -604,13 +607,32 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn issue_recovery_code(&self, user: Id) -> Result<Secret, AuthError> {
+        self.issue_recovery_code_with(None, user, Timestamp::now_utc())
+            .await
+    }
+
+    #[cfg(feature = "mfa")]
+    async fn issue_recovery_code_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        user: Id,
+        now: Timestamp,
+    ) -> Result<Secret, AuthError> {
         if self.store.load_mfa(user).await?.enabled_at.is_none() {
             return Err(AuthError::Unauthorized);
         }
         let code = random_secret()?;
         let digest = versioned(keyed(&self.key, "mfa-recovery", code.expose()));
+        let audit = self.audit_event(
+            meta,
+            None,
+            Some(user),
+            ACTION_MFA_RECOVERY_ISSUED,
+            Some(("user", user)),
+            "ok",
+        );
         self.store
-            .insert_recovery_code(Id::now_v7(), user, &digest)
+            .insert_recovery_code(Id::now_v7(), user, &digest, audit, now)
             .await?;
         Ok(code)
     }
@@ -3368,6 +3390,19 @@ impl<S: AuthStore> Call<'_, S> {
     ) -> Result<(), AuthError> {
         self.auth
             .confirm_totp_with(Some(self.meta()), user, key_id, key, code, now)
+            .await
+    }
+
+    /// [`Auth::issue_recovery_code`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::issue_recovery_code`].
+    #[cfg(feature = "mfa")]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn issue_recovery_code(&self, user: Id) -> Result<Secret, AuthError> {
+        self.auth
+            .issue_recovery_code_with(Some(self.meta()), user, Timestamp::now_utc())
             .await
     }
 

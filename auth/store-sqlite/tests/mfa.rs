@@ -54,14 +54,26 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         panic!("expected pending login")
     };
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "000000", mfa::CURRENT_KEY_ID, &key, now)
-            .await,
+        auth.finish_mfa(
+            pending.token().expose(),
+            "000000",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now
+        )
+        .await,
         Err(AuthError::Unauthorized)
     ));
     // Replaying the confirmation TOTP code in the same 30s window is denied.
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "287082", mfa::CURRENT_KEY_ID, &key, now)
-            .await,
+        auth.finish_mfa(
+            pending.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now
+        )
+        .await,
         Err(AuthError::Unauthorized)
     ));
     let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_session")
@@ -72,16 +84,28 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     let next_window = Timestamp::from_unix_timestamp(60).unwrap();
     let next_code = mfa::totp_code(secret, 60);
     let session = auth
-        .finish_mfa(pending.token().expose(), &next_code, mfa::CURRENT_KEY_ID, &key, next_window)
+        .finish_mfa(
+            pending.token().expose(),
+            &next_code,
+            mfa::CURRENT_KEY_ID,
+            &key,
+            next_window,
+        )
         .await
         .unwrap();
     auth.resolve_session(session.token().expose(), next_window)
         .await
         .unwrap();
     assert!(
-        auth.finish_mfa(pending.token().expose(), &next_code, mfa::CURRENT_KEY_ID, &key, next_window)
-            .await
-            .is_err()
+        auth.finish_mfa(
+            pending.token().expose(),
+            &next_code,
+            mfa::CURRENT_KEY_ID,
+            &key,
+            next_window
+        )
+        .await
+        .is_err()
     );
 
     let recovery = auth.issue_recovery_code(user.id).await.unwrap();
@@ -163,7 +187,7 @@ async fn recovery_digest_is_consumed_once_for_its_owner() {
         .unwrap();
     let digest = [3; 32];
     store
-        .insert_recovery_code(Id::now_v7(), user.id, &digest)
+        .insert_recovery_code(Id::now_v7(), user.id, &digest, None, now)
         .await
         .unwrap();
     assert_eq!(
@@ -221,7 +245,8 @@ async fn enroll_does_not_store_plaintext_allows_unconfirmed_restart_and_blocks_c
         .unwrap();
     // Once confirmed, re-enrolling must be refused with Conflict.
     assert!(matches!(
-        auth.enroll_totp(user.id, mfa::CURRENT_KEY_ID, &[2; 32]).await,
+        auth.enroll_totp(user.id, mfa::CURRENT_KEY_ID, &[2; 32])
+            .await,
         Err(AuthError::Conflict)
     ));
 }
@@ -396,7 +421,10 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
         b"12345678901234567890",
         u64::try_from(t_step2.unix_timestamp()).unwrap(),
     );
-    let attempt_1 = auth.begin_sign_in(tenant, &user.email, t_step2).await.unwrap();
+    let attempt_1 = auth
+        .begin_sign_in(tenant, &user.email, t_step2)
+        .await
+        .unwrap();
     let SignInResult::Pending(pending_1) = auth
         .finish_sign_in(
             attempt_1,
@@ -516,7 +544,7 @@ async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
     six_char_digest.push(1);
     six_char_digest.extend_from_slice(&keyed);
     store
-        .insert_recovery_code(Id::now_v7(), user.id, &six_char_digest)
+        .insert_recovery_code(Id::now_v7(), user.id, &six_char_digest, None, now)
         .await
         .unwrap();
 
@@ -596,11 +624,12 @@ async fn social_sign_in_enforces_mfa_challenge() {
         .unwrap_err(),
         AuthError::Unauthorized
     );
-    let unverified_users: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM auth_user WHERE email='unverified-direct@example.test'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let unverified_users: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_user WHERE email='unverified-direct@example.test'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(unverified_users, 0);
     let SignInResult::Session(first) = auth
         .complete_social_sign_in(
@@ -955,8 +984,8 @@ async fn v1_primary_mfa_factor_migrates_and_verifies_while_new_enrollments_use_m
 
     // AES-256-GCM(key=[2; 32], nonce=[1; 12], aad=[0x11; 16], plaintext=b"12345678901234567890")
     const LEGACY_RAW_CIPHERTEXT: [u8; 48] = [
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 151, 226, 76, 125, 50, 2, 219, 179, 31, 31, 60, 209, 26,
-        229, 120, 96, 76, 173, 157, 27, 175, 228, 52, 194, 120, 124, 52, 10, 217, 217, 237, 57,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 151, 226, 76, 125, 50, 2, 219, 179, 31, 31, 60, 209,
+        26, 229, 120, 96, 76, 173, 157, 27, 175, 228, 52, 194, 120, 124, 52, 10, 217, 217, 237, 57,
         239, 188, 93, 96,
     ];
 
@@ -991,14 +1020,16 @@ async fn v1_primary_mfa_factor_migrates_and_verifies_while_new_enrollments_use_m
     let now_str = "1970-01-01T00:00:59.000000000Z";
     let pw_hash = hash_password(b"a sufficient password").unwrap();
 
-    sqlx::query("INSERT INTO auth_tenant(id,name,status,created_at,updated_at) VALUES(?,?,'active',?,?)")
-        .bind(tenant.as_bytes().as_slice())
-        .bind("v1-mfa")
-        .bind(now_str)
-        .bind(now_str)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_tenant(id,name,status,created_at,updated_at) VALUES(?,?,'active',?,?)",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .bind("v1-mfa")
+    .bind(now_str)
+    .bind(now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     for (uid, email) in [
         (legacy_user, "legacy-mfa@example.test"),
@@ -1022,22 +1053,26 @@ async fn v1_primary_mfa_factor_migrates_and_verifies_while_new_enrollments_use_m
             .unwrap();
     }
 
-    sqlx::query("INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at) VALUES(?,?,?,?)")
-        .bind(legacy_user.as_bytes().as_slice())
-        .bind(LEGACY_RAW_CIPHERTEXT.as_slice())
-        .bind(mfa::LEGACY_KEY_ID)
-        .bind(now_str)
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at) VALUES(?,?,?,?)")
-        .bind(unknown_user.as_bytes().as_slice())
-        .bind(LEGACY_RAW_CIPHERTEXT.as_slice())
-        .bind("unknown-v0")
-        .bind(now_str)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at) VALUES(?,?,?,?)",
+    )
+    .bind(legacy_user.as_bytes().as_slice())
+    .bind(LEGACY_RAW_CIPHERTEXT.as_slice())
+    .bind(mfa::LEGACY_KEY_ID)
+    .bind(now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at) VALUES(?,?,?,?)",
+    )
+    .bind(unknown_user.as_bytes().as_slice())
+    .bind(LEGACY_RAW_CIPHERTEXT.as_slice())
+    .bind("unknown-v0")
+    .bind(now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // Upgrade v1 -> v2.
     let provider = SqlitePoolProvider::connect(SqliteConfig::new(path))

@@ -115,7 +115,9 @@ async fn open_enforces_unix_permissions_refuses_symlinks_and_enables_pragmas() {
 
     // Disk-backed file: SQLite URIs are rejected so 0700/0600 + symlink checks cannot be bypassed.
     let uri_path = format!("file:{}?mode=rwc", dir.path().join("uri.sqlite").display());
-    let uri_err = open(&uri_path).await.expect_err("file: URI must be refused");
+    let uri_err = open(&uri_path)
+        .await
+        .expect_err("file: URI must be refused");
     assert!(matches!(uri_err, OpenError::Database(_)));
     let upper_uri_err = open("FILE:/tmp/bypass.sqlite")
         .await
@@ -473,6 +475,8 @@ async fn upgrade_from_v1_with_foreign_keys_on_drops_cross_tenant_edge_rows() {
     let perm_a = Id::now_v7();
     let perm_b = Id::now_v7();
     let group_a = Id::now_v7();
+    let inv_a = Id::now_v7();
+    let cross_membership = Id::now_v7();
     let now_str = "2026-11-24T00:00:00.000000000Z";
 
     for (tid, name) in [(tenant_a, "ta"), (tenant_b, "tb")] {
@@ -502,6 +506,8 @@ async fn upgrade_from_v1_with_foreign_keys_on_drops_cross_tenant_edge_rows() {
     for (mid, tid, uid) in [
         (membership_a, tenant_a, user_a),
         (membership_b, tenant_b, user_b),
+        // Cross-tenant membership pointing tenant_a -> user_b (must be dropped on upgrade).
+        (cross_membership, tenant_a, user_b),
     ] {
         sqlx::query(
             "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?,?,?,'active')",
@@ -580,6 +586,30 @@ async fn upgrade_from_v1_with_foreign_keys_on_drops_cross_tenant_edge_rows() {
         .await
         .unwrap();
 
+    sqlx::query(
+        "INSERT INTO auth_invitation(id,tenant_id,email,token_digest,expires_at) VALUES(?,?,?,?,?)",
+    )
+    .bind(inv_a.as_bytes().as_slice())
+    .bind(tenant_a.as_bytes().as_slice())
+    .bind("inv@example.test")
+    .bind(b"inv-digest-1".as_slice())
+    .bind(now_str)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO auth_invitation_role(invitation_id,role_id) VALUES(?,?)")
+        .bind(inv_a.as_bytes().as_slice())
+        .bind(role_a.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_invitation_role(invitation_id,role_id) VALUES(?,?)")
+        .bind(inv_a.as_bytes().as_slice())
+        .bind(role_b.as_bytes().as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
     // 3. Upgrade v1 -> v2 via open() with PRAGMA foreign_keys = ON enforced on every connection.
     let store = open(path).await.expect("upgrade v1 -> v2 with FK ON");
     drop(store);
@@ -591,6 +621,10 @@ async fn upgrade_from_v1_with_foreign_keys_on_drops_cross_tenant_edge_rows() {
         .unwrap();
     assert!(fk_violations.is_empty());
 
+    let membership_count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_membership")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let gm_count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_group_member")
         .fetch_one(&pool)
         .await
@@ -603,7 +637,44 @@ async fn upgrade_from_v1_with_foreign_keys_on_drops_cross_tenant_edge_rows() {
         .fetch_one(&pool)
         .await
         .unwrap();
+    let ir_count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_invitation_role")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(membership_count, 2);
     assert_eq!(gm_count, 1);
     assert_eq!(mr_count, 1);
     assert_eq!(rp_count, 1);
+    assert_eq!(ir_count, 1);
+
+    // Composite FKs must reject cross-tenant inserts after upgrade.
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let cross_m = sqlx::query(
+        "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?,?,?,'active')",
+    )
+    .bind(Id::now_v7().as_bytes().as_slice())
+    .bind(tenant_a.as_bytes().as_slice())
+    .bind(user_b.as_bytes().as_slice())
+    .execute(&pool)
+    .await;
+    assert!(
+        cross_m.is_err(),
+        "composite FK must reject cross-tenant auth_membership"
+    );
+
+    let cross_ir = sqlx::query(
+        "INSERT INTO auth_invitation_role(tenant_id,invitation_id,role_id) VALUES(?,?,?)",
+    )
+    .bind(tenant_a.as_bytes().as_slice())
+    .bind(inv_a.as_bytes().as_slice())
+    .bind(role_b.as_bytes().as_slice())
+    .execute(&pool)
+    .await;
+    assert!(
+        cross_ir.is_err(),
+        "composite FK must reject cross-tenant auth_invitation_role"
+    );
 }

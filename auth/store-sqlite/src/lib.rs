@@ -39,7 +39,7 @@ const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Every application object the migration owns, so a pre-existing schema cannot be
 /// mistaken for a fresh one. The ledger tables are deliberately absent: the backend
 /// creates them before this list is checked.
-const MANAGED_OBJECTS: [&str; 55] = [
+const MANAGED_OBJECTS: [&str; 57] = [
     "auth_tenant",
     "auth_user",
     "auth_user_email_live",
@@ -73,10 +73,12 @@ const MANAGED_OBJECTS: [&str; 55] = [
     "auth_permission_tenant_id",
     "auth_membership_tenant_user",
     "auth_membership_tenant_id",
+    "auth_invitation_tenant_id",
     "auth_group_tenant_id",
     "auth_service_account_tenant_id",
     "auth_group_member_membership",
     "auth_membership_role_role",
+    "auth_invitation_role_role",
     "auth_role_permission_perm",
     "auth_group_role",
     "auth_group_role_role",
@@ -1264,17 +1266,23 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         id_value: Id,
         user: Id,
         digest: &[u8],
+        audit: Option<AuditEvent>,
+        now: Timestamp,
     ) -> Result<(), AuthError> {
         let parameters = [id(id_value), id(user), bytes(digest)];
         let mut connection = self.acquire_configured().await?;
-        connection
-            .execute_async(
-                "INSERT INTO auth_recovery_code(id,user_id,code_digest) VALUES(?,?,?)",
-                QueryOptions::new().bind_all(&parameters),
-            )
+        let mut tx = connection
+            .begin_async(TxOptions::default())
             .await
             .map_err(error)?;
-        Ok(())
+        tx.execute_async(
+            "INSERT INTO auth_recovery_code(id,user_id,code_digest) VALUES(?,?,?)",
+            QueryOptions::new().bind_all(&parameters),
+        )
+        .await
+        .map_err(error)?;
+        backfill_user_tenant_and_audit(&mut *tx, user, audit, now).await?;
+        tx.commit_async().await.map_err(error)
     }
 
     async fn consume_recovery_code(
@@ -1866,7 +1874,11 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         }
         if let Some(mut event) = audit {
             event.actor_id = Some(event.actor_id.unwrap_or(user));
-            audit_row(&mut *tx, Some(&event), now).await?;
+            if event.subject_kind.is_none() {
+                event.subject_kind = Some("user".to_owned());
+                event.subject_id = Some(user);
+            }
+            backfill_user_tenant_and_audit(&mut *tx, user, Some(event), now).await?;
         }
         tx.commit_async().await.map_err(error)?;
         Ok(user)
@@ -2888,6 +2900,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         }
         for role in &invitation.role_ids {
             let parameters = [
+                id(invitation.tenant_id),
                 id(invitation.id),
                 id(*role),
                 id(*role),
@@ -2895,7 +2908,7 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             ];
             let count = tx
                 .execute_async(
-                    "INSERT INTO auth_invitation_role(invitation_id,role_id) SELECT ?,? WHERE EXISTS(SELECT 1 FROM auth_role WHERE id=? AND tenant_id=?)",
+                    "INSERT INTO auth_invitation_role(tenant_id,invitation_id,role_id) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM auth_role WHERE id=? AND tenant_id=?)",
                     QueryOptions::new().bind_all(&parameters),
                 )
                 .await
@@ -2974,9 +2987,9 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             .map_err(error)?;
             membership_id
         };
-        let parameters = [id(tenant), id(membership), id(invitation)];
+        let parameters = [id(tenant), id(membership), id(tenant), id(invitation)];
         tx.execute_async(
-            "INSERT INTO auth_membership_role(tenant_id,membership_id,role_id) SELECT ?,?,role_id FROM auth_invitation_role WHERE invitation_id=? ON CONFLICT(membership_id,role_id) DO NOTHING",
+            "INSERT INTO auth_membership_role(tenant_id,membership_id,role_id) SELECT ?,?,role_id FROM auth_invitation_role WHERE tenant_id=? AND invitation_id=? ON CONFLICT(membership_id,role_id) DO NOTHING",
             QueryOptions::new().bind_all(&parameters),
         )
         .await
@@ -2984,6 +2997,10 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         if let Some(mut event) = audit {
             event.tenant_id = Some(event.tenant_id.unwrap_or(tenant));
             event.actor_id = Some(event.actor_id.unwrap_or(user));
+            if event.subject_kind.is_none() {
+                event.subject_kind = Some("membership".to_owned());
+                event.subject_id = Some(membership);
+            }
             audit_row(&mut *tx, Some(&event), now).await?;
         }
         tx.commit_async().await.map_err(error)?;
