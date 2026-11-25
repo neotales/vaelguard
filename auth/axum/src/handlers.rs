@@ -802,6 +802,7 @@ pub async fn revoke_session<S: AuthStore + 'static>(
             let mut response = StatusCode::NO_CONTENT.into_response();
             if id == session.id {
                 append_cookie(&mut response, &cleared_session_cookie(&state));
+                rotate_csrf_cookie(&state, &mut response);
             }
             response
         }

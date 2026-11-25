@@ -196,6 +196,25 @@ impl<S: AuthStore> Auth<'_, S> {
             }
             Err(error) => return Err(error),
         };
+        match self.store.find_membership(tenant, user.id).await {
+            Ok(membership)
+                if membership.status == neotales_x_auth_core::MembershipStatus::Suspended =>
+            {
+                self.record(
+                    meta,
+                    Some(tenant),
+                    Some(user.id),
+                    crate::ACTION_SESSION_DENIED,
+                    Some(("user", user.id)),
+                    "denied",
+                    now,
+                )
+                .await?;
+                return Err(AuthError::Unauthorized);
+            }
+            Ok(_) | Err(AuthError::NotFound) => {}
+            Err(error) => return Err(error),
+        }
         let records = self.store.list_passkeys(user.id).await?;
         if records.is_empty() {
             self.record(

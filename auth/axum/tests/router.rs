@@ -1049,7 +1049,7 @@ async fn revoke_one_moves_only_the_named_session_of_the_caller() {
     .await;
     assert_eq!(status, StatusCode::OK, "the presented session survives");
 
-    // Revoking the presented session clears its cookie.
+    // Revoking the presented session clears its cookie and rotates the CSRF cookie.
     let (status, headers, _) = send(
         &app,
         delete(
@@ -1065,6 +1065,12 @@ async fn revoke_one_moves_only_the_named_session_of_the_caller() {
         cookie_header(&headers, "neotales.session").is_some_and(|text| text.contains("Max-Age=0")),
         "the current session's cookie is cleared"
     );
+    let rotated_csrf = cookie_header(&headers, "neotales.csrf")
+        .and_then(|text| text.split(';').next())
+        .and_then(|pair| pair.split_once('='))
+        .map(|(_, value)| value.to_owned())
+        .expect("revoking current session must rotate CSRF cookie");
+    assert_ne!(rotated_csrf, csrf);
     let (status, _, _) = send(
         &app,
         get("/session", Some(&format!("neotales.session={first}"))),
@@ -1466,8 +1472,9 @@ async fn the_secure_choice_comes_from_the_constructor() {
     let secure = AuthRouter::new(Arc::clone(&database.store), tenant, [9; 32], true).into_router();
     let (_, headers, _) = send(&secure, get("/session", None)).await;
     assert!(
-        cookie_header(&headers, "neotales.csrf").is_some_and(|text| text.contains("; Secure")),
-        "the constructor's `true` marks the cookie Secure"
+        cookie_header(&headers, "__Host-neotales.csrf")
+            .is_some_and(|text| text.contains("; Secure") && text.contains("; Path=/")),
+        "the constructor's `true` defaults to __Host- and marks the cookie Secure"
     );
 
     let plain = router(&database, tenant, false).into_router();

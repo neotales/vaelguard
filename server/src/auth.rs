@@ -995,7 +995,7 @@ fn split_host_authority(value: &str) -> Option<(&str, Option<&str>)> {
     }
     if let Some(after_bracket) = value.strip_prefix('[') {
         let (host, rest) = after_bracket.split_once(']')?;
-        if host.is_empty() {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         if rest.is_empty() {
@@ -1087,7 +1087,7 @@ pub(crate) async fn security_headers(request: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    if !is_static_asset && !headers.contains_key(header::CACHE_CONTROL) {
+    if !is_static_asset {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
@@ -1681,11 +1681,66 @@ mod tests {
             "127.0.0.1:8787/path",
             "127.0.0.1:8787?q=1",
             "127.0.0.1:8787@evil.test",
+            "[not-ipv6]:8787",
+            "[::1::2]:8787",
             "evil.test:8787",
             "",
         ] {
             assert!(!host_matches("127.0.0.1:8787", bad), "{bad}");
         }
+        assert!(!host_matches("[not-ipv6]:8787", "[not-ipv6]:8787"));
+    }
+
+    #[tokio::test]
+    async fn security_headers_overwrites_existing_cache_control_on_non_static_routes() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::http::{HeaderValue, Request, StatusCode, header};
+        use axum::middleware;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use tower::ServiceExt as _;
+
+        let app = Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    let mut resp = StatusCode::OK.into_response();
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=3600"),
+                    );
+                    resp
+                }),
+            )
+            .route(
+                "/_app/chunk.js",
+                get(|| async {
+                    let mut resp = StatusCode::OK.into_response();
+                    resp.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    );
+                    resp
+                }),
+            )
+            .layer(middleware::from_fn(super::security_headers));
+
+        let api_resp = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(api_resp.headers()[header::CACHE_CONTROL], "no-store");
+
+        let static_resp = app
+            .oneshot(Request::get("/_app/chunk.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            static_resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
     }
 
     #[tokio::test]

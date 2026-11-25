@@ -119,10 +119,14 @@ pub mod default {
     pub use crate::social::{social_callback, social_start};
 }
 
-/// The cookie used for the session bearer unless the application replaces it.
+/// The cookie used for the session bearer on plain HTTP unless the application replaces it.
 pub const DEFAULT_SESSION_COOKIE: &str = "neotales.session";
-/// The cookie used for the double-submit token unless the application replaces it.
+/// The cookie used for the double-submit token on plain HTTP unless the application replaces it.
 pub const DEFAULT_CSRF_COOKIE: &str = "neotales.csrf";
+/// The `__Host-` prefixed session cookie used by default when `cookie_secure = true`.
+pub const DEFAULT_SECURE_SESSION_COOKIE: &str = "__Host-neotales.session";
+/// The `__Host-` prefixed CSRF cookie used by default when `cookie_secure = true`.
+pub const DEFAULT_SECURE_CSRF_COOKIE: &str = "__Host-neotales.csrf";
 #[cfg(feature = "social")]
 pub(crate) const DEFAULT_OAUTH_STATE_COOKIE: &str = "neotales.oauth_state";
 const MAX_RATE_LIMIT_ENTRIES: usize = 10_000;
@@ -201,11 +205,21 @@ impl fmt::Debug for Settings {
 
 impl Settings {
     /// The documented cookie names, the local-only origin set, and the caller's secure
-    /// choice.
+    /// choice. When `secure` is `true`, cookie names default to `__Host-` prefixes.
     fn new(secure: bool) -> Self {
         Self {
-            session_cookie: DEFAULT_SESSION_COOKIE.to_owned(),
-            csrf_cookie: DEFAULT_CSRF_COOKIE.to_owned(),
+            session_cookie: if secure {
+                DEFAULT_SECURE_SESSION_COOKIE
+            } else {
+                DEFAULT_SESSION_COOKIE
+            }
+            .to_owned(),
+            csrf_cookie: if secure {
+                DEFAULT_SECURE_CSRF_COOKIE
+            } else {
+                DEFAULT_CSRF_COOKIE
+            }
+            .to_owned(),
             csrf_header: HeaderName::from_static("x-csrf-token"),
             secure,
             trust_proxy: false,
@@ -1898,25 +1912,41 @@ pub(crate) fn api_keys_for<'a, S: AuthStore>(
 }
 
 /// Read an API key presented via `x-api-key` or `Authorization: Bearer ...`.
+///
+/// Rejects empty or whitespace/control-containing tokens, duplicate `x-api-key` or
+/// `Authorization` headers, and ambiguous requests presenting both headers.
 #[cfg(feature = "apikeys")]
 #[must_use]
 pub fn presented_key(request: &Request) -> Option<Zeroizing<String>> {
-    if let Some(value) = request
-        .headers()
-        .get("x-api-key")
-        .and_then(|value| value.to_str().ok())
+    let mut x_api_keys = request.headers().get_all("x-api-key").iter();
+    let x_api_key = match (x_api_keys.next(), x_api_keys.next()) {
+        (Some(value), None) => Some(value.to_str().ok()?),
+        (Some(_), Some(_)) => return None,
+        (None, _) => None,
+    };
+
+    let mut authorizations = request.headers().get_all(header::AUTHORIZATION).iter();
+    let authorization = match (authorizations.next(), authorizations.next()) {
+        (Some(value), None) => Some(value.to_str().ok()?),
+        (Some(_), Some(_)) => return None,
+        (None, _) => None,
+    };
+
+    let token = match (x_api_key, authorization) {
+        (Some(value), None) => value,
+        (None, Some(value)) => value
+            .strip_prefix("Bearer ")
+            .or_else(|| value.strip_prefix("bearer "))?,
+        _ => return None,
+    };
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
     {
-        return Some(Zeroizing::new(value.to_owned()));
+        return None;
     }
-    let value = request
-        .headers()
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-        .map(|key| Zeroizing::new(key.to_owned()))
+    Some(Zeroizing::new(token.to_owned()))
 }
 
 fn client_ip(settings: &Settings, request: &Request) -> Option<String> {
@@ -2058,7 +2088,7 @@ fn is_valid_origin(origin: &str) -> bool {
         let Some((host, rest)) = after_bracket.split_once(']') else {
             return false;
         };
-        if host.is_empty() {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         if rest.is_empty() {
@@ -2143,19 +2173,38 @@ fn csrf_ok(settings: &Settings, request: &Request) -> bool {
     }
 }
 
+fn is_cookie_octet(byte: u8) -> bool {
+    matches!(
+        byte,
+        0x21 | 0x23..=0x2B | 0x2D..=0x3A | 0x3C..=0x5B | 0x5D..=0x7E
+    )
+}
+
 /// Read one named cookie from the request, iterating across split `Cookie` headers.
+///
+/// Rejects malformed/non-UTF-8 `Cookie` headers, duplicate target cookie names, and
+/// values containing invalid RFC 6265 `cookie-octet` bytes (whitespace, control bytes,
+/// `"`, `,`, `;`, `\`).
 #[must_use]
 pub fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
-    request
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|text| text.split(';'))
-        .find_map(|pair| {
+    let mut found = None;
+    for header_value in request.headers().get_all(header::COOKIE) {
+        let text = header_value.to_str().ok()?;
+        for pair in text.split(';') {
+            if pair.trim().is_empty() {
+                continue;
+            }
             let (key, value) = pair.split_once('=')?;
-            (key.trim() == name).then_some(value.trim())
-        })
+            if key.trim() == name {
+                let value = value.trim();
+                if !value.bytes().all(is_cookie_octet) || found.is_some() {
+                    return None;
+                }
+                found = Some(value);
+            }
+        }
+    }
+    found
 }
 
 #[cfg(feature = "session")]
@@ -2494,5 +2543,96 @@ mod tests {
             &settings,
             &with_origin(Some("http://127.0.0.1:3000"))
         ));
+    }
+
+    #[test]
+    fn cookie_rejects_duplicates_and_invalid_rfc6265_octets() {
+        assert_eq!(
+            super::cookie(
+                &request(Some("neotales.csrf=a; neotales.csrf=b")),
+                "neotales.csrf"
+            ),
+            None
+        );
+        let split_dup = Request::builder()
+            .header(axum::http::header::COOKIE, "neotales.csrf=a")
+            .header(axum::http::header::COOKIE, "neotales.csrf=b")
+            .body(Body::empty())
+            .expect("request");
+        assert_eq!(super::cookie(&split_dup, "neotales.csrf"), None);
+
+        for bad in [
+            "neotales.csrf=\"abc\"",
+            "neotales.csrf=a,b",
+            "neotales.csrf=a\\b",
+            "neotales.csrf=a b",
+            "neotales.csrf=a\tb",
+        ] {
+            assert_eq!(super::cookie(&request(Some(bad)), "neotales.csrf"), None, "{bad}");
+        }
+        assert_eq!(
+            super::cookie(&request(Some("neotales.csrf=valid_123-abc")), "neotales.csrf"),
+            Some("valid_123-abc")
+        );
+    }
+
+    #[test]
+    fn ipv6_bracketed_origins_require_valid_ipv6_address() {
+        assert!(super::is_valid_origin("https://[::1]:8443"));
+        assert!(!super::is_valid_origin("https://[not-ipv6]:8443"));
+        assert!(!super::is_valid_origin("https://[::1::2]"));
+        assert!(!super::origin_matches(
+            "https://[not-ipv6]",
+            "https://[not-ipv6]"
+        ));
+    }
+
+    #[cfg(feature = "apikeys")]
+    #[test]
+    fn presented_key_rejects_empty_whitespace_duplicate_and_dual_headers() {
+        for bad in [
+            Request::builder()
+                .header("x-api-key", "")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header("x-api-key", "tok with space")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header(axum::http::header::AUTHORIZATION, "Bearer ")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header(axum::http::header::AUTHORIZATION, "Bearer tok\t1")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header("x-api-key", "k1")
+                .header("x-api-key", "k2")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header(axum::http::header::AUTHORIZATION, "Bearer k1")
+                .header(axum::http::header::AUTHORIZATION, "Bearer k2")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .header("x-api-key", "k1")
+                .header(axum::http::header::AUTHORIZATION, "Bearer k2")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            assert!(super::presented_key(&bad).is_none());
+        }
+
+        let valid_api_key = Request::builder()
+            .header("x-api-key", "nak_abc_123")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            super::presented_key(&valid_api_key).as_deref().map(String::as_str),
+            Some("nak_abc_123")
+        );
     }
 }
