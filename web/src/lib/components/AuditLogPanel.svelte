@@ -90,19 +90,20 @@
 <Card.Root>
 	<Card.Header>
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<div>
+			<div class="min-w-0">
 				<Card.Title class="text-base">Audit Log</Card.Title>
 				<Card.Description>
-					Tamper-evident hash-chained `vault_audit` events (newest or sequential by `chain_seq`).
+					Tamper-evident hash-chained <code>vault_audit</code> events (newest or sequential by
+					<code>chain_seq</code>).
 				</Card.Description>
 			</div>
 
-			<div class="flex flex-wrap items-center gap-2">
+			<div class="flex min-w-0 flex-wrap items-center gap-2">
 				<label for="audit-vault-filter" class="text-xs font-medium">Vault Filter</label>
 				<select
 					id="audit-vault-filter"
 					bind:value={vaultFilter}
-					class="h-8 rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+					class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none sm:w-auto"
 				>
 					{#if isAdmin}
 						<option value="">All tenant events</option>

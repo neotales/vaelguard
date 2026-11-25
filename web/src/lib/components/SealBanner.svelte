@@ -101,6 +101,7 @@
 						type="button"
 						size="sm"
 						variant={mode === 'passphrase' ? 'default' : 'outline'}
+						aria-pressed={mode === 'passphrase'}
 						disabled={busy}
 						onclick={() => {
 							mode = 'passphrase';
@@ -113,6 +114,7 @@
 						type="button"
 						size="sm"
 						variant={mode === 'kek_hex' ? 'default' : 'outline'}
+						aria-pressed={mode === 'kek_hex'}
 						disabled={busy}
 						onclick={() => {
 							mode = 'kek_hex';

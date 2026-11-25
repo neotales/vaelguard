@@ -40,6 +40,7 @@
 	let issuedKeyMeta = $state<ApiKeyMetaDto | null>(null);
 	let issuedKeyBuffer = $state<SecretBuffer | null>(null);
 	let copyNotice = $state<string | null>(null);
+	let confirmRevokeId = $state<string | null>(null);
 
 	function wipeIssuedKey() {
 		issuedKeyBuffer?.wipe();
@@ -128,6 +129,7 @@
 		errorMsg = null;
 		try {
 			await revokeApiKey(key.id);
+			confirmRevokeId = null;
 			onannounce(`Revoked API key "${key.name}".`);
 			await loadKeys();
 		} catch (error) {
@@ -176,7 +178,7 @@
 		<Card.Header>
 			<Card.Title class="text-base">Issue API Key</Card.Title>
 			<Card.Description>
-				Create a scoped key for CLI or service automation (`vg` prefix).
+				Create a scoped key for CLI or service automation (<code>vg</code> prefix).
 			</Card.Description>
 		</Card.Header>
 		<Card.Content>
@@ -289,14 +291,39 @@
 									</td>
 									<td class="py-2.5 text-right">
 										{#if !key.revoked_at}
-											<Button
-												size="xs"
-												variant="destructive"
-												disabled={busy}
-												onclick={() => void handleRevoke(key)}
-											>
-												Revoke
-											</Button>
+											{#if confirmRevokeId === key.id}
+												<div class="flex flex-wrap justify-end gap-1">
+													<Button
+														size="xs"
+														variant="destructive"
+														disabled={busy}
+														onclick={() => void handleRevoke(key)}
+													>
+														Confirm
+													</Button>
+													<Button
+														size="xs"
+														variant="ghost"
+														disabled={busy}
+														onclick={() => {
+															confirmRevokeId = null;
+														}}
+													>
+														Cancel
+													</Button>
+												</div>
+											{:else}
+												<Button
+													size="xs"
+													variant="destructive"
+													disabled={busy}
+													onclick={() => {
+														confirmRevokeId = key.id;
+													}}
+												>
+													Revoke
+												</Button>
+											{/if}
 										{/if}
 									</td>
 								</tr>

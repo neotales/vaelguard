@@ -74,8 +74,8 @@
 
 		const cleanSlug = slug.trim().toLowerCase();
 		const cleanName = name.trim();
-		if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/.test(cleanSlug)) {
-			errorMsg = 'Slug must be 1–64 lowercase letters, digits, or hyphens.';
+		if (!/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(cleanSlug)) {
+			errorMsg = 'Slug must be 1–64 lowercase letters, digits, or hyphens (no leading/trailing -).';
 			return;
 		}
 		if (cleanName === '' || cleanName.length > 128) {
@@ -142,7 +142,7 @@
 	}
 </script>
 
-<aside class="flex flex-col gap-3" aria-label="Vaults">
+<aside class="flex min-w-0 flex-col gap-3" aria-label="Vaults">
 	<Card.Root>
 		<Card.Header class="pb-3">
 			<div class="flex items-center justify-between gap-2">
@@ -203,12 +203,12 @@
 					</div>
 
 					<div class="grid grid-cols-2 gap-2">
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="new-vault-kind" class="text-xs font-medium">Kind</label>
 							<select
 								id="new-vault-kind"
 								bind:value={vaultKind}
-								class="h-8 rounded-lg border border-input bg-background px-2 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 								disabled={busy}
 							>
 								{#if isAdmin}
@@ -218,12 +218,12 @@
 							</select>
 						</div>
 
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="new-vault-mode" class="text-xs font-medium">Encryption</label>
 							<select
 								id="new-vault-mode"
 								bind:value={encryptionMode}
-								class="h-8 rounded-lg border border-input bg-background px-2 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 								disabled={busy}
 							>
 								<option value="server_sealed">server_sealed</option>
@@ -259,7 +259,9 @@
 						>
 							<button
 								type="button"
-								class="flex w-full flex-col gap-1 px-3 py-2 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+								aria-pressed={selected}
+								aria-current={selected ? 'true' : undefined}
+								class="flex w-full min-w-0 flex-col gap-1 px-3 py-2 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
 								onclick={() => {
 									confirmDeleteId = null;
 									onselect(vault);

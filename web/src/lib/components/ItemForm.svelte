@@ -157,6 +157,12 @@
 		noteBody = '';
 	}
 
+	$effect(() => {
+		return () => {
+			clearSensitiveInputs();
+		};
+	});
+
 	function addKvRow() {
 		if (kvRows.length >= 32) return;
 		kvRows = [...kvRows, { id: nextRowId++, name: '', value: '' }];
@@ -431,10 +437,12 @@
 			onsaved(saved, !editDetail);
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
+				clearSensitiveInputs();
 				onunauthorized();
 				return;
 			}
 			if (isSealedError(error)) {
+				clearSensitiveInputs();
 				onsealed();
 				return;
 			}
@@ -527,11 +535,12 @@
 				<div class="flex flex-col gap-3 rounded-lg border border-border p-3">
 					<div class="flex flex-wrap items-center justify-between gap-2">
 						<span class="text-xs font-medium">Secret Format</span>
-						<div class="flex gap-1.5">
+						<div class="flex gap-1.5" role="group" aria-label="Secret format">
 							<Button
 								type="button"
 								size="xs"
 								variant={secretMode === 'opaque' ? 'default' : 'outline'}
+								aria-pressed={secretMode === 'opaque'}
 								disabled={busy}
 								onclick={() => {
 									secretMode = 'opaque';
@@ -543,6 +552,7 @@
 								type="button"
 								size="xs"
 								variant={secretMode === 'kv_fields' ? 'default' : 'outline'}
+								aria-pressed={secretMode === 'kv_fields'}
 								disabled={busy}
 								onclick={() => {
 									secretMode = 'kv_fields';
@@ -560,6 +570,8 @@
 								id="secret-opaque"
 								bind:value={secretOpaque}
 								rows={4}
+								autocomplete="off"
+								spellcheck={false}
 								placeholder="Enter secret value…"
 								disabled={busy}
 								class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
@@ -690,6 +702,8 @@
 							id="cert-leaf"
 							bind:value={certLeaf}
 							rows={5}
+							autocomplete="off"
+							spellcheck={false}
 							placeholder={certEncoding === 'pem'
 								? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
 								: 'Base64 encoded certificate…'}
@@ -886,6 +900,8 @@
 								id="key-raw-material"
 								bind:value={keyRawText}
 								rows={4}
+								autocomplete="off"
+								spellcheck={false}
 								placeholder="Paste key material (PEM, Age key, or Base64 bytes)…"
 								disabled={busy}
 								class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
@@ -938,6 +954,8 @@
 							id="login-notes"
 							bind:value={loginNotes}
 							rows={2}
+							autocomplete="off"
+							spellcheck={false}
 							placeholder="Optional login notes…"
 							disabled={busy}
 							class="w-full rounded-lg border border-input bg-transparent p-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
@@ -951,6 +969,8 @@
 						id="note-body"
 						bind:value={noteBody}
 						rows={5}
+						autocomplete="off"
+						spellcheck={false}
 						placeholder="Encrypted note content…"
 						disabled={busy}
 						class="w-full rounded-lg border border-input bg-transparent p-2.5 text-sm focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"

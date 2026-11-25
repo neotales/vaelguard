@@ -35,6 +35,7 @@
 		type ItemPayloadDto,
 		type ItemSummaryDto,
 		type ItemVersionMetaDto,
+		type KeyMetaDto,
 		type RevealItemResponseDto
 	} from '$lib/vault-api';
 
@@ -43,6 +44,7 @@
 		itemSummary: ItemSummaryDto;
 		vaultItems: ItemSummaryDto[];
 		onedit: (detail: ItemDetailDto) => void;
+		onannounce: (message: string) => void;
 		onmutated: (message: string) => void;
 		ondeleted: (message: string) => void;
 		onsealed: () => void;
@@ -85,6 +87,7 @@
 		itemSummary,
 		vaultItems,
 		onedit,
+		onannounce,
 		onmutated,
 		ondeleted,
 		onsealed,
@@ -93,7 +96,9 @@
 
 	let detail = $state<ItemDetailDto | null>(null);
 	let versions = $state<ItemVersionMetaDto[]>([]);
+	let keyMetaById = $state<Record<string, KeyMetaDto>>({});
 	let loadingDetail = $state(true);
+	let detailRequestSeq = 0;
 	let busy = $state(false);
 	let errorMsg = $state<string | null>(null);
 	let noticeMsg = $state<string | null>(null);
@@ -116,7 +121,9 @@
 			remainingSecs = secs;
 		},
 		() => {
-			hideAndWipe('Revealed secret auto-wiped after 30 seconds.');
+			const msg = 'Revealed secret auto-wiped after 30 seconds.';
+			hideAndWipe(msg);
+			onannounce(msg);
 		}
 	);
 
@@ -234,13 +241,19 @@
 	}
 
 	async function loadDetailAndVersions() {
+		const seq = ++detailRequestSeq;
+		const targetVaultId = vaultId;
+		const targetKind = itemSummary.item_kind;
+		const targetId = itemSummary.id;
+
 		loadingDetail = true;
 		errorMsg = null;
 		try {
 			const [d, v] = await Promise.all([
-				getTypedItem(vaultId, itemSummary.item_kind, itemSummary.id),
-				listTypedItemVersions(vaultId, itemSummary.item_kind, itemSummary.id)
+				getTypedItem(targetVaultId, targetKind, targetId),
+				listTypedItemVersions(targetVaultId, targetKind, targetId)
 			]);
+			if (seq !== detailRequestSeq) return;
 			detail = d;
 			versions = v;
 			linkKind =
@@ -249,7 +262,28 @@
 					: d.item.item_kind === 'login'
 						? 'login_ssh_key'
 						: 'rotates_with';
+			linkTargetId = '';
+
+			const activeKeys = vaultItems
+				.filter((i) => i.item_kind === 'key' && i.deleted_at === null && !i.disabled)
+				.slice(0, 50);
+			if (activeKeys.length > 0) {
+				const keyDetails = await Promise.all(
+					activeKeys.map((k) => getTypedItem(targetVaultId, 'key', k.id).catch(() => null))
+				);
+				if (seq !== detailRequestSeq) return;
+				const nextMeta: Record<string, KeyMetaDto> = {};
+				for (const kd of keyDetails) {
+					if (kd?.key_meta) {
+						nextMeta[kd.item.id] = kd.key_meta;
+					}
+				}
+				keyMetaById = nextMeta;
+			} else {
+				keyMetaById = {};
+			}
 		} catch (error) {
+			if (seq !== detailRequestSeq) return;
 			if (isUnauthorizedError(error)) {
 				onunauthorized();
 				return;
@@ -260,7 +294,9 @@
 			}
 			errorMsg = describeVaultError(error);
 		} finally {
-			loadingDetail = false;
+			if (seq === detailRequestSeq) {
+				loadingDetail = false;
+			}
 		}
 	}
 
@@ -293,6 +329,7 @@
 			revealedVersion = res.version_num;
 			revealedView = buildRevealedView(res);
 			wipeTimer.start();
+			onannounce(`Revealed version v${res.version_num}; auto-wipes in 30 seconds.`);
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
 				onunauthorized();
@@ -469,17 +506,36 @@
 	}
 
 	const linkableItems = $derived(
-		vaultItems.filter((i) => i.id !== itemSummary.id && i.deleted_at === null)
+		vaultItems.filter((i) => {
+			if (i.id === itemSummary.id || i.deleted_at !== null || i.disabled) return false;
+			if (linkKind === 'cert_key') {
+				if (i.item_kind !== 'key') return false;
+				const km = keyMetaById[i.id];
+				return km ? km.visibility === 'private' && !km.revoked_at : true;
+			}
+			if (linkKind === 'login_ssh_key') {
+				if (i.item_kind !== 'key') return false;
+				const km = keyMetaById[i.id];
+				return km ? km.key_usage === 'ssh' && km.visibility === 'private' && !km.revoked_at : true;
+			}
+			if (i.item_kind === 'key') {
+				const km = keyMetaById[i.id];
+				if (km?.revoked_at) return false;
+			}
+			return true;
+		})
 	);
 </script>
 
-<Card.Root>
+<Card.Root class="min-w-0">
 	<Card.Header>
 		<div class="flex flex-wrap items-start justify-between gap-2">
-			<div class="flex flex-col gap-1">
+			<div class="flex min-w-0 flex-col gap-1">
 				<div class="flex flex-wrap items-center gap-2">
 					<Badge variant="outline">{itemSummary.item_kind}</Badge>
-					<Card.Title class="text-base">{itemSummary.title ?? itemSummary.path}</Card.Title>
+					<Card.Title class="min-w-0 text-base break-words">
+						{itemSummary.title ?? itemSummary.path}
+					</Card.Title>
 					{#if itemSummary.deleted_at}
 						<Badge variant="destructive">Trashed</Badge>
 					{/if}
@@ -491,12 +547,17 @@
 						<Badge variant={exp.variant}>{exp.label}</Badge>
 					{/if}
 				</div>
-				<code class="text-xs text-muted-foreground">{itemSummary.path}</code>
+				<code class="text-xs break-all text-muted-foreground">{itemSummary.path}</code>
 			</div>
 
 			<div class="flex flex-wrap items-center gap-1.5">
 				{#if detail && !detail.item.deleted_at}
-					<Button size="sm" variant="outline" disabled={busy} onclick={() => onedit(detail!)}>
+					<Button
+						size="sm"
+						variant="outline"
+						disabled={busy || Boolean(detail.key_meta?.revoked_at)}
+						onclick={() => onedit(detail!)}
+					>
 						New Version
 					</Button>
 				{/if}
@@ -716,7 +777,11 @@
 							<Button
 								size="sm"
 								variant="outline"
-								onclick={() => hideAndWipe('Revealed secret hidden and wiped from memory.')}
+								onclick={() => {
+									const msg = 'Revealed secret hidden and wiped from memory.';
+									hideAndWipe(msg);
+									onannounce(msg);
+								}}
 							>
 								Hide &amp; Wipe
 							</Button>
@@ -969,28 +1034,31 @@
 					</ul>
 				{/if}
 
-				{#if linkableItems.length > 0 && !detail.item.deleted_at}
+				{#if !detail.item.deleted_at && !detail.item.disabled && !detail.key_meta?.revoked_at && linkableItems.length > 0}
 					<form class="flex flex-wrap items-end gap-2 pt-1" onsubmit={handleAddLink}>
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="link-kind" class="text-[11px] text-muted-foreground">Link Type</label>
 							<select
 								id="link-kind"
 								bind:value={linkKind}
 								disabled={busy}
-								class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+								onchange={() => {
+									linkTargetId = '';
+								}}
+								class="h-7 w-full max-w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
 							>
 								<option value="cert_key">cert_key</option>
 								<option value="login_ssh_key">login_ssh_key</option>
 								<option value="rotates_with">rotates_with</option>
 							</select>
 						</div>
-						<div class="flex min-w-48 flex-1 flex-col gap-1">
+						<div class="flex min-w-0 flex-1 flex-col gap-1">
 							<label for="link-target" class="text-[11px] text-muted-foreground">Target Item</label>
 							<select
 								id="link-target"
 								bind:value={linkTargetId}
 								disabled={busy}
-								class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+								class="h-7 w-full max-w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
 							>
 								<option value="">Select item…</option>
 								{#each linkableItems as candidate (candidate.id)}

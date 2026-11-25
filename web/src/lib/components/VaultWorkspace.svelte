@@ -253,12 +253,11 @@
 						</p>
 					{/if}
 
-					<div class="flex flex-wrap gap-1.5" role="tablist" aria-label="Resource kind filter">
+					<div class="flex flex-wrap gap-1.5" role="group" aria-label="Filter by resource kind">
 						{#each KIND_TABS as tab (tab.id)}
 							<Button
 								type="button"
-								role="tab"
-								aria-selected={kindFilter === tab.id}
+								aria-pressed={kindFilter === tab.id}
 								size="xs"
 								variant={kindFilter === tab.id ? 'default' : 'outline'}
 								onclick={() => {
@@ -271,7 +270,7 @@
 					</div>
 
 					<form class="flex flex-wrap items-center gap-2" onsubmit={handleSearchSubmit}>
-						<div class="min-w-48 flex-1">
+						<div class="min-w-0 flex-1 sm:min-w-48">
 							<label for="item-search" class="sr-only">Search items by path or title</label>
 							<Input
 								id="item-search"
@@ -293,39 +292,43 @@
 			</Card.Root>
 
 			{#if formMode !== 'closed'}
-				<ItemForm
-					vaultId={selectedVault.id}
-					defaultKind={kindFilter === 'all' ? 'secret' : kindFilter}
-					editDetail={formMode === 'edit' ? editDetail : null}
-					{availableKeys}
-					onclose={() => {
-						formMode = 'closed';
-						editDetail = null;
-					}}
-					onsaved={(saved: ItemSummaryDto, isNew: boolean) => void handleItemSaved(saved, isNew)}
-					{onsealed}
-					{onunauthorized}
-				/>
+				{#key formMode === 'edit' ? `edit-${editDetail?.item.id}-${editDetail?.item.row_version}` : `create-${selectedVault.id}-${kindFilter}`}
+					<ItemForm
+						vaultId={selectedVault.id}
+						defaultKind={kindFilter === 'all' ? 'secret' : kindFilter}
+						editDetail={formMode === 'edit' ? editDetail : null}
+						{availableKeys}
+						onclose={() => {
+							formMode = 'closed';
+							editDetail = null;
+						}}
+						onsaved={(saved: ItemSummaryDto, isNew: boolean) => void handleItemSaved(saved, isNew)}
+						{onsealed}
+						{onunauthorized}
+					/>
+				{/key}
 			{/if}
 
-			<div class="grid gap-4 xl:grid-cols-[minmax(240px,340px)_1fr]">
-				<Card.Root class="h-fit">
+			<div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(240px,340px)_1fr]">
+				<Card.Root class="h-fit min-w-0">
 					<Card.Header class="pb-2">
 						<Card.Title class="text-sm">Entries ({items.length})</Card.Title>
 					</Card.Header>
-					<Card.Content>
+					<Card.Content class="min-w-0">
 						{#if loadingItems}
 							<p class="text-xs text-muted-foreground">Loading entries…</p>
 						{:else if items.length === 0}
 							<p class="text-xs text-muted-foreground">No matching entries in this vault.</p>
 						{:else}
-							<ul class="flex flex-col gap-1.5">
+							<ul class="flex min-w-0 flex-col gap-1.5">
 								{#each items as item (item.id)}
 									{@const active = item.id === selectedItemId}
-									<li>
+									<li class="min-w-0">
 										<button
 											type="button"
-											class="flex w-full flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {active
+											aria-pressed={active}
+											aria-current={active ? 'true' : undefined}
+											class="flex w-full min-w-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {active
 												? 'border-primary/60 bg-primary/5'
 												: 'border-border hover:bg-muted/40'}"
 											onclick={() => {
@@ -366,6 +369,7 @@
 						itemSummary={selectedItem}
 						vaultItems={allVaultItems}
 						onedit={openEditForm}
+						{onannounce}
 						onmutated={(msg: string) => {
 							onannounce(msg);
 							void loadItems();

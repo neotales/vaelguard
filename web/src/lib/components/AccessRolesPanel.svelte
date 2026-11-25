@@ -5,7 +5,7 @@
 	 * - Admin user creation (`POST /sign-up`)
 	 * - Per-vault `vault_grant` ACL list, add, and revoke controls
 	 */
-	import { ApiError, describe, signUp } from '$lib/api';
+	import { ApiError, createMembership, describe, signUp } from '$lib/api';
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import * as Card from '$lib/components/ui/card/index.js';
@@ -61,6 +61,8 @@
 	let grants = $state<GrantDto[]>([]);
 	let loadingGrants = $state(false);
 	let grantError = $state<string | null>(null);
+	let confirmRevokeGrantId = $state<string | null>(null);
+	let confirmRemoveRole = $state<{ userId: string; role: string } | null>(null);
 
 	// New grant form
 	let scopeKind = $state<GrantScopeKind>('vault');
@@ -166,6 +168,7 @@
 		memberError = null;
 		try {
 			await removeMemberRole(userId, roleName);
+			confirmRemoveRole = null;
 			onannounce(`Removed role "${roleName}".`);
 			await loadRbac();
 		} catch (error) {
@@ -192,8 +195,9 @@
 		memberError = null;
 		try {
 			const created = await signUp(email, password);
+			await createMembership(created.id, 'active');
 			newEmail = '';
-			onannounce(`Created user ${created.email}.`);
+			onannounce(`Created active member ${created.email}.`);
 			await loadRbac();
 		} catch (error) {
 			if (error instanceof ApiError && error.status === 401) {
@@ -267,6 +271,7 @@
 		grantError = null;
 		try {
 			await deleteGrant(grantVaultId, grantId);
+			confirmRevokeGrantId = null;
 			onannounce('Revoked vault grant.');
 			await loadVaultGrants();
 		} catch (error) {
@@ -298,10 +303,10 @@
 					<Card.Title class="text-base">Tenant Members &amp; Roles</Card.Title>
 					<Card.Description>
 						{#if me.is_admin}
-							Assign or revoke tenant roles (`owner`, `admin`, `member`). Only owners can manage the
-							`owner` role.
+							Assign or revoke tenant roles (<code>owner</code>, <code>admin</code>,
+							<code>member</code>). Only owners can manage the <code>owner</code> role.
 						{:else}
-							Tenant member listing requires the `admin` or `owner` role.
+							Tenant member listing requires the <code>admin</code> or <code>owner</code> role.
 						{/if}
 					</Card.Description>
 				</div>
@@ -357,22 +362,52 @@
 											<Badge variant="outline">{member.status}</Badge>
 										</td>
 										<td class="py-2.5 pr-3">
-											<div class="flex flex-wrap gap-1">
+											<div class="flex flex-wrap items-center gap-1.5">
 												{#each member.roles as r (r)}
-													<Badge variant={r === 'owner' ? 'default' : 'secondary'}>
-														{r}
+													{@const confirmingRole =
+														confirmRemoveRole?.userId === member.user_id &&
+														confirmRemoveRole?.role === r}
+													<div
+														class="inline-flex items-center gap-0.5 rounded-full border border-border px-1 py-0.5"
+													>
+														<Badge variant={r === 'owner' ? 'default' : 'secondary'}>
+															{r}
+														</Badge>
 														{#if r !== 'owner' || isOwner}
-															<button
-																type="button"
-																class="ml-1 opacity-75 hover:opacity-100"
-																aria-label={`Remove ${r} from ${member.email}`}
-																disabled={busy}
-																onclick={() => void handleRemoveRole(member.user_id, r)}
-															>
-																×
-															</button>
+															{#if confirmingRole}
+																<Button
+																	size="xs"
+																	variant="destructive"
+																	disabled={busy}
+																	onclick={() => void handleRemoveRole(member.user_id, r)}
+																>
+																	Confirm
+																</Button>
+																<Button
+																	size="xs"
+																	variant="ghost"
+																	disabled={busy}
+																	onclick={() => {
+																		confirmRemoveRole = null;
+																	}}
+																>
+																	Cancel
+																</Button>
+															{:else}
+																<button
+																	type="button"
+																	class="inline-flex min-h-6 min-w-6 items-center justify-center rounded-full text-xs opacity-75 hover:bg-muted hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+																	aria-label={`Remove ${r} from ${member.email}`}
+																	disabled={busy}
+																	onclick={() => {
+																		confirmRemoveRole = { userId: member.user_id, role: r };
+																	}}
+																>
+																	×
+																</button>
+															{/if}
 														{/if}
-													</Badge>
+													</div>
 												{/each}
 											</div>
 										</td>
@@ -433,20 +468,21 @@
 	<Card.Root>
 		<Card.Header>
 			<div class="flex flex-wrap items-center justify-between gap-2">
-				<div>
+				<div class="min-w-0">
 					<Card.Title class="text-base">Vault Grants (ACL)</Card.Title>
 					<Card.Description>
-						Per-vault `allow` and `deny` capability grants (`deny` always overrides `allow`).
+						Per-vault <code>allow</code> and <code>deny</code> capability grants (<code>deny</code>
+						always overrides <code>allow</code>).
 					</Card.Description>
 				</div>
 
 				{#if vaults.length > 0}
-					<div class="flex items-center gap-2">
+					<div class="flex min-w-0 flex-wrap items-center gap-2">
 						<label for="grant-vault-select" class="text-xs font-medium">Vault</label>
 						<select
 							id="grant-vault-select"
 							bind:value={grantVaultId}
-							class="h-8 rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+							class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none sm:w-auto"
 						>
 							{#each vaults as v (v.id)}
 								<option value={v.id}>{v.name} ({v.slug})</option>
@@ -474,13 +510,13 @@
 					onsubmit={handleCreateGrant}
 				>
 					<div class="grid gap-3 sm:grid-cols-3">
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="grant-scope" class="text-xs font-medium">Scope</label>
 							<select
 								id="grant-scope"
 								bind:value={scopeKind}
 								disabled={busy}
-								class="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 							>
 								<option value="vault">vault</option>
 								<option value="folder">folder</option>
@@ -488,13 +524,16 @@
 							</select>
 						</div>
 
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="grant-principal-kind" class="text-xs font-medium">Principal Kind</label>
 							<select
 								id="grant-principal-kind"
 								bind:value={principalKind}
 								disabled={busy}
-								class="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+								onchange={() => {
+									principalId = principalKind === 'user' ? (members[0]?.user_id ?? '') : '';
+								}}
+								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 							>
 								<option value="user">user</option>
 								<option value="group">group</option>
@@ -502,13 +541,13 @@
 							</select>
 						</div>
 
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="grant-effect" class="text-xs font-medium">Effect</label>
 							<select
 								id="grant-effect"
 								bind:value={grantEffect}
 								disabled={busy}
-								class="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 							>
 								<option value="allow">allow</option>
 								<option value="deny">deny</option>
@@ -517,14 +556,14 @@
 					</div>
 
 					<div class="grid gap-3 sm:grid-cols-2">
-						<div class="flex flex-col gap-1">
+						<div class="flex min-w-0 flex-col gap-1">
 							<label for="grant-principal-id" class="text-xs font-medium">Principal</label>
 							{#if principalKind === 'user' && members.length > 0}
 								<select
 									id="grant-principal-id"
 									bind:value={principalId}
 									disabled={busy}
-									class="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+									class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 								>
 									{#each members as m (m.user_id)}
 										<option value={m.user_id}>{m.email} ({m.user_id.slice(0, 8)})</option>
@@ -638,14 +677,39 @@
 										</td>
 										<td class="py-2 text-right">
 											{#if !g.revoked_at}
-												<Button
-													size="xs"
-													variant="destructive"
-													disabled={busy}
-													onclick={() => void handleRevokeGrant(g.id)}
-												>
-													Revoke
-												</Button>
+												{#if confirmRevokeGrantId === g.id}
+													<div class="flex flex-wrap justify-end gap-1">
+														<Button
+															size="xs"
+															variant="destructive"
+															disabled={busy}
+															onclick={() => void handleRevokeGrant(g.id)}
+														>
+															Confirm
+														</Button>
+														<Button
+															size="xs"
+															variant="ghost"
+															disabled={busy}
+															onclick={() => {
+																confirmRevokeGrantId = null;
+															}}
+														>
+															Cancel
+														</Button>
+													</div>
+												{:else}
+													<Button
+														size="xs"
+														variant="destructive"
+														disabled={busy}
+														onclick={() => {
+															confirmRevokeGrantId = g.id;
+														}}
+													>
+														Revoke
+													</Button>
+												{/if}
 											{/if}
 										</td>
 									</tr>

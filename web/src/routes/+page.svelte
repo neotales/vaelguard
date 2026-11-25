@@ -71,7 +71,10 @@
 	}
 
 	function announce(message: string) {
-		announcement = message;
+		announcement = '';
+		queueMicrotask(() => {
+			announcement = message;
+		});
 	}
 
 	function resetSignedInState() {
