@@ -437,7 +437,8 @@ async fn one_time_and_invitation_acceptance_audit_records_tenant_and_subject() {
         .await
         .expect("accept invitation");
 
-    let rows: Vec<(String, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>)> = sqlx::query(
+    type AuditSubjectRow = (String, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>);
+    let rows: Vec<AuditSubjectRow> = sqlx::query(
         "SELECT action, tenant_id, subject_kind, subject_id FROM auth_audit ORDER BY rowid ASC",
     )
     .fetch_all(&database.pool)
