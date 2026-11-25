@@ -5,6 +5,7 @@ members = [
     "crates/store-sqlite",
     "crates/client",
     "server",
+    "cli",
     "auth/core",
     "auth/auth",
     "auth/email",
