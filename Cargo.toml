@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/core",
+    "crates/seal",
     "server",
     "auth/core",
     "auth/auth",
