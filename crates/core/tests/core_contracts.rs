@@ -1,0 +1,432 @@
+//! Integration contract tests for `navault-core`.
+
+use navault_core::{
+    ActorKind, AuditOutcome, CODEC_VERSION, CertEncoding, CertificateBody, CodecError, CustomField,
+    CustomFieldKind, EncryptionMode, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
+    KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, NvUri,
+    Payload, PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody,
+    SecretBytes, SecretField, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind,
+    VaultOwnerKind, VaultPath, VaultSlug, WrappedDekBody, WrappedLocalMkBody,
+    encode_canonical_permissions, format_rfc3339_micros, parse_canonical_permissions,
+    parse_rfc3339_micros, profile_tag, resolve_mode, validate_uuid_v7,
+};
+use time::OffsetDateTime;
+
+const SENTINEL: &str = "NAVAULT_TEST_SENTINEL_DO_NOT_LEAK_991122";
+
+#[test]
+fn secret_wrappers_redact_debug_and_use_ct_eq() {
+    let sec = SecretBytes::from_slice(SENTINEL.as_bytes());
+    let key = KeyBytes::new([0xA5; 32]);
+    let sec_dbg = format!("{sec:?}");
+    let key_dbg = format!("{key:?}");
+    assert_eq!(sec_dbg, "SecretBytes([redacted])");
+    assert_eq!(key_dbg, "KeyBytes([redacted])");
+    assert!(!sec_dbg.contains(SENTINEL));
+    assert!(!key_dbg.contains("165"));
+    assert_eq!(sec, SecretBytes::from_slice(SENTINEL.as_bytes()));
+    assert_ne!(key, KeyBytes::zeroed());
+}
+
+#[test]
+fn vault_path_and_nv_uri_rules() {
+    assert!(VaultPath::parse("").is_err());
+    assert!(VaultPath::parse("/leading").is_err());
+    assert!(VaultPath::parse("trailing/").is_err());
+    assert!(VaultPath::parse("a//b").is_err());
+    assert!(VaultPath::parse("..").is_err());
+    assert!(VaultPath::parse("a/../b").is_err());
+    assert!(VaultPath::parse("a/..").is_err());
+    assert!(VaultPath::parse("../a").is_err());
+    assert!(VaultPath::parse("a?b").is_err());
+    assert!(VaultPath::parse("a#b").is_err());
+    assert!(VaultPath::parse("a\0b").is_err());
+    assert!(VaultPath::parse("a\nb").is_err());
+    assert!(VaultPath::parse(&"x".repeat(1025)).is_err());
+
+    let p = VaultPath::parse(&"x".repeat(1024)).expect("1024B valid path");
+    assert_eq!(p.as_str().len(), 1024);
+
+    let uri =
+        NvUri::parse("nv://prod-infra/secrets/db/postgres#password").expect("valid secret uri");
+    assert_eq!(uri.kind, VaultItemKind::Secret);
+    assert_eq!(uri.field.as_deref(), Some("password"));
+    assert_eq!(
+        uri.to_string(),
+        "nv://prod-infra/secrets/db/postgres#password"
+    );
+
+    assert_eq!(
+        NvUri::parse("nv://prod-infra/keys/ssh/deploy#private"),
+        Err(UriError::InvalidFragment)
+    );
+    assert_eq!(
+        NvUri::parse("nv://prod-infra/certificates/tls/leaf#pem"),
+        Err(UriError::InvalidFragment)
+    );
+    assert_eq!(
+        NvUri::parse("nv://BadSlug/secrets/a"),
+        Err(UriError::InvalidSlug)
+    );
+    assert_eq!(
+        NvUri::parse("nv://ok/unknown/a"),
+        Err(UriError::UnknownKind)
+    );
+    assert_eq!(
+        NvUri::parse("nv://ok/secrets/a#"),
+        Err(UriError::InvalidFragment)
+    );
+}
+
+#[test]
+fn payload_codec_secret_login_and_note() {
+    let secret_payload = Payload::Secret(SecretBody::KvFields(vec![
+        SecretField {
+            name: "API_TOKEN".to_owned(),
+            value: SecretBytes::from_slice(SENTINEL.as_bytes()),
+        },
+        SecretField {
+            name: "HOST".to_owned(),
+            value: SecretBytes::from_slice(b"db.internal"),
+        },
+    ]));
+    assert!(!format!("{secret_payload:?}").contains(SENTINEL));
+    let enc = PayloadCodec::encode(&secret_payload).expect("encode secret kv");
+    assert!(!format!("{enc:?}").contains(SENTINEL));
+    let dec = PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Secret)
+        .expect("decode secret kv");
+    assert!(!format!("{dec:?}").contains(SENTINEL));
+    assert_eq!(
+        PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Login).unwrap_err(),
+        CodecError::KindMismatch
+    );
+
+    let login_payload = Payload::Login(LoginBody {
+        username: SecretBytes::from_slice(b"alice@example.test"),
+        password: SecretBytes::from_slice(SENTINEL.as_bytes()),
+        totp: Some(TotpConfig {
+            alg: TotpAlg::Sha1,
+            digits: 6,
+            period_secs: 30,
+            secret: SecretBytes::from_slice(b"1234567890123456"),
+        }),
+        urls: vec!["https://app.example.test/login".to_owned()],
+        recovery_codes: vec![SecretBytes::from_slice(b"CODE-1111")],
+        custom_fields: vec![CustomField {
+            name: "pin".to_owned(),
+            kind: CustomFieldKind::Hidden,
+            value: SecretBytes::from_slice(b"9999"),
+        }],
+        notes: SecretBytes::from_slice(b"work account"),
+    });
+    assert!(!format!("{login_payload:?}").contains(SENTINEL));
+    let enc_login = PayloadCodec::encode(&login_payload).expect("encode login");
+    let dec_login = PayloadCodec::decode_for_item_kind(enc_login.expose(), VaultItemKind::Login)
+        .expect("decode login");
+    assert_eq!(
+        PayloadCodec::encode(&dec_login)
+            .expect("re-encode")
+            .expose(),
+        enc_login.expose()
+    );
+
+    let note = PayloadCodec::encode(&Payload::Note(NoteBody {
+        body: SecretBytes::from_slice(SENTINEL.as_bytes()),
+        tags: vec!["ops".to_owned()],
+        custom_fields: vec![],
+    }))
+    .expect("encode note");
+    assert!(PayloadCodec::decode_for_item_kind(note.expose(), VaultItemKind::Note).is_ok());
+}
+
+#[test]
+fn payload_codec_certificate_and_key_profiles() {
+    // Certificate: valid minimal DER X.509 shape (SEQUENCE { SEQUENCE, SEQUENCE, BIT STRING })
+    let mut der_cert = vec![
+        0x30, 0x09, 0x30, 0x01, 0x00, 0x30, 0x01, 0x00, 0x03, 0x01, 0x00,
+    ];
+    let cert_payload = Payload::Certificate(CertificateBody {
+        encoding: CertEncoding::Der,
+        leaf: der_cert.clone(),
+        chain: vec![],
+    });
+    let enc_cert = PayloadCodec::encode(&cert_payload).expect("encode cert");
+    assert!(
+        PayloadCodec::decode_for_item_kind(enc_cert.expose(), VaultItemKind::Certificate).is_ok()
+    );
+
+    // Reject private key markers and PKCS#8 PrivateKeyInfo (SEQUENCE { INTEGER, ... })
+    let pkcs8_der = vec![0x30, 0x06, 0x02, 0x01, 0x00, 0x30, 0x01, 0x00];
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Certificate(CertificateBody {
+            encoding: CertEncoding::Der,
+            leaf: pkcs8_der,
+            chain: vec![],
+        }))
+        .unwrap_err(),
+        CodecError::Refused
+    );
+    der_cert.extend_from_slice(b"-----BEGIN PRIVATE KEY-----");
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Certificate(CertificateBody {
+            encoding: CertEncoding::Pem,
+            leaf: der_cert,
+            chain: vec![],
+        }))
+        .unwrap_err(),
+        CodecError::Refused
+    );
+
+    // Key: SSH key forbids generic_raw (0x01), accepts parsed components (0x02)
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Key(KeyBody {
+            key_usage: KeyUsage::Ssh,
+            visibility: KeyVisibility::Private,
+            algorithm: "ssh-ed25519".to_owned(),
+            format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"raw")),
+        }))
+        .unwrap_err(),
+        CodecError::Refused
+    );
+
+    let ssh_key = Payload::Key(KeyBody {
+        key_usage: KeyUsage::Ssh,
+        visibility: KeyVisibility::Private,
+        algorithm: "ssh-rsa".to_owned(),
+        format: KeyBodyFormat::SshParsed {
+            alg: SshKeyAlg::Rsa,
+            pub_blob: vec![
+                0x00, 0x00, 0x00, 0x07, b's', b's', b'h', b'-', b'r', b's', b'a',
+            ],
+            comment: "deploy@host".to_owned(),
+            private: Some(SshPrivateKey::Rsa {
+                e_be: SecretBytes::from_slice(&[0x01, 0x00, 0x01]),
+                p_be: SecretBytes::from_slice(&[0xD3]),
+                q_be: SecretBytes::from_slice(&[0xE5]),
+            }),
+        },
+    });
+    let enc_key = PayloadCodec::encode(&ssh_key).expect("encode ssh rsa");
+    let dec_key = PayloadCodec::decode_for_item_kind(enc_key.expose(), VaultItemKind::Key)
+        .expect("decode ssh rsa");
+    assert_eq!(
+        PayloadCodec::encode(&dec_key).expect("re-encode").expose(),
+        enc_key.expose()
+    );
+
+    // Reject non-canonical RSA (leading zero)
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Key(KeyBody {
+            key_usage: KeyUsage::Ssh,
+            visibility: KeyVisibility::Private,
+            algorithm: "ssh-rsa".to_owned(),
+            format: KeyBodyFormat::SshParsed {
+                alg: SshKeyAlg::Rsa,
+                pub_blob: vec![1, 2, 3],
+                comment: String::new(),
+                private: Some(SshPrivateKey::Rsa {
+                    e_be: SecretBytes::from_slice(&[0x00, 0x01, 0x00, 0x01]),
+                    p_be: SecretBytes::from_slice(&[0xD3]),
+                    q_be: SecretBytes::from_slice(&[0xE5]),
+                }),
+            },
+        }))
+        .unwrap_err(),
+        CodecError::Refused
+    );
+}
+
+#[test]
+fn payload_codec_metadata_wrappers_and_size_bounds() {
+    let meta = PayloadCodec::encode(&Payload::ItemMetadata(ItemMetadataBody {
+        path: VaultPath::parse("db/prod").expect("path"),
+        folder_id: Some(Id::now_v7()),
+        title: "Prod DB".to_owned(),
+        tags: vec!["prod".to_owned()],
+        summary: "primary".to_owned(),
+    }))
+    .expect("encode item meta");
+    assert!(PayloadCodec::decode(meta.expose()).is_ok());
+
+    let folder = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
+        name: "Production".to_owned(),
+        icon: "lock".to_owned(),
+        notes: "critical".to_owned(),
+    }))
+    .expect("encode folder label");
+    assert!(PayloadCodec::decode(folder.expose()).is_ok());
+
+    let wdek = PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {
+        dek: KeyBytes::new([0x11; 32]),
+    }))
+    .expect("encode wrapped dek");
+    assert_eq!(wdek.len(), 34);
+    assert_eq!(wdek.expose()[0], CODEC_VERSION);
+    assert_eq!(wdek.expose()[1], profile_tag::WRAPPED_DEK);
+    assert!(PayloadCodec::decode(wdek.expose()).is_ok());
+
+    let backup = PayloadCodec::encode(&Payload::PrincipalKeyBackup(PrincipalKeyBackupBody {
+        identity_sk: KeyBytes::new([0x22; 32]),
+        encryption_sk: KeyBytes::new([0x33; 32]),
+    }))
+    .expect("encode key backup");
+    assert_eq!(backup.len(), 66);
+    assert!(PayloadCodec::decode(backup.expose()).is_ok());
+
+    let local_mk = PayloadCodec::encode(&Payload::WrappedLocalMk(WrappedLocalMkBody {
+        local_mk: KeyBytes::new([0x44; 32]),
+    }))
+    .expect("encode local mk");
+    assert_eq!(local_mk.len(), 34);
+    assert_eq!(local_mk.expose()[0], CODEC_VERSION);
+    assert_eq!(local_mk.expose()[1], profile_tag::WRAPPED_LOCAL_MK);
+    assert!(PayloadCodec::decode(local_mk.expose()).is_ok());
+
+    // 64 KiB cap boundary
+    let max_opaque = PayloadCodec::encode(&Payload::Secret(SecretBody::Opaque(
+        SecretBytes::with_len(65_529),
+    )))
+    .expect("exact 64 KiB boundary");
+    assert_eq!(max_opaque.len(), MAX_PAYLOAD_BYTES);
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Secret(SecretBody::Opaque(SecretBytes::with_len(
+            65_530
+        ))))
+        .unwrap_err(),
+        CodecError::TooLarge
+    );
+
+    // Trailing bytes rejected
+    let mut bad_wdek = wdek.expose().to_vec();
+    bad_wdek.push(0x00);
+    assert_eq!(
+        PayloadCodec::decode(&bad_wdek).unwrap_err(),
+        CodecError::TrailingBytes
+    );
+}
+
+#[test]
+fn policy_resolution_and_acl_parsing() {
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("ts");
+    let tid = Id::now_v7();
+    assert!(validate_uuid_v7(tid));
+
+    let org_pol = VaultEncryptionPolicy {
+        id: Id::now_v7(),
+        tenant_id: tid,
+        scope_kind: PolicyScopeKind::Tenant,
+        scope_id: tid,
+        mode_policy: ModePolicy::RequireClientE2ee,
+        default_mode: EncryptionMode::ClientE2eeDouble,
+        enforce_on_user_vaults: false,
+        require_org_escrow: true,
+        require_escrow_on_user_vaults: false,
+        block_unmigrated_writes: true,
+        block_dirty_epoch_writes: true,
+        updated_by_kind: ActorKind::System,
+        updated_by_id: None,
+        created_at: now,
+        updated_at: now,
+        row_version: 0,
+    };
+
+    assert_eq!(
+        resolve_mode(
+            VaultOwnerKind::Tenant,
+            Some(EncryptionMode::ServerSealed),
+            Some(&org_pol),
+            None
+        ),
+        Err(PolicyError::OrgRequiresClientE2ee)
+    );
+    assert_eq!(
+        resolve_mode(
+            VaultOwnerKind::User,
+            Some(EncryptionMode::ServerSealed),
+            Some(&org_pol),
+            None
+        ),
+        Ok(EncryptionMode::ServerSealed)
+    );
+    assert_eq!(
+        resolve_mode(VaultOwnerKind::User, None, None, None),
+        Ok(EncryptionMode::ClientE2eeDouble)
+    );
+
+    let json = encode_canonical_permissions(&[
+        VaultCapability::Write,
+        VaultCapability::ReadMeta,
+        VaultCapability::Write,
+    ])
+    .expect("encode perms");
+    assert_eq!(json, r#"["vault:read_meta","vault:write"]"#);
+    assert_eq!(
+        parse_canonical_permissions(&json).expect("parse perms"),
+        vec![VaultCapability::ReadMeta, VaultCapability::Write]
+    );
+    assert_eq!(
+        parse_canonical_permissions(r#"["vault:unknown"]"#),
+        Err(StoreError::CorruptAcl)
+    );
+    assert_eq!(
+        parse_canonical_permissions(r#"["vault:write","vault:read_meta"]"#),
+        Err(StoreError::CorruptAcl)
+    );
+    assert_eq!(
+        parse_canonical_permissions("not json"),
+        Err(StoreError::CorruptAcl)
+    );
+}
+
+#[test]
+fn audit_hash_chain_and_microsecond_timestamp_floor() {
+    let tid = Id::now_v7();
+    let uid = Id::now_v7();
+    let ts_ns = OffsetDateTime::from_unix_timestamp_nanos(1_800_000_000_123_456_789).expect("ns");
+    let formatted = format_rfc3339_micros(ts_ns).expect("format");
+    assert!(formatted.ends_with(".123456000Z"));
+    let parsed = parse_rfc3339_micros(&formatted).expect("parse");
+    assert_eq!(parsed.nanosecond(), 123_456_000);
+
+    let input = VaultAuditInput {
+        id: Id::now_v7(),
+        tenant_id: Some(tid),
+        vault_id: None,
+        actor_kind: ActorKind::User,
+        actor_id: Some(uid),
+        token_id: None,
+        action: "vault.created".to_owned(),
+        subject_kind: Some("vault".to_owned()),
+        subject_id: None,
+        outcome: AuditOutcome::Ok,
+        ip: None,
+        user_agent: None,
+        detail_code: None,
+        created_at: ts_ns,
+    };
+    let h1 = VaultAudit::compute_entry_hash(&input, tid, 1, &[0u8; 32]).expect("hash");
+    let row = VaultAudit {
+        id: input.id,
+        chain_scope: tid,
+        chain_seq: 1,
+        tenant_id: input.tenant_id,
+        vault_id: input.vault_id,
+        actor_kind: input.actor_kind,
+        actor_id: input.actor_id,
+        token_id: input.token_id,
+        action: input.action.clone(),
+        subject_kind: input.subject_kind.clone(),
+        subject_id: input.subject_id,
+        outcome: input.outcome,
+        ip: input.ip.clone(),
+        user_agent: input.user_agent.clone(),
+        detail_code: input.detail_code.clone(),
+        prev_hash: [0u8; 32],
+        entry_hash: h1,
+        created_at: parsed,
+    };
+    assert!(row.verify_hash(&[0u8; 32]).is_ok());
+    assert_eq!(row.verify_hash(&[1u8; 32]), Err(StoreError::Corrupt));
+    let _slug = VaultSlug::parse("my-vault-1").expect("slug");
+}

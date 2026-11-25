@@ -1,0 +1,564 @@
+//! Async [`VaultStore`] persistence trait and sanitized [`StoreError`].
+
+use std::fmt;
+
+use async_trait::async_trait;
+
+use crate::types::{
+    ActorKind, Id, ItemLinkKind, LoginMatchKind, PolicyScopeKind, StoreKind, Timestamp, Vault,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog,
+    VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultItem, VaultItemKind, VaultItemLink,
+    VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalUnlockSlot,
+    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultPrincipalKey, VaultSyncCursor,
+    VaultSyncRemote,
+};
+use crate::uri::{VaultPath, VaultSlug};
+
+/// Sanitized persistence and domain-store error.
+///
+/// `Debug` and `Display` emit static categories only — never raw SQL driver messages,
+/// paths, bound identifiers, or secret material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreError {
+    /// Requested vault, folder, item, version, or slot does not exist.
+    NotFound,
+    /// Duplicate slug/path/link, optimistic concurrency mismatch, or delete-while-linked conflict.
+    Conflict,
+    /// Caller-supplied input violates schema bounds or structural invariants.
+    Invalid,
+    /// Operation refused by domain rules (e.g., downgrade attempt, fragment on key, lockout guard).
+    Refused,
+    /// Target key or credential has been revoked and private material cannot be read.
+    Revoked,
+    /// Caller lacks required capability or is blocked by a `deny` grant.
+    Denied,
+    /// Persisted ciphertext, metadata, or hash chain failed integrity validation.
+    Corrupt,
+    /// Persisted `vault_grant.permissions` failed canonical parsing; evaluation fails closed.
+    CorruptAcl,
+    /// Database schema metadata (`vault_meta`) is missing or malformed.
+    CorruptSchema,
+    /// Opened store's `store_kind` does not match the caller's requested mode.
+    StoreModeMismatch,
+    /// Persisted `vault_meta` schema version is newer than this reader supports.
+    UnsupportedSchemaVersion {
+        /// Persisted `vault_meta.schema_version`.
+        schema_version: i64,
+        /// Persisted `vault_meta.min_reader_version`.
+        min_reader_version: i64,
+    },
+    /// Write blocked by active `vault_encryption_policy` rules.
+    PolicyViolation,
+    /// Write blocked because `vault.rekey_required` is set and policy blocks dirty epochs.
+    RekeyRequired,
+    /// Underlying database I/O, lock budget, or constraint failure (sanitized).
+    Store,
+    /// Operation is not supported by this adapter.
+    Unsupported,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("vault record not found"),
+            Self::Conflict => f.write_str("vault state conflict"),
+            Self::Invalid => f.write_str("invalid vault input"),
+            Self::Refused => f.write_str("vault operation refused"),
+            Self::Revoked => f.write_str("vault key has been revoked"),
+            Self::Denied => f.write_str("vault access denied"),
+            Self::Corrupt => f.write_str("corrupt vault record"),
+            Self::CorruptAcl => f.write_str("corrupt vault grant ACL"),
+            Self::CorruptSchema => f.write_str("corrupt vault schema metadata"),
+            Self::StoreModeMismatch => f.write_str("vault store mode mismatch"),
+            Self::UnsupportedSchemaVersion {
+                schema_version,
+                min_reader_version,
+            } => write!(
+                f,
+                "unsupported vault schema version (schema={schema_version}, min_reader={min_reader_version})"
+            ),
+            Self::PolicyViolation => f.write_str("blocked by vault encryption policy"),
+            Self::RekeyRequired => f.write_str("vault DEK rotation required before writing"),
+            Self::Store => f.write_str("vault persistence error"),
+            Self::Unsupported => f.write_str("vault operation unsupported"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// Request payload for atomically creating a new item and its initial version.
+#[derive(Debug, Clone)]
+pub struct CreateItemRequest {
+    /// Item header row.
+    pub item: VaultItem,
+    /// Initial ciphertext version (`version_num = 1`).
+    pub version: VaultItemVersion,
+    /// Required when `item.item_kind == VaultItemKind::Key`.
+    pub key_meta: Option<VaultKeyMeta>,
+    /// Required when `item.item_kind == VaultItemKind::Certificate`.
+    pub cert_meta: Option<VaultCertMeta>,
+    /// Optional blind origin HMAC rows for `VaultItemKind::Login`.
+    pub login_index: Vec<VaultLoginIndex>,
+    /// Optional audit entry committed in the same transaction.
+    pub audit: Option<VaultAuditInput>,
+}
+
+/// Request payload for atomically appending a new item version and updating header metadata.
+#[derive(Debug, Clone)]
+pub struct PutItemVersionRequest {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Target item ID.
+    pub item_id: Id,
+    /// New version row (`version_num = prev + 1`).
+    pub new_version: VaultItemVersion,
+    /// Updated `vault_item.folder_id`.
+    pub new_folder_id: Option<Id>,
+    /// Updated `vault_item.path`.
+    pub new_path: VaultPath,
+    /// Updated plaintext title (`None` mandatory in `client_e2ee_double`).
+    pub new_title: Option<String>,
+    /// Updated `vault_item.metadata_cipher` envelope bytes.
+    pub new_metadata_cipher: Vec<u8>,
+    /// Optional updated key metadata (`VaultItemKind::Key`).
+    pub key_meta: Option<VaultKeyMeta>,
+    /// Optional updated certificate metadata (`VaultItemKind::Certificate`).
+    pub cert_meta: Option<VaultCertMeta>,
+    /// Replacement blind origin HMAC rows (`VaultItemKind::Login`).
+    pub login_index: Vec<VaultLoginIndex>,
+    /// Actor kind performing the update.
+    pub updated_by_kind: ActorKind,
+    /// Actor ID performing the update.
+    pub updated_by_id: Option<Id>,
+    /// Expected `vault_item.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+    /// Mutation timestamp.
+    pub now: Timestamp,
+    /// Optional audit entry committed in the same transaction.
+    pub audit: Option<VaultAuditInput>,
+}
+
+/// Request payload for rotating a `vault`'s active DEK and key slots atomically.
+#[derive(Debug, Clone)]
+pub struct RotateVaultDekRequest {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Target vault ID.
+    pub vault_id: Id,
+    /// New `vault.current_dek_id`.
+    pub new_dek_id: Id,
+    /// New `vault.current_dek_epoch` (`prev + 1`).
+    pub new_dek_epoch: u32,
+    /// Replacement active `vault_dek` slots for `new_dek_epoch`.
+    pub new_slots: Vec<VaultKeySlot>,
+    /// Expected `vault.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+    /// Mutation timestamp.
+    pub now: Timestamp,
+    /// Optional audit entry committed in the same transaction.
+    pub audit: Option<VaultAuditInput>,
+}
+
+/// Request payload for evaluating effective `vault_grant` permissions.
+#[derive(Debug, Clone)]
+pub struct EvalGrantRequest {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Optional target folder ID (for folder or item scope evaluation).
+    pub folder_id: Option<Id>,
+    /// Optional target item ID (walks item's `folder_id` ancestors if present).
+    pub item_id: Option<Id>,
+    /// Subject principal kind (`User` or `ServiceAccount`).
+    pub principal_kind: ActorKind,
+    /// Subject principal ID.
+    pub principal_id: Id,
+    /// Active group IDs the principal belongs to.
+    pub group_ids: Vec<Id>,
+    /// Evaluation instant used to filter expired grants.
+    pub now: Timestamp,
+}
+
+/// Async persistence port implemented by every database backend (`navault-store-sqlite`, etc.).
+#[async_trait]
+pub trait VaultStore: Send + Sync {
+    /// Operating mode recorded in `vault_meta.store_kind`.
+    fn store_kind(&self) -> StoreKind;
+
+    /// Insert or update a tenant/user encryption policy row.
+    async fn upsert_encryption_policy(
+        &self,
+        policy: &VaultEncryptionPolicy,
+    ) -> Result<(), StoreError>;
+
+    /// Fetch a tenant/user encryption policy row if present.
+    async fn get_encryption_policy(
+        &self,
+        tenant_id: Id,
+        scope_kind: PolicyScopeKind,
+        scope_id: Id,
+    ) -> Result<Option<VaultEncryptionPolicy>, StoreError>;
+
+    /// Create a new vault together with its initial key slots and optional audit entry.
+    async fn create_vault(
+        &self,
+        vault: &Vault,
+        initial_slots: &[VaultKeySlot],
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError>;
+
+    /// Fetch a vault by ID.
+    async fn get_vault(&self, tenant_id: Id, vault_id: Id) -> Result<Vault, StoreError>;
+
+    /// Fetch a live (non-deleted) vault by slug.
+    async fn get_vault_by_slug(&self, tenant_id: Id, slug: &VaultSlug)
+    -> Result<Vault, StoreError>;
+
+    /// List live vaults in a tenant.
+    async fn list_vaults(&self, tenant_id: Id) -> Result<Vec<Vault>, StoreError>;
+
+    /// Rotate a vault's active DEK and mark previous `vault_dek` slots `rotated`.
+    async fn rotate_vault_dek(&self, req: RotateVaultDekRequest) -> Result<u64, StoreError>;
+
+    /// Create an encrypted folder inside a vault; returns the new `vault.sync_seq`.
+    async fn create_folder(
+        &self,
+        folder: &VaultFolder,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Fetch a folder by ID.
+    async fn get_folder(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        folder_id: Id,
+    ) -> Result<VaultFolder, StoreError>;
+
+    /// Move a folder to a new parent (enforcing cycle-freedom and depth <= 64); returns `sync_seq`.
+    #[allow(clippy::too_many_arguments)]
+    async fn move_folder(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        folder_id: Id,
+        new_parent_id: Option<Id>,
+        new_label_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Soft-delete a folder, failing with [`StoreError::Conflict`] if non-deleted children exist.
+    async fn trash_folder(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        folder_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// List folders in a vault.
+    async fn list_folders(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        include_deleted: bool,
+    ) -> Result<Vec<VaultFolder>, StoreError>;
+
+    /// Atomically create a `vault_item`, initial `vault_item_version`, auxiliary metadata,
+    /// `vault_change_log`, and optional `vault_audit`; returns `sync_seq`.
+    async fn create_item(&self, req: CreateItemRequest) -> Result<u64, StoreError>;
+
+    /// Fetch an item header by ID.
+    async fn get_item(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<VaultItem, StoreError>;
+
+    /// Fetch a live (non-deleted) item header by kind and path.
+    async fn get_item_by_path(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_kind: VaultItemKind,
+        path: &VaultPath,
+    ) -> Result<VaultItem, StoreError>;
+
+    /// List items in a vault.
+    async fn list_items(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        include_deleted: bool,
+    ) -> Result<Vec<VaultItem>, StoreError>;
+
+    /// Atomically write a new item version and update item header/metadata; returns `sync_seq`.
+    async fn put_item_version(&self, req: PutItemVersionRequest) -> Result<u64, StoreError>;
+
+    /// Fetch a specific or current item version.
+    ///
+    /// For `VaultItemKind::Key`, if `vault_key_meta.revoked_at` is set, returns [`StoreError::Revoked`]
+    /// without returning ciphertext or private key material.
+    async fn get_item_version(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        version_num: Option<u64>,
+    ) -> Result<VaultItemVersion, StoreError>;
+
+    /// List non-ciphertext version history entries for an item, newest first.
+    async fn list_item_versions(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<Vec<VaultItemVersionMeta>, StoreError>;
+
+    /// Soft-delete (Trash) an item; returns `sync_seq`.
+    async fn trash_item(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Restore a trashed item; returns `sync_seq`.
+    async fn restore_item(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Permanently hard-purge an item, all its ciphertext versions, and auxiliary rows while
+    /// recording a metadata-only `op = 'delete'` tombstone in `vault_change_log`.
+    ///
+    /// Fails with [`StoreError::Conflict`] if any `vault_item_link` still references the item.
+    async fn purge_item(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Read non-secret key metadata (remains readable even after revocation).
+    async fn read_key_meta(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<VaultKeyMeta, StoreError>;
+
+    /// Revoke a key item atomically (optimistic `row_version` on `vault_key_meta`); returns `sync_seq`.
+    #[allow(clippy::too_many_arguments)]
+    async fn revoke_key(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        expected_key_row_version: u64,
+        actor_kind: ActorKind,
+        actor_id: Option<Id>,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Read non-secret certificate metadata.
+    async fn read_cert_meta(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<VaultCertMeta, StoreError>;
+
+    /// Lookup live, enabled, unexpired login items by keyed blind origin/eTLD+1 HMAC.
+    async fn lookup_login_index(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        match_kind: LoginMatchKind,
+        origin_hmac: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<Vec<VaultItem>, StoreError>;
+
+    /// Create a directional item link (`cert_key`, `login_ssh_key`, or `rotates_with`).
+    async fn create_item_link(
+        &self,
+        link: &VaultItemLink,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Delete an item link.
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_item_link(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        link_kind: ItemLinkKind,
+        source_id: Id,
+        target_id: Id,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// List all links involving `item_id` (as source or target).
+    async fn list_item_links(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<Vec<VaultItemLink>, StoreError>;
+
+    /// Insert or update a `vault_key_slot` row; returns `sync_seq`.
+    async fn upsert_key_slot(
+        &self,
+        slot: &VaultKeySlot,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// List key slots for a vault.
+    async fn list_key_slots(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<VaultKeySlot>, StoreError>;
+
+    /// Revoke a `vault_key_slot` row; returns `sync_seq`.
+    async fn revoke_key_slot(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        slot_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Insert an ACL grant row; returns `sync_seq`.
+    async fn create_grant(
+        &self,
+        grant: &VaultGrant,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Revoke an ACL grant row; returns `sync_seq`.
+    async fn revoke_grant(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        grant_id: Id,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError>;
+
+    /// Evaluate effective capabilities across `vault -> folder ancestors (including trashed) -> item`,
+    /// failing closed on malformed JSON and enforcing `deny > allow`.
+    async fn evaluate_permissions(
+        &self,
+        req: &EvalGrantRequest,
+    ) -> Result<Vec<VaultCapability>, StoreError>;
+
+    /// Append a tamper-evident hash-chained row to `vault_audit`.
+    async fn append_audit(&self, audit: VaultAuditInput) -> Result<VaultAudit, StoreError>;
+
+    /// List `vault_audit` entries in ascending `chain_seq` order after `after_seq`.
+    async fn list_audit(
+        &self,
+        chain_scope: Id,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<VaultAudit>, StoreError>;
+
+    /// List `vault_change_log` entries after `after_sync_seq` in ascending `sync_seq` order.
+    async fn list_changes(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        after_sync_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<VaultChangeLog>, StoreError>;
+
+    /// Persist a per-device sync cursor.
+    async fn upsert_sync_cursor(&self, cursor: &VaultSyncCursor) -> Result<(), StoreError>;
+
+    /// Read a per-device sync cursor.
+    async fn get_sync_cursor(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        device_id: Id,
+    ) -> Result<Option<VaultSyncCursor>, StoreError>;
+
+    /// Create a local single-user composite unlock slot.
+    async fn create_local_unlock_slot(&self, slot: &VaultLocalUnlockSlot)
+    -> Result<(), StoreError>;
+
+    /// List active and revoked local unlock slots.
+    async fn list_local_unlock_slots(&self) -> Result<Vec<VaultLocalUnlockSlot>, StoreError>;
+
+    /// Fetch a local unlock slot by ID.
+    async fn get_local_unlock_slot(&self, slot_id: Id) -> Result<VaultLocalUnlockSlot, StoreError>;
+
+    /// Revoke a local unlock slot, refusing to revoke the sole remaining active slot.
+    async fn revoke_local_unlock_slot(
+        &self,
+        slot_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+    ) -> Result<(), StoreError>;
+
+    /// Upsert a remote sync binding for a local vault.
+    async fn upsert_sync_remote(&self, remote: &VaultSyncRemote) -> Result<(), StoreError>;
+
+    /// List remote sync bindings for a vault.
+    async fn list_sync_remotes(&self, vault_id: Id) -> Result<Vec<VaultSyncRemote>, StoreError>;
+
+    /// Insert an Org CA row (`vault_org_ca`).
+    async fn insert_org_ca(&self, ca: &VaultOrgCa) -> Result<(), StoreError> {
+        let _ = ca;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Insert a monotonic Org CA CRL (`vault_org_ca_crl`).
+    async fn insert_org_ca_crl(&self, crl: &VaultOrgCaCrl) -> Result<(), StoreError> {
+        let _ = crl;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Insert a principal public/backup key directory row (`vault_principal_key`).
+    async fn insert_principal_key(&self, key: &VaultPrincipalKey) -> Result<(), StoreError> {
+        let _ = key;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Revoke a principal key (`vault_principal_key`).
+    async fn revoke_principal_key(
+        &self,
+        tenant_id: Id,
+        key_id: Id,
+        reason: Option<&str>,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        let _ = (tenant_id, key_id, reason, now);
+        Err(StoreError::Unsupported)
+    }
+}
