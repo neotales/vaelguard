@@ -227,6 +227,26 @@ export async function signUp(email: string, password: string): Promise<User> {
 	return parseUser(body.user);
 }
 
+/** Membership summary returned by `POST /memberships`. */
+export type MembershipSummary = { id: string; user_id: string; status: string };
+
+/** POST `/memberships`. 201 creates an active (or invited/suspended) membership for `userId`. */
+export async function createMembership(
+	userId: string,
+	status: 'active' | 'invited' | 'suspended' = 'active'
+): Promise<MembershipSummary> {
+	const response = await post('/memberships', { user_id: userId, status });
+	if (!response.ok) throw new ApiError(response.status);
+
+	const body = await readJson(response);
+	if (!isRecord(body)) throw new ContractError();
+	const id = text(body.id);
+	const user_id = text(body.user_id);
+	const resolvedStatus = text(body.status);
+	if (id === null || user_id === null || resolvedStatus === null) throw new ContractError();
+	return { id, user_id, status: resolvedStatus };
+}
+
 /** POST `/groups`. 201 returns the new id. */
 export async function createGroup(name: string): Promise<string> {
 	return createNamed('/groups', name);

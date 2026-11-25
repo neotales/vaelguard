@@ -469,6 +469,15 @@ const ERROR_MESSAGES: Record<string, string> = {
 	cannot_revoke_self_deny: 'You cannot revoke an explicit deny grant targeting yourself.',
 	empty_permissions: 'Select at least one capability for the grant.',
 	invalid_scope: 'One or more requested API key scopes are invalid.',
+	refused: 'The operation was refused by server policy.',
+	invalid_input: 'One or more submitted fields are invalid or exceed allowed bounds.',
+	policy_violation: 'The requested encryption mode or action violates tenant policy.',
+	rekey_required: 'This vault requires DEK rotation before new writes are allowed.',
+	invalid_query: 'The search or filter query is invalid.',
+	invalid_version: 'The requested item version number or identifier is invalid.',
+	role_not_found: 'The specified role does not exist in this tenant.',
+	invalid_expiry: 'The expiration timestamp must be a valid RFC3339 date/time.',
+	inactive_membership: 'The target user does not have an active tenant membership.',
 	plaintext_forbidden_in_client_e2ee_double:
 		'Client E2EE vaults require client-side envelope sealing (use CLI/desktop).'
 };
