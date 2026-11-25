@@ -1,13 +1,14 @@
-# neo-air-vault
+# vaelsguard
 
-neo-air-vault is an early-stage credential and secrets-store project for
+vaelsguard is an early-stage credential and secrets-store project for
 people, service accounts, and agents. The current server provides account,
 group, and permission management; it does not store or encrypt secrets. The
 process is still not a vault.
 
 It uses Rust 1.100 and is licensed under MIT.
 
-The server binary is `navault-server`. The CLI binary will be `navault`.
+The server binary is `vaelsguard-server`. The CLI binary will be `vaelsguard`
+(users may symlink or rename the single CLI binary to `vguard`, `vg`, or `vgd`).
 The human client is `web/`. Neither stores a secret. `/health` reports
 `vault: false`. Do not point a workload at either.
 
@@ -33,14 +34,14 @@ pnpm dev
 The API, from this directory:
 
 ```sh
-cargo run -p navault-server
-cargo build -p navault-server --features embed-ui
+cargo run -p vaelsguard-server
+cargo build -p vaelsguard-server --features embed-ui
 ```
 
-On first run, when the store has no user, set `NAV_ADMIN_EMAIL` and
-`NAV_ADMIN_PASSWORD` to bootstrap the administrator. `NAV_AUTH_KEY` is
+On first run, when the store has no user, set `VAELSGUARD_ADMIN_EMAIL` and
+`VAELSGUARD_ADMIN_PASSWORD` to bootstrap the administrator. `VAELSGUARD_AUTH_KEY` is
 optional; if provided it must be 64 hexadecimal characters. Otherwise the
-server creates `auth.key` beside the database (`nav.sqlite` by default).
+server creates `auth.key` beside the database (`vaelsguard.sqlite` by default).
 
 After signing in with `POST /sign-in`, a session-gated caller can create and
 list users, groups, and permissions (`POST /sign-up`, `POST /groups`,

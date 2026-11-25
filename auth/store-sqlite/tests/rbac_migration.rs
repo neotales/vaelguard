@@ -373,10 +373,10 @@ async fn fresh_schema_enforces_bootstrap_singleton_and_tenant_aligned_fks() {
         .await
         .unwrap();
 
-    // nav_system_bootstrap accepts singleton = 1 once, rejects singleton != 1 and second row.
+    // vg_system_bootstrap accepts singleton = 1 once, rejects singleton != 1 and second row.
     assert!(
         sqlx::query(
-            "INSERT INTO nav_system_bootstrap(singleton,user_id,completed_at) VALUES(2,?,?)"
+            "INSERT INTO vg_system_bootstrap(singleton,user_id,completed_at) VALUES(2,?,?)"
         )
         .bind(user_a.as_bytes().as_slice())
         .bind("2026-11-24T00:00:00.000000000Z")
@@ -384,7 +384,7 @@ async fn fresh_schema_enforces_bootstrap_singleton_and_tenant_aligned_fks() {
         .await
         .is_err()
     );
-    sqlx::query("INSERT INTO nav_system_bootstrap(singleton,user_id,completed_at) VALUES(1,?,?)")
+    sqlx::query("INSERT INTO vg_system_bootstrap(singleton,user_id,completed_at) VALUES(1,?,?)")
         .bind(user_a.as_bytes().as_slice())
         .bind("2026-11-24T00:00:00.000000000Z")
         .execute(&pool)
@@ -392,7 +392,7 @@ async fn fresh_schema_enforces_bootstrap_singleton_and_tenant_aligned_fks() {
         .unwrap();
     assert!(
         sqlx::query(
-            "INSERT INTO nav_system_bootstrap(singleton,user_id,completed_at) VALUES(1,?,?)"
+            "INSERT INTO vg_system_bootstrap(singleton,user_id,completed_at) VALUES(1,?,?)"
         )
         .bind(user_a.as_bytes().as_slice())
         .bind("2026-11-24T00:00:00.000000000Z")
@@ -426,7 +426,7 @@ async fn fresh_schema_enforces_bootstrap_singleton_and_tenant_aligned_fks() {
         "composite tenant FK must block cross-tenant group_role"
     );
 
-    let count: i64 = sqlx::query("SELECT singleton FROM nav_system_bootstrap")
+    let count: i64 = sqlx::query("SELECT singleton FROM vg_system_bootstrap")
         .fetch_one(&pool)
         .await
         .unwrap()

@@ -1,4 +1,4 @@
-//! Loopback health listener for neo-air-vault.
+//! Loopback health listener for vaelsguard.
 //!
 //! This crate does not store, encrypt, wrap, or return secrets. A successful
 //! health response means the process is running. It does not mean a vault exists.
@@ -22,7 +22,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 
-/// Address the process binds. Loopback only. `NAV_LISTEN` is not read.
+/// Address the process binds. Loopback only. `VAELSGUARD_LISTEN` is not read.
 pub const LISTEN_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 
 /// Health body. `vault` is always false. There is no constructor that says otherwise.

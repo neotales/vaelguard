@@ -293,7 +293,7 @@ impl ActorKind {
 pub enum EncryptionMode {
     /// Single-layer encryption under `server_dek` wrapped by `VAULT_KEK`.
     ServerSealed,
-    /// Client E2EE inner `NAV1(client_vault_dek, payload)` wrapped at rest by `NAV1(server_dek, inner_env)` on server stores.
+    /// Client E2EE inner `VG01(client_vault_dek, payload)` wrapped at rest by `VG01(server_dek, inner_env)` on server stores.
     ClientE2eeDouble,
 }
 
@@ -589,7 +589,7 @@ pub struct VaultFolder {
     pub vault_id: Id,
     /// Optional parent folder ID (same tenant and vault).
     pub parent_id: Option<Id>,
-    /// Self-contained `NAV1` envelope encrypting `FolderLabelBody` (`0x11`).
+    /// Self-contained `VG01` envelope encrypting `FolderLabelBody` (`0x11`).
     pub label_cipher: Vec<u8>,
     /// DEK epoch used to encrypt `label_cipher` (inner DEK in E2EE mode).
     pub dek_epoch: u32,
@@ -634,7 +634,7 @@ impl VaultItemKind {
         }
     }
 
-    /// Canonical plural path segment used in [`crate::uri::NvUri`].
+    /// Canonical plural path segment used in [`crate::uri::VgUri`].
     #[must_use]
     pub const fn uri_segment(self) -> &'static str {
         match self {
@@ -691,7 +691,7 @@ pub struct VaultItem {
     pub path: VaultPath,
     /// Optional plaintext title (`NULL` in `client_e2ee_double` mode).
     pub title: Option<String>,
-    /// Self-contained `NAV1` envelope encrypting `ItemMetadataBody` (`0x10`).
+    /// Self-contained `VG01` envelope encrypting `ItemMetadataBody` (`0x10`).
     pub metadata_cipher: Vec<u8>,
     /// Active version ID (`NULL` only before first version).
     pub current_version_id: Option<Id>,
@@ -746,7 +746,7 @@ pub struct VaultItemVersion {
     pub outer_dek_id: Option<Id>,
     /// Outer server DEK epoch (only on server `client_e2ee_double`).
     pub outer_dek_epoch: Option<u32>,
-    /// Self-contained `NAV1` envelope bytes.
+    /// Self-contained `VG01` envelope bytes.
     pub ciphertext: Vec<u8>,
     /// Optional field-name manifest for `server_sealed` `Secret` KV items (`NULL` in E2EE).
     pub field_manifest: Option<Vec<String>>,
@@ -876,7 +876,7 @@ pub struct VaultKeySlot {
     pub principal_id: Id,
     /// Recipient `vault_principal_key.id` when `principal_kind` is `User | ServiceAccount | OrgEscrow`.
     pub recipient_key_id: Option<Id>,
-    /// Self-contained `NAV1` envelope wrapping `WrappedDekBody` (`0x12`).
+    /// Self-contained `VG01` envelope wrapping `WrappedDekBody` (`0x12`).
     pub wrapped_dek: Vec<u8>,
     /// Lifecycle status.
     pub status: KeyStatus,
@@ -904,7 +904,7 @@ pub enum KeyUsage {
     Signing,
     /// Symmetric secret key.
     Symmetric,
-    /// Age key stored as a vault item (excluded from `NAV1` slots).
+    /// Age key stored as a vault item (excluded from `VG01` slots).
     Age,
     /// PGP/OpenPGP key.
     Pgp,
@@ -1650,7 +1650,7 @@ impl VaultAudit {
         prev_hash: &[u8; 32],
     ) -> Result<[u8; 32], StoreError> {
         let mut hasher = Sha256::new();
-        hasher.update(b"navault-audit-v1\0");
+        hasher.update(b"vaelsguard-audit-v1\0");
         hasher.update(prev_hash);
         hasher.update(chain_scope.as_bytes());
         hasher.update(chain_seq.to_le_bytes());
@@ -1944,7 +1944,7 @@ pub struct VaultLocalUnlockSlot {
     pub slot_label: String,
     /// Canonical binary factor manifest bytes (non-secret salts, Argon2id params, factor kinds).
     pub factor_manifest: Vec<u8>,
-    /// `NAV1` envelope wrapping `WrappedLocalMkBody` (`0x14`) under the derived composite `slot_kek`.
+    /// `VG01` envelope wrapping `WrappedLocalMkBody` (`0x14`) under the derived composite `slot_kek`.
     pub wrapped_local_mk: Vec<u8>,
     /// Active or revoked status.
     pub status: KeyStatus,
@@ -2105,7 +2105,7 @@ pub struct VaultPrincipalKey {
     pub identity_pub: [u8; 32],
     /// X25519 encryption public key.
     pub encryption_pub: [u8; 32],
-    /// Ed25519 self-signature (`navault-key-bind-v1`).
+    /// Ed25519 self-signature (`vaelsguard-key-bind-v1`).
     pub self_sig: [u8; 64],
     /// Optional prior key ID in rotation chain.
     pub prev_key_id: Option<Id>,

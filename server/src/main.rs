@@ -5,16 +5,16 @@
 
 use std::process::ExitCode;
 
-use navault_server::{LISTEN_ADDR, serve};
+use vaelsguard_server::{LISTEN_ADDR, serve};
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    eprintln!("navault-server listening on {LISTEN_ADDR}");
+    eprintln!("vaelsguard-server listening on {LISTEN_ADDR}");
     eprintln!("this process is not a vault and does not store secrets");
     match serve().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("navault-server failed: {error}");
+            eprintln!("vaelsguard-server failed: {error}");
             ExitCode::FAILURE
         }
     }

@@ -1,4 +1,4 @@
-//! `NAV1` self-describing authenticated binary envelope (`seal`, `open`, and `parse_header`).
+//! `VG01` self-describing authenticated binary envelope (`seal`, `open`, and `parse_header`).
 
 use aes_gcm::{
     Aes256Gcm,
@@ -7,10 +7,10 @@ use aes_gcm::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::XChaCha20Poly1305;
 use hkdf::Hkdf;
-use navault_core::{KeyBytes, SecretBytes};
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Sha256, Sha512};
 use subtle::ConstantTimeEq;
+use vaelsguard_core::{KeyBytes, SecretBytes};
 use x25519_dalek::{PublicKey, StaticSecret, x25519};
 use zeroize::Zeroizing;
 
@@ -52,7 +52,7 @@ pub enum WriteKdfConfig {
 
 /// Write-side configuration controlling **encryption on write** only.
 ///
-/// Decryption (`NavEnvelope::open`) is strictly driven by the authenticated `NAV1` header.
+/// Decryption (`VgEnvelope::open`) is strictly driven by the authenticated `VG01` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealConfig {
     /// AEAD algorithm (`XChaCha20Poly1305` default).
@@ -110,7 +110,7 @@ impl SealConfig {
     }
 }
 
-/// Borrowed cryptographic input passed to [`NavEnvelope::seal`] or [`NavEnvelope::open`].
+/// Borrowed cryptographic input passed to [`VgEnvelope::seal`] or [`VgEnvelope::open`].
 pub enum KeyMaterial<'a> {
     /// 32-byte symmetric DEK or KEK (`kdf_id = 0`).
     Symmetric(&'a KeyBytes),
@@ -135,11 +135,11 @@ impl std::fmt::Debug for KeyMaterial<'_> {
     }
 }
 
-/// Self-describing `NAV1` envelope operations.
-pub struct NavEnvelope;
+/// Self-describing `VG01` envelope operations.
+pub struct VgEnvelope;
 
-impl NavEnvelope {
-    /// Parse and validate an untrusted `NAV1` envelope header BEFORE allocating payload buffers
+impl VgEnvelope {
+    /// Parse and validate an untrusted `VG01` envelope header BEFORE allocating payload buffers
     /// or invoking any KDF.
     ///
     /// # Errors
@@ -153,7 +153,7 @@ impl NavEnvelope {
         parse_header(bytes, key_kind, limits)
     }
 
-    /// Seal `plaintext` into a self-contained `NAV1` envelope using `config` and `header_ext`.
+    /// Seal `plaintext` into a self-contained `VG01` envelope using `config` and `header_ext`.
     ///
     /// Samples fresh CSPRNG `salt` and `nonce` bytes via `getrandom::fill` (failing closed on RNG
     /// failure) and uses `AeadInOut::encrypt_inout_detached` directly into a pre-sized output buffer.
@@ -215,7 +215,7 @@ impl NavEnvelope {
         Ok(out)
     }
 
-    /// Parse, validate, authenticate, and decrypt a `NAV1` envelope using parameters from its
+    /// Parse, validate, authenticate, and decrypt a `VG01` envelope using parameters from its
     /// authenticated binary header.
     ///
     /// Executes pre-KDF structural, `KeyKind`, and `OpenLimits` validation BEFORE allocating
@@ -492,7 +492,7 @@ fn derive_hkdf_key(
     cipher: CipherId,
     context_aad: &ContextAad,
 ) -> Result<Zeroizing<[u8; 32]>, SealError> {
-    let info = build_kdf_info(b"navault-hkdf-v1\0", cipher, context_aad)?;
+    let info = build_kdf_info(b"vaelsguard-hkdf-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *out)
@@ -516,7 +516,7 @@ fn derive_argon2id_key(
     argon2
         .hash_password_into(passphrase, salt, &mut *raw_kdf)
         .map_err(|_| SealError::Corrupt)?;
-    let info = build_kdf_info(b"navault-argon2id-v1\0", cipher, context_aad)?;
+    let info = build_kdf_info(b"vaelsguard-argon2id-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(None, &*raw_kdf);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *out)
@@ -537,7 +537,7 @@ fn derive_pbkdf2_key(
         Pbkdf2Hash::Sha256 => pbkdf2_hmac::<Sha256>(passphrase, salt, iterations, &mut *raw_kdf),
         Pbkdf2Hash::Sha512 => pbkdf2_hmac::<Sha512>(passphrase, salt, iterations, &mut *raw_kdf),
     }
-    let info = build_kdf_info(b"navault-pbkdf2-v1\0", cipher, context_aad)?;
+    let info = build_kdf_info(b"vaelsguard-pbkdf2-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(None, &*raw_kdf);
     let mut out = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *out)
@@ -554,7 +554,7 @@ fn derive_x25519_key(
     context_aad: &ContextAad,
 ) -> Result<Zeroizing<[u8; 32]>, SealError> {
     let ctx_len = u32::try_from(context_aad.as_bytes().len()).map_err(|_| SealError::Oversized)?;
-    let domain = b"navault-x25519-v1\0";
+    let domain = b"vaelsguard-x25519-v1\0";
     let mut info =
         Vec::with_capacity(domain.len() + 1 + 32 + 32 + 4 + context_aad.as_bytes().len());
     info.extend_from_slice(domain);

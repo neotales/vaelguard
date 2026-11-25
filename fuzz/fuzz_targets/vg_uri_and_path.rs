@@ -1,10 +1,10 @@
-//! Fuzz `VaultPath`, `VaultSlug`, and `NvUri` parsing and key/certificate fragment refusal.
+//! Fuzz `VaultPath`, `VaultSlug`, and `VgUri` parsing and key/certificate fragment refusal.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use navault_core::{
-    MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, NvUri, VaultItemKind, VaultPath, VaultSlug,
+use vaelsguard_core::{
+    MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, VaultItemKind, VaultPath, VaultSlug, VgUri,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -35,14 +35,14 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(VaultPath::parse(p), Ok(path));
     }
 
-    if let Ok(uri) = NvUri::parse(raw) {
+    if let Ok(uri) = VgUri::parse(raw) {
         assert!(
             !matches!(uri.kind, VaultItemKind::Key | VaultItemKind::Certificate)
                 || uri.field.is_none(),
             "fragments on keys and certificates must always be rejected"
         );
         let formatted = uri.to_string();
-        let reparsed = NvUri::parse(&formatted).expect("formatted NvUri re-parses identically");
+        let reparsed = VgUri::parse(&formatted).expect("formatted VgUri re-parses identically");
         assert_eq!(reparsed, uri);
     }
 });

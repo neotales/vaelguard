@@ -88,7 +88,7 @@ const MANAGED_OBJECTS: [&str; 57] = [
     "auth_group_service_account_sa",
     "auth_mfa_challenge",
     "auth_mfa_challenge_user",
-    "nav_system_bootstrap",
+    "vg_system_bootstrap",
     "auth_session_user_live",
     "auth_webauthn_challenge_lookup",
     "auth_one_time_user_purpose",

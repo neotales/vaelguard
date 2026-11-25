@@ -1,5 +1,5 @@
 [package]
-name = "navault-fuzz"
+name = "vaelsguard-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -10,9 +10,9 @@ cargo-fuzz = true
 [dependencies]
 axum = "0.8"
 libfuzzer-sys = "0.4"
-navault-core = { path = "../crates/core" }
-navault-seal = { path = "../crates/seal" }
-navault-server = { path = "../server" }
+vaelsguard-core = { path = "../crates/core" }
+vaelsguard-seal = { path = "../crates/seal" }
+vaelsguard-server = { path = "../server" }
 neotales-x-auth = { path = "../auth/auth" }
 neotales-x-auth-axum = { path = "../auth/axum", default-features = false, features = ["apikeys"] }
 
@@ -49,8 +49,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "nv_uri_and_path"
-path = "fuzz_targets/nv_uri_and_path.rs"
+name = "vg_uri_and_path"
+path = "fuzz_targets/vg_uri_and_path.rs"
 test = false
 doc = false
 bench = false

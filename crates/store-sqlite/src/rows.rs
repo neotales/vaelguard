@@ -1,6 +1,7 @@
 //! SQLite row-to-domain mappers.
 
-use navault_core::{
+use neotales_dbapi::Row;
+use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, ItemLinkKind, KeyStatus, KeyUsage, KeyVisibility,
     LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SlotLayer, StoreError, Vault,
@@ -9,7 +10,6 @@ use navault_core::{
     VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultOwnerKind, VaultPath, VaultSlug,
     VaultSyncCursor, VaultSyncRemote, parse_canonical_permissions,
 };
-use neotales_dbapi::Row;
 
 use crate::params::{
     map_db_error, read_bool, read_bytes32, read_id, read_opt_id, read_opt_ts, read_opt_u32,

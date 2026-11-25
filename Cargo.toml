@@ -19,7 +19,7 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 authors = ["Neotales"]
-repository = "https://github.com/neotales/neo-air-vault"
+repository = "https://github.com/neotales/vaelsguard"
 
 [workspace.dependencies]
 aes-gcm = "0.11.1"

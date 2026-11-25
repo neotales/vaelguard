@@ -1,4 +1,4 @@
-//! Validated vault slugs, hierarchical item paths, and canonical `nv://` URIs.
+//! Validated vault slugs, hierarchical item paths, and canonical `vg://` URIs.
 
 use std::fmt;
 
@@ -8,17 +8,17 @@ use crate::types::VaultItemKind;
 pub const MAX_VAULT_PATH_BYTES: usize = 1024;
 /// Maximum byte length of a [`VaultSlug`].
 pub const MAX_VAULT_SLUG_BYTES: usize = 64;
-/// Maximum byte length of an [`NvUri`] `#field` fragment.
+/// Maximum byte length of a [`VgUri`] `#field` fragment.
 pub const MAX_URI_FRAGMENT_BYTES: usize = 128;
 
-/// Error returned when parsing a [`VaultSlug`], [`VaultPath`], or [`NvUri`].
+/// Error returned when parsing a [`VaultSlug`], [`VaultPath`], or [`VgUri`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UriError {
     /// Vault slug is empty, too long, or contains disallowed characters.
     InvalidSlug,
     /// Item path violates length, segment, control-byte, traversal, or delimiter rules.
     InvalidPath,
-    /// URI scheme is not `nv://`, or the authority/kind/path structure is malformed.
+    /// URI scheme is not `vg://`, or the authority/kind/path structure is malformed.
     InvalidUri,
     /// Item kind segment is outside `{secrets, logins, keys, certificates, notes}`.
     UnknownKind,
@@ -31,7 +31,7 @@ impl fmt::Display for UriError {
         match self {
             Self::InvalidSlug => f.write_str("invalid vault slug"),
             Self::InvalidPath => f.write_str("invalid vault path"),
-            Self::InvalidUri => f.write_str("invalid nv URI"),
+            Self::InvalidUri => f.write_str("invalid vg URI"),
             Self::UnknownKind => f.write_str("unknown vault item kind in URI"),
             Self::InvalidFragment => f.write_str("invalid or disallowed URI fragment"),
         }
@@ -141,9 +141,9 @@ impl AsRef<str> for VaultPath {
     }
 }
 
-/// Canonical `nv://<vault-slug>/<kind>/<path>[#<field>]` item reference.
+/// Canonical `vg://<vault-slug>/<kind>/<path>[#<field>]` item reference.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct NvUri {
+pub struct VgUri {
     /// Target vault slug.
     pub vault_slug: VaultSlug,
     /// Item kind (`secrets`, `logins`, `keys`, `certificates`, or `notes`).
@@ -154,8 +154,8 @@ pub struct NvUri {
     pub field: Option<String>,
 }
 
-impl NvUri {
-    /// Construct and validate an [`NvUri`] from typed parts.
+impl VgUri {
+    /// Construct and validate a [`VgUri`] from typed parts.
     ///
     /// # Errors
     /// Returns [`UriError::InvalidFragment`] if `field` is supplied on `Key` or `Certificate`
@@ -177,13 +177,13 @@ impl NvUri {
         })
     }
 
-    /// Parse a canonical `nv://<vault-slug>/<kind>/<path>[#<field>]` URI.
+    /// Parse a canonical `vg://<vault-slug>/<kind>/<path>[#<field>]` URI.
     ///
     /// # Errors
     /// Returns [`UriError`] if the scheme, slug, kind, path, or fragment is invalid,
     /// including `#field` fragments on `keys` or `certificates` URIs.
     pub fn parse(raw: &str) -> Result<Self, UriError> {
-        let rest = raw.strip_prefix("nv://").ok_or(UriError::InvalidUri)?;
+        let rest = raw.strip_prefix("vg://").ok_or(UriError::InvalidUri)?;
         if rest.contains('?') {
             return Err(UriError::InvalidUri);
         }
@@ -239,11 +239,11 @@ fn validate_fragment(kind: VaultItemKind, fragment: &str) -> Result<(), UriError
     Ok(())
 }
 
-impl fmt::Display for NvUri {
+impl fmt::Display for VgUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "nv://{}/{}/{}",
+            "vg://{}/{}/{}",
             self.vault_slug,
             self.kind.uri_segment(),
             self.path

@@ -1,12 +1,12 @@
-//! Fuzz `NAV1` envelope header parsing, pre-KDF DoS bounds, and AEAD open/tamper rejection.
+//! Fuzz `VG01` envelope header parsing, pre-KDF DoS bounds, and AEAD open/tamper rejection.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use navault_core::{KeyBytes, SecretBytes};
-use navault_seal::{
-    AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, NavEnvelope, OpenLimits,
-    SealConfig, parse_header,
+use vaelsguard_core::{KeyBytes, SecretBytes};
+use vaelsguard_seal::{
+    AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig,
+    VgEnvelope, parse_header,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -28,17 +28,17 @@ fuzz_target!(|data: &[u8]| {
 
     let key = KeyBytes::new([0x5Au8; 32]);
     let pw = SecretBytes::from_slice(b"fuzz-synthetic-passphrase");
-    let aad = ContextAad::from_raw(b"fuzz-nav1-aad".to_vec());
+    let aad = ContextAad::from_raw(b"fuzz-vg01-aad".to_vec());
 
     // Arbitrary byte inputs must never panic or succeed with forged authentication.
-    let _ = NavEnvelope::open(
+    let _ = VgEnvelope::open(
         KeyMaterial::Symmetric(&key),
         KeyKind::SymmetricKey,
         &limits,
         &aad,
         data,
     );
-    let _ = NavEnvelope::open(
+    let _ = VgEnvelope::open(
         KeyMaterial::Passphrase(&pw),
         KeyKind::Passphrase,
         &limits,
@@ -54,14 +54,14 @@ fuzz_target!(|data: &[u8]| {
         } else {
             CipherId::Aes256Gcm
         };
-        if let Ok(mut sealed) = NavEnvelope::seal(
+        if let Ok(mut sealed) = VgEnvelope::seal(
             &cfg,
             KeyMaterial::Symmetric(&key),
             &HeaderExt::default(),
             &aad,
             data,
         ) {
-            let opened = NavEnvelope::open(
+            let opened = VgEnvelope::open(
                 KeyMaterial::Symmetric(&key),
                 KeyKind::SymmetricKey,
                 &limits,
@@ -75,7 +75,7 @@ fuzz_target!(|data: &[u8]| {
             let idx = usize::from(data[0]) % sealed.len();
             sealed[idx] ^= 1 << (data[0] & 7);
             assert!(
-                NavEnvelope::open(
+                VgEnvelope::open(
                     KeyMaterial::Symmetric(&key),
                     KeyKind::SymmetricKey,
                     &limits,
