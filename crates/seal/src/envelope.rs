@@ -11,7 +11,7 @@ use pbkdf2::pbkdf2_hmac;
 use sha2::{Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use vaelsguard_core::{KeyBytes, SecretBytes};
-use x25519_dalek::{PublicKey, StaticSecret, x25519};
+use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::aad::{ContextAad, build_full_aad};
@@ -198,7 +198,7 @@ impl VgEnvelope {
             return Err(SealError::Oversized);
         }
 
-        let mut out = vec![0u8; total_len];
+        let mut out = Zeroizing::new(vec![0u8; total_len]);
         out[..header_prefix.len()].copy_from_slice(&header_prefix);
         let ct_start = header_prefix.len();
         let ct_end = ct_start + plaintext.len();
@@ -212,7 +212,33 @@ impl VgEnvelope {
             &mut out[ct_start..ct_end],
         )?;
         out[ct_end..].copy_from_slice(&tag);
-        Ok(out)
+        Ok(std::mem::take(&mut *out))
+    }
+
+    /// Structurally validate `inner_bytes` as a `VG01` symmetric inner envelope before wrapping
+    /// it under `outer_key` for double-layer `client_e2ee_double` server storage.
+    ///
+    /// # Errors
+    /// Returns [`SealError`] if `inner_bytes` fails pre-KDF `VG01` header validation, `config` is
+    /// not symmetric HKDF, or outer sealing fails.
+    pub fn seal_outer_envelope(
+        config: &SealConfig,
+        outer_key: &KeyBytes,
+        header_ext: &HeaderExt,
+        context_aad: &ContextAad,
+        inner_bytes: &[u8],
+    ) -> Result<Vec<u8>, SealError> {
+        if config.kdf != WriteKdfConfig::HkdfSha256 {
+            return Err(SealError::InvalidConfig);
+        }
+        Self::parse_header(inner_bytes, KeyKind::SymmetricKey, &OpenLimits::standard())?;
+        Self::seal(
+            config,
+            KeyMaterial::Symmetric(outer_key),
+            header_ext,
+            context_aad,
+            inner_bytes,
+        )
     }
 
     /// Parse, validate, authenticate, and decrypt a `VG01` envelope using parameters from its
@@ -231,6 +257,16 @@ impl VgEnvelope {
         context_aad: &ContextAad,
         envelope_bytes: &[u8],
     ) -> Result<(ParsedHeader, SecretBytes), SealError> {
+        let key_matches_kind = matches!(
+            (&key, key_kind),
+            (KeyMaterial::Symmetric(_), KeyKind::SymmetricKey)
+                | (KeyMaterial::Passphrase(_), KeyKind::Passphrase)
+                | (KeyMaterial::X25519RecipientSk(_), KeyKind::X25519)
+        );
+        if !key_matches_kind {
+            return Err(SealError::InvalidConfig);
+        }
+
         let header = Self::parse_header(envelope_bytes, key_kind, limits)?;
         let aead_key = derive_for_open(&header, key, context_aad)?;
 
@@ -313,10 +349,13 @@ fn derive_argon2_for_seal(
     context_aad: &ContextAad,
 ) -> Result<(KdfId, KdfParams, Zeroizing<[u8; 32]>), SealError> {
     let sl = usize::from(salt_len);
+    let Some(min_mem_for_p) = parallelism.checked_mul(8) else {
+        return Err(SealError::InvalidConfig);
+    };
     if !(16..=64).contains(&sl)
         || !(19_456..=262_144).contains(&mem_kib)
         || !(1..=16).contains(&parallelism)
-        || mem_kib < parallelism.saturating_mul(8)
+        || mem_kib < min_mem_for_p
         || !(1..=16).contains(&time)
     {
         return Err(SealError::InvalidConfig);
@@ -384,15 +423,17 @@ fn derive_x25519_for_seal(
     }
     let mut ephem_sk = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut *ephem_sk).map_err(|_| SealError::RngFailure)?;
-    let ephem_pub = PublicKey::from(&StaticSecret::from(*ephem_sk)).to_bytes();
-    let shared_secret = Zeroizing::new(x25519(*ephem_sk, *recipient_pub));
-    if bool::from(ephem_pub.ct_eq(&[0u8; 32])) || bool::from(shared_secret.ct_eq(&[0u8; 32])) {
+    let ephem_secret = StaticSecret::from(*ephem_sk);
+    let ephem_pub = PublicKey::from(&ephem_secret).to_bytes();
+    let recipient_pk = PublicKey::from(*recipient_pub);
+    let shared_secret = ephem_secret.diffie_hellman(&recipient_pk);
+    if bool::from(ephem_pub.ct_eq(&[0u8; 32])) || !shared_secret.was_contributory() {
         return Err(SealError::Corrupt);
     }
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt).map_err(|_| SealError::RngFailure)?;
     let aead_key = derive_x25519_key(
-        &shared_secret,
+        shared_secret.as_bytes(),
         &salt,
         &ephem_pub,
         recipient_pub,
@@ -451,16 +492,15 @@ fn derive_for_open(
             KdfParams::X25519HkdfSha256 { ephem_pub, salt },
             KeyMaterial::X25519RecipientSk(recipient_sk),
         ) => {
-            let recipient_pub =
-                PublicKey::from(&StaticSecret::from(*recipient_sk.expose())).to_bytes();
-            let shared_secret = Zeroizing::new(x25519(*recipient_sk.expose(), *ephem_pub));
-            if bool::from(ephem_pub.ct_eq(&[0u8; 32]))
-                || bool::from(shared_secret.ct_eq(&[0u8; 32]))
-            {
+            let recipient_secret = StaticSecret::from(*recipient_sk.expose());
+            let recipient_pub = PublicKey::from(&recipient_secret).to_bytes();
+            let ephem_pk = PublicKey::from(*ephem_pub);
+            let shared_secret = recipient_secret.diffie_hellman(&ephem_pk);
+            if bool::from(ephem_pub.ct_eq(&[0u8; 32])) || !shared_secret.was_contributory() {
                 return Err(SealError::Corrupt);
             }
             derive_x25519_key(
-                &shared_secret,
+                shared_secret.as_bytes(),
                 salt,
                 ephem_pub,
                 &recipient_pub,

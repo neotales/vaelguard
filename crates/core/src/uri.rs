@@ -86,7 +86,7 @@ impl AsRef<str> for VaultSlug {
 
 /// Validated hierarchical vault item path (`1..=1024` UTF-8 bytes).
 ///
-/// Rejects empty paths, empty segments (`//`), leading/trailing `/`, `..` segments,
+/// Rejects empty paths, empty segments (`//`), leading/trailing `/`, `.` and `..` segments,
 /// `?`, `#`, NUL (`0x00`), ASCII control bytes (`0x01..=0x1F`, `0x7F`), and non-ASCII
 /// Unicode control characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -115,7 +115,7 @@ impl VaultPath {
             return Err(UriError::InvalidPath);
         }
         for segment in raw.split('/') {
-            if segment.is_empty() || segment == ".." {
+            if segment.is_empty() || segment == "." || segment == ".." {
                 return Err(UriError::InvalidPath);
             }
         }

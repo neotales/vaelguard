@@ -599,6 +599,13 @@ BEGIN
     );
 END;
 
+CREATE TRIGGER vault_key_slot_no_unrevoke
+BEFORE UPDATE OF status ON vault_key_slot
+WHEN OLD.status = 'revoked' AND NEW.status <> 'revoked'
+BEGIN
+    SELECT RAISE(ABORT, 'revoked key slot cannot be un-revoked');
+END;
+
 CREATE TRIGGER vault_key_slot_escrow_guard_upd
 BEFORE UPDATE ON vault_key_slot
 WHEN OLD.slot_layer = 'vault_dek'
@@ -695,6 +702,8 @@ CREATE TABLE vault_item (
         AND substr(path, 1, 1) <> '/'
         AND substr(path, length(path), 1) <> '/'
         AND instr(path, '//') = 0
+        AND path <> '.'
+        AND instr('/' || path || '/', '/./') = 0
         AND path <> '..'
         AND path NOT LIKE '../%'
         AND path NOT LIKE '%/..'
@@ -1062,6 +1071,26 @@ CREATE INDEX vault_audit_tenant_time
 CREATE INDEX vault_audit_vault_time
     ON vault_audit(vault_id, created_at DESC, id DESC);
 
+CREATE TRIGGER vault_audit_chain_guard_ins
+BEFORE INSERT ON vault_audit
+BEGIN
+    SELECT RAISE(ABORT, 'vault_audit.chain_seq must be monotonic per chain_scope')
+    WHERE NEW.chain_seq <> COALESCE((SELECT MAX(chain_seq) FROM vault_audit WHERE chain_scope = NEW.chain_scope), 0) + 1;
+
+    SELECT RAISE(ABORT, 'vault_audit.prev_hash must match previous entry_hash or 32 zero bytes')
+    WHERE (
+        NEW.chain_seq = 1
+        AND NEW.prev_hash <> X'0000000000000000000000000000000000000000000000000000000000000000'
+    )
+    OR (
+        NEW.chain_seq > 1
+        AND NEW.prev_hash <> (
+            SELECT entry_hash FROM vault_audit
+            WHERE chain_scope = NEW.chain_scope AND chain_seq = NEW.chain_seq - 1
+        )
+    );
+END;
+
 CREATE TRIGGER vault_audit_no_update
 BEFORE UPDATE ON vault_audit
 BEGIN
@@ -1105,7 +1134,10 @@ CREATE TABLE vault_local_unlock_slot (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     slot_label TEXT NOT NULL CHECK (length(CAST(slot_label AS BLOB)) BETWEEN 1 AND 128),
     factor_manifest BLOB NOT NULL CHECK (length(factor_manifest) BETWEEN 2 AND 4096),
-    wrapped_local_mk BLOB NOT NULL CHECK (length(wrapped_local_mk) >= 62),
+    wrapped_local_mk BLOB CHECK (
+        (status = 'active' AND wrapped_local_mk IS NOT NULL AND length(wrapped_local_mk) >= 62)
+        OR (status = 'revoked' AND wrapped_local_mk IS NULL)
+    ),
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
     created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
@@ -1136,6 +1168,13 @@ BEGIN
         SELECT 1 FROM vault_local_unlock_slot s2
         WHERE s2.id <> OLD.id AND s2.status = 'active'
     );
+END;
+
+CREATE TRIGGER vault_local_unlock_slot_no_unrevoke
+BEFORE UPDATE OF status ON vault_local_unlock_slot
+WHEN OLD.status = 'revoked' AND NEW.status <> 'revoked'
+BEGIN
+    SELECT RAISE(ABORT, 'revoked local unlock slot cannot be un-revoked');
 END;
 
 CREATE TABLE vault_sync_remote (

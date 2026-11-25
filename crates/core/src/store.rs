@@ -481,6 +481,8 @@ pub trait VaultStore: Send + Sync {
     async fn append_audit(&self, audit: VaultAuditInput) -> Result<VaultAudit, StoreError>;
 
     /// List `vault_audit` entries in ascending `chain_seq` order after `after_seq`.
+    ///
+    /// Implementations clamp `limit` to `1..=4096`.
     async fn list_audit(
         &self,
         chain_scope: Id,
@@ -489,6 +491,8 @@ pub trait VaultStore: Send + Sync {
     ) -> Result<Vec<VaultAudit>, StoreError>;
 
     /// List `vault_change_log` entries after `after_sync_seq` in ascending `sync_seq` order.
+    ///
+    /// Implementations clamp `limit` to `1..=4096`.
     async fn list_changes(
         &self,
         tenant_id: Id,

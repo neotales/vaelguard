@@ -1,5 +1,43 @@
 //! Self-describing `VG01` authenticated binary envelope, double-layer E2EE AAD builders,
 //! pre-KDF `DoS` bounds, and composite local unlock combiner for `vaelsguard`.
+//!
+//! # Example
+//! ```
+//! use vaelsguard_core::{Id, KeyBytes, VaultItemKind};
+//! use vaelsguard_seal::{
+//!     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+//! };
+//!
+//! let dek = KeyBytes::new([0x42; 32]);
+//! let aad = ContextAad::item_version(
+//!     Id::now_v7(),
+//!     Id::now_v7(),
+//!     VaultItemKind::Secret,
+//!     Id::now_v7(),
+//!     Id::now_v7(),
+//!     1,
+//!     Id::now_v7(),
+//!     1,
+//! )
+//! .unwrap();
+//! let sealed = VgEnvelope::seal(
+//!     &SealConfig::symmetric_default(),
+//!     KeyMaterial::Symmetric(&dek),
+//!     &HeaderExt::default(),
+//!     &aad,
+//!     b"plaintext",
+//! )
+//! .unwrap();
+//! let (_hdr, pt) = VgEnvelope::open(
+//!     KeyMaterial::Symmetric(&dek),
+//!     KeyKind::SymmetricKey,
+//!     &OpenLimits::standard(),
+//!     &aad,
+//!     &sealed,
+//! )
+//! .unwrap();
+//! assert_eq!(pt.expose(), b"plaintext");
+//! ```
 
 pub mod aad;
 pub mod envelope;

@@ -380,9 +380,11 @@ fn composite_local_unlock_single_factor() {
         time: 1,
         parallelism: 1,
     };
+    let db_id = [0xA1u8; 16];
 
     let slot_single = Id::now_v7();
     let (m_single, w_single) = combine_factors_and_seal_local_mk(
+        &db_id,
         slot_single,
         1,
         &mk,
@@ -393,6 +395,7 @@ fn composite_local_unlock_single_factor() {
     .expect("seal single password");
 
     let unlocked = unlock_local_mk(
+        &db_id,
         slot_single,
         1,
         &m_single,
@@ -403,9 +406,26 @@ fn composite_local_unlock_single_factor() {
     .expect("unlock single password");
     assert_eq!(unlocked.expose(), mk.expose());
 
+    // Wrong db_id must fail authentication.
+    let wrong_db_id = [0xA2u8; 16];
+    assert_eq!(
+        unlock_local_mk(
+            &wrong_db_id,
+            slot_single,
+            1,
+            &m_single,
+            &w_single,
+            &[LocalFactorInput::Password(&pwd)],
+            &OpenLimits::for_inner(),
+        )
+        .unwrap_err(),
+        SealError::AuthenticationFailed
+    );
+
     let wrong_pwd = SecretBytes::from_slice(b"wrong-password");
     assert_eq!(
         unlock_local_mk(
+            &db_id,
             slot_single,
             1,
             &m_single,
@@ -432,9 +452,11 @@ fn composite_local_unlock_multi_factor_and_combiner() {
     std::io::Write::write_all(&mut keyfile, &vec![0x5Au8; 10_000]).expect("write keyfile");
     let fido = KeyBytes::new([0x31; 32]);
     let recovery = KeyBytes::new([0x32; 32]);
+    let db_id = [0xB1u8; 16];
 
     let slot_multi = Id::now_v7();
     let (m_multi, w_multi) = combine_factors_and_seal_local_mk(
+        &db_id,
         slot_multi,
         1,
         &mk,
@@ -450,6 +472,7 @@ fn composite_local_unlock_multi_factor_and_combiner() {
     .expect("seal 4-factor");
 
     let unlocked_multi = unlock_local_mk(
+        &db_id,
         slot_multi,
         1,
         &m_multi,
@@ -467,6 +490,7 @@ fn composite_local_unlock_multi_factor_and_combiner() {
 
     assert_eq!(
         unlock_local_mk(
+            &db_id,
             slot_multi,
             1,
             &m_multi,
@@ -485,6 +509,7 @@ fn composite_local_unlock_multi_factor_and_combiner() {
     let wrong_fido = KeyBytes::new([0x39; 32]);
     assert_eq!(
         unlock_local_mk(
+            &db_id,
             slot_multi,
             1,
             &m_multi,
@@ -499,5 +524,155 @@ fn composite_local_unlock_multi_factor_and_combiner() {
         )
         .unwrap_err(),
         SealError::AuthenticationFailed
+    );
+}
+
+#[test]
+fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
+    // OpenLimits::with_tightened cannot weaken floors or raise ceilings.
+    let base = OpenLimits::standard();
+    let tightened = base.with_tightened(
+        Some(usize::MAX),
+        Some(1024),
+        Some(100),
+        Some(500_000),
+        Some(0),
+        Some(32),
+        Some(64),
+        Some(false),
+    );
+    assert_eq!(tightened.max_total_len(), base.max_total_len());
+    assert_eq!(tightened.max_decoded_len(), 1024);
+    assert_eq!(tightened.min_argon2_mem_kib(), base.min_argon2_mem_kib());
+    assert_eq!(tightened.max_argon2_mem_kib(), base.max_argon2_mem_kib());
+    assert_eq!(tightened.min_argon2_time(), base.min_argon2_time());
+    assert_eq!(tightened.max_argon2_time(), base.max_argon2_time());
+    assert_eq!(
+        tightened.max_argon2_parallelism(),
+        base.max_argon2_parallelism()
+    );
+    assert!(!tightened.allow_pbkdf2());
+
+    // HeaderExt::validate_key_slot kek_id rules.
+    let slot_id = Id::now_v7();
+    let dek_id = Id::now_v7();
+    let rkey_id = Id::now_v7();
+    let ext_no_kek = HeaderExt {
+        slot_id: Some(slot_id),
+        dek_id: Some(dek_id),
+        dek_epoch: Some(1),
+        ..HeaderExt::default()
+    };
+    assert_eq!(
+        ext_no_kek.validate_key_slot(slot_id, dek_id, 1, PrincipalKind::LocalMk, None),
+        Err(SealError::Corrupt)
+    );
+    assert_eq!(
+        ext_no_kek.validate_key_slot(slot_id, dek_id, 1, PrincipalKind::ServerKek, None),
+        Err(SealError::Corrupt)
+    );
+    let ext_with_kek = HeaderExt {
+        kek_id: Some("kek-v1".to_owned()),
+        recipient_key_id: Some(rkey_id),
+        ..ext_no_kek
+    };
+    assert_eq!(
+        ext_with_kek.validate_key_slot(slot_id, dek_id, 1, PrincipalKind::User, Some(rkey_id)),
+        Err(SealError::Corrupt)
+    );
+
+    // seal_outer_envelope rejects non-VG01 bytes.
+    let outer_key = KeyBytes::new([0x22; 32]);
+    let aad = ContextAad::item_version(
+        Id::now_v7(),
+        Id::now_v7(),
+        VaultItemKind::Secret,
+        Id::now_v7(),
+        Id::now_v7(),
+        1,
+        dek_id,
+        1,
+    )
+    .expect("aad");
+    assert!(
+        VgEnvelope::seal_outer_envelope(
+            &SealConfig::outer_default(),
+            &outer_key,
+            &HeaderExt::default(),
+            &aad,
+            b"not-a-vg01-envelope",
+        )
+        .is_err()
+    );
+
+    // KeyMaterial / KeyKind mismatch rejected before parse_header.
+    let sym = KeyBytes::new([0x11; 32]);
+    assert_eq!(
+        VgEnvelope::open(
+            KeyMaterial::Symmetric(&sym),
+            KeyKind::Passphrase,
+            &OpenLimits::standard(),
+            &aad,
+            b"short",
+        )
+        .unwrap_err(),
+        SealError::InvalidConfig
+    );
+}
+
+#[test]
+fn local_unlock_input_validation_guards() {
+    let slot_id = Id::now_v7();
+    let db_id = [0xC1u8; 16];
+    let mk = KeyBytes::new([0x88; 32]);
+    let fast = LocalPasswordParams {
+        mem_kib: 19_456,
+        time: 1,
+        parallelism: 1,
+    };
+    let short_pw = SecretBytes::from_slice(b"too-short");
+    assert_eq!(
+        combine_factors_and_seal_local_mk(
+            &db_id,
+            slot_id,
+            1,
+            &mk,
+            &[LocalFactorInput::Password(&short_pw)],
+            fast,
+            CipherId::XChaCha20Poly1305,
+        )
+        .unwrap_err(),
+        SealError::InvalidInput
+    );
+    let zero_key = KeyBytes::zeroed();
+    assert_eq!(
+        combine_factors_and_seal_local_mk(
+            &db_id,
+            slot_id,
+            1,
+            &mk,
+            &[LocalFactorInput::Recovery(&zero_key)],
+            fast,
+            CipherId::XChaCha20Poly1305,
+        )
+        .unwrap_err(),
+        SealError::InvalidInput
+    );
+    let dup_key = KeyBytes::new([0x44; 32]);
+    assert_eq!(
+        combine_factors_and_seal_local_mk(
+            &db_id,
+            slot_id,
+            1,
+            &mk,
+            &[
+                LocalFactorInput::Recovery(&dup_key),
+                LocalFactorInput::OsKeyring(&dup_key),
+            ],
+            fast,
+            CipherId::XChaCha20Poly1305,
+        )
+        .unwrap_err(),
+        SealError::InvalidInput
     );
 }

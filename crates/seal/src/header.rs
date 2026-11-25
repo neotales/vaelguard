@@ -320,8 +320,9 @@ impl HeaderExt {
             if val.len() > usize::from(u16::MAX) {
                 return Err(SealError::Oversized);
             }
+            let entry_len = 4usize.checked_add(val.len()).ok_or(SealError::Oversized)?;
             total_len = total_len
-                .checked_add(4 + val.len())
+                .checked_add(entry_len)
                 .ok_or(SealError::Oversized)?;
         }
         if total_len > MAX_HEADER_EXT_BYTES {
@@ -356,13 +357,13 @@ impl HeaderExt {
         let mut prev_tag: Option<u16> = None;
 
         while pos < bytes.len() {
-            if bytes.len() - pos < 4 {
+            if bytes.len().checked_sub(pos).is_none_or(|rem| rem < 4) {
                 return Err(SealError::Corrupt);
             }
             let tag = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
             let len = usize::from(u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]));
-            pos += 4;
-            if bytes.len() - pos < len {
+            pos = pos.checked_add(4).ok_or(SealError::Corrupt)?;
+            if bytes.len().checked_sub(pos).is_none_or(|rem| rem < len) {
                 return Err(SealError::Corrupt);
             }
             if let Some(prev) = prev_tag
@@ -372,8 +373,9 @@ impl HeaderExt {
             }
             prev_tag = Some(tag);
 
-            let val = &bytes[pos..pos + len];
-            pos += len;
+            let end = pos.checked_add(len).ok_or(SealError::Corrupt)?;
+            let val = &bytes[pos..end];
+            pos = end;
 
             match tag {
                 TLV_KEY_HINT => {
@@ -460,8 +462,20 @@ impl HeaderExt {
         {
             return Err(SealError::Corrupt);
         }
-        if principal_kind == PrincipalKind::ServerKek && self.kek_id.is_none() {
-            return Err(SealError::Corrupt);
+        match principal_kind {
+            PrincipalKind::ServerKek | PrincipalKind::LocalMk => {
+                if self.kek_id.is_none() {
+                    return Err(SealError::Corrupt);
+                }
+            }
+            PrincipalKind::User
+            | PrincipalKind::ServiceAccount
+            | PrincipalKind::OrgEscrow
+            | PrincipalKind::Recovery => {
+                if self.kek_id.is_some() {
+                    return Err(SealError::Corrupt);
+                }
+            }
         }
         if principal_kind.requires_recipient_key_id() {
             let Some(expected_rk) = expected_recipient_key_id else {
@@ -513,37 +527,29 @@ fn parse_uuid_v7_bytes(val: &[u8]) -> Result<Id, SealError> {
 }
 
 /// Pre-KDF, pre-allocation resource bounds enforced by [`parse_header`].
+///
+/// Fields are private and can only be tightened (never weakened below specification floors or
+/// raised above ceilings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenLimits {
-    /// Maximum total `VG01` envelope byte length (`131,072`).
-    pub max_total_len: usize,
-    /// Maximum decoded plaintext/inner-envelope byte length (`66,560` inner / `68,608` outer).
-    pub max_decoded_len: usize,
-    /// Minimum allowed Argon2id `mem_kib` (`19,456` default, `65,536` for `0x13` key backup).
-    pub min_argon2_mem_kib: u32,
-    /// Maximum allowed Argon2id `mem_kib` (`262,144` native / `131,072` WASM).
-    pub max_argon2_mem_kib: u32,
-    /// Minimum allowed Argon2id `time` (`1` default, `3` for `0x13` key backup).
-    pub min_argon2_time: u32,
-    /// Maximum allowed Argon2id `time` (`16` native / `8` WASM).
-    pub max_argon2_time: u32,
-    /// Maximum allowed Argon2id `parallelism` (`16` native / `1` WASM).
-    pub max_argon2_parallelism: u32,
-    /// Whether compatibility `kdf_id = 2` (`PBKDF2-HMAC`) is accepted for [`KeyKind::Passphrase`].
-    pub allow_pbkdf2: bool,
-    /// Minimum allowed PBKDF2-HMAC-SHA256 iterations (`310,000`).
-    pub min_pbkdf2_sha256_iterations: u32,
-    /// Minimum allowed PBKDF2-HMAC-SHA512 iterations (`210,000`).
-    pub min_pbkdf2_sha512_iterations: u32,
-    /// Maximum allowed PBKDF2-HMAC iterations (`5,000,000`).
-    pub max_pbkdf2_iterations: u32,
+    max_total_len: usize,
+    max_decoded_len: usize,
+    min_argon2_mem_kib: u32,
+    max_argon2_mem_kib: u32,
+    min_argon2_time: u32,
+    max_argon2_time: u32,
+    max_argon2_parallelism: u32,
+    allow_pbkdf2: bool,
+    min_pbkdf2_sha256_iterations: u32,
+    min_pbkdf2_sha512_iterations: u32,
+    max_pbkdf2_iterations: u32,
 }
 
 impl OpenLimits {
     /// Standard native limits for single-layer `server_sealed`, inner `client_e2ee_double`,
     /// key slots, and local unlock (`max_decoded_len = 66,560`).
     #[must_use]
-    pub const fn for_inner() -> Self {
+    pub const fn standard() -> Self {
         Self {
             max_total_len: MAX_ENVELOPE_BYTES,
             max_decoded_len: MAX_DECODED_INNER_BYTES,
@@ -559,10 +565,17 @@ impl OpenLimits {
         }
     }
 
+    /// Standard native limits for single-layer `server_sealed`, inner `client_e2ee_double`,
+    /// key slots, and local unlock (`max_decoded_len = 66,560`).
+    #[must_use]
+    pub const fn for_inner() -> Self {
+        Self::standard()
+    }
+
     /// Standard native limits for outer at-rest `server_dek` envelopes (`max_decoded_len = 68,608`).
     #[must_use]
     pub const fn for_outer() -> Self {
-        let mut limits = Self::for_inner();
+        let mut limits = Self::standard();
         limits.max_decoded_len = MAX_DECODED_OUTER_BYTES;
         limits
     }
@@ -570,7 +583,7 @@ impl OpenLimits {
     /// Stricter limits for `0x13` `PrincipalKeyBackupBody` (`Argon2id` only, `>= 64 MiB`, `t >= 3`).
     #[must_use]
     pub const fn for_key_backup() -> Self {
-        let mut limits = Self::for_inner();
+        let mut limits = Self::standard();
         limits.min_argon2_mem_kib = 65_536;
         limits.min_argon2_time = 3;
         limits.allow_pbkdf2 = false;
@@ -580,11 +593,133 @@ impl OpenLimits {
     /// WASM-safe limits capping linear memory and single-lane execution.
     #[must_use]
     pub const fn for_wasm() -> Self {
-        let mut limits = Self::for_inner();
+        let mut limits = Self::standard();
         limits.max_argon2_mem_kib = 131_072;
         limits.max_argon2_time = 8;
         limits.max_argon2_parallelism = 1;
         limits
+    }
+
+    /// Return a copy of `self` with tightened-only bounds (raises floors, lowers ceilings,
+    /// and can only disable `allow_pbkdf2`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub const fn with_tightened(
+        mut self,
+        max_total_len: Option<usize>,
+        max_decoded_len: Option<usize>,
+        min_argon2_mem_kib: Option<u32>,
+        max_argon2_mem_kib: Option<u32>,
+        min_argon2_time: Option<u32>,
+        max_argon2_time: Option<u32>,
+        max_argon2_parallelism: Option<u32>,
+        allow_pbkdf2: Option<bool>,
+    ) -> Self {
+        if let Some(v) = max_total_len
+            && v < self.max_total_len
+        {
+            self.max_total_len = v;
+        }
+        if let Some(v) = max_decoded_len
+            && v < self.max_decoded_len
+        {
+            self.max_decoded_len = v;
+        }
+        if let Some(v) = min_argon2_mem_kib
+            && v > self.min_argon2_mem_kib
+        {
+            self.min_argon2_mem_kib = v;
+        }
+        if let Some(v) = max_argon2_mem_kib
+            && v < self.max_argon2_mem_kib
+        {
+            self.max_argon2_mem_kib = v;
+        }
+        if let Some(v) = min_argon2_time
+            && v > self.min_argon2_time
+        {
+            self.min_argon2_time = v;
+        }
+        if let Some(v) = max_argon2_time
+            && v < self.max_argon2_time
+        {
+            self.max_argon2_time = v;
+        }
+        if let Some(v) = max_argon2_parallelism
+            && v < self.max_argon2_parallelism
+        {
+            self.max_argon2_parallelism = v;
+        }
+        if let Some(allow) = allow_pbkdf2 {
+            self.allow_pbkdf2 = self.allow_pbkdf2 && allow;
+        }
+        self
+    }
+
+    /// Maximum total `VG01` envelope byte length.
+    #[must_use]
+    pub const fn max_total_len(&self) -> usize {
+        self.max_total_len
+    }
+
+    /// Maximum decoded plaintext/inner-envelope byte length.
+    #[must_use]
+    pub const fn max_decoded_len(&self) -> usize {
+        self.max_decoded_len
+    }
+
+    /// Minimum allowed Argon2id `mem_kib`.
+    #[must_use]
+    pub const fn min_argon2_mem_kib(&self) -> u32 {
+        self.min_argon2_mem_kib
+    }
+
+    /// Maximum allowed Argon2id `mem_kib`.
+    #[must_use]
+    pub const fn max_argon2_mem_kib(&self) -> u32 {
+        self.max_argon2_mem_kib
+    }
+
+    /// Minimum allowed Argon2id `time`.
+    #[must_use]
+    pub const fn min_argon2_time(&self) -> u32 {
+        self.min_argon2_time
+    }
+
+    /// Maximum allowed Argon2id `time`.
+    #[must_use]
+    pub const fn max_argon2_time(&self) -> u32 {
+        self.max_argon2_time
+    }
+
+    /// Maximum allowed Argon2id `parallelism`.
+    #[must_use]
+    pub const fn max_argon2_parallelism(&self) -> u32 {
+        self.max_argon2_parallelism
+    }
+
+    /// Whether compatibility `kdf_id = 2` (`PBKDF2-HMAC`) is accepted for [`KeyKind::Passphrase`].
+    #[must_use]
+    pub const fn allow_pbkdf2(&self) -> bool {
+        self.allow_pbkdf2
+    }
+
+    /// Minimum allowed PBKDF2-HMAC-SHA256 iterations.
+    #[must_use]
+    pub const fn min_pbkdf2_sha256_iterations(&self) -> u32 {
+        self.min_pbkdf2_sha256_iterations
+    }
+
+    /// Minimum allowed PBKDF2-HMAC-SHA512 iterations.
+    #[must_use]
+    pub const fn min_pbkdf2_sha512_iterations(&self) -> u32 {
+        self.min_pbkdf2_sha512_iterations
+    }
+
+    /// Maximum allowed PBKDF2-HMAC iterations.
+    #[must_use]
+    pub const fn max_pbkdf2_iterations(&self) -> u32 {
+        self.max_pbkdf2_iterations
     }
 }
 
@@ -627,9 +762,12 @@ impl ParsedHeader {
             return Err(SealError::Corrupt);
         }
 
-        let mut out = Vec::with_capacity(
-            FIXED_HEADER_LEN + usize::from(kdf_len) + ext_bytes.len() + self.nonce.len(),
-        );
+        let cap = FIXED_HEADER_LEN
+            .checked_add(usize::from(kdf_len))
+            .and_then(|n| n.checked_add(ext_bytes.len()))
+            .and_then(|n| n.checked_add(self.nonce.len()))
+            .ok_or(SealError::Oversized)?;
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&VG01_MAGIC);
         out.extend_from_slice(&VG01_FORMAT_VER.to_le_bytes());
         out.push(self.cipher_id as u8);
@@ -692,19 +830,20 @@ pub fn parse_header(
     let min_end = nonce_end
         .checked_add(AEAD_TAG_LEN)
         .ok_or(SealError::Truncated)?;
-    if bytes.len() < min_end {
-        return Err(SealError::Truncated);
-    }
-
-    let ciphertext_len = bytes.len() - min_end;
+    let ciphertext_len = bytes
+        .len()
+        .checked_sub(min_end)
+        .ok_or(SealError::Truncated)?;
     if ciphertext_len > limits.max_decoded_len {
         return Err(SealError::Oversized);
     }
 
-    let kdf_slice = &bytes[FIXED_HEADER_LEN..FIXED_HEADER_LEN + kdf_params_len];
+    let ext_start = FIXED_HEADER_LEN
+        .checked_add(kdf_params_len)
+        .ok_or(SealError::Truncated)?;
+    let kdf_slice = &bytes[FIXED_HEADER_LEN..ext_start];
     let kdf_params = parse_kdf_params(kdf_id, kdf_slice, limits)?;
 
-    let ext_start = FIXED_HEADER_LEN + kdf_params_len;
     let header_ext = HeaderExt::decode(&bytes[ext_start..header_end])?;
     let nonce = bytes[header_end..nonce_end].to_vec();
 
@@ -737,17 +876,21 @@ fn parse_kdf_params(
                 return Err(SealError::Corrupt);
             }
             let salt_len = usize::from(slice[0]);
-            if !(16..=64).contains(&salt_len) || slice.len() != 13 + salt_len {
+            if !(16..=64).contains(&salt_len) || 13usize.checked_add(salt_len) != Some(slice.len())
+            {
                 return Err(SealError::Corrupt);
             }
             let mem_kib = u32::from_le_bytes([slice[1], slice[2], slice[3], slice[4]]);
             let time = u32::from_le_bytes([slice[5], slice[6], slice[7], slice[8]]);
             let parallelism = u32::from_le_bytes([slice[9], slice[10], slice[11], slice[12]]);
+            let Some(min_mem_for_p) = parallelism.checked_mul(8) else {
+                return Err(SealError::Corrupt);
+            };
             if parallelism < 1
                 || parallelism > limits.max_argon2_parallelism
                 || mem_kib < limits.min_argon2_mem_kib
                 || mem_kib > limits.max_argon2_mem_kib
-                || mem_kib < parallelism.saturating_mul(8)
+                || mem_kib < min_mem_for_p
                 || time < limits.min_argon2_time
                 || time > limits.max_argon2_time
             {
@@ -766,7 +909,7 @@ fn parse_kdf_params(
             }
             let hash = Pbkdf2Hash::from_byte(slice[0])?;
             let salt_len = usize::from(slice[1]);
-            if !(16..=64).contains(&salt_len) || slice.len() != 6 + salt_len {
+            if !(16..=64).contains(&salt_len) || 6usize.checked_add(salt_len) != Some(slice.len()) {
                 return Err(SealError::Corrupt);
             }
             let iterations = u32::from_le_bytes([slice[2], slice[3], slice[4], slice[5]]);

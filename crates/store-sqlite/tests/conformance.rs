@@ -249,8 +249,10 @@ async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn seed_two_local_unlock_slots(
     store: &SqliteVaultStore,
+    db_id: &[u8; 16],
     now: vaelsguard_core::Timestamp,
     local_mk: &KeyBytes,
     pw: &SecretBytes,
@@ -265,6 +267,7 @@ async fn seed_two_local_unlock_slots(
         parallelism: 1,
     };
     let (manifest1, wrapped_mk1) = combine_factors_and_seal_local_mk(
+        db_id,
         slot1_id,
         1,
         local_mk,
@@ -280,6 +283,7 @@ async fn seed_two_local_unlock_slots(
 
     let slot2_id = Id::now_v7();
     let (manifest2, wrapped_mk2) = combine_factors_and_seal_local_mk(
+        db_id,
         slot2_id,
         1,
         local_mk,
@@ -437,15 +441,17 @@ async fn local_single_user_multi_vault_composite_unlock_and_backup_restore() {
     assert_eq!(store.store_kind(), StoreKind::LocalSingleUser);
 
     let local_mk = KeyBytes::new([0x5Cu8; 32]);
+    let db_id = [0x44u8; 16];
     let pw = SecretBytes::from_slice(b"correct-horse-local-fixture");
     let keyfile = SecretBytes::from_slice(b"binary-keyfile-fixture-bytes-0123456789");
     let fido_prf = KeyBytes::new([0xE1u8; 32]);
     let recovery = KeyBytes::new([0x99u8; 32]);
     let now = shared::ts(1_780_003_000);
 
-    let (slot1_id, slot2_id) =
-        seed_two_local_unlock_slots(&store, now, &local_mk, &pw, &keyfile, &fido_prf, &recovery)
-            .await;
+    let (slot1_id, slot2_id) = seed_two_local_unlock_slots(
+        &store, &db_id, now, &local_mk, &pw, &keyfile, &fido_prf, &recovery,
+    )
+    .await;
 
     let tenant_id = Id::now_v7();
     let owner_id = Id::now_v7();
@@ -455,6 +461,7 @@ async fn local_single_user_multi_vault_composite_unlock_and_backup_restore() {
     let recovered_mk = verify_local_backup_restore(
         &store,
         dir.path(),
+        &db_id,
         tenant_id,
         slot1_id,
         slot2_id,
@@ -480,6 +487,7 @@ async fn local_single_user_multi_vault_composite_unlock_and_backup_restore() {
 async fn verify_local_backup_restore(
     store: &SqliteVaultStore,
     base_dir: &Path,
+    db_id: &[u8; 16],
     tenant_id: Id,
     slot1_id: Id,
     slot2_id: Id,
@@ -493,6 +501,15 @@ async fn verify_local_backup_restore(
         .revoke_local_unlock_slot(slot2_id, 1, now + Duration::seconds(5))
         .await
         .expect("revoke slot 2");
+    let revoked_slot2 = store
+        .get_local_unlock_slot(slot2_id)
+        .await
+        .expect("fetch revoked slot 2");
+    assert_eq!(revoked_slot2.status, KeyStatus::Revoked);
+    assert!(
+        revoked_slot2.wrapped_local_mk.is_empty(),
+        "revoking local unlock slot must scrub wrapped_local_mk"
+    );
     let lockout_err = store
         .revoke_local_unlock_slot(slot1_id, 1, now + Duration::seconds(6))
         .await
@@ -539,6 +556,7 @@ async fn verify_local_backup_restore(
     let wrong_pw = SecretBytes::from_slice(b"wrong-password");
     assert!(
         unlock_local_mk(
+            db_id,
             loaded_slot1.id,
             1,
             &loaded_slot1.factor_manifest,
@@ -553,6 +571,7 @@ async fn verify_local_backup_restore(
         .is_err()
     );
     let recovered_mk = unlock_local_mk(
+        db_id,
         loaded_slot1.id,
         1,
         &loaded_slot1.factor_manifest,
@@ -926,6 +945,20 @@ async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
     .await
     .expect("open litestream-managed store");
     assert!(store.is_litestream_managed());
+    assert_eq!(
+        store
+            .current_wal_autocheckpoint()
+            .await
+            .expect("query wal_autocheckpoint"),
+        0
+    );
+    assert_eq!(
+        store
+            .checkpoint_truncate()
+            .await
+            .expect_err("litestream-managed store refuses manual WAL truncate"),
+        StoreError::Refused
+    );
 
     #[cfg(unix)]
     {
@@ -985,4 +1018,75 @@ async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
     .await
     .expect_err("reopening populated server DB as local_single_user must fail");
     assert!(matches!(mode_err, OpenError::StoreModeMismatch));
+}
+
+#[tokio::test]
+async fn offline_replica_conformance_and_sql_trigger_guards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let replica_db = dir.path().join("offline-replica.sqlite");
+    let store = open_with_options(
+        &replica_db,
+        OpenOptions {
+            store_kind: StoreKind::OfflineReplica,
+            ..OpenOptions::default()
+        },
+    )
+    .await
+    .expect("open offline_replica store");
+    assert_eq!(store.store_kind(), StoreKind::OfflineReplica);
+
+    let tenant_id = Id::now_v7();
+    let owner_id = Id::now_v7();
+    shared::run_vault_store_conformance(&store, tenant_id, owner_id).await;
+
+    // SQL trigger guards: audit chain guard and slot no-unrevoke.
+    let mut conn = sqlx::SqliteConnection::connect(replica_db.to_str().expect("utf8"))
+        .await
+        .expect("sqlx connect");
+    let bad_seq = sqlx::query(
+        "INSERT INTO vault_audit \
+         (id, chain_scope, chain_seq, tenant_id, vault_id, actor_kind, action, outcome, prev_hash, entry_hash, created_at) \
+         VALUES (?, ?, 99, NULL, NULL, 'system', 'bad.seq', 'ok', ?, ?, '2026-01-01T00:00:00.000000000Z')",
+    )
+    .bind(Id::now_v7().as_bytes().as_slice())
+    .bind([0u8; 16].as_slice())
+    .bind([0u8; 32].as_slice())
+    .bind([1u8; 32].as_slice())
+    .execute(&mut conn)
+    .await;
+    assert!(bad_seq.is_err());
+
+    let ctx = shared::TestCtx::new(1_780_007_000);
+    let slot_id = Id::now_v7();
+    let slot = shared::seal_vault_dek_slot(
+        &ctx,
+        slot_id,
+        PrincipalKind::ServerKek,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_vault(
+            &shared::make_vault(&ctx, "slot-unrevoke-guard", EncryptionMode::ServerSealed),
+            &[slot],
+            None,
+        )
+        .await
+        .expect("create vault");
+    store
+        .revoke_key_slot(
+            ctx.tenant_id,
+            ctx.vault_id,
+            slot_id,
+            1,
+            ctx.now + Duration::seconds(1),
+            None,
+        )
+        .await
+        .expect("revoke key slot");
+    let unrevoke_err = sqlx::query("UPDATE vault_key_slot SET status = 'active' WHERE id = ?")
+        .bind(slot_id.as_bytes().as_slice())
+        .execute(&mut conn)
+        .await;
+    assert!(unrevoke_err.is_err());
 }

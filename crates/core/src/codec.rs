@@ -7,6 +7,8 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use ed25519_dalek::SigningKey;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::secret::{KeyBytes, SecretBytes};
@@ -95,7 +97,7 @@ pub struct SecretField {
 impl fmt::Debug for SecretField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretField")
-            .field("name", &self.name)
+            .field("name", &"[redacted]")
             .field("value", &"[redacted]")
             .finish()
     }
@@ -114,8 +116,9 @@ impl fmt::Debug for SecretBody {
         match self {
             Self::Opaque(_) => f.write_str("SecretBody::Opaque([redacted])"),
             Self::KvFields(fields) => f
-                .debug_tuple("SecretBody::KvFields")
-                .field(&fields.len())
+                .debug_struct("SecretBody::KvFields")
+                .field("count", &fields.len())
+                .field("fields", &"[redacted]")
                 .finish(),
         }
     }
@@ -198,7 +201,7 @@ pub struct CustomField {
 impl fmt::Debug for CustomField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CustomField")
-            .field("name", &self.name)
+            .field("name", &"[redacted]")
             .field("kind", &self.kind)
             .field("value", &"[redacted]")
             .finish()
@@ -213,8 +216,8 @@ pub struct LoginBody {
     pub password: SecretBytes,
     /// Optional TOTP configuration.
     pub totp: Option<TotpConfig>,
-    /// Associated URLs (`0..=32`, each `1..=2048` UTF-8 bytes).
-    pub urls: Vec<String>,
+    /// Associated URLs (`0..=32`, each `1..=2048` UTF-8 bytes; zeroized on drop).
+    pub urls: Vec<Zeroizing<String>>,
     /// Recovery codes (`0..=32`, each `1..=256` bytes).
     pub recovery_codes: Vec<SecretBytes>,
     /// Custom fields (`0..=32`).
@@ -337,13 +340,13 @@ impl fmt::Debug for KeyBodyFormat {
             Self::SshParsed {
                 alg,
                 pub_blob,
-                comment,
+                comment: _,
                 private,
             } => f
                 .debug_struct("KeyBodyFormat::SshParsed")
                 .field("alg", alg)
                 .field("pub_blob_len", &pub_blob.len())
-                .field("comment", comment)
+                .field("comment", &"[redacted]")
                 .field("has_private", &private.is_some())
                 .finish(),
         }
@@ -377,8 +380,8 @@ impl fmt::Debug for KeyBody {
 pub struct NoteBody {
     /// UTF-8 note text.
     pub body: SecretBytes,
-    /// Tags (`0..=32`, each `1..=64` UTF-8 bytes).
-    pub tags: Vec<String>,
+    /// Tags (`0..=32`, each `1..=64` UTF-8 bytes; zeroized on drop).
+    pub tags: Vec<Zeroizing<String>>,
     /// Custom fields (`0..=32`).
     pub custom_fields: Vec<CustomField>,
 }
@@ -399,12 +402,12 @@ pub struct ItemMetadataBody {
     pub path: VaultPath,
     /// Mirrors `vault_item.folder_id`; verified on open.
     pub folder_id: Option<Id>,
-    /// Encrypted title (`0..=256` UTF-8 bytes).
-    pub title: String,
-    /// Tags (`0..=32`, each `1..=64` UTF-8 bytes).
-    pub tags: Vec<String>,
-    /// Summary (`0..=1024` UTF-8 bytes).
-    pub summary: String,
+    /// Encrypted title (`0..=256` UTF-8 bytes; zeroized on drop).
+    pub title: Zeroizing<String>,
+    /// Tags (`0..=32`, each `1..=64` UTF-8 bytes; zeroized on drop).
+    pub tags: Vec<Zeroizing<String>>,
+    /// Summary (`0..=1024` UTF-8 bytes; zeroized on drop).
+    pub summary: Zeroizing<String>,
 }
 
 impl fmt::Debug for ItemMetadataBody {
@@ -421,12 +424,12 @@ impl fmt::Debug for ItemMetadataBody {
 
 /// Encrypted folder label payload (`profile_tag = 0x11`), stored in `vault_folder.label_cipher`.
 pub struct FolderLabelBody {
-    /// Folder display name (`1..=128` UTF-8 bytes).
-    pub name: String,
-    /// Optional icon identifier (`0..=64` UTF-8 bytes).
-    pub icon: String,
-    /// Optional notes (`0..=512` UTF-8 bytes).
-    pub notes: String,
+    /// Folder display name (`1..=128` UTF-8 bytes; zeroized on drop).
+    pub name: Zeroizing<String>,
+    /// Optional icon identifier (`0..=64` UTF-8 bytes; zeroized on drop).
+    pub icon: Zeroizing<String>,
+    /// Optional notes (`0..=512` UTF-8 bytes; zeroized on drop).
+    pub notes: Zeroizing<String>,
 }
 
 impl fmt::Debug for FolderLabelBody {
@@ -729,6 +732,162 @@ fn validate_x509_der_structure(der: &[u8]) -> Result<(), CodecError> {
     Ok(())
 }
 
+struct SshWireReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SshWireReader<'a> {
+    const fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], CodecError> {
+        let end = self.pos.checked_add(len).ok_or(CodecError::Refused)?;
+        if end > self.bytes.len() {
+            return Err(CodecError::Refused);
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u32_be(&mut self) -> Result<u32, CodecError> {
+        let s = self.take(4)?;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64_be(&mut self) -> Result<u64, CodecError> {
+        let s = self.take(8)?;
+        Ok(u64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    fn read_string(&mut self) -> Result<&'a [u8], CodecError> {
+        let len = usize::try_from(self.read_u32_be()?).map_err(|_| CodecError::Refused)?;
+        self.take(len)
+    }
+
+    fn read_utf8_string(&mut self) -> Result<&'a str, CodecError> {
+        let s = self.read_string()?;
+        std::str::from_utf8(s).map_err(|_| CodecError::Refused)
+    }
+}
+
+fn validate_positive_ssh_mpint(bytes: &[u8]) -> Result<&[u8], CodecError> {
+    if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+        return Err(CodecError::Refused);
+    }
+    if bytes[0] == 0 {
+        if bytes.len() == 1 || (bytes[1] & 0x80) == 0 {
+            return Err(CodecError::Refused);
+        }
+        Ok(&bytes[1..])
+    } else {
+        Ok(bytes)
+    }
+}
+
+fn validate_openssh_cert_wire(bytes: &[u8]) -> Result<(), CodecError> {
+    let mut r = SshWireReader::new(bytes);
+    let key_type = r.read_utf8_string()?;
+    if !key_type.ends_with("-cert-v01@openssh.com") {
+        return Err(CodecError::Refused);
+    }
+    let nonce = r.read_string()?;
+    if nonce.is_empty() || nonce.len() > 256 {
+        return Err(CodecError::Refused);
+    }
+
+    match key_type {
+        "ssh-ed25519-cert-v01@openssh.com" => {
+            let pk = r.read_string()?;
+            if pk.len() != 32 {
+                return Err(CodecError::Refused);
+            }
+        }
+        "sk-ssh-ed25519-cert-v01@openssh.com" => {
+            let pk = r.read_string()?;
+            if pk.len() != 32 {
+                return Err(CodecError::Refused);
+            }
+            let app = r.read_utf8_string()?;
+            if app.is_empty() {
+                return Err(CodecError::Refused);
+            }
+        }
+        "ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
+            if r.read_utf8_string()? != "nistp256" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 65 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+        }
+        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" => {
+            if r.read_utf8_string()? != "nistp256" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 65 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+            let app = r.read_utf8_string()?;
+            if app.is_empty() {
+                return Err(CodecError::Refused);
+            }
+        }
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com" => {
+            if r.read_utf8_string()? != "nistp384" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 97 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+        }
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com" => {
+            if r.read_utf8_string()? != "nistp521" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 133 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+        }
+        "ssh-rsa-cert-v01@openssh.com" => {
+            validate_positive_ssh_mpint(r.read_string()?)?;
+            validate_positive_ssh_mpint(r.read_string()?)?;
+        }
+        _ => return Err(CodecError::Refused),
+    }
+
+    let _serial = r.read_u64_be()?;
+    let cert_type = r.read_u32_be()?;
+    if !matches!(cert_type, 1 | 2) {
+        return Err(CodecError::Refused);
+    }
+    let _key_id = r.read_string()?;
+    let _valid_principals = r.read_string()?;
+    let _valid_after = r.read_u64_be()?;
+    let _valid_before = r.read_u64_be()?;
+    let _critical_options = r.read_string()?;
+    let _extensions = r.read_string()?;
+    let _reserved = r.read_string()?;
+    let signature_key = r.read_string()?;
+    let signature = r.read_string()?;
+    if signature_key.is_empty() || signature.is_empty() || r.remaining() != 0 {
+        return Err(CodecError::Refused);
+    }
+    Ok(())
+}
+
 fn validate_cert_entry(encoding: CertEncoding, bytes: &[u8]) -> Result<(), CodecError> {
     if bytes.is_empty() || bytes.len() > 65_520 || contains_private_key_markers(bytes) {
         return Err(CodecError::Refused);
@@ -755,28 +914,7 @@ fn validate_cert_entry(encoding: CertEncoding, bytes: &[u8]) -> Result<(), Codec
             validate_x509_der_structure(&der)
         }
         CertEncoding::Der => validate_x509_der_structure(bytes),
-        CertEncoding::OpensshCert => {
-            if let Ok(text) = std::str::from_utf8(bytes) {
-                let first_tok = text.trim().split_ascii_whitespace().next().unwrap_or("");
-                if first_tok.ends_with("-cert-v01@openssh.com") {
-                    return Ok(());
-                }
-            }
-            // Also accept binary SSH certificate wire format: u32_be(len) || "*-cert-v01@openssh.com"
-            if bytes.len() >= 4 {
-                let type_len =
-                    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-                if type_len > 0
-                    && type_len <= 128
-                    && bytes.len() >= 4 + type_len
-                    && let Ok(key_type) = std::str::from_utf8(&bytes[4..4 + type_len])
-                    && key_type.ends_with("-cert-v01@openssh.com")
-                {
-                    return Ok(());
-                }
-            }
-            Err(CodecError::Refused)
-        }
+        CertEncoding::OpensshCert => validate_openssh_cert_wire(bytes),
     }
 }
 
@@ -877,6 +1015,87 @@ fn measure_certificate(body: &CertificateBody) -> Result<usize, CodecError> {
     Ok(len)
 }
 
+fn validate_ssh_parsed(
+    alg: SshKeyAlg,
+    pub_blob: &[u8],
+    visibility: KeyVisibility,
+    private: Option<&SshPrivateKey>,
+) -> Result<(), CodecError> {
+    if pub_blob.is_empty() || pub_blob.len() > 4096 {
+        return Err(CodecError::Refused);
+    }
+    let mut r = SshWireReader::new(pub_blob);
+    let key_type = r.read_utf8_string()?;
+
+    match (alg, visibility, private) {
+        (SshKeyAlg::Ed25519, KeyVisibility::Public, None)
+        | (SshKeyAlg::Ed25519, KeyVisibility::Private, Some(SshPrivateKey::Ed25519 { .. })) => {
+            if key_type != "ssh-ed25519" {
+                return Err(CodecError::Refused);
+            }
+            let pk = r.read_string()?;
+            if pk.len() != 32 || r.remaining() != 0 {
+                return Err(CodecError::Refused);
+            }
+            if let Some(SshPrivateKey::Ed25519 { seed }) = private {
+                let derived = SigningKey::from_bytes(seed.expose()).verifying_key();
+                if !bool::from(derived.as_bytes().ct_eq(pk)) {
+                    return Err(CodecError::Refused);
+                }
+            }
+            Ok(())
+        }
+        (SshKeyAlg::EcdsaNistP256, KeyVisibility::Public, None)
+        | (
+            SshKeyAlg::EcdsaNistP256,
+            KeyVisibility::Private,
+            Some(SshPrivateKey::EcdsaNistP256 { .. }),
+        ) => {
+            if key_type != "ecdsa-sha2-nistp256" || r.read_utf8_string()? != "nistp256" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 65 || q[0] != 0x04 || r.remaining() != 0 {
+                return Err(CodecError::Refused);
+            }
+            if let Some(SshPrivateKey::EcdsaNistP256 { scalar }) = private
+                && bool::from(scalar.expose().ct_eq(&[0u8; 32]))
+            {
+                return Err(CodecError::Refused);
+            }
+            Ok(())
+        }
+        (SshKeyAlg::Rsa, KeyVisibility::Public, None)
+        | (SshKeyAlg::Rsa, KeyVisibility::Private, Some(SshPrivateKey::Rsa { .. })) => {
+            if key_type != "ssh-rsa" {
+                return Err(CodecError::Refused);
+            }
+            let pub_e = validate_positive_ssh_mpint(r.read_string()?)?;
+            let _pub_n = validate_positive_ssh_mpint(r.read_string()?)?;
+            if r.remaining() != 0 {
+                return Err(CodecError::Refused);
+            }
+            if let Some(SshPrivateKey::Rsa { e_be, p_be, q_be }) = private {
+                validate_rsa_component(e_be.expose(), true)?;
+                if e_be.len() == 1 && e_be.expose()[0] < 3 {
+                    return Err(CodecError::Refused);
+                }
+                if pub_e != e_be.expose() {
+                    return Err(CodecError::Refused);
+                }
+                validate_rsa_component(p_be.expose(), true)?;
+                validate_rsa_component(q_be.expose(), true)?;
+                let priv_total = e_be.len() + p_be.len() + q_be.len();
+                if priv_total > MAX_RSA_PRIVATE_BYTES {
+                    return Err(CodecError::TooLarge);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(CodecError::Refused),
+    }
+}
+
 fn measure_key(body: &KeyBody) -> Result<usize, CodecError> {
     if body.algorithm.is_empty()
         || body.algorithm.len() > 64
@@ -899,38 +1118,21 @@ fn measure_key(body: &KeyBody) -> Result<usize, CodecError> {
             private,
         } => {
             if body.key_usage != KeyUsage::Ssh
-                || pub_blob.is_empty()
-                || pub_blob.len() > 4096
                 || comment.len() > 256
                 || comment.bytes().any(|b| b == 0)
             {
                 return Err(CodecError::Refused);
             }
+            validate_ssh_parsed(*alg, pub_blob, body.visibility, private.as_ref())?;
             len += 1 + 2 + pub_blob.len() + 2 + comment.len();
-            match (body.visibility, private) {
-                (KeyVisibility::Public, None) => Ok(len),
-                (KeyVisibility::Private, Some(priv_key)) => match (alg, priv_key) {
-                    (SshKeyAlg::Ed25519, SshPrivateKey::Ed25519 { .. })
-                    | (SshKeyAlg::EcdsaNistP256, SshPrivateKey::EcdsaNistP256 { .. }) => {
-                        Ok(len + 2 + 32)
-                    }
-                    (SshKeyAlg::Rsa, SshPrivateKey::Rsa { e_be, p_be, q_be }) => {
-                        validate_rsa_component(e_be.expose(), true)?;
-                        if e_be.len() == 1 && e_be.expose()[0] < 3 {
-                            return Err(CodecError::Refused);
-                        }
-                        validate_rsa_component(p_be.expose(), true)?;
-                        validate_rsa_component(q_be.expose(), true)?;
-                        let priv_total = e_be.len() + p_be.len() + q_be.len();
-                        if priv_total > MAX_RSA_PRIVATE_BYTES {
-                            return Err(CodecError::TooLarge);
-                        }
-                        len.checked_add(2 + e_be.len() + 2 + p_be.len() + 2 + q_be.len())
-                            .ok_or(CodecError::TooLarge)
-                    }
-                    _ => Err(CodecError::Refused),
-                },
-                _ => Err(CodecError::Refused),
+            match private {
+                None => Ok(len),
+                Some(SshPrivateKey::Ed25519 { .. } | SshPrivateKey::EcdsaNistP256 { .. }) => {
+                    Ok(len + 2 + 32)
+                }
+                Some(SshPrivateKey::Rsa { e_be, p_be, q_be }) => len
+                    .checked_add(2 + e_be.len() + 2 + p_be.len() + 2 + q_be.len())
+                    .ok_or(CodecError::TooLarge),
             }
         }
     }
@@ -1247,6 +1449,38 @@ impl<'a> Reader<'a> {
         Ok(s.to_owned())
     }
 
+    fn read_u8_zeroizing_str(
+        &mut self,
+        min: usize,
+        max: usize,
+    ) -> Result<Zeroizing<String>, CodecError> {
+        let len = usize::from(self.read_u8()?);
+        if len < min || len > max {
+            return Err(CodecError::Refused);
+        }
+        let slice = self.take(len)?;
+        let s = std::str::from_utf8(slice).map_err(|_| CodecError::Refused)?;
+        let mut out = Zeroizing::new(String::with_capacity(len));
+        out.push_str(s);
+        Ok(out)
+    }
+
+    fn read_u16_zeroizing_str(
+        &mut self,
+        min: usize,
+        max: usize,
+    ) -> Result<Zeroizing<String>, CodecError> {
+        let len = usize::from(self.read_u16()?);
+        if len < min || len > max {
+            return Err(CodecError::Refused);
+        }
+        let slice = self.take(len)?;
+        let s = std::str::from_utf8(slice).map_err(|_| CodecError::Refused)?;
+        let mut out = Zeroizing::new(String::with_capacity(len));
+        out.push_str(s);
+        Ok(out)
+    }
+
     fn read_u16_secret(&mut self, min: usize, max: usize) -> Result<SecretBytes, CodecError> {
         let len = usize::from(self.read_u16()?);
         if len < min || len > max {
@@ -1342,7 +1576,7 @@ fn decode_login(r: &mut Reader<'_>) -> Result<LoginBody, CodecError> {
     }
     let mut urls = Vec::with_capacity(url_count);
     for _ in 0..url_count {
-        let u = r.read_u16_str(1, 2048)?;
+        let u = r.read_u16_zeroizing_str(1, 2048)?;
         if u.bytes().any(|b| b == 0) {
             return Err(CodecError::Refused);
         }
@@ -1470,6 +1704,7 @@ fn decode_key(r: &mut Reader<'_>) -> Result<KeyBody, CodecError> {
             } else {
                 None
             };
+            validate_ssh_parsed(alg, &pub_blob, visibility, private.as_ref())?;
             KeyBodyFormat::SshParsed {
                 alg,
                 pub_blob,
@@ -1498,7 +1733,7 @@ fn decode_note(r: &mut Reader<'_>) -> Result<NoteBody, CodecError> {
     }
     let mut tags = Vec::with_capacity(tag_count);
     for _ in 0..tag_count {
-        let tag = r.read_u8_str(1, 64)?;
+        let tag = r.read_u8_zeroizing_str(1, 64)?;
         validate_tag_str(&tag)?;
         tags.push(tag);
     }
@@ -1521,18 +1756,18 @@ fn decode_item_metadata(r: &mut Reader<'_>) -> Result<ItemMetadataBody, CodecErr
         }
         _ => return Err(CodecError::Refused),
     };
-    let title = r.read_u16_str(0, 256)?;
+    let title = r.read_u16_zeroizing_str(0, 256)?;
     let tag_count = usize::from(r.read_u8()?);
     if tag_count > MAX_COLLECTION_ITEMS {
         return Err(CodecError::TooLarge);
     }
     let mut tags = Vec::with_capacity(tag_count);
     for _ in 0..tag_count {
-        let tag = r.read_u8_str(1, 64)?;
+        let tag = r.read_u8_zeroizing_str(1, 64)?;
         validate_tag_str(&tag)?;
         tags.push(tag);
     }
-    let summary = r.read_u16_str(0, 1024)?;
+    let summary = r.read_u16_zeroizing_str(0, 1024)?;
     Ok(ItemMetadataBody {
         path,
         folder_id,
@@ -1543,9 +1778,9 @@ fn decode_item_metadata(r: &mut Reader<'_>) -> Result<ItemMetadataBody, CodecErr
 }
 
 fn decode_folder_label(r: &mut Reader<'_>) -> Result<FolderLabelBody, CodecError> {
-    let name = r.read_u16_str(1, 128)?;
-    let icon = r.read_u8_str(0, 64)?;
-    let notes = r.read_u16_str(0, 512)?;
+    let name = r.read_u16_zeroizing_str(1, 128)?;
+    let icon = r.read_u8_zeroizing_str(0, 64)?;
+    let notes = r.read_u16_zeroizing_str(0, 512)?;
     Ok(FolderLabelBody { name, icon, notes })
 }
 

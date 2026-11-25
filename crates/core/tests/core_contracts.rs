@@ -1,5 +1,6 @@
 //! Integration contract tests for `vaelsguard-core`.
 
+use ed25519_dalek::SigningKey;
 use time::OffsetDateTime;
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CODEC_VERSION, CertEncoding, CertificateBody, CodecError, CustomField,
@@ -9,9 +10,10 @@ use vaelsguard_core::{
     SecretField, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError, VaultAudit,
     VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind, VaultOwnerKind,
     VaultPath, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody, encode_canonical_permissions,
-    format_rfc3339_micros, parse_canonical_permissions, parse_rfc3339_micros, profile_tag,
-    resolve_mode, validate_uuid_v7,
+    format_rfc3339_micros, parse_canonical_permissions, parse_field_manifest, parse_rfc3339_micros,
+    profile_tag, resolve_mode, validate_uuid_v7,
 };
+use zeroize::Zeroizing;
 
 const SENTINEL: &str = "VAELSGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
 
@@ -32,6 +34,10 @@ fn secret_wrappers_redact_debug_and_use_ct_eq() {
 #[test]
 fn vault_path_and_vg_uri_rules() {
     assert!(VaultPath::parse("").is_err());
+    assert!(VaultPath::parse(".").is_err());
+    assert!(VaultPath::parse("a/./b").is_err());
+    assert!(VaultPath::parse("./a").is_err());
+    assert!(VaultPath::parse("a/.").is_err());
     assert!(VaultPath::parse("/leading").is_err());
     assert!(VaultPath::parse("trailing/").is_err());
     assert!(VaultPath::parse("a//b").is_err());
@@ -91,12 +97,16 @@ fn payload_codec_secret_login_and_note() {
             value: SecretBytes::from_slice(b"db.internal"),
         },
     ]));
-    assert!(!format!("{secret_payload:?}").contains(SENTINEL));
+    let secret_dbg = format!("{secret_payload:?}");
+    assert!(!secret_dbg.contains(SENTINEL));
+    assert!(!secret_dbg.contains("API_TOKEN"));
+    assert!(secret_dbg.contains("[redacted]"));
     let enc = PayloadCodec::encode(&secret_payload).expect("encode secret kv");
     assert!(!format!("{enc:?}").contains(SENTINEL));
     let dec = PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Secret)
         .expect("decode secret kv");
     assert!(!format!("{dec:?}").contains(SENTINEL));
+    assert!(!format!("{dec:?}").contains("API_TOKEN"));
     assert_eq!(
         PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Login).unwrap_err(),
         CodecError::KindMismatch
@@ -111,7 +121,7 @@ fn payload_codec_secret_login_and_note() {
             period_secs: 30,
             secret: SecretBytes::from_slice(b"1234567890123456"),
         }),
-        urls: vec!["https://app.example.test/login".to_owned()],
+        urls: vec![Zeroizing::new("https://app.example.test/login".to_owned())],
         recovery_codes: vec![SecretBytes::from_slice(b"CODE-1111")],
         custom_fields: vec![CustomField {
             name: "pin".to_owned(),
@@ -121,6 +131,11 @@ fn payload_codec_secret_login_and_note() {
         notes: SecretBytes::from_slice(b"work account"),
     });
     assert!(!format!("{login_payload:?}").contains(SENTINEL));
+    if let Payload::Login(ref l) = login_payload {
+        let cf_dbg = format!("{:?}", l.custom_fields[0]);
+        assert!(!cf_dbg.contains("pin"));
+        assert!(cf_dbg.contains("[redacted]"));
+    }
     let enc_login = PayloadCodec::encode(&login_payload).expect("encode login");
     let dec_login = PayloadCodec::decode_for_item_kind(enc_login.expose(), VaultItemKind::Login)
         .expect("decode login");
@@ -133,7 +148,7 @@ fn payload_codec_secret_login_and_note() {
 
     let note = PayloadCodec::encode(&Payload::Note(NoteBody {
         body: SecretBytes::from_slice(SENTINEL.as_bytes()),
-        tags: vec!["ops".to_owned()],
+        tags: vec![Zeroizing::new("ops".to_owned())],
         custom_fields: vec![],
     }))
     .expect("encode note");
@@ -189,6 +204,17 @@ fn payload_codec_certificate_and_key_profiles() {
         .unwrap_err(),
         CodecError::Refused
     );
+}
+
+#[test]
+fn payload_codec_ssh_key_profiles() {
+    let mut rsa_pub_blob = Vec::new();
+    rsa_pub_blob.extend_from_slice(&7u32.to_be_bytes());
+    rsa_pub_blob.extend_from_slice(b"ssh-rsa");
+    rsa_pub_blob.extend_from_slice(&3u32.to_be_bytes());
+    rsa_pub_blob.extend_from_slice(&[0x01, 0x00, 0x01]);
+    rsa_pub_blob.extend_from_slice(&3u32.to_be_bytes());
+    rsa_pub_blob.extend_from_slice(&[0x00, 0xBC, 0xBF]);
 
     let ssh_key = Payload::Key(KeyBody {
         key_usage: KeyUsage::Ssh,
@@ -196,9 +222,7 @@ fn payload_codec_certificate_and_key_profiles() {
         algorithm: "ssh-rsa".to_owned(),
         format: KeyBodyFormat::SshParsed {
             alg: SshKeyAlg::Rsa,
-            pub_blob: vec![
-                0x00, 0x00, 0x00, 0x07, b's', b's', b'h', b'-', b'r', b's', b'a',
-            ],
+            pub_blob: rsa_pub_blob,
             comment: "deploy@host".to_owned(),
             private: Some(SshPrivateKey::Rsa {
                 e_be: SecretBytes::from_slice(&[0x01, 0x00, 0x01]),
@@ -207,12 +231,45 @@ fn payload_codec_certificate_and_key_profiles() {
             }),
         },
     });
+    if let Payload::Key(ref kb) = ssh_key {
+        let fmt_dbg = format!("{:?}", kb.format);
+        assert!(!fmt_dbg.contains("deploy@host"));
+        assert!(fmt_dbg.contains("[redacted]"));
+    }
     let enc_key = PayloadCodec::encode(&ssh_key).expect("encode ssh rsa");
     let dec_key = PayloadCodec::decode_for_item_kind(enc_key.expose(), VaultItemKind::Key)
         .expect("decode ssh rsa");
     assert_eq!(
         PayloadCodec::encode(&dec_key).expect("re-encode").expose(),
         enc_key.expose()
+    );
+
+    // Ed25519 SSH key correspondence check
+    let ed_seed = [0x33u8; 32];
+    let ed_pub = SigningKey::from_bytes(&ed_seed).verifying_key().to_bytes();
+    let mut ed_pub_blob = Vec::new();
+    ed_pub_blob.extend_from_slice(&11u32.to_be_bytes());
+    ed_pub_blob.extend_from_slice(b"ssh-ed25519");
+    ed_pub_blob.extend_from_slice(&32u32.to_be_bytes());
+    ed_pub_blob.extend_from_slice(&ed_pub);
+    let mut wrong_ed_blob = ed_pub_blob.clone();
+    wrong_ed_blob[19] ^= 0x01;
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Key(KeyBody {
+            key_usage: KeyUsage::Ssh,
+            visibility: KeyVisibility::Private,
+            algorithm: "ssh-ed25519".to_owned(),
+            format: KeyBodyFormat::SshParsed {
+                alg: SshKeyAlg::Ed25519,
+                pub_blob: wrong_ed_blob,
+                comment: String::new(),
+                private: Some(SshPrivateKey::Ed25519 {
+                    seed: KeyBytes::new(ed_seed),
+                }),
+            },
+        }))
+        .unwrap_err(),
+        CodecError::Refused
     );
 
     // Reject non-canonical RSA (leading zero)
@@ -238,21 +295,72 @@ fn payload_codec_certificate_and_key_profiles() {
 }
 
 #[test]
+fn openssh_cert_wire_validation() {
+    let ed_seed = [0x33u8; 32];
+    let ed_pub = SigningKey::from_bytes(&ed_seed).verifying_key().to_bytes();
+    let mut ed_pub_blob = Vec::new();
+    ed_pub_blob.extend_from_slice(&11u32.to_be_bytes());
+    ed_pub_blob.extend_from_slice(b"ssh-ed25519");
+    ed_pub_blob.extend_from_slice(&32u32.to_be_bytes());
+    ed_pub_blob.extend_from_slice(&ed_pub);
+
+    // OpenSSH certificate strict wire format validation
+    let mut ossh_cert = Vec::new();
+    let push_ssh_str = |buf: &mut Vec<u8>, s: &[u8]| {
+        buf.extend_from_slice(&u32::try_from(s.len()).expect("len fits u32").to_be_bytes());
+        buf.extend_from_slice(s);
+    };
+    push_ssh_str(&mut ossh_cert, b"ssh-ed25519-cert-v01@openssh.com");
+    push_ssh_str(&mut ossh_cert, &[0xAA; 32]); // nonce
+    push_ssh_str(&mut ossh_cert, &ed_pub); // pubkey
+    ossh_cert.extend_from_slice(&1u64.to_be_bytes()); // serial
+    ossh_cert.extend_from_slice(&1u32.to_be_bytes()); // type = user cert
+    push_ssh_str(&mut ossh_cert, b"deploy-cert"); // key_id
+    push_ssh_str(&mut ossh_cert, b""); // valid_principals
+    ossh_cert.extend_from_slice(&100u64.to_be_bytes()); // valid_after
+    ossh_cert.extend_from_slice(&200u64.to_be_bytes()); // valid_before
+    push_ssh_str(&mut ossh_cert, b""); // critical_options
+    push_ssh_str(&mut ossh_cert, b""); // extensions
+    push_ssh_str(&mut ossh_cert, b""); // reserved
+    push_ssh_str(&mut ossh_cert, &ed_pub_blob); // signature_key
+    push_ssh_str(&mut ossh_cert, &[0x55; 64]); // signature
+    let enc_ossh = PayloadCodec::encode(&Payload::Certificate(CertificateBody {
+        encoding: CertEncoding::OpensshCert,
+        leaf: ossh_cert.clone(),
+        chain: vec![],
+    }))
+    .expect("valid openssh cert wire");
+    assert!(PayloadCodec::decode(enc_ossh.expose()).is_ok());
+
+    let mut bad_ossh = ossh_cert;
+    bad_ossh.push(0x00); // trailing byte
+    assert_eq!(
+        PayloadCodec::encode(&Payload::Certificate(CertificateBody {
+            encoding: CertEncoding::OpensshCert,
+            leaf: bad_ossh,
+            chain: vec![],
+        }))
+        .unwrap_err(),
+        CodecError::Refused
+    );
+}
+
+#[test]
 fn payload_codec_metadata_wrappers_and_size_bounds() {
     let meta = PayloadCodec::encode(&Payload::ItemMetadata(ItemMetadataBody {
         path: VaultPath::parse("db/prod").expect("path"),
         folder_id: Some(Id::now_v7()),
-        title: "Prod DB".to_owned(),
-        tags: vec!["prod".to_owned()],
-        summary: "primary".to_owned(),
+        title: Zeroizing::new("Prod DB".to_owned()),
+        tags: vec![Zeroizing::new("prod".to_owned())],
+        summary: Zeroizing::new("primary".to_owned()),
     }))
     .expect("encode item meta");
     assert!(PayloadCodec::decode(meta.expose()).is_ok());
 
     let folder = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
-        name: "Production".to_owned(),
-        icon: "lock".to_owned(),
-        notes: "critical".to_owned(),
+        name: Zeroizing::new("Production".to_owned()),
+        icon: Zeroizing::new("lock".to_owned()),
+        notes: Zeroizing::new("critical".to_owned()),
     }))
     .expect("encode folder label");
     assert!(PayloadCodec::decode(folder.expose()).is_ok());
@@ -429,4 +537,18 @@ fn audit_hash_chain_and_microsecond_timestamp_floor() {
     assert!(row.verify_hash(&[0u8; 32]).is_ok());
     assert_eq!(row.verify_hash(&[1u8; 32]), Err(StoreError::Corrupt));
     let _slug = VaultSlug::parse("my-vault-1").expect("slug");
+
+    let mut bad_audit = input;
+    bad_audit.action = "bad\naction".to_owned();
+    assert_eq!(bad_audit.validate(), Err(StoreError::Invalid));
+
+    assert_eq!(
+        parse_field_manifest(r#"["API_KEY","HOST"]"#).expect("valid manifest"),
+        vec!["API_KEY".to_owned(), "HOST".to_owned()]
+    );
+    assert_eq!(
+        parse_field_manifest(r#"["bad\u0000name"]"#),
+        Err(StoreError::Corrupt)
+    );
+    assert_eq!(parse_field_manifest(r#"[""]"#), Err(StoreError::Corrupt));
 }

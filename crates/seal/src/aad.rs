@@ -9,7 +9,8 @@ use crate::error::SealError;
 pub struct ContextAad(Vec<u8>);
 
 impl ContextAad {
-    /// Wrap raw pre-serialized context AAD bytes (intended for tests or custom domain tags).
+    /// Wrap raw pre-serialized context AAD bytes (intended for tests and fuzz targets only).
+    #[cfg(any(test, feature = "fuzzing"))]
     #[must_use]
     pub fn from_raw(bytes: Vec<u8>) -> Self {
         Self(bytes)
@@ -229,22 +230,25 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelsguard-local-mk-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
+    /// Build `"vaelsguard-local-unlock-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
     ///
-    /// Binds the slot ID, SHA-256 digest of the canonical factor manifest, and epoch.
+    /// Binds the database identifier, slot ID, SHA-256 digest of the canonical factor manifest,
+    /// and master key epoch.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if serialization fails.
     pub fn local_mk(
+        db_id: &[u8; 16],
         slot_id: Id,
         manifest_sha256: &[u8; 32],
-        epoch: u32,
+        mk_epoch: u32,
     ) -> Result<Self, SealError> {
-        let mut buf = Vec::with_capacity(76);
-        push_u8_str(&mut buf, "vaelsguard-local-mk-v1")?;
+        let mut buf = Vec::with_capacity(96);
+        push_u8_str(&mut buf, "vaelsguard-local-unlock-v1")?;
+        buf.extend_from_slice(db_id);
         buf.extend_from_slice(slot_id.as_bytes());
         buf.extend_from_slice(manifest_sha256);
-        buf.extend_from_slice(&epoch.to_le_bytes());
+        buf.extend_from_slice(&mk_epoch.to_le_bytes());
         Ok(Self(buf))
     }
 }

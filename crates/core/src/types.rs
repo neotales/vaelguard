@@ -201,7 +201,7 @@ pub enum PrincipalKind {
     ServiceAccount,
     /// Organization escrow public key (`principal_id == tenant_id`).
     OrgEscrow,
-    /// Server master KEK (`VAULT_KEK`).
+    /// Server master KEK (`VAELSGUARD_VAULT_KEK`).
     ServerKek,
     /// Passphrase/Argon2id recovery slot.
     Recovery,
@@ -291,7 +291,7 @@ impl ActorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionMode {
-    /// Single-layer encryption under `server_dek` wrapped by `VAULT_KEK`.
+    /// Single-layer encryption under `server_dek` wrapped by `VAELSGUARD_VAULT_KEK`.
     ServerSealed,
     /// Client E2EE inner `VG01(client_vault_dek, payload)` wrapped at rest by `VG01(server_dek, inner_env)` on server stores.
     ClientE2eeDouble,
@@ -1458,6 +1458,55 @@ pub fn encode_canonical_permissions(caps: &[VaultCapability]) -> Result<String, 
     Ok(json)
 }
 
+/// Validate a slice of secret KV field names for `vault_item_version.field_manifest`.
+///
+/// Enforces at most 32 entries, each `1..=128` UTF-8 bytes with no NUL or control characters.
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if any entry violates count, length, or character bounds.
+pub fn validate_field_manifest(fields: &[String]) -> Result<(), StoreError> {
+    if fields.len() > 32 {
+        return Err(StoreError::Invalid);
+    }
+    for name in fields {
+        if name.is_empty() || name.len() > 128 || has_control_or_nul(name) {
+            return Err(StoreError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Encode a validated `vault_item_version.field_manifest` slice into JSON (`<= 8192` bytes).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if validation fails or serialized JSON exceeds 8192 bytes.
+pub fn encode_field_manifest(fields: &[String]) -> Result<String, StoreError> {
+    validate_field_manifest(fields)?;
+    let json = serde_json::to_string(fields).map_err(|_| StoreError::Invalid)?;
+    if json.len() > 8192 {
+        return Err(StoreError::Invalid);
+    }
+    Ok(json)
+}
+
+/// Parse and validate `vault_item_version.field_manifest` JSON (`<= 32` entries, `1..=128` byte
+/// names, no NUL or control characters).
+///
+/// # Errors
+/// Returns [`StoreError::Corrupt`] on malformed JSON or bound/character violations.
+pub fn parse_field_manifest(json: &str) -> Result<Vec<String>, StoreError> {
+    if json.len() < 2 || json.len() > 8192 {
+        return Err(StoreError::Corrupt);
+    }
+    let fields: Vec<String> = serde_json::from_str(json).map_err(|_| StoreError::Corrupt)?;
+    validate_field_manifest(&fields).map_err(|_| StoreError::Corrupt)?;
+    Ok(fields)
+}
+
+fn has_control_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F) || s.chars().any(char::is_control)
+}
+
 /// Data-plane ACL grant row (`vault_grant`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultGrant {
@@ -1572,24 +1621,40 @@ impl VaultAuditInput {
         self.tenant_id.unwrap_or_else(Uuid::nil)
     }
 
-    /// Validate string bounds before persisting.
+    /// Validate string bounds and forbid NUL/control characters before persisting.
     ///
     /// # Errors
-    /// Returns [`StoreError::Invalid`] if any field exceeds schema bounds.
+    /// Returns [`StoreError::Invalid`] if any field exceeds schema bounds or contains NUL/control bytes.
     pub fn validate(&self) -> Result<(), StoreError> {
-        if self.action.is_empty() || self.action.len() > 128 {
+        if self.action.is_empty() || self.action.len() > 128 || has_control_or_nul(&self.action) {
             return Err(StoreError::Invalid);
         }
-        if self.subject_kind.as_ref().is_some_and(|s| s.len() > 64) {
+        if self
+            .subject_kind
+            .as_ref()
+            .is_some_and(|s| s.len() > 64 || has_control_or_nul(s))
+        {
             return Err(StoreError::Invalid);
         }
-        if self.ip.as_ref().is_some_and(|s| s.len() > 64) {
+        if self
+            .ip
+            .as_ref()
+            .is_some_and(|s| s.len() > 64 || has_control_or_nul(s))
+        {
             return Err(StoreError::Invalid);
         }
-        if self.user_agent.as_ref().is_some_and(|s| s.len() > 512) {
+        if self
+            .user_agent
+            .as_ref()
+            .is_some_and(|s| s.len() > 512 || has_control_or_nul(s))
+        {
             return Err(StoreError::Invalid);
         }
-        if self.detail_code.as_ref().is_some_and(|s| s.len() > 64) {
+        if self
+            .detail_code
+            .as_ref()
+            .is_some_and(|s| s.len() > 64 || has_control_or_nul(s))
+        {
             return Err(StoreError::Invalid);
         }
         Ok(())

@@ -121,7 +121,7 @@ pub fn row_to_item(row: &Row) -> Result<VaultItem, StoreError> {
 }
 
 pub fn parse_field_manifest(raw: Option<String>) -> Result<Option<Vec<String>>, StoreError> {
-    raw.map(|json| serde_json::from_str::<Vec<String>>(&json).map_err(|_| StoreError::Corrupt))
+    raw.map(|json| vaelsguard_core::parse_field_manifest(&json))
         .transpose()
 }
 
@@ -295,13 +295,20 @@ pub fn row_to_sync_cursor(row: &Row) -> Result<VaultSyncCursor, StoreError> {
 }
 
 pub fn row_to_local_unlock_slot(row: &Row) -> Result<VaultLocalUnlockSlot, StoreError> {
-    let status: String = row.read("status").map_err(map_db_error)?;
+    let status_str: String = row.read("status").map_err(map_db_error)?;
+    let status = KeyStatus::parse(&status_str)?;
+    let wrapped: Option<Vec<u8>> = row.read("wrapped_local_mk").map_err(map_db_error)?;
+    let wrapped_local_mk = match (status, wrapped) {
+        (KeyStatus::Active, Some(b)) => b,
+        (KeyStatus::Revoked, opt) => opt.unwrap_or_default(),
+        (KeyStatus::Active, None) | (KeyStatus::Rotated, _) => return Err(StoreError::Corrupt),
+    };
     Ok(VaultLocalUnlockSlot {
         id: read_id(row, "id")?,
         slot_label: row.read("slot_label").map_err(map_db_error)?,
         factor_manifest: row.read("factor_manifest").map_err(map_db_error)?,
-        wrapped_local_mk: row.read("wrapped_local_mk").map_err(map_db_error)?,
-        status: KeyStatus::parse(&status)?,
+        wrapped_local_mk,
+        status,
         created_at: read_ts(row, "created_at")?,
         updated_at: read_ts(row, "updated_at")?,
         revoked_at: read_opt_ts(row, "revoked_at")?,
