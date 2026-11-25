@@ -56,13 +56,13 @@
 </script>
 
 <svelte:head>
-	<title>neo-air-vault</title>
+	<title>vaelsguard</title>
 </svelte:head>
 
 <main class="mx-auto flex min-h-screen w-full max-w-3xl flex-col gap-8 px-6 py-12">
 	<header class="flex flex-col gap-3">
 		<div class="flex flex-wrap items-center gap-3">
-			<h1 class="text-2xl font-semibold tracking-tight">neo-air-vault</h1>
+			<h1 class="text-2xl font-semibold tracking-tight">vaelsguard</h1>
 			<Badge variant="outline">not a vault</Badge>
 			<Badge
 				variant={health.kind === 'down'

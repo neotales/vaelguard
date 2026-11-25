@@ -1924,85 +1924,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "navault-core"
-version = "0.0.0-alpha.0"
-dependencies = [
- "async-trait",
- "pem-rfc7468",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "subtle",
- "time",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "navault-seal"
-version = "0.0.0-alpha.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "blake3",
- "chacha20poly1305",
- "getrandom 0.3.4",
- "hkdf",
- "hmac 0.13.0",
- "navault-core",
- "pbkdf2",
- "sha2 0.11.1",
- "subtle",
- "tempfile",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "navault-server"
-version = "0.0.0-alpha.0"
-dependencies = [
- "axum",
- "getrandom 0.3.4",
- "http-body-util",
- "include_dir",
- "neotales-dbapi",
- "neotales-x-auth",
- "neotales-x-auth-axum",
- "neotales-x-auth-core",
- "neotales-x-auth-store-sqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
- "zeroize",
-]
-
-[[package]]
-name = "navault-store-sqlite"
-version = "0.0.0-alpha.0"
-dependencies = [
- "async-trait",
- "navault-core",
- "navault-seal",
- "neotales-dbapi",
- "neotales-dbapi-sqlite",
- "neotales-migration",
- "neotales-migration-sqlite",
- "neotales-x-auth",
- "neotales-x-auth-core",
- "neotales-x-auth-store-sqlite",
- "serde_json",
- "sqlx",
- "tempfile",
- "time",
- "tokio",
- "uuid",
- "zeroize",
-]
-
-[[package]]
 name = "neotales-dbapi"
 version = "0.0.0-alpha.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3953,6 +3874,85 @@ dependencies = [
  "js-sys",
  "serde_core",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vaelsguard-core"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "pem-rfc7468",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "time",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "vaelsguard-seal"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "blake3",
+ "chacha20poly1305",
+ "getrandom 0.3.4",
+ "hkdf",
+ "hmac 0.13.0",
+ "pbkdf2",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
+ "vaelsguard-core",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "vaelsguard-server"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "axum",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "include_dir",
+ "neotales-dbapi",
+ "neotales-x-auth",
+ "neotales-x-auth-axum",
+ "neotales-x-auth-core",
+ "neotales-x-auth-store-sqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+ "zeroize",
+]
+
+[[package]]
+name = "vaelsguard-store-sqlite"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "neotales-dbapi",
+ "neotales-dbapi-sqlite",
+ "neotales-migration",
+ "neotales-migration-sqlite",
+ "neotales-x-auth",
+ "neotales-x-auth-core",
+ "neotales-x-auth-store-sqlite",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "time",
+ "tokio",
+ "uuid",
+ "vaelsguard-core",
+ "vaelsguard-seal",
+ "zeroize",
 ]
 
 [[package]]

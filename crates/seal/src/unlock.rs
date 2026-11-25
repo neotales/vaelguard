@@ -3,8 +3,8 @@
 //! Combines `Password` (Argon2id), `KeyFile` (streaming BLAKE3 + HKDF-SHA256 using a
 //! `Zeroizing` 4 KiB chunk buffer), `Fido2HmacSecret` (32B PRF), `OsKeyring` (32B), and
 //! `Recovery` (32B) with canonical binary factor descriptors and `HKDF-SHA256` into a
-//! 32-byte `slot_kek`, then seals/opens `WrappedLocalMkBody` (`0x14`) in a `NAV1` (`kdf_id = 0`)
-//! envelope under `"navault-local-mk-v1"` AAD.
+//! 32-byte `slot_kek`, then seals/opens `WrappedLocalMkBody` (`0x14`) in a `VG01` (`kdf_id = 0`)
+//! envelope under `"vaelsguard-local-mk-v1"` AAD.
 
 use std::fmt;
 use std::fs::File;
@@ -13,14 +13,14 @@ use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
-use navault_core::{
+use sha2::{Digest, Sha256};
+use vaelsguard_core::{
     Id, KeyBytes, LocalFactorKind, Payload, PayloadCodec, SecretBytes, WrappedLocalMkBody,
 };
-use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aad::ContextAad;
-use crate::envelope::{KeyMaterial, NavEnvelope, SealConfig};
+use crate::envelope::{KeyMaterial, SealConfig, VgEnvelope};
 use crate::error::SealError;
 use crate::header::{CipherId, HeaderExt, KeyKind, OpenLimits};
 
@@ -279,7 +279,7 @@ impl FactorManifest {
 }
 
 /// Combine `1..=8` [`LocalFactorInput`]s with fresh per-factor CSPRNG salts and wrap
-/// `local_mk` into a self-contained `NAV1` envelope (`kdf_id = 0`, `navault-local-mk-v1` AAD).
+/// `local_mk` into a self-contained `VG01` envelope (`kdf_id = 0`, `vaelsguard-local-mk-v1` AAD).
 ///
 /// Returns `(factor_manifest_bytes, wrapped_local_mk_envelope)`.
 ///
@@ -351,7 +351,7 @@ pub fn combine_factors_and_seal_local_mk(
         ..HeaderExt::default()
     };
     let aad = ContextAad::local_mk(slot_id, &manifest_sha256, epoch)?;
-    let wrapped = NavEnvelope::seal(
+    let wrapped = VgEnvelope::seal(
         &seal_cfg,
         KeyMaterial::Symmetric(&slot_kek),
         &ext,
@@ -395,7 +395,7 @@ pub fn unlock_local_mk(
     )?;
 
     let aad = ContextAad::local_mk(slot_id, &manifest_sha256, epoch)?;
-    let (header, plaintext) = NavEnvelope::open(
+    let (header, plaintext) = VgEnvelope::open(
         KeyMaterial::Symmetric(&slot_kek),
         KeyKind::SymmetricKey,
         limits,
@@ -428,7 +428,7 @@ fn derive_slot_kek(
     }
 
     let mut info = Vec::with_capacity(24 + 32 + manifest_bytes.len());
-    info.extend_from_slice(b"navault-local-unlock-v1\0");
+    info.extend_from_slice(b"vaelsguard-local-unlock-v1\0");
     info.extend_from_slice(manifest_sha256);
     info.extend_from_slice(manifest_bytes);
 
@@ -464,7 +464,7 @@ fn derive_single_factor_share(
         }
         (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFilePath(path)) => {
             let file_hash = hash_keyfile_streaming(path)?;
-            expand_factor_share(salt, b"navault-local-keyfile-v1\0", &*file_hash, out)
+            expand_factor_share(salt, b"vaelsguard-local-keyfile-v1\0", &*file_hash, out)
         }
         (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFileBytes(bytes)) => {
             let mut hasher = blake3::Hasher::new();
@@ -472,17 +472,17 @@ fn derive_single_factor_share(
             let mut file_hash = Zeroizing::new([0u8; 32]);
             file_hash.copy_from_slice(hasher.finalize().as_bytes());
             hasher.zeroize();
-            expand_factor_share(salt, b"navault-local-keyfile-v1\0", &*file_hash, out)
+            expand_factor_share(salt, b"vaelsguard-local-keyfile-v1\0", &*file_hash, out)
         }
         (
             LocalFactorDescriptor::Fido2HmacSecret { salt },
             LocalFactorInput::Fido2HmacSecret(key),
-        ) => expand_factor_share(salt, b"navault-local-fido2-v1\0", key.expose(), out),
+        ) => expand_factor_share(salt, b"vaelsguard-local-fido2-v1\0", key.expose(), out),
         (LocalFactorDescriptor::OsKeyring { salt }, LocalFactorInput::OsKeyring(key)) => {
-            expand_factor_share(salt, b"navault-local-keyring-v1\0", key.expose(), out)
+            expand_factor_share(salt, b"vaelsguard-local-keyring-v1\0", key.expose(), out)
         }
         (LocalFactorDescriptor::Recovery { salt }, LocalFactorInput::Recovery(key)) => {
-            expand_factor_share(salt, b"navault-local-recovery-v1\0", key.expose(), out)
+            expand_factor_share(salt, b"vaelsguard-local-recovery-v1\0", key.expose(), out)
         }
         _ => Err(SealError::InvalidInput),
     }

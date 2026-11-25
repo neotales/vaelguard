@@ -1,7 +1,7 @@
 //! Sanitized `neotales-dbapi` parameter builders, row extractors, and error mapping.
 
-use navault_core::{Id, StoreError, Timestamp, format_rfc3339_micros, parse_rfc3339_micros};
 use neotales_dbapi::{DbError, DbType, ErrorKind, Parameter, Row, Value};
+use vaelsguard_core::{Id, StoreError, Timestamp, format_rfc3339_micros, parse_rfc3339_micros};
 
 /// Map driver-neutral [`DbError`] to sanitized [`StoreError`] without retaining driver strings.
 #[must_use]

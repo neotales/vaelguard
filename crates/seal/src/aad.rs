@@ -1,6 +1,6 @@
 //! Domain-separated external AAD constructors (`spec/envelope-format.md` §4).
 
-use navault_core::{Id, PrincipalKind, SlotLayer, VaultItemKind};
+use vaelsguard_core::{Id, PrincipalKind, SlotLayer, VaultItemKind};
 
 use crate::error::SealError;
 
@@ -21,7 +21,7 @@ impl ContextAad {
         &self.0
     }
 
-    /// Build `"navault-v1"` AAD for `vault_item_version.ciphertext` (single/inner layer).
+    /// Build `"vaelsguard-v1"` AAD for `vault_item_version.ciphertext` (single/inner layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -37,7 +37,7 @@ impl ContextAad {
         dek_epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(112);
-        push_u8_str(&mut buf, "navault-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_u8_str(&mut buf, item_kind.as_str())?;
@@ -49,7 +49,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-meta-v1"` AAD for `vault_item.metadata_cipher` (single/inner layer).
+    /// Build `"vaelsguard-meta-v1"` AAD for `vault_item.metadata_cipher` (single/inner layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -63,7 +63,7 @@ impl ContextAad {
         row_version: u64,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(104);
-        push_u8_str(&mut buf, "navault-meta-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-meta-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_opt_uuid(&mut buf, folder_id);
@@ -74,7 +74,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-folder-v1"` AAD for `vault_folder.label_cipher` (single/inner layer).
+    /// Build `"vaelsguard-folder-v1"` AAD for `vault_folder.label_cipher` (single/inner layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -86,7 +86,7 @@ impl ContextAad {
         row_version: u64,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(80);
-        push_u8_str(&mut buf, "navault-folder-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-folder-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         buf.extend_from_slice(folder_id.as_bytes());
@@ -95,7 +95,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-outer-v1"` AAD for outer at-rest wrapping of `vault_item_version.ciphertext`.
+    /// Build `"vaelsguard-outer-v1"` AAD for outer at-rest wrapping of `vault_item_version.ciphertext`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -113,7 +113,7 @@ impl ContextAad {
         dek_epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(140);
-        push_u8_str(&mut buf, "navault-outer-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-outer-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_u8_str(&mut buf, item_kind.as_str())?;
@@ -127,7 +127,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-outer-meta-v1"` AAD for outer at-rest wrapping of `vault_item.metadata_cipher`.
+    /// Build `"vaelsguard-outer-meta-v1"` AAD for outer at-rest wrapping of `vault_item.metadata_cipher`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -143,7 +143,7 @@ impl ContextAad {
         row_version: u64,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(116);
-        push_u8_str(&mut buf, "navault-outer-meta-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-outer-meta-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_opt_uuid(&mut buf, folder_id);
@@ -155,7 +155,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-outer-folder-v1"` AAD for outer at-rest wrapping of `vault_folder.label_cipher`.
+    /// Build `"vaelsguard-outer-folder-v1"` AAD for outer at-rest wrapping of `vault_folder.label_cipher`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -168,7 +168,7 @@ impl ContextAad {
         row_version: u64,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(96);
-        push_u8_str(&mut buf, "navault-outer-folder-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-outer-folder-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         buf.extend_from_slice(folder_id.as_bytes());
@@ -178,7 +178,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-slot-v1"` AAD for `vault_key_slot.wrapped_dek`.
+    /// Build `"vaelsguard-slot-v1"` AAD for `vault_key_slot.wrapped_dek`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -195,7 +195,7 @@ impl ContextAad {
         recipient_key_id: Option<Id>,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(140);
-        push_u8_str(&mut buf, "navault-slot-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-slot-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_u8_str(&mut buf, slot_layer.as_str())?;
@@ -208,7 +208,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-keybackup-v1"` AAD for `vault_principal_key.encrypted_private_bundle` (`0x13`).
+    /// Build `"vaelsguard-keybackup-v1"` AAD for `vault_principal_key.encrypted_private_bundle` (`0x13`).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
@@ -220,7 +220,7 @@ impl ContextAad {
         key_epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(92);
-        push_u8_str(&mut buf, "navault-keybackup-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-keybackup-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         push_u8_str(&mut buf, principal_kind.as_str())?;
         buf.extend_from_slice(principal_id.as_bytes());
@@ -229,7 +229,7 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"navault-local-mk-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
+    /// Build `"vaelsguard-local-mk-v1"` AAD for `vault_local_unlock_slot.wrapped_local_mk` (`0x14`).
     ///
     /// Binds the slot ID, SHA-256 digest of the canonical factor manifest, and epoch.
     ///
@@ -241,7 +241,7 @@ impl ContextAad {
         epoch: u32,
     ) -> Result<Self, SealError> {
         let mut buf = Vec::with_capacity(76);
-        push_u8_str(&mut buf, "navault-local-mk-v1")?;
+        push_u8_str(&mut buf, "vaelsguard-local-mk-v1")?;
         buf.extend_from_slice(slot_id.as_bytes());
         buf.extend_from_slice(manifest_sha256);
         buf.extend_from_slice(&epoch.to_le_bytes());

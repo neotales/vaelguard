@@ -1,4 +1,4 @@
-//! Integration and conformance suite for `navault-store-sqlite`.
+//! Integration and conformance suite for `vaelsguard-store-sqlite`.
 #![cfg(feature = "sqlx-compat")]
 
 #[path = "../../conformance.rs"]
@@ -6,20 +6,6 @@ mod shared;
 
 use std::path::Path;
 
-use navault_core::{
-    ActorKind, AuditOutcome, CreateItemRequest, EncryptionMode, EvalGrantRequest, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, Id, KeyBytes, KeyStatus, LocalFactorKind, Payload,
-    PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBody, SecretBytes, SlotLayer,
-    StoreError, StoreKind, VaultAuditInput, VaultCapability, VaultGrant, VaultItemKind,
-    VaultItemVersion, VaultLocalUnlockSlot, VaultStore, VaultSyncRemote, WrappedDekBody,
-};
-use navault_seal::{
-    CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
-    NavEnvelope, OpenLimits, SealConfig, combine_factors_and_seal_local_mk, unlock_local_mk,
-};
-use navault_store_sqlite::{
-    OpenError, OpenOptions, SqliteVaultStore, open, open_with_options, open_with_pool,
-};
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_x_auth_core::{AuthStore, User};
 use neotales_x_auth_store_sqlite::{
@@ -27,6 +13,20 @@ use neotales_x_auth_store_sqlite::{
 };
 use sqlx::{Connection, Row};
 use time::Duration;
+use vaelsguard_core::{
+    ActorKind, AuditOutcome, CreateItemRequest, EncryptionMode, EvalGrantRequest, GrantEffect,
+    GrantPrincipalKind, GrantScopeKind, Id, KeyBytes, KeyStatus, LocalFactorKind, Payload,
+    PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBody, SecretBytes, SlotLayer,
+    StoreError, StoreKind, VaultAuditInput, VaultCapability, VaultGrant, VaultItemKind,
+    VaultItemVersion, VaultLocalUnlockSlot, VaultStore, VaultSyncRemote, WrappedDekBody,
+};
+use vaelsguard_seal::{
+    CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
+    OpenLimits, SealConfig, VgEnvelope, combine_factors_and_seal_local_mk, unlock_local_mk,
+};
+use vaelsguard_store_sqlite::{
+    OpenError, OpenOptions, SqliteVaultStore, open, open_with_options, open_with_pool,
+};
 
 fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
@@ -35,7 +35,7 @@ fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
 #[tokio::test]
 async fn separate_db_conformance_and_double_layer_envelope() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let vault_db = dir.path().join("nav-vault.sqlite");
+    let vault_db = dir.path().join("vaelsguard-vault.sqlite");
     let store = open(&vault_db).await.expect("open separate vault db");
     assert_eq!(store.store_kind(), StoreKind::Server);
 
@@ -78,7 +78,7 @@ async fn seed_double_layer_item(
         ctx.dek_epoch,
     )
     .expect("outer aad");
-    let outer_blob = NavEnvelope::seal(
+    let outer_blob = VgEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(outer_dek),
         &HeaderExt {
@@ -151,7 +151,7 @@ async fn verify_double_layer_e2ee_roundtrip(store: &SqliteVaultStore, tenant_id:
         .get_item_version(ctx.tenant_id, ctx.vault_id, item_id, None)
         .await
         .expect("fetch double item version");
-    let (_outer_hdr, inner_bytes) = NavEnvelope::open(
+    let (_outer_hdr, inner_bytes) = VgEnvelope::open(
         KeyMaterial::Symmetric(&outer_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::default(),
@@ -251,7 +251,7 @@ async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
 
 async fn seed_two_local_unlock_slots(
     store: &SqliteVaultStore,
-    now: navault_core::Timestamp,
+    now: vaelsguard_core::Timestamp,
     local_mk: &KeyBytes,
     pw: &SecretBytes,
     keyfile: &SecretBytes,
@@ -325,7 +325,7 @@ async fn seed_two_local_vaults(
     tenant_id: Id,
     owner_id: Id,
     slot1_id: Id,
-    now: navault_core::Timestamp,
+    now: vaelsguard_core::Timestamp,
     local_mk: &KeyBytes,
 ) -> (shared::TestCtx, Id) {
     let mut ctx_personal = shared::TestCtx::new(1_780_003_000);
@@ -355,7 +355,7 @@ async fn seed_two_local_vaults(
         &p_item,
         p_vid,
         1,
-        &Payload::Note(navault_core::NoteBody {
+        &Payload::Note(vaelsguard_core::NoteBody {
             body: SecretBytes::from_slice(b"personal-secret-note"),
             tags: vec![],
             custom_fields: vec![],
@@ -466,7 +466,7 @@ async fn local_single_user_multi_vault_composite_unlock_and_backup_restore() {
     )
     .await;
     verify_restored_vault_decryption(
-        &dir.path().join("backup/navault-local-backup.sqlite"),
+        &dir.path().join("backup/vaelsguard-local-backup.sqlite"),
         tenant_id,
         &ctx_personal,
         p_item_id,
@@ -483,7 +483,7 @@ async fn verify_local_backup_restore(
     tenant_id: Id,
     slot1_id: Id,
     slot2_id: Id,
-    now: navault_core::Timestamp,
+    now: vaelsguard_core::Timestamp,
     local_mk: &KeyBytes,
     pw: &SecretBytes,
     keyfile: &SecretBytes,
@@ -499,7 +499,7 @@ async fn verify_local_backup_restore(
         .expect_err("sole remaining unlock slot cannot be revoked");
     assert_eq!(lockout_err, StoreError::Refused);
 
-    let backup_path = base_dir.join("backup/navault-local-backup.sqlite");
+    let backup_path = base_dir.join("backup/vaelsguard-local-backup.sqlite");
     store.backup_to(&backup_path).await.expect("backup_to");
 
     #[cfg(unix)]
@@ -601,7 +601,7 @@ async fn verify_restored_vault_decryption(
         None,
     )
     .expect("slot aad");
-    let (_h, dek_pt) = NavEnvelope::open(
+    let (_h, dek_pt) = VgEnvelope::open(
         KeyMaterial::Symmetric(recovered_mk),
         KeyKind::SymmetricKey,
         &OpenLimits::default(),
@@ -762,7 +762,7 @@ async fn assert_purge_and_scan_db(
     assert!(
         changes
             .iter()
-            .any(|c| c.entity_id == item_id && c.op == navault_core::ChangeOp::Delete)
+            .any(|c| c.entity_id == item_id && c.op == vaelsguard_core::ChangeOp::Delete)
     );
 
     let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8 path"))
@@ -914,7 +914,7 @@ async fn audit_triggers_abort_mutation_and_corrupt_acl_fails_closed() {
 async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sub = dir.path().join("vault-home");
-    let db_path = sub.join("nav-vault.sqlite");
+    let db_path = sub.join("vaelsguard-vault.sqlite");
     let store: SqliteVaultStore = open_with_options(
         &db_path,
         OpenOptions {

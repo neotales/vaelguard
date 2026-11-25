@@ -1,7 +1,7 @@
-//! SQLite [`navault_core::VaultStore`] adapter over `neotales-dbapi` and `neotales-migration-sqlite`.
+//! SQLite [`vaelsguard_core::VaultStore`] adapter over `neotales-dbapi` and `neotales-migration-sqlite`.
 //!
 //! Supports server single-DB (coexisting alongside `auth_*` tables with zero hard SQL foreign
-//! keys), server split-DB (`nav-vault.sqlite`), `offline_replica`, and `local_single_user`
+//! keys), server split-DB (`vaelsguard-vault.sqlite`), `offline_replica`, and `local_single_user`
 //! standalone single-file databases with composite unlock slots and crash-safe `VACUUM INTO`
 //! backups.
 

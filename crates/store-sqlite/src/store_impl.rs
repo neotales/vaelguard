@@ -1,9 +1,14 @@
-//! `SqliteVaultStore` implementing [`navault_core::VaultStore`] over `neotales-dbapi`.
+//! `SqliteVaultStore` implementing [`vaelsguard_core::VaultStore`] over `neotales-dbapi`.
 
 use std::path::Path;
 
 use async_trait::async_trait;
-use navault_core::{
+use neotales_dbapi::{
+    ImmediateTransaction, QueryOptions, RowLimit, SqlitePool, Transaction, TxOptions,
+};
+#[cfg(feature = "sqlx-compat")]
+use neotales_dbapi_sqlite::SqlitePoolProvider;
+use vaelsguard_core::{
     ActorKind, ChangeEntityKind, ChangeOp, CreateItemRequest, EncryptionMode, EvalGrantRequest, Id,
     ItemLinkKind, KeyStatus, KeyUsage, KeyVisibility, LoginMatchKind, ModePolicy, PolicyScopeKind,
     PutItemVersionRequest, RotateVaultDekRequest, StoreError, StoreKind, Timestamp, Vault,
@@ -13,11 +18,6 @@ use navault_core::{
     VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPath, VaultPrincipalKey,
     VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote, encode_canonical_permissions,
 };
-use neotales_dbapi::{
-    ImmediateTransaction, QueryOptions, RowLimit, SqlitePool, Transaction, TxOptions,
-};
-#[cfg(feature = "sqlx-compat")]
-use neotales_dbapi_sqlite::SqlitePoolProvider;
 
 use crate::open::configure_session;
 use crate::params::{

@@ -153,7 +153,7 @@ WHERE c.kind = 'mfa_login' AND c.user_id IS NOT NULL;
 DELETE FROM auth_webauthn_challenge WHERE kind = 'mfa_login';
 
 -- 5. Singleton system bootstrap table.
-CREATE TABLE nav_system_bootstrap(
+CREATE TABLE vg_system_bootstrap(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     user_id BLOB NOT NULL CHECK(length(user_id)=16) REFERENCES auth_user(id),
     completed_at TEXT NOT NULL

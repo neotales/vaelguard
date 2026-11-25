@@ -1,12 +1,12 @@
 [package]
-name = "navault-core"
+name = "vaelsguard-core"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
-description = "Pure domain types, secret wrappers, URI/path validation, binary payload codecs, and VaultStore trait for neo-air-vault."
+description = "Pure domain types, secret wrappers, URI/path validation, binary payload codecs, and VaultStore trait for vaelsguard."
 
 [dependencies]
 async-trait = "0.1.92"

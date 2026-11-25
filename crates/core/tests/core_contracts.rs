@@ -1,19 +1,19 @@
-//! Integration contract tests for `navault-core`.
+//! Integration contract tests for `vaelsguard-core`.
 
-use navault_core::{
+use time::OffsetDateTime;
+use vaelsguard_core::{
     ActorKind, AuditOutcome, CODEC_VERSION, CertEncoding, CertificateBody, CodecError, CustomField,
     CustomFieldKind, EncryptionMode, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
-    KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, NvUri,
-    Payload, PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody,
-    SecretBytes, SecretField, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind,
-    VaultOwnerKind, VaultPath, VaultSlug, WrappedDekBody, WrappedLocalMkBody,
-    encode_canonical_permissions, format_rfc3339_micros, parse_canonical_permissions,
-    parse_rfc3339_micros, profile_tag, resolve_mode, validate_uuid_v7,
+    KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, Payload,
+    PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody, SecretBytes,
+    SecretField, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError, VaultAudit,
+    VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind, VaultOwnerKind,
+    VaultPath, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody, encode_canonical_permissions,
+    format_rfc3339_micros, parse_canonical_permissions, parse_rfc3339_micros, profile_tag,
+    resolve_mode, validate_uuid_v7,
 };
-use time::OffsetDateTime;
 
-const SENTINEL: &str = "NAVAULT_TEST_SENTINEL_DO_NOT_LEAK_991122";
+const SENTINEL: &str = "VAELSGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
 
 #[test]
 fn secret_wrappers_redact_debug_and_use_ct_eq() {
@@ -30,7 +30,7 @@ fn secret_wrappers_redact_debug_and_use_ct_eq() {
 }
 
 #[test]
-fn vault_path_and_nv_uri_rules() {
+fn vault_path_and_vg_uri_rules() {
     assert!(VaultPath::parse("").is_err());
     assert!(VaultPath::parse("/leading").is_err());
     assert!(VaultPath::parse("trailing/").is_err());
@@ -49,32 +49,32 @@ fn vault_path_and_nv_uri_rules() {
     assert_eq!(p.as_str().len(), 1024);
 
     let uri =
-        NvUri::parse("nv://prod-infra/secrets/db/postgres#password").expect("valid secret uri");
+        VgUri::parse("vg://prod-infra/secrets/db/postgres#password").expect("valid secret uri");
     assert_eq!(uri.kind, VaultItemKind::Secret);
     assert_eq!(uri.field.as_deref(), Some("password"));
     assert_eq!(
         uri.to_string(),
-        "nv://prod-infra/secrets/db/postgres#password"
+        "vg://prod-infra/secrets/db/postgres#password"
     );
 
     assert_eq!(
-        NvUri::parse("nv://prod-infra/keys/ssh/deploy#private"),
+        VgUri::parse("vg://prod-infra/keys/ssh/deploy#private"),
         Err(UriError::InvalidFragment)
     );
     assert_eq!(
-        NvUri::parse("nv://prod-infra/certificates/tls/leaf#pem"),
+        VgUri::parse("vg://prod-infra/certificates/tls/leaf#pem"),
         Err(UriError::InvalidFragment)
     );
     assert_eq!(
-        NvUri::parse("nv://BadSlug/secrets/a"),
+        VgUri::parse("vg://BadSlug/secrets/a"),
         Err(UriError::InvalidSlug)
     );
     assert_eq!(
-        NvUri::parse("nv://ok/unknown/a"),
+        VgUri::parse("vg://ok/unknown/a"),
         Err(UriError::UnknownKind)
     );
     assert_eq!(
-        NvUri::parse("nv://ok/secrets/a#"),
+        VgUri::parse("vg://ok/secrets/a#"),
         Err(UriError::InvalidFragment)
     );
 }

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Sanitized error returned by `navault-seal` operations.
+/// Sanitized error returned by `vaelsguard-seal` operations.
 ///
 /// Never includes secret material, keys, passphrases, or decrypted bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub enum SealError {
     Corrupt,
     /// Header `kdf_id` is not permitted for the caller's [`crate::KeyKind`].
     WrongKeyKind,
-    /// Unsupported `NAV1` envelope `format_ver`.
+    /// Unsupported `VG01` envelope `format_ver`.
     UnsupportedFormat,
     /// Unknown or unsupported `cipher_id`.
     UnsupportedCipher,
@@ -36,19 +36,19 @@ pub enum SealError {
 impl fmt::Display for SealError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Truncated => f.write_str("truncated NAV1 envelope"),
-            Self::Oversized => f.write_str("NAV1 envelope exceeds size bounds"),
-            Self::Corrupt => f.write_str("corrupt NAV1 envelope header or parameters"),
-            Self::WrongKeyKind => f.write_str("NAV1 KDF does not match caller KeyKind"),
-            Self::UnsupportedFormat => f.write_str("unsupported NAV1 format version"),
-            Self::UnsupportedCipher => f.write_str("unsupported NAV1 cipher identifier"),
-            Self::UnsupportedKdf => f.write_str("unsupported NAV1 KDF identifier"),
+            Self::Truncated => f.write_str("truncated VG01 envelope"),
+            Self::Oversized => f.write_str("VG01 envelope exceeds size bounds"),
+            Self::Corrupt => f.write_str("corrupt VG01 envelope header or parameters"),
+            Self::WrongKeyKind => f.write_str("VG01 KDF does not match caller KeyKind"),
+            Self::UnsupportedFormat => f.write_str("unsupported VG01 format version"),
+            Self::UnsupportedCipher => f.write_str("unsupported VG01 cipher identifier"),
+            Self::UnsupportedKdf => f.write_str("unsupported VG01 KDF identifier"),
             Self::UnsupportedHeaderExtension => {
-                f.write_str("unsupported critical NAV1 header extension")
+                f.write_str("unsupported critical VG01 header extension")
             }
-            Self::AuthenticationFailed => f.write_str("NAV1 AEAD authentication failed"),
+            Self::AuthenticationFailed => f.write_str("VG01 AEAD authentication failed"),
             Self::RngFailure => f.write_str("system CSPRNG failure"),
-            Self::InvalidConfig => f.write_str("invalid NAV1 seal configuration or key material"),
+            Self::InvalidConfig => f.write_str("invalid VG01 seal configuration or key material"),
             Self::InvalidInput => f.write_str("invalid composite unlock input"),
         }
     }

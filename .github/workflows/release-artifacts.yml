@@ -39,35 +39,35 @@ jobs:
         working-directory: web
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
-          NAV_UI=static pnpm build
+          VAELSGUARD_UI=static pnpm build
 
       - name: Build the server without the UI
-        run: cargo build --release --locked -p navault-server
+        run: cargo build --release --locked -p vaelsguard-server
 
       - name: Keep the server without the UI
         run: |
-          mkdir -p dist/navault-server
-          cp target/release/navault-server dist/navault-server/navault-server
+          mkdir -p dist/vaelsguard-server
+          cp target/release/vaelsguard-server dist/vaelsguard-server/vaelsguard-server
 
       - name: Build the server with the UI embedded
-        run: cargo build --release --locked -p navault-server --features embed-ui
+        run: cargo build --release --locked -p vaelsguard-server --features embed-ui
 
       - name: Pack tar and zip
         run: |
           set -eu
-          mkdir -p dist/navault-server-ui dist/ui
-          cp target/release/navault-server dist/navault-server-ui/navault-server
+          mkdir -p dist/vaelsguard-server-ui dist/ui
+          cp target/release/vaelsguard-server dist/vaelsguard-server-ui/vaelsguard-server
           cp -a web/build/. dist/ui/
-          tar -C dist -czf dist/navault-server.tar.gz navault-server
-          tar -C dist -czf dist/navault-server-ui.tar.gz navault-server-ui
+          tar -C dist -czf dist/vaelsguard-server.tar.gz vaelsguard-server
+          tar -C dist -czf dist/vaelsguard-server-ui.tar.gz vaelsguard-server-ui
           tar -C dist -czf dist/ui.tar.gz ui
-          (cd dist && zip -r navault-server.zip navault-server)
-          (cd dist && zip -r navault-server-ui.zip navault-server-ui)
+          (cd dist && zip -r vaelsguard-server.zip vaelsguard-server)
+          (cd dist && zip -r vaelsguard-server-ui.zip vaelsguard-server-ui)
           (cd dist && zip -r ui.zip ui)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: navault-${{ github.sha }}
+          name: vaelsguard-${{ github.sha }}
           path: |
             dist/*.tar.gz
             dist/*.zip

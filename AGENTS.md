@@ -9,16 +9,19 @@ release is an explicit decision.
 
 This is a standalone project. Crossover with `neo-keepass`,
 `neo-vault`/`rs-vaults`, and `skyship` happens through explicit formats,
-versioned APIs, or standalone adapters — never monorepo coupling.
+versioned APIs, or standalone adapters — never monorepo coupling. `vg://` is
+the canonical URI scheme; `vaelsguard` may proxy to and/or sync with external
+secret services behind `vg://` while remaining a standalone project.
 
 The web client is SvelteKit, Tailwind CSS, and shadcn-svelte, installed with
 pnpm on Node. It is not a second store. The API process is Axum. The binary is
-`navault-server`. It may listen on `127.0.0.1:8787` and answer `/health`. That
-listener is not a vault until the vault milestone lands. The CLI binary is
-`navault`. It is not the server process and never opens the server database
-directly. The desktop app is native Rust (Rune or GPUI), themeable, and ships
-separately. Browser plugins follow later via Native Messaging. Do not invent a
-longer binary name.
+`vaelsguard-server`. It may listen on `127.0.0.1:8787` and answer `/health`.
+That listener is not a vault until the vault milestone lands. The CLI binary is
+`vaelsguard` (users may symlink/rename the single CLI binary to `vguard`, `vg`,
+or `vgd`). It is not the server process and never opens the server database
+directly. The desktop app is `vaelsguard-desktop` (native Rust using Rune,
+themeable, and shipped separately). Browser plugins follow later via Native
+Messaging. Do not invent a longer binary name.
 
 Multiple database providers are supported (SQLite first, PostgreSQL next,
 additional providers behind dialect-native migrations and a shared conformance
@@ -57,4 +60,4 @@ invariant and the function. Do not rephrase it as an attack.
 The integration branch is `dev`, not `main`.
 
 Product decisions and competitor research live in the atlas notebook
-`projects/neo-air-vault/`. Do not copy that notebook into this repository.
+`projects/vaelsguard/`. Do not copy that notebook into this repository.

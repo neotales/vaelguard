@@ -1,17 +1,17 @@
-//! Cryptographic contract and vector tests for `navault-seal`.
+//! Cryptographic contract and vector tests for `vaelsguard-seal`.
 
-use navault_core::{
+use vaelsguard_core::{
     Id, KeyBytes, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SlotLayer,
     VaultItemKind,
 };
-use navault_seal::{
+use vaelsguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
-    MAX_DECODED_INNER_BYTES, NavEnvelope, OpenLimits, Pbkdf2Hash, SealConfig, SealError,
+    MAX_DECODED_INNER_BYTES, OpenLimits, Pbkdf2Hash, SealConfig, SealError, VgEnvelope,
     WriteKdfConfig, combine_factors_and_seal_local_mk, unlock_local_mk,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const SENTINEL: &str = "NAVAULT_SEAL_SENTINEL_998877";
+const SENTINEL: &str = "VAELSGUARD_SEAL_SENTINEL_998877";
 
 #[test]
 fn symmetric_config_switch_still_opens_historical_blobs() {
@@ -30,7 +30,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     };
 
     let cfg_xchacha = SealConfig::symmetric_default();
-    let env_v1 = NavEnvelope::seal(
+    let env_v1 = VgEnvelope::seal(
         &cfg_xchacha,
         KeyMaterial::Symmetric(&dek),
         &ext,
@@ -41,7 +41,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
 
     let mut cfg_aes = SealConfig::symmetric_default();
     cfg_aes.cipher = CipherId::Aes256Gcm;
-    let env_v2 = NavEnvelope::seal(
+    let env_v2 = VgEnvelope::seal(
         &cfg_aes,
         KeyMaterial::Symmetric(&dek),
         &ext,
@@ -50,7 +50,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     )
     .expect("seal aes");
 
-    let (h1, p1) = NavEnvelope::open(
+    let (h1, p1) = VgEnvelope::open(
         KeyMaterial::Symmetric(&dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_inner(),
@@ -61,7 +61,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     assert_eq!(h1.cipher_id, CipherId::XChaCha20Poly1305);
     assert_eq!(p1.expose(), b"v1-secret");
 
-    let (h2, p2) = NavEnvelope::open(
+    let (h2, p2) = VgEnvelope::open(
         KeyMaterial::Symmetric(&dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_inner(),
@@ -109,7 +109,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
     };
-    let blob_argon = NavEnvelope::seal(
+    let blob_argon = VgEnvelope::seal(
         &cfg_argon,
         KeyMaterial::Passphrase(&pwd),
         &slot_ext,
@@ -127,7 +127,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
     };
-    let blob_pbkdf2 = NavEnvelope::seal(
+    let blob_pbkdf2 = VgEnvelope::seal(
         &cfg_pbkdf2,
         KeyMaterial::Passphrase(&pwd),
         &slot_ext,
@@ -136,7 +136,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
     )
     .expect("seal pbkdf2");
 
-    let (_, o1) = NavEnvelope::open(
+    let (_, o1) = VgEnvelope::open(
         KeyMaterial::Passphrase(&pwd),
         KeyKind::Passphrase,
         &OpenLimits::for_inner(),
@@ -146,7 +146,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
     .expect("open argon2");
     assert_eq!(o1.expose(), b"dek-material");
 
-    let (_, o2) = NavEnvelope::open(
+    let (_, o2) = VgEnvelope::open(
         KeyMaterial::Passphrase(&pwd),
         KeyKind::Passphrase,
         &OpenLimits::for_inner(),
@@ -185,7 +185,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
         dek_id: Some(inner_dek_id),
         ..HeaderExt::default()
     };
-    let inner_env = NavEnvelope::seal(
+    let inner_env = VgEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&inner_dek),
         &inner_ext,
@@ -212,7 +212,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
         dek_id: Some(outer_dek_id),
         ..HeaderExt::default()
     };
-    let outer_env = NavEnvelope::seal(
+    let outer_env = VgEnvelope::seal(
         &SealConfig::outer_default(),
         KeyMaterial::Symmetric(&outer_dek),
         &outer_ext,
@@ -221,7 +221,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
     )
     .expect("seal outer");
 
-    let (_, unwrapped_inner) = NavEnvelope::open(
+    let (_, unwrapped_inner) = VgEnvelope::open(
         KeyMaterial::Symmetric(&outer_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_outer(),
@@ -231,7 +231,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
     .expect("open outer");
     assert_eq!(unwrapped_inner.expose(), inner_env.as_slice());
 
-    let (_, plaintext) = NavEnvelope::open(
+    let (_, plaintext) = VgEnvelope::open(
         KeyMaterial::Symmetric(&inner_dek),
         KeyKind::SymmetricKey,
         &OpenLimits::for_inner(),
@@ -255,7 +255,7 @@ fn double_layer_client_e2ee_and_aad_binding() {
     )
     .expect("swapped aad");
     assert_eq!(
-        NavEnvelope::open(
+        VgEnvelope::open(
             KeyMaterial::Symmetric(&outer_dek),
             KeyKind::SymmetricKey,
             &OpenLimits::for_outer(),
@@ -299,7 +299,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
         ..HeaderExt::default()
     };
 
-    let wrapped = NavEnvelope::seal(
+    let wrapped = VgEnvelope::seal(
         &SealConfig::x25519_default(),
         KeyMaterial::X25519RecipientPub(&recipient_pub),
         &ext,
@@ -309,12 +309,12 @@ fn x25519_slots_and_pre_kdf_security_gates() {
     .expect("seal x25519");
 
     assert_eq!(
-        NavEnvelope::parse_header(&wrapped, KeyKind::SymmetricKey, &OpenLimits::for_inner())
+        VgEnvelope::parse_header(&wrapped, KeyKind::SymmetricKey, &OpenLimits::for_inner())
             .unwrap_err(),
         SealError::WrongKeyKind
     );
 
-    let (hdr, opened) = NavEnvelope::open(
+    let (hdr, opened) = VgEnvelope::open(
         KeyMaterial::X25519RecipientSk(&recipient_sk_raw),
         KeyKind::X25519,
         &OpenLimits::for_inner(),
@@ -334,7 +334,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
     );
 
     assert_eq!(
-        NavEnvelope::seal(
+        VgEnvelope::seal(
             &SealConfig::x25519_default(),
             KeyMaterial::X25519RecipientPub(&[0u8; 32]),
             &ext,
@@ -348,7 +348,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
     let mut forged = wrapped.clone();
     forged[12..44].fill(0);
     assert_eq!(
-        NavEnvelope::open(
+        VgEnvelope::open(
             KeyMaterial::X25519RecipientSk(&recipient_sk_raw),
             KeyKind::X25519,
             &OpenLimits::for_inner(),
@@ -366,7 +366,7 @@ fn x25519_slots_and_pre_kdf_security_gates() {
         .expect("find tag");
     bad_tlv[idx + 1] = 0x80;
     assert_eq!(
-        NavEnvelope::parse_header(&bad_tlv, KeyKind::X25519, &OpenLimits::for_inner()).unwrap_err(),
+        VgEnvelope::parse_header(&bad_tlv, KeyKind::X25519, &OpenLimits::for_inner()).unwrap_err(),
         SealError::UnsupportedHeaderExtension
     );
 }

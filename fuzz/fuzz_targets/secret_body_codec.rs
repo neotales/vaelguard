@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use navault_core::{MAX_PAYLOAD_BYTES, Payload, PayloadCodec, VaultItemKind};
+use vaelsguard_core::{MAX_PAYLOAD_BYTES, Payload, PayloadCodec, VaultItemKind};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(payload) = PayloadCodec::decode(data) {

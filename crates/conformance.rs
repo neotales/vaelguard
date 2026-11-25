@@ -1,4 +1,4 @@
-//! Backend-agnostic conformance suite for [`navault_core::VaultStore`].
+//! Backend-agnostic conformance suite for [`vaelsguard_core::VaultStore`].
 //!
 //! Included via `#[path = "../../conformance.rs"] mod shared;` inside each store backend's
 //! integration test crate so every SQLite/Postgres/etc. driver satisfies identical domain,
@@ -6,7 +6,8 @@
 
 #![allow(dead_code)]
 
-use navault_core::{
+use time::Duration;
+use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, CertificateBody, ChangeEntityKind, ChangeOp,
     CreateItemRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat,
@@ -17,10 +18,9 @@ use navault_core::{
     VaultItemLink, VaultItemVersion, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex,
     VaultOwnerKind, VaultPath, VaultSlug, VaultStore, WrappedDekBody, floor_micros,
 };
-use navault_seal::{
-    CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, NavEnvelope, OpenLimits, SealConfig,
+use vaelsguard_seal::{
+    CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 };
-use time::Duration;
 
 /// Deterministic synthetic test timestamp rounded to SQLite microsecond precision.
 pub fn ts(unix_secs: i64) -> Timestamp {
@@ -59,7 +59,7 @@ impl TestCtx {
     }
 }
 
-/// Wrap `dek` into `WrappedDekBody` inside a `NAV1` envelope using `navault-slot-v1` AAD.
+/// Wrap `dek` into `WrappedDekBody` inside a `VG01` envelope using `vaelsguard-slot-v1` AAD.
 pub fn seal_vault_dek_slot(
     ctx: &TestCtx,
     slot_id: Id,
@@ -91,7 +91,7 @@ pub fn seal_vault_dek_slot(
         None,
     )
     .expect("slot aad");
-    let wrapped = NavEnvelope::seal(
+    let wrapped = VgEnvelope::seal(
         &cfg,
         KeyMaterial::Symmetric(&ctx.kek),
         &ext,
@@ -119,7 +119,7 @@ pub fn seal_vault_dek_slot(
     }
 }
 
-/// Seal a domain [`Payload`] into `NAV1` (`navault-v1` AAD) for storing in `vault_item_version`.
+/// Seal a domain [`Payload`] into `VG01` (`vaelsguard-v1` AAD) for storing in `vault_item_version`.
 pub fn seal_item_payload(
     ctx: &TestCtx,
     item_kind: VaultItemKind,
@@ -148,7 +148,7 @@ pub fn seal_item_payload(
         ctx.dek_epoch,
     )
     .expect("item aad");
-    NavEnvelope::seal(
+    VgEnvelope::seal(
         &cfg,
         KeyMaterial::Symmetric(&ctx.dek),
         &ext,
@@ -158,7 +158,7 @@ pub fn seal_item_payload(
     .expect("seal item payload")
 }
 
-/// Open and decode a `NAV1`-sealed `vault_item_version` payload.
+/// Open and decode a `VG01`-sealed `vault_item_version` payload.
 pub fn open_item_payload(ctx: &TestCtx, version: &VaultItemVersion) -> Payload {
     let aad = ContextAad::item_version(
         ctx.tenant_id,
@@ -171,7 +171,7 @@ pub fn open_item_payload(ctx: &TestCtx, version: &VaultItemVersion) -> Payload {
         version.dek_epoch,
     )
     .expect("open item aad");
-    let (_hdr, pt) = NavEnvelope::open(
+    let (_hdr, pt) = VgEnvelope::open(
         KeyMaterial::Symmetric(&ctx.dek),
         KeyKind::SymmetricKey,
         &OpenLimits::default(),
@@ -182,7 +182,7 @@ pub fn open_item_payload(ctx: &TestCtx, version: &VaultItemVersion) -> Payload {
     PayloadCodec::decode_for_item_kind(pt.expose(), version.item_kind).expect("decode payload")
 }
 
-/// Seal encrypted item metadata (`0x10` `ItemMetadataBody`) with `navault-meta-v1` AAD.
+/// Seal encrypted item metadata (`0x10` `ItemMetadataBody`) with `vaelsguard-meta-v1` AAD.
 pub fn seal_item_metadata(
     ctx: &TestCtx,
     folder_id: Option<Id>,
@@ -210,7 +210,7 @@ pub fn seal_item_metadata(
         row_version,
     )
     .expect("meta aad");
-    NavEnvelope::seal(
+    VgEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&ctx.dek),
         &HeaderExt::default(),
@@ -220,7 +220,7 @@ pub fn seal_item_metadata(
     .expect("seal metadata")
 }
 
-/// Seal a folder label (`0x11` `FolderLabelBody`) with `navault-folder-v1` AAD.
+/// Seal a folder label (`0x11` `FolderLabelBody`) with `vaelsguard-folder-v1` AAD.
 pub fn seal_folder_label(ctx: &TestCtx, folder_id: Id, name: &str, row_version: u64) -> Vec<u8> {
     let body = Payload::FolderLabel(FolderLabelBody {
         name: name.to_owned(),
@@ -236,7 +236,7 @@ pub fn seal_folder_label(ctx: &TestCtx, folder_id: Id, name: &str, row_version: 
         row_version,
     )
     .expect("folder aad");
-    NavEnvelope::seal(
+    VgEnvelope::seal(
         &SealConfig::symmetric_default(),
         KeyMaterial::Symmetric(&ctx.dek),
         &HeaderExt::default(),

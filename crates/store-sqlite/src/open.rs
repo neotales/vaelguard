@@ -5,7 +5,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use navault_core::{Id, StoreError, StoreKind};
 use neotales_dbapi::{
     DbError, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession, SqlitePool,
     Value,
@@ -14,6 +13,7 @@ use neotales_dbapi::{
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
+use vaelsguard_core::{Id, StoreError, StoreKind};
 
 use crate::params::{id, map_db_error, text};
 use crate::store_impl::SqliteVaultStore;
@@ -24,7 +24,7 @@ pub const SCHEMA: &str = include_str!("../migrations/0001_vault.sql");
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
 
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "navault-vault/sqlite/v1";
+const MIGRATION_FINGERPRINT: &str = "vaelsguard-vault/sqlite/v1";
 const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -540,7 +540,7 @@ pub(crate) async fn backup_sqlite_to(
         .unwrap_or_else(|| Path::new("."));
     ensure_dir_0700(parent)?;
 
-    let staging_dir = parent.join(format!(".navault-backup-{}", Id::now_v7()));
+    let staging_dir = parent.join(format!(".vaelsguard-backup-{}", Id::now_v7()));
     create_dir_0700(&staging_dir)?;
     let staging_file = staging_dir.join("backup.sqlite");
 

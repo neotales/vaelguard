@@ -1,15 +1,15 @@
 [package]
-name = "navault-seal"
+name = "vaelsguard-seal"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
-description = "Self-describing NAV1 authenticated binary envelope and composite local unlock combiner for neo-air-vault."
+description = "Self-describing VG01 authenticated binary envelope and composite local unlock combiner for vaelsguard."
 
 [dependencies]
-navault-core = { path = "../core" }
+vaelsguard-core = { path = "../core" }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = { version = "0.6.0", features = ["zeroize"] }
 blake3 = { version = "1.8.7", features = ["zeroize"] }

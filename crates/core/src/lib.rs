@@ -1,5 +1,5 @@
 //! Pure domain model, redacted secret buffers, URI/path validation, binary payload codecs,
-//! and the async [`VaultStore`] persistence trait for `neo-air-vault`.
+//! and the async [`VaultStore`] persistence trait for `vaelsguard`.
 //!
 //! This crate intentionally contains **no SQL**, **no HTTP**, and **no AEAD/KDF ciphers**.
 
@@ -34,6 +34,6 @@ pub use types::{
     parse_rfc3339_micros, resolve_mode, timestamp_to_unix_micros, validate_uuid_v7,
 };
 pub use uri::{
-    MAX_URI_FRAGMENT_BYTES, MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, NvUri, UriError, VaultPath,
-    VaultSlug,
+    MAX_URI_FRAGMENT_BYTES, MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, UriError, VaultPath,
+    VaultSlug, VgUri,
 };

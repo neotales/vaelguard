@@ -1,21 +1,21 @@
-//! `NAV1` binary header parsing, pre-KDF `DoS` bounds, `KeyKind` gating, and canonical TLV `header_ext`.
+//! `VG01` binary header parsing, pre-KDF `DoS` bounds, `KeyKind` gating, and canonical TLV `header_ext`.
 
-use navault_core::{Id, PrincipalKind, validate_uuid_v7};
 use subtle::ConstantTimeEq;
+use vaelsguard_core::{Id, PrincipalKind, validate_uuid_v7};
 
 use crate::error::SealError;
 
-/// `NAV1` 4-byte ASCII magic header.
-pub const NAV1_MAGIC: [u8; 4] = *b"NAV1";
-/// Supported `NAV1` format version (`1`).
-pub const NAV1_FORMAT_VER: u16 = 1;
+/// `VG01` 4-byte ASCII magic header.
+pub const VG01_MAGIC: [u8; 4] = *b"VG01";
+/// Supported `VG01` format version (`1`).
+pub const VG01_FORMAT_VER: u16 = 1;
 /// Fixed header size in bytes (`12`).
 pub const FIXED_HEADER_LEN: usize = 12;
 /// AEAD authentication tag length (`16` bytes).
 pub const AEAD_TAG_LEN: usize = 16;
-/// Absolute minimum valid `NAV1` envelope length (`12 + 22 + 12 + 16 = 62` bytes).
+/// Absolute minimum valid `VG01` envelope length (`12 + 22 + 12 + 16 = 62` bytes).
 pub const MIN_ENVELOPE_BYTES: usize = 62;
-/// Default maximum `NAV1` envelope length (`128 KiB`).
+/// Default maximum `VG01` envelope length (`128 KiB`).
 pub const MAX_ENVELOPE_BYTES: usize = 131_072;
 /// Maximum `kdf_params` length in bytes.
 pub const MAX_KDF_PARAMS_BYTES: usize = 256;
@@ -241,7 +241,7 @@ impl KdfParams {
     }
 }
 
-/// Authenticated canonical TLV extensions inside `NAV1` `header_ext`.
+/// Authenticated canonical TLV extensions inside `VG01` `header_ext`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderExt {
     /// Non-critical `0x0001`: non-secret ASCII hint (`1..=64`, `0x20..=0x7E`).
@@ -515,7 +515,7 @@ fn parse_uuid_v7_bytes(val: &[u8]) -> Result<Id, SealError> {
 /// Pre-KDF, pre-allocation resource bounds enforced by [`parse_header`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenLimits {
-    /// Maximum total `NAV1` envelope byte length (`131,072`).
+    /// Maximum total `VG01` envelope byte length (`131,072`).
     pub max_total_len: usize,
     /// Maximum decoded plaintext/inner-envelope byte length (`66,560` inner / `68,608` outer).
     pub max_decoded_len: usize,
@@ -594,7 +594,7 @@ impl Default for OpenLimits {
     }
 }
 
-/// Authenticated parsed `NAV1` envelope header.
+/// Authenticated parsed `VG01` envelope header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeader {
     /// AEAD algorithm from header byte 6.
@@ -630,8 +630,8 @@ impl ParsedHeader {
         let mut out = Vec::with_capacity(
             FIXED_HEADER_LEN + usize::from(kdf_len) + ext_bytes.len() + self.nonce.len(),
         );
-        out.extend_from_slice(&NAV1_MAGIC);
-        out.extend_from_slice(&NAV1_FORMAT_VER.to_le_bytes());
+        out.extend_from_slice(&VG01_MAGIC);
+        out.extend_from_slice(&VG01_FORMAT_VER.to_le_bytes());
         out.push(self.cipher_id as u8);
         out.push(self.kdf_id as u8);
         out.extend_from_slice(&kdf_len.to_le_bytes());
@@ -643,7 +643,7 @@ impl ParsedHeader {
     }
 }
 
-/// Parse and validate a `NAV1` envelope header on a borrowed byte slice BEFORE any buffer
+/// Parse and validate a `VG01` envelope header on a borrowed byte slice BEFORE any buffer
 /// allocation or KDF execution (`spec/envelope-format.md` §3).
 ///
 /// # Errors
@@ -660,11 +660,11 @@ pub fn parse_header(
     if bytes.len() > limits.max_total_len {
         return Err(SealError::Oversized);
     }
-    if bytes[0..4] != NAV1_MAGIC {
+    if bytes[0..4] != VG01_MAGIC {
         return Err(SealError::Corrupt);
     }
     let format_ver = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if format_ver != NAV1_FORMAT_VER {
+    if format_ver != VG01_FORMAT_VER {
         return Err(SealError::UnsupportedFormat);
     }
     let cipher_id = CipherId::from_byte(bytes[6])?;
