@@ -392,7 +392,12 @@ pub(crate) async fn mfa_enroll<S: AuthStore + 'static>(
     };
     let call = call.actor(session.user_id);
     match call
-        .enroll_totp(session.user_id, "primary", &state.key, now())
+        .enroll_totp(
+            session.user_id,
+            neotales_x_auth::mfa::CURRENT_KEY_ID,
+            &state.key,
+            now(),
+        )
         .await
     {
         Ok(secret) => (StatusCode::OK, Json(json!({"secret":secret.expose()}))).into_response(),
@@ -419,7 +424,13 @@ pub(crate) async fn mfa_confirm<S: AuthStore + 'static>(
         Err(r) => return r,
     };
     match call
-        .confirm_totp(session.user_id, "primary", &state.key, &body.code, now())
+        .confirm_totp(
+            session.user_id,
+            neotales_x_auth::mfa::CURRENT_KEY_ID,
+            &state.key,
+            &body.code,
+            now(),
+        )
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -440,7 +451,13 @@ pub(crate) async fn mfa_finish<S: AuthStore + 'static>(
         Err(r) => return r,
     };
     match call
-        .finish_mfa(&body.token, &body.code, "primary", &state.key, now())
+        .finish_mfa(
+            &body.token,
+            &body.code,
+            neotales_x_auth::mfa::CURRENT_KEY_ID,
+            &state.key,
+            now(),
+        )
         .await
     {
         Ok(issued) => {

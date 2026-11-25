@@ -514,12 +514,12 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         key: &[u8; 32],
         now: Timestamp,
     ) -> Result<Secret, AuthError> {
-        if key_id.is_empty() || key_id.len() > 64 {
+        if key_id != mfa::CURRENT_KEY_ID {
             return Err(AuthError::Invalid);
         }
         let mut raw = Zeroizing::new([0u8; 20]);
         getrandom::fill(raw.as_mut()).map_err(|_| AuthError::Store)?;
-        let ciphertext = mfa::encrypt_secret(key, raw.as_ref(), user.as_bytes())?;
+        let ciphertext = mfa::encrypt_secret_for_key_id(key_id, key, raw.as_ref(), user.as_bytes())?;
         let audit = self.audit_event(
             meta,
             None,
@@ -565,10 +565,18 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let factor = self.store.load_mfa(user).await?;
-        if factor.key_id != key_id || factor.enabled_at.is_some() || now.unix_timestamp() < 0 {
+        if !mfa_key_id_matches(key_id, &factor.key_id)
+            || factor.enabled_at.is_some()
+            || now.unix_timestamp() < 0
+        {
             return Err(AuthError::Unauthorized);
         }
-        let secret = mfa::decrypt_secret(key, &factor.secret_crypt, user.as_bytes())?;
+        let secret = mfa::decrypt_secret_for_key_id(
+            &factor.key_id,
+            key,
+            &factor.secret_crypt,
+            user.as_bytes(),
+        )?;
         if !mfa::verify_totp(&secret, code, now.unix_timestamp().cast_unsigned()) {
             return Err(AuthError::Unauthorized);
         }
@@ -1089,7 +1097,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         };
         let factor = self.store.load_mfa(user).await?;
         let tenant = self.store.user_tenant(user).await.map_err(hide_missing)?;
-        if factor.enabled_at.is_none() || factor.key_id != key_id {
+        if factor.enabled_at.is_none() || !mfa_key_id_matches(key_id, &factor.key_id) {
             self.store
                 .record_mfa_failure(&digest, self.policy.failure_limit, now)
                 .await?;
@@ -1105,7 +1113,12 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             .await?;
             return Err(AuthError::Unauthorized);
         }
-        let secret = mfa::decrypt_secret(key, &factor.secret_crypt, user.as_bytes())?;
+        let secret = mfa::decrypt_secret_for_key_id(
+            &factor.key_id,
+            key,
+            &factor.secret_crypt,
+            user.as_bytes(),
+        )?;
         // Verify TOTP when valid; otherwise check recovery code (never misclassify 6-char recovery codes).
         let (recovery, totp_step) = if mfa::verify_totp(&secret, code, unix) {
             let step = i64::try_from(unix / 30).map_err(|_| AuthError::Unauthorized)?;
@@ -2889,6 +2902,13 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             Err(error) => Err(error),
         }
     }
+}
+
+#[cfg(feature = "mfa")]
+fn mfa_key_id_matches(requested: &str, stored: &str) -> bool {
+    mfa::is_supported_decrypt_key_id(stored)
+        && (stored == requested
+            || (requested == mfa::CURRENT_KEY_ID && stored == mfa::LEGACY_KEY_ID))
 }
 
 #[cfg(any(feature = "session", feature = "apikeys"))]

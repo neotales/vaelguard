@@ -26,16 +26,16 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     let secret = b"12345678901234567890";
     let ciphertext = mfa::encrypt_secret(&key, secret, user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key", None, now)
+        .save_mfa(user.id, &ciphertext, mfa::CURRENT_KEY_ID, None, now)
         .await
         .unwrap();
     assert!(store.load_mfa(user.id).await.unwrap().enabled_at.is_none());
     assert_eq!(
-        auth.confirm_totp(user.id, "test-key", &key, "000000", now)
+        auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, "000000", now)
             .await,
         Err(AuthError::Unauthorized)
     );
-    auth.confirm_totp(user.id, "test-key", &key, "287082", now)
+    auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, "287082", now)
         .await
         .unwrap();
     assert_eq!(store.load_mfa(user.id).await.unwrap().enabled_at, Some(now));
@@ -54,7 +54,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         panic!("expected pending login")
     };
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "000000", "test-key", &key, now)
+        auth.finish_mfa(pending.token().expose(), "000000", mfa::CURRENT_KEY_ID, &key, now)
             .await,
         Err(AuthError::Unauthorized)
     ));
@@ -64,14 +64,14 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         .unwrap();
     assert_eq!(sessions, 0);
     let session = auth
-        .finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        .finish_mfa(pending.token().expose(), "287082", mfa::CURRENT_KEY_ID, &key, now)
         .await
         .unwrap();
     auth.resolve_session(session.token().expose(), now)
         .await
         .unwrap();
     assert!(
-        auth.finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        auth.finish_mfa(pending.token().expose(), "287082", mfa::CURRENT_KEY_ID, &key, now)
             .await
             .is_err()
     );
@@ -96,7 +96,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
     auth.finish_mfa(
         pending.token().expose(),
         recovery.expose(),
-        "test-key",
+        mfa::CURRENT_KEY_ID,
         &key,
         now,
     )
@@ -120,7 +120,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         auth.finish_mfa(
             pending.token().expose(),
             recovery.expose(),
-            "test-key",
+            mfa::CURRENT_KEY_ID,
             &key,
             now
         )
@@ -131,7 +131,7 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
         auth.finish_mfa(
             pending.token().expose(),
             "287082",
-            "test-key",
+            mfa::CURRENT_KEY_ID,
             &key,
             now + std::time::Duration::from_secs(360)
         )
@@ -190,7 +190,7 @@ async fn enroll_does_not_store_plaintext_allows_unconfirmed_restart_and_blocks_c
         .await
         .unwrap();
     let secret_1 = auth
-        .enroll_totp(user.id, "test-key", &[2; 32])
+        .enroll_totp(user.id, mfa::CURRENT_KEY_ID, &[2; 32])
         .await
         .unwrap();
     let factor = store.load_mfa(user.id).await.unwrap();
@@ -203,17 +203,17 @@ async fn enroll_does_not_store_plaintext_allows_unconfirmed_restart_and_blocks_c
     );
     // Restarting enrollment while unconfirmed succeeds and replaces the secret.
     let secret_2 = auth
-        .enroll_totp(user.id, "test-key", &[2; 32])
+        .enroll_totp(user.id, mfa::CURRENT_KEY_ID, &[2; 32])
         .await
         .unwrap();
     let decoded_2 = URL_SAFE_NO_PAD.decode(secret_2.expose()).unwrap();
     let code_2 = mfa::totp_code(&decoded_2, u64::try_from(now.unix_timestamp()).unwrap());
-    auth.confirm_totp(user.id, "test-key", &[2; 32], &code_2, now)
+    auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &[2; 32], &code_2, now)
         .await
         .unwrap();
     // Once confirmed, re-enrolling must be refused with Conflict.
     assert!(matches!(
-        auth.enroll_totp(user.id, "test-key", &[2; 32]).await,
+        auth.enroll_totp(user.id, mfa::CURRENT_KEY_ID, &[2; 32]).await,
         Err(AuthError::Conflict)
     ));
 }
@@ -237,10 +237,10 @@ async fn password_change_invalidates_pending_mfa() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key", None, now)
+        .save_mfa(user.id, &ciphertext, mfa::CURRENT_KEY_ID, None, now)
         .await
         .unwrap();
-    auth.confirm_totp(user.id, "test-key", &key, "287082", now)
+    auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, "287082", now)
         .await
         .unwrap();
     let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
@@ -265,8 +265,14 @@ async fn password_change_invalidates_pending_mfa() {
         .await
         .unwrap();
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
-            .await,
+        auth.finish_mfa(
+            pending.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now
+        )
+        .await,
         Err(AuthError::Unauthorized)
     ));
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_session")
@@ -302,11 +308,11 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key", None, t0)
+        .save_mfa(user.id, &ciphertext, mfa::CURRENT_KEY_ID, None, t0)
         .await
         .unwrap();
     // At t=35 (step 1), RFC 6238 sample code for 12345678901234567890 is 287082.
-    auth.confirm_totp(user.id, "test-key", &key, "287082", t0)
+    auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, "287082", t0)
         .await
         .unwrap();
 
@@ -327,14 +333,26 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
     };
     for _ in 0..3 {
         assert!(matches!(
-            auth.finish_mfa(pending.token().expose(), "000000", "test-key", &key, t0)
-                .await,
+            auth.finish_mfa(
+                pending.token().expose(),
+                "000000",
+                mfa::CURRENT_KEY_ID,
+                &key,
+                t0
+            )
+            .await,
             Err(AuthError::Unauthorized)
         ));
     }
     assert!(matches!(
-        auth.finish_mfa(pending.token().expose(), "287082", "test-key", &key, t0)
-            .await,
+        auth.finish_mfa(
+            pending.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            t0
+        )
+        .await,
         Err(AuthError::Unauthorized)
     ));
 
@@ -353,9 +371,15 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
     else {
         panic!("expected pending_1");
     };
-    auth.finish_mfa(pending_1.token().expose(), "287082", "test-key", &key, t0)
-        .await
-        .expect("first use of TOTP step 1 succeeds");
+    auth.finish_mfa(
+        pending_1.token().expose(),
+        "287082",
+        mfa::CURRENT_KEY_ID,
+        &key,
+        t0,
+    )
+    .await
+    .expect("first use of TOTP step 1 succeeds");
 
     let t_same_step = Timestamp::from_unix_timestamp(45).unwrap();
     let attempt_2 = auth
@@ -379,7 +403,7 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
         auth.finish_mfa(
             pending_2.token().expose(),
             "287082",
-            "test-key",
+            mfa::CURRENT_KEY_ID,
             &key,
             t_same_step
         )
@@ -413,7 +437,7 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
     auth.finish_mfa(
         pending_3.token().expose(),
         &next_code,
-        "test-key",
+        mfa::CURRENT_KEY_ID,
         &key,
         t_next_step,
     )
@@ -440,10 +464,10 @@ async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
     store
-        .save_mfa(user.id, &ciphertext, "test-key", None, now)
+        .save_mfa(user.id, &ciphertext, mfa::CURRENT_KEY_ID, None, now)
         .await
         .unwrap();
-    auth.confirm_totp(user.id, "test-key", &key, "287082", now)
+    auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, "287082", now)
         .await
         .unwrap();
 
@@ -482,7 +506,13 @@ async fn six_char_recovery_code_and_email_otp_mfa_challenge_work() {
 
     // Complete MFA via the 6-char recovery code ("999888" != TOTP "287082").
     let session = auth
-        .finish_mfa(pending.token().expose(), "999888", "test-key", &key, now)
+        .finish_mfa(
+            pending.token().expose(),
+            "999888",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now,
+        )
         .await
         .expect("6-char recovery code must succeed");
     auth.resolve_session(session.token().expose(), now)
@@ -532,10 +562,10 @@ async fn social_sign_in_enforces_mfa_challenge() {
     let ciphertext =
         mfa::encrypt_secret(&key, b"12345678901234567890", user_id.as_bytes()).unwrap();
     store
-        .save_mfa(user_id, &ciphertext, "test-key", None, now)
+        .save_mfa(user_id, &ciphertext, mfa::CURRENT_KEY_ID, None, now)
         .await
         .unwrap();
-    auth.confirm_totp(user_id, "test-key", &key, "287082", now)
+    auth.confirm_totp(user_id, mfa::CURRENT_KEY_ID, &key, "287082", now)
         .await
         .unwrap();
 
@@ -565,7 +595,13 @@ async fn social_sign_in_enforces_mfa_challenge() {
     assert_eq!(sessions, 1, "only initial pre-MFA session exists");
 
     let second = auth
-        .finish_mfa(pending.token().expose(), "287082", "test-key", &key, now)
+        .finish_mfa(
+            pending.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now,
+        )
         .await
         .unwrap();
     auth.resolve_session(second.token().expose(), now)
@@ -592,7 +628,7 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
 
     let call = auth.call().actor(user.id).ip("127.0.0.1");
     let secret = call
-        .enroll_totp(user.id, "test-key", &key, now)
+        .enroll_totp(user.id, mfa::CURRENT_KEY_ID, &key, now)
         .await
         .unwrap();
     let raw = base64::Engine::decode(
@@ -601,7 +637,7 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
     )
     .unwrap();
     let code = mfa::totp_code(&raw, 59);
-    call.confirm_totp(user.id, "test-key", &key, &code, now)
+    call.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, &code, now)
         .await
         .unwrap();
 
@@ -659,4 +695,250 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
         .await
         .unwrap_err();
     assert_eq!(err, AuthError::Unauthorized);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn v1_primary_mfa_factor_migrates_and_verifies_while_new_enrollments_use_mfa_v2() {
+    use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
+    use neotales_migration::{Migration, Migrations};
+    use neotales_migration_sqlite::SqliteBackend;
+    use neotales_x_auth_store_sqlite::{SCHEMA, SqliteStore, migrate};
+
+    const V1_MANAGED_OBJECTS: [&str; 28] = [
+        "auth_tenant",
+        "auth_user",
+        "auth_user_email_live",
+        "auth_user_username_live",
+        "auth_password",
+        "auth_session",
+        "auth_one_time",
+        "auth_api_key",
+        "auth_service_account",
+        "auth_passkey",
+        "auth_webauthn_challenge",
+        "auth_mfa",
+        "auth_recovery_code",
+        "auth_permission",
+        "auth_role",
+        "auth_role_permission",
+        "auth_membership",
+        "auth_membership_role",
+        "auth_invitation",
+        "auth_invitation_role",
+        "auth_audit",
+        "auth_audit_no_update",
+        "auth_audit_no_delete",
+        "auth_group",
+        "auth_group_member",
+        "auth_social_state",
+        "auth_social_identity",
+        "auth_social_identity_user",
+    ];
+
+    // AES-256-GCM(key=[2; 32], nonce=[1; 12], aad=[0x11; 16], plaintext=b"12345678901234567890")
+    const LEGACY_RAW_CIPHERTEXT: [u8; 48] = [
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 151, 226, 76, 125, 50, 2, 219, 179, 31, 31, 60, 209, 26,
+        229, 120, 96, 76, 173, 157, 27, 175, 228, 52, 194, 120, 124, 52, 10, 217, 217, 237, 57,
+        239, 188, 93, 96,
+    ];
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+
+    let provider = SqlitePoolProvider::connect(SqliteConfig::new(path))
+        .await
+        .unwrap();
+    let v1_migrations = Migrations::new(vec![
+        Migration::new(1, "auth_schema", SCHEMA, None).unwrap(),
+    ])
+    .unwrap();
+    let backend = SqliteBackend::new("auth_schema_history", 5_000).unwrap();
+    backend
+        .up_with_pool(
+            &provider,
+            "auth",
+            &v1_migrations,
+            "neotales-auth/sqlite/v1",
+            &V1_MANAGED_OBJECTS,
+        )
+        .await
+        .unwrap();
+    drop(provider);
+
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let tenant = Id::now_v7();
+    let legacy_user = Id::from_bytes([0x11; 16]);
+    let unknown_user = Id::now_v7();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let now_str = "1970-01-01T00:00:59.000000000Z";
+    let pw_hash = hash_password(b"a sufficient password").unwrap();
+
+    sqlx::query("INSERT INTO auth_tenant(id,name,status,created_at,updated_at) VALUES(?,?,'active',?,?)")
+        .bind(tenant.as_bytes().as_slice())
+        .bind("v1-mfa")
+        .bind(now_str)
+        .bind(now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for (uid, email) in [
+        (legacy_user, "legacy-mfa@example.test"),
+        (unknown_user, "unknown-key-mfa@example.test"),
+    ] {
+        sqlx::query("INSERT INTO auth_user(id,tenant_id,email,status,created_at,updated_at) VALUES(?,?,?,'active',?,?)")
+            .bind(uid.as_bytes().as_slice())
+            .bind(tenant.as_bytes().as_slice())
+            .bind(email)
+            .bind(now_str)
+            .bind(now_str)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO auth_password(user_id,password_hash,algorithm,parameters,password_changed_at) VALUES(?,?,'argon2id','m=19456,t=2,p=1',?)")
+            .bind(uid.as_bytes().as_slice())
+            .bind(&pw_hash)
+            .bind(now_str)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    sqlx::query("INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at) VALUES(?,?,?,?)")
+        .bind(legacy_user.as_bytes().as_slice())
+        .bind(LEGACY_RAW_CIPHERTEXT.as_slice())
+        .bind(mfa::LEGACY_KEY_ID)
+        .bind(now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO auth_mfa(user_id,totp_secret_crypt,key_id,enabled_at) VALUES(?,?,?,?)")
+        .bind(unknown_user.as_bytes().as_slice())
+        .bind(LEGACY_RAW_CIPHERTEXT.as_slice())
+        .bind("unknown-v0")
+        .bind(now_str)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Upgrade v1 -> v2.
+    let provider = SqlitePoolProvider::connect(SqliteConfig::new(path))
+        .await
+        .unwrap();
+    migrate(&provider).await.unwrap();
+    let store = SqliteStore::new(provider);
+    let auth = Auth::new(&store, [1; 32], Policy::default());
+    let key = [2; 32];
+
+    // 1. Migrated legacy "primary" factor still verifies TOTP via CURRENT_KEY_ID ("mfa-v2") or LEGACY_KEY_ID.
+    let attempt = auth
+        .begin_sign_in(tenant, "legacy-mfa@example.test", now)
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending) = auth
+        .finish_sign_in(
+            attempt,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending MFA");
+    };
+    let session = auth
+        .finish_mfa(
+            pending.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now,
+        )
+        .await
+        .expect("legacy primary factor must still decrypt and verify after v2 upgrade");
+    auth.resolve_session(session.token().expose(), now)
+        .await
+        .unwrap();
+
+    // 2. Migrated legacy "primary" recovery-code path also remains usable.
+    let recovery = auth.issue_recovery_code(legacy_user).await.unwrap();
+    let attempt_rec = auth
+        .begin_sign_in(tenant, "legacy-mfa@example.test", now)
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending_rec) = auth
+        .finish_sign_in(
+            attempt_rec,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending MFA");
+    };
+    auth.finish_mfa(
+        pending_rec.token().expose(),
+        recovery.expose(),
+        mfa::CURRENT_KEY_ID,
+        &key,
+        now,
+    )
+    .await
+    .expect("legacy primary recovery code path must succeed");
+
+    // 3. Unknown key_id fails closed.
+    let attempt_unk = auth
+        .begin_sign_in(tenant, "unknown-key-mfa@example.test", now)
+        .await
+        .unwrap();
+    let SignInResult::Pending(pending_unk) = auth
+        .finish_sign_in(
+            attempt_unk,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending MFA");
+    };
+    assert_eq!(
+        auth.finish_mfa(
+            pending_unk.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            now,
+        )
+        .await
+        .unwrap_err(),
+        AuthError::Unauthorized
+    );
+
+    // 4. New enrollments must use "mfa-v2" and reject non-v2 key_ids.
+    let new_user = auth
+        .sign_up(tenant, "new-v2-mfa@example.test", &pw_hash, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        auth.enroll_totp(new_user.id, mfa::LEGACY_KEY_ID, &key)
+            .await
+            .unwrap_err(),
+        AuthError::Invalid
+    );
+    auth.enroll_totp(new_user.id, mfa::CURRENT_KEY_ID, &key)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load_mfa(new_user.id).await.unwrap().key_id,
+        mfa::CURRENT_KEY_ID
+    );
 }

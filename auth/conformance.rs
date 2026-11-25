@@ -118,7 +118,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
     let secret = b"12345678901234567890";
     let ciphertext = totp::encrypt_secret(&key, secret, user.id.as_bytes()).expect("enrollment");
     store
-        .save_mfa(user.id, &ciphertext, "conformance-key", None, now)
+        .save_mfa(user.id, &ciphertext, totp::CURRENT_KEY_ID, None, now)
         .await
         .expect("factor");
     let factor = store.load_mfa(user.id).await.expect("factor");
@@ -131,11 +131,11 @@ async fn second_factor<S: AuthStore>(store: &S) {
         "the stored factor is ciphertext"
     );
     assert!(matches!(
-        auth.confirm_totp(user.id, "conformance-key", &key, "000000", now)
+        auth.confirm_totp(user.id, totp::CURRENT_KEY_ID, &key, "000000", now)
             .await,
         Err(AuthError::Unauthorized)
     ));
-    auth.confirm_totp(user.id, "conformance-key", &key, "287082", now)
+    auth.confirm_totp(user.id, totp::CURRENT_KEY_ID, &key, "287082", now)
         .await
         .expect("confirmed factor");
     assert_eq!(
@@ -148,7 +148,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
         auth.finish_mfa(
             pending.token().expose(),
             "000000",
-            "conformance-key",
+            totp::CURRENT_KEY_ID,
             &key,
             now
         )
@@ -159,7 +159,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
         .finish_mfa(
             pending.token().expose(),
             "287082",
-            "conformance-key",
+            totp::CURRENT_KEY_ID,
             &key,
             now,
         )
@@ -172,7 +172,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
         auth.finish_mfa(
             pending.token().expose(),
             "287082",
-            "conformance-key",
+            totp::CURRENT_KEY_ID,
             &key,
             now
         )
@@ -188,7 +188,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
     auth.finish_mfa(
         pending.token().expose(),
         recovery.expose(),
-        "conformance-key",
+        totp::CURRENT_KEY_ID,
         &key,
         now,
     )
@@ -199,7 +199,7 @@ async fn second_factor<S: AuthStore>(store: &S) {
         auth.finish_mfa(
             pending.token().expose(),
             recovery.expose(),
-            "conformance-key",
+            totp::CURRENT_KEY_ID,
             &key,
             now
         )
@@ -229,7 +229,7 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
         .expect("account");
     let key = [9u8; 32];
     let secret = auth
-        .enroll_totp(user.id, "enrolled-key", &key)
+        .enroll_totp(user.id, totp::CURRENT_KEY_ID, &key)
         .await
         .expect("enrollment");
     assert_ne!(secret.expose(), "");
@@ -241,7 +241,7 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
         .expect("unpadded URL-safe base64 enrollment secret");
     let factor = store.load_mfa(user.id).await.expect("factor");
     assert!(factor.enabled_at.is_none(), "enrollment starts unconfirmed");
-    assert_eq!(factor.key_id, "enrolled-key");
+    assert_eq!(factor.key_id, totp::CURRENT_KEY_ID);
     let stored = totp::decrypt_secret(&key, &factor.secret_crypt, user.id.as_bytes())
         .expect("stored plaintext");
     assert_eq!(
@@ -254,11 +254,11 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
     let (first, rest) = code.split_at(1);
     let wrong = format!("{}{rest}", if first == "0" { "1" } else { "0" });
     assert!(matches!(
-        auth.confirm_totp(user.id, "enrolled-key", &key, &wrong, now)
+        auth.confirm_totp(user.id, totp::CURRENT_KEY_ID, &key, &wrong, now)
             .await,
         Err(AuthError::Unauthorized)
     ));
-    auth.confirm_totp(user.id, "enrolled-key", &key, &code, now)
+    auth.confirm_totp(user.id, totp::CURRENT_KEY_ID, &key, &code, now)
         .await
         .expect("confirmed factor");
     assert_eq!(
@@ -268,16 +268,28 @@ async fn enrolled_second_factor<S: AuthStore>(store: &S) {
 
     let pending = pending_login(&auth, tenant, &user.email, now).await;
     let session = auth
-        .finish_mfa(pending.token().expose(), &code, "enrolled-key", &key, now)
+        .finish_mfa(
+            pending.token().expose(),
+            &code,
+            totp::CURRENT_KEY_ID,
+            &key,
+            now,
+        )
         .await
         .expect("second factor");
     auth.resolve_session(session.token().expose(), now)
         .await
         .expect("MFA session");
     assert!(
-        auth.finish_mfa(pending.token().expose(), &code, "enrolled-key", &key, now)
-            .await
-            .is_err(),
+        auth.finish_mfa(
+            pending.token().expose(),
+            &code,
+            totp::CURRENT_KEY_ID,
+            &key,
+            now
+        )
+        .await
+        .is_err(),
         "a consumed challenge cannot be replayed"
     );
 }
