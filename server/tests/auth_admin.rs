@@ -1519,7 +1519,10 @@ async fn bootstrap_refuses_suspended_single_user_and_deleted_or_suspended_admin_
             .expect("user");
         store
             .provider()
-            .execute_async("UPDATE auth_user SET status='suspended'", QueryOptions::new())
+            .execute_async(
+                "UPDATE auth_user SET status='suspended'",
+                QueryOptions::new(),
+            )
             .await
             .expect("suspend user");
     }

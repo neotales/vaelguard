@@ -29,9 +29,7 @@ fuzz_target!(|data: &[u8]| {
             .body(Body::empty())
             .expect("a request with a valid x-api-key header");
         if let Some(key) = neotales_x_auth_axum::presented_key(&api_key_request) {
-            let raw = value
-                .to_str()
-                .expect("presented_key requires valid utf-8");
+            let raw = value.to_str().expect("presented_key requires valid utf-8");
             assert!(!key.is_empty());
             assert!(
                 !key.bytes()

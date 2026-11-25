@@ -352,21 +352,21 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
         *key.as_bytes(),
         settings.cookie_secure,
     )
-            .auditing(true)
-            .roles(true)
-            .allowed_origins(settings.allowed_origins.iter().map(String::as_str))
-            .sign_up(create_user::<SqliteStore>)
-            .sign_out(sign_out::<SqliteStore>)
-            .role(create_role::<SqliteStore>)
-            .permission(create_permission::<SqliteStore>)
-            .group(create_group::<SqliteStore>)
-            .memberships(create_membership::<SqliteStore>)
-            .accept_invitation(accept_invitation::<SqliteStore>)
-            .email_verify(email_verify::<SqliteStore>)
-            .password_reset(password_reset::<SqliteStore>)
-            .route("/users", get(list_users))
-            .route("/groups", get(list_groups))
-            .route("/permissions", get(list_permissions));
+    .auditing(true)
+    .roles(true)
+    .allowed_origins(settings.allowed_origins.iter().map(String::as_str))
+    .sign_up(create_user::<SqliteStore>)
+    .sign_out(sign_out::<SqliteStore>)
+    .role(create_role::<SqliteStore>)
+    .permission(create_permission::<SqliteStore>)
+    .group(create_group::<SqliteStore>)
+    .memberships(create_membership::<SqliteStore>)
+    .accept_invitation(accept_invitation::<SqliteStore>)
+    .email_verify(email_verify::<SqliteStore>)
+    .password_reset(password_reset::<SqliteStore>)
+    .route("/users", get(list_users))
+    .route("/groups", get(list_groups))
+    .route("/permissions", get(list_permissions));
 
     if settings.cookie_secure {
         auth_builder = auth_builder
