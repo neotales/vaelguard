@@ -3902,10 +3902,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelsguard-client"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "time",
+ "tokio",
+ "url",
+ "uuid",
+ "vaelsguard-core",
+ "vaelsguard-seal",
+ "vaelsguard-server",
+ "vaelsguard-store-sqlite",
+ "zeroize",
+]
+
+[[package]]
 name = "vaelsguard-core"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "ed25519-dalek",
  "pem-rfc7468",
  "serde",
@@ -3942,7 +3967,10 @@ dependencies = [
 name = "vaelsguard-server"
 version = "0.0.0-alpha.0"
 dependencies = [
+ "argon2",
  "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
  "getrandom 0.3.4",
  "http-body-util",
  "include_dir",
@@ -3953,9 +3981,15 @@ dependencies = [
  "neotales-x-auth-store-sqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
+ "time",
  "tokio",
  "tower",
+ "uuid",
+ "vaelsguard-core",
+ "vaelsguard-seal",
+ "vaelsguard-store-sqlite",
  "zeroize",
 ]
 

@@ -28,14 +28,14 @@ use crate::params::{
     read_bool, read_id, read_opt_ts, read_u32, read_u64, text, ts_p, u64_p,
 };
 use crate::rows::{
-    row_to_audit, row_to_cert_meta, row_to_change_log, row_to_folder, row_to_item,
+    row_to_audit, row_to_cert_meta, row_to_change_log, row_to_folder, row_to_grant, row_to_item,
     row_to_item_link, row_to_item_version, row_to_item_version_meta, row_to_key_meta,
     row_to_key_slot, row_to_local_unlock_slot, row_to_policy, row_to_sync_cursor,
     row_to_sync_remote, row_to_vault,
 };
 use crate::tx_helpers::{
-    bump_sync_seq, count_rows, eval_grants_in_tx, insert_audit_in_tx, insert_change_log,
-    verify_folder_lineage,
+    bump_sync_seq, count_rows, eval_grants_in_tx, eval_grants_with_denies_in_tx,
+    insert_audit_in_tx, insert_change_log, verify_folder_lineage,
 };
 
 #[cfg(feature = "sqlx-compat")]
@@ -301,6 +301,54 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         rows.iter().map(row_to_vault).collect()
+    }
+
+    async fn trash_vault(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let now_p = ts_p(now)?;
+        let params = [
+            now_p.clone(),
+            now_p,
+            id(tenant_id),
+            id(vault_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault SET deleted_at = ?, updated_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            let exists = count_rows(
+                &mut *tx,
+                "SELECT count(*) AS cnt FROM vault WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                &[id(tenant_id), id(vault_id)],
+            )
+            .await?;
+            return Err(if exists == 0 {
+                StoreError::NotFound
+            } else {
+                StoreError::Conflict
+            });
+        }
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)
     }
 
     async fn rotate_vault_dek(&self, req: RotateVaultDekRequest) -> Result<u64, StoreError> {
@@ -1153,6 +1201,26 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         rows.iter().map(row_to_item_link).collect()
     }
 
+    async fn list_vault_links(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<VaultItemLink>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT * FROM vault_item_link WHERE tenant_id = ? AND vault_id = ? \
+                 ORDER BY created_at ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_item_link).collect()
+    }
+
     async fn upsert_key_slot(
         &self,
         slot: &VaultKeySlot,
@@ -1432,6 +1500,26 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         Ok(sync_seq)
     }
 
+    async fn list_grants(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<VaultGrant>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT * FROM vault_grant WHERE tenant_id = ? AND vault_id = ? AND revoked_at IS NULL \
+                 ORDER BY created_at ASC, id ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_grant).collect()
+    }
+
     async fn evaluate_permissions(
         &self,
         req: &EvalGrantRequest,
@@ -1442,6 +1530,20 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         let result = eval_grants_in_tx(&mut *tx, req).await?;
+        tx.rollback_async().await.map_err(map_db_error)?;
+        Ok(result)
+    }
+
+    async fn evaluate_effective_grants(
+        &self,
+        req: &EvalGrantRequest,
+    ) -> Result<(Vec<VaultCapability>, Vec<VaultCapability>), StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(map_db_error)?;
+        let result = eval_grants_with_denies_in_tx(&mut *tx, req).await?;
         tx.rollback_async().await.map_err(map_db_error)?;
         Ok(result)
     }

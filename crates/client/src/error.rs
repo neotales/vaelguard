@@ -1,0 +1,99 @@
+//! Unified SDK errors for remote, local, and sync operations.
+
+use std::fmt;
+
+use vaelsguard_core::{CodecError, StoreError, UriError};
+use vaelsguard_seal::SealError;
+use vaelsguard_store_sqlite::OpenError;
+
+/// Sanitized client SDK error; never echoes secrets, keys, or passphrases.
+#[derive(Debug)]
+pub enum ClientError {
+    /// Invalid caller-supplied URL, URI, path, or input parameters.
+    InvalidInput(&'static str),
+    /// Local vault is currently locked (`local_mk` wiped).
+    Locked,
+    /// Authentication failed (`401` / wrong unlock factors).
+    AuthFailed,
+    /// Operation denied (`403 Forbidden`).
+    Forbidden,
+    /// Resource not found (`404`).
+    NotFound,
+    /// Resource conflict (`409` or duplicate/optimistic concurrency mismatch).
+    Conflict,
+    /// Key item is revoked (`410 Gone`).
+    KeyRevoked,
+    /// Server is currently sealed (`503 Service Unavailable`).
+    VaultSealed,
+    /// Server returned an unexpected HTTP status code.
+    HttpStatus(u16),
+    /// Network or HTTP transport failure.
+    Transport,
+    /// Response JSON decoding failure.
+    Decode,
+    /// Binary payload codec error.
+    Codec(CodecError),
+    /// Envelope or KDF seal/open error.
+    Seal(SealError),
+    /// Local SQLite store error.
+    Store(StoreError),
+    /// Local SQLite open/migration error.
+    Open(OpenError),
+    /// `vg://` URI or path validation error.
+    Uri(UriError),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::Locked => f.write_str("local vault is locked"),
+            Self::AuthFailed => f.write_str("authentication failed"),
+            Self::Forbidden => f.write_str("operation forbidden"),
+            Self::NotFound => f.write_str("resource not found"),
+            Self::Conflict => f.write_str("state conflict"),
+            Self::KeyRevoked => f.write_str("key has been revoked"),
+            Self::VaultSealed => f.write_str("remote vault is sealed"),
+            Self::HttpStatus(code) => write!(f, "unexpected HTTP status {code}"),
+            Self::Transport => f.write_str("HTTP transport error"),
+            Self::Decode => f.write_str("response decoding error"),
+            Self::Codec(e) => write!(f, "codec error: {e}"),
+            Self::Seal(e) => write!(f, "seal error: {e}"),
+            Self::Store(e) => write!(f, "store error: {e}"),
+            Self::Open(e) => write!(f, "database open error: {e}"),
+            Self::Uri(e) => write!(f, "URI error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl From<CodecError> for ClientError {
+    fn from(err: CodecError) -> Self {
+        Self::Codec(err)
+    }
+}
+
+impl From<SealError> for ClientError {
+    fn from(err: SealError) -> Self {
+        Self::Seal(err)
+    }
+}
+
+impl From<StoreError> for ClientError {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+impl From<OpenError> for ClientError {
+    fn from(err: OpenError) -> Self {
+        Self::Open(err)
+    }
+}
+
+impl From<UriError> for ClientError {
+    fn from(err: UriError) -> Self {
+        Self::Uri(err)
+    }
+}

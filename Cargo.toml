@@ -3,6 +3,7 @@ members = [
     "crates/core",
     "crates/seal",
     "crates/store-sqlite",
+    "crates/client",
     "server",
     "auth/core",
     "auth/auth",

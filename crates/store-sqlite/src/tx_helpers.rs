@@ -238,6 +238,15 @@ pub async fn eval_grants_in_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     req: &EvalGrantRequest,
 ) -> Result<Vec<VaultCapability>, StoreError> {
+    let (allowed, _denied) = eval_grants_with_denies_in_tx(tx, req).await?;
+    Ok(allowed)
+}
+
+/// Evaluate effective permissions AND return explicitly denied capabilities (`(allowed_minus_denied, denied)`).
+pub async fn eval_grants_with_denies_in_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: &EvalGrantRequest,
+) -> Result<(Vec<VaultCapability>, Vec<VaultCapability>), StoreError> {
     let vault_lookup = [id(req.tenant_id), id(req.vault_id)];
     let vault_row = tx
         .fetch_first_async(
@@ -334,7 +343,10 @@ pub async fn eval_grants_in_tx(
         }
     }
 
-    Ok(allowed.difference(&denied).copied().collect())
+    Ok((
+        allowed.difference(&denied).copied().collect(),
+        denied.into_iter().collect(),
+    ))
 }
 
 /// Helper to bind an `i64` count from a scalar query.

@@ -9,6 +9,7 @@
 5. `vg_uri_and_path` — `VaultSlug`, `VaultPath` (including `.`/`..` traversal rejection), and `VgUri` parsing and key/certificate fragment refusal.
 6. `local_unlock_slot_codec` — `FactorManifest::decode` and pre-KDF `unlock_local_mk` rejection.
 7. `grant_permissions_and_manifest` — `parse_canonical_permissions`, `parse_field_manifest`, RFC3339 microsecond timestamp parsing, and `validate_sqlite_open_path` (including arbitrary non-UTF-8 `OsStr` bytes on Unix).
+8. `api_filter_and_bounds` — `vaelsguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_optional_item_id_query`).
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

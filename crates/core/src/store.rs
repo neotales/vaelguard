@@ -221,6 +221,19 @@ pub trait VaultStore: Send + Sync {
     /// List live vaults in a tenant.
     async fn list_vaults(&self, tenant_id: Id) -> Result<Vec<Vault>, StoreError>;
 
+    /// Soft-delete a vault (optimistic `row_version`).
+    async fn trash_vault(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError> {
+        let _ = (tenant_id, vault_id, expected_row_version, now, audit);
+        Err(StoreError::Unsupported)
+    }
+
     /// Rotate a vault's active DEK and mark previous `vault_dek` slots `rotated`.
     async fn rotate_vault_dek(&self, req: RotateVaultDekRequest) -> Result<u64, StoreError>;
 
@@ -428,6 +441,16 @@ pub trait VaultStore: Send + Sync {
         item_id: Id,
     ) -> Result<Vec<VaultItemLink>, StoreError>;
 
+    /// List all links in a vault.
+    async fn list_vault_links(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<VaultItemLink>, StoreError> {
+        let _ = (tenant_id, vault_id);
+        Err(StoreError::Unsupported)
+    }
+
     /// Insert or update a `vault_key_slot` row; returns `sync_seq`.
     async fn upsert_key_slot(
         &self,
@@ -470,12 +493,31 @@ pub trait VaultStore: Send + Sync {
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError>;
 
+    /// List ACL grant rows for a vault.
+    async fn list_grants(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<VaultGrant>, StoreError> {
+        let _ = (tenant_id, vault_id);
+        Err(StoreError::Unsupported)
+    }
+
     /// Evaluate effective capabilities across `vault -> folder ancestors (including trashed) -> item`,
     /// failing closed on malformed JSON and enforcing `deny > allow`.
     async fn evaluate_permissions(
         &self,
         req: &EvalGrantRequest,
     ) -> Result<Vec<VaultCapability>, StoreError>;
+
+    /// Evaluate effective capabilities and explicit denied capabilities (`(allowed_minus_denied, denied)`).
+    async fn evaluate_effective_grants(
+        &self,
+        req: &EvalGrantRequest,
+    ) -> Result<(Vec<VaultCapability>, Vec<VaultCapability>), StoreError> {
+        let allowed = self.evaluate_permissions(req).await?;
+        Ok((allowed, Vec::new()))
+    }
 
     /// Append a tamper-evident hash-chained row to `vault_audit`.
     async fn append_audit(&self, audit: VaultAuditInput) -> Result<VaultAudit, StoreError>;

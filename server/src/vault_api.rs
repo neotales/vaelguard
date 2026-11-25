@@ -1,0 +1,3972 @@
+//! `/api/v1/**` Vault, Identity, API Key, Role, Seal/Unseal, Sync, and Audit HTTP handlers.
+
+#![allow(clippy::result_large_err)]
+
+use std::collections::{BTreeSet, HashMap};
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, State};
+use axum::http::StatusCode;
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use neotales_dbapi::{DbType, Parameter, Pool as _, QueryOptions, SqlitePool as _, Value};
+use neotales_x_auth::{ApiKeys, Auth, Policy, token_digest};
+use neotales_x_auth_core::{AuthError, AuthStore as _};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use time::Duration;
+use vaelsguard_core::api::{
+    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
+    ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto, CreateFolderRequestDto,
+    CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto, CreateVaultRequestDto,
+    FolderDto, GrantDto, ItemDetailDto, ItemLinkDto, ItemPayloadDto, ItemSummaryDto,
+    ItemVersionMetaDto, KeyMetaDto, ListApiKeysResponseDto, ListAuditResponseDto,
+    ListChangesResponseDto, ListFoldersResponseDto, ListGrantsResponseDto,
+    ListItemVersionsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
+    ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto, MeResponseDto, MemberDto,
+    RevealItemRequestDto, RevealItemResponseDto, RoleDto, RowVersionRequestDto, SyncSeqResponseDto,
+    UnsealRequestDto, UpdateItemRequestDto, VaultDto, WireSecretText,
+};
+use vaelsguard_core::{
+    ActorKind, AuditOutcome, CreateItemRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody,
+    Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, Payload,
+    PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBody, SecretText, SlotLayer,
+    StoreError, Timestamp, Vault, VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta,
+    VaultFolder, VaultGrant, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
+    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSlug,
+    VaultStore, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
+};
+use vaelsguard_seal::{
+    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+};
+use zeroize::Zeroizing;
+
+use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
+use crate::vault_query::{
+    parse_audit_query, parse_changes_query, parse_items_query, parse_optional_item_id_query,
+    parse_purge_query,
+};
+use crate::vault_state::{DEFAULT_KEK_ID, UnsealError, VaultServerState, decode_key_hex};
+
+/// Maximum JSON request body size across `/api/v1/**` (`256 KiB`).
+const MAX_API_BODY_BYTES: usize = 256 * 1024;
+
+/// Build the `/api/v1` router protected by dual-channel auth, body limit, and `no-store`.
+pub fn vault_api_router(state: VaultServerState) -> Router {
+    let authed = Router::new()
+        // Identity, API keys, roles, members
+        .route("/me", get(get_me))
+        .route("/api-keys", get(list_api_keys).post(create_api_key))
+        .route("/api-keys/{id}", delete(delete_api_key))
+        .route("/roles", get(list_roles))
+        .route("/members", get(list_members))
+        .route("/members/{user_id}/roles", post(assign_member_role))
+        .route("/members/{user_id}/roles/{role}", delete(remove_member_role))
+        // Seal / unseal
+        .route("/vault/status", get(get_vault_status))
+        .route("/vault/unseal", post(post_vault_unseal))
+        .route("/vault/seal", post(post_vault_seal))
+        // Vaults, folders, items, links, grants, changes, audit
+        .route("/vaults", get(list_vaults).post(create_vault))
+        .route("/vaults/{vault_id}", delete(delete_vault))
+        .route(
+            "/vaults/{vault_id}/folders",
+            get(list_folders).post(create_folder),
+        )
+        .route(
+            "/vaults/{vault_id}/folders/{folder_id}",
+            delete(delete_folder),
+        )
+        .route("/vaults/{vault_id}/items", get(list_items).post(create_item))
+        .route(
+            "/vaults/{vault_id}/items/{item_id}",
+            get(get_item).put(update_item).delete(delete_item),
+        )
+        .route("/vaults/{vault_id}/items/{item_id}/reveal", post(reveal_item))
+        .route(
+            "/vaults/{vault_id}/items/{item_id}/versions",
+            get(list_item_versions),
+        )
+        .route(
+            "/vaults/{vault_id}/items/{item_id}/restore",
+            post(restore_item),
+        )
+        .route("/vaults/{vault_id}/items/{item_id}/revoke", post(revoke_key_item))
+        .route("/vaults/{vault_id}/links", get(list_links).post(create_link))
+        .route("/vaults/{vault_id}/links/{link_id}", delete(delete_link))
+        .route(
+            "/vaults/{vault_id}/grants",
+            get(list_grants).post(create_grant),
+        )
+        .route("/vaults/{vault_id}/grants/{grant_id}", delete(delete_grant))
+        .route("/vaults/{vault_id}/changes", get(list_changes))
+        .route("/audit", get(list_audit))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            vault_auth_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .with_state(state);
+
+    Router::new().nest("/api/v1", authed)
+}
+
+// ---------------------------------------------------------------------------
+// Error / Parsing / AuthZ Helpers
+// ---------------------------------------------------------------------------
+
+fn fail(status: StatusCode, code: &'static str) -> Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+fn map_store_error(err: StoreError) -> Response {
+    match err {
+        StoreError::NotFound => fail(StatusCode::NOT_FOUND, "not_found"),
+        StoreError::Conflict => fail(StatusCode::CONFLICT, "conflict"),
+        StoreError::Invalid => fail(StatusCode::BAD_REQUEST, "invalid_input"),
+        StoreError::PolicyViolation => fail(StatusCode::BAD_REQUEST, "policy_violation"),
+        StoreError::RekeyRequired => fail(StatusCode::CONFLICT, "rekey_required"),
+        StoreError::Refused => fail(StatusCode::FORBIDDEN, "refused"),
+        StoreError::Revoked => fail(StatusCode::GONE, "key_revoked"),
+        StoreError::Denied => fail(StatusCode::FORBIDDEN, "forbidden"),
+        StoreError::Corrupt
+        | StoreError::CorruptAcl
+        | StoreError::CorruptSchema
+        | StoreError::StoreModeMismatch
+        | StoreError::UnsupportedSchemaVersion { .. }
+        | StoreError::Store
+        | StoreError::Unsupported => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+fn map_auth_error(err: AuthError) -> Response {
+    match err {
+        AuthError::Unauthorized => fail(StatusCode::UNAUTHORIZED, "unauthorized"),
+        AuthError::NotFound => fail(StatusCode::NOT_FOUND, "not_found"),
+        AuthError::Invalid => fail(StatusCode::BAD_REQUEST, "invalid_input"),
+        AuthError::Conflict => fail(StatusCode::CONFLICT, "conflict"),
+        AuthError::Store => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        AuthError::Unsupported => fail(StatusCode::NOT_IMPLEMENTED, "unsupported"),
+    }
+}
+
+fn parse_json_bytes<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Response> {
+    serde_json::from_slice(bytes).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_json"))
+}
+
+fn parse_optional_row_version(bytes: &[u8]) -> Result<Option<u64>, Response> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let body: RowVersionRequestDto = parse_json_bytes(bytes)?;
+    Ok(Some(body.expected_row_version))
+}
+
+fn now_micros() -> Result<Timestamp, Response> {
+    floor_micros(Timestamp::now_utc())
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+}
+
+fn fmt_ts(ts: Timestamp) -> Result<String, Response> {
+    format_rfc3339_micros(ts).map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+}
+
+fn is_vault_owner(vault: &Vault, caller: &CallerContext) -> bool {
+    match vault.owner_kind {
+        VaultOwnerKind::User => {
+            caller.principal_kind == ActorKind::User && vault.owner_id == caller.user_id
+        }
+        VaultOwnerKind::ServiceAccount => {
+            caller.principal_kind == ActorKind::ServiceAccount && vault.owner_id == caller.user_id
+        }
+        VaultOwnerKind::Tenant => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_audit_input(
+    caller: &CallerContext,
+    vault_id: Option<Id>,
+    action: &str,
+    subject_kind: Option<&str>,
+    subject_id: Option<Id>,
+    outcome: AuditOutcome,
+    detail_code: Option<&str>,
+    now: Timestamp,
+) -> VaultAuditInput {
+    VaultAuditInput {
+        id: Id::now_v7(),
+        tenant_id: Some(caller.tenant_id),
+        vault_id,
+        actor_kind: caller.principal_kind,
+        actor_id: Some(caller.user_id),
+        token_id: caller.token_id,
+        action: action.to_owned(),
+        subject_kind: subject_kind.map(str::to_owned),
+        subject_id,
+        outcome,
+        ip: None,
+        user_agent: None,
+        detail_code: detail_code.map(str::to_owned),
+        created_at: now,
+    }
+}
+
+async fn record_denied_audit(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault_id: Option<Id>,
+    action: &str,
+    subject_kind: Option<&str>,
+    subject_id: Option<Id>,
+    detail: &str,
+) {
+    if let Ok(now) = now_micros() {
+        let _ = state
+            .vault_store
+            .append_audit(make_audit_input(
+                caller,
+                vault_id,
+                action,
+                subject_kind,
+                subject_id,
+                AuditOutcome::Denied,
+                Some(detail),
+                now,
+            ))
+            .await;
+    }
+}
+
+async fn authorize_vault(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault: &Vault,
+    folder_id: Option<Id>,
+    item_id: Option<Id>,
+    required: VaultCapability,
+    action: &str,
+) -> Result<(), Response> {
+    let now = now_micros()?;
+    let (allowed, explicit_denied) = state
+        .vault_store
+        .evaluate_effective_grants(&EvalGrantRequest {
+            tenant_id: caller.tenant_id,
+            vault_id: vault.id,
+            folder_id,
+            item_id,
+            principal_kind: caller.principal_kind,
+            principal_id: caller.user_id,
+            group_ids: caller.group_ids.clone(),
+            now,
+        })
+        .await
+        .map_err(map_store_error)?;
+
+    if explicit_denied.contains(&required) {
+        record_denied_audit(
+            state,
+            caller,
+            Some(vault.id),
+            action,
+            item_id.map(|_| "item").or(Some("vault")),
+            item_id.or(Some(vault.id)),
+            "explicit_deny",
+        )
+        .await;
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+
+    if caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required) {
+        return Ok(());
+    }
+
+    record_denied_audit(
+        state,
+        caller,
+        Some(vault.id),
+        action,
+        item_id.map(|_| "item").or(Some("vault")),
+        item_id.or(Some(vault.id)),
+        "missing_capability",
+    )
+    .await;
+    Err(fail(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+fn id_param(id: Id) -> Parameter {
+    Parameter::new(DbType::Bytes, Value::Bytes(id.as_bytes().to_vec())).expect("uuid param")
+}
+
+fn text_param(s: &str) -> Parameter {
+    Parameter::new(DbType::Text, Value::Text(s.to_owned())).expect("text param")
+}
+
+fn read_id_col(row: &neotales_dbapi::Row, col: &str) -> Result<Id, Response> {
+    let bytes: Vec<u8> = row
+        .read(col)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    Id::from_slice(&bytes).map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+}
+
+fn read_opt_id_col(row: &neotales_dbapi::Row, col: &str) -> Result<Option<Id>, Response> {
+    let bytes: Option<Vec<u8>> = row
+        .read(col)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    bytes
+        .map(|b| {
+            Id::from_slice(&b)
+                .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+        })
+        .transpose()
+}
+
+// ---------------------------------------------------------------------------
+// Identity, API Keys, Roles, Members Endpoints
+// ---------------------------------------------------------------------------
+
+async fn get_me(Extension(caller): Extension<CallerContext>) -> impl IntoResponse {
+    Json(MeResponseDto {
+        tenant_id: caller.tenant_id,
+        user_id: caller.user_id,
+        principal_kind: caller.principal_kind,
+        roles: caller.roles,
+        group_ids: caller.group_ids,
+        token_id: caller.token_id,
+        is_admin: caller.is_admin,
+        channel: caller.channel,
+    })
+}
+
+async fn list_api_keys(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    let rows = if caller.is_admin {
+        state
+            .auth_store
+            .provider()
+            .fetch_all_async(
+                "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
+                 FROM auth_api_key WHERE tenant_id = ? ORDER BY created_at DESC, id DESC",
+                QueryOptions::new().bind(id_param(caller.tenant_id)),
+            )
+            .await
+    } else {
+        state
+            .auth_store
+            .provider()
+            .fetch_all_async(
+                "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
+                 FROM auth_api_key WHERE tenant_id = ? AND user_id = ? ORDER BY created_at DESC, id DESC",
+                QueryOptions::new()
+                    .bind(id_param(caller.tenant_id))
+                    .bind(id_param(caller.user_id)),
+            )
+            .await
+    };
+
+    let Ok(rows) = rows else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let mut api_keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        match row_to_api_key_meta(&row) {
+            Ok(meta) => api_keys.push(meta),
+            Err(resp) => return resp,
+        }
+    }
+    Json(ListApiKeysResponseDto { api_keys }).into_response()
+}
+
+fn row_to_api_key_meta(row: &neotales_dbapi::Row) -> Result<ApiKeyMetaDto, Response> {
+    let scopes_json: String = row
+        .read("scopes")
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let scopes: Vec<String> = serde_json::from_str(&scopes_json)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    Ok(ApiKeyMetaDto {
+        id: read_id_col(row, "id")?,
+        tenant_id: read_id_col(row, "tenant_id")?,
+        user_id: read_opt_id_col(row, "user_id")?,
+        service_account_id: read_opt_id_col(row, "service_account_id")?,
+        name: row
+            .read("name")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+        prefix: row
+            .read("prefix")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+        scopes,
+        expires_at: row
+            .read("expires_at")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+        last_used_at: row
+            .read("last_used_at")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+        revoked_at: row
+            .read("revoked_at")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+        created_at: row
+            .read("created_at")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+    })
+}
+
+async fn create_api_key(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    body: Bytes,
+) -> Response {
+    let req: CreateApiKeyRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let target_user_id = req.user_id.unwrap_or(caller.user_id);
+    if target_user_id != caller.user_id && !caller.is_admin {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let now = Timestamp::now_utc();
+    let expires_at = match req.expires_at {
+        Some(raw) => match parse_rfc3339_micros(&raw) {
+            Ok(ts) => ts,
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_expiry"),
+        },
+        None => now + Duration::days(90),
+    };
+
+    let Ok(keys) = ApiKeys::new(
+        &*state.auth_store,
+        *state.digest_key.as_bytes(),
+        Some(API_KEY_PREFIX),
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let user = neotales_x_auth_core::User {
+        id: target_user_id,
+        tenant_id: caller.tenant_id,
+        email: String::new(),
+    };
+    let secret = match keys
+        .auditing(true)
+        .actor(caller.user_id)
+        .issue_named(&user, &req.name, req.scopes, expires_at, now)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => return map_auth_error(err),
+    };
+
+    let (digest, _) = token_digest(state.digest_key.as_bytes(), "api_key", secret.expose());
+    let mut versioned_digest = Vec::with_capacity(digest.len() + 1);
+    versioned_digest.push(1);
+    versioned_digest.extend_from_slice(&digest);
+    let digest_param = Parameter::new(DbType::Bytes, Value::Bytes(versioned_digest))
+        .expect("digest bytes parameter");
+    let Ok(Some(row)) = state
+        .auth_store
+        .provider()
+        .fetch_first_async(
+            "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
+             FROM auth_api_key WHERE tenant_id = ? AND secret_digest = ?",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(digest_param),
+        )
+        .await
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let meta = match row_to_api_key_meta(&row) {
+        Ok(m) => m,
+        Err(resp) => return resp,
+    };
+    (
+        StatusCode::CREATED,
+        Json(CreateApiKeyResponseDto {
+            api_key: meta,
+            key: WireSecretText::new(SecretText::new(secret.expose())),
+        }),
+    )
+        .into_response()
+}
+
+async fn delete_api_key(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(key_id): Path<Id>,
+) -> Response {
+    let row = match state
+        .auth_store
+        .provider()
+        .fetch_first_async(
+            "SELECT user_id, service_account_id FROM auth_api_key \
+             WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(id_param(key_id)),
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+
+    let owner_user_id = match read_opt_id_col(&row, "user_id") {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let owner_sa_id = match read_opt_id_col(&row, "service_account_id") {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+
+    let is_owner =
+        owner_user_id == Some(caller.user_id) && caller.principal_kind == ActorKind::User;
+    if !is_owner && !caller.is_admin {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    }
+
+    let now = Timestamp::now_utc();
+    let audit = neotales_x_auth_core::AuditEvent {
+        id: Id::now_v7(),
+        tenant_id: Some(caller.tenant_id),
+        actor_id: Some(caller.user_id),
+        action: "auth.api_key.revoked".to_owned(),
+        subject_kind: Some("api_key".to_owned()),
+        subject_id: Some(key_id),
+        outcome: "ok".to_owned(),
+        fields: Vec::new(),
+    };
+    let res = match (owner_user_id, owner_sa_id) {
+        (Some(uid), None) => {
+            state
+                .auth_store
+                .revoke_api_key(uid, key_id, Some(audit), now)
+                .await
+        }
+        (None, Some(sa_id)) => {
+            state
+                .auth_store
+                .revoke_service_account_api_key(caller.tenant_id, sa_id, key_id, Some(audit), now)
+                .await
+        }
+        _ => return fail(StatusCode::NOT_FOUND, "not_found"),
+    };
+    match res {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_auth_error(err),
+    }
+}
+
+async fn list_roles(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    let Ok(rows) = state
+        .auth_store
+        .provider()
+        .fetch_all_async(
+            "SELECT id, name FROM auth_role WHERE tenant_id = ? ORDER BY name ASC",
+            QueryOptions::new().bind(id_param(caller.tenant_id)),
+        )
+        .await
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let mut roles = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Ok(id) = read_id_col(&row, "id") else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        let Ok(name) = row.read::<String>("name") else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        roles.push(RoleDto { id, name });
+    }
+    Json(ListRolesResponseDto { roles }).into_response()
+}
+
+async fn list_members(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if !caller.is_admin {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let Ok(member_rows) = state
+        .auth_store
+        .provider()
+        .fetch_all_async(
+            "SELECT m.id AS membership_id, m.user_id, u.email, m.status \
+             FROM auth_membership m \
+             JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
+             WHERE m.tenant_id = ? AND u.deleted_at IS NULL \
+             ORDER BY u.created_at ASC, u.id ASC",
+            QueryOptions::new().bind(id_param(caller.tenant_id)),
+        )
+        .await
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    let Ok(role_rows) = state
+        .auth_store
+        .provider()
+        .fetch_all_async(
+            "SELECT mr.membership_id, r.name \
+             FROM auth_membership_role mr \
+             JOIN auth_role r ON r.id = mr.role_id AND r.tenant_id = mr.tenant_id \
+             WHERE mr.tenant_id = ? ORDER BY r.name ASC",
+            QueryOptions::new().bind(id_param(caller.tenant_id)),
+        )
+        .await
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    let mut roles_by_membership: HashMap<Id, Vec<String>> = HashMap::new();
+    for r in role_rows {
+        if let (Ok(mid), Ok(name)) = (read_id_col(&r, "membership_id"), r.read::<String>("name")) {
+            roles_by_membership.entry(mid).or_default().push(name);
+        }
+    }
+
+    let mut members = Vec::with_capacity(member_rows.len());
+    for row in member_rows {
+        let Ok(membership_id) = read_id_col(&row, "membership_id") else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        let Ok(user_id) = read_id_col(&row, "user_id") else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        let (Ok(email), Ok(status)) = (row.read::<String>("email"), row.read::<String>("status"))
+        else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        let roles = roles_by_membership
+            .remove(&membership_id)
+            .unwrap_or_default();
+        members.push(MemberDto {
+            membership_id,
+            user_id,
+            email,
+            status,
+            roles,
+        });
+    }
+    Json(ListMembersResponseDto { members }).into_response()
+}
+
+async fn assign_member_role(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(user_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if !caller.is_admin {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let req: AssignMemberRoleRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let role_name = req.role.trim();
+    if role_name.is_empty() || role_name.len() > 64 {
+        return fail(StatusCode::BAD_REQUEST, "invalid_role");
+    }
+
+    let auth = Auth::new(
+        &*state.auth_store,
+        *state.digest_key.as_bytes(),
+        Policy::default(),
+    )
+    .auditing(true);
+    let membership = match auth.membership(caller.tenant_id, user_id).await {
+        Ok(m) => m,
+        Err(err) => return map_auth_error(err),
+    };
+    let Ok(Some(role_row)) = state
+        .auth_store
+        .provider()
+        .fetch_first_async(
+            "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(text_param(role_name)),
+        )
+        .await
+    else {
+        return fail(StatusCode::NOT_FOUND, "role_not_found");
+    };
+    let Ok(role_id) = read_id_col(&role_row, "id") else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    match auth
+        .call()
+        .actor(caller.user_id)
+        .assign_role(membership.id, role_id, Timestamp::now_utc())
+        .await
+    {
+        Ok(_) | Err(AuthError::Conflict) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_auth_error(err),
+    }
+}
+
+async fn remove_member_role(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((user_id, role_name)): Path<(Id, String)>,
+) -> Response {
+    if !caller.is_admin {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    let Ok(mut conn) = state.auth_store.provider().acquire_sqlite_async().await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let Ok(mut tx) = conn.begin_immediate_async().await else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    let Ok(Some(m_row)) = tx
+        .fetch_first_async(
+            "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(id_param(user_id)),
+        )
+        .await
+    else {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    };
+    let Ok(membership_id) = read_id_col(&m_row, "id") else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    let Ok(Some(r_row)) = tx
+        .fetch_first_async(
+            "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(text_param(&role_name)),
+        )
+        .await
+    else {
+        return fail(StatusCode::NOT_FOUND, "role_not_found");
+    };
+    let Ok(role_id) = read_id_col(&r_row, "id") else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    if role_name == "owner" {
+        let Ok(Some(cnt_row)) = tx
+            .fetch_first_async(
+                "SELECT COUNT(*) AS n FROM auth_membership_role mr \
+                 JOIN auth_membership m ON m.id = mr.membership_id AND m.tenant_id = mr.tenant_id \
+                 JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
+                 WHERE mr.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
+                   AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
+                QueryOptions::new()
+                    .bind(id_param(caller.tenant_id))
+                    .bind(id_param(role_id))
+                    .bind(id_param(membership_id)),
+            )
+            .await
+        else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        let remaining_owners = cnt_row.read::<i64>("n").unwrap_or(0);
+        if remaining_owners <= 0 {
+            return fail(StatusCode::CONFLICT, "cannot_remove_last_owner");
+        }
+    }
+
+    let Ok(affected) = tx
+        .execute_async(
+            "DELETE FROM auth_membership_role WHERE tenant_id = ? AND membership_id = ? AND role_id = ?",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(id_param(membership_id))
+                .bind(id_param(role_id)),
+        )
+        .await
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    if affected == 0 {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    }
+    if tx.commit_async().await.is_err() {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Seal / Unseal Endpoints
+// ---------------------------------------------------------------------------
+
+async fn get_vault_status(State(state): State<VaultServerState>) -> impl IntoResponse {
+    Json(state.seal_status().await)
+}
+
+async fn post_vault_unseal(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    body: Bytes,
+) -> Response {
+    if !caller.is_admin {
+        record_denied_audit(
+            &state,
+            &caller,
+            None,
+            "vault.unseal",
+            Some("server_kek"),
+            None,
+            "admin_required",
+        )
+        .await;
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    let req: UnsealRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let kek_id = req.kek_id.unwrap_or_else(|| DEFAULT_KEK_ID.to_owned());
+
+    let candidate = match (req.kek_hex, req.passphrase) {
+        (Some(hex_key), None) => {
+            let Some(k) = decode_key_hex(hex_key.as_secret().as_str()) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid_kek_hex");
+            };
+            k
+        }
+        (None, Some(pass)) => {
+            match VaultServerState::derive_kek_from_passphrase(
+                caller.tenant_id,
+                &kek_id,
+                pass.into_inner(),
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(UnsealError::InvalidInput) => {
+                    return fail(StatusCode::BAD_REQUEST, "invalid_passphrase");
+                }
+                Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            }
+        }
+        _ => return fail(StatusCode::BAD_REQUEST, "provide_kek_hex_or_passphrase"),
+    };
+
+    match state.unseal(kek_id, candidate, &caller, None, None).await {
+        Ok(()) => Json(state.seal_status().await).into_response(),
+        Err(UnsealError::InvalidInput) => fail(StatusCode::BAD_REQUEST, "invalid_kek_id"),
+        Err(UnsealError::InvalidKey) => fail(StatusCode::FORBIDDEN, "invalid_unseal_key"),
+        Err(UnsealError::Internal) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+async fn post_vault_seal(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if !caller.is_admin {
+        record_denied_audit(
+            &state,
+            &caller,
+            None,
+            "vault.seal",
+            Some("server_kek"),
+            None,
+            "admin_required",
+        )
+        .await;
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if let Err(err) = state.seal(&caller, None, None).await {
+        return map_store_error(err);
+    }
+    Json(state.seal_status().await).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Vault & Folder Endpoints
+// ---------------------------------------------------------------------------
+
+fn vault_to_dto(v: &Vault) -> Result<VaultDto, Response> {
+    Ok(VaultDto {
+        id: v.id,
+        tenant_id: v.tenant_id,
+        vault_kind: v.vault_kind,
+        owner_kind: v.owner_kind,
+        owner_id: v.owner_id,
+        slug: v.slug.as_str().to_owned(),
+        name: v.name.clone(),
+        description: v.description.clone(),
+        encryption_mode: v.encryption_mode,
+        current_dek_id: v.current_dek_id,
+        current_dek_epoch: v.current_dek_epoch,
+        outer_dek_id: v.outer_dek_id,
+        outer_dek_epoch: v.outer_dek_epoch,
+        rekey_required: v.rekey_required,
+        sync_seq: v.sync_seq,
+        min_sync_seq: v.min_sync_seq,
+        created_at: fmt_ts(v.created_at)?,
+        updated_at: fmt_ts(v.updated_at)?,
+        row_version: v.row_version,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_server_kek_slot(
+    tenant_id: Id,
+    vault_id: Id,
+    slot_layer: SlotLayer,
+    dek_id: Id,
+    dek_epoch: u32,
+    dek: &KeyBytes,
+    kek_id: &str,
+    server_kek: &KeyBytes,
+    now: Timestamp,
+) -> Result<VaultKeySlot, Response> {
+    let slot_id = Id::now_v7();
+    let body = PayloadCodec::encode(&Payload::WrappedDek(vaelsguard_core::WrappedDekBody {
+        dek: KeyBytes::new(*dek.expose()),
+    }))
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let ext = HeaderExt {
+        kek_id: Some(kek_id.to_owned()),
+        dek_id: Some(dek_id),
+        dek_epoch: Some(dek_epoch),
+        slot_id: Some(slot_id),
+        ..HeaderExt::default()
+    };
+    let aad = ContextAad::key_slot(
+        tenant_id,
+        vault_id,
+        slot_layer,
+        slot_id,
+        dek_id,
+        dek_epoch,
+        PrincipalKind::ServerKek,
+        tenant_id,
+        None,
+    )
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let wrapped = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(server_kek),
+        &ext,
+        &aad,
+        body.expose(),
+    )
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+
+    Ok(VaultKeySlot {
+        id: slot_id,
+        tenant_id,
+        vault_id,
+        slot_layer,
+        dek_id,
+        dek_epoch,
+        principal_kind: PrincipalKind::ServerKek,
+        principal_id: tenant_id,
+        recipient_key_id: None,
+        wrapped_dek: wrapped,
+        status: KeyStatus::Active,
+        expires_at: None,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+        row_version: 1,
+    })
+}
+
+async fn unwrap_vault_server_key(
+    state: &VaultServerState,
+    vault: &Vault,
+    server_kek: &KeyBytes,
+    slot_layer: SlotLayer,
+    target_epoch: u32,
+) -> Result<KeyBytes, Response> {
+    let slots = state
+        .vault_store
+        .list_key_slots(vault.tenant_id, vault.id)
+        .await
+        .map_err(map_store_error)?;
+    let slot = slots
+        .into_iter()
+        .find(|s| {
+            s.slot_layer == slot_layer
+                && s.principal_kind == PrincipalKind::ServerKek
+                && s.dek_epoch == target_epoch
+                && s.status != KeyStatus::Revoked
+        })
+        .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "missing_server_slot"))?;
+    let aad = ContextAad::key_slot(
+        slot.tenant_id,
+        slot.vault_id,
+        slot.slot_layer,
+        slot.id,
+        slot.dek_id,
+        slot.dek_epoch,
+        slot.principal_kind,
+        slot.principal_id,
+        slot.recipient_key_id,
+    )
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let (_hdr, pt) = VgEnvelope::open(
+        KeyMaterial::Symmetric(server_kek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+        &aad,
+        &slot.wrapped_dek,
+    )
+    .map_err(|_| fail(StatusCode::FORBIDDEN, "unseal_key_mismatch"))?;
+    match PayloadCodec::decode(pt.expose()) {
+        Ok(Payload::WrappedDek(w)) => Ok(w.dek),
+        _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_key_slot")),
+    }
+}
+
+fn random_32() -> Result<KeyBytes, Response> {
+    let mut raw = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *raw)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "rng_failure"))?;
+    Ok(KeyBytes::from_zeroizing(raw))
+}
+
+async fn list_vaults(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if let Err(sealed) = state.require_unsealed_kek().await {
+        return sealed;
+    }
+    let vaults = match state.vault_store.list_vaults(caller.tenant_id).await {
+        Ok(v) => v,
+        Err(err) => return map_store_error(err),
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+
+    let mut out = Vec::new();
+    for vault in vaults {
+        let Ok((allowed, denied)) = state
+            .vault_store
+            .evaluate_effective_grants(&EvalGrantRequest {
+                tenant_id: caller.tenant_id,
+                vault_id: vault.id,
+                folder_id: None,
+                item_id: None,
+                principal_kind: caller.principal_kind,
+                principal_id: caller.user_id,
+                group_ids: caller.group_ids.clone(),
+                now,
+            })
+            .await
+        else {
+            continue;
+        };
+        if denied.contains(&VaultCapability::ReadMeta) {
+            continue;
+        }
+        if caller.is_admin
+            || is_vault_owner(&vault, &caller)
+            || allowed.contains(&VaultCapability::ReadMeta)
+        {
+            match vault_to_dto(&vault) {
+                Ok(dto) => out.push(dto),
+                Err(r) => return r,
+            }
+        }
+    }
+    Json(ListVaultsResponseDto { vaults: out }).into_response()
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_vault(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    body: Bytes,
+) -> Response {
+    let (kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let req: CreateVaultRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let Ok(slug) = VaultSlug::parse(&req.slug) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_slug");
+    };
+    let trimmed_name = req.name.trim();
+    if trimmed_name.is_empty() || trimmed_name.len() > 128 {
+        return fail(StatusCode::BAD_REQUEST, "invalid_name");
+    }
+    if req.description.as_deref().is_some_and(|d| d.len() > 512) {
+        return fail(StatusCode::BAD_REQUEST, "invalid_description");
+    }
+
+    let owner_kind = req.owner_kind.unwrap_or(if caller.is_admin {
+        VaultOwnerKind::Tenant
+    } else {
+        match caller.principal_kind {
+            ActorKind::ServiceAccount => VaultOwnerKind::ServiceAccount,
+            _ => VaultOwnerKind::User,
+        }
+    });
+    let (owner_kind, owner_id, default_vault_kind) = match owner_kind {
+        VaultOwnerKind::Tenant => {
+            if !caller.is_admin {
+                record_denied_audit(
+                    &state,
+                    &caller,
+                    None,
+                    "vault.create",
+                    Some("vault"),
+                    None,
+                    "admin_required_for_tenant_vault",
+                )
+                .await;
+                return fail(StatusCode::FORBIDDEN, "forbidden");
+            }
+            (VaultOwnerKind::Tenant, caller.tenant_id, VaultKind::Shared)
+        }
+        VaultOwnerKind::User => (VaultOwnerKind::User, caller.user_id, VaultKind::Personal),
+        VaultOwnerKind::ServiceAccount => {
+            if caller.principal_kind == ActorKind::ServiceAccount || caller.is_admin {
+                (
+                    VaultOwnerKind::ServiceAccount,
+                    caller.user_id,
+                    VaultKind::Service,
+                )
+            } else {
+                return fail(StatusCode::FORBIDDEN, "forbidden");
+            }
+        }
+    };
+    let vault_kind = req.vault_kind.unwrap_or(default_vault_kind);
+    let encryption_mode = req.encryption_mode.unwrap_or(EncryptionMode::ServerSealed);
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let vault_id = Id::now_v7();
+
+    let (dek_id, outer_dek_id, outer_dek_epoch, slots) = match encryption_mode {
+        EncryptionMode::ServerSealed => {
+            let dek_id = Id::now_v7();
+            let dek = match random_32() {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let slot = match make_server_kek_slot(
+                caller.tenant_id,
+                vault_id,
+                SlotLayer::VaultDek,
+                dek_id,
+                1,
+                &dek,
+                &kek_id,
+                &server_kek,
+                now,
+            ) {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+            (dek_id, None, None, vec![slot])
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            let Some(dek_id) = req.dek_id else {
+                return fail(StatusCode::BAD_REQUEST, "missing_client_dek_id");
+            };
+            if req.initial_slots.is_empty() {
+                return fail(StatusCode::BAD_REQUEST, "missing_initial_slots");
+            }
+            let outer_id = Id::now_v7();
+            let outer_dek = match random_32() {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let outer_slot = match make_server_kek_slot(
+                caller.tenant_id,
+                vault_id,
+                SlotLayer::OuterServerDek,
+                outer_id,
+                1,
+                &outer_dek,
+                &kek_id,
+                &server_kek,
+                now,
+            ) {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+            let mut slots = Vec::with_capacity(req.initial_slots.len() + 1);
+            for s in req.initial_slots {
+                slots.push(VaultKeySlot {
+                    id: s.id.unwrap_or_else(Id::now_v7),
+                    tenant_id: caller.tenant_id,
+                    vault_id,
+                    slot_layer: SlotLayer::VaultDek,
+                    dek_id,
+                    dek_epoch: 1,
+                    principal_kind: s.principal_kind,
+                    principal_id: s.principal_id,
+                    recipient_key_id: s.recipient_key_id,
+                    wrapped_dek: s.wrapped_dek.0,
+                    status: KeyStatus::Active,
+                    expires_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                    row_version: 1,
+                });
+            }
+            slots.push(outer_slot);
+            (dek_id, Some(outer_id), Some(1), slots)
+        }
+    };
+
+    let vault = Vault {
+        id: vault_id,
+        tenant_id: caller.tenant_id,
+        vault_kind,
+        owner_kind,
+        owner_id,
+        slug,
+        name: trimmed_name.to_owned(),
+        description: req.description,
+        encryption_mode,
+        current_dek_id: dek_id,
+        current_dek_epoch: 1,
+        outer_dek_id,
+        outer_dek_epoch,
+        rekey_required: false,
+        sync_seq: 0,
+        min_sync_seq: 0,
+        created_by_kind: caller.principal_kind,
+        created_by_id: Some(caller.user_id),
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+        row_version: 1,
+    };
+
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "vault.create",
+        Some("vault"),
+        Some(vault_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .create_vault(&vault, &slots, Some(audit))
+        .await
+    {
+        return map_store_error(err);
+    }
+
+    match vault_to_dto(&vault) {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn delete_vault(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::Delete,
+        "vault.delete",
+    )
+    .await
+    {
+        return resp;
+    }
+    let expected_row_version = match parse_optional_row_version(&body) {
+        Ok(Some(v)) => v,
+        Ok(None) => vault.row_version,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "vault.delete",
+        Some("vault"),
+        Some(vault_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state
+        .vault_store
+        .trash_vault(
+            caller.tenant_id,
+            vault_id,
+            expected_row_version,
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn list_folders(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::ReadMeta,
+        "folder.list",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let folders = match state
+        .vault_store
+        .list_folders(caller.tenant_id, vault_id, false)
+        .await
+    {
+        Ok(f) => f,
+        Err(err) => return map_store_error(err),
+    };
+
+    let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
+    let mut out = Vec::with_capacity(folders.len());
+    for folder in folders {
+        match folder_to_dto(&state, &vault, &folder, &server_kek, &mut key_cache).await {
+            Ok(dto) => out.push(dto),
+            Err(r) => return r,
+        }
+    }
+    Json(ListFoldersResponseDto { folders: out }).into_response()
+}
+
+async fn get_cached_key(
+    state: &VaultServerState,
+    vault: &Vault,
+    server_kek: &KeyBytes,
+    cache: &mut HashMap<(SlotLayer, u32), KeyBytes>,
+    layer: SlotLayer,
+    epoch: u32,
+) -> Result<KeyBytes, Response> {
+    if let Some(k) = cache.get(&(layer, epoch)) {
+        return Ok(KeyBytes::new(*k.expose()));
+    }
+    let key = unwrap_vault_server_key(state, vault, server_kek, layer, epoch).await?;
+    cache.insert((layer, epoch), KeyBytes::new(*key.expose()));
+    Ok(key)
+}
+
+async fn folder_to_dto(
+    state: &VaultServerState,
+    vault: &Vault,
+    folder: &VaultFolder,
+    server_kek: &KeyBytes,
+    key_cache: &mut HashMap<(SlotLayer, u32), KeyBytes>,
+) -> Result<FolderDto, Response> {
+    match vault.encryption_mode {
+        EncryptionMode::ServerSealed => {
+            let dek = get_cached_key(
+                state,
+                vault,
+                server_kek,
+                key_cache,
+                SlotLayer::VaultDek,
+                folder.dek_epoch,
+            )
+            .await?;
+            let aad = ContextAad::folder_label(
+                folder.tenant_id,
+                folder.vault_id,
+                folder.id,
+                folder.dek_epoch,
+                folder.row_version,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let (_hdr, pt) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&dek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &aad,
+                &folder.label_cipher,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_folder"))?;
+            let Ok(Payload::FolderLabel(label)) = PayloadCodec::decode(pt.expose()) else {
+                return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_folder"));
+            };
+            Ok(FolderDto {
+                id: folder.id,
+                vault_id: folder.vault_id,
+                parent_id: folder.parent_id,
+                name: Some(label.name.as_str().to_owned()),
+                icon: (!label.icon.is_empty()).then(|| label.icon.as_str().to_owned()),
+                notes: (!label.notes.is_empty()).then(|| label.notes.as_str().to_owned()),
+                label_cipher: None,
+                dek_epoch: folder.dek_epoch,
+                created_at: fmt_ts(folder.created_at)?,
+                updated_at: fmt_ts(folder.updated_at)?,
+                deleted_at: folder.deleted_at.map(fmt_ts).transpose()?,
+                row_version: folder.row_version,
+            })
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            let outer_epoch = folder
+                .outer_dek_epoch
+                .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_folder"))?;
+            let outer_dek = get_cached_key(
+                state,
+                vault,
+                server_kek,
+                key_cache,
+                SlotLayer::OuterServerDek,
+                outer_epoch,
+            )
+            .await?;
+            let outer_aad = ContextAad::outer_folder_label(
+                folder.tenant_id,
+                folder.vault_id,
+                folder.id,
+                outer_epoch,
+                folder.dek_epoch,
+                folder.row_version,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let (_hdr, inner) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&outer_dek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &outer_aad,
+                &folder.label_cipher,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_folder"))?;
+            Ok(FolderDto {
+                id: folder.id,
+                vault_id: folder.vault_id,
+                parent_id: folder.parent_id,
+                name: None,
+                icon: None,
+                notes: None,
+                label_cipher: Some(Base64Bytes(inner.expose().to_vec())),
+                dek_epoch: folder.dek_epoch,
+                created_at: fmt_ts(folder.created_at)?,
+                updated_at: fmt_ts(folder.updated_at)?,
+                deleted_at: folder.deleted_at.map(fmt_ts).transpose()?,
+                row_version: folder.row_version,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_folder(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let req: CreateFolderRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        req.parent_id,
+        None,
+        VaultCapability::Write,
+        "folder.create",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let folder_id = req.id.unwrap_or_else(Id::now_v7);
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let dek_epoch = req.dek_epoch.unwrap_or(vault.current_dek_epoch);
+
+    let (label_cipher, outer_dek_epoch) = match vault.encryption_mode {
+        EncryptionMode::ServerSealed => {
+            let Some(name) = req.name.as_deref() else {
+                return fail(StatusCode::BAD_REQUEST, "missing_folder_name");
+            };
+            let Ok(encoded) = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
+                name: SecretText::new(name),
+                icon: SecretText::new(req.icon.as_deref().unwrap_or("")),
+                notes: SecretText::new(req.notes.as_deref().unwrap_or("")),
+            })) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid_folder_label");
+            };
+            let dek = match unwrap_vault_server_key(
+                &state,
+                &vault,
+                &server_kek,
+                SlotLayer::VaultDek,
+                dek_epoch,
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let Ok(aad) =
+                ContextAad::folder_label(caller.tenant_id, vault.id, folder_id, dek_epoch, 1)
+            else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let Ok(sealed) = VgEnvelope::seal(
+                &SealConfig::symmetric_default(),
+                KeyMaterial::Symmetric(&dek),
+                &HeaderExt::default(),
+                &aad,
+                encoded.expose(),
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            (sealed, None)
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            let Some(inner) = req.inner_label_cipher else {
+                return fail(StatusCode::BAD_REQUEST, "missing_inner_label_cipher");
+            };
+            let outer_epoch = vault.outer_dek_epoch.unwrap_or(1);
+            let outer_id = vault.outer_dek_id;
+            let outer_dek = match unwrap_vault_server_key(
+                &state,
+                &vault,
+                &server_kek,
+                SlotLayer::OuterServerDek,
+                outer_epoch,
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let Ok(outer_aad) = ContextAad::outer_folder_label(
+                caller.tenant_id,
+                vault.id,
+                folder_id,
+                outer_epoch,
+                dek_epoch,
+                1,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let outer_ext = HeaderExt {
+                dek_id: outer_id,
+                dek_epoch: Some(outer_epoch),
+                ..HeaderExt::default()
+            };
+            let Ok(wrapped) = VgEnvelope::seal_outer_envelope(
+                &SealConfig::outer_default(),
+                &outer_dek,
+                &outer_ext,
+                &outer_aad,
+                &inner.0,
+            ) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid_inner_envelope");
+            };
+            (wrapped, Some(outer_epoch))
+        }
+    };
+
+    let folder = VaultFolder {
+        id: folder_id,
+        tenant_id: caller.tenant_id,
+        vault_id: vault.id,
+        parent_id: req.parent_id,
+        label_cipher,
+        dek_epoch,
+        outer_dek_epoch,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+        row_version: 1,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault.id),
+        "folder.create",
+        Some("folder"),
+        Some(folder_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state.vault_store.create_folder(&folder, Some(audit)).await {
+        return map_store_error(err);
+    }
+
+    let mut cache = HashMap::new();
+    match folder_to_dto(&state, &vault, &folder, &server_kek, &mut cache).await {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(r) => r,
+    }
+}
+
+async fn delete_folder(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, folder_id)): Path<(Id, Id)>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let folder = match state
+        .vault_store
+        .get_folder(caller.tenant_id, vault_id, folder_id)
+        .await
+    {
+        Ok(f) => f,
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        Some(folder_id),
+        None,
+        VaultCapability::Delete,
+        "folder.delete",
+    )
+    .await
+    {
+        return resp;
+    }
+    let expected_row_version = match parse_optional_row_version(&body) {
+        Ok(Some(v)) => v,
+        Ok(None) => folder.row_version,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "folder.delete",
+        Some("folder"),
+        Some(folder_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state
+        .vault_store
+        .trash_folder(
+            caller.tenant_id,
+            vault_id,
+            folder_id,
+            expected_row_version,
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        Ok(sync_seq) => Json(SyncSeqResponseDto { sync_seq }).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Item CRUD, Reveal, Versions, Trash, Restore, Revoke
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+async fn item_to_summary_dto(
+    state: &VaultServerState,
+    vault: &Vault,
+    item: &VaultItem,
+    server_kek: &KeyBytes,
+    key_cache: &mut HashMap<(SlotLayer, u32), KeyBytes>,
+) -> Result<ItemSummaryDto, Response> {
+    match vault.encryption_mode {
+        EncryptionMode::ServerSealed => {
+            let dek = get_cached_key(
+                state,
+                vault,
+                server_kek,
+                key_cache,
+                SlotLayer::VaultDek,
+                item.dek_epoch,
+            )
+            .await?;
+            let aad = ContextAad::item_metadata(
+                item.tenant_id,
+                item.vault_id,
+                item.folder_id,
+                item.item_kind,
+                item.id,
+                item.dek_epoch,
+                item.row_version,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let (_hdr, pt) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&dek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &aad,
+                &item.metadata_cipher,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_item_metadata"))?;
+            let Ok(Payload::ItemMetadata(meta)) = PayloadCodec::decode(pt.expose()) else {
+                return Err(fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "corrupt_item_metadata",
+                ));
+            };
+            let title = if meta.title.is_empty() {
+                item.title.clone()
+            } else {
+                Some(meta.title.as_str().to_owned())
+            };
+            let tags = meta
+                .tags
+                .into_iter()
+                .map(|t| t.as_str().to_owned())
+                .collect();
+            let summary = (!meta.summary.is_empty()).then(|| meta.summary.as_str().to_owned());
+            Ok(ItemSummaryDto {
+                id: item.id,
+                vault_id: item.vault_id,
+                folder_id: item.folder_id,
+                item_kind: item.item_kind,
+                path: item.path.as_str().to_owned(),
+                title,
+                tags,
+                summary,
+                metadata_cipher: None,
+                current_version_id: item.current_version_id,
+                current_version_num: item.current_version_num,
+                dek_epoch: item.dek_epoch,
+                disabled: item.disabled,
+                expires_at: item.expires_at.map(fmt_ts).transpose()?,
+                deleted_at: item.deleted_at.map(fmt_ts).transpose()?,
+                created_at: fmt_ts(item.created_at)?,
+                updated_at: fmt_ts(item.updated_at)?,
+                row_version: item.row_version,
+            })
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            let outer_epoch = item
+                .outer_dek_epoch
+                .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_item_metadata"))?;
+            let outer_dek = get_cached_key(
+                state,
+                vault,
+                server_kek,
+                key_cache,
+                SlotLayer::OuterServerDek,
+                outer_epoch,
+            )
+            .await?;
+            let outer_aad = ContextAad::outer_item_metadata(
+                item.tenant_id,
+                item.vault_id,
+                item.folder_id,
+                item.item_kind,
+                item.id,
+                outer_epoch,
+                item.dek_epoch,
+                item.row_version,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let (_hdr, inner) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&outer_dek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &outer_aad,
+                &item.metadata_cipher,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_item_metadata"))?;
+            Ok(ItemSummaryDto {
+                id: item.id,
+                vault_id: item.vault_id,
+                folder_id: item.folder_id,
+                item_kind: item.item_kind,
+                path: item.path.as_str().to_owned(),
+                title: None,
+                tags: Vec::new(),
+                summary: None,
+                metadata_cipher: Some(Base64Bytes(inner.expose().to_vec())),
+                current_version_id: item.current_version_id,
+                current_version_num: item.current_version_num,
+                dek_epoch: item.dek_epoch,
+                disabled: item.disabled,
+                expires_at: item.expires_at.map(fmt_ts).transpose()?,
+                deleted_at: item.deleted_at.map(fmt_ts).transpose()?,
+                created_at: fmt_ts(item.created_at)?,
+                updated_at: fmt_ts(item.updated_at)?,
+                row_version: item.row_version,
+            })
+        }
+    }
+}
+
+async fn list_items(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let Ok(filter) = parse_items_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::ReadMeta,
+        "item.list",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let items = match state
+        .vault_store
+        .list_items(caller.tenant_id, vault_id, filter.include_deleted)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+
+    let q_lower = filter.q.as_deref().map(str::to_ascii_lowercase);
+    let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
+    let mut out = Vec::new();
+    for item in items {
+        if let Some(kind) = filter.kind
+            && item.item_kind != kind
+        {
+            continue;
+        }
+        let dto =
+            match item_to_summary_dto(&state, &vault, &item, &server_kek, &mut key_cache).await {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
+        if let Some(q) = &q_lower {
+            let path_match = dto.path.to_ascii_lowercase().contains(q);
+            let title_match = dto
+                .title
+                .as_deref()
+                .is_some_and(|t| t.to_ascii_lowercase().contains(q));
+            if !path_match && !title_match {
+                continue;
+            }
+        }
+        out.push(dto);
+    }
+    Json(ListItemsResponseDto { items: out }).into_response()
+}
+
+fn sha256_hex_lower(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_aux_meta_from_payload(
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    item_kind: VaultItemKind,
+    payload: Option<&Payload>,
+    key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
+    cert_meta_in: Option<&vaelsguard_core::api::CertMetaInputDto>,
+    now: Timestamp,
+) -> Result<(Option<VaultKeyMeta>, Option<VaultCertMeta>), Response> {
+    let key_meta = match item_kind {
+        VaultItemKind::Key => {
+            if let Some(km) = key_meta_in {
+                Some(VaultKeyMeta {
+                    item_id,
+                    tenant_id,
+                    vault_id,
+                    key_usage: km.key_usage,
+                    visibility: km.visibility,
+                    algorithm: km.algorithm.clone(),
+                    fingerprint: km.fingerprint.clone(),
+                    public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
+                    comment: km.comment.clone(),
+                    revoked_at: None,
+                    updated_at: now,
+                    row_version: 1,
+                })
+            } else if let Some(Payload::Key(KeyBody {
+                key_usage,
+                visibility,
+                algorithm,
+                format,
+            })) = payload
+            {
+                let (fingerprint, public_blob, comment) = match format {
+                    KeyBodyFormat::SshParsed {
+                        pub_blob, comment, ..
+                    } => (
+                        sha256_hex_lower(pub_blob),
+                        Some(pub_blob.clone()),
+                        (!comment.is_empty()).then(|| comment.clone()),
+                    ),
+                    KeyBodyFormat::GenericRaw(raw) => (sha256_hex_lower(raw.expose()), None, None),
+                };
+                Some(VaultKeyMeta {
+                    item_id,
+                    tenant_id,
+                    vault_id,
+                    key_usage: *key_usage,
+                    visibility: *visibility,
+                    algorithm: algorithm.clone(),
+                    fingerprint,
+                    public_blob,
+                    comment,
+                    revoked_at: None,
+                    updated_at: now,
+                    row_version: 1,
+                })
+            } else {
+                return Err(fail(StatusCode::BAD_REQUEST, "missing_key_meta"));
+            }
+        }
+        _ => None,
+    };
+
+    let cert_meta = match item_kind {
+        VaultItemKind::Certificate => {
+            let Some(cm) = cert_meta_in else {
+                return Err(fail(StatusCode::BAD_REQUEST, "missing_cert_meta"));
+            };
+            let (encoding, default_fp) = match payload {
+                Some(Payload::Certificate(cb)) => (
+                    cm.encoding.unwrap_or(cb.encoding),
+                    Some(sha256_hex_lower(&cb.leaf)),
+                ),
+                _ => (
+                    cm.encoding
+                        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing_cert_encoding"))?,
+                    None,
+                ),
+            };
+            let fingerprint = cm
+                .fingerprint
+                .clone()
+                .or(default_fp)
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing_cert_fingerprint"))?;
+            let not_before = parse_rfc3339_micros(&cm.not_before)
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_before"))?;
+            let not_after = parse_rfc3339_micros(&cm.not_after)
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_after"))?;
+            Some(VaultCertMeta {
+                item_id,
+                tenant_id,
+                vault_id,
+                encoding,
+                fingerprint,
+                subject: cm.subject.clone(),
+                issuer: cm.issuer.clone(),
+                serial: cm.serial.clone(),
+                not_before,
+                not_after,
+                updated_at: now,
+            })
+        }
+        _ => None,
+    };
+
+    Ok((key_meta, cert_meta))
+}
+
+fn convert_login_index(
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    entries: Vec<vaelsguard_core::api::LoginIndexInputDto>,
+) -> Result<Vec<VaultLoginIndex>, Response> {
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        let hmac: [u8; 32] = e
+            .origin_hmac
+            .0
+            .try_into()
+            .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_origin_hmac"))?;
+        out.push(VaultLoginIndex {
+            tenant_id,
+            vault_id,
+            item_id,
+            dek_epoch: e.dek_epoch,
+            match_kind: e.match_kind,
+            origin_hmac: hmac,
+        });
+    }
+    Ok(out)
+}
+
+fn extract_field_manifest(payload: &Payload) -> Option<Vec<String>> {
+    match payload {
+        Payload::Secret(SecretBody::KvFields(fields)) => {
+            Some(fields.iter().map(|f| f.name.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+struct SealedItemParts {
+    title: Option<String>,
+    metadata_cipher: Vec<u8>,
+    ciphertext: Vec<u8>,
+    dek_id: Id,
+    dek_epoch: u32,
+    outer_dek_id: Option<Id>,
+    outer_dek_epoch: Option<u32>,
+    field_manifest: Option<Vec<String>>,
+    key_meta: Option<VaultKeyMeta>,
+    cert_meta: Option<VaultCertMeta>,
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn prepare_item_crypto(
+    state: &VaultServerState,
+    vault: &Vault,
+    server_kek: &KeyBytes,
+    item_id: Id,
+    version_id: Id,
+    version_num: u64,
+    row_version: u64,
+    item_kind: VaultItemKind,
+    path: &VaultPath,
+    folder_id: Option<Id>,
+    title: Option<String>,
+    tags: Vec<String>,
+    summary: Option<String>,
+    payload_dto: Option<ItemPayloadDto>,
+    inner_ciphertext: Option<Base64Bytes>,
+    inner_metadata_cipher: Option<Base64Bytes>,
+    req_dek_id: Option<Id>,
+    req_dek_epoch: Option<u32>,
+    key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
+    cert_meta_in: Option<&vaelsguard_core::api::CertMetaInputDto>,
+    now: Timestamp,
+) -> Result<SealedItemParts, Response> {
+    match vault.encryption_mode {
+        EncryptionMode::ServerSealed => {
+            let Some(p_dto) = payload_dto else {
+                return Err(fail(StatusCode::BAD_REQUEST, "missing_payload"));
+            };
+            if p_dto.item_kind() != item_kind {
+                return Err(fail(StatusCode::BAD_REQUEST, "item_kind_mismatch"));
+            }
+            let payload = p_dto
+                .into_payload()
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_payload"))?;
+            let encoded_payload = PayloadCodec::encode(&payload)
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_payload"))?;
+            let field_manifest = extract_field_manifest(&payload);
+            let (key_meta, cert_meta) = build_aux_meta_from_payload(
+                vault.tenant_id,
+                vault.id,
+                item_id,
+                item_kind,
+                Some(&payload),
+                key_meta_in,
+                cert_meta_in,
+                now,
+            )?;
+
+            let dek_id = vault.current_dek_id;
+            let dek_epoch = vault.current_dek_epoch;
+            let dek =
+                unwrap_vault_server_key(state, vault, server_kek, SlotLayer::VaultDek, dek_epoch)
+                    .await?;
+
+            let ver_aad = ContextAad::item_version(
+                vault.tenant_id,
+                vault.id,
+                item_kind,
+                item_id,
+                version_id,
+                version_num,
+                dek_id,
+                dek_epoch,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let ciphertext = VgEnvelope::seal(
+                &SealConfig::symmetric_default(),
+                KeyMaterial::Symmetric(&dek),
+                &HeaderExt {
+                    dek_id: Some(dek_id),
+                    dek_epoch: Some(dek_epoch),
+                    ..HeaderExt::default()
+                },
+                &ver_aad,
+                encoded_payload.expose(),
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+
+            let meta_title = title.clone().unwrap_or_default();
+            let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+                path: path.clone(),
+                folder_id,
+                title: SecretText::new(&meta_title),
+                tags: tags.into_iter().map(SecretText::new).collect(),
+                summary: SecretText::new(summary.as_deref().unwrap_or("")),
+            });
+            let encoded_meta = PayloadCodec::encode(&meta_body)
+                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_metadata"))?;
+            let meta_aad = ContextAad::item_metadata(
+                vault.tenant_id,
+                vault.id,
+                folder_id,
+                item_kind,
+                item_id,
+                dek_epoch,
+                row_version,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let metadata_cipher = VgEnvelope::seal(
+                &SealConfig::symmetric_default(),
+                KeyMaterial::Symmetric(&dek),
+                &HeaderExt::default(),
+                &meta_aad,
+                encoded_meta.expose(),
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+
+            Ok(SealedItemParts {
+                title,
+                metadata_cipher,
+                ciphertext,
+                dek_id,
+                dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                field_manifest,
+                key_meta,
+                cert_meta,
+            })
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            if title.is_some() || payload_dto.is_some() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "plaintext_forbidden_in_client_e2ee_double",
+                ));
+            }
+            let Some(inner_ct) = inner_ciphertext else {
+                return Err(fail(StatusCode::BAD_REQUEST, "missing_inner_ciphertext"));
+            };
+            let Some(inner_meta) = inner_metadata_cipher else {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "missing_inner_metadata_cipher",
+                ));
+            };
+            let (key_meta, cert_meta) = build_aux_meta_from_payload(
+                vault.tenant_id,
+                vault.id,
+                item_id,
+                item_kind,
+                None,
+                key_meta_in,
+                cert_meta_in,
+                now,
+            )?;
+            let dek_id = req_dek_id.unwrap_or(vault.current_dek_id);
+            let dek_epoch = req_dek_epoch.unwrap_or(vault.current_dek_epoch);
+            let outer_dek_id = vault
+                .outer_dek_id
+                .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "missing_outer_dek"))?;
+            let outer_dek_epoch = vault
+                .outer_dek_epoch
+                .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "missing_outer_dek"))?;
+            let outer_dek = unwrap_vault_server_key(
+                state,
+                vault,
+                server_kek,
+                SlotLayer::OuterServerDek,
+                outer_dek_epoch,
+            )
+            .await?;
+
+            let outer_ver_aad = ContextAad::outer_item_version(
+                vault.tenant_id,
+                vault.id,
+                item_kind,
+                item_id,
+                version_id,
+                version_num,
+                outer_dek_id,
+                outer_dek_epoch,
+                dek_id,
+                dek_epoch,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let outer_ext = HeaderExt {
+                dek_id: Some(outer_dek_id),
+                dek_epoch: Some(outer_dek_epoch),
+                ..HeaderExt::default()
+            };
+            let ciphertext = VgEnvelope::seal_outer_envelope(
+                &SealConfig::outer_default(),
+                &outer_dek,
+                &outer_ext,
+                &outer_ver_aad,
+                &inner_ct.0,
+            )
+            .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_inner_envelope"))?;
+
+            let outer_meta_aad = ContextAad::outer_item_metadata(
+                vault.tenant_id,
+                vault.id,
+                folder_id,
+                item_kind,
+                item_id,
+                outer_dek_epoch,
+                dek_epoch,
+                row_version,
+            )
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            let metadata_cipher = VgEnvelope::seal_outer_envelope(
+                &SealConfig::outer_default(),
+                &outer_dek,
+                &outer_ext,
+                &outer_meta_aad,
+                &inner_meta.0,
+            )
+            .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_inner_metadata_envelope"))?;
+
+            Ok(SealedItemParts {
+                title: None,
+                metadata_cipher,
+                ciphertext,
+                dek_id,
+                dek_epoch,
+                outer_dek_id: Some(outer_dek_id),
+                outer_dek_epoch: Some(outer_dek_epoch),
+                field_manifest: None,
+                key_meta,
+                cert_meta,
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn create_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let req: CreateItemRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        req.folder_id,
+        None,
+        VaultCapability::Write,
+        "item.create",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let Ok(path) = VaultPath::parse(&req.path) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_path");
+    };
+    let expires_at = match req.expires_at {
+        Some(ref raw) => match parse_rfc3339_micros(raw) {
+            Ok(ts) => Some(ts),
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_expires_at"),
+        },
+        None => None,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let item_id = req.id.unwrap_or_else(Id::now_v7);
+    let version_id = req.version_id.unwrap_or_else(Id::now_v7);
+    let login_index =
+        match convert_login_index(caller.tenant_id, vault.id, item_id, req.login_index) {
+            Ok(idx) => idx,
+            Err(r) => return r,
+        };
+
+    let parts = match prepare_item_crypto(
+        &state,
+        &vault,
+        &server_kek,
+        item_id,
+        version_id,
+        1,
+        1,
+        req.item_kind,
+        &path,
+        req.folder_id,
+        req.title,
+        req.tags,
+        req.summary,
+        req.payload,
+        req.inner_ciphertext,
+        req.inner_metadata_cipher,
+        req.dek_id,
+        req.dek_epoch,
+        req.key_meta.as_ref(),
+        req.cert_meta.as_ref(),
+        now,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+
+    let item = VaultItem {
+        id: item_id,
+        tenant_id: caller.tenant_id,
+        vault_id: vault.id,
+        folder_id: req.folder_id,
+        item_kind: req.item_kind,
+        path,
+        title: parts.title,
+        metadata_cipher: parts.metadata_cipher,
+        current_version_id: Some(version_id),
+        current_version_num: 1,
+        dek_epoch: parts.dek_epoch,
+        outer_dek_epoch: parts.outer_dek_epoch,
+        disabled: req.disabled,
+        expires_at,
+        deleted_at: None,
+        created_by_kind: caller.principal_kind,
+        created_by_id: Some(caller.user_id),
+        updated_by_kind: caller.principal_kind,
+        updated_by_id: Some(caller.user_id),
+        created_at: now,
+        updated_at: now,
+        row_version: 1,
+    };
+    let version = VaultItemVersion {
+        id: version_id,
+        tenant_id: caller.tenant_id,
+        vault_id: vault.id,
+        item_id,
+        item_kind: req.item_kind,
+        version_num: 1,
+        dek_id: parts.dek_id,
+        dek_epoch: parts.dek_epoch,
+        outer_dek_id: parts.outer_dek_id,
+        outer_dek_epoch: parts.outer_dek_epoch,
+        ciphertext: parts.ciphertext,
+        field_manifest: parts.field_manifest,
+        created_by_kind: caller.principal_kind,
+        created_by_id: Some(caller.user_id),
+        created_at: now,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault.id),
+        "item.create",
+        Some("item"),
+        Some(item_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+
+    if let Err(err) = state
+        .vault_store
+        .create_item(CreateItemRequest {
+            item: item.clone(),
+            version,
+            key_meta: parts.key_meta,
+            cert_meta: parts.cert_meta,
+            login_index,
+            audit: Some(audit),
+        })
+        .await
+    {
+        return map_store_error(err);
+    }
+
+    let mut cache = HashMap::new();
+    match item_to_summary_dto(&state, &vault, &item, &server_kek, &mut cache).await {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(r) => r,
+    }
+}
+
+fn key_meta_to_dto(km: &VaultKeyMeta) -> Result<KeyMetaDto, Response> {
+    Ok(KeyMetaDto {
+        key_usage: km.key_usage,
+        visibility: km.visibility,
+        algorithm: km.algorithm.clone(),
+        fingerprint: km.fingerprint.clone(),
+        public_blob: km.public_blob.clone().map(Base64Bytes),
+        comment: km.comment.clone(),
+        revoked_at: km.revoked_at.map(fmt_ts).transpose()?,
+        row_version: km.row_version,
+    })
+}
+
+fn cert_meta_to_dto(cm: &VaultCertMeta) -> Result<CertMetaDto, Response> {
+    Ok(CertMetaDto {
+        encoding: cm.encoding,
+        fingerprint: cm.fingerprint.clone(),
+        subject: cm.subject.clone(),
+        issuer: cm.issuer.clone(),
+        serial: cm.serial.clone(),
+        not_before: fmt_ts(cm.not_before)?,
+        not_after: fmt_ts(cm.not_after)?,
+    })
+}
+
+fn link_to_dto(l: &VaultItemLink) -> Result<ItemLinkDto, Response> {
+    Ok(ItemLinkDto {
+        link_kind: l.link_kind,
+        source_id: l.source_id,
+        source_kind: l.source_kind,
+        target_id: l.target_id,
+        target_kind: l.target_kind,
+        created_at: fmt_ts(l.created_at)?,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+async fn get_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        VaultCapability::ReadMeta,
+        "item.read_meta",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let mut cache = HashMap::new();
+    let summary = match item_to_summary_dto(&state, &vault, &item, &server_kek, &mut cache).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+
+    let field_manifest = if vault.encryption_mode == EncryptionMode::ServerSealed {
+        state
+            .vault_store
+            .list_item_versions(caller.tenant_id, vault_id, item_id)
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next().and_then(|m| m.field_manifest))
+    } else {
+        None
+    };
+
+    let key_meta = if item.item_kind == VaultItemKind::Key {
+        match state
+            .vault_store
+            .read_key_meta(caller.tenant_id, vault_id, item_id)
+            .await
+        {
+            Ok(km) => match key_meta_to_dto(&km) {
+                Ok(d) => Some(d),
+                Err(r) => return r,
+            },
+            Err(StoreError::NotFound) => None,
+            Err(err) => return map_store_error(err),
+        }
+    } else {
+        None
+    };
+
+    let cert_meta = if item.item_kind == VaultItemKind::Certificate {
+        match state
+            .vault_store
+            .read_cert_meta(caller.tenant_id, vault_id, item_id)
+            .await
+        {
+            Ok(cm) => match cert_meta_to_dto(&cm) {
+                Ok(d) => Some(d),
+                Err(r) => return r,
+            },
+            Err(StoreError::NotFound) => None,
+            Err(err) => return map_store_error(err),
+        }
+    } else {
+        None
+    };
+
+    let links_raw = match state
+        .vault_store
+        .list_item_links(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(l) => l,
+        Err(err) => return map_store_error(err),
+    };
+    let mut links = Vec::with_capacity(links_raw.len());
+    for l in &links_raw {
+        match link_to_dto(l) {
+            Ok(d) => links.push(d),
+            Err(r) => return r,
+        }
+    }
+
+    Json(ItemDetailDto {
+        item: summary,
+        field_manifest,
+        key_meta,
+        cert_meta,
+        links,
+    })
+    .into_response()
+}
+
+#[allow(clippy::too_many_lines)]
+async fn update_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+    body: Bytes,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let existing = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        existing.folder_id,
+        Some(existing.id),
+        VaultCapability::Write,
+        "item.update",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let req: UpdateItemRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Some(new_folder) = req.folder_id
+        && req.folder_id != existing.folder_id
+        && let Err(resp) = authorize_vault(
+            &state,
+            &caller,
+            &vault,
+            Some(new_folder),
+            None,
+            VaultCapability::Write,
+            "item.move",
+        )
+        .await
+    {
+        return resp;
+    }
+
+    let Ok(new_path) = VaultPath::parse(&req.path) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_path");
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let next_ver_num = existing.current_version_num + 1;
+    let next_row_ver = req.expected_row_version + 1;
+    let version_id = req.version_id.unwrap_or_else(Id::now_v7);
+    let login_index =
+        match convert_login_index(caller.tenant_id, vault.id, item_id, req.login_index) {
+            Ok(idx) => idx,
+            Err(r) => return r,
+        };
+
+    let parts = match prepare_item_crypto(
+        &state,
+        &vault,
+        &server_kek,
+        item_id,
+        version_id,
+        next_ver_num,
+        next_row_ver,
+        existing.item_kind,
+        &new_path,
+        req.folder_id,
+        req.title,
+        req.tags,
+        req.summary,
+        req.payload,
+        req.inner_ciphertext,
+        req.inner_metadata_cipher,
+        req.dek_id,
+        req.dek_epoch,
+        req.key_meta.as_ref(),
+        req.cert_meta.as_ref(),
+        now,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+
+    let new_version = VaultItemVersion {
+        id: version_id,
+        tenant_id: caller.tenant_id,
+        vault_id: vault.id,
+        item_id,
+        item_kind: existing.item_kind,
+        version_num: next_ver_num,
+        dek_id: parts.dek_id,
+        dek_epoch: parts.dek_epoch,
+        outer_dek_id: parts.outer_dek_id,
+        outer_dek_epoch: parts.outer_dek_epoch,
+        ciphertext: parts.ciphertext,
+        field_manifest: parts.field_manifest,
+        created_by_kind: caller.principal_kind,
+        created_by_id: Some(caller.user_id),
+        created_at: now,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault.id),
+        "item.update",
+        Some("item"),
+        Some(item_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+
+    if let Err(err) = state
+        .vault_store
+        .put_item_version(PutItemVersionRequest {
+            tenant_id: caller.tenant_id,
+            vault_id: vault.id,
+            item_id,
+            new_version,
+            new_folder_id: req.folder_id,
+            new_path,
+            new_title: parts.title,
+            new_metadata_cipher: parts.metadata_cipher,
+            key_meta: parts.key_meta,
+            cert_meta: parts.cert_meta,
+            login_index,
+            updated_by_kind: caller.principal_kind,
+            updated_by_id: Some(caller.user_id),
+            expected_row_version: req.expected_row_version,
+            now,
+            audit: Some(audit),
+        })
+        .await
+    {
+        return map_store_error(err);
+    }
+
+    let updated = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    let mut cache = HashMap::new();
+    match item_to_summary_dto(&state, &vault, &updated, &server_kek, &mut cache).await {
+        Ok(dto) => Json(dto).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn reveal_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+    body: Bytes,
+) -> Response {
+    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let req: RevealItemRequestDto = if body.is_empty() {
+        RevealItemRequestDto::default()
+    } else {
+        match parse_json_bytes(&body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        VaultCapability::ReadSecret,
+        "item.reveal",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let version = match state
+        .vault_store
+        .get_item_version(caller.tenant_id, vault_id, item_id, req.version_num)
+        .await
+    {
+        Ok(v) => v,
+        Err(StoreError::Revoked) => {
+            record_denied_audit(
+                &state,
+                &caller,
+                Some(vault.id),
+                "item.reveal",
+                Some("item"),
+                Some(item_id),
+                "key_revoked",
+            )
+            .await;
+            return fail(StatusCode::GONE, "key_revoked");
+        }
+        Err(err) => return map_store_error(err),
+    };
+
+    let response_dto = match vault.encryption_mode {
+        EncryptionMode::ServerSealed => {
+            let dek = match unwrap_vault_server_key(
+                &state,
+                &vault,
+                &server_kek,
+                SlotLayer::VaultDek,
+                version.dek_epoch,
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let Ok(aad) = ContextAad::item_version(
+                version.tenant_id,
+                version.vault_id,
+                version.item_kind,
+                version.item_id,
+                version.id,
+                version.version_num,
+                version.dek_id,
+                version.dek_epoch,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let Ok((_hdr, pt)) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&dek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &aad,
+                &version.ciphertext,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_ciphertext");
+            };
+            let Ok(payload) = PayloadCodec::decode_for_item_kind(pt.expose(), version.item_kind)
+            else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload");
+            };
+            let Ok(dto) = ItemPayloadDto::from_payload(payload) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload");
+            };
+            RevealItemResponseDto::ServerSealed {
+                item_id,
+                version_id: version.id,
+                version_num: version.version_num,
+                payload: dto,
+            }
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            let Some(outer_id) = version.outer_dek_id else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_version");
+            };
+            let Some(outer_epoch) = version.outer_dek_epoch else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_version");
+            };
+            let outer_dek = match unwrap_vault_server_key(
+                &state,
+                &vault,
+                &server_kek,
+                SlotLayer::OuterServerDek,
+                outer_epoch,
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let Ok(outer_aad) = ContextAad::outer_item_version(
+                version.tenant_id,
+                version.vault_id,
+                version.item_kind,
+                version.item_id,
+                version.id,
+                version.version_num,
+                outer_id,
+                outer_epoch,
+                version.dek_id,
+                version.dek_epoch,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let Ok((_hdr, inner)) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&outer_dek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &outer_aad,
+                &version.ciphertext,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_ciphertext");
+            };
+            RevealItemResponseDto::ClientE2eeDouble {
+                item_id,
+                version_id: version.id,
+                version_num: version.version_num,
+                item_kind: version.item_kind,
+                dek_id: version.dek_id,
+                dek_epoch: version.dek_epoch,
+                inner_ciphertext: Base64Bytes(inner.expose().to_vec()),
+            }
+        }
+    };
+
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if let Err(err) = state
+        .vault_store
+        .append_audit(make_audit_input(
+            &caller,
+            Some(vault.id),
+            "item.reveal",
+            Some("item"),
+            Some(item_id),
+            AuditOutcome::Ok,
+            None,
+            now,
+        ))
+        .await
+    {
+        return map_store_error(err);
+    }
+
+    Json(response_dto).into_response()
+}
+
+async fn list_item_versions(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        VaultCapability::ReadMeta,
+        "item.versions",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let metas = match state
+        .vault_store
+        .list_item_versions(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => return map_store_error(err),
+    };
+    let mut versions = Vec::with_capacity(metas.len());
+    for m in metas {
+        let Ok(created_at) = fmt_ts(m.created_at) else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        versions.push(ItemVersionMetaDto {
+            id: m.id,
+            item_id: m.item_id,
+            version_num: m.version_num,
+            dek_id: m.dek_id,
+            dek_epoch: m.dek_epoch,
+            field_manifest: m.field_manifest,
+            created_at,
+        });
+    }
+    Json(ListItemVersionsResponseDto { versions }).into_response()
+}
+
+async fn delete_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+    RawQuery(raw_query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let Ok(purge) = parse_purge_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    let (cap, action) = if purge {
+        (VaultCapability::Purge, "item.purge")
+    } else {
+        (VaultCapability::Delete, "item.trash")
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        cap,
+        action,
+    )
+    .await
+    {
+        return resp;
+    }
+    let expected_row_version = match parse_optional_row_version(&body) {
+        Ok(Some(v)) => v,
+        Ok(None) => item.row_version,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        action,
+        Some("item"),
+        Some(item_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    let res = if purge {
+        state
+            .vault_store
+            .purge_item(
+                caller.tenant_id,
+                vault_id,
+                item_id,
+                expected_row_version,
+                now,
+                Some(audit),
+            )
+            .await
+    } else {
+        state
+            .vault_store
+            .trash_item(
+                caller.tenant_id,
+                vault_id,
+                item_id,
+                expected_row_version,
+                now,
+                Some(audit),
+            )
+            .await
+    };
+    match res {
+        Ok(sync_seq) => Json(SyncSeqResponseDto { sync_seq }).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn restore_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        VaultCapability::Write,
+        "item.restore",
+    )
+    .await
+    {
+        return resp;
+    }
+    let expected_row_version = match parse_optional_row_version(&body) {
+        Ok(Some(v)) => v,
+        Ok(None) => item.row_version,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "item.restore",
+        Some("item"),
+        Some(item_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state
+        .vault_store
+        .restore_item(
+            caller.tenant_id,
+            vault_id,
+            item_id,
+            expected_row_version,
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        Ok(sync_seq) => Json(SyncSeqResponseDto { sync_seq }).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn revoke_key_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    if item.item_kind != VaultItemKind::Key {
+        return fail(StatusCode::BAD_REQUEST, "not_a_key_item");
+    }
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        VaultCapability::Write,
+        "key.revoke",
+    )
+    .await
+    {
+        return resp;
+    }
+    let expected_key_row_version = match parse_optional_row_version(&body) {
+        Ok(Some(v)) => v,
+        Ok(None) => match state
+            .vault_store
+            .read_key_meta(caller.tenant_id, vault_id, item_id)
+            .await
+        {
+            Ok(km) => km.row_version,
+            Err(err) => return map_store_error(err),
+        },
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "key.revoke",
+        Some("key"),
+        Some(item_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state
+        .vault_store
+        .revoke_key(
+            caller.tenant_id,
+            vault_id,
+            item_id,
+            expected_key_row_version,
+            caller.principal_kind,
+            Some(caller.user_id),
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        Ok(sync_seq) => Json(SyncSeqResponseDto { sync_seq }).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Links, Grants, Changes, Audit
+// ---------------------------------------------------------------------------
+
+async fn list_links(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let Ok(item_filter) = parse_optional_item_id_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        item_filter,
+        VaultCapability::ReadMeta,
+        "link.list",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let raw = match item_filter {
+        Some(item_id) => {
+            state
+                .vault_store
+                .list_item_links(caller.tenant_id, vault_id, item_id)
+                .await
+        }
+        None => {
+            state
+                .vault_store
+                .list_vault_links(caller.tenant_id, vault_id)
+                .await
+        }
+    };
+    let links_raw = match raw {
+        Ok(l) => l,
+        Err(err) => return map_store_error(err),
+    };
+    let mut links = Vec::with_capacity(links_raw.len());
+    for l in &links_raw {
+        match link_to_dto(l) {
+            Ok(d) => links.push(d),
+            Err(r) => return r,
+        }
+    }
+    Json(ListLinksResponseDto { links }).into_response()
+}
+
+async fn create_link(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let req: CreateItemLinkRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        Some(req.source_id),
+        VaultCapability::Write,
+        "link.create",
+    )
+    .await
+    {
+        return resp;
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let link = VaultItemLink {
+        tenant_id: caller.tenant_id,
+        vault_id,
+        link_kind: req.link_kind,
+        source_id: req.source_id,
+        source_kind: req.source_kind,
+        target_id: req.target_id,
+        target_kind: req.target_kind,
+        created_at: now,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "link.create",
+        Some("item"),
+        Some(req.source_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state.vault_store.create_item_link(&link, Some(audit)).await {
+        Ok(_) => match link_to_dto(&link) {
+            Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+            Err(r) => r,
+        },
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn parse_composite_link_id(raw: &str) -> Result<(ItemLinkKind, Id, Id), Response> {
+    let mut parts = raw.split(':');
+    let (Some(kind_s), Some(src_s), Some(dst_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_link_id"));
+    };
+    let kind = ItemLinkKind::parse(kind_s)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_link_id"))?;
+    let src = Id::parse_str(src_s).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_link_id"))?;
+    let dst = Id::parse_str(dst_s).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_link_id"))?;
+    Ok((kind, src, dst))
+}
+
+async fn delete_link(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, link_id)): Path<(Id, String)>,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let (link_kind, source_id, target_id) = match parse_composite_link_id(&link_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        Some(source_id),
+        VaultCapability::Write,
+        "link.delete",
+    )
+    .await
+    {
+        return resp;
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "link.delete",
+        Some("item"),
+        Some(source_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state
+        .vault_store
+        .delete_item_link(
+            caller.tenant_id,
+            vault_id,
+            link_kind,
+            source_id,
+            target_id,
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        Ok(sync_seq) => Json(SyncSeqResponseDto { sync_seq }).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+fn grant_to_dto(g: &VaultGrant) -> Result<GrantDto, Response> {
+    Ok(GrantDto {
+        id: g.id,
+        vault_id: g.vault_id,
+        scope_kind: g.scope_kind,
+        folder_id: g.folder_id,
+        item_id: g.item_id,
+        principal_kind: g.principal_kind,
+        principal_id: g.principal_id,
+        effect: g.effect,
+        permissions: g.permissions.clone(),
+        expires_at: g.expires_at.map(fmt_ts).transpose()?,
+        created_at: fmt_ts(g.created_at)?,
+        revoked_at: g.revoked_at.map(fmt_ts).transpose()?,
+    })
+}
+
+async fn list_grants(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::Grant,
+        "grant.list",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let grants_raw = match state
+        .vault_store
+        .list_grants(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(g) => g,
+        Err(err) => return map_store_error(err),
+    };
+    let mut grants = Vec::with_capacity(grants_raw.len());
+    for g in &grants_raw {
+        match grant_to_dto(g) {
+            Ok(d) => grants.push(d),
+            Err(r) => return r,
+        }
+    }
+    Json(ListGrantsResponseDto { grants }).into_response()
+}
+
+async fn create_grant(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let req: CreateGrantRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        req.folder_id,
+        req.item_id,
+        VaultCapability::Grant,
+        "grant.create",
+    )
+    .await
+    {
+        return resp;
+    }
+    if req.permissions.is_empty() {
+        return fail(StatusCode::BAD_REQUEST, "empty_permissions");
+    }
+    let canonical_perms: Vec<VaultCapability> = req
+        .permissions
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let expires_at = match req.expires_at {
+        Some(ref raw) => match parse_rfc3339_micros(raw) {
+            Ok(ts) => Some(ts),
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_expires_at"),
+        },
+        None => None,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let grant_id = Id::now_v7();
+    let grant = VaultGrant {
+        id: grant_id,
+        tenant_id: caller.tenant_id,
+        vault_id,
+        scope_kind: req.scope_kind,
+        folder_id: req.folder_id,
+        item_id: req.item_id,
+        principal_kind: req.principal_kind,
+        principal_id: req.principal_id,
+        effect: req.effect,
+        permissions: canonical_perms,
+        expires_at,
+        granted_by_kind: caller.principal_kind,
+        granted_by_id: Some(caller.user_id),
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "grant.create",
+        Some("grant"),
+        Some(grant_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state.vault_store.create_grant(&grant, Some(audit)).await {
+        Ok(_) => match grant_to_dto(&grant) {
+            Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+            Err(r) => r,
+        },
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn delete_grant(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, grant_id)): Path<(Id, Id)>,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::Grant,
+        "grant.revoke",
+    )
+    .await
+    {
+        return resp;
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "grant.revoke",
+        Some("grant"),
+        Some(grant_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    match state
+        .vault_store
+        .revoke_grant(caller.tenant_id, vault_id, grant_id, now, Some(audit))
+        .await
+    {
+        Ok(sync_seq) => Json(SyncSeqResponseDto { sync_seq }).into_response(),
+        Err(err) => map_store_error(err),
+    }
+}
+
+async fn list_changes(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let Ok(filter) = parse_changes_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::ReadMeta,
+        "vault.changes",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let raw = match state
+        .vault_store
+        .list_changes(caller.tenant_id, vault_id, filter.since_seq, filter.limit)
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => return map_store_error(err),
+    };
+    let mut changes = Vec::with_capacity(raw.len());
+    for c in raw {
+        let Ok(created_at) = fmt_ts(c.created_at) else {
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        };
+        changes.push(ChangeLogEntryDto {
+            sync_seq: c.sync_seq,
+            folder_id: c.folder_id,
+            entity_kind: c.entity_kind,
+            entity_id: c.entity_id,
+            item_kind: c.item_kind,
+            op: c.op,
+            created_at,
+        });
+    }
+    Json(ListChangesResponseDto {
+        vault_id,
+        sync_seq: vault.sync_seq,
+        min_sync_seq: vault.min_sync_seq,
+        changes,
+    })
+    .into_response()
+}
+
+fn audit_to_dto(a: &VaultAudit) -> Result<AuditEntryDto, Response> {
+    Ok(AuditEntryDto {
+        id: a.id,
+        chain_seq: a.chain_seq,
+        tenant_id: a.tenant_id,
+        vault_id: a.vault_id,
+        actor_kind: a.actor_kind,
+        actor_id: a.actor_id,
+        token_id: a.token_id,
+        action: a.action.clone(),
+        subject_kind: a.subject_kind.clone(),
+        subject_id: a.subject_id,
+        outcome: a.outcome,
+        detail_code: a.detail_code.clone(),
+        created_at: fmt_ts(a.created_at)?,
+    })
+}
+
+async fn list_audit(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let Ok(filter) = parse_audit_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    if let Some(vault_id) = filter.vault_id {
+        let vault = match state
+            .vault_store
+            .get_vault(caller.tenant_id, vault_id)
+            .await
+        {
+            Ok(v) if v.deleted_at.is_none() => v,
+            Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+            Err(err) => return map_store_error(err),
+        };
+        if let Err(resp) = authorize_vault(
+            &state,
+            &caller,
+            &vault,
+            None,
+            None,
+            VaultCapability::ReadMeta,
+            "audit.list",
+        )
+        .await
+        {
+            return resp;
+        }
+    } else if !caller.is_admin {
+        record_denied_audit(
+            &state,
+            &caller,
+            None,
+            "audit.list",
+            None,
+            None,
+            "admin_required",
+        )
+        .await;
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    // Fetch up to 4096 rows from after_seq when filtering by vault_id so we return up to `filter.limit` matching rows.
+    let fetch_limit = if filter.vault_id.is_some() {
+        4096
+    } else {
+        filter.limit
+    };
+    let rows = match state
+        .vault_store
+        .list_audit(caller.tenant_id, filter.after_seq, fetch_limit)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return map_store_error(err),
+    };
+    let mut audit = Vec::new();
+    for entry in rows {
+        if let Some(vid) = filter.vault_id
+            && entry.vault_id != Some(vid)
+        {
+            continue;
+        }
+        match audit_to_dto(&entry) {
+            Ok(d) => audit.push(d),
+            Err(r) => return r,
+        }
+        if audit.len() >= filter.limit {
+            break;
+        }
+    }
+    Json(ListAuditResponseDto { audit }).into_response()
+}

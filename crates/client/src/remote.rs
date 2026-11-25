@@ -1,0 +1,912 @@
+//! Async HTTP client for `vaelsguard-server` supporting both browser-session+CSRF and API key auth.
+
+use std::fmt;
+use std::sync::{Arc, RwLock};
+
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use url::Url;
+use vaelsguard_core::api::{
+    AssignMemberRoleRequestDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
+    CreateFolderRequestDto, CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto,
+    CreateVaultRequestDto, FolderDto, GrantDto, ItemDetailDto, ItemLinkDto, ItemSummaryDto,
+    ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto, ListFoldersResponseDto,
+    ListGrantsResponseDto, ListItemVersionsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
+    ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto, MeResponseDto,
+    RevealItemRequestDto, RevealItemResponseDto, RowVersionRequestDto, SyncSeqResponseDto,
+    UnsealRequestDto, UpdateItemRequestDto, VaultDto, VaultHealthDto, VaultStatusDto,
+    WireSecretText,
+};
+use vaelsguard_core::{Id, SecretBytes, SecretText, VaultItemKind, VgUri};
+
+use crate::error::ClientError;
+use crate::uri_extract::extract_vg_field;
+
+/// Authentication mode held by [`RemoteClient`].
+#[derive(Clone)]
+enum RemoteAuth {
+    Anonymous,
+    Session {
+        session_cookie_name: String,
+        csrf_cookie_name: String,
+        session: Option<SecretText>,
+        csrf: Option<SecretText>,
+    },
+    ApiKey(SecretText),
+}
+
+impl fmt::Debug for RemoteAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Anonymous => f.write_str("RemoteAuth::Anonymous"),
+            Self::Session {
+                session_cookie_name,
+                csrf_cookie_name,
+                session,
+                csrf,
+            } => f
+                .debug_struct("RemoteAuth::Session")
+                .field("session_cookie_name", session_cookie_name)
+                .field("csrf_cookie_name", csrf_cookie_name)
+                .field("has_session", &session.is_some())
+                .field("has_csrf", &csrf.is_some())
+                .finish(),
+            Self::ApiKey(_) => f.write_str("RemoteAuth::ApiKey([redacted])"),
+        }
+    }
+}
+
+/// Async HTTP client for a remote `vaelsguard-server` instance.
+///
+/// Uses `reqwest` with `rustls-tls-webpki-roots` and redirects disabled by default.
+#[derive(Clone)]
+pub struct RemoteClient {
+    http: Client,
+    base_url: String,
+    origin: String,
+    auth: Arc<RwLock<RemoteAuth>>,
+}
+
+impl fmt::Debug for RemoteClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteClient")
+            .field("base_url", &self.base_url)
+            .field("origin", &self.origin)
+            .field("auth", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
+struct SignInBody<'a> {
+    email: &'a str,
+    password: WireSecretText,
+}
+
+impl RemoteClient {
+    /// Construct an unauthenticated client targeting `base_url` (e.g. `http://127.0.0.1:8787`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::InvalidInput`] if `base_url` is not a valid `http://` or `https://` URL.
+    pub fn new(base_url: &str) -> Result<Self, ClientError> {
+        let parsed = Url::parse(base_url).map_err(|_| ClientError::InvalidInput("invalid URL"))?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return Err(ClientError::InvalidInput("URL must be http or https"));
+        }
+        let origin = parsed.origin().unicode_serialization();
+        let trimmed = base_url.trim_end_matches('/').to_owned();
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| ClientError::Transport)?;
+
+        Ok(Self {
+            http,
+            base_url: trimmed,
+            origin,
+            auth: Arc::new(RwLock::new(RemoteAuth::Anonymous)),
+        })
+    }
+
+    /// Construct a client authenticated with a Bearer API key (never sends `Cookie` headers).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::InvalidInput`] if `base_url` is invalid or `api_key` is empty.
+    pub fn with_api_key(base_url: &str, api_key: SecretText) -> Result<Self, ClientError> {
+        if api_key.is_empty()
+            || api_key
+                .as_bytes()
+                .iter()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(ClientError::InvalidInput("invalid API key"));
+        }
+        let client = Self::new(base_url)?;
+        *client.auth.write().map_err(|_| ClientError::Transport)? = RemoteAuth::ApiKey(api_key);
+        Ok(client)
+    }
+
+    /// Base URL string (without trailing slash).
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Sign in with email and password, capturing the `HttpOnly` session cookie and CSRF token.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::AuthFailed`] on invalid credentials or [`ClientError`] on failure.
+    pub async fn sign_in(&self, email: &str, password: &SecretText) -> Result<(), ClientError> {
+        {
+            let mut guard = self.auth.write().map_err(|_| ClientError::Transport)?;
+            *guard = RemoteAuth::Session {
+                session_cookie_name: "neotales.session".to_owned(),
+                csrf_cookie_name: "neotales.csrf".to_owned(),
+                session: None,
+                csrf: None,
+            };
+        }
+        // Fetch initial CSRF cookie from GET /session (returns 401 while setting CSRF cookie).
+        let resp = self
+            .send_raw(Method::GET, "/session", Option::<&()>::None)
+            .await?;
+        if !resp.status().is_success() && resp.status() != StatusCode::UNAUTHORIZED {
+            return Err(map_status_error(resp.status()));
+        }
+
+        let body = SignInBody {
+            email,
+            password: WireSecretText::new(password.clone()),
+        };
+        let sign_in_resp = self.send_raw(Method::POST, "/sign-in", Some(&body)).await?;
+        if !sign_in_resp.status().is_success() {
+            return Err(map_status_error(sign_in_resp.status()));
+        }
+        Ok(())
+    }
+
+    /// Query `GET /health`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on transport or decode failure.
+    pub async fn health(&self) -> Result<VaultHealthDto, ClientError> {
+        self.request_json(Method::GET, "/health", Option::<&()>::None)
+            .await
+    }
+
+    /// Query `GET /api/v1/vault/status`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn vault_status(&self) -> Result<VaultStatusDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/vault/status", Option::<&()>::None)
+            .await
+    }
+
+    /// Unseal the server with a 64-character hex KEK (`POST /api/v1/vault/unseal`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if unauthorized, invalid KEK, or transport fails.
+    pub async fn unseal_with_hex(
+        &self,
+        kek_hex: SecretText,
+        kek_id: Option<String>,
+    ) -> Result<VaultStatusDto, ClientError> {
+        let req = UnsealRequestDto {
+            kek_hex: Some(WireSecretText::new(kek_hex)),
+            passphrase: None,
+            kek_id,
+        };
+        self.request_json(Method::POST, "/api/v1/vault/unseal", Some(&req))
+            .await
+    }
+
+    /// Unseal the server with an Argon2id-derived passphrase (`POST /api/v1/vault/unseal`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if unauthorized, wrong passphrase, or transport fails.
+    pub async fn unseal_with_passphrase(
+        &self,
+        passphrase: SecretText,
+        kek_id: Option<String>,
+    ) -> Result<VaultStatusDto, ClientError> {
+        let req = UnsealRequestDto {
+            kek_hex: None,
+            passphrase: Some(WireSecretText::new(passphrase)),
+            kek_id,
+        };
+        self.request_json(Method::POST, "/api/v1/vault/unseal", Some(&req))
+            .await
+    }
+
+    /// Seal the server (`POST /api/v1/vault/seal`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn seal(&self) -> Result<VaultStatusDto, ClientError> {
+        self.request_json(Method::POST, "/api/v1/vault/seal", Option::<&()>::None)
+            .await
+    }
+
+    /// Query `GET /api/v1/me`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn me(&self) -> Result<MeResponseDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/me", Option::<&()>::None)
+            .await
+    }
+
+    /// List API keys (`GET /api/v1/api-keys`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_api_keys(&self) -> Result<ListApiKeysResponseDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/api-keys", Option::<&()>::None)
+            .await
+    }
+
+    /// Create an API key (`POST /api/v1/api-keys`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn create_api_key(
+        &self,
+        req: &CreateApiKeyRequestDto,
+    ) -> Result<CreateApiKeyResponseDto, ClientError> {
+        self.request_json(Method::POST, "/api/v1/api-keys", Some(req))
+            .await
+    }
+
+    /// Revoke an API key (`DELETE /api/v1/api-keys/{id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn revoke_api_key(&self, key_id: Id) -> Result<(), ClientError> {
+        self.request_empty(
+            Method::DELETE,
+            &format!("/api/v1/api-keys/{key_id}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// List tenant roles (`GET /api/v1/roles`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_roles(&self) -> Result<ListRolesResponseDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/roles", Option::<&()>::None)
+            .await
+    }
+
+    /// List tenant members (`GET /api/v1/members`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_members(&self) -> Result<ListMembersResponseDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/members", Option::<&()>::None)
+            .await
+    }
+
+    /// Assign a role to a member (`POST /api/v1/members/{user_id}/roles`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn assign_member_role(&self, user_id: Id, role: &str) -> Result<(), ClientError> {
+        let req = AssignMemberRoleRequestDto {
+            role: role.to_owned(),
+        };
+        self.request_empty(
+            Method::POST,
+            &format!("/api/v1/members/{user_id}/roles"),
+            Some(&req),
+        )
+        .await
+    }
+
+    /// Remove a role from a member (`DELETE /api/v1/members/{user_id}/roles/{role}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn remove_member_role(&self, user_id: Id, role: &str) -> Result<(), ClientError> {
+        self.request_empty(
+            Method::DELETE,
+            &format!("/api/v1/members/{user_id}/roles/{role}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// List accessible vaults (`GET /api/v1/vaults`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_vaults(&self) -> Result<Vec<VaultDto>, ClientError> {
+        let resp: ListVaultsResponseDto = self
+            .request_json(Method::GET, "/api/v1/vaults", Option::<&()>::None)
+            .await?;
+        Ok(resp.vaults)
+    }
+
+    /// Create a vault (`POST /api/v1/vaults`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn create_vault(&self, req: &CreateVaultRequestDto) -> Result<VaultDto, ClientError> {
+        self.request_json(Method::POST, "/api/v1/vaults", Some(req))
+            .await
+    }
+
+    /// Delete (trash) a vault (`DELETE /api/v1/vaults/{vault_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn delete_vault(
+        &self,
+        vault_id: Id,
+        expected_row_version: Option<u64>,
+    ) -> Result<(), ClientError> {
+        let body = expected_row_version.map(|v| RowVersionRequestDto {
+            expected_row_version: v,
+        });
+        self.request_empty(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{vault_id}"),
+            body.as_ref(),
+        )
+        .await
+    }
+
+    /// List folders in a vault (`GET /api/v1/vaults/{vault_id}/folders`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_folders(&self, vault_id: Id) -> Result<Vec<FolderDto>, ClientError> {
+        let resp: ListFoldersResponseDto = self
+            .request_json(
+                Method::GET,
+                &format!("/api/v1/vaults/{vault_id}/folders"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(resp.folders)
+    }
+
+    /// Create a folder (`POST /api/v1/vaults/{vault_id}/folders`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn create_folder(
+        &self,
+        vault_id: Id,
+        req: &CreateFolderRequestDto,
+    ) -> Result<FolderDto, ClientError> {
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/folders"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Delete (trash) a folder (`DELETE /api/v1/vaults/{vault_id}/folders/{folder_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn delete_folder(
+        &self,
+        vault_id: Id,
+        folder_id: Id,
+        expected_row_version: Option<u64>,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        let body = expected_row_version.map(|v| RowVersionRequestDto {
+            expected_row_version: v,
+        });
+        self.request_json(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{vault_id}/folders/{folder_id}"),
+            body.as_ref(),
+        )
+        .await
+    }
+
+    /// List item metadata in a vault (`GET /api/v1/vaults/{vault_id}/items`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_items(
+        &self,
+        vault_id: Id,
+        kind: Option<VaultItemKind>,
+        include_deleted: bool,
+        query: Option<&str>,
+    ) -> Result<Vec<ItemSummaryDto>, ClientError> {
+        let mut url = Url::parse(&format!("{}/api/v1/vaults/{vault_id}/items", self.base_url))
+            .map_err(|_| ClientError::InvalidInput("invalid url"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(k) = kind {
+                pairs.append_pair("kind", k.as_str());
+            }
+            if include_deleted {
+                pairs.append_pair("include_deleted", "true");
+            }
+            if let Some(q) = query {
+                pairs.append_pair("q", q);
+            }
+        }
+        let path_and_query = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_owned(),
+        };
+        let resp: ListItemsResponseDto = self
+            .request_json(Method::GET, &path_and_query, Option::<&()>::None)
+            .await?;
+        Ok(resp.items)
+    }
+
+    /// Create an item (`POST /api/v1/vaults/{vault_id}/items`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn create_item(
+        &self,
+        vault_id: Id,
+        req: &CreateItemRequestDto,
+    ) -> Result<ItemSummaryDto, ClientError> {
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/items"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Fetch item metadata + aux metadata + links (`GET /api/v1/vaults/{vault_id}/items/{item_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn get_item(&self, vault_id: Id, item_id: Id) -> Result<ItemDetailDto, ClientError> {
+        self.request_json(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Update an item (`PUT /api/v1/vaults/{vault_id}/items/{item_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn update_item(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+        req: &UpdateItemRequestDto,
+    ) -> Result<ItemSummaryDto, ClientError> {
+        self.request_json(
+            Method::PUT,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Reveal an item payload (`POST /api/v1/vaults/{vault_id}/items/{item_id}/reveal`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn reveal_item(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+        version_num: Option<u64>,
+    ) -> Result<RevealItemResponseDto, ClientError> {
+        let req = RevealItemRequestDto { version_num };
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/reveal"),
+            Some(&req),
+        )
+        .await
+    }
+
+    /// List item version metadata (`GET /api/v1/vaults/{vault_id}/items/{item_id}/versions`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_item_versions(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<ListItemVersionsResponseDto, ClientError> {
+        self.request_json(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/versions"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Trash or hard-purge an item (`DELETE /api/v1/vaults/{vault_id}/items/{item_id}[?purge=true]`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn delete_item(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+        purge: bool,
+        expected_row_version: Option<u64>,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        let path = if purge {
+            format!("/api/v1/vaults/{vault_id}/items/{item_id}?purge=true")
+        } else {
+            format!("/api/v1/vaults/{vault_id}/items/{item_id}")
+        };
+        let body = expected_row_version.map(|v| RowVersionRequestDto {
+            expected_row_version: v,
+        });
+        self.request_json(Method::DELETE, &path, body.as_ref())
+            .await
+    }
+
+    /// Restore a trashed item (`POST /api/v1/vaults/{vault_id}/items/{item_id}/restore`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn restore_item(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+        expected_row_version: Option<u64>,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        let body = expected_row_version.map(|v| RowVersionRequestDto {
+            expected_row_version: v,
+        });
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/restore"),
+            body.as_ref(),
+        )
+        .await
+    }
+
+    /// Revoke a `Key` item (`POST /api/v1/vaults/{vault_id}/items/{item_id}/revoke`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn revoke_key_item(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+        expected_key_row_version: Option<u64>,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        let body = expected_key_row_version.map(|v| RowVersionRequestDto {
+            expected_row_version: v,
+        });
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/revoke"),
+            body.as_ref(),
+        )
+        .await
+    }
+
+    /// List links in a vault (`GET /api/v1/vaults/{vault_id}/links`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_links(
+        &self,
+        vault_id: Id,
+        item_id: Option<Id>,
+    ) -> Result<Vec<ItemLinkDto>, ClientError> {
+        let path = match item_id {
+            Some(id) => format!("/api/v1/vaults/{vault_id}/links?item_id={id}"),
+            None => format!("/api/v1/vaults/{vault_id}/links"),
+        };
+        let resp: ListLinksResponseDto = self
+            .request_json(Method::GET, &path, Option::<&()>::None)
+            .await?;
+        Ok(resp.links)
+    }
+
+    /// Create an item link (`POST /api/v1/vaults/{vault_id}/links`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn create_link(
+        &self,
+        vault_id: Id,
+        req: &CreateItemLinkRequestDto,
+    ) -> Result<ItemLinkDto, ClientError> {
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/links"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Delete an item link (`DELETE /api/v1/vaults/{vault_id}/links/{composite_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn delete_link(
+        &self,
+        vault_id: Id,
+        link: &ItemLinkDto,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        self.request_json(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{vault_id}/links/{}", link.composite_id()),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// List ACL grants on a vault (`GET /api/v1/vaults/{vault_id}/grants`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_grants(&self, vault_id: Id) -> Result<Vec<GrantDto>, ClientError> {
+        let resp: ListGrantsResponseDto = self
+            .request_json(
+                Method::GET,
+                &format!("/api/v1/vaults/{vault_id}/grants"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(resp.grants)
+    }
+
+    /// Create an ACL grant (`POST /api/v1/vaults/{vault_id}/grants`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn create_grant(
+        &self,
+        vault_id: Id,
+        req: &CreateGrantRequestDto,
+    ) -> Result<GrantDto, ClientError> {
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/grants"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Revoke an ACL grant (`DELETE /api/v1/vaults/{vault_id}/grants/{grant_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn revoke_grant(
+        &self,
+        vault_id: Id,
+        grant_id: Id,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        self.request_json(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{vault_id}/grants/{grant_id}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Fetch vault change log (`GET /api/v1/vaults/{vault_id}/changes`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_changes(
+        &self,
+        vault_id: Id,
+        since_seq: u64,
+        limit: usize,
+    ) -> Result<ListChangesResponseDto, ClientError> {
+        self.request_json(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}/changes?since_seq={since_seq}&limit={limit}"),
+            Option::<&()>::None,
+        )
+        .await
+    }
+
+    /// Fetch audit entries (`GET /api/v1/audit`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn list_audit(
+        &self,
+        vault_id: Option<Id>,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<ListAuditResponseDto, ClientError> {
+        let path = match vault_id {
+            Some(vid) => {
+                format!("/api/v1/audit?vault_id={vid}&after_seq={after_seq}&limit={limit}")
+            }
+            None => format!("/api/v1/audit?after_seq={after_seq}&limit={limit}"),
+        };
+        self.request_json(Method::GET, &path, Option::<&()>::None)
+            .await
+    }
+
+    /// Resolve a `vg://<vault-slug>/<kind>/<path>[#<field>]` URI against a `ServerSealed` vault.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the vault or item is missing, disabled, revoked, sealed,
+    /// `client_e2ee_double` (requires local DEK), or `#field` is not found.
+    pub async fn resolve_vg_uri(&self, uri: &VgUri) -> Result<SecretBytes, ClientError> {
+        let vaults = self.list_vaults().await?;
+        let vault = vaults
+            .into_iter()
+            .find(|v| v.slug == uri.vault_slug.as_str())
+            .ok_or(ClientError::NotFound)?;
+        let items = self
+            .list_items(vault.id, Some(uri.kind), false, None)
+            .await?;
+        let item = items
+            .into_iter()
+            .find(|i| i.path == uri.path.as_str() && !i.disabled)
+            .ok_or(ClientError::NotFound)?;
+        match self.reveal_item(vault.id, item.id, None).await? {
+            RevealItemResponseDto::ServerSealed { payload, .. } => {
+                extract_vg_field(payload, uri.field.as_deref())
+            }
+            RevealItemResponseDto::ClientE2eeDouble { .. } => Err(ClientError::InvalidInput(
+                "cannot resolve client_e2ee_double URI without local vault DEK",
+            )),
+        }
+    }
+
+    async fn request_json<B: Serialize, R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<R, ClientError> {
+        let resp = self.send_raw(method, path, body).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(map_status_error(status));
+        }
+        resp.json::<R>().await.map_err(|_| ClientError::Decode)
+    }
+
+    async fn request_empty<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(), ClientError> {
+        let resp = self.send_raw(method, path, body).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(map_status_error(status));
+        }
+        Ok(())
+    }
+
+    async fn send_raw<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Response, ClientError> {
+        let url = format!("{}{}", self.base_url, path);
+        let mut req = self.http.request(method.clone(), url);
+
+        let is_unsafe = matches!(
+            method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        );
+        let headers = self.build_auth_headers(is_unsafe)?;
+        req = req.headers(headers);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+
+        let resp = req.send().await.map_err(|_| ClientError::Transport)?;
+        self.remember_cookies(resp.headers())?;
+        Ok(resp)
+    }
+
+    fn build_auth_headers(&self, is_unsafe: bool) -> Result<HeaderMap, ClientError> {
+        let mut headers = HeaderMap::new();
+        let guard = self.auth.read().map_err(|_| ClientError::Transport)?;
+        match &*guard {
+            RemoteAuth::Anonymous => {}
+            RemoteAuth::ApiKey(key) => {
+                let mut auth_val = format!("Bearer {}", key.as_str());
+                let hv = HeaderValue::from_str(&auth_val)
+                    .map_err(|_| ClientError::InvalidInput("invalid api key header"))?;
+                zeroize::Zeroize::zeroize(&mut auth_val);
+                headers.insert(header::AUTHORIZATION, hv);
+            }
+            RemoteAuth::Session {
+                session_cookie_name,
+                csrf_cookie_name,
+                session,
+                csrf,
+            } => {
+                let mut pairs = Vec::new();
+                if let Some(s) = session {
+                    pairs.push(format!("{session_cookie_name}={}", s.as_str()));
+                }
+                if let Some(c) = csrf {
+                    pairs.push(format!("{csrf_cookie_name}={}", c.as_str()));
+                }
+                if !pairs.is_empty() {
+                    let mut joined = pairs.join("; ");
+                    let hv = HeaderValue::from_str(&joined)
+                        .map_err(|_| ClientError::InvalidInput("invalid cookie header"))?;
+                    zeroize::Zeroize::zeroize(&mut joined);
+                    headers.insert(header::COOKIE, hv);
+                }
+                if is_unsafe {
+                    let origin_hv = HeaderValue::from_str(&self.origin)
+                        .map_err(|_| ClientError::InvalidInput("invalid origin"))?;
+                    headers.insert(header::ORIGIN, origin_hv);
+                    if let Some(c) = csrf {
+                        let csrf_hv = HeaderValue::from_str(c.as_str())
+                            .map_err(|_| ClientError::InvalidInput("invalid csrf token"))?;
+                        headers.insert("x-csrf-token", csrf_hv);
+                    }
+                }
+            }
+        }
+        Ok(headers)
+    }
+
+    fn remember_cookies(&self, resp_headers: &HeaderMap) -> Result<(), ClientError> {
+        let mut guard = self.auth.write().map_err(|_| ClientError::Transport)?;
+        let RemoteAuth::Session {
+            session_cookie_name,
+            csrf_cookie_name,
+            session,
+            csrf,
+        } = &mut *guard
+        else {
+            return Ok(());
+        };
+        for value in resp_headers.get_all(header::SET_COOKIE) {
+            let Ok(text) = value.to_str() else {
+                continue;
+            };
+            let pair = text.split(';').next().unwrap_or("");
+            let Some((name, val)) = pair.split_once('=') else {
+                continue;
+            };
+            if val.is_empty() {
+                continue;
+            }
+            if name == "neotales.session" || name == "__Host-neotales.session" {
+                name.clone_into(session_cookie_name);
+                *session = Some(SecretText::new(val));
+            } else if name == "neotales.csrf" || name == "__Host-neotales.csrf" {
+                name.clone_into(csrf_cookie_name);
+                *csrf = Some(SecretText::new(val));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn map_status_error(status: StatusCode) -> ClientError {
+    match status {
+        StatusCode::BAD_REQUEST => ClientError::InvalidInput("bad request"),
+        StatusCode::UNAUTHORIZED => ClientError::AuthFailed,
+        StatusCode::FORBIDDEN => ClientError::Forbidden,
+        StatusCode::NOT_FOUND => ClientError::NotFound,
+        StatusCode::CONFLICT => ClientError::Conflict,
+        StatusCode::GONE => ClientError::KeyRevoked,
+        StatusCode::SERVICE_UNAVAILABLE => ClientError::VaultSealed,
+        other => ClientError::HttpStatus(other.as_u16()),
+    }
+}

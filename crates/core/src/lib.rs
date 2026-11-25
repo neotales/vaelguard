@@ -19,6 +19,7 @@
 //! assert!(PayloadCodec::decode_for_item_kind(encoded.expose(), VaultItemKind::Secret).is_ok());
 //! ```
 
+pub mod api;
 pub mod codec;
 pub mod secret;
 pub mod store;
