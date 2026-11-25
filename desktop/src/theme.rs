@@ -56,9 +56,21 @@ impl ThemePreset {
     }
 }
 
+/// Maximum accepted size for a custom JSON theme document (`64 KiB`).
+pub const MAX_THEME_JSON_BYTES: usize = 64 * 1024;
+/// Maximum number of entries allowed in any JSON object map inside a custom theme.
+const MAX_THEME_OBJECT_ENTRIES: usize = 128;
+
 /// Errors produced when parsing or validating a custom theme JSON document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThemeLoadError {
+    /// Custom theme JSON exceeded [`MAX_THEME_JSON_BYTES`].
+    Oversized {
+        /// Actual byte length supplied.
+        actual: usize,
+        /// Maximum allowed byte length.
+        max: usize,
+    },
     /// Invalid JSON or missing `"light"`/`"dark"` appearance section in [`Theme::from_json`].
     InvalidTheme(String),
     /// A required semantic color token (`bg`, `text`, or `accent`) was omitted.
@@ -68,6 +80,12 @@ pub enum ThemeLoadError {
 impl fmt::Display for ThemeLoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Oversized { actual, max } => {
+                write!(
+                    f,
+                    "theme JSON exceeds maximum size ({actual} > {max} bytes)"
+                )
+            }
             Self::InvalidTheme(msg) => write!(f, "invalid theme JSON: {msg}"),
             Self::MissingToken(tok) => write!(f, "theme JSON missing required token `{tok}`"),
         }
@@ -435,7 +453,17 @@ fn apply_status_color(theme: &Theme, token: &str, bg: Color, slot: &mut rune_kit
 /// Returns [`ThemeLoadError`] if the JSON is malformed, lacks the requested appearance
 /// section, or omits any required semantic token.
 pub fn load_theme_json(src: &str, dark: bool) -> Result<DesktopTheme, ThemeLoadError> {
-    let rune_theme = Theme::from_json(src, dark).map_err(ThemeLoadError::InvalidTheme)?;
+    if src.len() > MAX_THEME_JSON_BYTES {
+        return Err(ThemeLoadError::Oversized {
+            actual: src.len(),
+            max: MAX_THEME_JSON_BYTES,
+        });
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(src).map_err(|e| ThemeLoadError::InvalidTheme(e.to_string()))?;
+    validate_theme_value(&value)?;
+
+    let rune_theme = Theme::from_value(&value, dark).map_err(ThemeLoadError::InvalidTheme)?;
     let bg = rune_theme
         .try_color("bg")
         .ok_or(ThemeLoadError::MissingToken("bg"))?;
@@ -458,6 +486,69 @@ pub fn load_theme_json(src: &str, dark: bool) -> Result<DesktopTheme, ThemeLoadE
         rune_theme,
         seed: PaletteSeed { bg, fg, accent },
     })
+}
+
+fn is_valid_ascii_hex_color(s: &str) -> bool {
+    let Some(hex_digits) = s.strip_prefix('#') else {
+        return false;
+    };
+    matches!(hex_digits.len(), 3 | 6 | 8) && hex_digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_theme_value(value: &serde_json::Value) -> Result<(), ThemeLoadError> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| ThemeLoadError::InvalidTheme("root must be a JSON object".to_owned()))?;
+    if root.len() > MAX_THEME_OBJECT_ENTRIES {
+        return Err(ThemeLoadError::InvalidTheme(
+            "root object exceeds maximum entry limit".to_owned(),
+        ));
+    }
+
+    for section in ["palette", "light", "dark"] {
+        if let Some(sec_val) = root.get(section) {
+            let obj = sec_val.as_object().ok_or_else(|| {
+                ThemeLoadError::InvalidTheme(format!("{section:?} must be a JSON object"))
+            })?;
+            if obj.len() > MAX_THEME_OBJECT_ENTRIES {
+                return Err(ThemeLoadError::InvalidTheme(format!(
+                    "{section:?} exceeds maximum entry limit"
+                )));
+            }
+            for (k, v) in obj {
+                let Some(s) = v.as_str() else {
+                    continue;
+                };
+                if (section == "palette" || s.starts_with('#')) && !is_valid_ascii_hex_color(s) {
+                    return Err(ThemeLoadError::InvalidTheme(format!(
+                        "invalid hex color for token {k:?}"
+                    )));
+                }
+            }
+        }
+    }
+
+    if let Some(nums) = root.get("numbers") {
+        let obj = nums.as_object().ok_or_else(|| {
+            ThemeLoadError::InvalidTheme("\"numbers\" must be a JSON object".to_owned())
+        })?;
+        if obj.len() > MAX_THEME_OBJECT_ENTRIES {
+            return Err(ThemeLoadError::InvalidTheme(
+                "\"numbers\" exceeds maximum entry limit".to_owned(),
+            ));
+        }
+        for (k, v) in obj {
+            if let Some(n) = v.as_f64()
+                && !n.is_finite()
+            {
+                return Err(ThemeLoadError::InvalidTheme(format!(
+                    "non-finite number for token {k:?}"
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Active theme state supporting live preset switching and custom JSON overrides.

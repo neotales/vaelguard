@@ -19,7 +19,7 @@ pub use backend::{
     RevealedSecret, RevealedSecretField, VaultSummary, classify_expiry,
 };
 pub use theme::{
-    DesktopTheme, OklchSpec, ThemeLoadError, ThemePreset, ThemeState, load_theme_json,
-    preset_theme_json,
+    DesktopTheme, MAX_THEME_JSON_BYTES, OklchSpec, ThemeLoadError, ThemePreset, ThemeState,
+    load_theme_json, preset_theme_json,
 };
 pub use ui::{DesktopApp, RightPaneView, app_spec, view};
