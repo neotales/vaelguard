@@ -22,8 +22,9 @@ use vaelsguard_core::{
     VaultKind,
 };
 use vaelsguard_desktop::{
-    BackendMode, DesktopApp, DesktopBackend, ExpiryState, RevealedPayload, ThemeLoadError,
-    ThemePreset, ThemeState, app_spec, classify_expiry, load_theme_json, preset_theme_json, view,
+    BackendMode, DesktopApp, DesktopBackend, ExpiryState, MAX_THEME_JSON_BYTES, RevealedPayload,
+    ThemeLoadError, ThemePreset, ThemeState, app_spec, classify_expiry, load_theme_json,
+    preset_theme_json, view,
 };
 use vaelsguard_seal::LocalPasswordParams;
 use vaelsguard_server::{KEY_LEN, Settings, app_with};
@@ -150,6 +151,23 @@ fn theme_presets_and_custom_json_validation() {
     // Missing requested appearance section must fail gracefully.
     let light_err = load_theme_json(custom_json, false).unwrap_err();
     assert!(matches!(light_err, ThemeLoadError::InvalidTheme(_)));
+
+    // Oversized custom theme JSON (> MAX_THEME_JSON_BYTES) must be rejected without mutating state.
+    let padding = " ".repeat(MAX_THEME_JSON_BYTES + 32);
+    let oversized_json = format!(
+        "{{\"name\":\"Big\",{padding}\"dark\":{{\"bg\":\"#000\",\"text\":\"#fff\",\"accent\":\"#0ff\"}}}}"
+    );
+    let oversized_err = state.apply_json(&oversized_json, true).unwrap_err();
+    assert!(matches!(oversized_err, ThemeLoadError::Oversized { .. }));
+    assert_eq!(state.active_label(), "Nordic Slate");
+
+    // Non-ASCII 3-byte hex string like "#éa" must fail cleanly without panicking in rune-core's hex().
+    let non_ascii_hex = r##"{
+        "name": "BadUtf8Hex",
+        "dark": { "bg": "#éa", "text": "#ffffff", "accent": "#38bdf8" }
+    }"##;
+    let hex_err = load_theme_json(non_ascii_hex, true).unwrap_err();
+    assert!(matches!(hex_err, ThemeLoadError::InvalidTheme(_)));
 }
 
 #[tokio::test]
@@ -460,12 +478,15 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .reveal_item(personal.id, secret_item.id, None)
         .await
         .unwrap();
+    assert_eq!(revealed.as_display_text(), "password: s3cr3t-v2");
     match &revealed.payload {
         RevealedPayload::SecretKv { fields } => {
             assert_eq!(fields[0].value.expose(), b"s3cr3t-v2");
         }
         other => panic!("unexpected revealed payload: {other:?}"),
     }
+    assert!(!format!("{backend:?}").contains("s3cr3t-v2"));
+    assert!(!format!("{backend:?}").contains("correct-horse-battery-staple-2026"));
     backend.hide_revealed();
     assert!(backend.revealed().is_none());
 
@@ -572,7 +593,10 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .unwrap();
     let api_key_id = created_key.meta.id;
     let api_key_secret = created_key.secret_key.clone();
+    let api_key_raw_copy = api_key_secret.as_str().to_owned();
     assert!(format!("{created_key:?}").contains("[redacted]"));
+    assert!(!format!("{restored_backend:?}").contains(&api_key_raw_copy));
+    assert!(!format!("{restored_backend:?}").contains("OwnerPassword#2026!"));
 
     let mut api_backend = DesktopBackend::new();
     api_backend.set_mode(BackendMode::Remote);
@@ -794,7 +818,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
         find_a11y_node(&tree, "status-badge").unwrap()["name"],
         "Local Unlocked"
     );
-    assert!(find_a11y_node(&tree, "theme-selector").is_some());
+    assert!(find_a11y_node(&tree, "theme-selector-trigger").is_some());
     assert!(find_a11y_node(&tree, "lock-toggle-btn").is_some());
     assert!(find_a11y_node(&tree, "backup-sync-btn").is_some());
     assert!(find_a11y_node(&tree, "vault-personal").is_some());
@@ -807,7 +831,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     let entry_key = format!("entry-{secret_id}");
     assert!(find_a11y_node(&tree, &entry_key).is_some());
 
-    // 2. Click entry -> Reveal -> SecretCopy -> Hide & Wipe via AccessKit actions.
+    // 2. Click entry -> Reveal -> verify AccessKit hides revealed secret -> SecretCopy -> Hide & Wipe.
     assert!(rt.accessibility_action(&entry_key, Ak::Click, None));
     rt.frame(0.0);
     let tree = rt.accessibility_json();
@@ -817,9 +841,14 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
 
     assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
     rt.frame(0.0);
-    assert!(rt.state.backend.revealed().is_some());
+    let revealed = rt.state.backend.revealed().unwrap();
+    assert_eq!(revealed.as_display_text(), "sk_test_123456");
     let tree = rt.accessibility_json();
     assert!(find_a11y_node(&tree, "revealed-payload-box").is_some());
+    assert!(
+        !tree.to_string().contains("sk_test_123456"),
+        "AccessKit tree must NEVER contain revealed secret plaintext"
+    );
 
     assert!(rt.accessibility_action("copy-secret-btn", Ak::Click, None));
     rt.frame(0.0);
@@ -839,10 +868,17 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
         VaultItemKind::Certificate
     );
 
-    // 4. Switch theme live to High Contrast and render a full headless GPU frame via Gpu::headless().
+    // 4. Switch themes Dark -> Light -> HighContrast and render a full headless GPU frame via Gpu::headless().
+    assert_eq!(rt.state.theme.preset(), Some(ThemePreset::Dark));
+    rt.update(|s, _| s.theme.set_preset(ThemePreset::Light));
+    rt.frame(0.0);
+    assert_eq!(rt.state.theme.preset(), Some(ThemePreset::Light));
+    assert_eq!(rt.state.theme.active_label(), "Vaelsguard Light");
+
     rt.update(|s, _| s.theme.set_preset(ThemePreset::HighContrast));
     rt.settle_all();
     rt.frame(0.0);
+    assert_eq!(rt.state.theme.preset(), Some(ThemePreset::HighContrast));
     assert!(!rt.instances.is_empty());
 
     let gpu = Gpu::headless();
@@ -869,12 +905,26 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
         "headless GPU frame must render distinct UI pixels"
     );
 
-    // 5. Lock via AccessKit button and verify zeroization + secure TextInput protection.
-    assert!(rt.accessibility_action("lock-toggle-btn", Ak::Click, None));
+    // 5. Populate sensitive fields, verify redacted Debug, then call on_lock() and verify full wipe.
+    rt.update(|s, _| {
+        s.local_passphrase_edit.replace_text("PendingPassphrase#1");
+        s.entry_secret_edit.replace_text("PendingEntrySecret#2");
+        s.remote_auth_secret_edit.replace_text("PendingRemoteKey#3");
+    });
+    let app_dbg = format!("{:?}", rt.state);
+    assert!(!app_dbg.contains("PendingPassphrase#1"));
+    assert!(!app_dbg.contains("PendingEntrySecret#2"));
+    assert!(!app_dbg.contains("PendingRemoteKey#3"));
+
+    rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
     assert!(!rt.state.backend.is_local_unlocked());
+    assert!(!rt.state.backend.is_remote_connected());
     assert!(rt.state.backend.revealed().is_none());
     assert!(rt.state.active_copy.is_none());
+    assert!(rt.state.local_passphrase_edit.text.is_empty());
+    assert!(rt.state.entry_secret_edit.text.is_empty());
+    assert!(rt.state.remote_auth_secret_edit.text.is_empty());
 
     let tree = rt.accessibility_json();
     let pw_box = find_a11y_node(&tree, "local-passphrase-input").unwrap();

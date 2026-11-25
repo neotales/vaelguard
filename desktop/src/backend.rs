@@ -6,8 +6,10 @@
 //! zeroizing, `Debug`-redacted types ([`SecretBytes`], [`SecretText`], [`KeyBytes`]) and
 //! never in bare `String`s.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+
+use zeroize::Zeroizing;
 
 use vaelsguard_client::{
     ClientError, LocalVaultClient, RemoteClient, SyncReport, generate_litestream_config, sync_vault,
@@ -167,6 +169,8 @@ pub struct RevealedSecret {
     pub version_num: u64,
     /// Zeroizing decrypted payload.
     pub payload: RevealedPayload,
+    /// Precomputed zeroizing display buffer for UI rendering (`&str` with zero frame allocations).
+    display_text: SecretText,
 }
 
 impl fmt::Debug for RevealedSecret {
@@ -176,6 +180,7 @@ impl fmt::Debug for RevealedSecret {
             .field("item_kind", &self.item_kind)
             .field("version_num", &self.version_num)
             .field("payload", &self.payload)
+            .field("display_text", &"[redacted]")
             .finish()
     }
 }
@@ -263,12 +268,20 @@ impl RevealedSecret {
                     .collect(),
             },
         };
+        let display_text = format_revealed_display_text(&payload);
         Self {
             item_id,
             item_kind,
             version_num,
             payload,
+            display_text,
         }
+    }
+
+    /// Borrow the precomputed zeroizing display text without allocating temporary `String`s.
+    #[must_use]
+    pub fn as_display_text(&self) -> &str {
+        self.display_text.as_str()
     }
 
     /// Extract the primary secret material for timed clipboard [`rune::SecretCopy`].
@@ -289,7 +302,7 @@ impl RevealedSecret {
                 private_material, ..
             } => private_material
                 .as_ref()
-                .map(|m| SecretText::new(hex_encode_lower(m.expose()))),
+                .map(|m| hex_encode_lower_secret(m.expose())),
             RevealedPayload::Note { body, .. } => Some(body.clone()),
             RevealedPayload::Certificate { .. } => None,
         }
@@ -482,13 +495,97 @@ pub fn classify_expiry(expires_at: Option<&str>) -> ExpiryState {
     }
 }
 
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
+fn format_revealed_display_text(payload: &RevealedPayload) -> SecretText {
+    let mut buf = Zeroizing::new(String::new());
+    match payload {
+        RevealedPayload::SecretOpaque { value } => {
+            if let Ok(text) = std::str::from_utf8(value.expose()) {
+                buf.push_str(text);
+            } else {
+                let _ = write!(&mut buf, "<{} binary bytes>", value.len());
+            }
+        }
+        RevealedPayload::SecretKv { fields } => {
+            for (idx, field) in fields.iter().enumerate() {
+                if idx > 0 {
+                    buf.push('\n');
+                }
+                let _ = write!(&mut buf, "{}: ", field.name);
+                if let Ok(val) = std::str::from_utf8(field.value.expose()) {
+                    buf.push_str(val);
+                } else {
+                    let _ = write!(&mut buf, "<{} bytes>", field.value.len());
+                }
+            }
+        }
+        RevealedPayload::Login {
+            username,
+            password,
+            urls,
+            notes,
+            ..
+        } => {
+            let _ = writeln!(&mut buf, "Username: {}", username.as_str());
+            let _ = write!(&mut buf, "Password: {}", password.as_str());
+            if !urls.is_empty() {
+                buf.push_str("\nURLs: ");
+                for (idx, u) in urls.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push_str(", ");
+                    }
+                    buf.push_str(u.as_str());
+                }
+            }
+            if !notes.is_empty() {
+                let _ = write!(&mut buf, "\nNotes: {}", notes.as_str());
+            }
+        }
+        RevealedPayload::Certificate {
+            encoding,
+            leaf,
+            chain_len,
+        } => {
+            let _ = write!(
+                &mut buf,
+                "Encoding: {}\nLeaf Size: {} bytes\nChain Entries: {chain_len}",
+                encoding.as_str(),
+                leaf.len(),
+            );
+        }
+        RevealedPayload::Key {
+            key_usage,
+            visibility,
+            algorithm,
+            comment,
+            private_material,
+            ..
+        } => {
+            let priv_desc = if let Some(pm) = private_material {
+                format!("{} bytes decrypted", pm.len())
+            } else {
+                "None (public only)".to_owned()
+            };
+            let _ = write!(
+                &mut buf,
+                "Usage: {}\nVisibility: {}\nAlgorithm: {algorithm}\nComment: {}\nPrivate Material: {priv_desc}",
+                key_usage.as_str(),
+                visibility.as_str(),
+                comment.as_deref().unwrap_or("—"),
+            );
+        }
+        RevealedPayload::Note { body, .. } => {
+            buf.push_str(body.as_str());
+        }
+    }
+    SecretText::from_utf8(buf.as_bytes()).unwrap_or_default()
+}
+
+fn hex_encode_lower_secret(bytes: &[u8]) -> SecretText {
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
     for b in bytes {
         let _ = write!(&mut out, "{b:02x}");
     }
-    out
+    SecretText::from_utf8(out.as_bytes()).unwrap_or_default()
 }
 
 /// Unified desktop controller bridging Local SQLite vaults, Remote HTTP server, and Sync.
@@ -530,6 +627,12 @@ impl fmt::Debug for DesktopBackend {
             .field("item_count", &self.items.len())
             .field("has_revealed", &self.revealed.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for DesktopBackend {
+    fn drop(&mut self) {
+        self.lock();
     }
 }
 
@@ -582,10 +685,13 @@ impl DesktopBackend {
     pub fn set_mode(&mut self, mode: BackendMode) {
         if self.mode != mode {
             self.hide_revealed();
+            self.last_created_api_key = None;
             self.selected_detail = None;
             self.selected_versions.clear();
+            self.vaults.clear();
             self.items.clear();
             self.folders.clear();
+            self.audit.clear();
             self.selected_vault_id = None;
             self.mode = mode;
         }
@@ -756,13 +862,16 @@ impl DesktopBackend {
         self.revealed = None;
     }
 
-    /// Immediately lock the local vault (`local_mk` zeroized) and wipe all decrypted UI/cache state.
+    /// Immediately lock local & remote sessions (`local_mk` zeroized) and wipe all decrypted UI/cache state.
     pub fn lock(&mut self) {
         if let Some(ref mut local) = self.local {
             local.lock();
         }
+        self.disconnect_remote();
         self.hide_revealed();
         self.last_created_api_key = None;
+        self.unlock_slots.clear();
+        self.search_query.clear();
         self.vaults.clear();
         self.items.clear();
         self.folders.clear();
@@ -770,6 +879,8 @@ impl DesktopBackend {
         self.selected_detail = None;
         self.selected_versions.clear();
         self.audit.clear();
+        self.last_sync_report = None;
+        self.last_litestream_yaml = None;
     }
 
     /// Disconnect from the remote server and clear remote cached state & revealed secrets.
@@ -1128,6 +1239,8 @@ impl DesktopBackend {
             self.hide_revealed();
             self.vaults.clear();
             self.items.clear();
+            self.folders.clear();
+            self.selected_vault_id = None;
             self.selected_detail = None;
             self.selected_versions.clear();
         }
