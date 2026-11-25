@@ -7,7 +7,7 @@ use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use url::Url;
+use url::{Host, Url};
 use vaelsguard_core::api::{
     AssignMemberRoleRequestDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
     CreateFolderRequestDto, CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto,
@@ -19,7 +19,11 @@ use vaelsguard_core::api::{
     UnsealRequestDto, UpdateItemRequestDto, VaultDto, VaultHealthDto, VaultStatusDto,
     WireSecretText,
 };
-use vaelsguard_core::{Id, SecretBytes, SecretText, VaultItemKind, VgUri};
+use vaelsguard_core::{
+    Id, SecretBytes, SecretText, Timestamp, VaultItemKind, VgUri, floor_micros,
+    parse_rfc3339_micros,
+};
+use zeroize::Zeroizing;
 
 use crate::error::ClientError;
 use crate::uri_extract::extract_vg_field;
@@ -95,6 +99,28 @@ impl RemoteClient {
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
             return Err(ClientError::InvalidInput("URL must be http or https"));
         }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(ClientError::InvalidInput(
+                "base_url must not contain credentials, query, or fragment",
+            ));
+        }
+        if parsed.scheme() == "http" {
+            let is_loopback = match parsed.host() {
+                Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                Some(Host::Ipv4(v4)) => v4.is_loopback(),
+                Some(Host::Ipv6(v6)) => v6.is_loopback(),
+                None => false,
+            };
+            if !is_loopback {
+                return Err(ClientError::InvalidInput(
+                    "plain http:// is only allowed for loopback hosts",
+                ));
+            }
+        }
         let origin = parsed.origin().unicode_serialization();
         let trimmed = base_url.trim_end_matches('/').to_owned();
         let http = Client::builder()
@@ -148,6 +174,16 @@ impl RemoteClient {
                 csrf: None,
             };
         }
+        let res = self.sign_in_inner(email, password).await;
+        if res.is_err()
+            && let Ok(mut guard) = self.auth.write()
+        {
+            *guard = RemoteAuth::Anonymous;
+        }
+        res
+    }
+
+    async fn sign_in_inner(&self, email: &str, password: &SecretText) -> Result<(), ClientError> {
         // Fetch initial CSRF cookie from GET /session (returns 401 while setting CSRF cookie).
         let resp = self
             .send_raw(Method::GET, "/session", Option::<&()>::None)
@@ -312,6 +348,14 @@ impl RemoteClient {
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
     pub async fn remove_member_role(&self, user_id: Id, role: &str) -> Result<(), ClientError> {
+        if role.is_empty()
+            || role.len() > 64
+            || !role
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(ClientError::InvalidInput("invalid role name"));
+        }
         self.request_empty(
             Method::DELETE,
             &format!("/api/v1/members/{user_id}/roles/{role}"),
@@ -753,8 +797,18 @@ impl RemoteClient {
             .await?;
         let item = items
             .into_iter()
-            .find(|i| i.path == uri.path.as_str() && !i.disabled)
+            .find(|i| i.path == uri.path.as_str())
             .ok_or(ClientError::NotFound)?;
+        if item.disabled {
+            return Err(ClientError::Forbidden);
+        }
+        if let Some(exp_str) = &item.expires_at {
+            let exp = parse_rfc3339_micros(exp_str)?;
+            let now = floor_micros(Timestamp::now_utc())?;
+            if exp <= now {
+                return Err(ClientError::Forbidden);
+            }
+        }
         match self.reveal_item(vault.id, item.id, None).await? {
             RevealItemResponseDto::ServerSealed { payload, .. } => {
                 extract_vg_field(payload, uri.field.as_deref())
@@ -823,10 +877,9 @@ impl RemoteClient {
         match &*guard {
             RemoteAuth::Anonymous => {}
             RemoteAuth::ApiKey(key) => {
-                let mut auth_val = format!("Bearer {}", key.as_str());
+                let auth_val = Zeroizing::new(format!("Bearer {}", key.as_str()));
                 let hv = HeaderValue::from_str(&auth_val)
                     .map_err(|_| ClientError::InvalidInput("invalid api key header"))?;
-                zeroize::Zeroize::zeroize(&mut auth_val);
                 headers.insert(header::AUTHORIZATION, hv);
             }
             RemoteAuth::Session {
@@ -835,18 +888,26 @@ impl RemoteClient {
                 session,
                 csrf,
             } => {
-                let mut pairs = Vec::new();
+                let mut pairs: Vec<Zeroizing<String>> = Vec::new();
                 if let Some(s) = session {
-                    pairs.push(format!("{session_cookie_name}={}", s.as_str()));
+                    pairs.push(Zeroizing::new(format!(
+                        "{session_cookie_name}={}",
+                        s.as_str()
+                    )));
                 }
                 if let Some(c) = csrf {
-                    pairs.push(format!("{csrf_cookie_name}={}", c.as_str()));
+                    pairs.push(Zeroizing::new(format!("{csrf_cookie_name}={}", c.as_str())));
                 }
                 if !pairs.is_empty() {
-                    let mut joined = pairs.join("; ");
+                    let mut joined = Zeroizing::new(String::new());
+                    for (idx, pair) in pairs.iter().enumerate() {
+                        if idx > 0 {
+                            joined.push_str("; ");
+                        }
+                        joined.push_str(pair);
+                    }
                     let hv = HeaderValue::from_str(&joined)
                         .map_err(|_| ClientError::InvalidInput("invalid cookie header"))?;
-                    zeroize::Zeroize::zeroize(&mut joined);
                     headers.insert(header::COOKIE, hv);
                 }
                 if is_unsafe {
@@ -883,15 +944,20 @@ impl RemoteClient {
             let Some((name, val)) = pair.split_once('=') else {
                 continue;
             };
-            if val.is_empty() {
-                continue;
-            }
             if name == "neotales.session" || name == "__Host-neotales.session" {
                 name.clone_into(session_cookie_name);
-                *session = Some(SecretText::new(val));
+                *session = if val.is_empty() {
+                    None
+                } else {
+                    Some(SecretText::new(val))
+                };
             } else if name == "neotales.csrf" || name == "__Host-neotales.csrf" {
                 name.clone_into(csrf_cookie_name);
-                *csrf = Some(SecretText::new(val));
+                *csrf = if val.is_empty() {
+                    None
+                } else {
+                    Some(SecretText::new(val))
+                };
             }
         }
         Ok(())

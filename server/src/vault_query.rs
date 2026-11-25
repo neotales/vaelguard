@@ -153,12 +153,17 @@ pub fn parse_items_query(raw: &str) -> Result<ItemsQueryFilter, QueryParseError>
     let mut filter = ItemsQueryFilter::default();
     for (k, v) in iter_pairs(raw)? {
         match k.as_str() {
-            "kind" if !v.is_empty() => {
-                let kind = VaultItemKind::parse(&v).map_err(|_| QueryParseError::InvalidValue)?;
-                filter.kind = Some(kind);
+            "kind" => {
+                if !v.is_empty() {
+                    let kind =
+                        VaultItemKind::parse(&v).map_err(|_| QueryParseError::InvalidValue)?;
+                    filter.kind = Some(kind);
+                }
             }
-            "include_deleted" if !v.is_empty() => {
-                filter.include_deleted = parse_strict_bool(&v)?;
+            "include_deleted" => {
+                if !v.is_empty() {
+                    filter.include_deleted = parse_strict_bool(&v)?;
+                }
             }
             "q" => {
                 if v.len() > MAX_SEARCH_QUERY_BYTES {
@@ -168,7 +173,7 @@ pub fn parse_items_query(raw: &str) -> Result<ItemsQueryFilter, QueryParseError>
                     filter.q = Some(v);
                 }
             }
-            _ => {}
+            _ => return Err(QueryParseError::InvalidValue),
         }
     }
     Ok(filter)
@@ -177,26 +182,30 @@ pub fn parse_items_query(raw: &str) -> Result<ItemsQueryFilter, QueryParseError>
 /// Parse `?since_seq=...&limit=...` for `/changes`, clamping `limit` to `1..=4096`.
 ///
 /// # Errors
-/// Returns [`QueryParseError`] on malformed integers or encoding violations.
+/// Returns [`QueryParseError`] on unknown keys, malformed integers, or encoding violations.
 pub fn parse_changes_query(raw: &str) -> Result<ChangesQueryFilter, QueryParseError> {
     let mut filter = ChangesQueryFilter::default();
     for (k, v) in iter_pairs(raw)? {
         match k.as_str() {
-            "since_seq" if !v.is_empty() => {
-                filter.since_seq = v
-                    .parse::<u64>()
-                    .map_err(|_| QueryParseError::InvalidValue)?;
-            }
-            "limit" if !v.is_empty() => {
-                let parsed = v
-                    .parse::<usize>()
-                    .map_err(|_| QueryParseError::InvalidValue)?;
-                if parsed == 0 {
-                    return Err(QueryParseError::InvalidValue);
+            "since_seq" => {
+                if !v.is_empty() {
+                    filter.since_seq = v
+                        .parse::<u64>()
+                        .map_err(|_| QueryParseError::InvalidValue)?;
                 }
-                filter.limit = parsed.clamp(1, MAX_PAGE_LIMIT);
             }
-            _ => {}
+            "limit" => {
+                if !v.is_empty() {
+                    let parsed = v
+                        .parse::<usize>()
+                        .map_err(|_| QueryParseError::InvalidValue)?;
+                    if parsed == 0 {
+                        return Err(QueryParseError::InvalidValue);
+                    }
+                    filter.limit = parsed.clamp(1, MAX_PAGE_LIMIT);
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
         }
     }
     Ok(filter)
@@ -205,30 +214,36 @@ pub fn parse_changes_query(raw: &str) -> Result<ChangesQueryFilter, QueryParseEr
 /// Parse `?vault_id=...&after_seq=...&limit=...` for `/audit`, clamping `limit` to `1..=4096`.
 ///
 /// # Errors
-/// Returns [`QueryParseError`] on malformed UUID, integers, or encoding violations.
+/// Returns [`QueryParseError`] on unknown keys, malformed UUID, integers, or encoding violations.
 pub fn parse_audit_query(raw: &str) -> Result<AuditQueryFilter, QueryParseError> {
     let mut filter = AuditQueryFilter::default();
     for (k, v) in iter_pairs(raw)? {
         match k.as_str() {
-            "vault_id" if !v.is_empty() => {
-                let id = Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?;
-                filter.vault_id = Some(id);
-            }
-            "after_seq" if !v.is_empty() => {
-                filter.after_seq = v
-                    .parse::<u64>()
-                    .map_err(|_| QueryParseError::InvalidValue)?;
-            }
-            "limit" if !v.is_empty() => {
-                let parsed = v
-                    .parse::<usize>()
-                    .map_err(|_| QueryParseError::InvalidValue)?;
-                if parsed == 0 {
-                    return Err(QueryParseError::InvalidValue);
+            "vault_id" => {
+                if !v.is_empty() {
+                    let id = Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?;
+                    filter.vault_id = Some(id);
                 }
-                filter.limit = parsed.clamp(1, MAX_PAGE_LIMIT);
             }
-            _ => {}
+            "after_seq" => {
+                if !v.is_empty() {
+                    filter.after_seq = v
+                        .parse::<u64>()
+                        .map_err(|_| QueryParseError::InvalidValue)?;
+                }
+            }
+            "limit" => {
+                if !v.is_empty() {
+                    let parsed = v
+                        .parse::<usize>()
+                        .map_err(|_| QueryParseError::InvalidValue)?;
+                    if parsed == 0 {
+                        return Err(QueryParseError::InvalidValue);
+                    }
+                    filter.limit = parsed.clamp(1, MAX_PAGE_LIMIT);
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
         }
     }
     Ok(filter)
@@ -237,26 +252,86 @@ pub fn parse_audit_query(raw: &str) -> Result<AuditQueryFilter, QueryParseError>
 /// Parse `?purge=true|false` for `DELETE /items/{item_id}`.
 ///
 /// # Errors
-/// Returns [`QueryParseError`] on invalid encoding or non-boolean value.
+/// Returns [`QueryParseError`] on unknown keys, invalid encoding, or non-boolean value.
 pub fn parse_purge_query(raw: &str) -> Result<bool, QueryParseError> {
     let mut purge = false;
     for (k, v) in iter_pairs(raw)? {
-        if k == "purge" && !v.is_empty() {
-            purge = parse_strict_bool(&v)?;
+        match k.as_str() {
+            "purge" => {
+                if !v.is_empty() {
+                    purge = parse_strict_bool(&v)?;
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
         }
     }
     Ok(purge)
 }
 
+/// Parse `?expected_row_version=<u64>` for `DELETE /vaults/{id}` and `DELETE /folders/{id}`.
+///
+/// # Errors
+/// Returns [`QueryParseError`] on unknown keys, invalid encoding, or malformed `u64`.
+pub fn parse_row_version_query(raw: &str) -> Result<Option<u64>, QueryParseError> {
+    let mut ver = None;
+    for (k, v) in iter_pairs(raw)? {
+        match k.as_str() {
+            "expected_row_version" => {
+                if !v.is_empty() {
+                    ver = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| QueryParseError::InvalidValue)?,
+                    );
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
+        }
+    }
+    Ok(ver)
+}
+
+/// Parse `?purge=true|false&expected_row_version=<u64>` for `DELETE /items/{item_id}`.
+///
+/// # Errors
+/// Returns [`QueryParseError`] on unknown keys, invalid encoding, or malformed values.
+pub fn parse_delete_item_query(raw: &str) -> Result<(bool, Option<u64>), QueryParseError> {
+    let mut purge = false;
+    let mut ver = None;
+    for (k, v) in iter_pairs(raw)? {
+        match k.as_str() {
+            "purge" => {
+                if !v.is_empty() {
+                    purge = parse_strict_bool(&v)?;
+                }
+            }
+            "expected_row_version" => {
+                if !v.is_empty() {
+                    ver = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| QueryParseError::InvalidValue)?,
+                    );
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
+        }
+    }
+    Ok((purge, ver))
+}
+
 /// Parse optional `?item_id=<uuid>` for `GET /links`.
 ///
 /// # Errors
-/// Returns [`QueryParseError`] on malformed UUID or encoding violations.
+/// Returns [`QueryParseError`] on unknown keys, malformed UUID, or encoding violations.
 pub fn parse_optional_item_id_query(raw: &str) -> Result<Option<Id>, QueryParseError> {
     let mut item_id = None;
     for (k, v) in iter_pairs(raw)? {
-        if k == "item_id" && !v.is_empty() {
-            item_id = Some(Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?);
+        match k.as_str() {
+            "item_id" => {
+                if !v.is_empty() {
+                    item_id = Some(Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?);
+                }
+            }
+            _ => return Err(QueryParseError::InvalidValue),
         }
     }
     Ok(item_id)

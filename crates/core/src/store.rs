@@ -465,6 +465,12 @@ pub trait VaultStore: Send + Sync {
         vault_id: Id,
     ) -> Result<Vec<VaultKeySlot>, StoreError>;
 
+    /// List all non-revoked `ServerKek` key slots across all vaults (including trashed) in a tenant.
+    async fn list_server_kek_slots(&self, tenant_id: Id) -> Result<Vec<VaultKeySlot>, StoreError> {
+        let _ = tenant_id;
+        Err(StoreError::Unsupported)
+    }
+
     /// Revoke a `vault_key_slot` row; returns `sync_seq`.
     async fn revoke_key_slot(
         &self,
@@ -492,6 +498,17 @@ pub trait VaultStore: Send + Sync {
         now: Timestamp,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError>;
+
+    /// Fetch a single ACL grant row by ID.
+    async fn get_grant(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        grant_id: Id,
+    ) -> Result<VaultGrant, StoreError> {
+        let _ = (tenant_id, vault_id, grant_id);
+        Err(StoreError::Unsupported)
+    }
 
     /// List ACL grant rows for a vault.
     async fn list_grants(
@@ -522,12 +539,14 @@ pub trait VaultStore: Send + Sync {
     /// Append a tamper-evident hash-chained row to `vault_audit`.
     async fn append_audit(&self, audit: VaultAuditInput) -> Result<VaultAudit, StoreError>;
 
-    /// List `vault_audit` entries in ascending `chain_seq` order after `after_seq`.
+    /// List `vault_audit` entries in ascending `chain_seq` order after `after_seq`,
+    /// optionally filtered to a single `vault_id`.
     ///
     /// Implementations clamp `limit` to `1..=4096`.
     async fn list_audit(
         &self,
         chain_scope: Id,
+        vault_id: Option<Id>,
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<VaultAudit>, StoreError>;

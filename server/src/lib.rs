@@ -18,12 +18,15 @@ pub use auth::{
 };
 // The header, auth-channel, query, and hex parsers are public so the fuzz targets can call them.
 pub use auth::{cookie, decode_hex, host_matches, origin_matches};
+pub use vault_api::parse_composite_link_id;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
 pub use vault_query::{
     AuditQueryFilter, ChangesQueryFilter, DEFAULT_AUDIT_LIMIT, DEFAULT_CHANGES_LIMIT,
     ItemsQueryFilter, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, QueryParseError, parse_audit_query,
-    parse_changes_query, parse_items_query, parse_optional_item_id_query, parse_purge_query,
+    parse_changes_query, parse_delete_item_query, parse_items_query, parse_optional_item_id_query,
+    parse_purge_query, parse_row_version_query,
 };
+pub use vault_state::decode_key_hex;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

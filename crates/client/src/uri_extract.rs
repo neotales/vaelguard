@@ -87,8 +87,10 @@ pub(crate) fn extract_vg_field(
                     (KeyVisibility::Private, Some(SshPrivateKeyDto::EcdsaNistP256 { scalar })) => {
                         Ok(SecretBytes::from_slice(scalar.as_key().expose()))
                     }
-                    (KeyVisibility::Private, Some(SshPrivateKeyDto::Rsa { p_be, .. })) => {
-                        Ok(p_be.into_inner())
+                    (KeyVisibility::Private, Some(SshPrivateKeyDto::Rsa { .. })) => {
+                        Err(ClientError::InvalidInput(
+                            "structured RSA key cannot be extracted as a raw scalar; reveal full item",
+                        ))
                     }
                     _ => Ok(SecretBytes::from_slice(&pub_blob.0)),
                 },

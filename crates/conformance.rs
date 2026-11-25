@@ -1198,9 +1198,14 @@ async fn test_audit_chain_and_changes<S: VaultStore + Sync>(store: &S, ctx: &Tes
     assert!(e2.chain_seq > e1.chain_seq);
 
     let chain = store
-        .list_audit(ctx.tenant_id, 0, 50)
+        .list_audit(ctx.tenant_id, None, 0, 50)
         .await
         .expect("list audit");
+    let vault_chain = store
+        .list_audit(ctx.tenant_id, Some(ctx.vault_id), 0, 50)
+        .await
+        .expect("list vault audit");
+    assert!(vault_chain.iter().all(|e| e.vault_id == Some(ctx.vault_id)));
     let mut prev = [0u8; 32];
     for entry in &chain {
         entry.verify_hash(&prev).expect("audit hash chain valid");

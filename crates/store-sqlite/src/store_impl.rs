@@ -1314,6 +1314,23 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         rows.iter().map(row_to_key_slot).collect()
     }
 
+    async fn list_server_kek_slots(&self, tenant_id: Id) -> Result<Vec<VaultKeySlot>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT * FROM vault_key_slot \
+                 WHERE tenant_id = ? AND principal_kind = 'server_kek' AND status <> 'revoked' \
+                 ORDER BY created_at ASC, id ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(16_384, 16 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_key_slot).collect()
+    }
+
     async fn revoke_key_slot(
         &self,
         tenant_id: Id,
@@ -1500,6 +1517,27 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         Ok(sync_seq)
     }
 
+    async fn get_grant(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        grant_id: Id,
+    ) -> Result<VaultGrant, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id), id(grant_id)];
+        let row = session
+            .fetch_first_async(
+                "SELECT * FROM vault_grant WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        row_to_grant(&row)
+    }
+
     async fn list_grants(
         &self,
         tenant_id: Id,
@@ -1562,25 +1600,36 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
     async fn list_audit(
         &self,
         chain_scope: Id,
+        vault_id: Option<Id>,
         after_seq: u64,
         limit: usize,
     ) -> Result<Vec<VaultAudit>, StoreError> {
         let mut session = self.acquire_configured().await?;
         let capped = limit.clamp(1, 4096);
-        let params = [
-            id(chain_scope),
-            u64_p(after_seq)?,
-            i64_p(i64::try_from(capped).map_err(|_| StoreError::Invalid)?),
-        ];
-        let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_audit WHERE chain_scope = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
-            )
-            .await
-            .map_err(map_db_error)?;
+        let limit_p = i64_p(i64::try_from(capped).map_err(|_| StoreError::Invalid)?);
+        let rows = if let Some(vid) = vault_id {
+            let params = [id(chain_scope), id(vid), u64_p(after_seq)?, limit_p];
+            session
+                .fetch_all_async(
+                    "SELECT * FROM vault_audit WHERE chain_scope = ? AND vault_id = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+        } else {
+            let params = [id(chain_scope), u64_p(after_seq)?, limit_p];
+            session
+                .fetch_all_async(
+                    "SELECT * FROM vault_audit WHERE chain_scope = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+        };
         rows.iter().map(row_to_audit).collect()
     }
 
@@ -1807,21 +1856,27 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             ts_p(remote.created_at)?,
             ts_p(remote.updated_at)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_sync_remote \
-             (id, vault_id, remote_url, remote_tenant_id, remote_vault_id, last_pushed_seq, last_pulled_seq, last_synced_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(vault_id, remote_url) DO UPDATE SET \
-              remote_tenant_id = excluded.remote_tenant_id, \
-              remote_vault_id = excluded.remote_vault_id, \
-              last_pushed_seq = excluded.last_pushed_seq, \
-              last_pulled_seq = excluded.last_pulled_seq, \
-              last_synced_at = excluded.last_synced_at, \
-              updated_at = excluded.updated_at",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_sync_remote \
+                 (id, vault_id, remote_url, remote_tenant_id, remote_vault_id, last_pushed_seq, last_pulled_seq, last_synced_at, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(vault_id, remote_url) DO UPDATE SET \
+                  remote_tenant_id = excluded.remote_tenant_id, \
+                  remote_vault_id = excluded.remote_vault_id, \
+                  last_pushed_seq = excluded.last_pushed_seq, \
+                  last_pulled_seq = excluded.last_pulled_seq, \
+                  last_synced_at = excluded.last_synced_at, \
+                  updated_at = excluded.updated_at \
+                 WHERE vault_sync_remote.remote_vault_id = excluded.remote_vault_id \
+                   AND vault_sync_remote.remote_tenant_id = excluded.remote_tenant_id",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
         tx.commit_async().await.map_err(map_db_error)
     }
 
@@ -2639,7 +2694,7 @@ async fn put_item_version_tx(
     }
 
     if row_ver != req.expected_row_version
-        || req.new_version.version_num != cur_ver + 1
+        || Some(req.new_version.version_num) != cur_ver.checked_add(1)
         || req.new_version.item_id != req.item_id
         || req.new_version.item_kind != item_kind
         || req.new_version.tenant_id != req.tenant_id

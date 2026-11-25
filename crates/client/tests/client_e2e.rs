@@ -442,7 +442,12 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .create_api_key(&CreateApiKeyRequestDto {
             name: "sdk-sync-key".to_owned(),
             user_id: None,
-            scopes: vec!["vault:read".to_owned(), "vault:write".to_owned()],
+            scopes: vec![
+                "vault:read".to_owned(),
+                "vault:reveal".to_owned(),
+                "vault:write".to_owned(),
+                "vault:delete".to_owned(),
+            ],
             expires_at: None,
         })
         .await
@@ -454,6 +459,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
 
     let remote_vault = api_client
         .create_vault(&CreateVaultRequestDto {
+            id: None,
             slug: "team-shared".to_owned(),
             name: "Team Shared".to_owned(),
             description: None,
@@ -693,6 +699,395 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         } => assert_eq!(value.as_secret().expose(), b"local-v2-conflict-copy"),
         other => panic!("unexpected reveal response: {other:?}"),
     }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
+    // 1. RemoteClient::new URL validation
+    assert!(matches!(
+        RemoteClient::new("http://user:pass@127.0.0.1:8787"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        RemoteClient::new("http://127.0.0.1:8787?foo=bar"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        RemoteClient::new("http://127.0.0.1:8787#frag"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        RemoteClient::new("http://vault.example.com"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(RemoteClient::new("https://vault.example.com").is_ok());
+    assert!(RemoteClient::new("http://127.0.0.1:8787").is_ok());
+
+    // 2. generate_litestream_config YAML/scheme validation
+    assert!(matches!(
+        generate_litestream_config(std::path::Path::new("C:\\vault\\db.sqlite"), "s3://b/k"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        generate_litestream_config(std::path::Path::new("/tmp/a\u{2028}b.sqlite"), "s3://b/k"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        generate_litestream_config(std::path::Path::new("/tmp/v.sqlite"), "https://b/k"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    let good_yaml =
+        generate_litestream_config(std::path::Path::new("/tmp/vaelsguard.sqlite"), "s3://b/k")
+            .unwrap();
+    assert!(good_yaml.contains("\"/tmp/vaelsguard.sqlite\""));
+    assert!(good_yaml.contains("\"s3://b/k\""));
+
+    // 3. Live server: RemoteClient API key scopes, expires_at, RSA scalar error, and sync hardening
+    let dir = tempdir().unwrap();
+    let (base_url, _kek, server_handle) = spawn_live_server(dir.path()).await;
+
+    let session_client = RemoteClient::new(&base_url).unwrap();
+    session_client
+        .sign_in("owner@example.com", &SecretText::new("OwnerPassword#2026!"))
+        .await
+        .unwrap();
+
+    let read_only_key = session_client
+        .create_api_key(&CreateApiKeyRequestDto {
+            name: "ro".to_owned(),
+            user_id: None,
+            scopes: vec!["vault:read".to_owned()],
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let read_write_key = session_client
+        .create_api_key(&CreateApiKeyRequestDto {
+            name: "rw".to_owned(),
+            user_id: None,
+            scopes: vec!["vault:read".to_owned(), "vault:write".to_owned()],
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let reveal_key = session_client
+        .create_api_key(&CreateApiKeyRequestDto {
+            name: "rev".to_owned(),
+            user_id: None,
+            scopes: vec!["vault:read".to_owned(), "vault:reveal".to_owned()],
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let star_key = session_client
+        .create_api_key(&CreateApiKeyRequestDto {
+            name: "star".to_owned(),
+            user_id: None,
+            scopes: vec!["*".to_owned()],
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+
+    let read_only_client = RemoteClient::with_api_key(
+        &base_url,
+        SecretText::new(read_only_key.key.as_secret().as_str()),
+    )
+    .unwrap();
+    let read_write_client = RemoteClient::with_api_key(
+        &base_url,
+        SecretText::new(read_write_key.key.as_secret().as_str()),
+    )
+    .unwrap();
+    let rev_client = RemoteClient::with_api_key(
+        &base_url,
+        SecretText::new(reveal_key.key.as_secret().as_str()),
+    )
+    .unwrap();
+    let star_client = RemoteClient::with_api_key(
+        &base_url,
+        SecretText::new(star_key.key.as_secret().as_str()),
+    )
+    .unwrap();
+
+    assert!(read_only_client.list_vaults().await.is_ok());
+    assert!(matches!(
+        read_only_client
+            .create_vault(&CreateVaultRequestDto {
+                id: None,
+                slug: "nope".to_owned(),
+                name: "Nope".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: None,
+                dek_id: None,
+                initial_slots: vec![],
+            })
+            .await,
+        Err(ClientError::Forbidden)
+    ));
+    assert!(matches!(
+        read_only_client.seal().await,
+        Err(ClientError::Forbidden)
+    ));
+    assert!(matches!(
+        read_only_client.list_api_keys().await,
+        Err(ClientError::Forbidden)
+    ));
+
+    let v1 = read_write_client
+        .create_vault(&CreateVaultRequestDto {
+            id: None,
+            slug: "sync-hardening".to_owned(),
+            name: "Sync Hardening".to_owned(),
+            description: None,
+            vault_kind: Some(VaultKind::Shared),
+            owner_kind: Some(VaultOwnerKind::Tenant),
+            encryption_mode: None,
+            dek_id: None,
+            initial_slots: vec![],
+        })
+        .await
+        .unwrap();
+    let v2 = star_client
+        .create_vault(&CreateVaultRequestDto {
+            id: None,
+            slug: "other-vault".to_owned(),
+            name: "Other".to_owned(),
+            description: None,
+            vault_kind: Some(VaultKind::Shared),
+            owner_kind: Some(VaultOwnerKind::Tenant),
+            encryption_mode: None,
+            dek_id: None,
+            initial_slots: vec![],
+        })
+        .await
+        .unwrap();
+
+    let local_db = dir.path().join("local-hardened.sqlite");
+    let pass = SecretBytes::from_slice(b"local-pass-hardened-1");
+    let local = LocalVaultClient::init(
+        &local_db,
+        "primary",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .unwrap();
+    let local_vault = local
+        .create_vault("sync-hardening", "Sync Hardening", None, VaultKind::Shared)
+        .await
+        .unwrap();
+    let local_infra_folder = local
+        .create_folder(local_vault.id, None, "infra", None, None)
+        .await
+        .unwrap();
+
+    let remote_folder = read_write_client
+        .create_folder(
+            v1.id,
+            &vaelsguard_core::api::CreateFolderRequestDto {
+                id: Some(local_infra_folder.id),
+                parent_id: None,
+                name: Some("infra".to_owned()),
+                icon: None,
+                notes: None,
+                inner_label_cipher: None,
+                dek_epoch: None,
+            },
+        )
+        .await
+        .unwrap();
+    let folder_item = read_write_client
+        .create_item(
+            v1.id,
+            &CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Secret,
+                path: "infra/db".to_owned(),
+                folder_id: Some(remote_folder.id),
+                title: Some("Infra DB".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"db-secret")),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // read_write_client lacks vault:reveal -> Forbidden; rev_client succeeds!
+    assert!(matches!(
+        read_write_client
+            .reveal_item(v1.id, folder_item.id, None)
+            .await,
+        Err(ClientError::Forbidden)
+    ));
+    assert!(
+        rev_client
+            .reveal_item(v1.id, folder_item.id, None)
+            .await
+            .is_ok()
+    );
+
+    // Expired item forbidden on RemoteClient::resolve_vg_uri
+    read_write_client
+        .create_item(
+            v1.id,
+            &CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Secret,
+                path: "expired/token".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: Some("1970-01-01T00:00:01Z".to_owned()),
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"old")),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let expired_uri = VgUri::parse("vg://sync-hardening/secrets/expired/token").unwrap();
+    assert!(matches!(
+        rev_client.resolve_vg_uri(&expired_uri).await,
+        Err(ClientError::Forbidden)
+    ));
+
+    // RSA SSH private key refuses bare scalar extraction on resolve_vg_uri
+    let mut rsa_pub_blob = Vec::new();
+    let rsa_tag = b"ssh-rsa";
+    rsa_pub_blob.extend_from_slice(&u32::try_from(rsa_tag.len()).unwrap().to_be_bytes());
+    rsa_pub_blob.extend_from_slice(rsa_tag);
+    rsa_pub_blob.extend_from_slice(&3u32.to_be_bytes());
+    rsa_pub_blob.extend_from_slice(&[1, 0, 1]);
+    rsa_pub_blob.extend_from_slice(&32u32.to_be_bytes());
+    rsa_pub_blob.extend_from_slice(&[0x01; 32]);
+    let rsa_fp = {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(64);
+        for b in sha2::Sha256::digest(&rsa_pub_blob) {
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    read_write_client
+        .create_item(
+            v1.id,
+            &CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Key,
+                path: "ssh/rsa".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Ssh,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ssh-rsa".to_owned(),
+                    body: KeyFormatDto::SshParsed {
+                        alg: SshKeyAlgDto::Rsa,
+                        pub_blob: Base64Bytes(rsa_pub_blob.clone()),
+                        comment: String::new(),
+                        private: Some(SshPrivateKeyDto::Rsa {
+                            e_be: WireSecretBytes::new(SecretBytes::from_slice(&[1, 0, 1])),
+                            p_be: WireSecretBytes::new(SecretBytes::from_slice(&[0x11; 16])),
+                            q_be: WireSecretBytes::new(SecretBytes::from_slice(&[0x13; 16])),
+                        }),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: Some(vaelsguard_core::api::KeyMetaInputDto {
+                    key_usage: KeyUsage::Ssh,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ssh-rsa".to_owned(),
+                    fingerprint: rsa_fp,
+                    public_blob: Some(Base64Bytes(rsa_pub_blob)),
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let rsa_uri = VgUri::parse("vg://sync-hardening/keys/ssh/rsa").unwrap();
+    assert!(matches!(
+        rev_client.resolve_vg_uri(&rsa_uri).await,
+        Err(ClientError::InvalidInput(_))
+    ));
+
+    sync_vault(&local, local_vault.id, &star_client, v1.id)
+        .await
+        .unwrap();
+
+    // Folder preserved on pull
+    let local_items = local
+        .list_items(local_vault.id, Some(VaultItemKind::Secret), false, None)
+        .await
+        .unwrap();
+    let synced_db = local_items.iter().find(|i| i.path == "infra/db").unwrap();
+    assert_eq!(synced_db.folder_id, Some(local_infra_folder.id));
+
+    // LocalVaultClient enforces expires_at on resolve_vg_uri
+    assert!(matches!(
+        local.resolve_vg_uri(&expired_uri).await,
+        Err(ClientError::Forbidden)
+    ));
+
+    // Remote vault ID mismatch fails instead of overwriting binding
+    assert!(matches!(
+        sync_vault(&local, local_vault.id, &star_client, v2.id).await,
+        Err(ClientError::Conflict)
+    ));
+
+    // Hard purge locally propagates ChangeOp::Delete to remote
+    local
+        .purge_item(local_vault.id, synced_db.id, synced_db.row_version)
+        .await
+        .unwrap();
+    sync_vault(&local, local_vault.id, &star_client, v1.id)
+        .await
+        .unwrap();
+    let remote_after_purge = star_client
+        .list_items(v1.id, Some(VaultItemKind::Secret), true, None)
+        .await
+        .unwrap();
+    assert!(!remote_after_purge.iter().any(|i| i.id == folder_item.id));
 
     server_handle.abort();
 }
