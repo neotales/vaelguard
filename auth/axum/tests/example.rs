@@ -34,7 +34,7 @@ fn post(path: &str, body: &serde_json::Value, csrf: &str) -> Request<Body> {
         .uri(path)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ORIGIN, "http://localhost")
-        .header(header::COOKIE, format!("neotales.csrf={csrf}"))
+        .header(header::COOKIE, format!("__Host-neotales.csrf={csrf}"))
         .header("x-csrf-token", csrf)
         .body(Body::from(body.to_string()))
         .expect("request")
@@ -121,7 +121,7 @@ async fn the_copied_mount_reaches_the_issue_route_through_the_csrf_cookie() {
     // A safe GET hands the browser a CSRF token.
     let (status, headers, _) = send(&app, get("/session")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let cookie = cookie_header(&headers, "neotales.csrf").expect("csrf cookie");
+    let cookie = cookie_header(&headers, "__Host-neotales.csrf").expect("csrf cookie");
     assert!(
         !cookie.contains("HttpOnly"),
         "script must be able to read the CSRF cookie: {cookie}"
