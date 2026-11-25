@@ -3,7 +3,15 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{MAX_PAYLOAD_BYTES, Payload, PayloadCodec, VaultItemKind};
+use vaelsguard_core::{
+    CustomField, CustomFieldKind, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
+    KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, NoteBody, Payload,
+    PayloadCodec, SecretBody, SecretBytes, SecretField, SshKeyAlg, SshPrivateKey, VaultItemKind,
+    VaultPath,
+};
+use zeroize::Zeroizing;
+
+const FUZZ_SENTINEL: &str = "VAELSGUARD_FUZZ_SENTINEL_NEVER_LEAK";
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(payload) = PayloadCodec::decode(data) {
@@ -25,8 +33,11 @@ fuzz_target!(|data: &[u8]| {
             assert!(PayloadCodec::decode_for_item_kind(data, kind).is_ok());
         }
 
-        // Debug output must never panic.
-        let _ = format!("{payload:?}");
+        // Debug output must never panic and must redact secret/metadata payloads.
+        let dbg = format!("{payload:?}");
+        if !matches!(payload, Payload::Certificate(_)) {
+            assert!(dbg.contains("[redacted]"));
+        }
     }
 
     for kind in [
@@ -37,5 +48,71 @@ fuzz_target!(|data: &[u8]| {
         VaultItemKind::Note,
     ] {
         let _ = PayloadCodec::decode_for_item_kind(data, kind);
+    }
+
+    // Structured Debug redaction assertion using a synthetic sentinel embedded in field names,
+    // comments, and secret values.
+    if !data.is_empty() {
+        let payloads = [
+            Payload::Secret(SecretBody::KvFields(vec![SecretField {
+                name: FUZZ_SENTINEL.to_owned(),
+                value: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+            }])),
+            Payload::Login(LoginBody {
+                username: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                password: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                totp: None,
+                urls: vec![Zeroizing::new(format!("https://{FUZZ_SENTINEL}.test"))],
+                recovery_codes: vec![SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes())],
+                custom_fields: vec![CustomField {
+                    name: FUZZ_SENTINEL.to_owned(),
+                    kind: CustomFieldKind::Hidden,
+                    value: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                }],
+                notes: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+            }),
+            Payload::Note(NoteBody {
+                body: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                tags: vec![Zeroizing::new(FUZZ_SENTINEL.to_owned())],
+                custom_fields: vec![],
+            }),
+            Payload::ItemMetadata(ItemMetadataBody {
+                path: VaultPath::parse("fuzz/item").expect("valid path"),
+                folder_id: Some(Id::from_bytes([0x01; 16])),
+                title: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+                tags: vec![Zeroizing::new(FUZZ_SENTINEL.to_owned())],
+                summary: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+            }),
+            Payload::FolderLabel(FolderLabelBody {
+                name: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+                icon: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+                notes: Zeroizing::new(FUZZ_SENTINEL.to_owned()),
+            }),
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Ssh,
+                visibility: KeyVisibility::Private,
+                algorithm: "ssh-ed25519".to_owned(),
+                format: KeyBodyFormat::SshParsed {
+                    alg: SshKeyAlg::Ed25519,
+                    pub_blob: vec![
+                        0, 0, 0, 11, b's', b's', b'h', b'-', b'e', b'd', b'2', b'5', b'5', b'1',
+                        b'9', 0, 0, 0, 32, 23, 203, 121, 251, 43, 65, 32, 242, 177, 236, 101, 228,
+                        25, 141, 110, 8, 178, 142, 129, 63, 235, 1, 228, 164, 0, 131, 155, 133,
+                        225, 128, 128, 206,
+                    ],
+                    comment: FUZZ_SENTINEL.to_owned(),
+                    private: Some(SshPrivateKey::Ed25519 {
+                        seed: KeyBytes::new([0x33u8; 32]),
+                    }),
+                },
+            }),
+        ];
+        for p in &payloads {
+            let enc = PayloadCodec::encode(p).expect("synthetic payload encodes");
+            let dec = PayloadCodec::decode(enc.expose()).expect("synthetic payload decodes");
+            let dbg = format!("{dec:?}");
+            assert!(dbg.contains("[redacted]"));
+            assert!(!dbg.contains(FUZZ_SENTINEL));
+        }
     }
 });

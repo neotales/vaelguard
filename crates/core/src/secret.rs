@@ -111,8 +111,12 @@ impl KeyBytes {
     /// Returns `None` if `slice.len() != 32`.
     #[must_use]
     pub fn from_slice(slice: &[u8]) -> Option<Self> {
-        let array: [u8; 32] = slice.try_into().ok()?;
-        Some(Self(Zeroizing::new(array)))
+        if slice.len() != 32 {
+            return None;
+        }
+        let mut out = Self::zeroed();
+        out.expose_mut().copy_from_slice(slice);
+        Some(out)
     }
 
     /// Allocate a zero-initialized 32-byte key buffer.

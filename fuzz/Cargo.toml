@@ -11,10 +11,13 @@ cargo-fuzz = true
 axum = "0.8"
 libfuzzer-sys = "0.4"
 vaelsguard-core = { path = "../crates/core" }
-vaelsguard-seal = { path = "../crates/seal" }
+vaelsguard-seal = { path = "../crates/seal", features = ["fuzzing"] }
+vaelsguard-store-sqlite = { path = "../crates/store-sqlite", default-features = false }
 vaelsguard-server = { path = "../server" }
 neotales-x-auth = { path = "../auth/auth" }
 neotales-x-auth-axum = { path = "../auth/axum", default-features = false, features = ["apikeys"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+zeroize = { version = "=1.9.0", features = ["derive"] }
 
 # Its own workspace so the root `cargo test --workspace` does not try to build
 # the fuzz binaries on the stable toolchain.
@@ -51,6 +54,20 @@ bench = false
 [[bin]]
 name = "vg_uri_and_path"
 path = "fuzz_targets/vg_uri_and_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "local_unlock_slot_codec"
+path = "fuzz_targets/local_unlock_slot_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "grant_permissions_and_manifest"
+path = "fuzz_targets/grant_permissions_and_manifest.rs"
 test = false
 doc = false
 bench = false

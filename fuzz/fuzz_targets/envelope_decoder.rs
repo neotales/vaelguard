@@ -1,16 +1,18 @@
-//! Fuzz `VG01` envelope header parsing, pre-KDF DoS bounds, and AEAD open/tamper rejection.
+//! Fuzz `VG01` envelope header parsing, pre-KDF DoS bounds, X25519/double-layer envelopes, and AEAD open/tamper rejection.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{KeyBytes, SecretBytes};
+use vaelsguard_core::{Id, KeyBytes, SecretBytes, VaultItemKind};
 use vaelsguard_seal::{
-    AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig,
-    VgEnvelope, parse_header,
+    AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, MAX_DECODED_INNER_BYTES,
+    OpenLimits, SealConfig, VgEnvelope, WriteKdfConfig, parse_header,
 };
+use x25519_dalek::{PublicKey, StaticSecret};
 
 fuzz_target!(|data: &[u8]| {
-    let limits = OpenLimits::default();
+    let limits = OpenLimits::standard();
+    let backup_limits = OpenLimits::for_key_backup();
     for kind in [KeyKind::SymmetricKey, KeyKind::Passphrase, KeyKind::X25519] {
         if let Ok(hdr) = parse_header(data, kind, &limits) {
             assert!(kind.allows(hdr.kdf_id));
@@ -19,14 +21,18 @@ fuzz_target!(|data: &[u8]| {
                 hdr.nonce_end + hdr.ciphertext_len + AEAD_TAG_LEN,
                 data.len()
             );
-            assert!(hdr.ciphertext_len <= limits.max_decoded_len);
+            assert!(hdr.ciphertext_len <= limits.max_decoded_len());
             if let Ok(prefix) = hdr.encode_header_prefix() {
                 assert_eq!(prefix.as_slice(), &data[..hdr.nonce_end]);
             }
         }
+        let _ = parse_header(data, kind, &backup_limits);
     }
 
     let key = KeyBytes::new([0x5Au8; 32]);
+    let outer_key = KeyBytes::new([0x6Bu8; 32]);
+    let x_sk = KeyBytes::new([0x77u8; 32]);
+    let x_pub = PublicKey::from(&StaticSecret::from(*x_sk.expose())).to_bytes();
     let pw = SecretBytes::from_slice(b"fuzz-synthetic-passphrase");
     let aad = ContextAad::from_raw(b"fuzz-vg01-aad".to_vec());
 
@@ -45,8 +51,22 @@ fuzz_target!(|data: &[u8]| {
         &aad,
         data,
     );
+    let _ = VgEnvelope::open(
+        KeyMaterial::Passphrase(&pw),
+        KeyKind::Passphrase,
+        &backup_limits,
+        &aad,
+        data,
+    );
+    let _ = VgEnvelope::open(
+        KeyMaterial::X25519RecipientSk(&x_sk),
+        KeyKind::X25519,
+        &limits,
+        &aad,
+        data,
+    );
 
-    // Structured round-trip and single-bit tamper check driven by fuzz bytes.
+    // Structured round-trip: symmetric, X25519, double-layer outer->inner, AAD swap, and bit flip.
     if !data.is_empty() && data.len() <= 4096 {
         let mut cfg = SealConfig::symmetric_default();
         cfg.cipher = if data[0] & 1 == 0 {
@@ -71,6 +91,70 @@ fuzz_target!(|data: &[u8]| {
             .expect("valid sealed envelope opens cleanly");
             assert_eq!(opened.1.expose(), data);
 
+            // Double-layer outer -> inner sealing & AAD swap rejection.
+            let tid = Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 1]);
+            let vid = Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 2]);
+            let iid = Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 3]);
+            let ver_id =
+                Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 4]);
+            let dek_id =
+                Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 5]);
+            let outer_dek_id =
+                Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 6]);
+            let outer_aad = ContextAad::outer_item_version(
+                tid,
+                vid,
+                VaultItemKind::Secret,
+                iid,
+                ver_id,
+                1,
+                outer_dek_id,
+                1,
+                dek_id,
+                1,
+            )
+            .expect("outer aad");
+            let swapped_outer_aad = ContextAad::outer_item_version(
+                tid,
+                vid,
+                VaultItemKind::Secret,
+                iid,
+                ver_id,
+                2,
+                outer_dek_id,
+                1,
+                dek_id,
+                1,
+            )
+            .expect("swapped outer aad");
+            let outer = VgEnvelope::seal_outer_envelope(
+                &SealConfig::outer_default(),
+                &outer_key,
+                &HeaderExt::default(),
+                &outer_aad,
+                &sealed,
+            )
+            .expect("outer seals valid inner");
+            let (_, unwrapped_inner) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&outer_key),
+                KeyKind::SymmetricKey,
+                &OpenLimits::for_outer(),
+                &outer_aad,
+                &outer,
+            )
+            .expect("outer opens cleanly");
+            assert_eq!(unwrapped_inner.expose(), sealed.as_slice());
+            assert!(
+                VgEnvelope::open(
+                    KeyMaterial::Symmetric(&outer_key),
+                    KeyKind::SymmetricKey,
+                    &OpenLimits::for_outer(),
+                    &swapped_outer_aad,
+                    &outer,
+                )
+                .is_err()
+            );
+
             // Flip a fuzz-chosen bit and ensure decryption rejects.
             let idx = usize::from(data[0]) % sealed.len();
             sealed[idx] ^= 1 << (data[0] & 7);
@@ -84,6 +168,56 @@ fuzz_target!(|data: &[u8]| {
                 )
                 .is_err()
             );
+        }
+
+        // X25519 seal/open round-trip.
+        if let Ok(x_sealed) = VgEnvelope::seal(
+            &SealConfig::x25519_default(),
+            KeyMaterial::X25519RecipientPub(&x_pub),
+            &HeaderExt::default(),
+            &aad,
+            data,
+        ) {
+            let opened = VgEnvelope::open(
+                KeyMaterial::X25519RecipientSk(&x_sk),
+                KeyKind::X25519,
+                &limits,
+                &aad,
+                &x_sealed,
+            )
+            .expect("valid x25519 envelope opens");
+            assert_eq!(opened.1.expose(), data);
+        }
+
+        // Fast Argon2id passphrase round-trip on small inputs.
+        if data.len() <= 256 {
+            let fast_cfg = SealConfig {
+                cipher: cfg.cipher,
+                kdf: WriteKdfConfig::Argon2id {
+                    mem_kib: 19_456,
+                    time: 1,
+                    parallelism: 1,
+                    salt_len: 16,
+                },
+                max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            };
+            if let Ok(pw_sealed) = VgEnvelope::seal(
+                &fast_cfg,
+                KeyMaterial::Passphrase(&pw),
+                &HeaderExt::default(),
+                &aad,
+                data,
+            ) {
+                let opened = VgEnvelope::open(
+                    KeyMaterial::Passphrase(&pw),
+                    KeyKind::Passphrase,
+                    &limits,
+                    &aad,
+                    &pw_sealed,
+                )
+                .expect("fast passphrase envelope opens");
+                assert_eq!(opened.1.expose(), data);
+            }
         }
     }
 });

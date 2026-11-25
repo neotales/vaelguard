@@ -10,8 +10,8 @@ use vaelsguard_core::{
 };
 
 use crate::params::{
-    bytes, i64_p, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_u64, text, ts_p,
-    u64_p,
+    bytes, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_opt_ts, read_u64, text,
+    ts_p, u64_p,
 };
 
 /// Maximum folder nesting depth (`64`).
@@ -157,13 +157,15 @@ pub async fn insert_audit_in_tx(
 
 /// Verify destination `parent_id` exists in the same `(tenant_id, vault_id)` with `deleted_at IS NULL`,
 /// contains no cycle with `moving_folder_id`, and stays within `MAX_FOLDER_DEPTH = 64`.
+///
+/// Returns the depth of `parent_id` (`1` for a top-level folder).
 pub async fn verify_folder_lineage(
     tx: &mut (dyn Transaction<'_> + '_),
     tenant_id: Id,
     vault_id: Id,
     parent_id: Id,
     moving_folder_id: Option<Id>,
-) -> Result<(), StoreError> {
+) -> Result<usize, StoreError> {
     let mut visited = HashSet::new();
     if let Some(moving) = moving_folder_id {
         if moving == parent_id {
@@ -196,45 +198,22 @@ pub async fn verify_folder_lineage(
         }
         current = read_opt_id(&row, "parent_id")?;
     }
-    Ok(())
+    Ok(depth)
 }
 
-/// Evaluate effective permissions for `(principal, groups)` across `vault -> folder ancestors -> item`.
-///
-/// Ancestor traversal deliberately does NOT filter `deleted_at IS NULL` so a trashed ancestor
-/// cannot detach a parent `deny` grant. Fails closed with [`StoreError::CorruptAcl`] if any
-/// matching grant row carries unparseable or unknown permission JSON.
-pub async fn eval_grants_in_tx(
+async fn collect_ancestor_folders(
     tx: &mut (dyn Transaction<'_> + '_),
-    req: &EvalGrantRequest,
-) -> Result<Vec<VaultCapability>, StoreError> {
-    let mut folder_id = req.folder_id;
-    if let Some(item_id) = req.item_id {
-        let params = [id(req.tenant_id), id(req.vault_id), id(item_id)];
-        if let Some(row) = tx
-            .fetch_first_async(
-                "SELECT folder_id FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
-            )
-            .await
-            .map_err(map_db_error)?
-        {
-            folder_id = read_opt_id(&row, "folder_id")?;
-        }
-    }
-
-    // Walk ancestor folder chain WITHOUT filtering `deleted_at IS NULL`.
-    let mut ancestor_folders: Vec<Id> = Vec::new();
-    let mut visited = HashSet::new();
-    let mut cur = folder_id;
+    tenant_id: Id,
+    vault_id: Id,
+    start_folder_id: Option<Id>,
+) -> Result<HashSet<Id>, StoreError> {
+    let mut folder_set = HashSet::new();
+    let mut cur = start_folder_id;
     while let Some(fid) = cur {
-        if ancestor_folders.len() >= MAX_FOLDER_DEPTH || !visited.insert(fid) {
+        if folder_set.len() >= MAX_FOLDER_DEPTH || !folder_set.insert(fid) {
             return Err(StoreError::Conflict);
         }
-        ancestor_folders.push(fid);
-        let params = [id(req.tenant_id), id(req.vault_id), id(fid)];
+        let params = [id(tenant_id), id(vault_id), id(fid)];
         let row = tx
             .fetch_first_async(
                 "SELECT parent_id FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
@@ -247,6 +226,51 @@ pub async fn eval_grants_in_tx(
             .ok_or(StoreError::NotFound)?;
         cur = read_opt_id(&row, "parent_id")?;
     }
+    Ok(folder_set)
+}
+
+/// Evaluate effective permissions for `(principal, groups)` across `vault -> folder ancestors -> item`.
+///
+/// Ancestor traversal deliberately does NOT filter `deleted_at IS NULL` so a trashed ancestor
+/// cannot detach a parent `deny` grant. Fails closed with [`StoreError::CorruptAcl`] if any
+/// matching grant row carries unparseable or unknown permission JSON.
+pub async fn eval_grants_in_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: &EvalGrantRequest,
+) -> Result<Vec<VaultCapability>, StoreError> {
+    let vault_lookup = [id(req.tenant_id), id(req.vault_id)];
+    let vault_row = tx
+        .fetch_first_async(
+            "SELECT deleted_at FROM vault WHERE tenant_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&vault_lookup)
+                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+    if read_opt_ts(&vault_row, "deleted_at")?.is_some() {
+        return Err(StoreError::NotFound);
+    }
+
+    let mut folder_id = req.folder_id;
+    if let Some(item_id) = req.item_id {
+        let params = [id(req.tenant_id), id(req.vault_id), id(item_id)];
+        let row = tx
+            .fetch_first_async(
+                "SELECT folder_id FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        folder_id = read_opt_id(&row, "folder_id")?;
+    }
+
+    // Walk ancestor folder chain WITHOUT filtering `deleted_at IS NULL`.
+    let folder_set = collect_ancestor_folders(tx, req.tenant_id, req.vault_id, folder_id).await?;
 
     // Fetch all unrevoked, unexpired grants in this vault for this principal or their groups.
     let now_p = ts_p(req.now)?;
@@ -264,7 +288,6 @@ pub async fn eval_grants_in_tx(
         .map_err(map_db_error)?;
 
     let group_set: HashSet<Id> = req.group_ids.iter().copied().collect();
-    let folder_set: HashSet<Id> = ancestor_folders.into_iter().collect();
 
     let mut allowed = BTreeSet::new();
     let mut denied = BTreeSet::new();
@@ -331,9 +354,4 @@ pub async fn count_rows(
         .map_err(map_db_error)?
         .ok_or(StoreError::Store)?;
     row.read("cnt").map_err(map_db_error)
-}
-
-/// Dummy helper unused placeholder check.
-pub fn _check_i64(v: i64) -> neotales_dbapi::Parameter {
-    i64_p(v)
 }

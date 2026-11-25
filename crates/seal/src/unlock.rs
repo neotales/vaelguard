@@ -14,6 +14,7 @@ use std::path::Path;
 use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use vaelsguard_core::{
     Id, KeyBytes, LocalFactorKind, Payload, PayloadCodec, SecretBytes, WrappedLocalMkBody,
 };
@@ -30,6 +31,32 @@ pub const MIN_LOCAL_FACTORS: usize = 1;
 pub const MAX_LOCAL_FACTORS: usize = 8;
 /// Streaming read chunk size for `KeyFile` hashing (`4 KiB`).
 const KEYFILE_CHUNK_BYTES: usize = 4096;
+/// Minimum password length on local unlock slot creation (`12` bytes).
+const MIN_SEAL_PASSWORD_BYTES: usize = 12;
+/// Minimum password length on local unlock (`1` byte).
+const MIN_OPEN_PASSWORD_BYTES: usize = 1;
+/// Maximum password length (`4096` bytes).
+const MAX_PASSWORD_BYTES: usize = 4096;
+/// Minimum keyfile byte length (`32` bytes).
+const MIN_KEYFILE_BYTES: usize = 32;
+/// Maximum keyfile byte length (`16 MiB`).
+const MAX_KEYFILE_BYTES: usize = 16 * 1024 * 1024;
+/// Expected plaintext length of `WrappedLocalMkBody` (`ver(1) + tag(1) + local_mk(32)`).
+const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 34;
+
+struct ZeroizingBlake3(blake3::Hasher);
+
+impl ZeroizingBlake3 {
+    fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+}
+
+impl Drop for ZeroizingBlake3 {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 /// Argon2id parameters used when sealing a `Password` local factor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,36 +241,46 @@ impl FactorManifest {
             return Err(SealError::Corrupt);
         }
         let mut pos = 2usize;
+        let mut password_count = 0usize;
         let mut descriptors = Vec::with_capacity(count);
         for _ in 0..count {
-            if bytes.len() - pos < 2 {
+            if bytes.len().checked_sub(pos).is_none_or(|rem| rem < 2) {
                 return Err(SealError::Corrupt);
             }
             let kind = LocalFactorKind::from_byte(bytes[pos]).ok_or(SealError::Corrupt)?;
             let desc_len = usize::from(bytes[pos + 1]);
-            pos += 2;
-            if bytes.len() - pos < desc_len {
+            pos = pos.checked_add(2).ok_or(SealError::Corrupt)?;
+            if bytes
+                .len()
+                .checked_sub(pos)
+                .is_none_or(|rem| rem < desc_len)
+            {
                 return Err(SealError::Corrupt);
             }
-            let slice = &bytes[pos..pos + desc_len];
-            pos += desc_len;
+            let end = pos.checked_add(desc_len).ok_or(SealError::Corrupt)?;
+            let slice = &bytes[pos..end];
+            pos = end;
 
             let desc = match kind {
                 LocalFactorKind::Password => {
-                    if slice.len() != 44 {
+                    password_count += 1;
+                    if password_count > 1 || slice.len() != 44 {
                         return Err(SealError::Corrupt);
                     }
                     let mem_kib = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
                     let time = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
                     let parallelism =
                         u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+                    let Some(min_mem_for_p) = parallelism.checked_mul(8) else {
+                        return Err(SealError::Corrupt);
+                    };
                     if parallelism < 1
-                        || parallelism > limits.max_argon2_parallelism
-                        || mem_kib < limits.min_argon2_mem_kib
-                        || mem_kib > limits.max_argon2_mem_kib
-                        || mem_kib < parallelism.saturating_mul(8)
-                        || time < limits.min_argon2_time
-                        || time > limits.max_argon2_time
+                        || parallelism > limits.max_argon2_parallelism()
+                        || mem_kib < limits.min_argon2_mem_kib()
+                        || mem_kib > limits.max_argon2_mem_kib()
+                        || mem_kib < min_mem_for_p
+                        || time < limits.min_argon2_time()
+                        || time > limits.max_argon2_time()
                     {
                         return Err(SealError::Corrupt);
                     }
@@ -279,14 +316,15 @@ impl FactorManifest {
 }
 
 /// Combine `1..=8` [`LocalFactorInput`]s with fresh per-factor CSPRNG salts and wrap
-/// `local_mk` into a self-contained `VG01` envelope (`kdf_id = 0`, `vaelsguard-local-mk-v1` AAD).
+/// `local_mk` into a self-contained `VG01` envelope (`kdf_id = 0`, `vaelsguard-local-unlock-v1` AAD).
 ///
 /// Returns `(factor_manifest_bytes, wrapped_local_mk_envelope)`.
 ///
 /// # Errors
-/// Returns [`SealError`] if factor count is outside `1..=8`, Argon2id config is out of bounds,
-/// keyfile reading fails, or OS CSPRNG fails.
+/// Returns [`SealError`] if factor count is outside `1..=8`, duplicate/weak/zero inputs are
+/// supplied, Argon2id config is out of bounds, keyfile reading fails, or OS CSPRNG fails.
 pub fn combine_factors_and_seal_local_mk(
+    db_id: &[u8; 16],
     slot_id: Id,
     epoch: u32,
     local_mk: &KeyBytes,
@@ -297,13 +335,17 @@ pub fn combine_factors_and_seal_local_mk(
     if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&factors.len()) || epoch < 1 {
         return Err(SealError::InvalidInput);
     }
+    let Some(min_mem_for_p) = password_params.parallelism.checked_mul(8) else {
+        return Err(SealError::InvalidConfig);
+    };
     if !(1..=16).contains(&password_params.parallelism)
         || !(19_456..=262_144).contains(&password_params.mem_kib)
-        || password_params.mem_kib < password_params.parallelism.saturating_mul(8)
+        || password_params.mem_kib < min_mem_for_p
         || !(1..=16).contains(&password_params.time)
     {
         return Err(SealError::InvalidConfig);
     }
+    validate_factor_inputs(factors, true)?;
 
     let mut descriptors = Vec::with_capacity(factors.len());
     for factor in factors {
@@ -331,6 +373,7 @@ pub fn combine_factors_and_seal_local_mk(
     let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
 
     let slot_kek = derive_slot_kek(
+        db_id,
         slot_id,
         &manifest,
         &manifest_bytes,
@@ -350,7 +393,7 @@ pub fn combine_factors_and_seal_local_mk(
         slot_id: Some(slot_id),
         ..HeaderExt::default()
     };
-    let aad = ContextAad::local_mk(slot_id, &manifest_sha256, epoch)?;
+    let aad = ContextAad::local_mk(db_id, slot_id, &manifest_sha256, epoch)?;
     let wrapped = VgEnvelope::seal(
         &seal_cfg,
         KeyMaterial::Symmetric(&slot_kek),
@@ -364,13 +407,14 @@ pub fn combine_factors_and_seal_local_mk(
 
 /// Derive `slot_kek` from `factors` + `manifest_bytes` and unwrap `local_mk` (`KeyBytes`).
 ///
-/// Supports single-factor or any multi-factor AND-combination (`1..=8` factors). All factors
-/// must match the manifest kinds and order; any mismatch fails authentication cleanly.
+/// Validates the `wrapped_local_mk` `VG01` header, `slot_id`, `mk_epoch`, TLV restrictions,
+/// and exact ciphertext length **before** decoding the manifest or invoking any KDF.
 ///
 /// # Errors
-/// Returns [`SealError`] on manifest corruption, factor mismatch, pre-KDF limit violation,
+/// Returns [`SealError`] on header/manifest corruption, factor mismatch, pre-KDF limit violation,
 /// or AEAD authentication failure.
 pub fn unlock_local_mk(
+    db_id: &[u8; 16],
     slot_id: Id,
     epoch: u32,
     manifest_bytes: &[u8],
@@ -381,12 +425,32 @@ pub fn unlock_local_mk(
     if epoch < 1 {
         return Err(SealError::Corrupt);
     }
+    // Pre-KDF structural check BEFORE manifest decode or Argon2id/HKDF execution.
+    let pre_header = VgEnvelope::parse_header(wrapped_local_mk, KeyKind::SymmetricKey, limits)?;
+    if pre_header.header_ext.slot_id != Some(slot_id)
+        || pre_header.header_ext.dek_epoch != Some(epoch)
+        || pre_header.header_ext.kek_id.is_some()
+        || pre_header.header_ext.dek_id.is_some()
+        || pre_header.header_ext.recipient_key_id.is_some()
+        || pre_header.ciphertext_len != WRAPPED_LOCAL_MK_PLAINTEXT_LEN
+    {
+        return Err(SealError::Corrupt);
+    }
+
     let manifest = FactorManifest::decode(manifest_bytes, limits)?;
     if factors.len() != manifest.descriptors.len() {
         return Err(SealError::InvalidInput);
     }
+    for (desc, input) in manifest.descriptors.iter().zip(factors.iter()) {
+        if desc.kind() != input.kind() {
+            return Err(SealError::InvalidInput);
+        }
+    }
+    validate_factor_inputs(factors, false)?;
+
     let manifest_sha256: [u8; 32] = Sha256::digest(manifest_bytes).into();
     let slot_kek = derive_slot_kek(
+        db_id,
         slot_id,
         &manifest,
         manifest_bytes,
@@ -394,45 +458,106 @@ pub fn unlock_local_mk(
         factors,
     )?;
 
-    let aad = ContextAad::local_mk(slot_id, &manifest_sha256, epoch)?;
-    let (header, plaintext) = VgEnvelope::open(
+    let aad = ContextAad::local_mk(db_id, slot_id, &manifest_sha256, epoch)?;
+    let (_header, plaintext) = VgEnvelope::open(
         KeyMaterial::Symmetric(&slot_kek),
         KeyKind::SymmetricKey,
         limits,
         &aad,
         wrapped_local_mk,
     )?;
-    if header.header_ext.slot_id != Some(slot_id) || header.header_ext.dek_epoch != Some(epoch) {
-        return Err(SealError::Corrupt);
-    }
     match PayloadCodec::decode(plaintext.expose()).map_err(|_| SealError::Corrupt)? {
         Payload::WrappedLocalMk(body) => Ok(body.local_mk),
         _ => Err(SealError::Corrupt),
     }
 }
 
+fn validate_factor_inputs(
+    factors: &[LocalFactorInput<'_>],
+    is_seal: bool,
+) -> Result<(), SealError> {
+    let min_pw = if is_seal {
+        MIN_SEAL_PASSWORD_BYTES
+    } else {
+        MIN_OPEN_PASSWORD_BYTES
+    };
+    let mut password_count = 0usize;
+    let mut key_32_inputs: Vec<&[u8; 32]> = Vec::new();
+    let mut keyfile_paths: Vec<&Path> = Vec::new();
+
+    for factor in factors {
+        match factor {
+            LocalFactorInput::Password(pwd) => {
+                password_count += 1;
+                if password_count > 1 || !(min_pw..=MAX_PASSWORD_BYTES).contains(&pwd.len()) {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            LocalFactorInput::KeyFilePath(path) => {
+                if keyfile_paths.contains(path) {
+                    return Err(SealError::InvalidInput);
+                }
+                keyfile_paths.push(path);
+            }
+            LocalFactorInput::KeyFileBytes(bytes) => {
+                if !(MIN_KEYFILE_BYTES..=MAX_KEYFILE_BYTES).contains(&bytes.len()) {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            LocalFactorInput::Fido2HmacSecret(key)
+            | LocalFactorInput::OsKeyring(key)
+            | LocalFactorInput::Recovery(key) => {
+                let raw = key.expose();
+                if bool::from(raw.ct_eq(&[0u8; 32])) {
+                    return Err(SealError::InvalidInput);
+                }
+                if key_32_inputs.iter().any(|prev| bool::from(prev.ct_eq(raw))) {
+                    return Err(SealError::InvalidInput);
+                }
+                key_32_inputs.push(raw);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn derive_slot_kek(
+    db_id: &[u8; 16],
     slot_id: Id,
     manifest: &FactorManifest,
     manifest_bytes: &[u8],
     manifest_sha256: &[u8; 32],
     factors: &[LocalFactorInput<'_>],
 ) -> Result<KeyBytes, SealError> {
+    const DOMAIN: &[u8] = b"vaelsguard-local-unlock-v1\0";
     let mut shares = Zeroizing::new(vec![0u8; manifest.descriptors.len() * 32]);
+    let mut keyfile_hashes: Vec<Zeroizing<[u8; 32]>> = Vec::new();
+
     for (idx, (desc, input)) in manifest.descriptors.iter().zip(factors.iter()).enumerate() {
         if desc.kind() != input.kind() {
             return Err(SealError::InvalidInput);
         }
         let share_out = &mut shares[idx * 32..(idx + 1) * 32];
-        derive_single_factor_share(desc, input, share_out)?;
+        if let Some(kf_hash) = derive_single_factor_share(slot_id, idx, desc, input, share_out)? {
+            if keyfile_hashes
+                .iter()
+                .any(|prev| bool::from(prev.ct_eq(&*kf_hash)))
+            {
+                return Err(SealError::InvalidInput);
+            }
+            keyfile_hashes.push(kf_hash);
+        }
     }
 
-    let mut info = Vec::with_capacity(24 + 32 + manifest_bytes.len());
-    info.extend_from_slice(b"vaelsguard-local-unlock-v1\0");
+    let mut info = Vec::with_capacity(DOMAIN.len() + 32 + manifest_bytes.len());
+    info.extend_from_slice(DOMAIN);
     info.extend_from_slice(manifest_sha256);
     info.extend_from_slice(manifest_bytes);
 
-    let hk = Hkdf::<Sha256>::new(Some(slot_id.as_bytes()), &shares);
+    let mut hk_salt = [0u8; 32];
+    hk_salt[..16].copy_from_slice(db_id);
+    hk_salt[16..].copy_from_slice(slot_id.as_bytes());
+    let hk = Hkdf::<Sha256>::new(Some(&hk_salt), &shares);
     let mut slot_kek = Zeroizing::new([0u8; 32]);
     hk.expand(&info, &mut *slot_kek)
         .map_err(|_| SealError::Corrupt)?;
@@ -440,10 +565,12 @@ fn derive_slot_kek(
 }
 
 fn derive_single_factor_share(
+    slot_id: Id,
+    idx: usize,
     desc: &LocalFactorDescriptor,
     input: &LocalFactorInput<'_>,
     out: &mut [u8],
-) -> Result<(), SealError> {
+) -> Result<Option<Zeroizing<[u8; 32]>>, SealError> {
     match (desc, input) {
         (
             LocalFactorDescriptor::Password {
@@ -457,32 +584,82 @@ fn derive_single_factor_share(
             let params = Params::new(*mem_kib, *time, *parallelism, Some(32))
                 .map_err(|_| SealError::Corrupt)?;
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let mut raw_pw = Zeroizing::new([0u8; 32]);
             argon2
-                .hash_password_into(pwd.expose(), salt, out)
+                .hash_password_into(pwd.expose(), salt, &mut *raw_pw)
                 .map_err(|_| SealError::Corrupt)?;
-            Ok(())
+            expand_factor_share(
+                salt,
+                b"vaelsguard-local-password-v1\0",
+                slot_id,
+                idx,
+                &*raw_pw,
+                out,
+            )?;
+            Ok(None)
         }
         (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFilePath(path)) => {
             let file_hash = hash_keyfile_streaming(path)?;
-            expand_factor_share(salt, b"vaelsguard-local-keyfile-v1\0", &*file_hash, out)
+            expand_factor_share(
+                salt,
+                b"vaelsguard-local-keyfile-v1\0",
+                slot_id,
+                idx,
+                &*file_hash,
+                out,
+            )?;
+            Ok(Some(file_hash))
         }
         (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFileBytes(bytes)) => {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(bytes.expose());
+            let mut hasher = ZeroizingBlake3::new();
+            hasher.0.update(bytes.expose());
             let mut file_hash = Zeroizing::new([0u8; 32]);
-            file_hash.copy_from_slice(hasher.finalize().as_bytes());
-            hasher.zeroize();
-            expand_factor_share(salt, b"vaelsguard-local-keyfile-v1\0", &*file_hash, out)
+            file_hash.copy_from_slice(hasher.0.finalize().as_bytes());
+            expand_factor_share(
+                salt,
+                b"vaelsguard-local-keyfile-v1\0",
+                slot_id,
+                idx,
+                &*file_hash,
+                out,
+            )?;
+            Ok(Some(file_hash))
         }
         (
             LocalFactorDescriptor::Fido2HmacSecret { salt },
             LocalFactorInput::Fido2HmacSecret(key),
-        ) => expand_factor_share(salt, b"vaelsguard-local-fido2-v1\0", key.expose(), out),
+        ) => {
+            expand_factor_share(
+                salt,
+                b"vaelsguard-local-fido2-v1\0",
+                slot_id,
+                idx,
+                key.expose(),
+                out,
+            )?;
+            Ok(None)
+        }
         (LocalFactorDescriptor::OsKeyring { salt }, LocalFactorInput::OsKeyring(key)) => {
-            expand_factor_share(salt, b"vaelsguard-local-keyring-v1\0", key.expose(), out)
+            expand_factor_share(
+                salt,
+                b"vaelsguard-local-keyring-v1\0",
+                slot_id,
+                idx,
+                key.expose(),
+                out,
+            )?;
+            Ok(None)
         }
         (LocalFactorDescriptor::Recovery { salt }, LocalFactorInput::Recovery(key)) => {
-            expand_factor_share(salt, b"vaelsguard-local-recovery-v1\0", key.expose(), out)
+            expand_factor_share(
+                salt,
+                b"vaelsguard-local-recovery-v1\0",
+                slot_id,
+                idx,
+                key.expose(),
+                out,
+            )?;
+            Ok(None)
         }
         _ => Err(SealError::InvalidInput),
     }
@@ -490,17 +667,60 @@ fn derive_single_factor_share(
 
 fn expand_factor_share(
     salt: &[u8; 32],
-    info: &[u8],
+    domain: &[u8],
+    slot_id: Id,
+    idx: usize,
     ikm: &[u8],
     out: &mut [u8],
 ) -> Result<(), SealError> {
+    let idx_u16 = u16::try_from(idx).map_err(|_| SealError::InvalidInput)?;
+    let mut info = Vec::with_capacity(domain.len() + 16 + 2);
+    info.extend_from_slice(domain);
+    info.extend_from_slice(slot_id.as_bytes());
+    info.extend_from_slice(&idx_u16.to_le_bytes());
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
-    hk.expand(info, out).map_err(|_| SealError::Corrupt)
+    hk.expand(&info, out).map_err(|_| SealError::Corrupt)
+}
+
+fn check_no_symlinks_on_path_and_ancestors(path: &Path) -> Result<(), SealError> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(p).map_err(|_| SealError::InvalidInput)?;
+        if meta.file_type().is_symlink() {
+            return Err(SealError::InvalidInput);
+        }
+        cur = p.parent();
+    }
+    Ok(())
 }
 
 fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError> {
+    check_no_symlinks_on_path_and_ancestors(path)?;
+    let sym_meta = std::fs::symlink_metadata(path).map_err(|_| SealError::InvalidInput)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(SealError::InvalidInput);
+    }
+    if sym_meta.len() < MIN_KEYFILE_BYTES as u64 || sym_meta.len() > MAX_KEYFILE_BYTES as u64 {
+        return Err(SealError::InvalidInput);
+    }
+
     let mut file = File::open(path).map_err(|_| SealError::InvalidInput)?;
-    let mut hasher = blake3::Hasher::new();
+    let fd_meta = file.metadata().map_err(|_| SealError::InvalidInput)?;
+    if !fd_meta.is_file() {
+        return Err(SealError::InvalidInput);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != fd_meta.dev() || sym_meta.ino() != fd_meta.ino() {
+            return Err(SealError::InvalidInput);
+        }
+    }
+
+    let mut hasher = ZeroizingBlake3::new();
     let mut chunk = Zeroizing::new([0u8; KEYFILE_CHUNK_BYTES]);
     let mut total_read = 0usize;
     loop {
@@ -510,15 +730,16 @@ fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError>
         if n == 0 {
             break;
         }
-        total_read = total_read.saturating_add(n);
-        hasher.update(&chunk[..n]);
+        total_read = total_read.checked_add(n).ok_or(SealError::InvalidInput)?;
+        if total_read > MAX_KEYFILE_BYTES {
+            return Err(SealError::InvalidInput);
+        }
+        hasher.0.update(&chunk[..n]);
     }
-    if total_read == 0 {
-        hasher.zeroize();
+    if !(MIN_KEYFILE_BYTES..=MAX_KEYFILE_BYTES).contains(&total_read) {
         return Err(SealError::InvalidInput);
     }
     let mut digest = Zeroizing::new([0u8; 32]);
-    digest.copy_from_slice(hasher.finalize().as_bytes());
-    hasher.zeroize();
+    digest.copy_from_slice(hasher.0.finalize().as_bytes());
     Ok(digest)
 }

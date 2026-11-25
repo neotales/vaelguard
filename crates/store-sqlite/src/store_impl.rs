@@ -1,5 +1,6 @@
 //! `SqliteVaultStore` implementing [`vaelsguard_core::VaultStore`] over `neotales-dbapi`.
 
+#[cfg(feature = "sqlx-compat")]
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -11,18 +12,20 @@ use neotales_dbapi_sqlite::SqlitePoolProvider;
 use vaelsguard_core::{
     ActorKind, ChangeEntityKind, ChangeOp, CreateItemRequest, EncryptionMode, EvalGrantRequest, Id,
     ItemLinkKind, KeyStatus, KeyUsage, KeyVisibility, LoginMatchKind, ModePolicy, PolicyScopeKind,
-    PutItemVersionRequest, RotateVaultDekRequest, StoreError, StoreKind, Timestamp, Vault,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog,
+    PrincipalKind, PutItemVersionRequest, RotateVaultDekRequest, SlotLayer, StoreError, StoreKind,
+    Timestamp, Vault, VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog,
     VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultItem, VaultItemKind, VaultItemLink,
     VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalUnlockSlot,
     VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPath, VaultPrincipalKey,
     VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote, encode_canonical_permissions,
+    encode_field_manifest, resolve_mode,
 };
+use vaelsguard_seal::{KeyKind, OpenLimits, VgEnvelope};
 
 use crate::open::configure_session;
 use crate::params::{
     bool_p, bytes, i64_p, id, map_db_error, opt_bytes, opt_id, opt_text, opt_ts_p, opt_u32_p,
-    read_bool, read_opt_ts, read_u32, read_u64, text, ts_p, u64_p,
+    read_bool, read_id, read_opt_ts, read_u32, read_u64, text, ts_p, u64_p,
 };
 use crate::rows::{
     row_to_audit, row_to_cert_meta, row_to_change_log, row_to_folder, row_to_item,
@@ -84,13 +87,29 @@ impl<P: SqlitePool> SqliteVaultStore<P> {
         self.litestream_managed
     }
 
+    /// Acquire a configured session and read the active `PRAGMA wal_autocheckpoint` value.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if acquiring a session or querying SQLite fails.
+    pub async fn current_wal_autocheckpoint(&self) -> Result<i64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let val = session
+            .fetch_scalar_async("PRAGMA wal_autocheckpoint", QueryOptions::new())
+            .await
+            .map_err(map_db_error)?;
+        match val {
+            neotales_dbapi::Value::I64(n) => Ok(n),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
+
     async fn acquire_configured(&self) -> Result<Box<dyn ImmediateTransaction>, StoreError> {
         let mut session = self
             .pool
             .acquire_sqlite_async()
             .await
             .map_err(map_db_error)?;
-        configure_session(&mut *session, self.is_disk)
+        configure_session(&mut *session, self.is_disk, self.litestream_managed)
             .await
             .map_err(map_db_error)?;
         Ok(session)
@@ -99,16 +118,30 @@ impl<P: SqlitePool> SqliteVaultStore<P> {
     /// Run `PRAGMA wal_checkpoint(TRUNCATE);` explicitly to scrub freed WAL pages.
     ///
     /// # Errors
-    /// Returns [`StoreError`] if acquiring a session or running the checkpoint fails.
+    /// Returns [`StoreError::Refused`] when `litestream_managed == true`, [`StoreError::Conflict`]
+    /// if SQLite reports `busy != 0` or an incomplete checkpoint, or [`StoreError`] on DB failure.
     pub async fn checkpoint_truncate(&self) -> Result<(), StoreError> {
+        if self.litestream_managed {
+            return Err(StoreError::Refused);
+        }
         if !self.is_disk {
             return Ok(());
         }
         let mut session = self.acquire_configured().await?;
-        session
-            .execute_async("PRAGMA wal_checkpoint(TRUNCATE)", QueryOptions::new())
+        let row = session
+            .fetch_first_async(
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                QueryOptions::new().limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
             .await
-            .map_err(map_db_error)?;
+            .map_err(map_db_error)?
+            .ok_or(StoreError::Store)?;
+        let busy: i64 = row.read("busy").map_err(map_db_error)?;
+        let log: i64 = row.read("log").map_err(map_db_error)?;
+        let checkpointed: i64 = row.read("checkpointed").map_err(map_db_error)?;
+        if busy != 0 || (log > 0 && checkpointed < log) {
+            return Err(StoreError::Conflict);
+        }
         Ok(())
     }
 
@@ -121,7 +154,8 @@ impl<P: SqlitePool> SqliteVaultStore<P> {
     /// on filesystem/database I/O failures.
     #[cfg(feature = "sqlx-compat")]
     pub async fn backup_to(&self, dest_path: &Path) -> Result<(), StoreError> {
-        crate::open::backup_sqlite_to(&self.pool, dest_path, self.is_disk).await
+        crate::open::backup_sqlite_to(&self.pool, dest_path, self.is_disk, self.litestream_managed)
+            .await
     }
 }
 
@@ -377,9 +411,34 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .begin_immediate_async()
             .await
             .map_err(map_db_error)?;
-        if let Some(pid) = new_parent_id {
-            verify_folder_lineage(&mut *tx, tenant_id, vault_id, pid, Some(folder_id)).await?;
+        let folder_lookup = [id(tenant_id), id(vault_id), id(folder_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&folder_lookup)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        if read_opt_ts(&existing, "deleted_at")?.is_some()
+            || read_u64(&existing, "row_version")? != expected_row_version
+        {
+            return Err(StoreError::Conflict);
         }
+
+        let ancestor_depth = if let Some(pid) = new_parent_id {
+            verify_folder_lineage(&mut *tx, tenant_id, vault_id, pid, Some(folder_id)).await?
+        } else {
+            0
+        };
+        let subtree_depth =
+            compute_folder_subtree_depth(&mut *tx, tenant_id, vault_id, folder_id).await?;
+        if ancestor_depth + 1 + subtree_depth > crate::tx_helpers::MAX_FOLDER_DEPTH {
+            return Err(StoreError::Conflict);
+        }
+
         let params = [
             opt_id(new_parent_id),
             bytes(new_label_cipher),
@@ -436,6 +495,22 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         let child_params = [id(tenant_id), id(vault_id), id(folder_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&child_params)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        if read_opt_ts(&existing, "deleted_at")?.is_some()
+            || read_u64(&existing, "row_version")? != expected_row_version
+        {
+            return Err(StoreError::Conflict);
+        }
+
         let child_folders = count_rows(
             &mut *tx,
             "SELECT count(*) AS cnt FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND parent_id = ? AND deleted_at IS NULL",
@@ -856,7 +931,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             id(item_id),
         ];
         tx.execute_async(
-            "UPDATE vault_item SET updated_by_kind = ?, updated_by_id = ?, updated_at = ?, row_version = row_version + 1 \
+            "UPDATE vault_item SET updated_by_kind = ?, updated_by_id = ?, updated_at = ? \
              WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new().bind_all(&upd_item),
         )
@@ -1083,6 +1158,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         slot: &VaultKeySlot,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError> {
+        validate_key_slot_envelope(slot)?;
         let mut session = self.acquire_configured().await?;
         let mut tx = session
             .begin_immediate_async()
@@ -1106,22 +1182,29 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             opt_ts_p(slot.revoked_at)?,
             u64_p(slot.row_version)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_key_slot \
-             (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
-              recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET \
-              wrapped_dek = excluded.wrapped_dek, \
-              status = excluded.status, \
-              expires_at = excluded.expires_at, \
-              updated_at = excluded.updated_at, \
-              revoked_at = excluded.revoked_at, \
-              row_version = vault_key_slot.row_version + 1",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_key_slot \
+                 (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
+                  recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                  wrapped_dek = excluded.wrapped_dek, \
+                  status = excluded.status, \
+                  expires_at = excluded.expires_at, \
+                  updated_at = excluded.updated_at, \
+                  revoked_at = excluded.revoked_at, \
+                  row_version = vault_key_slot.row_version + 1 \
+                 WHERE vault_key_slot.tenant_id = excluded.tenant_id \
+                   AND vault_key_slot.vault_id = excluded.vault_id \
+                   AND vault_key_slot.status <> 'revoked'",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::Conflict);
+        }
         let sync_seq =
             bump_sync_seq(&mut *tx, slot.tenant_id, slot.vault_id, slot.updated_at).await?;
         insert_change_log(
@@ -1177,6 +1260,24 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .begin_immediate_async()
             .await
             .map_err(map_db_error)?;
+        let lookup = [id(tenant_id), id(vault_id), id(slot_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT status, row_version FROM vault_key_slot WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&lookup)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        let status_str: String = existing.read("status").map_err(map_db_error)?;
+        if KeyStatus::parse(&status_str)? == KeyStatus::Revoked
+            || read_u64(&existing, "row_version")? != expected_row_version
+        {
+            return Err(StoreError::Conflict);
+        }
+
         let now_p = ts_p(now)?;
         let params = [
             now_p.clone(),
@@ -1458,6 +1559,16 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         &self,
         slot: &VaultLocalUnlockSlot,
     ) -> Result<(), StoreError> {
+        let wrapped_param = match slot.status {
+            KeyStatus::Active => {
+                if slot.wrapped_local_mk.is_empty() {
+                    return Err(StoreError::Invalid);
+                }
+                opt_bytes(Some(slot.wrapped_local_mk.as_slice()))
+            }
+            KeyStatus::Revoked => opt_bytes(None),
+            KeyStatus::Rotated => return Err(StoreError::Invalid),
+        };
         let mut session = self.acquire_configured().await?;
         let mut tx = session
             .begin_immediate_async()
@@ -1467,7 +1578,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             id(slot.id),
             text(&slot.slot_label),
             bytes(&slot.factor_manifest),
-            bytes(&slot.wrapped_local_mk),
+            wrapped_param,
             text(slot.status.as_str()),
             ts_p(slot.created_at)?,
             ts_p(slot.updated_at)?,
@@ -1563,7 +1674,8 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         ];
         let affected = tx
             .execute_async(
-                "UPDATE vault_local_unlock_slot SET status = 'revoked', revoked_at = ?, updated_at = ?, row_version = row_version + 1 \
+                "UPDATE vault_local_unlock_slot \
+                 SET status = 'revoked', wrapped_local_mk = NULL, revoked_at = ?, updated_at = ?, row_version = row_version + 1 \
                  WHERE id = ? AND status = 'active' AND row_version = ?",
                 QueryOptions::new().bind_all(&params),
             )
@@ -1778,12 +1890,302 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
     }
 }
 
+fn validate_key_slot_envelope(slot: &VaultKeySlot) -> Result<(), StoreError> {
+    let key_kind = match slot.principal_kind {
+        PrincipalKind::User | PrincipalKind::ServiceAccount | PrincipalKind::OrgEscrow => {
+            KeyKind::X25519
+        }
+        PrincipalKind::Recovery => KeyKind::Passphrase,
+        PrincipalKind::ServerKek | PrincipalKind::LocalMk => KeyKind::SymmetricKey,
+    };
+    let hdr = VgEnvelope::parse_header(&slot.wrapped_dek, key_kind, &OpenLimits::standard())
+        .map_err(|_| StoreError::Invalid)?;
+    hdr.header_ext
+        .validate_key_slot(
+            slot.id,
+            slot.dek_id,
+            slot.dek_epoch,
+            slot.principal_kind,
+            slot.recipient_key_id,
+        )
+        .map_err(|_| StoreError::Invalid)
+}
+
+async fn load_policy_in_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    scope_kind: PolicyScopeKind,
+    scope_id: Id,
+) -> Result<Option<VaultEncryptionPolicy>, StoreError> {
+    let params = [id(tenant_id), text(scope_kind.as_str()), id(scope_id)];
+    let row = tx
+        .fetch_first_async(
+            "SELECT * FROM vault_encryption_policy WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ?",
+            QueryOptions::new()
+                .bind_all(&params)
+                .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    row.as_ref().map(row_to_policy).transpose()
+}
+
+async fn verify_escrow_slot_present(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    dek_id: Id,
+    dek_epoch: u32,
+    slots: &[VaultKeySlot],
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let Some(escrow_slot) = slots.iter().find(|s| {
+        s.slot_layer == SlotLayer::VaultDek
+            && s.principal_kind == PrincipalKind::OrgEscrow
+            && s.principal_id == tenant_id
+            && s.dek_id == dek_id
+            && s.dek_epoch == dek_epoch
+            && s.status == KeyStatus::Active
+    }) else {
+        return Err(StoreError::PolicyViolation);
+    };
+    let Some(rkey_id) = escrow_slot.recipient_key_id else {
+        return Err(StoreError::PolicyViolation);
+    };
+    let params = [id(tenant_id), id(rkey_id), ts_p(now)?];
+    let row = tx
+        .fetch_first_async(
+            "SELECT id FROM vault_principal_key \
+             WHERE tenant_id = ? AND id = ? AND principal_kind = 'org_escrow' \
+               AND principal_id = tenant_id AND status = 'active' \
+               AND (expires_at IS NULL OR expires_at > ?)",
+            QueryOptions::new()
+                .bind_all(&params)
+                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if row.is_none() {
+        return Err(StoreError::PolicyViolation);
+    }
+    Ok(())
+}
+
+async fn insert_key_slot_row_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    slot: &VaultKeySlot,
+) -> Result<(), StoreError> {
+    let slot_params = [
+        id(slot.id),
+        id(slot.tenant_id),
+        id(slot.vault_id),
+        text(slot.slot_layer.as_str()),
+        id(slot.dek_id),
+        i64_p(i64::from(slot.dek_epoch)),
+        text(slot.principal_kind.as_str()),
+        id(slot.principal_id),
+        opt_id(slot.recipient_key_id),
+        bytes(&slot.wrapped_dek),
+        text(slot.status.as_str()),
+        opt_ts_p(slot.expires_at)?,
+        ts_p(slot.created_at)?,
+        ts_p(slot.updated_at)?,
+        opt_ts_p(slot.revoked_at)?,
+        u64_p(slot.row_version)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_key_slot \
+         (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
+          recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        QueryOptions::new().bind_all(&slot_params),
+    )
+    .await
+    .map_err(map_db_error)?;
+    Ok(())
+}
+
+async fn compute_folder_subtree_depth(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    root_folder_id: Id,
+) -> Result<usize, StoreError> {
+    let mut frontier = vec![root_folder_id];
+    let mut visited = std::collections::HashSet::from([root_folder_id]);
+    let mut depth = 0usize;
+
+    while !frontier.is_empty() {
+        let mut next_frontier = Vec::new();
+        for fid in frontier {
+            let params = [id(tenant_id), id(vault_id), id(fid)];
+            let rows = tx
+                .fetch_all_async(
+                    "SELECT id FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND parent_id = ?",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+            for row in rows {
+                let child_id = read_id(&row, "id")?;
+                if !visited.insert(child_id) {
+                    return Err(StoreError::Conflict);
+                }
+                next_frontier.push(child_id);
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        depth += 1;
+        if depth >= crate::tx_helpers::MAX_FOLDER_DEPTH {
+            return Err(StoreError::Conflict);
+        }
+        frontier = next_frontier;
+    }
+    Ok(depth)
+}
+
+fn validate_initial_slots(vault: &Vault, initial_slots: &[VaultKeySlot]) -> Result<(), StoreError> {
+    if initial_slots.is_empty() {
+        return Err(StoreError::Invalid);
+    }
+    let mut has_vault_dek_slot = false;
+    for slot in initial_slots {
+        if slot.tenant_id != vault.tenant_id
+            || slot.vault_id != vault.id
+            || slot.status != KeyStatus::Active
+        {
+            return Err(StoreError::Invalid);
+        }
+        match slot.slot_layer {
+            SlotLayer::VaultDek => {
+                if slot.dek_id != vault.current_dek_id || slot.dek_epoch != vault.current_dek_epoch
+                {
+                    return Err(StoreError::Invalid);
+                }
+                has_vault_dek_slot = true;
+            }
+            SlotLayer::OuterServerDek => {
+                if vault.encryption_mode != EncryptionMode::ClientE2eeDouble
+                    || Some(slot.dek_id) != vault.outer_dek_id
+                    || Some(slot.dek_epoch) != vault.outer_dek_epoch
+                {
+                    return Err(StoreError::Invalid);
+                }
+            }
+        }
+        validate_key_slot_envelope(slot)?;
+    }
+    if !has_vault_dek_slot {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
+}
+
+struct VaultEscrowCheck<'a> {
+    tenant_id: Id,
+    owner_kind: VaultOwnerKind,
+    encryption_mode: EncryptionMode,
+    dek_id: Id,
+    dek_epoch: u32,
+    slots: &'a [VaultKeySlot],
+    org_policy: Option<&'a VaultEncryptionPolicy>,
+    now: Timestamp,
+}
+
+async fn enforce_vault_escrow_policy_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    check: VaultEscrowCheck<'_>,
+) -> Result<(), StoreError> {
+    if check.encryption_mode != EncryptionMode::ClientE2eeDouble {
+        return Ok(());
+    }
+    if let Some(pol) = check.org_policy {
+        let escrow_required = match check.owner_kind {
+            VaultOwnerKind::Tenant | VaultOwnerKind::ServiceAccount => pol.require_org_escrow,
+            VaultOwnerKind::User => pol.require_escrow_on_user_vaults,
+        };
+        if escrow_required {
+            verify_escrow_slot_present(
+                tx,
+                check.tenant_id,
+                check.dek_id,
+                check.dek_epoch,
+                check.slots,
+                check.now,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_rotated_slots(req: &RotateVaultDekRequest) -> Result<(), StoreError> {
+    if req.new_slots.is_empty() {
+        return Err(StoreError::Invalid);
+    }
+    for slot in &req.new_slots {
+        if slot.tenant_id != req.tenant_id
+            || slot.vault_id != req.vault_id
+            || slot.slot_layer != SlotLayer::VaultDek
+            || slot.status != KeyStatus::Active
+            || slot.dek_id != req.new_dek_id
+            || slot.dek_epoch != req.new_dek_epoch
+        {
+            return Err(StoreError::Invalid);
+        }
+        validate_key_slot_envelope(slot)?;
+    }
+    Ok(())
+}
+
 async fn insert_vault_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     vault: &Vault,
     initial_slots: &[VaultKeySlot],
     audit: Option<VaultAuditInput>,
 ) -> Result<(), StoreError> {
+    let org_policy = load_policy_in_tx(
+        tx,
+        vault.tenant_id,
+        PolicyScopeKind::Tenant,
+        vault.tenant_id,
+    )
+    .await?;
+    let user_policy = if vault.owner_kind == VaultOwnerKind::User {
+        load_policy_in_tx(tx, vault.tenant_id, PolicyScopeKind::User, vault.owner_id).await?
+    } else {
+        None
+    };
+    let resolved = resolve_mode(
+        vault.owner_kind,
+        Some(vault.encryption_mode),
+        org_policy.as_ref(),
+        user_policy.as_ref(),
+    )
+    .map_err(|_| StoreError::PolicyViolation)?;
+    if resolved != vault.encryption_mode {
+        return Err(StoreError::PolicyViolation);
+    }
+
+    validate_initial_slots(vault, initial_slots)?;
+    enforce_vault_escrow_policy_tx(
+        tx,
+        VaultEscrowCheck {
+            tenant_id: vault.tenant_id,
+            owner_kind: vault.owner_kind,
+            encryption_mode: vault.encryption_mode,
+            dek_id: vault.current_dek_id,
+            dek_epoch: vault.current_dek_epoch,
+            slots: initial_slots,
+            org_policy: org_policy.as_ref(),
+            now: vault.created_at,
+        },
+    )
+    .await?;
+
     let params = [
         id(vault.id),
         id(vault.tenant_id),
@@ -1820,33 +2222,7 @@ async fn insert_vault_tx(
     .map_err(map_db_error)?;
 
     for slot in initial_slots {
-        let slot_params = [
-            id(slot.id),
-            id(slot.tenant_id),
-            id(slot.vault_id),
-            text(slot.slot_layer.as_str()),
-            id(slot.dek_id),
-            i64_p(i64::from(slot.dek_epoch)),
-            text(slot.principal_kind.as_str()),
-            id(slot.principal_id),
-            opt_id(slot.recipient_key_id),
-            bytes(&slot.wrapped_dek),
-            text(slot.status.as_str()),
-            opt_ts_p(slot.expires_at)?,
-            ts_p(slot.created_at)?,
-            ts_p(slot.updated_at)?,
-            opt_ts_p(slot.revoked_at)?,
-            u64_p(slot.row_version)?,
-        ];
-        tx.execute_async(
-            "INSERT INTO vault_key_slot \
-             (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
-              recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            QueryOptions::new().bind_all(&slot_params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        insert_key_slot_row_tx(tx, slot).await?;
     }
 
     if let Some(a) = audit {
@@ -1859,10 +2235,12 @@ async fn rotate_vault_dek_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     req: RotateVaultDekRequest,
 ) -> Result<u64, StoreError> {
+    validate_rotated_slots(&req)?;
     let lookup = [id(req.tenant_id), id(req.vault_id)];
     let row = tx
         .fetch_first_async(
-            "SELECT current_dek_epoch, row_version FROM vault WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+            "SELECT owner_kind, encryption_mode, current_dek_epoch, row_version \
+             FROM vault WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
             QueryOptions::new()
                 .bind_all(&lookup)
                 .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
@@ -1871,56 +2249,40 @@ async fn rotate_vault_dek_tx(
         .map_err(map_db_error)?
         .ok_or(StoreError::NotFound)?;
 
+    let owner_kind =
+        VaultOwnerKind::parse(&row.read::<String>("owner_kind").map_err(map_db_error)?)?;
+    let encryption_mode = EncryptionMode::parse(
+        &row.read::<String>("encryption_mode")
+            .map_err(map_db_error)?,
+    )?;
     let old_epoch = read_u32(&row, "current_dek_epoch")?;
     let row_ver = read_u64(&row, "row_version")?;
     if row_ver != req.expected_row_version || req.new_dek_epoch != old_epoch + 1 {
         return Err(StoreError::Conflict);
     }
 
-    let now_p = ts_p(req.now)?;
-    let rotate_old = [now_p.clone(), id(req.tenant_id), id(req.vault_id)];
-    tx.execute_async(
-        "UPDATE vault_key_slot SET status = 'rotated', updated_at = ?, row_version = row_version + 1 \
-         WHERE tenant_id = ? AND vault_id = ? AND slot_layer = 'vault_dek' AND status = 'active'",
-        QueryOptions::new().bind_all(&rotate_old),
+    let org_policy =
+        load_policy_in_tx(tx, req.tenant_id, PolicyScopeKind::Tenant, req.tenant_id).await?;
+    enforce_vault_escrow_policy_tx(
+        tx,
+        VaultEscrowCheck {
+            tenant_id: req.tenant_id,
+            owner_kind,
+            encryption_mode,
+            dek_id: req.new_dek_id,
+            dek_epoch: req.new_dek_epoch,
+            slots: &req.new_slots,
+            org_policy: org_policy.as_ref(),
+            now: req.now,
+        },
     )
-    .await
-    .map_err(map_db_error)?;
+    .await?;
 
-    for slot in &req.new_slots {
-        let slot_params = [
-            id(slot.id),
-            id(slot.tenant_id),
-            id(slot.vault_id),
-            text(slot.slot_layer.as_str()),
-            id(slot.dek_id),
-            i64_p(i64::from(slot.dek_epoch)),
-            text(slot.principal_kind.as_str()),
-            id(slot.principal_id),
-            opt_id(slot.recipient_key_id),
-            bytes(&slot.wrapped_dek),
-            text(slot.status.as_str()),
-            opt_ts_p(slot.expires_at)?,
-            ts_p(slot.created_at)?,
-            ts_p(slot.updated_at)?,
-            opt_ts_p(slot.revoked_at)?,
-            u64_p(slot.row_version)?,
-        ];
-        tx.execute_async(
-            "INSERT INTO vault_key_slot \
-             (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
-              recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            QueryOptions::new().bind_all(&slot_params),
-        )
-        .await
-        .map_err(map_db_error)?;
-    }
-
+    let now_p = ts_p(req.now)?;
     let upd_vault = [
         id(req.new_dek_id),
         i64_p(i64::from(req.new_dek_epoch)),
-        now_p,
+        now_p.clone(),
         id(req.tenant_id),
         id(req.vault_id),
         u64_p(req.expected_row_version)?,
@@ -1938,6 +2300,26 @@ async fn rotate_vault_dek_tx(
         .map_err(map_db_error)?
         .ok_or(StoreError::Conflict)?;
     let sync_seq = read_u64(&ret, "sync_seq")?;
+
+    for slot in &req.new_slots {
+        insert_key_slot_row_tx(tx, slot).await?;
+    }
+
+    // Mark old epoch vault_dek slots rotated AFTER updating vault.current_dek_epoch and inserting
+    // new slots so the org_escrow guard trigger sees the epoch transition cleanly.
+    let rotate_old = [
+        now_p,
+        id(req.tenant_id),
+        id(req.vault_id),
+        i64_p(i64::from(req.new_dek_epoch)),
+    ];
+    tx.execute_async(
+        "UPDATE vault_key_slot SET status = 'rotated', updated_at = ?, row_version = row_version + 1 \
+         WHERE tenant_id = ? AND vault_id = ? AND slot_layer = 'vault_dek' AND dek_epoch < ? AND status = 'active'",
+        QueryOptions::new().bind_all(&rotate_old),
+    )
+    .await
+    .map_err(map_db_error)?;
 
     insert_change_log(
         tx,
@@ -2010,7 +2392,14 @@ async fn create_item_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     req: CreateItemRequest,
 ) -> Result<u64, StoreError> {
-    if req.version.item_id != req.item.id || req.version.item_kind != req.item.item_kind {
+    if req.version.item_id != req.item.id
+        || req.version.item_kind != req.item.item_kind
+        || req.version.tenant_id != req.item.tenant_id
+        || req.version.vault_id != req.item.vault_id
+        || req.item.current_version_id != Some(req.version.id)
+        || req.item.current_version_num != 1
+        || req.version.version_num != 1
+    {
         return Err(StoreError::Invalid);
     }
     check_write_policy_guards_tx(tx, req.item.tenant_id, req.item.vault_id).await?;
@@ -2056,6 +2445,8 @@ async fn create_item_tx(
     insert_version_tx(tx, &req.version).await?;
     write_aux_meta_tx(
         tx,
+        req.item.tenant_id,
+        req.item.vault_id,
         req.item.item_kind,
         req.item.id,
         req.key_meta.as_ref(),
@@ -2091,6 +2482,30 @@ async fn create_item_tx(
     Ok(sync_seq)
 }
 
+async fn ensure_key_item_not_revoked_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+) -> Result<(), StoreError> {
+    let lookup = [id(tenant_id), id(vault_id), id(item_id)];
+    let km_row = tx
+        .fetch_first_async(
+            "SELECT revoked_at FROM vault_key_meta WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+            QueryOptions::new()
+                .bind_all(&lookup)
+                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if let Some(m) = km_row
+        && read_opt_ts(&m, "revoked_at")?.is_some()
+    {
+        return Err(StoreError::Revoked);
+    }
+    Ok(())
+}
+
 async fn put_item_version_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     req: PutItemVersionRequest,
@@ -2117,10 +2532,16 @@ async fn put_item_version_tx(
     let kind_str: String = existing.read("item_kind").map_err(map_db_error)?;
     let item_kind = VaultItemKind::parse(&kind_str)?;
 
+    if item_kind == VaultItemKind::Key {
+        ensure_key_item_not_revoked_tx(tx, req.tenant_id, req.vault_id, req.item_id).await?;
+    }
+
     if row_ver != req.expected_row_version
         || req.new_version.version_num != cur_ver + 1
         || req.new_version.item_id != req.item_id
         || req.new_version.item_kind != item_kind
+        || req.new_version.tenant_id != req.tenant_id
+        || req.new_version.vault_id != req.vault_id
     {
         return Err(StoreError::Conflict);
     }
@@ -2165,6 +2586,8 @@ async fn put_item_version_tx(
 
     write_aux_meta_tx(
         tx,
+        req.tenant_id,
+        req.vault_id,
         item_kind,
         req.item_id,
         req.key_meta.as_ref(),
@@ -2201,7 +2624,7 @@ async fn insert_version_tx(
     let manifest_json = ver
         .field_manifest
         .as_ref()
-        .map(|m| serde_json::to_string(m).map_err(|_| StoreError::Invalid))
+        .map(|m| encode_field_manifest(m))
         .transpose()?;
     let ver_params = [
         id(ver.id),
@@ -2232,8 +2655,86 @@ async fn insert_version_tx(
     Ok(())
 }
 
+async fn upsert_key_meta_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    km: &VaultKeyMeta,
+) -> Result<(), StoreError> {
+    let params = [
+        id(km.item_id),
+        id(km.tenant_id),
+        id(km.vault_id),
+        text(km.key_usage.as_str()),
+        text(km.visibility.as_str()),
+        text(&km.algorithm),
+        text(&km.fingerprint),
+        opt_bytes(km.public_blob.as_deref()),
+        opt_text(km.comment.as_deref()),
+        opt_ts_p(km.revoked_at)?,
+        ts_p(km.updated_at)?,
+        u64_p(km.row_version)?,
+    ];
+    let affected = tx
+        .execute_async(
+            "INSERT INTO vault_key_meta \
+             (item_id, tenant_id, vault_id, item_kind, key_usage, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
+             VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(item_id) DO UPDATE SET \
+              key_usage = excluded.key_usage, visibility = excluded.visibility, algorithm = excluded.algorithm, \
+              fingerprint = excluded.fingerprint, public_blob = excluded.public_blob, comment = excluded.comment, \
+              updated_at = excluded.updated_at, row_version = vault_key_meta.row_version + 1 \
+             WHERE vault_key_meta.tenant_id = excluded.tenant_id AND vault_key_meta.vault_id = excluded.vault_id",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if affected != 1 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+async fn upsert_cert_meta_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    cm: &VaultCertMeta,
+) -> Result<(), StoreError> {
+    let params = [
+        id(cm.item_id),
+        id(cm.tenant_id),
+        id(cm.vault_id),
+        text(cm.encoding.as_str()),
+        text(&cm.fingerprint),
+        text(&cm.subject),
+        text(&cm.issuer),
+        text(&cm.serial),
+        ts_p(cm.not_before)?,
+        ts_p(cm.not_after)?,
+        ts_p(cm.updated_at)?,
+    ];
+    let affected = tx
+        .execute_async(
+            "INSERT INTO vault_cert_meta \
+             (item_id, tenant_id, vault_id, item_kind, encoding, fingerprint, subject, issuer, serial, not_before, not_after, updated_at) \
+             VALUES (?, ?, ?, 'certificate', ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(item_id) DO UPDATE SET \
+              encoding = excluded.encoding, fingerprint = excluded.fingerprint, subject = excluded.subject, \
+              issuer = excluded.issuer, serial = excluded.serial, not_before = excluded.not_before, \
+              not_after = excluded.not_after, updated_at = excluded.updated_at \
+             WHERE vault_cert_meta.tenant_id = excluded.tenant_id AND vault_cert_meta.vault_id = excluded.vault_id",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if affected != 1 {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn write_aux_meta_tx(
     tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
     item_kind: VaultItemKind,
     item_id: Id,
     key_meta: Option<&VaultKeyMeta>,
@@ -2241,78 +2742,40 @@ async fn write_aux_meta_tx(
     login_index: &[VaultLoginIndex],
     is_create: bool,
 ) -> Result<(), StoreError> {
-    if is_create && item_kind == VaultItemKind::Key && key_meta.is_none() {
-        return Err(StoreError::Invalid);
-    }
-    if is_create && item_kind == VaultItemKind::Certificate && cert_meta.is_none() {
+    if (is_create && item_kind == VaultItemKind::Key && key_meta.is_none())
+        || (is_create && item_kind == VaultItemKind::Certificate && cert_meta.is_none())
+        || (item_kind != VaultItemKind::Key && key_meta.is_some())
+        || (item_kind != VaultItemKind::Certificate && cert_meta.is_some())
+        || (item_kind != VaultItemKind::Login && !login_index.is_empty())
+    {
         return Err(StoreError::Invalid);
     }
     if let Some(km) = key_meta {
-        let params = [
-            id(km.item_id),
-            id(km.tenant_id),
-            id(km.vault_id),
-            text(km.key_usage.as_str()),
-            text(km.visibility.as_str()),
-            text(&km.algorithm),
-            text(&km.fingerprint),
-            opt_bytes(km.public_blob.as_deref()),
-            opt_text(km.comment.as_deref()),
-            opt_ts_p(km.revoked_at)?,
-            ts_p(km.updated_at)?,
-            u64_p(km.row_version)?,
-        ];
-        tx.execute_async(
-            "INSERT INTO vault_key_meta \
-             (item_id, tenant_id, vault_id, item_kind, key_usage, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
-             VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(item_id) DO UPDATE SET \
-              key_usage = excluded.key_usage, visibility = excluded.visibility, algorithm = excluded.algorithm, \
-              fingerprint = excluded.fingerprint, public_blob = excluded.public_blob, comment = excluded.comment, \
-              updated_at = excluded.updated_at, row_version = vault_key_meta.row_version + 1",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        if km.tenant_id != tenant_id || km.vault_id != vault_id || km.item_id != item_id {
+            return Err(StoreError::Invalid);
+        }
+        upsert_key_meta_tx(tx, km).await?;
     }
     if let Some(cm) = cert_meta {
-        let params = [
-            id(cm.item_id),
-            id(cm.tenant_id),
-            id(cm.vault_id),
-            text(cm.encoding.as_str()),
-            text(&cm.fingerprint),
-            text(&cm.subject),
-            text(&cm.issuer),
-            text(&cm.serial),
-            ts_p(cm.not_before)?,
-            ts_p(cm.not_after)?,
-            ts_p(cm.updated_at)?,
-        ];
-        tx.execute_async(
-            "INSERT INTO vault_cert_meta \
-             (item_id, tenant_id, vault_id, item_kind, encoding, fingerprint, subject, issuer, serial, not_before, not_after, updated_at) \
-             VALUES (?, ?, ?, 'certificate', ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(item_id) DO UPDATE SET \
-              encoding = excluded.encoding, fingerprint = excluded.fingerprint, subject = excluded.subject, \
-              issuer = excluded.issuer, serial = excluded.serial, not_before = excluded.not_before, \
-              not_after = excluded.not_after, updated_at = excluded.updated_at",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        if cm.tenant_id != tenant_id || cm.vault_id != vault_id || cm.item_id != item_id {
+            return Err(StoreError::Invalid);
+        }
+        upsert_cert_meta_tx(tx, cm).await?;
     }
     if item_kind == VaultItemKind::Login {
         if !is_create {
-            let del_params = [id(item_id)];
+            let del_params = [id(tenant_id), id(vault_id), id(item_id)];
             tx.execute_async(
-                "DELETE FROM vault_login_index WHERE item_id = ?",
+                "DELETE FROM vault_login_index WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
                 QueryOptions::new().bind_all(&del_params),
             )
             .await
             .map_err(map_db_error)?;
         }
         for idx in login_index {
+            if idx.tenant_id != tenant_id || idx.vault_id != vault_id || idx.item_id != item_id {
+                return Err(StoreError::Invalid);
+            }
             let params = [
                 id(idx.tenant_id),
                 id(idx.vault_id),
@@ -2382,7 +2845,7 @@ async fn set_item_trash_state<P: SqlitePool>(
     ];
     let affected = tx
         .execute_async(
-            "UPDATE vault_item SET deleted_at = ?, updated_at = ?, row_version = row_version + 1 \
+            "UPDATE vault_item SET deleted_at = ?, updated_at = ? \
              WHERE tenant_id = ? AND vault_id = ? AND id = ? AND row_version = ?",
             QueryOptions::new().bind_all(&params),
         )
@@ -2529,16 +2992,33 @@ async fn validate_link_targets_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     link: &VaultItemLink,
 ) -> Result<(), StoreError> {
-    if !matches!(
-        link.link_kind,
-        ItemLinkKind::CertKey | ItemLinkKind::LoginSshKey
-    ) {
-        return Ok(());
+    let source_params = [id(link.tenant_id), id(link.vault_id), id(link.source_id)];
+    let source_row = tx
+        .fetch_first_async(
+            "SELECT item_kind, disabled, deleted_at FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&source_params)
+                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+    if VaultItemKind::parse(
+        &source_row
+            .read::<String>("item_kind")
+            .map_err(map_db_error)?,
+    )? != link.source_kind
+    {
+        return Err(StoreError::Invalid);
     }
+    if read_bool(&source_row, "disabled")? || read_opt_ts(&source_row, "deleted_at")?.is_some() {
+        return Err(StoreError::Conflict);
+    }
+
     let params = [id(link.tenant_id), id(link.vault_id), id(link.target_id)];
     let item_row = tx
         .fetch_first_async(
-            "SELECT disabled, deleted_at FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            "SELECT item_kind, disabled, deleted_at FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new()
                 .bind_all(&params)
                 .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -2546,8 +3026,20 @@ async fn validate_link_targets_tx(
         .await
         .map_err(map_db_error)?
         .ok_or(StoreError::NotFound)?;
+    if VaultItemKind::parse(&item_row.read::<String>("item_kind").map_err(map_db_error)?)?
+        != link.target_kind
+    {
+        return Err(StoreError::Invalid);
+    }
     if read_bool(&item_row, "disabled")? || read_opt_ts(&item_row, "deleted_at")?.is_some() {
         return Err(StoreError::Conflict);
+    }
+
+    if !matches!(
+        link.link_kind,
+        ItemLinkKind::CertKey | ItemLinkKind::LoginSshKey
+    ) {
+        return Ok(());
     }
 
     let key_row = tx

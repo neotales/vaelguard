@@ -4,6 +4,21 @@
 //! keys), server split-DB (`vaelsguard-vault.sqlite`), `offline_replica`, and `local_single_user`
 //! standalone single-file databases with composite unlock slots and crash-safe `VACUUM INTO`
 //! backups.
+//!
+//! # Example
+//! ```
+//! use std::path::Path;
+//! use vaelsguard_core::StoreKind;
+//! use vaelsguard_store_sqlite::{OpenOptions, validate_sqlite_open_path};
+//!
+//! assert_eq!(validate_sqlite_open_path(Path::new(":memory:")).unwrap(), false);
+//! assert!(validate_sqlite_open_path(Path::new("file:bad.sqlite")).is_err());
+//! let opts = OpenOptions {
+//!     store_kind: StoreKind::LocalSingleUser,
+//!     ..OpenOptions::default()
+//! };
+//! assert_eq!(opts.store_kind, StoreKind::LocalSingleUser);
+//! ```
 
 mod open;
 mod params;
