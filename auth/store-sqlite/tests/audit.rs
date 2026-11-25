@@ -384,6 +384,7 @@ async fn audited_rbac_and_api_key_mutations_record_subject_kind_and_id() {
 
 #[tokio::test]
 async fn one_time_and_invitation_acceptance_audit_records_tenant_and_subject() {
+    type AuditSubjectRow = (String, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>);
     let database = database().await;
     let now = Timestamp::from_unix_timestamp(1_800_000_000).expect("instant");
     let tenant = tenant(&database.store, now).await;
@@ -437,7 +438,6 @@ async fn one_time_and_invitation_acceptance_audit_records_tenant_and_subject() {
         .await
         .expect("accept invitation");
 
-    type AuditSubjectRow = (String, Option<Vec<u8>>, Option<String>, Option<Vec<u8>>);
     let rows: Vec<AuditSubjectRow> = sqlx::query(
         "SELECT action, tenant_id, subject_kind, subject_id FROM auth_audit ORDER BY rowid ASC",
     )
