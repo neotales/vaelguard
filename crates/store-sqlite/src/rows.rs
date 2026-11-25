@@ -331,8 +331,6 @@ pub fn row_to_sync_remote(row: &Row) -> Result<VaultSyncRemote, StoreError> {
     })
 }
 
-/// Kept for future `list_grants` reuse.
-#[allow(dead_code)]
 pub fn row_to_grant(row: &Row) -> Result<VaultGrant, StoreError> {
     let scope_kind: String = row.read("scope_kind").map_err(map_db_error)?;
     let principal_kind: String = row.read("principal_kind").map_err(map_db_error)?;

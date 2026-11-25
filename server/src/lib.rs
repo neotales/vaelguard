@@ -8,13 +8,22 @@
 //! is identity data, not secret material; the store is not a vault either.
 
 mod auth;
+mod vault_api;
+mod vault_auth;
+mod vault_query;
+mod vault_state;
 
 pub use auth::{
     DEFAULT_DATABASE, DigestKey, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with,
 };
-// The header and hex parsers are public so the fuzz targets can call them; nothing
-// else in this module is exported.
+// The header, auth-channel, query, and hex parsers are public so the fuzz targets can call them.
 pub use auth::{cookie, decode_hex, host_matches, origin_matches};
+pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
+pub use vault_query::{
+    AuditQueryFilter, ChangesQueryFilter, DEFAULT_AUDIT_LIMIT, DEFAULT_CHANGES_LIMIT,
+    ItemsQueryFilter, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, QueryParseError, parse_audit_query,
+    parse_changes_query, parse_items_query, parse_optional_item_id_query, parse_purge_query,
+};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

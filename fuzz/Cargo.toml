@@ -71,3 +71,10 @@ path = "fuzz_targets/grant_permissions_and_manifest.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "api_filter_and_bounds"
+path = "fuzz_targets/api_filter_and_bounds.rs"
+test = false
+doc = false
+bench = false

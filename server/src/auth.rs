@@ -38,9 +38,19 @@ use neotales_x_auth_store_sqlite::{OpenError, SqliteStore};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use vaelsguard_core::api::{DbModeDto, VaultHealthDto};
+use vaelsguard_core::{KeyBytes, StoreKind};
+use vaelsguard_store_sqlite::{
+    OpenError as VaultOpenError, OpenOptions as VaultOpenOptions, SqliteVaultStore,
+    open_with_options as open_vault_with_options, open_with_pool as open_vault_with_pool,
+    validate_sqlite_open_path,
+};
 use zeroize::Zeroizing;
 
 pub use neotales_x_auth_axum::{cookie, origin_matches};
+
+use crate::vault_api::vault_api_router;
+use crate::vault_state::{VaultServerState, decode_key_hex};
 
 /// Database file the process opens when no other path is given.
 pub const DEFAULT_DATABASE: &str = "vaelsguard.sqlite";
@@ -60,6 +70,12 @@ const ADMIN_EMAIL_VARIABLE: &str = "VAELSGUARD_ADMIN_EMAIL";
 const ADMIN_PASSWORD_VARIABLE: &str = "VAELSGUARD_ADMIN_PASSWORD";
 /// Optional environment toggle (`1`/`true`) to include Vite's loopback dev origins.
 const VITE_DEV_ORIGIN_VARIABLE: &str = "VAELSGUARD_VITE_DEV_ORIGIN";
+/// Environment variable specifying an optional separate SQLite file for `vault_*` tables.
+const VAULT_DB_VARIABLE: &str = "VAELSGUARD_VAULT_DB";
+/// Environment variable enabling Litestream WAL management (`1`/`true`).
+const LITESTREAM_VARIABLE: &str = "VAELSGUARD_LITESTREAM";
+/// Environment variable holding an optional initial 64-hex server KEK (boots sealed if unset).
+const VAULT_KEK_VARIABLE: &str = "VAELSGUARD_VAULT_KEK";
 /// Default `Host` header values accepted by the loopback listener.
 const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"];
 /// Default exact `Origin` values accepted on state-changing requests.
@@ -114,6 +130,9 @@ impl fmt::Debug for DigestKey {
 /// recovery verification).
 pub struct Settings {
     database: PathBuf,
+    vault_database: Option<PathBuf>,
+    litestream_managed: bool,
+    initial_vault_kek: Option<KeyBytes>,
     key: Option<DigestKey>,
     admin: Option<Admin>,
     allowed_hosts: Vec<String>,
@@ -126,6 +145,12 @@ impl fmt::Debug for Settings {
         formatter
             .debug_struct("Settings")
             .field("database", &self.database)
+            .field("vault_database", &self.vault_database)
+            .field("litestream_managed", &self.litestream_managed)
+            .field(
+                "initial_vault_kek",
+                &self.initial_vault_kek.as_ref().map(|_| "[redacted]"),
+            )
             .field("key", &self.key.as_ref().map(|_| "[redacted]"))
             .field("admin", &self.admin.as_ref().map(|_| "[redacted]"))
             .field("allowed_hosts", &self.allowed_hosts)
@@ -157,8 +182,13 @@ impl Settings {
                 allowed_origins.push(origin.to_owned());
             }
         }
+        let litestream_managed = std::env::var(LITESTREAM_VARIABLE)
+            .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         Self {
             database: database.into(),
+            vault_database: None,
+            litestream_managed,
+            initial_vault_kek: None,
             key: None,
             admin: None,
             allowed_hosts: DEFAULT_ALLOWED_HOSTS
@@ -168,6 +198,27 @@ impl Settings {
             allowed_origins,
             cookie_secure: false,
         }
+    }
+
+    /// Use a separate SQLite file for `vault_*` tables (`VAELSGUARD_VAULT_DB`).
+    #[must_use]
+    pub fn with_vault_database(mut self, path: impl Into<PathBuf>) -> Self {
+        self.vault_database = Some(path.into());
+        self
+    }
+
+    /// Enable or disable Litestream-managed WAL checkpoints (`VAELSGUARD_LITESTREAM`).
+    #[must_use]
+    pub fn with_litestream_managed(mut self, enabled: bool) -> Self {
+        self.litestream_managed = enabled;
+        self
+    }
+
+    /// Provide an initial 32-byte server vault KEK so the server boots unsealed.
+    #[must_use]
+    pub fn with_initial_vault_kek(mut self, kek: KeyBytes) -> Self {
+        self.initial_vault_kek = Some(kek);
+        self
     }
 
     /// Use `key` as the digest key instead of `VAELSGUARD_AUTH_KEY` or `auth.key`.
@@ -252,6 +303,8 @@ impl Settings {
 pub enum StartupError {
     /// The auth store could not be opened or migrated.
     Store(OpenError),
+    /// The vault store could not be opened or migrated.
+    VaultStore(VaultOpenError),
     /// An auth workflow failed while bootstrapping the tenant or administrator.
     Auth(AuthError),
     /// The digest key was missing, malformed, or unreadable.
@@ -273,6 +326,7 @@ impl fmt::Display for StartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::Store(_) => "the auth store could not be opened",
+            Self::VaultStore(_) => "the vault store could not be opened",
             Self::Auth(_) => "an auth workflow failed during startup",
             Self::Key(message) => message,
             Self::MissingAdmin => {
@@ -292,6 +346,12 @@ impl std::error::Error for StartupError {}
 impl From<OpenError> for StartupError {
     fn from(error: OpenError) -> Self {
         Self::Store(error)
+    }
+}
+
+impl From<VaultOpenError> for StartupError {
+    fn from(error: VaultOpenError) -> Self {
+        Self::VaultStore(error)
     }
 }
 
@@ -325,6 +385,7 @@ pub async fn app() -> Result<Router, StartupError> {
 /// # Errors
 /// Returns [`StartupError`] when the store cannot be opened, the key is
 /// malformed, or bootstrap/recovery fails closed.
+#[allow(clippy::too_many_lines)]
 pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
     let key: DigestKey = match &settings.key {
         Some(key) => key.clone(),
@@ -342,9 +403,88 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
         },
     };
 
+    let initial_vault_kek = match &settings.initial_vault_kek {
+        Some(kek) => Some(KeyBytes::new(*kek.expose())),
+        None => match std::env::var(VAULT_KEK_VARIABLE) {
+            Ok(value) => {
+                let value = Zeroizing::new(value);
+                let decoded = decode_key_hex(&value).ok_or(StartupError::Key(
+                    "VAELSGUARD_VAULT_KEK must be 64 hexadecimal characters",
+                ))?;
+                Some(decoded)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(StartupError::Key("VAELSGUARD_VAULT_KEK is not valid text"));
+            }
+        },
+    };
+
+    let vault_database = match &settings.vault_database {
+        Some(path) => Some(path.clone()),
+        None => match std::env::var(VAULT_DB_VARIABLE) {
+            Ok(val) if !val.trim().is_empty() => Some(PathBuf::from(val)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(StartupError::Key("VAELSGUARD_VAULT_DB is not valid text"));
+            }
+        },
+    };
+
     let store = neotales_x_auth_store_sqlite::open(&settings.database).await?;
     let tenant = bootstrap(&store, &settings).await?;
+
+    let (vault_store, db_mode): (SqliteVaultStore, DbModeDto) =
+        if let Some(vault_path) = vault_database {
+            let s = open_vault_with_options(
+                vault_path,
+                VaultOpenOptions {
+                    store_kind: StoreKind::Server,
+                    litestream_managed: settings.litestream_managed,
+                    ..VaultOpenOptions::default()
+                },
+            )
+            .await?;
+            (s, DbModeDto::Separate)
+        } else {
+            let is_disk = validate_sqlite_open_path(&settings.database)?;
+            let s = open_vault_with_pool(
+                store.provider().clone(),
+                VaultOpenOptions {
+                    store_kind: StoreKind::Server,
+                    litestream_managed: settings.litestream_managed,
+                    ..VaultOpenOptions::default()
+                },
+                is_disk,
+            )
+            .await?;
+            (s, DbModeDto::Shared)
+        };
+
     let store = Arc::new(store);
+    let vault_store = Arc::new(vault_store);
+
+    let allowed_origins: Arc<[String]> = Arc::from(settings.allowed_origins.clone());
+    let vault_state = VaultServerState::new(
+        Arc::clone(&store),
+        vault_store,
+        tenant,
+        key.clone(),
+        Arc::clone(&allowed_origins),
+        settings.cookie_secure,
+        db_mode,
+        initial_vault_kek,
+    );
+    if let Some(k) = vault_state.seal_key.read().await.as_ref()
+        && vault_state
+            .verify_kek_against_existing_slots(&k.kek)
+            .await
+            .is_err()
+    {
+        return Err(StartupError::Key(
+            "VAELSGUARD_VAULT_KEK failed verification against existing vault key slots",
+        ));
+    }
 
     let mut auth_builder = AuthRouter::new(
         Arc::clone(&store),
@@ -376,10 +516,12 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
 
     let auth = auth_builder.into_router();
     let allowed_hosts: Arc<[String]> = Arc::from(settings.allowed_hosts);
+    let vault_router = vault_api_router(vault_state.clone());
 
     let router = Router::new()
-        .route("/health", get(crate::health))
-        .merge(auth);
+        .route("/health", get(vault_health).with_state(vault_state))
+        .merge(auth)
+        .merge(vault_router);
     #[cfg(feature = "embed-ui")]
     let router = router.fallback(crate::ui::file);
 
@@ -389,6 +531,15 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
             host_allowlist,
         ))
         .layer(middleware::from_fn(security_headers)))
+}
+
+async fn vault_health(State(state): State<VaultServerState>) -> Json<VaultHealthDto> {
+    let sealed = state.is_sealed().await;
+    Json(VaultHealthDto {
+        status: "ok".to_owned(),
+        vault: true,
+        sealed: Some(sealed),
+    })
 }
 
 /// Acquire a SQLite connection and enforce `PRAGMA foreign_keys = ON` and `PRAGMA secure_delete = ON`.
@@ -501,24 +652,29 @@ async fn tenant_for_tx(conn: &mut dyn DbTransaction<'_>) -> Result<Id, StartupEr
         .map_err(|_| StartupError::Query)?
         .map(|row| read_id(&row).map_err(|_| StartupError::Query))
         .transpose()?;
-    if let Some(tenant) = existing {
-        return Ok(tenant);
-    }
-    let tenant = Id::now_v7();
-    conn.execute_async(
-        "INSERT INTO auth_tenant(id,name,status,created_at,updated_at) \
-         VALUES(?,?,'active',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
-        QueryOptions::new()
-            .bind(id_parameter(tenant))
-            .bind(text_parameter(TENANT_NAME)),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?;
+    let tenant = if let Some(tenant) = existing {
+        tenant
+    } else {
+        let tenant = Id::now_v7();
+        conn.execute_async(
+            "INSERT INTO auth_tenant(id,name,status,created_at,updated_at) \
+             VALUES(?,?,'active',strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+            QueryOptions::new()
+                .bind(id_parameter(tenant))
+                .bind(text_parameter(TENANT_NAME)),
+        )
+        .await
+        .map_err(|_| StartupError::Query)?;
+        tenant
+    };
     for role in SEEDED_ROLES {
         conn.execute_async(
-            "INSERT INTO auth_role(id,tenant_id,name) VALUES(?,?,?)",
+            "INSERT INTO auth_role(id,tenant_id,name) \
+             SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM auth_role WHERE tenant_id=? AND name=?)",
             QueryOptions::new()
                 .bind(id_parameter(Id::now_v7()))
+                .bind(id_parameter(tenant))
+                .bind(text_parameter(role))
                 .bind(id_parameter(tenant))
                 .bind(text_parameter(role)),
         )
@@ -732,25 +888,29 @@ async fn complete_administrator_access_tx(
             id
         }
     };
-    let role_id = conn
-        .fetch_first_async(
-            "SELECT id FROM auth_role WHERE tenant_id=? AND name='admin'",
-            QueryOptions::new().bind(id_parameter(tenant)),
+    for role_name in ["owner", "admin"] {
+        let role_id = conn
+            .fetch_first_async(
+                "SELECT id FROM auth_role WHERE tenant_id=? AND name=?",
+                QueryOptions::new()
+                    .bind(id_parameter(tenant))
+                    .bind(text_parameter(role_name)),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?
+            .ok_or(StartupError::Query)
+            .and_then(|row| read_id(&row).map_err(|_| StartupError::Query))?;
+        conn.execute_async(
+            "INSERT INTO auth_membership_role(tenant_id,membership_id,role_id) \
+             VALUES(?,?,?) ON CONFLICT(membership_id,role_id) DO NOTHING",
+            QueryOptions::new()
+                .bind(id_parameter(tenant))
+                .bind(id_parameter(membership_id))
+                .bind(id_parameter(role_id)),
         )
         .await
-        .map_err(|_| StartupError::Query)?
-        .ok_or(StartupError::Query)
-        .and_then(|row| read_id(&row).map_err(|_| StartupError::Query))?;
-    conn.execute_async(
-        "INSERT INTO auth_membership_role(tenant_id,membership_id,role_id) \
-         VALUES(?,?,?) ON CONFLICT(membership_id,role_id) DO NOTHING",
-        QueryOptions::new()
-            .bind(id_parameter(tenant))
-            .bind(id_parameter(membership_id))
-            .bind(id_parameter(role_id)),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?;
+        .map_err(|_| StartupError::Query)?;
+    }
     Ok(())
 }
 

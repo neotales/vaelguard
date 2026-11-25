@@ -1,0 +1,406 @@
+//! Server vault seal/unseal state, Argon2id passphrase KEK derivation, and shared app state.
+
+#![allow(clippy::result_large_err)]
+
+use std::fmt;
+use std::sync::Arc;
+
+use argon2::{Algorithm, Argon2, Block, Params, Version};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use neotales_x_auth_store_sqlite::SqliteStore;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tokio::sync::RwLock;
+use vaelsguard_core::api::{DbModeDto, VaultStatusDto};
+use vaelsguard_core::{
+    AuditOutcome, Id, KeyBytes, KeyStatus, PrincipalKind, SecretText, StoreError, Timestamp,
+    VaultAuditInput, VaultStore, floor_micros,
+};
+use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelsguard_store_sqlite::SqliteVaultStore;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::auth::DigestKey;
+use crate::vault_auth::CallerContext;
+
+/// Default `kek_id` used when `unseal` omits an explicit key label.
+pub const DEFAULT_KEK_ID: &str = "kek-v1";
+
+/// In-memory server master KEK held only while unsealed, zeroized on seal and drop.
+pub struct ServerSealKey {
+    /// Logical key identifier (`"kek-v1"` default).
+    pub kek_id: String,
+    /// 32-byte server master KEK.
+    pub kek: KeyBytes,
+}
+
+impl Drop for ServerSealKey {
+    fn drop(&mut self) {
+        self.kek_id.zeroize();
+    }
+}
+
+impl fmt::Debug for ServerSealKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerSealKey")
+            .field("kek_id", &self.kek_id)
+            .field("kek", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Shared application state for `/api/v1/**` and `/health`.
+#[derive(Clone)]
+pub struct VaultServerState {
+    /// Identity store (`auth_*` tables).
+    pub auth_store: Arc<SqliteStore>,
+    /// Vault store (`vault_*` tables, either shared SQLite file or separate SQLite file).
+    pub vault_store: Arc<SqliteVaultStore>,
+    /// Tenant UUID (`vaelsguard`).
+    pub tenant_id: Id,
+    /// 32-byte digest key used by `neotales-x-auth`.
+    pub digest_key: DigestKey,
+    /// Exact allowed browser `Origin` strings.
+    pub allowed_origins: Arc<[String]>,
+    /// Whether cookies use `Secure` and `__Host-` prefixes.
+    pub cookie_secure: bool,
+    /// Deployment DB topology (`shared` vs `separate`).
+    pub db_mode: DbModeDto,
+    /// In-memory server KEK (`None` when sealed).
+    pub seal_key: Arc<RwLock<Option<ServerSealKey>>>,
+}
+
+impl fmt::Debug for VaultServerState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultServerState")
+            .field("tenant_id", &self.tenant_id)
+            .field("cookie_secure", &self.cookie_secure)
+            .field("db_mode", &self.db_mode)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Error returned when unsealing fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsealError {
+    /// Invalid `hex` / `passphrase` / `kek_id` input.
+    InvalidInput,
+    /// Candidate KEK failed to unwrap an existing `ServerKek` key slot.
+    InvalidKey,
+    /// Underlying store or KDF failure.
+    Internal,
+}
+
+impl VaultServerState {
+    /// Create new shared state, optionally pre-unsealed with `initial_kek`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        auth_store: Arc<SqliteStore>,
+        vault_store: Arc<SqliteVaultStore>,
+        tenant_id: Id,
+        digest_key: DigestKey,
+        allowed_origins: Arc<[String]>,
+        cookie_secure: bool,
+        db_mode: DbModeDto,
+        initial_kek: Option<KeyBytes>,
+    ) -> Self {
+        let initial = initial_kek.map(|kek| ServerSealKey {
+            kek_id: DEFAULT_KEK_ID.to_owned(),
+            kek,
+        });
+        Self {
+            auth_store,
+            vault_store,
+            tenant_id,
+            digest_key,
+            allowed_origins,
+            cookie_secure,
+            db_mode,
+            seal_key: Arc::new(RwLock::new(initial)),
+        }
+    }
+
+    /// Return `true` while the server KEK is absent (sealed).
+    pub async fn is_sealed(&self) -> bool {
+        self.seal_key.read().await.is_none()
+    }
+
+    /// Return current seal status DTO.
+    pub async fn seal_status(&self) -> VaultStatusDto {
+        let guard = self.seal_key.read().await;
+        match guard.as_ref() {
+            Some(k) => VaultStatusDto {
+                sealed: false,
+                kek_id: Some(k.kek_id.clone()),
+                db_mode: self.db_mode,
+            },
+            None => VaultStatusDto {
+                sealed: true,
+                kek_id: None,
+                db_mode: self.db_mode,
+            },
+        }
+    }
+
+    /// Clone the unsealed KEK `(kek_id, KeyBytes)` or return `503 Service Unavailable`.
+    ///
+    /// # Errors
+    /// Returns a `503` Axum [`Response`] (`{"error":"vault_sealed"}`) when sealed.
+    pub async fn require_unsealed_kek(&self) -> Result<(String, KeyBytes), Response> {
+        let guard = self.seal_key.read().await;
+        match guard.as_ref() {
+            Some(k) => Ok((k.kek_id.clone(), KeyBytes::new(*k.kek.expose()))),
+            None => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "vault_sealed" })),
+            )
+                .into_response()),
+        }
+    }
+
+    /// Validate `kek_id` string (`1..=64` printable ASCII/UTF-8 without NUL/control bytes).
+    pub fn validate_kek_id(kek_id: &str) -> Result<(), UnsealError> {
+        if kek_id.is_empty() || kek_id.len() > 64 || kek_id.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(UnsealError::InvalidInput);
+        }
+        Ok(())
+    }
+
+    /// Deterministically derive a 32-byte server KEK from a passphrase via Argon2id.
+    ///
+    /// Salt is `SHA256("vaelsguard-server-kek-salt-v1\0" || tenant_id || kek_id)` so restarts
+    /// with the same passphrase re-derive the identical KEK without extra schema columns.
+    ///
+    /// # Errors
+    /// Returns [`UnsealError::InvalidInput`] for an empty passphrase or invalid `kek_id`, or
+    /// [`UnsealError::Internal`] if Argon2id or the blocking task fails.
+    pub async fn derive_kek_from_passphrase(
+        tenant_id: Id,
+        kek_id: &str,
+        passphrase: SecretText,
+    ) -> Result<KeyBytes, UnsealError> {
+        Self::validate_kek_id(kek_id)?;
+        if passphrase.is_empty() || passphrase.len() > 4096 {
+            return Err(UnsealError::InvalidInput);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(b"vaelsguard-server-kek-salt-v1\0");
+        hasher.update(tenant_id.as_bytes());
+        hasher.update(kek_id.as_bytes());
+        let salt: [u8; 32] = hasher.finalize().into();
+
+        tokio::task::spawn_blocking(move || {
+            let params = Params::new(65_536, 3, 1, Some(32)).map_err(|_| UnsealError::Internal)?;
+            let mut blocks = Zeroizing::new(vec![Block::new(); params.block_count()]);
+            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let mut out = Zeroizing::new([0u8; 32]);
+            argon2
+                .hash_password_into_with_memory(
+                    passphrase.as_bytes(),
+                    &salt,
+                    &mut *out,
+                    &mut *blocks,
+                )
+                .map_err(|_| UnsealError::Internal)?;
+            Ok(KeyBytes::from_zeroizing(out))
+        })
+        .await
+        .map_err(|_| UnsealError::Internal)?
+    }
+
+    /// Verify `candidate_kek` against existing active `ServerKek` key slots (if any exist).
+    ///
+    /// # Errors
+    /// Returns [`UnsealError::InvalidKey`] if any active `ServerKek` slot fails AEAD authentication.
+    pub async fn verify_kek_against_existing_slots(
+        &self,
+        candidate_kek: &KeyBytes,
+    ) -> Result<(), UnsealError> {
+        let vaults = self
+            .vault_store
+            .list_vaults(self.tenant_id)
+            .await
+            .map_err(|_| UnsealError::Internal)?;
+        for vault in vaults {
+            let slots = self
+                .vault_store
+                .list_key_slots(self.tenant_id, vault.id)
+                .await
+                .map_err(|_| UnsealError::Internal)?;
+            for slot in slots {
+                if slot.status == KeyStatus::Active
+                    && slot.principal_kind == PrincipalKind::ServerKek
+                {
+                    let aad = ContextAad::key_slot(
+                        slot.tenant_id,
+                        slot.vault_id,
+                        slot.slot_layer,
+                        slot.id,
+                        slot.dek_id,
+                        slot.dek_epoch,
+                        slot.principal_kind,
+                        slot.principal_id,
+                        slot.recipient_key_id,
+                    )
+                    .map_err(|_| UnsealError::Internal)?;
+                    if VgEnvelope::open(
+                        KeyMaterial::Symmetric(candidate_kek),
+                        KeyKind::SymmetricKey,
+                        &OpenLimits::standard(),
+                        &aad,
+                        &slot.wrapped_dek,
+                    )
+                    .is_err()
+                    {
+                        return Err(UnsealError::InvalidKey);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify and install `candidate_kek`, appending a `vault.unseal` audit entry.
+    ///
+    /// # Errors
+    /// Returns [`UnsealError`] if `kek_id` is invalid, verification fails against existing slots,
+    /// or audit persistence fails.
+    pub async fn unseal(
+        &self,
+        kek_id: String,
+        candidate_kek: KeyBytes,
+        caller: &CallerContext,
+        ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<(), UnsealError> {
+        Self::validate_kek_id(&kek_id)?;
+        let now = floor_micros(Timestamp::now_utc()).map_err(|_| UnsealError::Internal)?;
+        if let Err(err) = self.verify_kek_against_existing_slots(&candidate_kek).await {
+            if err == UnsealError::InvalidKey {
+                let _ = self
+                    .vault_store
+                    .append_audit(VaultAuditInput {
+                        id: Id::now_v7(),
+                        tenant_id: Some(self.tenant_id),
+                        vault_id: None,
+                        actor_kind: caller.principal_kind,
+                        actor_id: Some(caller.user_id),
+                        token_id: caller.token_id,
+                        action: "vault.unseal".to_owned(),
+                        subject_kind: Some("server_kek".to_owned()),
+                        subject_id: None,
+                        outcome: AuditOutcome::Denied,
+                        ip,
+                        user_agent,
+                        detail_code: Some("invalid_unseal_key".to_owned()),
+                        created_at: now,
+                    })
+                    .await;
+            }
+            return Err(err);
+        }
+
+        let mut guard = self.seal_key.write().await;
+        *guard = Some(ServerSealKey {
+            kek_id,
+            kek: candidate_kek,
+        });
+        drop(guard);
+
+        self.vault_store
+            .append_audit(VaultAuditInput {
+                id: Id::now_v7(),
+                tenant_id: Some(self.tenant_id),
+                vault_id: None,
+                actor_kind: caller.principal_kind,
+                actor_id: Some(caller.user_id),
+                token_id: caller.token_id,
+                action: "vault.unseal".to_owned(),
+                subject_kind: Some("server_kek".to_owned()),
+                subject_id: None,
+                outcome: AuditOutcome::Ok,
+                ip,
+                user_agent,
+                detail_code: None,
+                created_at: now,
+            })
+            .await
+            .map_err(|_| UnsealError::Internal)?;
+        Ok(())
+    }
+
+    /// Seal the server by dropping and zeroizing the in-memory KEK, appending a `vault.seal` audit entry.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if audit persistence fails.
+    pub async fn seal(
+        &self,
+        caller: &CallerContext,
+        ip: Option<String>,
+        user_agent: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut guard = self.seal_key.write().await;
+        let _dropped = guard.take();
+        drop(guard);
+
+        let now = floor_micros(Timestamp::now_utc())?;
+        self.vault_store
+            .append_audit(VaultAuditInput {
+                id: Id::now_v7(),
+                tenant_id: Some(self.tenant_id),
+                vault_id: None,
+                actor_kind: caller.principal_kind,
+                actor_id: Some(caller.user_id),
+                token_id: caller.token_id,
+                action: "vault.seal".to_owned(),
+                subject_kind: Some("server_kek".to_owned()),
+                subject_id: None,
+                outcome: AuditOutcome::Ok,
+                ip,
+                user_agent,
+                detail_code: None,
+                created_at: now,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Name of the session cookie (`neotales.session` or `__Host-neotales.session`).
+    #[must_use]
+    pub const fn session_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            "__Host-neotales.session"
+        } else {
+            "neotales.session"
+        }
+    }
+
+    /// Name of the CSRF cookie (`neotales.csrf` or `__Host-neotales.csrf`).
+    #[must_use]
+    pub const fn csrf_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            "__Host-neotales.csrf"
+        } else {
+            "neotales.csrf"
+        }
+    }
+}
+
+/// Decode 64 hexadecimal characters into a zeroizing [`KeyBytes`].
+#[must_use]
+pub fn decode_key_hex(value: &str) -> Option<KeyBytes> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    for (pair, slot) in bytes.as_chunks::<2>().0.iter().zip(key.iter_mut()) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *slot = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(KeyBytes::from_zeroizing(key))
+}
