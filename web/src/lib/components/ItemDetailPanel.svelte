@@ -1,0 +1,1056 @@
+<script lang="ts">
+	/**
+	 * Item Detail Panel: metadata, cert expiry / key revocation badges,
+	 * item links (`cert_key`, etc.), masked Reveal backed by `SecretBuffer` with
+	 * 30s auto-wipe, Copy, Hide & Wipe, Version History with per-version reveal,
+	 * and trash / restore / purge controls.
+	 */
+	import { Badge } from '$lib/components/ui/badge/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import * as Card from '$lib/components/ui/card/index.js';
+	import { Separator } from '$lib/components/ui/separator/index.js';
+	import {
+		copySecretToClipboard,
+		createAutoWipeTimer,
+		DEFAULT_REVEAL_WIPE_MS,
+		SecretBuffer,
+		wipeBuffers
+	} from '$lib/secret-buffer';
+	import {
+		createLink,
+		deleteLink,
+		deleteTypedItem,
+		describeVaultError,
+		getTypedItem,
+		isSealedError,
+		isUnauthorizedError,
+		listTypedItemVersions,
+		restoreTypedItem,
+		revealTypedItem,
+		revealTypedItemVersion,
+		revokeKey,
+		type ItemDetailDto,
+		type ItemLinkDto,
+		type ItemLinkKind,
+		type ItemPayloadDto,
+		type ItemSummaryDto,
+		type ItemVersionMetaDto,
+		type RevealItemResponseDto
+	} from '$lib/vault-api';
+
+	type Props = {
+		vaultId: string;
+		itemSummary: ItemSummaryDto;
+		vaultItems: ItemSummaryDto[];
+		onedit: (detail: ItemDetailDto) => void;
+		onmutated: (message: string) => void;
+		ondeleted: (message: string) => void;
+		onsealed: () => void;
+		onunauthorized: () => void;
+	};
+
+	type RevealedView =
+		| { kind: 'secret_opaque'; buffer: SecretBuffer }
+		| { kind: 'secret_kv'; fields: Array<{ name: string; buffer: SecretBuffer }> }
+		| {
+				kind: 'login';
+				username: SecretBuffer;
+				password: SecretBuffer;
+				urls: string[];
+				notes: SecretBuffer;
+		  }
+		| { kind: 'certificate'; encoding: string; leaf: SecretBuffer; chainCount: number }
+		| {
+				kind: 'key_generic';
+				usage: string;
+				visibility: string;
+				algorithm: string;
+				material: SecretBuffer;
+		  }
+		| {
+				kind: 'key_ssh';
+				usage: string;
+				visibility: string;
+				algorithm: string;
+				alg: string;
+				pubBlob: string;
+				comment: string;
+				privateParts: Array<{ label: string; buffer: SecretBuffer }>;
+		  }
+		| { kind: 'note'; body: SecretBuffer; tags: string[] }
+		| { kind: 'e2ee_ciphertext'; dekId: string; dekEpoch: number; ciphertext: SecretBuffer };
+
+	let {
+		vaultId,
+		itemSummary,
+		vaultItems,
+		onedit,
+		onmutated,
+		ondeleted,
+		onsealed,
+		onunauthorized
+	}: Props = $props();
+
+	let detail = $state<ItemDetailDto | null>(null);
+	let versions = $state<ItemVersionMetaDto[]>([]);
+	let loadingDetail = $state(true);
+	let busy = $state(false);
+	let errorMsg = $state<string | null>(null);
+	let noticeMsg = $state<string | null>(null);
+	let confirmPurge = $state(false);
+	let confirmRevoke = $state(false);
+
+	// Link creation state
+	let linkTargetId = $state('');
+	let linkKind = $state<ItemLinkKind>('cert_key');
+
+	// Revealed payload state (held strictly in SecretBuffer instances, never persisted)
+	let revealedVersion = $state<number | null>(null);
+	let revealedView = $state<RevealedView | null>(null);
+	let remainingSecs = $state(0);
+	let activeBuffers: SecretBuffer[] = [];
+
+	const wipeTimer = createAutoWipeTimer(
+		DEFAULT_REVEAL_WIPE_MS,
+		(secs) => {
+			remainingSecs = secs;
+		},
+		() => {
+			hideAndWipe('Revealed secret auto-wiped after 30 seconds.');
+		}
+	);
+
+	function hideAndWipe(notice?: string) {
+		wipeTimer.cancel();
+		wipeBuffers(activeBuffers);
+		activeBuffers = [];
+		revealedView = null;
+		revealedVersion = null;
+		remainingSecs = 0;
+		if (notice) noticeMsg = notice;
+	}
+
+	function trackBuffer(buf: SecretBuffer): SecretBuffer {
+		activeBuffers.push(buf);
+		return buf;
+	}
+
+	function buildRevealedView(res: RevealItemResponseDto): RevealedView {
+		if (res.encryption_mode === 'client_e2ee_double') {
+			return {
+				kind: 'e2ee_ciphertext',
+				dekId: res.dek_id,
+				dekEpoch: res.dek_epoch,
+				ciphertext: trackBuffer(SecretBuffer.fromUtf8(res.inner_ciphertext))
+			};
+		}
+
+		const p: ItemPayloadDto = res.payload;
+		switch (p.kind) {
+			case 'secret':
+				if (p.mode === 'opaque') {
+					return {
+						kind: 'secret_opaque',
+						buffer: trackBuffer(SecretBuffer.fromBase64(p.value))
+					};
+				}
+				return {
+					kind: 'secret_kv',
+					fields: p.fields.map((f) => ({
+						name: f.name,
+						buffer: trackBuffer(SecretBuffer.fromBase64(f.value))
+					}))
+				};
+			case 'login':
+				return {
+					kind: 'login',
+					username: trackBuffer(SecretBuffer.fromUtf8(p.username)),
+					password: trackBuffer(SecretBuffer.fromUtf8(p.password)),
+					urls: [...p.urls],
+					notes: trackBuffer(SecretBuffer.fromUtf8(p.notes))
+				};
+			case 'certificate':
+				return {
+					kind: 'certificate',
+					encoding: p.encoding,
+					leaf: trackBuffer(SecretBuffer.fromBase64(p.leaf)),
+					chainCount: p.chain.length
+				};
+			case 'key':
+				if (p.body.format === 'generic_raw') {
+					return {
+						kind: 'key_generic',
+						usage: p.key_usage,
+						visibility: p.visibility,
+						algorithm: p.algorithm,
+						material: trackBuffer(SecretBuffer.fromBase64(p.body.bytes))
+					};
+				} else {
+					const parts: Array<{ label: string; buffer: SecretBuffer }> = [];
+					if (p.body.private) {
+						if (p.body.private.alg === 'ed25519') {
+							parts.push({
+								label: 'Ed25519 Seed (hex)',
+								buffer: trackBuffer(SecretBuffer.fromBase64(p.body.private.seed))
+							});
+						} else if (p.body.private.alg === 'ecdsa_nist_p256') {
+							parts.push({
+								label: 'P-256 Scalar (hex)',
+								buffer: trackBuffer(SecretBuffer.fromBase64(p.body.private.scalar))
+							});
+						} else {
+							parts.push({
+								label: 'RSA e (base64)',
+								buffer: trackBuffer(SecretBuffer.fromBase64(p.body.private.e_be))
+							});
+							parts.push({
+								label: 'RSA p (base64)',
+								buffer: trackBuffer(SecretBuffer.fromBase64(p.body.private.p_be))
+							});
+							parts.push({
+								label: 'RSA q (base64)',
+								buffer: trackBuffer(SecretBuffer.fromBase64(p.body.private.q_be))
+							});
+						}
+					}
+					return {
+						kind: 'key_ssh',
+						usage: p.key_usage,
+						visibility: p.visibility,
+						algorithm: p.algorithm,
+						alg: p.body.alg,
+						pubBlob: p.body.pub_blob,
+						comment: p.body.comment,
+						privateParts: parts
+					};
+				}
+			case 'note':
+				return {
+					kind: 'note',
+					body: trackBuffer(SecretBuffer.fromUtf8(p.body)),
+					tags: [...p.tags]
+				};
+		}
+	}
+
+	async function loadDetailAndVersions() {
+		loadingDetail = true;
+		errorMsg = null;
+		try {
+			const [d, v] = await Promise.all([
+				getTypedItem(vaultId, itemSummary.item_kind, itemSummary.id),
+				listTypedItemVersions(vaultId, itemSummary.item_kind, itemSummary.id)
+			]);
+			detail = d;
+			versions = v;
+			linkKind =
+				d.item.item_kind === 'certificate'
+					? 'cert_key'
+					: d.item.item_kind === 'login'
+						? 'login_ssh_key'
+						: 'rotates_with';
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			loadingDetail = false;
+		}
+	}
+
+	$effect(() => {
+		const _currentId = itemSummary.id;
+		const _currentRowVer = itemSummary.row_version;
+		void _currentId;
+		void _currentRowVer;
+		hideAndWipe();
+		noticeMsg = null;
+		confirmPurge = false;
+		confirmRevoke = false;
+		void loadDetailAndVersions();
+		return () => {
+			hideAndWipe();
+		};
+	});
+
+	async function handleReveal(versionNum?: number) {
+		if (busy) return;
+		hideAndWipe();
+		errorMsg = null;
+		noticeMsg = null;
+		busy = true;
+		try {
+			const res =
+				versionNum !== undefined
+					? await revealTypedItemVersion(vaultId, itemSummary.item_kind, itemSummary.id, versionNum)
+					: await revealTypedItem(vaultId, itemSummary.item_kind, itemSummary.id);
+			revealedVersion = res.version_num;
+			revealedView = buildRevealedView(res);
+			wipeTimer.start();
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleCopy(label: string, source: SecretBuffer | string) {
+		const ok = await copySecretToClipboard(source);
+		noticeMsg = ok
+			? `Copied ${label} to clipboard.`
+			: 'Clipboard write was blocked or unavailable.';
+	}
+
+	async function handleTrashOrPurge(purge: boolean) {
+		if (busy || !detail) return;
+		busy = true;
+		errorMsg = null;
+		try {
+			await deleteTypedItem(
+				vaultId,
+				detail.item.item_kind,
+				detail.item.id,
+				detail.item.row_version,
+				purge
+			);
+			hideAndWipe();
+			ondeleted(purge ? `Purged ${detail.item.path}.` : `Moved ${detail.item.path} to trash.`);
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			busy = false;
+			confirmPurge = false;
+		}
+	}
+
+	async function handleRestore() {
+		if (busy || !detail) return;
+		busy = true;
+		errorMsg = null;
+		try {
+			await restoreTypedItem(
+				vaultId,
+				detail.item.item_kind,
+				detail.item.id,
+				detail.item.row_version
+			);
+			onmutated(`Restored ${detail.item.path}.`);
+			await loadDetailAndVersions();
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRevokeKey() {
+		if (busy || !detail?.key_meta) return;
+		busy = true;
+		errorMsg = null;
+		try {
+			await revokeKey(vaultId, detail.item.id, detail.key_meta.row_version);
+			hideAndWipe();
+			confirmRevoke = false;
+			onmutated(`Revoked key ${detail.item.path}.`);
+			await loadDetailAndVersions();
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleAddLink(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy || !detail || linkTargetId === '') return;
+		const target = vaultItems.find((i) => i.id === linkTargetId);
+		if (!target) return;
+
+		busy = true;
+		errorMsg = null;
+		try {
+			await createLink(vaultId, {
+				link_kind: linkKind,
+				source_id: detail.item.id,
+				source_kind: detail.item.item_kind,
+				target_id: target.id,
+				target_kind: target.item_kind
+			});
+			linkTargetId = '';
+			noticeMsg = `Linked to ${target.path}.`;
+			await loadDetailAndVersions();
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleDeleteLink(link: ItemLinkDto) {
+		if (busy) return;
+		busy = true;
+		errorMsg = null;
+		try {
+			await deleteLink(vaultId, link);
+			noticeMsg = 'Removed item link.';
+			await loadDetailAndVersions();
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			errorMsg = describeVaultError(error);
+		} finally {
+			busy = false;
+		}
+	}
+
+	function certExpiryStatus(notAfterIso: string): {
+		label: string;
+		variant: 'destructive' | 'secondary' | 'default';
+	} {
+		const ms = Date.parse(notAfterIso);
+		if (Number.isNaN(ms)) return { label: 'Unknown expiry', variant: 'secondary' };
+		const diffDays = (ms - Date.now()) / (1000 * 60 * 60 * 24);
+		if (diffDays < 0) return { label: 'Expired', variant: 'destructive' };
+		if (diffDays <= 30)
+			return { label: `Expires in ${Math.ceil(diffDays)}d`, variant: 'secondary' };
+		return { label: 'Valid', variant: 'default' };
+	}
+
+	const linkableItems = $derived(
+		vaultItems.filter((i) => i.id !== itemSummary.id && i.deleted_at === null)
+	);
+</script>
+
+<Card.Root>
+	<Card.Header>
+		<div class="flex flex-wrap items-start justify-between gap-2">
+			<div class="flex flex-col gap-1">
+				<div class="flex flex-wrap items-center gap-2">
+					<Badge variant="outline">{itemSummary.item_kind}</Badge>
+					<Card.Title class="text-base">{itemSummary.title ?? itemSummary.path}</Card.Title>
+					{#if itemSummary.deleted_at}
+						<Badge variant="destructive">Trashed</Badge>
+					{/if}
+					{#if detail?.key_meta?.revoked_at}
+						<Badge variant="destructive">Key Revoked</Badge>
+					{/if}
+					{#if detail?.cert_meta}
+						{@const exp = certExpiryStatus(detail.cert_meta.not_after)}
+						<Badge variant={exp.variant}>{exp.label}</Badge>
+					{/if}
+				</div>
+				<code class="text-xs text-muted-foreground">{itemSummary.path}</code>
+			</div>
+
+			<div class="flex flex-wrap items-center gap-1.5">
+				{#if detail && !detail.item.deleted_at}
+					<Button size="sm" variant="outline" disabled={busy} onclick={() => onedit(detail!)}>
+						New Version
+					</Button>
+				{/if}
+				{#if detail?.item.deleted_at}
+					<Button size="sm" variant="outline" disabled={busy} onclick={() => void handleRestore()}>
+						Restore
+					</Button>
+					{#if confirmPurge}
+						<Button
+							size="sm"
+							variant="destructive"
+							disabled={busy}
+							onclick={() => void handleTrashOrPurge(true)}
+						>
+							Confirm Purge
+						</Button>
+						<Button
+							size="sm"
+							variant="ghost"
+							disabled={busy}
+							onclick={() => {
+								confirmPurge = false;
+							}}
+						>
+							Cancel
+						</Button>
+					{:else}
+						<Button
+							size="sm"
+							variant="destructive"
+							disabled={busy}
+							onclick={() => {
+								confirmPurge = true;
+							}}
+						>
+							Purge
+						</Button>
+					{/if}
+				{:else if detail}
+					<Button
+						size="sm"
+						variant="ghost"
+						class="text-destructive hover:text-destructive"
+						disabled={busy}
+						onclick={() => void handleTrashOrPurge(false)}
+					>
+						Trash
+					</Button>
+				{/if}
+			</div>
+		</div>
+	</Card.Header>
+
+	<Card.Content class="flex flex-col gap-4">
+		{#if errorMsg}
+			<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
+		{/if}
+		{#if noticeMsg}
+			<p class="text-xs text-muted-foreground" role="status">{noticeMsg}</p>
+		{/if}
+
+		{#if loadingDetail}
+			<p class="text-sm text-muted-foreground">Loading item metadata…</p>
+		{:else if detail}
+			<dl
+				class="grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs sm:grid-cols-2"
+			>
+				<div>
+					<dt class="text-muted-foreground">Version / Row</dt>
+					<dd class="font-mono">
+						v{detail.item.current_version_num} (row v{detail.item.row_version}, DEK epoch {detail
+							.item.dek_epoch})
+					</dd>
+				</div>
+				<div>
+					<dt class="text-muted-foreground">Updated</dt>
+					<dd class="font-mono">{detail.item.updated_at}</dd>
+				</div>
+				{#if detail.item.tags.length > 0}
+					<div class="sm:col-span-2">
+						<dt class="text-muted-foreground">Tags</dt>
+						<dd class="mt-1 flex flex-wrap gap-1">
+							{#each detail.item.tags as tag (tag)}
+								<Badge variant="secondary">{tag}</Badge>
+							{/each}
+						</dd>
+					</div>
+				{/if}
+				{#if detail.field_manifest && detail.field_manifest.length > 0}
+					<div class="sm:col-span-2">
+						<dt class="text-muted-foreground">KV Field Manifest</dt>
+						<dd class="mt-1 flex flex-wrap gap-1">
+							{#each detail.field_manifest as fname (fname)}
+								<Badge variant="outline" class="font-mono text-[11px]">{fname}</Badge>
+							{/each}
+						</dd>
+					</div>
+				{/if}
+			</dl>
+
+			{#if detail.cert_meta}
+				<div class="flex flex-col gap-2 rounded-lg border border-border p-3 text-xs">
+					<div class="flex items-center justify-between gap-2">
+						<span class="font-semibold">Certificate Metadata</span>
+						<Badge variant="outline">{detail.cert_meta.encoding}</Badge>
+					</div>
+					<dl class="grid gap-2 sm:grid-cols-2">
+						<div>
+							<dt class="text-muted-foreground">Subject</dt>
+							<dd class="font-mono break-all">{detail.cert_meta.subject || '—'}</dd>
+						</div>
+						<div>
+							<dt class="text-muted-foreground">Issuer</dt>
+							<dd class="font-mono break-all">{detail.cert_meta.issuer || '—'}</dd>
+						</div>
+						<div>
+							<dt class="text-muted-foreground">Serial</dt>
+							<dd class="font-mono break-all">{detail.cert_meta.serial}</dd>
+						</div>
+						<div>
+							<dt class="text-muted-foreground">SHA-256 Thumbprint</dt>
+							<dd class="font-mono break-all">{detail.cert_meta.fingerprint}</dd>
+						</div>
+						<div>
+							<dt class="text-muted-foreground">Not Before</dt>
+							<dd class="font-mono">{detail.cert_meta.not_before}</dd>
+						</div>
+						<div>
+							<dt class="text-muted-foreground">Not After</dt>
+							<dd class="font-mono">{detail.cert_meta.not_after}</dd>
+						</div>
+					</dl>
+				</div>
+			{/if}
+
+			{#if detail.key_meta}
+				<div class="flex flex-col gap-2 rounded-lg border border-border p-3 text-xs">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<span class="font-semibold">Key Metadata</span>
+						<div class="flex flex-wrap items-center gap-1.5">
+							<Badge variant="outline">{detail.key_meta.key_usage}</Badge>
+							<Badge variant="outline">{detail.key_meta.visibility}</Badge>
+							{#if !detail.key_meta.revoked_at}
+								{#if confirmRevoke}
+									<Button
+										size="xs"
+										variant="destructive"
+										disabled={busy}
+										onclick={() => void handleRevokeKey()}
+									>
+										Confirm Revoke
+									</Button>
+									<Button
+										size="xs"
+										variant="ghost"
+										disabled={busy}
+										onclick={() => {
+											confirmRevoke = false;
+										}}
+									>
+										Cancel
+									</Button>
+								{:else}
+									<Button
+										size="xs"
+										variant="destructive"
+										disabled={busy}
+										onclick={() => {
+											confirmRevoke = true;
+										}}
+									>
+										Revoke Key
+									</Button>
+								{/if}
+							{/if}
+						</div>
+					</div>
+					<dl class="grid gap-2 sm:grid-cols-2">
+						<div>
+							<dt class="text-muted-foreground">Algorithm</dt>
+							<dd class="font-mono">{detail.key_meta.algorithm}</dd>
+						</div>
+						<div>
+							<dt class="text-muted-foreground">SHA-256 Fingerprint</dt>
+							<dd class="font-mono break-all">{detail.key_meta.fingerprint}</dd>
+						</div>
+						{#if detail.key_meta.comment}
+							<div>
+								<dt class="text-muted-foreground">Comment</dt>
+								<dd>{detail.key_meta.comment}</dd>
+							</div>
+						{/if}
+						{#if detail.key_meta.revoked_at}
+							<div>
+								<dt class="text-muted-foreground">Revoked At</dt>
+								<dd class="font-mono text-destructive">{detail.key_meta.revoked_at}</dd>
+							</div>
+						{/if}
+					</dl>
+				</div>
+			{/if}
+
+			<!-- Reveal / Secret Material Section -->
+			<div class="flex flex-col gap-3 rounded-lg border border-border p-3">
+				<div class="flex flex-wrap items-center justify-between gap-2">
+					<div class="flex items-center gap-2">
+						<span class="text-xs font-semibold">Secret Payload</span>
+						{#if revealedView && remainingSecs > 0}
+							<Badge variant="secondary" class="font-mono text-[11px]">
+								Auto-wiping in {remainingSecs}s
+							</Badge>
+						{/if}
+					</div>
+
+					<div class="flex flex-wrap items-center gap-2">
+						{#if revealedView}
+							<Button
+								size="sm"
+								variant="outline"
+								onclick={() => hideAndWipe('Revealed secret hidden and wiped from memory.')}
+							>
+								Hide &amp; Wipe
+							</Button>
+						{:else}
+							<Button
+								size="sm"
+								disabled={busy ||
+									detail.item.deleted_at !== null ||
+									Boolean(detail.key_meta?.revoked_at)}
+								onclick={() => void handleReveal()}
+							>
+								{busy ? 'Revealing…' : 'Reveal'}
+							</Button>
+						{/if}
+					</div>
+				</div>
+
+				{#if !revealedView}
+					<p class="font-mono text-xs text-muted-foreground">
+						•••••••••••••••••••••••• (masked — click Reveal to decrypt into volatile memory)
+					</p>
+				{:else}
+					<div class="flex flex-col gap-2.5 text-xs">
+						<div class="text-[11px] text-muted-foreground">
+							Showing decrypted version <span class="font-mono">v{revealedVersion}</span>
+						</div>
+
+						{#if revealedView.kind === 'secret_opaque'}
+							{@const secretBuf = revealedView.buffer}
+							<div class="flex flex-col gap-1.5">
+								<pre
+									class="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{secretBuf.toUtf8()}</pre>
+								<div>
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('secret value', secretBuf)}
+									>
+										Copy Value
+									</Button>
+								</div>
+							</div>
+						{:else if revealedView.kind === 'secret_kv'}
+							<div class="flex flex-col divide-y rounded-md border border-border">
+								{#each revealedView.fields as field (field.name)}
+									<div class="flex flex-wrap items-center justify-between gap-2 p-2">
+										<div class="min-w-0 flex-1">
+											<div class="font-mono text-[11px] text-muted-foreground">{field.name}</div>
+											<div class="font-mono break-all">{field.buffer.toUtf8()}</div>
+										</div>
+										<Button
+											size="xs"
+											variant="outline"
+											onclick={() => void handleCopy(field.name, field.buffer)}
+										>
+											Copy
+										</Button>
+									</div>
+								{/each}
+							</div>
+						{:else if revealedView.kind === 'login'}
+							{@const loginUser = revealedView.username}
+							{@const loginPass = revealedView.password}
+							<div class="flex flex-col gap-2">
+								<div
+									class="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+								>
+									<div>
+										<div class="text-[11px] text-muted-foreground">Username</div>
+										<div class="font-mono">{loginUser.toUtf8() || '—'}</div>
+									</div>
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('username', loginUser)}
+									>
+										Copy
+									</Button>
+								</div>
+								<div
+									class="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+								>
+									<div>
+										<div class="text-[11px] text-muted-foreground">Password</div>
+										<div class="font-mono">{loginPass.toUtf8() || '—'}</div>
+									</div>
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('password', loginPass)}
+									>
+										Copy
+									</Button>
+								</div>
+								{#if revealedView.urls.length > 0}
+									<div class="rounded-md border border-border p-2">
+										<div class="text-[11px] text-muted-foreground">URLs</div>
+										<ul class="mt-1 flex flex-col gap-0.5 font-mono">
+											{#each revealedView.urls as url (url)}
+												<li>{url}</li>
+											{/each}
+										</ul>
+									</div>
+								{/if}
+								{#if revealedView.notes.length > 0}
+									<div class="rounded-md border border-border p-2">
+										<div class="text-[11px] text-muted-foreground">Notes</div>
+										<p class="mt-1 whitespace-pre-wrap">{revealedView.notes.toUtf8()}</p>
+									</div>
+								{/if}
+							</div>
+						{:else if revealedView.kind === 'certificate'}
+							{@const certText =
+								revealedView.encoding === 'pem'
+									? revealedView.leaf.toUtf8()
+									: revealedView.leaf.toBase64()}
+							<div class="flex flex-col gap-1.5">
+								<pre
+									class="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{certText}</pre>
+								<div class="flex items-center gap-2">
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('certificate leaf', certText)}
+									>
+										Copy Leaf
+									</Button>
+									{#if revealedView.chainCount > 0}
+										<span class="text-muted-foreground">
+											+{revealedView.chainCount} chain cert(s)
+										</span>
+									{/if}
+								</div>
+							</div>
+						{:else if revealedView.kind === 'key_generic'}
+							{@const keyMat = revealedView.material}
+							<div class="flex flex-col gap-1.5">
+								<pre
+									class="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{keyMat.toUtf8()}</pre>
+								<div>
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('key material', keyMat)}
+									>
+										Copy Key Material
+									</Button>
+								</div>
+							</div>
+						{:else if revealedView.kind === 'key_ssh'}
+							{@const sshPub = revealedView.pubBlob}
+							<div class="flex flex-col gap-2">
+								<div
+									class="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+								>
+									<div class="min-w-0 flex-1">
+										<div class="text-[11px] text-muted-foreground">
+											Public Blob ({revealedView.alg})
+										</div>
+										<div class="font-mono break-all">{sshPub}</div>
+									</div>
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('public blob', sshPub)}
+									>
+										Copy
+									</Button>
+								</div>
+								{#each revealedView.privateParts as part (part.label)}
+									{@const val = part.label.includes('hex')
+										? part.buffer.toHex()
+										: part.buffer.toBase64()}
+									<div
+										class="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+									>
+										<div class="min-w-0 flex-1">
+											<div class="text-[11px] text-muted-foreground">{part.label}</div>
+											<div class="font-mono break-all">{val}</div>
+										</div>
+										<Button
+											size="xs"
+											variant="outline"
+											onclick={() => void handleCopy(part.label, val)}
+										>
+											Copy
+										</Button>
+									</div>
+								{/each}
+							</div>
+						{:else if revealedView.kind === 'note'}
+							{@const noteBuf = revealedView.body}
+							<div class="flex flex-col gap-1.5">
+								<pre
+									class="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 text-xs break-words whitespace-pre-wrap">{noteBuf.toUtf8()}</pre>
+								<div>
+									<Button
+										size="xs"
+										variant="outline"
+										onclick={() => void handleCopy('note body', noteBuf)}
+									>
+										Copy Note
+									</Button>
+								</div>
+							</div>
+						{:else}
+							<div class="flex flex-col gap-1.5">
+								<p class="text-muted-foreground">
+									Client E2EE vault item (inner DEK {revealedView.dekId}, epoch {revealedView.dekEpoch}).
+									Unwrap inner VG01 ciphertext using CLI or desktop client.
+								</p>
+								<pre
+									class="max-h-40 overflow-auto rounded-md border border-border bg-muted/40 p-2 font-mono text-[11px] break-all whitespace-pre-wrap">{revealedView.ciphertext.toUtf8()}</pre>
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
+
+			<Separator />
+
+			<!-- Item Links -->
+			<div class="flex flex-col gap-2">
+				<span class="text-xs font-semibold">Item Links</span>
+				{#if detail.links.length === 0}
+					<p class="text-xs text-muted-foreground">No linked items.</p>
+				{:else}
+					<ul class="flex flex-col gap-1.5">
+						{#each detail.links as link (`${link.link_kind}:${link.source_id}:${link.target_id}`)}
+							{@const otherId = link.source_id === detail.item.id ? link.target_id : link.source_id}
+							{@const otherItem = vaultItems.find((i) => i.id === otherId)}
+							<li
+								class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-xs"
+							>
+								<div class="flex flex-wrap items-center gap-2">
+									<Badge variant="outline">{link.link_kind}</Badge>
+									<span class="font-mono">{otherItem?.path ?? otherId}</span>
+								</div>
+								<Button
+									size="xs"
+									variant="ghost"
+									class="text-destructive hover:text-destructive"
+									disabled={busy}
+									onclick={() => void handleDeleteLink(link)}
+								>
+									Unlink
+								</Button>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+
+				{#if linkableItems.length > 0 && !detail.item.deleted_at}
+					<form class="flex flex-wrap items-end gap-2 pt-1" onsubmit={handleAddLink}>
+						<div class="flex flex-col gap-1">
+							<label for="link-kind" class="text-[11px] text-muted-foreground">Link Type</label>
+							<select
+								id="link-kind"
+								bind:value={linkKind}
+								disabled={busy}
+								class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+							>
+								<option value="cert_key">cert_key</option>
+								<option value="login_ssh_key">login_ssh_key</option>
+								<option value="rotates_with">rotates_with</option>
+							</select>
+						</div>
+						<div class="flex min-w-48 flex-1 flex-col gap-1">
+							<label for="link-target" class="text-[11px] text-muted-foreground">Target Item</label>
+							<select
+								id="link-target"
+								bind:value={linkTargetId}
+								disabled={busy}
+								class="h-7 rounded-md border border-input bg-background px-2 text-xs"
+							>
+								<option value="">Select item…</option>
+								{#each linkableItems as candidate (candidate.id)}
+									<option value={candidate.id}>
+										[{candidate.item_kind}] {candidate.path}
+									</option>
+								{/each}
+							</select>
+						</div>
+						<Button
+							type="submit"
+							size="xs"
+							variant="outline"
+							disabled={busy || linkTargetId === ''}
+						>
+							Link
+						</Button>
+					</form>
+				{/if}
+			</div>
+
+			<Separator />
+
+			<!-- Version History -->
+			<div class="flex flex-col gap-2">
+				<span class="text-xs font-semibold">Version History ({versions.length})</span>
+				{#if versions.length === 0}
+					<p class="text-xs text-muted-foreground">No versions recorded.</p>
+				{:else}
+					<ul class="flex flex-col divide-y rounded-lg border border-border">
+						{#each versions as ver (ver.id)}
+							<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+								<div class="flex flex-wrap items-center gap-2">
+									<Badge
+										variant={ver.version_num === detail.item.current_version_num
+											? 'default'
+											: 'outline'}
+									>
+										v{ver.version_num}
+									</Badge>
+									<span class="font-mono text-muted-foreground">{ver.created_at}</span>
+									<span class="font-mono text-[11px] text-muted-foreground">
+										epoch {ver.dek_epoch}
+									</span>
+								</div>
+								<Button
+									size="xs"
+									variant="outline"
+									disabled={busy ||
+										detail.item.deleted_at !== null ||
+										Boolean(detail.key_meta?.revoked_at)}
+									onclick={() => void handleReveal(ver.version_num)}
+								>
+									Reveal v{ver.version_num}
+								</Button>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</div>
+		{/if}
+	</Card.Content>
+</Card.Root>

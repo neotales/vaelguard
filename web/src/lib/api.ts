@@ -121,16 +121,27 @@ async function primeCsrf(): Promise<void> {
 	}
 }
 
-function readCsrfCookie(): string | null {
+/**
+ * Read the non-HttpOnly CSRF cookie (`__Host-neotales.csrf` or `neotales.csrf`).
+ */
+export function readCsrfCookie(): string | null {
 	return readCookie(SECURE_CSRF_COOKIE) ?? readCookie(CSRF_COOKIE);
 }
 
-async function post(path: string, body: Record<string, string>): Promise<Response> {
+/**
+ * Ensure the CSRF cookie is primed by performing a safe `GET /session` if absent.
+ */
+export async function ensureCsrfToken(): Promise<string | null> {
 	let token = readCsrfCookie();
 	if (token === null) {
 		await primeCsrf();
 		token = readCsrfCookie();
 	}
+	return token;
+}
+
+async function post(path: string, body: Record<string, string>): Promise<Response> {
+	const token = await ensureCsrfToken();
 
 	const headers: Record<string, string> = {
 		accept: 'application/json',
@@ -198,6 +209,12 @@ export async function session(): Promise<Session> {
 export async function signIn(email: string, password: string): Promise<void> {
 	const response = await post('/sign-in', { email, password });
 	if (!response.ok) throw new ApiError(response.status);
+}
+
+/** POST `/sign-out`. Clears the current session cookie and rotates CSRF. */
+export async function signOut(): Promise<void> {
+	const response = await post('/sign-out', {});
+	if (!response.ok && response.status !== 401) throw new ApiError(response.status);
 }
 
 /** POST `/sign-up`. 201 returns the created user; only id and email are kept. */
