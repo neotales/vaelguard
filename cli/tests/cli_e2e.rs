@@ -750,6 +750,40 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         None,
     );
     assert_eq!(exit_out.status.code(), Some(42));
+
+    // Reject --env destinations that start with VAELSGUARD_* (case-insensitive) or match factor env vars.
+    for bad_dest in [
+        "VAELSGUARD_API_KEY=vg://personal/secrets/db/prod#password",
+        "vaelsguard_secret=vg://personal/secrets/db/prod#password",
+        "CUSTOM_UNLOCK_PASS=vg://personal/secrets/db/prod#password",
+        "CUSTOM_REKEY_PASS=vg://personal/secrets/db/prod#password",
+    ] {
+        let rejected = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "CUSTOM_UNLOCK_PASS",
+                "--unlock-password-env",
+                "CUSTOM_REKEY_PASS",
+                "--keyfile",
+                kf_str,
+                "run",
+                "--env",
+                bad_dest,
+                "--",
+                "sh",
+                "-c",
+                "true",
+            ],
+            &[("CUSTOM_UNLOCK_PASS", pw), ("CUSTOM_REKEY_PASS", pw)],
+            None,
+        );
+        assert!(
+            !rejected.status.success(),
+            "expected rejection for scrubbed --env destination {bad_dest}"
+        );
+    }
 }
 
 #[test]

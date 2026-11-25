@@ -450,6 +450,80 @@ async fn lock_unlock_db_modes_and_wrong_key_rejection() {
     let listed: ListVaultsResponseDto = serde_json::from_str(&vaults_body).unwrap();
     assert_eq!(listed.vaults.len(), 1);
 
+    // Non-admin user and non-admin-scoped API key can read /system/status (even when locked)
+    // but are rejected with 403 BEFORE body extraction on /system/unlock and /system/lock.
+    let (st, su_body) = client
+        .req(
+            Method::POST,
+            "/sign-up",
+            &json!({ "email": "member@example.test", "password": "member-pass-1234" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let member_id = Id::parse_str(
+        serde_json::from_str::<Json>(&su_body).unwrap()["user"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let (st, _) = client
+        .req(
+            Method::POST,
+            "/memberships",
+            &json!({ "user_id": member_id.to_string(), "status": "active" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = client
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{member_id}/roles"),
+            &json!({ "role": "member" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let mut member = TestClient::new(shared_router.clone());
+    member
+        .sign_in("member@example.test", "member-pass-1234")
+        .await;
+
+    let (st, key_body) = client
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "read-only", "scopes": ["vault:read"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{key_body}");
+    let read_key: CreateApiKeyResponseDto = serde_json::from_str(&key_body).unwrap();
+    let mut api_reader = TestClient::with_api_key(
+        shared_router.clone(),
+        read_key.key.as_secret().as_str().to_owned(),
+    );
+
+    for caller_client in [&mut member, &mut api_reader] {
+        let (st, _) = caller_client
+            .req(Method::GET, "/api/v1/system/status", "")
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = caller_client
+            .req(Method::POST, "/api/v1/system/unlock", "{not-json")
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = caller_client
+            .req(Method::POST, "/api/v1/system/lock", "")
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Also verify non-admin still sees GET /api/v1/system/status = 200 OK when locked.
+    let (st, _) = client.req(Method::POST, "/api/v1/system/lock", "").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, locked_status_body) = member.req(Method::GET, "/api/v1/system/status", "").await;
+    assert_eq!(st, StatusCode::OK);
+    let locked_status: SystemStatusDto = serde_json::from_str(&locked_status_body).unwrap();
+    assert!(locked_status.locked);
+
     // 2. Separate DB mode (vault_database = Some(...))
     let id_db = dir.path().join("identity.sqlite");
     let vault_db = dir.path().join("vault-only.sqlite");

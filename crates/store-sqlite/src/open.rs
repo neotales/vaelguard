@@ -451,11 +451,23 @@ pub(crate) async fn configure_session(
     Ok(())
 }
 
+async fn vault_meta_table_exists(session: &mut dyn DbSession) -> Result<bool, OpenError> {
+    let row = session
+        .fetch_first_async(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'",
+            QueryOptions::new().limit(RowLimit::new(1, 64).map_err(OpenError::Database)?),
+        )
+        .await
+        .map_err(OpenError::Database)?;
+    Ok(row.is_some())
+}
+
 pub(crate) async fn verify_and_init_vault_meta(
     pool: &dyn SqlitePool,
     requested_kind: StoreKind,
     is_disk: bool,
     litestream_managed: bool,
+    allow_initial_mode_set: bool,
 ) -> Result<(), OpenError> {
     let mut session = pool
         .acquire_sqlite_async()
@@ -497,6 +509,9 @@ pub(crate) async fn verify_and_init_vault_meta(
     }
 
     if persisted_kind != requested_kind {
+        if !allow_initial_mode_set {
+            return Err(OpenError::StoreModeMismatch);
+        }
         let count_row = tx
             .fetch_first_async(
                 "SELECT count(*) AS cnt FROM vault",
@@ -564,7 +579,7 @@ pub async fn open_with_options(
     let provider = SqlitePoolProvider::connect(cfg)
         .await
         .map_err(OpenError::Database)?;
-    {
+    let vault_meta_existed = {
         let mut session = provider
             .acquire_async()
             .await
@@ -572,13 +587,15 @@ pub async fn open_with_options(
         configure_session(&mut *session, is_disk, options.litestream_managed)
             .await
             .map_err(OpenError::Database)?;
-    }
+        vault_meta_table_exists(&mut *session).await?
+    };
     migrate(&provider).await?;
     verify_and_init_vault_meta(
         &provider,
         options.store_kind,
         is_disk,
         options.litestream_managed,
+        !vault_meta_existed,
     )
     .await?;
 
@@ -600,18 +617,20 @@ pub async fn open_with_pool<P: SqlitePool>(
     options: OpenOptions,
     is_disk: bool,
 ) -> Result<SqliteVaultStore<P>, OpenError> {
-    {
+    let vault_meta_existed = {
         let mut session = pool.acquire_async().await.map_err(OpenError::Database)?;
         configure_session(&mut *session, is_disk, options.litestream_managed)
             .await
             .map_err(OpenError::Database)?;
-    }
+        vault_meta_table_exists(&mut *session).await?
+    };
     migrate_with_pool(&pool).await?;
     verify_and_init_vault_meta(
         &pool,
         options.store_kind,
         is_disk,
         options.litestream_managed,
+        !vault_meta_existed,
     )
     .await?;
     Ok(SqliteVaultStore::with_options(

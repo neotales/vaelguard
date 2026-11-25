@@ -168,6 +168,24 @@ fn theme_presets_and_custom_json_validation() {
     }"##;
     let hex_err = load_theme_json(non_ascii_hex, true).unwrap_err();
     assert!(matches!(hex_err, ThemeLoadError::InvalidTheme(_)));
+
+    // Non-numeric value in "numbers" must be rejected.
+    let non_numeric_num = r##"{
+        "name": "BadNumberType",
+        "numbers": { "radius": "12" },
+        "dark": { "bg": "#111111", "text": "#ffffff", "accent": "#38bdf8" }
+    }"##;
+    let num_type_err = load_theme_json(non_numeric_num, true).unwrap_err();
+    assert!(matches!(num_type_err, ThemeLoadError::InvalidTheme(_)));
+
+    // f64 that overflows f32::INFINITY (e.g. 1e300) in "numbers" must be rejected before Rune.
+    let overflow_num = r##"{
+        "name": "OverflowNumber",
+        "numbers": { "radius": 1e300 },
+        "dark": { "bg": "#111111", "text": "#ffffff", "accent": "#38bdf8" }
+    }"##;
+    let overflow_err = load_theme_json(overflow_num, true).unwrap_err();
+    assert!(matches!(overflow_err, ThemeLoadError::InvalidTheme(_)));
 }
 
 #[tokio::test]
@@ -692,6 +710,11 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
             .is_some()
     );
 
+    assert!(restored_backend.last_created_api_key().is_some());
+    let locked_again = restored_backend.lock_remote().await.unwrap();
+    assert!(locked_again.locked);
+    assert!(restored_backend.last_created_api_key().is_none());
+
     server_handle.abort();
 }
 
@@ -909,11 +932,14 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     rt.update(|s, _| {
         s.local_passphrase_edit.replace_text("PendingPassphrase#1");
         s.entry_secret_edit.replace_text("PendingEntrySecret#2");
+        s.entry_username_edit.replace_text("PendingUser#2b");
+        s.entry_url_edit.replace_text("https://secret.example.test");
         s.remote_auth_secret_edit.replace_text("PendingRemoteKey#3");
     });
     let app_dbg = format!("{:?}", rt.state);
     assert!(!app_dbg.contains("PendingPassphrase#1"));
     assert!(!app_dbg.contains("PendingEntrySecret#2"));
+    assert!(!app_dbg.contains("PendingUser#2b"));
     assert!(!app_dbg.contains("PendingRemoteKey#3"));
 
     rt.update(|s, tx| s.on_lock(tx));
@@ -924,6 +950,8 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(rt.state.active_copy.is_none());
     assert!(rt.state.local_passphrase_edit.text.is_empty());
     assert!(rt.state.entry_secret_edit.text.is_empty());
+    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert!(rt.state.entry_url_edit.text.is_empty());
     assert!(rt.state.remote_auth_secret_edit.text.is_empty());
 
     let tree = rt.accessibility_json();

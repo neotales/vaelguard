@@ -81,6 +81,41 @@ async fn require_unlocked_middleware(
     next.run(request).await
 }
 
+async fn require_system_admin_middleware(
+    State(state): State<VaultServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(caller) = request.extensions().get::<CallerContext>().cloned() else {
+        return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+    };
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
+    if !caller.is_admin {
+        let action = if request.uri().path().ends_with("/lock") {
+            "system.lock"
+        } else {
+            "system.unlock"
+        };
+        if let Err(resp) = record_denied_audit(
+            &state,
+            &caller,
+            None,
+            action,
+            Some("server_kek"),
+            None,
+            "admin_required",
+        )
+        .await
+        {
+            return resp;
+        }
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    next.run(request).await
+}
+
 /// Typed resource URL segment mappings mounted under `/api/v1/vaults/{vault}/...`.
 const TYPED_RESOURCE_PREFIXES: [(&str, VaultItemKind); 6] = [
     ("secrets", VaultItemKind::Secret),
@@ -193,6 +228,14 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         require_unlocked_middleware,
     ));
 
+    let system_admin_router = Router::new()
+        .route("/system/unlock", post(post_system_unlock))
+        .route("/system/lock", post(post_system_lock))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_system_admin_middleware,
+        ));
+
     let authed = Router::new()
         // Identity, API keys, roles, members
         .route("/me", get(get_me))
@@ -202,11 +245,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/members", get(list_members))
         .route("/members/{user_id}/roles", post(assign_member_role))
         .route("/members/{user_id}/roles/{role}", delete(remove_member_role))
-        // System lock / unlock
+        // System status (accessible to authenticated vault:read users) and admin lock/unlock
         .route("/system/status", get(get_system_status))
-        .route("/system/unlock", post(post_system_unlock))
-        .route("/system/lock", post(post_system_lock))
         .route("/audit", get(list_audit))
+        .merge(system_admin_router)
         .merge(vaults_router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -3949,6 +3991,12 @@ async fn reveal_item_with_loaded(
         }
         Err(err) => return map_store_error(err),
     };
+    if !(version.item_id == item.id
+        && version.item_kind == item.item_kind
+        && item.deleted_at.is_none())
+    {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_version");
+    }
 
     let response_dto = match vault.encryption_mode {
         EncryptionMode::ServerSealed => {

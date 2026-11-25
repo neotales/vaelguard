@@ -1007,7 +1007,7 @@ async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
         Err(OpenError::InvalidPath)
     ));
 
-    // Mode mismatch must be rejected once store has vaults.
+    // Mode mismatch must also be rejected once store has vaults.
     let ctx = shared::TestCtx::new(1_780_006_000);
     let slot = shared::seal_vault_dek_slot(
         &ctx,
@@ -1036,6 +1036,49 @@ async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
     .await
     .expect_err("reopening populated server DB as local_single_user must fail");
     assert!(matches!(mode_err, OpenError::StoreModeMismatch));
+}
+
+#[tokio::test]
+async fn empty_store_mode_immutability_is_enforced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let empty_server_db = dir.path().join("empty-server.sqlite");
+    let empty_server = open(&empty_server_db)
+        .await
+        .expect("create empty server DB");
+    drop(empty_server);
+    let mode_err = open_with_options(
+        &empty_server_db,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..OpenOptions::default()
+        },
+    )
+    .await
+    .expect_err("reopening empty server DB as local_single_user must fail");
+    assert!(matches!(mode_err, OpenError::StoreModeMismatch));
+
+    let empty_local_db = dir.path().join("empty-local.sqlite");
+    let empty_local = open_with_options(
+        &empty_local_db,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..OpenOptions::default()
+        },
+    )
+    .await
+    .expect("create empty local_single_user DB");
+    drop(empty_local);
+    let reverse_err = open_with_options(
+        &empty_local_db,
+        OpenOptions {
+            store_kind: StoreKind::Server,
+            ..OpenOptions::default()
+        },
+    )
+    .await
+    .expect_err("reopening empty local_single_user DB as server must fail");
+    assert!(matches!(reverse_err, OpenError::StoreModeMismatch));
 }
 
 #[tokio::test]
