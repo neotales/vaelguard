@@ -583,3 +583,106 @@ async fn issue_recovery_code_is_audited_atomically_with_request_metadata() {
     database.pool.close().await;
     drop(database.file);
 }
+
+#[tokio::test]
+async fn verify_otp_audits_ok_and_denied_atomically_with_call_metadata() {
+    let database = database().await;
+    let now = Timestamp::from_unix_timestamp(1_800_000_000).expect("instant");
+    let tenant = tenant(&database.store, now).await;
+    let auth = Auth::new(&database.store, [25; 32], Policy::default()).auditing(true);
+    let user = auth
+        .sign_up(tenant, "otp-audit@example.test", &hashed(PASSWORD), now)
+        .await
+        .expect("register");
+    let otp = auth
+        .issue_proof(tenant, &user.email, Purpose::EmailOtp, now)
+        .await
+        .expect("otp");
+
+    let verified = auth
+        .call()
+        .ip("198.51.100.88")
+        .user_agent("otp-verifier/1")
+        .verify_otp(otp.expose(), now)
+        .await
+        .expect("verify otp");
+    assert_eq!(verified, user.id);
+
+    assert_eq!(
+        auth.call()
+            .ip("198.51.100.88")
+            .user_agent("otp-verifier/1")
+            .verify_otp(otp.expose(), now)
+            .await,
+        Err(AuthError::Unauthorized)
+    );
+
+    let rows = sqlx::query(
+        "SELECT tenant_id, actor_id, subject_kind, subject_id, outcome, ip, user_agent FROM auth_audit WHERE action = 'auth.otp.verified' ORDER BY created_at",
+    )
+    .fetch_all(&database.pool)
+    .await
+    .expect("otp audit rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<Vec<u8>>, _>("tenant_id")
+            .expect("tenant_id")
+            .as_deref(),
+        Some(tenant.as_bytes().as_slice())
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<Vec<u8>>, _>("actor_id")
+            .expect("actor_id")
+            .as_deref(),
+        Some(user.id.as_bytes().as_slice())
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<String>, _>("subject_kind")
+            .expect("subject_kind")
+            .as_deref(),
+        Some("user")
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<Vec<u8>>, _>("subject_id")
+            .expect("subject_id")
+            .as_deref(),
+        Some(user.id.as_bytes().as_slice())
+    );
+    assert_eq!(
+        rows[0].try_get::<String, _>("outcome").expect("outcome"),
+        "ok"
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<String>, _>("ip")
+            .expect("ip")
+            .as_deref(),
+        Some("198.51.100.88")
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<Option<String>, _>("user_agent")
+            .expect("user_agent")
+            .as_deref(),
+        Some("otp-verifier/1")
+    );
+    assert_eq!(
+        rows[1].try_get::<String, _>("outcome").expect("outcome"),
+        "denied"
+    );
+    assert_eq!(
+        rows[1]
+            .try_get::<Option<String>, _>("ip")
+            .expect("ip")
+            .as_deref(),
+        Some("198.51.100.88")
+    );
+
+    drop(database.store);
+    database.pool.close().await;
+    drop(database.file);
+}

@@ -101,8 +101,9 @@ pub fn encrypt_secret_for_key_id(
 /// Decrypt an existing MFA factor secret according to its stored `key_id`.
 ///
 /// - [`CURRENT_KEY_ID`] (`"mfa-v2"`): decrypts with [`derive_encryption_key`].
-/// - [`LEGACY_KEY_ID`] (`"primary"`): decrypts with the legacy un-derived `key` so pre-v2
-///   migrated MFA factors remain readable after upgrade.
+/// - [`LEGACY_KEY_ID`] (`"primary"`): tries the legacy un-derived `key` first and, if AEAD
+///   authentication fails, falls back to [`derive_encryption_key`] so historical `"primary"`
+///   factors from both pre-derivation and derived `"primary"` revisions remain readable.
 /// - Any other `key_id`: rejected fail-closed with [`AuthError::Store`].
 ///
 /// # Errors
@@ -115,7 +116,8 @@ pub fn decrypt_secret_for_key_id(
 ) -> Result<Zeroizing<Vec<u8>>, AuthError> {
     match key_id {
         CURRENT_KEY_ID => decrypt_secret(key, ciphertext, associated_data),
-        LEGACY_KEY_ID => decrypt_with_aes_key(key, ciphertext, associated_data),
+        LEGACY_KEY_ID => decrypt_with_aes_key(key, ciphertext, associated_data)
+            .or_else(|_| decrypt_secret(key, ciphertext, associated_data)),
         _ => Err(AuthError::Store),
     }
 }
@@ -274,6 +276,15 @@ mod tests {
                 .as_slice(),
             secret
         );
+        // Historical dev DBs also wrote derived-key ciphertext under key_id = "primary".
+        assert_eq!(
+            decrypt_secret_for_key_id(LEGACY_KEY_ID, &root_key, &v2_ct, b"user")
+                .unwrap()
+                .as_slice(),
+            secret
+        );
+        assert!(decrypt_secret_for_key_id(LEGACY_KEY_ID, &root_key, &v2_ct, b"other").is_err());
+        assert!(decrypt_secret_for_key_id(LEGACY_KEY_ID, &[8; 32], &v2_ct, b"user").is_err());
         assert!(decrypt_secret_for_key_id(CURRENT_KEY_ID, &root_key, &v1_ct, b"user").is_err());
         assert!(decrypt_secret_for_key_id("unknown-v0", &root_key, &v2_ct, b"user").is_err());
         assert!(decrypt_secret_for_key_id("", &root_key, &v2_ct, b"user").is_err());

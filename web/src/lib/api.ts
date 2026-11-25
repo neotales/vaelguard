@@ -6,9 +6,10 @@
  * itself. Keeping the calls relative is what keeps the session cookie
  * first-party.
  *
- * The session is the `neotales.session` cookie. This module never reads it,
- * stores it, or returns it. The only cookie it reads is `neotales.csrf`, which
- * the server sets without `HttpOnly` precisely so the page can copy it into
+ * The session is the `neotales.session` (or `__Host-neotales.session` in HTTPS mode)
+ * cookie. This module never reads it, stores it, or returns it. The only cookie it
+ * reads is `__Host-neotales.csrf` (falling back to `neotales.csrf` on loopback HTTP),
+ * which the server sets without `HttpOnly` precisely so the page can copy it into
  * `x-csrf-token` on each POST.
  *
  * Response bodies are never kept on an error and never rendered wholesale: a
@@ -17,8 +18,11 @@
  * `{ groups }`, `{ permissions }`), not a bare array.
  */
 
-/** Cookie the server sets for this page to copy into {@link CSRF_HEADER}. */
+/** Cookie the server sets on plain HTTP for this page to copy into {@link CSRF_HEADER}. */
 export const CSRF_COOKIE = 'neotales.csrf';
+
+/** Cookie the server sets in secure HTTPS mode for this page to copy into {@link CSRF_HEADER}. */
+export const SECURE_CSRF_COOKIE = '__Host-neotales.csrf';
 
 /** Header carrying the CSRF cookie value on every POST. */
 export const CSRF_HEADER = 'x-csrf-token';
@@ -117,11 +121,15 @@ async function primeCsrf(): Promise<void> {
 	}
 }
 
+function readCsrfCookie(): string | null {
+	return readCookie(SECURE_CSRF_COOKIE) ?? readCookie(CSRF_COOKIE);
+}
+
 async function post(path: string, body: Record<string, string>): Promise<Response> {
-	let token = readCookie(CSRF_COOKIE);
+	let token = readCsrfCookie();
 	if (token === null) {
 		await primeCsrf();
-		token = readCookie(CSRF_COOKIE);
+		token = readCsrfCookie();
 	}
 
 	const headers: Record<string, string> = {

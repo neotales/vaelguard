@@ -28,8 +28,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use neotales_dbapi::{
-    DbType, Parameter, Pool, QueryOptions, Row, SqlitePool as _, Transaction as DbTransaction,
-    Value,
+    DbError, DbType, ErrorKind, ImmediateTransaction, Parameter, QueryOptions, Row,
+    SqlitePool as _, Transaction as DbTransaction, Value,
 };
 use neotales_x_auth::{hash_password, normalized_email};
 use neotales_x_auth_axum::{AuthRouter, AuthState, call_for, guard};
@@ -391,31 +391,34 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
         .layer(middleware::from_fn(security_headers)))
 }
 
-/// Ensure the store has a tenant and, once, a bootstrapped administrator inside a
-/// single `BEGIN IMMEDIATE` transaction over `nav_system_bootstrap`.
-async fn bootstrap(store: &SqliteStore, settings: &Settings) -> Result<Id, StartupError> {
-    let mut conn = store
-        .provider()
-        .acquire_sqlite_async()
-        .await
-        .map_err(|_| StartupError::Query)?;
+/// Acquire a SQLite connection and enforce `PRAGMA foreign_keys = ON` and `PRAGMA secure_delete = ON`.
+async fn acquire_configured_sqlite(
+    store: &SqliteStore,
+) -> Result<Box<dyn ImmediateTransaction>, DbError> {
+    let mut conn = store.provider().acquire_sqlite_async().await?;
     conn.execute_async("PRAGMA foreign_keys = ON", QueryOptions::new())
-        .await
-        .map_err(|_| StartupError::Query)?;
+        .await?;
     let fk = conn
         .fetch_scalar_async("PRAGMA foreign_keys", QueryOptions::new())
-        .await
-        .map_err(|_| StartupError::Query)?;
+        .await?;
     if fk != Value::I64(1) {
-        return Err(StartupError::Query);
+        return Err(DbError::new(ErrorKind::InvalidArgument));
     }
     let sd = conn
         .fetch_scalar_async("PRAGMA secure_delete = ON", QueryOptions::new())
+        .await?;
+    if sd != Value::I64(1) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    Ok(conn)
+}
+
+/// Ensure the store has a tenant and, once, a bootstrapped administrator inside a
+/// single `BEGIN IMMEDIATE` transaction over `nav_system_bootstrap`.
+async fn bootstrap(store: &SqliteStore, settings: &Settings) -> Result<Id, StartupError> {
+    let mut conn = acquire_configured_sqlite(store)
         .await
         .map_err(|_| StartupError::Query)?;
-    if sd != Value::I64(1) {
-        return Err(StartupError::Query);
-    }
     let mut tx = conn
         .begin_immediate_async()
         .await
@@ -1182,6 +1185,7 @@ async fn require_session<S: AuthStore + 'static>(
 /// authorization passes so a `403` denial never extends session lifetime.
 async fn require_admin<S: AuthStore + 'static>(
     state: &AuthState<S>,
+    call: &neotales_x_auth::Call<'_, S>,
     token: Option<Zeroizing<String>>,
 ) -> Result<neotales_x_auth_core::Session, Response> {
     let Some(token) = token else {
@@ -1208,8 +1212,7 @@ async fn require_admin<S: AuthStore + 'static>(
     if !roles.iter().any(|role| role == "admin" || role == "owner") {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
-    let _ = state
-        .auth()
+    let _ = call
         .extend_session_if_sliding(&token, &mut session, Timestamp::now_utc())
         .await
         .map_err(auth_error)?;
@@ -1247,7 +1250,7 @@ async fn create_user<S: AuthStore + 'static>(
     }
     let token = session_token(&request, state.session_cookie());
     let call = call_for(&state, &request);
-    let session = match require_admin(&state, token).await {
+    let session = match require_admin(&state, &call, token).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1283,7 +1286,7 @@ async fn create_role<S: AuthStore + 'static>(
     }
     let token = session_token(&request, state.session_cookie());
     let call = call_for(&state, &request);
-    let session = match require_admin(&state, token).await {
+    let session = match require_admin(&state, &call, token).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1308,7 +1311,7 @@ async fn create_permission<S: AuthStore + 'static>(
     }
     let token = session_token(&request, state.session_cookie());
     let call = call_for(&state, &request);
-    let session = match require_admin(&state, token).await {
+    let session = match require_admin(&state, &call, token).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1333,7 +1336,7 @@ async fn create_group<S: AuthStore + 'static>(
     }
     let token = session_token(&request, state.session_cookie());
     let call = call_for(&state, &request);
-    let session = match require_admin(&state, token).await {
+    let session = match require_admin(&state, &call, token).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1361,7 +1364,7 @@ async fn create_membership<S: AuthStore + 'static>(
     }
     let token = session_token(&request, state.session_cookie());
     let call = call_for(&state, &request);
-    let session = match require_admin(&state, token).await {
+    let session = match require_admin(&state, &call, token).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1474,12 +1477,13 @@ fn read_id(row: &Row) -> Result<Id, AuthError> {
     Id::from_slice(&raw).map_err(|_| AuthError::Store)
 }
 
-/// Fetch the rows for one tenant-scoped, identifier-and-name-only query.
+/// Fetch the rows for one tenant-scoped, identifier-and-name-only query on a
+/// PRAGMA-verified SQLite connection.
 async fn tenant_rows(state: &AuthState<SqliteStore>, sql: &str) -> Result<Vec<Row>, AuthError> {
-    state
-        .store()
-        .provider()
-        .fetch_all_async(sql, QueryOptions::new().bind(id_parameter(state.tenant())))
+    let mut conn = acquire_configured_sqlite(state.store())
+        .await
+        .map_err(|_| AuthError::Store)?;
+    conn.fetch_all_async(sql, QueryOptions::new().bind(id_parameter(state.tenant())))
         .await
         .map_err(|_| AuthError::Store)
 }
@@ -1487,7 +1491,8 @@ async fn tenant_rows(state: &AuthState<SqliteStore>, sql: &str) -> Result<Vec<Ro
 /// `GET /users`: each account's identifier and email, behind an admin session.
 async fn list_users(State(state): State<AuthState<SqliteStore>>, request: Request) -> Response {
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_admin(&state, token).await {
+    let call = call_for(&state, &request);
+    if let Err(response) = require_admin(&state, &call, token).await {
         return response;
     }
     let rows = match tenant_rows(
@@ -1517,7 +1522,8 @@ async fn list_users(State(state): State<AuthState<SqliteStore>>, request: Reques
 /// `GET /groups`: each group's identifier and name, behind an admin session.
 async fn list_groups(State(state): State<AuthState<SqliteStore>>, request: Request) -> Response {
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_admin(&state, token).await {
+    let call = call_for(&state, &request);
+    if let Err(response) = require_admin(&state, &call, token).await {
         return response;
     }
     let rows = match tenant_rows(
@@ -1550,7 +1556,8 @@ async fn list_permissions(
     request: Request,
 ) -> Response {
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_admin(&state, token).await {
+    let call = call_for(&state, &request);
+    if let Err(response) = require_admin(&state, &call, token).await {
         return response;
     }
     let rows = match tenant_rows(
