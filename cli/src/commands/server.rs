@@ -2,12 +2,15 @@
 
 use clap::ArgMatches;
 use serde::Serialize;
+use vaelsguard::error::CliError;
 use vaelsguard_core::Id;
 use vaelsguard_core::api::{CreateApiKeyRequestDto, CreateApiKeyResponseDto, MeResponseDto};
 
 use crate::commands::connect_remote;
-use crate::error::CliError;
-use crate::factors::{prompt_secret_text, read_env_hex_32, read_env_secret_text, read_stdin_text};
+use crate::factors::{
+    MAX_PASSWORD_STDIN_BYTES, prompt_secret_text, read_env_hex_32_text, read_env_secret_text,
+    read_stdin_text,
+};
 use crate::output::emit;
 
 const DEFAULT_CLI_KEY_SCOPES: [&str; 4] =
@@ -75,8 +78,7 @@ pub async fn handle_server(
                 ));
             }
             let status = if let Some(var) = kek_hex_env {
-                let _validated = read_env_hex_32(var)?;
-                let kek_hex = read_env_secret_text(var)?;
+                let kek_hex = read_env_hex_32_text(var)?;
                 client.unseal_with_hex(kek_hex, kek_id).await?
             } else if let Some(var) = pass_env {
                 let passphrase = read_env_secret_text(var)?;
@@ -116,6 +118,13 @@ async fn handle_server_login(
     let email = args
         .get_one::<String>("email")
         .ok_or_else(|| CliError::InvalidArgs("--email is required".to_owned()))?;
+    let has_pw_env = root.contains_id("password-env");
+    let has_pw_stdin = root.get_count("password-stdin") > 0;
+    if has_pw_env && has_pw_stdin {
+        return Err(CliError::InvalidArgs(
+            "cannot combine --password-env and --password-stdin".to_owned(),
+        ));
+    }
     let password = if let Some(vars) = root.get_many::<String>("password-env") {
         let list: Vec<&String> = vars.collect();
         if list.len() != 1 {
@@ -124,8 +133,8 @@ async fn handle_server_login(
             ));
         }
         read_env_secret_text(list[0])?
-    } else if root.get_count("password-stdin") > 0 {
-        read_stdin_text(true)?
+    } else if has_pw_stdin {
+        read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?
     } else {
         prompt_secret_text("Account password: ")?
     };
@@ -134,7 +143,7 @@ async fn handle_server_login(
     let me = client.me().await?;
 
     let issued_api_key = if let Some(key_name) = args.get_one::<String>("issue-api-key") {
-        let scopes = parse_scopes(args.get_one::<String>("scopes").map(String::as_str));
+        let scopes = parse_scopes(args.get_one::<String>("scopes").map(String::as_str))?;
         let created = client
             .create_api_key(&CreateApiKeyRequestDto {
                 name: key_name.clone(),
@@ -196,7 +205,7 @@ pub async fn handle_api_key(
                 .get_one::<String>("name")
                 .ok_or_else(|| CliError::InvalidArgs("--name is required".to_owned()))?
                 .clone();
-            let scopes = parse_scopes(args.get_one::<String>("scopes").map(String::as_str));
+            let scopes = parse_scopes(args.get_one::<String>("scopes").map(String::as_str))?;
             let user_id = args
                 .get_one::<String>("user-id")
                 .map(|raw| {
@@ -311,17 +320,25 @@ fn parse_user_id(args: &ArgMatches) -> Result<Id, CliError> {
     Id::parse_str(raw).map_err(|_| CliError::InvalidArgs("invalid user-id UUID".to_owned()))
 }
 
-fn parse_scopes(raw: Option<&str>) -> Vec<String> {
+fn parse_scopes(raw: Option<&str>) -> Result<Vec<String>, CliError> {
     match raw {
-        Some(csv) => csv
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect(),
-        None => DEFAULT_CLI_KEY_SCOPES
+        Some(csv) => {
+            let parsed: Vec<String> = csv
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if parsed.is_empty() {
+                return Err(CliError::InvalidArgs(
+                    "--scopes must contain at least one non-empty scope".to_owned(),
+                ));
+            }
+            Ok(parsed)
+        }
+        None => Ok(DEFAULT_CLI_KEY_SCOPES
             .iter()
             .map(|s| (*s).to_owned())
-            .collect(),
+            .collect()),
     }
 }
