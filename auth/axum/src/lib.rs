@@ -2568,10 +2568,17 @@ mod tests {
             "neotales.csrf=a b",
             "neotales.csrf=a\tb",
         ] {
-            assert_eq!(super::cookie(&request(Some(bad)), "neotales.csrf"), None, "{bad}");
+            assert_eq!(
+                super::cookie(&request(Some(bad)), "neotales.csrf"),
+                None,
+                "{bad}"
+            );
         }
         assert_eq!(
-            super::cookie(&request(Some("neotales.csrf=valid_123-abc")), "neotales.csrf"),
+            super::cookie(
+                &request(Some("neotales.csrf=valid_123-abc")),
+                "neotales.csrf"
+            ),
             Some("valid_123-abc")
         );
     }
@@ -2631,7 +2638,9 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            super::presented_key(&valid_api_key).as_deref().map(String::as_str),
+            super::presented_key(&valid_api_key)
+                .as_deref()
+                .map(String::as_str),
             Some("nak_abc_123")
         );
     }
