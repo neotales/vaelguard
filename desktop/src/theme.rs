@@ -1,0 +1,529 @@
+//! Token-driven OKLCH theme engine for `vaelsguard-desktop`.
+//!
+//! Provides three built-in presets (**Vaelsguard Dark**, **Vaelsguard Light**, and
+//! **High Contrast**) derived from perceptual OKLCH tokens through [`rune::Theme::from_json`]
+//! and [`rune_kit::Kit::from_palette_focus`], plus graceful custom JSON theme loading.
+
+use std::fmt;
+
+use rune::{Color, Theme, oklch};
+use rune_kit::{Kit, PaletteFocus, PaletteSeed};
+
+/// Built-in desktop theme presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ThemePreset {
+    /// Deep slate-obsidian OKLCH palette with cerulean accents.
+    #[default]
+    Dark,
+    /// Warm alabaster OKLCH palette with cobalt accents.
+    Light,
+    /// Pure black/white high-contrast palette for maximum legibility.
+    HighContrast,
+}
+
+impl ThemePreset {
+    /// All built-in presets in selector display order.
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::HighContrast];
+
+    /// Display labels for UI theme selectors.
+    pub const LABELS: [&'static str; 3] = ["Vaelsguard Dark", "Vaelsguard Light", "High Contrast"];
+
+    /// Human-readable preset name.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Vaelsguard Dark",
+            Self::Light => "Vaelsguard Light",
+            Self::HighContrast => "High Contrast",
+        }
+    }
+
+    /// Parse a preset from its display name.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "Vaelsguard Dark" => Some(Self::Dark),
+            "Vaelsguard Light" => Some(Self::Light),
+            "High Contrast" => Some(Self::HighContrast),
+            _ => None,
+        }
+    }
+
+    /// Whether this preset uses a dark surface appearance.
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark | Self::HighContrast)
+    }
+}
+
+/// Errors produced when parsing or validating a custom theme JSON document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThemeLoadError {
+    /// Invalid JSON or missing `"light"`/`"dark"` appearance section in [`Theme::from_json`].
+    InvalidTheme(String),
+    /// A required semantic color token (`bg`, `text`, or `accent`) was omitted.
+    MissingToken(&'static str),
+}
+
+impl fmt::Display for ThemeLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidTheme(msg) => write!(f, "invalid theme JSON: {msg}"),
+            Self::MissingToken(tok) => write!(f, "theme JSON missing required token `{tok}`"),
+        }
+    }
+}
+
+impl std::error::Error for ThemeLoadError {}
+
+/// Perceptual OKLCH color specification (`L` in `0..=1`, `C >= 0`, `H` in degrees).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OklchSpec {
+    /// Perceptual lightness (`0.0` black .. `1.0` white).
+    pub l: f32,
+    /// Chroma (colorfulness).
+    pub c: f32,
+    /// Hue angle in degrees (`0.0..360.0`).
+    pub h: f32,
+}
+
+impl OklchSpec {
+    /// Convert this OKLCH specification into a linear sRGB [`Color`].
+    #[must_use]
+    pub fn to_color(self) -> Color {
+        oklch(self.l, self.c, self.h)
+    }
+
+    /// Format this OKLCH color as `#rrggbbaa` sRGB hex for `rune::Theme` JSON documents.
+    #[must_use]
+    pub fn to_hex(self) -> String {
+        self.to_color().hex()
+    }
+}
+
+/// Semantic OKLCH token palette used to generate each built-in preset.
+#[derive(Debug, Clone, Copy)]
+struct OklchPresetTokens {
+    name: &'static str,
+    dark: bool,
+    high_contrast: bool,
+    bg: OklchSpec,
+    surface: OklchSpec,
+    text: OklchSpec,
+    accent: OklchSpec,
+    focus: OklchSpec,
+    success: OklchSpec,
+    warning: OklchSpec,
+    danger: OklchSpec,
+    info: OklchSpec,
+}
+
+const DARK_TOKENS: OklchPresetTokens = OklchPresetTokens {
+    name: "Vaelsguard Dark",
+    dark: true,
+    high_contrast: false,
+    bg: OklchSpec {
+        l: 0.16,
+        c: 0.015,
+        h: 255.0,
+    },
+    surface: OklchSpec {
+        l: 0.21,
+        c: 0.018,
+        h: 255.0,
+    },
+    text: OklchSpec {
+        l: 0.94,
+        c: 0.008,
+        h: 255.0,
+    },
+    accent: OklchSpec {
+        l: 0.72,
+        c: 0.14,
+        h: 235.0,
+    },
+    focus: OklchSpec {
+        l: 0.76,
+        c: 0.15,
+        h: 245.0,
+    },
+    success: OklchSpec {
+        l: 0.74,
+        c: 0.15,
+        h: 152.0,
+    },
+    warning: OklchSpec {
+        l: 0.79,
+        c: 0.15,
+        h: 78.0,
+    },
+    danger: OklchSpec {
+        l: 0.66,
+        c: 0.20,
+        h: 24.0,
+    },
+    info: OklchSpec {
+        l: 0.72,
+        c: 0.14,
+        h: 240.0,
+    },
+};
+
+const LIGHT_TOKENS: OklchPresetTokens = OklchPresetTokens {
+    name: "Vaelsguard Light",
+    dark: false,
+    high_contrast: false,
+    bg: OklchSpec {
+        l: 0.98,
+        c: 0.004,
+        h: 255.0,
+    },
+    surface: OklchSpec {
+        l: 0.95,
+        c: 0.007,
+        h: 255.0,
+    },
+    text: OklchSpec {
+        l: 0.20,
+        c: 0.018,
+        h: 255.0,
+    },
+    accent: OklchSpec {
+        l: 0.54,
+        c: 0.17,
+        h: 250.0,
+    },
+    focus: OklchSpec {
+        l: 0.54,
+        c: 0.18,
+        h: 255.0,
+    },
+    success: OklchSpec {
+        l: 0.52,
+        c: 0.15,
+        h: 152.0,
+    },
+    warning: OklchSpec {
+        l: 0.58,
+        c: 0.16,
+        h: 70.0,
+    },
+    danger: OklchSpec {
+        l: 0.53,
+        c: 0.21,
+        h: 25.0,
+    },
+    info: OklchSpec {
+        l: 0.54,
+        c: 0.16,
+        h: 245.0,
+    },
+};
+
+const HIGH_CONTRAST_TOKENS: OklchPresetTokens = OklchPresetTokens {
+    name: "High Contrast",
+    dark: true,
+    high_contrast: true,
+    bg: OklchSpec {
+        l: 0.0,
+        c: 0.0,
+        h: 0.0,
+    },
+    surface: OklchSpec {
+        l: 0.14,
+        c: 0.0,
+        h: 0.0,
+    },
+    text: OklchSpec {
+        l: 1.0,
+        c: 0.0,
+        h: 0.0,
+    },
+    accent: OklchSpec {
+        l: 0.86,
+        c: 0.16,
+        h: 195.0,
+    },
+    focus: OklchSpec {
+        l: 0.90,
+        c: 0.17,
+        h: 95.0,
+    },
+    success: OklchSpec {
+        l: 0.85,
+        c: 0.18,
+        h: 145.0,
+    },
+    warning: OklchSpec {
+        l: 0.88,
+        c: 0.17,
+        h: 88.0,
+    },
+    danger: OklchSpec {
+        l: 0.74,
+        c: 0.22,
+        h: 22.0,
+    },
+    info: OklchSpec {
+        l: 0.84,
+        c: 0.15,
+        h: 220.0,
+    },
+};
+
+fn preset_tokens(preset: ThemePreset) -> OklchPresetTokens {
+    match preset {
+        ThemePreset::Dark => DARK_TOKENS,
+        ThemePreset::Light => LIGHT_TOKENS,
+        ThemePreset::HighContrast => HIGH_CONTRAST_TOKENS,
+    }
+}
+
+/// Generate a [`rune::Theme`]-compatible JSON string from a built-in OKLCH preset.
+#[must_use]
+pub fn preset_theme_json(preset: ThemePreset) -> String {
+    let t = preset_tokens(preset);
+    let mode_obj = serde_json::json!({
+        "bg": t.bg.to_hex(),
+        "surface": t.surface.to_hex(),
+        "text": t.text.to_hex(),
+        "accent": t.accent.to_hex(),
+        "focus": t.focus.to_hex(),
+        "success": t.success.to_hex(),
+        "warning": t.warning.to_hex(),
+        "danger": t.danger.to_hex(),
+        "info": t.info.to_hex(),
+    });
+    let doc = serde_json::json!({
+        "name": t.name,
+        "blend": { "mode": "srgb", "over": "bg" },
+        "light": mode_obj,
+        "dark": mode_obj,
+        "numbers": {
+            "radius-sm": 4.0,
+            "radius-md": 6.0,
+            "radius-lg": 8.0,
+        }
+    });
+    doc.to_string()
+}
+
+/// Resolved desktop theme combining [`rune::Theme`] tokens with a derived [`rune_kit::Kit`].
+#[derive(Clone, Debug)]
+pub struct DesktopTheme {
+    /// Theme display name.
+    pub name: String,
+    /// Whether this theme targets a dark surface.
+    pub dark: bool,
+    /// Whether strong high-contrast borders and focus outlines are enabled.
+    pub high_contrast: bool,
+    /// Parsed `rune::Theme` token store.
+    pub rune_theme: Theme,
+    /// Three-color seed used to derive OKLab perceptual layers.
+    pub seed: PaletteSeed,
+}
+
+impl DesktopTheme {
+    /// Build a resolved theme from a built-in OKLCH preset.
+    #[must_use]
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        let tokens = preset_tokens(preset);
+        let json = preset_theme_json(preset);
+        let rune_theme =
+            Theme::from_json(&json, tokens.dark).expect("built-in OKLCH preset JSON must be valid");
+        let seed = PaletteSeed {
+            bg: rune_theme
+                .try_color("bg")
+                .unwrap_or_else(|| tokens.bg.to_color()),
+            fg: rune_theme
+                .try_color("text")
+                .unwrap_or_else(|| tokens.text.to_color()),
+            accent: rune_theme
+                .try_color("accent")
+                .unwrap_or_else(|| tokens.accent.to_color()),
+        };
+        Self {
+            name: tokens.name.to_owned(),
+            dark: tokens.dark,
+            high_contrast: tokens.high_contrast,
+            rune_theme,
+            seed,
+        }
+    }
+
+    /// Build a [`rune_kit::Kit`] resolved for the active window's blend mode.
+    #[must_use]
+    pub fn kit(&self) -> Kit {
+        let focus = match self.rune_theme.try_color("focus") {
+            Some(c) => PaletteFocus::Custom(c),
+            None if self.high_contrast => PaletteFocus::Ink,
+            None => PaletteFocus::Accent,
+        };
+        let mut kit = Kit::from_palette_focus(self.seed, focus);
+        kit.radius.sm = 4.0;
+        kit.radius.md = 6.0;
+        kit.radius.lg = 8.0;
+
+        if let Some(surface) = self.rune_theme.try_color("surface") {
+            kit.c.layer_01 = surface;
+            kit.c.bg_button_neutral = surface;
+            kit.c.surface_raised = surface;
+            kit.c.surface_raised_base = surface;
+        }
+        apply_status_color(
+            &self.rune_theme,
+            "success",
+            self.seed.bg,
+            &mut kit.c.success,
+        );
+        apply_status_color(
+            &self.rune_theme,
+            "warning",
+            self.seed.bg,
+            &mut kit.c.warning,
+        );
+        apply_status_color(&self.rune_theme, "danger", self.seed.bg, &mut kit.c.danger);
+        apply_status_color(&self.rune_theme, "info", self.seed.bg, &mut kit.c.info);
+
+        if self.high_contrast {
+            let border = self
+                .rune_theme
+                .try_color("border")
+                .unwrap_or_else(|| self.seed.fg.alpha(0.75));
+            kit.c.border_muted = border.alpha(0.55);
+            kit.c.border_base = border;
+            kit.c.border_strong = self.seed.fg;
+            kit.c.text_muted = self.seed.fg.alpha(0.90);
+            kit.c.text_faint = self.seed.fg.alpha(0.75);
+            kit.forced = Some(kit.c.border_focus);
+        } else if let Some(border) = self.rune_theme.try_color("border") {
+            kit.c.border_base = border;
+        }
+
+        kit
+    }
+}
+
+fn apply_status_color(theme: &Theme, token: &str, bg: Color, slot: &mut rune_kit::StateColors) {
+    if let Some(fg) = theme.try_color(token) {
+        let [lf, af, bf, _] = fg.to_oklab();
+        let [lb, ab, bb, _] = bg.to_oklab();
+        slot.fg = fg;
+        slot.icon = fg;
+        slot.bg = Color::from_oklab([
+            lb + (lf - lb) * 0.14,
+            ab + (af - ab) * 0.14,
+            bb + (bf - bb) * 0.14,
+            1.0,
+        ]);
+        slot.border = Color::from_oklab([
+            lb + (lf - lb) * 0.38,
+            ab + (af - ab) * 0.38,
+            bb + (bf - bb) * 0.38,
+            1.0,
+        ]);
+    }
+}
+
+/// Load and validate a custom theme JSON document via [`rune::Theme::from_json`].
+///
+/// The JSON must include a `"dark"` or `"light"` section (matching `dark`) with required
+/// `"bg"`, `"text"`, and `"accent"` tokens. Missing optional tokens fall back to OKLab
+/// perceptual derivation via [`Kit::from_palette_focus`].
+///
+/// # Errors
+/// Returns [`ThemeLoadError`] if the JSON is malformed, lacks the requested appearance
+/// section, or omits any required semantic token.
+pub fn load_theme_json(src: &str, dark: bool) -> Result<DesktopTheme, ThemeLoadError> {
+    let rune_theme = Theme::from_json(src, dark).map_err(ThemeLoadError::InvalidTheme)?;
+    let bg = rune_theme
+        .try_color("bg")
+        .ok_or(ThemeLoadError::MissingToken("bg"))?;
+    let fg = rune_theme
+        .try_color("text")
+        .ok_or(ThemeLoadError::MissingToken("text"))?;
+    let accent = rune_theme
+        .try_color("accent")
+        .ok_or(ThemeLoadError::MissingToken("accent"))?;
+
+    let lum_a = bg.luminance();
+    let lum_b = fg.luminance();
+    let contrast = (lum_a.max(lum_b) + 0.05) / (lum_a.min(lum_b) + 0.05);
+    let high_contrast = contrast >= 18.0;
+
+    Ok(DesktopTheme {
+        name: rune_theme.name.clone(),
+        dark,
+        high_contrast,
+        rune_theme,
+        seed: PaletteSeed { bg, fg, accent },
+    })
+}
+
+/// Active theme state supporting live preset switching and custom JSON overrides.
+#[derive(Clone, Debug)]
+pub struct ThemeState {
+    preset: Option<ThemePreset>,
+    active: DesktopTheme,
+}
+
+impl Default for ThemeState {
+    fn default() -> Self {
+        Self::new(ThemePreset::Dark)
+    }
+}
+
+impl ThemeState {
+    /// Construct a theme manager initialized to `preset`.
+    #[must_use]
+    pub fn new(preset: ThemePreset) -> Self {
+        Self {
+            preset: Some(preset),
+            active: DesktopTheme::from_preset(preset),
+        }
+    }
+
+    /// Currently active built-in preset, or `None` when a custom JSON theme is active.
+    #[must_use]
+    pub const fn preset(&self) -> Option<ThemePreset> {
+        self.preset
+    }
+
+    /// Active display label for the theme selector.
+    #[must_use]
+    pub fn active_label(&self) -> &str {
+        match self.preset {
+            Some(p) => p.label(),
+            None => &self.active.name,
+        }
+    }
+
+    /// Reference to the resolved [`DesktopTheme`].
+    #[must_use]
+    pub const fn theme(&self) -> &DesktopTheme {
+        &self.active
+    }
+
+    /// Build a [`Kit`] for the current theme.
+    #[must_use]
+    pub fn kit(&self) -> Kit {
+        self.active.kit()
+    }
+
+    /// Switch immediately to a built-in preset.
+    pub fn set_preset(&mut self, preset: ThemePreset) {
+        self.preset = Some(preset);
+        self.active = DesktopTheme::from_preset(preset);
+    }
+
+    /// Switch immediately to a validated custom JSON theme.
+    ///
+    /// # Errors
+    /// Returns [`ThemeLoadError`] without modifying the active theme if validation fails.
+    pub fn apply_json(&mut self, src: &str, dark: bool) -> Result<(), ThemeLoadError> {
+        let loaded = load_theme_json(src, dark)?;
+        self.preset = None;
+        self.active = loaded;
+        Ok(())
+    }
+}
