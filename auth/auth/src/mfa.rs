@@ -14,6 +14,18 @@ use zeroize::Zeroizing;
 
 const MFA_KEY_DOMAIN: &[u8] = b"neotales-x-auth/mfa-totp-aes256gcm/v1";
 
+/// Legacy v1 MFA key identifier whose ciphertext used the un-derived root key directly.
+pub const LEGACY_KEY_ID: &str = "primary";
+
+/// Current v2 MFA key identifier whose ciphertext uses the domain-separated derived key.
+pub const CURRENT_KEY_ID: &str = "mfa-v2";
+
+/// Return whether `key_id` is a supported MFA key version for decrypting an existing factor.
+#[must_use]
+pub fn is_supported_decrypt_key_id(key_id: &str) -> bool {
+    matches!(key_id, CURRENT_KEY_ID | LEGACY_KEY_ID)
+}
+
 /// Derive a domain-separated 256-bit AES-GCM key from a root 256-bit key using keyed BLAKE3.
 ///
 /// This prevents reusing a raw token-digest key directly as an AES-256-GCM cipher key.
@@ -62,11 +74,61 @@ pub fn decrypt_secret(
     ciphertext: &[u8],
     associated_data: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, AuthError> {
+    let derived = derive_encryption_key(key);
+    decrypt_with_aes_key(&derived, ciphertext, associated_data)
+}
+
+/// Encrypt a TOTP secret for `key_id` using AES-256-GCM.
+///
+/// Only [`CURRENT_KEY_ID`] (`"mfa-v2"`) is accepted for new encryptions; it uses the
+/// domain-separated key from [`derive_encryption_key`]. Any other `key_id` is rejected
+/// fail-closed with [`AuthError::Invalid`].
+///
+/// # Errors
+/// Returns `Invalid` for an unsupported `key_id`, or `Store` if randomness or encryption fails.
+pub fn encrypt_secret_for_key_id(
+    key_id: &str,
+    key: &[u8; 32],
+    secret: &[u8],
+    associated_data: &[u8],
+) -> Result<Vec<u8>, AuthError> {
+    if key_id != CURRENT_KEY_ID {
+        return Err(AuthError::Invalid);
+    }
+    encrypt_secret(key, secret, associated_data)
+}
+
+/// Decrypt an existing MFA factor secret according to its stored `key_id`.
+///
+/// - [`CURRENT_KEY_ID`] (`"mfa-v2"`): decrypts with [`derive_encryption_key`].
+/// - [`LEGACY_KEY_ID`] (`"primary"`): decrypts with the legacy un-derived `key` so pre-v2
+///   migrated MFA factors remain readable after upgrade.
+/// - Any other `key_id`: rejected fail-closed with [`AuthError::Store`].
+///
+/// # Errors
+/// Returns `Store` for an unknown `key_id` or malformed/unauthenticated ciphertext.
+pub fn decrypt_secret_for_key_id(
+    key_id: &str,
+    key: &[u8; 32],
+    ciphertext: &[u8],
+    associated_data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AuthError> {
+    match key_id {
+        CURRENT_KEY_ID => decrypt_secret(key, ciphertext, associated_data),
+        LEGACY_KEY_ID => decrypt_with_aes_key(key, ciphertext, associated_data),
+        _ => Err(AuthError::Store),
+    }
+}
+
+fn decrypt_with_aes_key(
+    aes_key: &[u8; 32],
+    ciphertext: &[u8],
+    associated_data: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AuthError> {
     if ciphertext.len() < 12 + 16 {
         return Err(AuthError::Store);
     }
-    let derived = derive_encryption_key(key);
-    let cipher = Aes256Gcm::new((&*derived).into());
+    let cipher = Aes256Gcm::new(aes_key.into());
     let nonce = Nonce::try_from(&ciphertext[..12]).map_err(|_| AuthError::Store)?;
     let secret = cipher
         .decrypt(
@@ -175,6 +237,48 @@ mod tests {
                 .is_err(),
             "raw root key must not decrypt MFA ciphertext directly"
         );
+    }
+
+    #[test]
+    fn key_id_versioning_supports_v2_and_legacy_primary_and_rejects_unknown() {
+        let root_key = [7; 32];
+        let secret = b"12345678901234567890";
+
+        let v2_ct = encrypt_secret_for_key_id(CURRENT_KEY_ID, &root_key, secret, b"user").unwrap();
+        assert_eq!(
+            decrypt_secret_for_key_id(CURRENT_KEY_ID, &root_key, &v2_ct, b"user")
+                .unwrap()
+                .as_slice(),
+            secret
+        );
+
+        // Legacy v1 factor was encrypted with the un-derived root key under key_id = "primary".
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).unwrap();
+        let raw_cipher = Aes256Gcm::new((&root_key).into());
+        let encrypted = raw_cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: secret,
+                    aad: b"user",
+                },
+            )
+            .unwrap();
+        let mut v1_ct = nonce.to_vec();
+        v1_ct.extend_from_slice(&encrypted);
+
+        assert_eq!(
+            decrypt_secret_for_key_id(LEGACY_KEY_ID, &root_key, &v1_ct, b"user")
+                .unwrap()
+                .as_slice(),
+            secret
+        );
+        assert!(decrypt_secret_for_key_id(CURRENT_KEY_ID, &root_key, &v1_ct, b"user").is_err());
+        assert!(decrypt_secret_for_key_id("unknown-v0", &root_key, &v2_ct, b"user").is_err());
+        assert!(decrypt_secret_for_key_id("", &root_key, &v2_ct, b"user").is_err());
+        assert!(encrypt_secret_for_key_id(LEGACY_KEY_ID, &root_key, secret, b"user").is_err());
+        assert!(encrypt_secret_for_key_id("unknown", &root_key, secret, b"user").is_err());
     }
 
     #[test]
