@@ -2,13 +2,13 @@
 
 use clap::ArgMatches;
 use serde::Serialize;
+use vaelsguard::error::CliError;
 use vaelsguard_core::api::{CreateVaultRequestDto, VaultDto};
 use vaelsguard_core::{
     Id, Timestamp, Vault, VaultKind, VaultStore as _, floor_micros, format_rfc3339_micros,
 };
 
 use crate::commands::{TargetClient, open_target, resolve_remote_vault};
-use crate::error::CliError;
 use crate::factors::UnlockPasswordOverride;
 use crate::output::emit;
 

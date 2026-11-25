@@ -1,0 +1,163 @@
+//! Bounded, non-symlink regular-file and path-existence guards.
+
+use std::fs::OpenOptions;
+use std::io::Read as _;
+use std::path::Path;
+
+use zeroize::Zeroizing;
+
+use crate::error::CliError;
+
+/// Verify that `path` (if not `:memory:`) already exists as a regular non-symlink file.
+///
+/// Prevents local read/unlock/backup/sync commands from silently creating an empty SQLite file
+/// when the caller mistypes `--local-db` / `--db`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if the file does not exist or is a symlink/directory.
+pub fn ensure_existing_local_db_file(path: &Path) -> Result<(), CliError> {
+    if path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::InvalidArgs(format!(
+                "local database does not exist: {} (run 'vaelsguard local init' first)",
+                path.display()
+            )));
+        }
+        Err(err) => {
+            return Err(CliError::Io(format!(
+                "failed inspecting local database {}: {}",
+                path.display(),
+                err.kind()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CliError::InvalidArgs(format!(
+            "local database path must be a regular non-symlink file: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_no_symlinks_on_ancestors(path: &Path) -> Result<(), CliError> {
+    let mut cur = path.parent();
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(p).map_err(|err| {
+            CliError::Io(format!("failed inspecting {}: {}", p.display(), err.kind()))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(CliError::InvalidArgs(format!(
+                "refusing symlink ancestor in path {}",
+                path.display()
+            )));
+        }
+        cur = p.parent();
+    }
+    Ok(())
+}
+
+/// Read a regular non-symlink file up to `max_bytes` into a pre-sized [`Zeroizing<Vec<u8>>`].
+///
+/// Matches `crates/seal/src/unlock.rs` defenses: checks `symlink_metadata`, forbids symlinks,
+/// opens with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifies `fd.metadata().is_file()` and
+/// matching `(dev, ino)` to prevent TOCTOU swaps, and bounds reads to `max_bytes`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] or [`CliError::Io`] on symlink, non-regular file, FIFO,
+/// size limit exceeded, or read failure.
+pub fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    check_no_symlinks_on_ancestors(path)?;
+    let sym_meta = std::fs::symlink_metadata(path).map_err(|err| {
+        CliError::Io(format!(
+            "failed reading {label} {}: {}",
+            path.display(),
+            err.kind()
+        ))
+    })?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} must be a regular non-symlink file: {}",
+            path.display()
+        )));
+    }
+    let declared_len = usize::try_from(sym_meta.len())
+        .map_err(|_| CliError::InvalidArgs(format!("{label} exceeds {max_bytes} byte limit")))?;
+    if declared_len > max_bytes {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} exceeds {max_bytes} byte limit"
+        )));
+    }
+
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path).map_err(|err| {
+            CliError::Io(format!(
+                "failed opening {label} {}: {}",
+                path.display(),
+                err.kind()
+            ))
+        })?
+    };
+
+    let fd_meta = file.metadata().map_err(|err| {
+        CliError::Io(format!(
+            "failed inspecting {label} {}: {}",
+            path.display(),
+            err.kind()
+        ))
+    })?;
+    if !fd_meta.is_file() {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} must be a regular file: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if sym_meta.dev() != fd_meta.dev() || sym_meta.ino() != fd_meta.ino() {
+            return Err(CliError::InvalidArgs(format!(
+                "{label} changed concurrently during open: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut buf = Zeroizing::new(Vec::with_capacity(declared_len));
+    let cap_plus_one = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    file.take(cap_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            CliError::Io(format!(
+                "failed reading {label} {}: {}",
+                path.display(),
+                err.kind()
+            ))
+        })?;
+    if buf.len() > max_bytes {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} exceeds {max_bytes} byte limit"
+        )));
+    }
+    Ok(buf)
+}

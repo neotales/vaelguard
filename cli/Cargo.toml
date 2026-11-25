@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
-description = "Command-line interface for vaelsguard remote servers and local single-user vaults."
+description = "Command-line interface for vaelsguard remote servers and local single-user SQLite vaults."
 
 [[bin]]
 name = "vaelsguard"
@@ -21,15 +21,15 @@ pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
 rpassword = "7.5.5"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.11"
-time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
-uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vaelsguard-client = { path = "../crates/client" }
 vaelsguard-core = { path = "../crates/core" }
 vaelsguard-seal = { path = "../crates/seal" }
 vaelsguard-store-sqlite = { path = "../crates/store-sqlite" }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 axum = "0.8.9"

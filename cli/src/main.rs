@@ -4,14 +4,12 @@
 
 mod cli;
 mod commands;
-mod error;
 mod factors;
-mod key_import;
 mod output;
 
 use std::process::ExitCode;
 
-use crate::error::CliError;
+use vaelsguard::error::CliError;
 
 #[tokio::main]
 async fn main() -> ExitCode {
