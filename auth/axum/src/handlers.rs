@@ -755,9 +755,24 @@ pub async fn sessions<S: AuthStore + 'static>(
     request: Request,
 ) -> Response {
     let check = session_check(&state, &request);
-    let mut response = match presented(&state, check).await {
-        Ok(session) => match state.auth().list_sessions(&session, now()).await {
-            Ok(sessions) => (StatusCode::OK, Json(session_list_json(&sessions))).into_response(),
+    let mut response = match check_active_member_readonly(&state, &check).await {
+        Ok((token, mut session)) => match state.auth().list_sessions(&session, now()).await {
+            Ok(sessions) => {
+                if let Err(response) = extend_checked_session(
+                    &state,
+                    &token,
+                    &mut session,
+                    check.refresh,
+                    check.ip.as_deref(),
+                    check.user_agent.as_deref(),
+                )
+                .await
+                {
+                    response
+                } else {
+                    (StatusCode::OK, Json(session_list_json(&sessions))).into_response()
+                }
+            }
             Err(error) => auth_error(error),
         },
         Err(response) => response,
@@ -780,8 +795,8 @@ pub async fn revoke_session<S: AuthStore + 'static>(
         return response;
     }
     let check = session_check(&state, &request);
-    let session = match presented(&state, check).await {
-        Ok(session) => session,
+    let (token, mut session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let id = match parse_id(&id) {
@@ -791,12 +806,25 @@ pub async fn revoke_session<S: AuthStore + 'static>(
     let call = call_for(&state, &request);
     match call.revoke_session(&session, id, now()).await {
         Ok(()) => {
-            let mut response = StatusCode::NO_CONTENT.into_response();
             if id == session.id {
+                let mut response = StatusCode::NO_CONTENT.into_response();
                 append_cookie(&mut response, &cleared_session_cookie(&state));
                 rotate_csrf_cookie(&state, &mut response);
+                return response;
             }
-            response
+            if let Err(response) = extend_checked_session(
+                &state,
+                &token,
+                &mut session,
+                check.refresh,
+                check.ip.as_deref(),
+                check.user_agent.as_deref(),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
         }
         Err(error) => auth_error(error),
     }
@@ -812,13 +840,27 @@ pub async fn revoke_others<S: AuthStore + 'static>(
         return response;
     }
     let check = session_check(&state, &request);
-    let session = match presented(&state, check).await {
-        Ok(session) => session,
+    let (token, mut session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
     match call.revoke_other_sessions(&session, now()).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if let Err(response) = extend_checked_session(
+                &state,
+                &token,
+                &mut session,
+                check.refresh,
+                check.ip.as_deref(),
+                check.user_agent.as_deref(),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => auth_error(error),
     }
 }
@@ -834,8 +876,8 @@ pub async fn revoke_all<S: AuthStore + 'static>(
         return response;
     }
     let check = session_check(&state, &request);
-    let session = match presented(&state, check).await {
-        Ok(session) => session,
+    let (_, session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
@@ -1003,8 +1045,8 @@ pub async fn change_password<S: AuthStore + 'static>(
         return response;
     }
     let check = session_check(&state, &request);
-    let session = match presented(&state, check).await {
-        Ok(session) => session,
+    let (token, mut session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
@@ -1035,7 +1077,21 @@ pub async fn change_password<S: AuthStore + 'static>(
         .change_password(&session, &credential.password_hash, &hash, now())
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if let Err(response) = extend_checked_session(
+                &state,
+                &token,
+                &mut session,
+                check.refresh,
+                check.ip.as_deref(),
+                check.user_agent.as_deref(),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => auth_error(error),
     }
 }
@@ -1053,8 +1109,8 @@ pub async fn change_email<S: AuthStore + 'static>(
         return response;
     }
     let check = session_check(&state, &request);
-    let session = match presented(&state, check).await {
-        Ok(session) => session,
+    let (token, mut session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
@@ -1063,7 +1119,21 @@ pub async fn change_email<S: AuthStore + 'static>(
         Err(response) => return response,
     };
     match call.change_email(&session, &body.email, now()).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if let Err(response) = extend_checked_session(
+                &state,
+                &token,
+                &mut session,
+                check.refresh,
+                check.ip.as_deref(),
+                check.user_agent.as_deref(),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => auth_error(error),
     }
 }
@@ -1081,8 +1151,8 @@ pub async fn delete_user<S: AuthStore + 'static>(
         return response;
     }
     let check = session_check(&state, &request);
-    let session = match presented(&state, check).await {
-        Ok(session) => session,
+    let (_, session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let call = call_for(&state, &request);
@@ -1148,10 +1218,7 @@ async fn check_active_member_readonly<S: AuthStore + 'static>(
     }
 }
 
-#[cfg(all(
-    feature = "session",
-    any(feature = "mfa", feature = "passkey", feature = "apikeys")
-))]
+#[cfg(all(feature = "session", any(feature = "mfa", feature = "passkey")))]
 async fn require_active_member_session<S: AuthStore + 'static>(
     state: &AuthState<S>,
     check: SessionCheck,
@@ -1588,8 +1655,8 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
     }
     let check = session_check(&state, &request);
     let keys = api_keys_for(&state, &request);
-    let session = match require_active_member_session(&state, check).await {
-        Ok(session) => session,
+    let (token, mut session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
         Err(response) => return response,
     };
     let id = match parse_id(&id) {
@@ -1603,7 +1670,21 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
         );
     };
     match keys.revoke(&session, id, now()).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            if let Err(response) = extend_checked_session(
+                &state,
+                &token,
+                &mut session,
+                check.refresh,
+                check.ip.as_deref(),
+                check.user_agent.as_deref(),
+            )
+            .await
+            {
+                return response;
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => auth_error(error),
     }
 }

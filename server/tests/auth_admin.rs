@@ -1543,3 +1543,97 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     ));
     assert_eq!(bootstrap_rows(&database3).await, Vec::<Id>::new());
 }
+
+#[tokio::test]
+async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let database = directory.path().join("nav.sqlite");
+    let admin_password = random_password();
+    let router = app_with(
+        Settings::new(&database)
+            .with_key(random_key())
+            .with_admin("admin@example.test", &admin_password),
+    )
+    .await
+    .expect("app");
+
+    let peer: SocketAddr = "198.51.100.24:54321".parse().expect("addr");
+    let send = |req: Request<Body>| {
+        let mut req = req;
+        req.extensions_mut().insert(ConnectInfo(peer));
+        router.clone().oneshot(req)
+    };
+
+    let csrf_res = send(
+        Request::get("/session")
+            .header(header::HOST, "127.0.0.1:8787")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await
+    .expect("res");
+    let mut jar = Client::new(router.clone());
+    jar.remember(&csrf_res);
+
+    let sign_in_res = send(
+        Request::post("/sign-in")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::ORIGIN, "http://127.0.0.1:8787")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, jar.cookie_header().unwrap())
+            .header("x-csrf-token", jar.csrf.clone().unwrap())
+            .body(Body::from(format!(
+                r#"{{"email":"admin@example.test","password":"{admin_password}"}}"#
+            )))
+            .expect("req"),
+    )
+    .await
+    .expect("res");
+    assert_eq!(sign_in_res.status(), StatusCode::OK);
+    jar.remember(&sign_in_res);
+
+    // Push the admin session inside the sliding renewal window.
+    let store = neotales_x_auth_store_sqlite::open(&database)
+        .await
+        .expect("store");
+    store
+        .provider()
+        .execute_async(
+            "UPDATE auth_session SET expires_at = strftime('%Y-%m-%dT%H:%M:%S.000000000Z', 'now', '+1 hour')",
+            QueryOptions::new(),
+        )
+        .await
+        .expect("update expiry");
+
+    let users_res = send(
+        Request::get("/users")
+            .header(header::HOST, "127.0.0.1:8787")
+            .header(header::COOKIE, jar.cookie_header().unwrap())
+            .header(header::USER_AGENT, "navault-admin-list/2.0")
+            .body(Body::empty())
+            .expect("req"),
+    )
+    .await
+    .expect("res");
+    assert_eq!(users_res.status(), StatusCode::OK);
+
+    let row = store
+        .provider()
+        .fetch_one_async(
+            "SELECT ip,user_agent FROM auth_audit WHERE action='auth.session.extended'",
+            QueryOptions::new(),
+        )
+        .await
+        .expect("extended audit row");
+    assert_eq!(
+        row.read::<Option<String>>("ip").unwrap().as_deref(),
+        Some("198.51.100.24")
+    );
+    assert_eq!(
+        row.read::<Option<String>>("user_agent").unwrap().as_deref(),
+        Some("navault-admin-list/2.0")
+    );
+}

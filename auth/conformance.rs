@@ -2748,11 +2748,24 @@ async fn suspended_membership_denial<S: AuthStore>(store: &S, now: Timestamp) {
     let no_member_session = sign_in(&auth, tenant, &no_member.email, PASSWORD, now)
         .await
         .expect("no-member sign in");
+    let initial = auth
+        .resolve_session_readonly(no_member_session.token().expose(), now)
+        .await
+        .expect("initial session");
+    let near_expiry = initial.expires_at - Duration::minutes(5);
     assert_eq!(
-        auth.resolve_active_member_session(no_member_session.token().expose(), now)
+        auth.resolve_active_member_session(no_member_session.token().expose(), near_expiry)
             .await,
         Err(AuthError::Unauthorized),
         "resolve_active_member_session requires an active membership row"
+    );
+    let unextended = auth
+        .resolve_session_readonly(no_member_session.token().expose(), near_expiry)
+        .await
+        .expect("session remains unextended");
+    assert_eq!(
+        unextended.expires_at, initial.expires_at,
+        "denied resolve_active_member_session must not extend sliding expiry"
     );
 
     let membership = auth

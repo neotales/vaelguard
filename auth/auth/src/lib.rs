@@ -88,6 +88,7 @@ const ACTION_SESSION_REVOKED: &str = "auth.session.revoked";
 const ACTION_SESSION_EXTENDED: &str = "auth.session.extended";
 const ACTION_PROOF_ISSUED: &str = "auth.proof.issued";
 const ACTION_EMAIL_VERIFIED: &str = "auth.email.verified";
+const ACTION_OTP_VERIFIED: &str = "auth.otp.verified";
 #[cfg(feature = "password")]
 const ACTION_PASSWORD_RESET: &str = "auth.password.reset";
 #[cfg(all(feature = "password", feature = "session"))]
@@ -1324,21 +1325,26 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     }
 
     /// Resolve a session token and verify that its owner holds an active membership in the
-    /// session's tenant.
+    /// session's tenant. Sliding expiry renewal runs only after active membership passes.
     ///
     /// # Errors
     /// Returns [`AuthError::Unauthorized`] if the session is invalid/expired/revoked or if
     /// the user does not have an [`MembershipStatus::Active`] membership in the session's
     /// tenant, or [`AuthError::Store`] / [`AuthError::Unsupported`] on storage failure.
+    /// An extension may have committed despite [`AuthError::Store`]; reconcile the
+    /// persisted session before retrying.
     #[cfg(feature = "session")]
     pub async fn resolve_active_member_session(
         &self,
         token: &str,
         now: Timestamp,
     ) -> Result<(Session, Membership), AuthError> {
-        let session = self.resolve_session(token, now).await?;
+        let mut session = self.resolve_session_readonly(token, now).await?;
         let membership = self
             .require_active_membership(session.tenant_id, session.user_id)
+            .await?;
+        let _ = self
+            .extend_session_if_sliding_with(None, token, &mut session, now)
             .await?;
         Ok((session, membership))
     }
@@ -1884,20 +1890,41 @@ impl<'a, S: AuthStore> Auth<'a, S> {
     }
 
     /// Spend an email OTP once, returning its authenticated user identifier.
-    /// Does not issue a browser session. No audit action is defined for this
-    /// workflow in this version, so it writes no event. To spend the same proof and
-    /// issue a session, enable `email-signin` and call
-    /// `Auth::sign_in_with_email_proof`; this method never does.
+    /// Does not issue a browser session. To spend the same proof and issue a session,
+    /// enable `email-signin` and call `Auth::sign_in_with_email_proof`; this method never does.
+    ///
+    /// When audit is on, a successful verification writes `auth.otp.verified` (`ok`) in
+    /// the same transaction as consuming the proof, and a refused token writes `denied`.
     ///
     /// # Errors
     /// Returns `Unauthorized` for invalid/expired/consumed proofs, or `Store`.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     pub async fn verify_otp(&self, token: &str, now: Timestamp) -> Result<Id, AuthError> {
+        self.verify_otp_with(None, token, now).await
+    }
+
+    async fn verify_otp_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
         let token_digest = versioned(self.proof_digest(Purpose::EmailOtp, token).0);
-        self.store
-            .consume_one_time(Purpose::EmailOtp, &token_digest, None, None, now)
+        let audit = self.audit_event(meta, None, None, ACTION_OTP_VERIFIED, None, "ok");
+        match self
+            .store
+            .consume_one_time(Purpose::EmailOtp, &token_digest, None, audit, now)
             .await
+        {
+            Ok(user) => Ok(user),
+            Err(AuthError::Unauthorized) => {
+                self.record(meta, None, None, ACTION_OTP_VERIFIED, None, "denied", now)
+                    .await?;
+                Err(AuthError::Unauthorized)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Spend an email sign-in proof once and issue its session (or MFA challenge when MFA is
@@ -3351,6 +3378,18 @@ impl<S: AuthStore> Call<'_, S> {
     pub async fn verify_email(&self, token: &str, now: Timestamp) -> Result<Id, AuthError> {
         self.auth
             .verify_email_with(Some(self.meta()), token, now)
+            .await
+    }
+
+    /// [`Auth::verify_otp`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::verify_otp`].
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn verify_otp(&self, token: &str, now: Timestamp) -> Result<Id, AuthError> {
+        self.auth
+            .verify_otp_with(Some(self.meta()), token, now)
             .await
     }
 

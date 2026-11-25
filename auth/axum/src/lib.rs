@@ -2195,8 +2195,7 @@ pub fn cookie<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
                 continue;
             }
             let (key, value) = pair.split_once('=')?;
-            if key.trim() == name {
-                let value = value.trim();
+            if key.trim_start() == name {
                 if !value.bytes().all(is_cookie_octet) || found.is_some() {
                     return None;
                 }
@@ -2470,12 +2469,24 @@ mod tests {
     }
 
     #[test]
-    fn cookie_trims_key_and_value_separately() {
-        let req = axum::extract::Request::builder()
-            .header(axum::http::header::COOKIE, "neotales.session= a")
-            .body(axum::body::Body::empty())
-            .expect("request");
-        assert_eq!(super::cookie(&req, "neotales.session"), Some("a"));
+    fn cookie_allows_separator_whitespace_before_name_and_rejects_value_whitespace() {
+        let with_separator = request(Some("other=1;  neotales.session=abc"));
+        assert_eq!(
+            super::cookie(&with_separator, "neotales.session"),
+            Some("abc")
+        );
+        for bad in [
+            "neotales.session= a",
+            "neotales.session=a ",
+            "neotales.session= a ",
+            "neotales.session =a",
+        ] {
+            assert_eq!(
+                super::cookie(&request(Some(bad)), "neotales.session"),
+                None,
+                "{bad}"
+            );
+        }
     }
 
     #[test]

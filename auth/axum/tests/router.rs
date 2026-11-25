@@ -923,6 +923,9 @@ async fn sessions_list_the_callers_live_sessions_without_a_token() {
     let second = sign_in(&app, "list@example.test", &csrf).await;
     register(&app, "elsewhere@example.test", &csrf).await;
     let other = sign_in(&app, "elsewhere@example.test", &csrf).await;
+    let list_uid = session_user(&app, &first).await;
+    let other_uid = session_user(&app, &other).await;
+    activate_memberships(&database, tenant, &[&list_uid, &other_uid]).await;
 
     let (status, _, _) = send(&app, get("/sessions", None)).await;
     assert_eq!(
@@ -990,18 +993,17 @@ async fn revoke_one_moves_only_the_named_session_of_the_caller() {
     let second = sign_in(&app, "revoke@example.test", &csrf).await;
     register(&app, "stranger@example.test", &csrf).await;
     let stranger = sign_in(&app, "stranger@example.test", &csrf).await;
+    activate_session_members(&app, &database, tenant, &[&first, &stranger]).await;
 
     let listed = session_list(&app, "/sessions", &first).await;
-    let current = listed
-        .iter()
-        .find(|entry| is_current(entry))
-        .map(listed_id)
-        .expect("the current session");
-    let retired = listed
-        .iter()
-        .find(|entry| !is_current(entry))
-        .map(listed_id)
-        .expect("the other session");
+    let pick = |current: bool| {
+        listed
+            .iter()
+            .find(|entry| is_current(entry) == current)
+            .map(listed_id)
+            .expect("session entry")
+    };
+    let (current, retired) = (pick(true), pick(false));
 
     // The CSRF check guards the revoke.
     let (status, _, _) = send(
@@ -1101,6 +1103,8 @@ async fn revoke_current_session_rotates_csrf_cookie() {
     let csrf = csrf(&app).await;
     register(&app, "rotate-revoke@example.test", &csrf).await;
     let session = sign_in(&app, "rotate-revoke@example.test", &csrf).await;
+    let uid = session_user(&app, &session).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
     let current = session_list(&app, "/sessions", &session)
         .await
         .iter()
@@ -1139,6 +1143,9 @@ async fn revoke_others_keeps_the_presented_cookie() {
     let second = sign_in(&app, "others@example.test", &csrf).await;
     register(&app, "untouched@example.test", &csrf).await;
     let untouched = sign_in(&app, "untouched@example.test", &csrf).await;
+    let others_uid = session_user(&app, &first).await;
+    let untouched_uid = session_user(&app, &untouched).await;
+    activate_memberships(&database, tenant, &[&others_uid, &untouched_uid]).await;
 
     let (status, headers, _) =
         send(&app, delete("/sessions", Some(&first), Some(&csrf), None)).await;
@@ -1192,6 +1199,9 @@ async fn revoke_all_clears_the_cookie_and_every_session() {
     let second = sign_in(&app, "all@example.test", &csrf).await;
     register(&app, "unrelated@example.test", &csrf).await;
     let unrelated = sign_in(&app, "unrelated@example.test", &csrf).await;
+    let all_uid = session_user(&app, &first).await;
+    let unrelated_uid = session_user(&app, &unrelated).await;
+    activate_memberships(&database, tenant, &[&all_uid, &unrelated_uid]).await;
 
     let (status, headers, _) = send(
         &app,
@@ -1236,6 +1246,8 @@ async fn a_revoke_is_audited_without_the_token() {
     register(&app, "audited-revoke@example.test", &csrf).await;
     let first = sign_in(&app, "audited-revoke@example.test", &csrf).await;
     let second = sign_in(&app, "audited-revoke@example.test", &csrf).await;
+    let uid = session_user(&app, &first).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
 
     let (status, _, _) = send(
         &app,
@@ -1323,6 +1335,7 @@ async fn session_paths_move_and_the_defaults_stop_answering() {
     register(&app, "moved@example.test", &csrf).await;
     let first = sign_in(&app, "moved@example.test", &csrf).await;
     let second = sign_in(&app, "moved@example.test", &csrf).await;
+    activate_session_members(&app, &database, tenant, &[&first]).await;
 
     let (status, _, _) = send(
         &app,
@@ -1417,7 +1430,8 @@ async fn session_paths_move_and_the_defaults_stop_answering() {
 async fn session_routes_work_with_password_compiled_out() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
-    email_user(&database, tenant).await;
+    let user_id = email_user(&database, tenant).await;
+    activate_memberships(&database, tenant, &[&user_id.to_string()]).await;
     let (issued, sink) = proof_recorder();
     let app = router(&database, tenant, false)
         .on_proof(sink)
@@ -2151,7 +2165,7 @@ async fn verified_key_id(app: &Router, key: &str) -> String {
         .to_owned()
 }
 
-#[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
+#[cfg(feature = "session")]
 async fn session_user(app: &Router, session: &str) -> String {
     let cookie = format!("neotales.session={session}");
     let (status, _, bytes) = send(app, get("/session", Some(&cookie))).await;
@@ -2163,7 +2177,7 @@ async fn session_user(app: &Router, session: &str) -> String {
         .to_owned()
 }
 
-#[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
+#[cfg(feature = "session")]
 async fn activate_memberships(database: &Database, tenant: Id, user_ids: &[&str]) {
     let auth = neotales_x_auth::Auth::new(
         &*database.store,
@@ -2180,6 +2194,21 @@ async fn activate_memberships(database: &Database, tenant: Id, user_ids: &[&str]
         .await
         .expect("membership");
     }
+}
+
+#[cfg(feature = "session")]
+async fn activate_session_members(
+    app: &Router,
+    database: &Database,
+    tenant: Id,
+    sessions: &[&str],
+) {
+    let mut ids = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        ids.push(session_user(app, session).await);
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    activate_memberships(database, tenant, &refs).await;
 }
 
 #[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
@@ -2424,6 +2453,8 @@ async fn change_password_keeps_the_cookie_and_revokes_the_other_sessions() {
     register(&app, "change-password@example.test", &csrf).await;
     let first = sign_in(&app, "change-password@example.test", &csrf).await;
     let second = sign_in(&app, "change-password@example.test", &csrf).await;
+    let uid = session_user(&app, &first).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
 
     let (status, headers, _) = send(
         &app,
@@ -2499,6 +2530,8 @@ async fn a_wrong_current_password_leaves_the_stored_hash() {
     let csrf = csrf(&app).await;
     register(&app, "wrong-current@example.test", &csrf).await;
     let session = sign_in(&app, "wrong-current@example.test", &csrf).await;
+    let uid = session_user(&app, &session).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
 
     let stored: String = sqlx::query_scalar(
         "SELECT p.password_hash FROM auth_password p JOIN auth_user u ON u.id = p.user_id WHERE u.email = ?",
@@ -2546,6 +2579,8 @@ async fn change_email_moves_the_address_and_clears_verification() {
     register(&app, "before@example.test", &csrf).await;
     register(&app, "taken@example.test", &csrf).await;
     let session = sign_in(&app, "before@example.test", &csrf).await;
+    let uid = session_user(&app, &session).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
 
     let (status, _, _) = send(
         &app,
@@ -2617,6 +2652,8 @@ async fn delete_marks_the_account_revokes_every_session_and_clears_the_cookie() 
     register(&app, "delete-me@example.test", &csrf).await;
     let first = sign_in(&app, "delete-me@example.test", &csrf).await;
     let second = sign_in(&app, "delete-me@example.test", &csrf).await;
+    let uid = session_user(&app, &first).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
 
     let (status, headers, _) = send(&app, delete("/user", Some(&first), Some(&csrf), None)).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -2770,6 +2807,8 @@ async fn account_change_paths_move_and_the_defaults_stop_answering() {
     let csrf = csrf(&app).await;
     register(&app, "moved-change@example.test", &csrf).await;
     let session = sign_in(&app, "moved-change@example.test", &csrf).await;
+    let uid = session_user(&app, &session).await;
+    activate_memberships(&database, tenant, &[&uid]).await;
 
     let (status, _, _) = send(
         &app,
@@ -2842,7 +2881,8 @@ async fn account_change_paths_move_and_the_defaults_stop_answering() {
 async fn the_account_changes_work_with_password_compiled_out() {
     let database = database().await;
     let tenant = tenant(&database.store).await;
-    email_user(&database, tenant).await;
+    let user_id = email_user(&database, tenant).await;
+    activate_memberships(&database, tenant, &[&user_id.to_string()]).await;
     let (issued, sink) = proof_recorder();
     let app = router(&database, tenant, false)
         .on_proof(sink)
@@ -3307,4 +3347,84 @@ async fn denied_403_requests_never_extend_sliding_session_expiry() {
         .await
         .expect("expiry");
     assert_eq!(stored_after_key, near_expiry);
+}
+
+#[cfg(all(feature = "password", feature = "session", feature = "apikeys"))]
+#[tokio::test]
+async fn self_account_session_and_api_key_routes_check_membership_and_outcome_before_renewal() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false)
+        .api_keys(None)
+        .expect("api keys")
+        .into_router();
+    let csrf = csrf(&app).await;
+    register(&app, "no-member-self@example.test", &csrf).await;
+    let non_member = sign_in(&app, "no-member-self@example.test", &csrf).await;
+    let non_member_uid = session_user(&app, &non_member).await;
+
+    let near_expiry = (Timestamp::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("rfc3339");
+    sqlx::query("UPDATE auth_session SET expires_at = ?")
+        .bind(&near_expiry)
+        .execute(&database.pool)
+        .await
+        .expect("update expiry");
+
+    let bogus_id = Id::now_v7();
+    for request in [
+        get("/sessions", Some(&format!("neotales.session={non_member}"))),
+        delete(
+            &format!("/sessions/{bogus_id}"),
+            Some(&non_member),
+            Some(&csrf),
+            None,
+        ),
+        delete("/sessions", Some(&non_member), Some(&csrf), None),
+        delete("/sessions/all", Some(&non_member), Some(&csrf), None),
+        post_signed(
+            "/password/change",
+            &json!({ "current_password": PASSWORD, "new_password": "another strong password" }),
+            &non_member,
+            &csrf,
+        ),
+        post_signed(
+            "/email/change",
+            &json!({ "email": "updated@example.test" }),
+            &non_member,
+            &csrf,
+        ),
+        delete("/user", Some(&non_member), Some(&csrf), None),
+    ] {
+        let (status, headers, _) = send(&app, request).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(cookie_header(&headers, "neotales.session").is_none());
+    }
+
+    let stored: String = sqlx::query_scalar("SELECT expires_at FROM auth_session")
+        .fetch_one(&database.pool)
+        .await
+        .expect("expiry");
+    assert_eq!(stored, near_expiry);
+
+    // Active member calling DELETE /api-keys/{missing} gets 404 without extending session.
+    activate_memberships(&database, tenant, &[&non_member_uid]).await;
+    let (status, headers, _) = send(
+        &app,
+        delete(
+            &format!("/api-keys/{bogus_id}"),
+            Some(&non_member),
+            Some(&csrf),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(cookie_header(&headers, "neotales.session").is_none());
+    let stored_after_404: String = sqlx::query_scalar("SELECT expires_at FROM auth_session")
+        .fetch_one(&database.pool)
+        .await
+        .expect("expiry");
+    assert_eq!(stored_after_404, near_expiry);
 }
