@@ -565,7 +565,9 @@ pub trait AuthStore: Send + Sync {
         let _ = user;
         Err(AuthError::Unsupported)
     }
-    /// Enable the exact factor that was verified, refusing concurrent replacement.
+    /// Enable the exact factor that was verified, refusing concurrent replacement, and
+    /// record the confirmation `totp_step` so the confirmation code cannot be replayed in
+    /// the same 30-second window.
     ///
     /// When `audit` is `Some`, its row commits in the same transaction.
     ///
@@ -574,10 +576,11 @@ pub trait AuthStore: Send + Sync {
         &self,
         user: Id,
         secret_crypt: &[u8],
+        totp_step: i64,
         audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (user, secret_crypt, audit, now);
+        let _ = (user, secret_crypt, totp_step, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Insert a keyed digest of a recovery code.
@@ -617,29 +620,75 @@ pub trait AuthStore: Send + Sync {
         let _ = (digest, user, tenant, expected_hash, expires, now);
         Err(AuthError::Unsupported)
     }
+    /// Atomically reserve one verification attempt on an active, unexpired MFA challenge
+    /// (`attempt_count < max_attempts`), returning its `user_id`.
+    ///
+    /// This serializes concurrent brute-force bursts before off-database cryptographic
+    /// verification runs.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn reserve_mfa_attempt(
+        &self,
+        digest: &[u8],
+        max_attempts: i32,
+        now: Timestamp,
+    ) -> Result<Id, AuthError> {
+        let _ = (digest, max_attempts, now);
+        Err(AuthError::Unsupported)
+    }
     /// Increment the failed MFA verification counter on an active challenge, consuming/locking it
     /// once `limit` attempts are reached.
+    ///
+    /// When `audit` is `Some`, its row commits in the same transaction.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn record_mfa_failure(
         &self,
         digest: &[u8],
         limit: i32,
+        audit: Option<AuditEvent>,
         now: Timestamp,
     ) -> Result<(), AuthError> {
-        let _ = (digest, limit, now);
+        let _ = (digest, limit, audit, now);
         Err(AuthError::Unsupported)
     }
     /// Consume a pending digest and atomically insert its session. Invalid/expired/locked tokens
     /// are unauthorized.
     ///
     /// Enforces `attempt_count < max_attempts` atomically in the transaction.
+    /// Exactly one of `recovery_digest` or `totp_step` must be `Some`.
     /// When `totp_step` is `Some`, atomically verifies `last_used_totp_step < totp_step` and updates it.
     /// When `audit` is `Some`, its row commits in the same transaction.
     ///
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     #[allow(clippy::too_many_arguments)]
     async fn complete_mfa_login(
+        &self,
+        digest: &[u8],
+        max_attempts: i32,
+        session: &Session,
+        recovery_digest: Option<&[u8]>,
+        totp_step: Option<i64>,
+        audit: Option<AuditEvent>,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (
+            digest,
+            max_attempts,
+            session,
+            recovery_digest,
+            totp_step,
+            audit,
+            now,
+        );
+        Err(AuthError::Unsupported)
+    }
+    /// Consume a pending digest whose attempt was already reserved via [`AuthStore::reserve_mfa_attempt`],
+    /// enforcing `1 <= attempt_count <= max_attempts` and inserting `session` atomically.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[allow(clippy::too_many_arguments)]
+    async fn complete_reserved_mfa_login(
         &self,
         digest: &[u8],
         max_attempts: i32,

@@ -58,20 +58,28 @@ async fn enrollment_confirms_only_the_current_code_and_denies_password_only_logi
             .await,
         Err(AuthError::Unauthorized)
     ));
+    // Replaying the confirmation TOTP code in the same 30s window is denied.
+    assert!(matches!(
+        auth.finish_mfa(pending.token().expose(), "287082", mfa::CURRENT_KEY_ID, &key, now)
+            .await,
+        Err(AuthError::Unauthorized)
+    ));
     let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM auth_session")
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(sessions, 0);
+    let next_window = Timestamp::from_unix_timestamp(60).unwrap();
+    let next_code = mfa::totp_code(secret, 60);
     let session = auth
-        .finish_mfa(pending.token().expose(), "287082", mfa::CURRENT_KEY_ID, &key, now)
+        .finish_mfa(pending.token().expose(), &next_code, mfa::CURRENT_KEY_ID, &key, next_window)
         .await
         .unwrap();
-    auth.resolve_session(session.token().expose(), now)
+    auth.resolve_session(session.token().expose(), next_window)
         .await
         .unwrap();
     assert!(
-        auth.finish_mfa(pending.token().expose(), "287082", mfa::CURRENT_KEY_ID, &key, now)
+        auth.finish_mfa(pending.token().expose(), &next_code, mfa::CURRENT_KEY_ID, &key, next_window)
             .await
             .is_err()
     );
@@ -356,11 +364,11 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
         Err(AuthError::Unauthorized)
     ));
 
-    // 2. TOTP step replay denial within the same 30-second window (t=35 and t=45 are both step 1).
-    let attempt_1 = auth.begin_sign_in(tenant, &user.email, t0).await.unwrap();
-    let SignInResult::Pending(pending_1) = auth
+    // 2. Enrollment confirmation consumes step 1; step 1 replay is denied, and step 2 (t=65 vs t=75) prevents replay.
+    let attempt_confirm_replay = auth.begin_sign_in(tenant, &user.email, t0).await.unwrap();
+    let SignInResult::Pending(pending_confirm_replay) = auth
         .finish_sign_in(
-            attempt_1,
+            attempt_confirm_replay,
             SignInOutcome::Verified {
                 replacement_hash: None,
             },
@@ -369,19 +377,50 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
         .await
         .unwrap()
     else {
+        panic!("expected pending_confirm_replay");
+    };
+    assert!(matches!(
+        auth.finish_mfa(
+            pending_confirm_replay.token().expose(),
+            "287082",
+            mfa::CURRENT_KEY_ID,
+            &key,
+            t0,
+        )
+        .await,
+        Err(AuthError::Unauthorized)
+    ));
+
+    let t_step2 = Timestamp::from_unix_timestamp(65).unwrap();
+    let code_step2 = mfa::totp_code(
+        b"12345678901234567890",
+        u64::try_from(t_step2.unix_timestamp()).unwrap(),
+    );
+    let attempt_1 = auth.begin_sign_in(tenant, &user.email, t_step2).await.unwrap();
+    let SignInResult::Pending(pending_1) = auth
+        .finish_sign_in(
+            attempt_1,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            t_step2,
+        )
+        .await
+        .unwrap()
+    else {
         panic!("expected pending_1");
     };
     auth.finish_mfa(
         pending_1.token().expose(),
-        "287082",
+        &code_step2,
         mfa::CURRENT_KEY_ID,
         &key,
-        t0,
+        t_step2,
     )
     .await
-    .expect("first use of TOTP step 1 succeeds");
+    .expect("first use of TOTP step 2 succeeds");
 
-    let t_same_step = Timestamp::from_unix_timestamp(45).unwrap();
+    let t_same_step = Timestamp::from_unix_timestamp(75).unwrap();
     let attempt_2 = auth
         .begin_sign_in(tenant, &user.email, t_same_step)
         .await
@@ -402,7 +441,7 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
     assert!(matches!(
         auth.finish_mfa(
             pending_2.token().expose(),
-            "287082",
+            &code_step2,
             mfa::CURRENT_KEY_ID,
             &key,
             t_same_step
@@ -411,8 +450,8 @@ async fn mfa_challenge_locks_out_after_max_attempts_and_prevents_totp_replay() {
         Err(AuthError::Unauthorized)
     ));
 
-    // Next 30s window (t=65 -> step 2) succeeds.
-    let t_next_step = Timestamp::from_unix_timestamp(65).unwrap();
+    // Next 30s window (t=95 -> step 3) succeeds.
+    let t_next_step = Timestamp::from_unix_timestamp(95).unwrap();
     let next_code = mfa::totp_code(
         b"12345678901234567890",
         u64::try_from(t_next_step.unix_timestamp()).unwrap(),
@@ -594,17 +633,19 @@ async fn social_sign_in_enforces_mfa_challenge() {
         .unwrap();
     assert_eq!(sessions, 1, "only initial pre-MFA session exists");
 
+    let next_window = Timestamp::from_unix_timestamp(60).unwrap();
+    let next_code = mfa::totp_code(b"12345678901234567890", 60);
     let second = auth
         .finish_mfa(
             pending.token().expose(),
-            "287082",
+            &next_code,
             mfa::CURRENT_KEY_ID,
             &key,
-            now,
+            next_window,
         )
         .await
         .unwrap();
-    auth.resolve_session(second.token().expose(), now)
+    auth.resolve_session(second.token().expose(), next_window)
         .await
         .unwrap();
 }
@@ -675,14 +716,6 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
         )
         .await
         .unwrap();
-    store
-        .record_mfa_failure(&challenge_digest, 2, now)
-        .await
-        .unwrap();
-    store
-        .record_mfa_failure(&challenge_digest, 2, now)
-        .await
-        .unwrap();
     let session = neotales_x_auth_core::Session {
         id: Id::now_v7(),
         user_id: user.id,
@@ -690,11 +723,170 @@ async fn complete_mfa_login_enforces_max_attempts_inside_transaction_and_call_au
         token_digest: vec![1_u8; 33],
         expires_at: now + time::Duration::hours(1),
     };
+
+    // Factor exclusivity: neither factor or both factors in consume_mfa_login_tx must return Invalid.
+    assert_eq!(
+        store
+            .complete_mfa_login(&challenge_digest, 2, &session, None, None, None, now)
+            .await
+            .unwrap_err(),
+        AuthError::Invalid
+    );
+    assert_eq!(
+        store
+            .complete_mfa_login(
+                &challenge_digest,
+                2,
+                &session,
+                Some(&[1_u8; 33]),
+                Some(2),
+                None,
+                now
+            )
+            .await
+            .unwrap_err(),
+        AuthError::Invalid
+    );
+
+    let denied_audit = neotales_x_auth_core::AuditEvent {
+        id: Id::now_v7(),
+        tenant_id: Some(tenant),
+        actor_id: Some(user.id),
+        action: "auth.mfa.denied".to_owned(),
+        subject_kind: Some("user".to_owned()),
+        subject_id: Some(user.id),
+        outcome: "denied".to_owned(),
+        fields: vec![("ip".to_owned(), "127.0.0.1".to_owned())],
+    };
+    store
+        .record_mfa_failure(&challenge_digest, 2, Some(denied_audit), now)
+        .await
+        .unwrap();
+    store
+        .record_mfa_failure(&challenge_digest, 2, None, now)
+        .await
+        .unwrap();
+    let denied_rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth_audit WHERE action='auth.mfa.denied' AND tenant_id=? AND actor_id=?",
+    )
+    .bind(tenant.as_bytes().as_slice())
+    .bind(user.id.as_bytes().as_slice())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(denied_rows, 1);
+
     let err = store
-        .complete_mfa_login(&challenge_digest, 2, &session, None, None, None, now)
+        .complete_mfa_login(&challenge_digest, 2, &session, None, Some(2), None, now)
         .await
         .unwrap_err();
     assert_eq!(err, AuthError::Unauthorized);
+}
+
+#[tokio::test]
+async fn concurrent_mfa_burst_cannot_exceed_max_attempts_or_bypass_lockout() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let path = file.path().to_str().unwrap();
+    let store = std::sync::Arc::new(open(path).await.unwrap());
+    let pool = sqlx::SqlitePool::connect(path).await.unwrap();
+    let now = Timestamp::from_unix_timestamp(59).unwrap();
+    let tenant = Id::now_v7();
+    store.create_tenant(tenant, "mfa-burst", now).await.unwrap();
+    let policy = Policy {
+        failure_limit: 3,
+        ..Policy::default()
+    };
+    let auth = Auth::new(store.as_ref(), [1; 32], policy);
+    let hash = hash_password(b"a sufficient password").unwrap();
+    let user = auth
+        .sign_up(tenant, "burst-mfa@example.test", &hash, now)
+        .await
+        .unwrap();
+    let key = [2; 32];
+    let ciphertext =
+        mfa::encrypt_secret(&key, b"12345678901234567890", user.id.as_bytes()).unwrap();
+    store
+        .save_mfa(user.id, &ciphertext, mfa::CURRENT_KEY_ID, None, now)
+        .await
+        .unwrap();
+    auth.confirm_totp(user.id, mfa::CURRENT_KEY_ID, &key, "287082", now)
+        .await
+        .unwrap();
+
+    let attempt = auth.begin_sign_in(tenant, &user.email, now).await.unwrap();
+    let SignInResult::Pending(pending) = auth
+        .finish_sign_in(
+            attempt,
+            SignInOutcome::Verified {
+                replacement_hash: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected pending");
+    };
+    let pending_token = pending.token().expose().to_owned();
+
+    // Launch 10 concurrent invalid-code attempts against failure_limit = 3.
+    let mut handles = Vec::new();
+    for _ in 0..10 {
+        let store = std::sync::Arc::clone(&store);
+        let token = pending_token.clone();
+        handles.push(tokio::spawn(async move {
+            let auth = Auth::new(store.as_ref(), [1; 32], policy);
+            auth.finish_mfa(&token, "000000", mfa::CURRENT_KEY_ID, &key, now)
+                .await
+        }));
+    }
+    for handle in handles {
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, AuthError::Unauthorized | AuthError::Store),
+            "unexpected outcome: {err:?}"
+        );
+    }
+
+    let attempts: i64 = sqlx::query_scalar("SELECT attempt_count FROM auth_mfa_challenge")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        (1..=3).contains(&attempts),
+        "attempt reservation must cap attempts at failure_limit=3, got {attempts}"
+    );
+
+    // Exhaust any remaining attempts sequentially if some concurrent tasks saw SQLITE_BUSY (Store).
+    for _ in attempts..3 {
+        assert_eq!(
+            auth.finish_mfa(&pending_token, "000000", mfa::CURRENT_KEY_ID, &key, now)
+                .await
+                .unwrap_err(),
+            AuthError::Unauthorized
+        );
+    }
+    let final_attempts: i64 = sqlx::query_scalar("SELECT attempt_count FROM auth_mfa_challenge")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(final_attempts, 3);
+
+    // Even with a valid TOTP code in the next 30s window, the exhausted challenge stays locked.
+    let next_window = Timestamp::from_unix_timestamp(60).unwrap();
+    let next_code = mfa::totp_code(b"12345678901234567890", 60);
+    assert_eq!(
+        auth.finish_mfa(
+            &pending_token,
+            &next_code,
+            mfa::CURRENT_KEY_ID,
+            &key,
+            next_window,
+        )
+        .await
+        .unwrap_err(),
+        AuthError::Unauthorized
+    );
 }
 
 #[tokio::test]

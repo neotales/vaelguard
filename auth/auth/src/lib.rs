@@ -571,15 +571,17 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         {
             return Err(AuthError::Unauthorized);
         }
+        let unix = now.unix_timestamp().cast_unsigned();
         let secret = mfa::decrypt_secret_for_key_id(
             &factor.key_id,
             key,
             &factor.secret_crypt,
             user.as_bytes(),
         )?;
-        if !mfa::verify_totp(&secret, code, now.unix_timestamp().cast_unsigned()) {
+        if !mfa::verify_totp(&secret, code, unix) {
             return Err(AuthError::Unauthorized);
         }
+        let step = i64::try_from(unix / 30).map_err(|_| AuthError::Unauthorized)?;
         let audit = self.audit_event(
             meta,
             None,
@@ -589,7 +591,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             "ok",
         );
         self.store
-            .enable_mfa(user, &factor.secret_crypt, audit, now)
+            .enable_mfa(user, &factor.secret_crypt, step, audit, now)
             .await
     }
 
@@ -1084,7 +1086,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         let digest = versioned(keyed(&self.key, "mfa-pending", pending_token));
         let user = match self
             .store
-            .mfa_pending_user(&digest, self.policy.failure_limit, now)
+            .reserve_mfa_attempt(&digest, self.policy.failure_limit, now)
             .await
         {
             Ok(user) => user,
@@ -1098,9 +1100,6 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         let factor = self.store.load_mfa(user).await?;
         let tenant = self.store.user_tenant(user).await.map_err(hide_missing)?;
         if factor.enabled_at.is_none() || !mfa_key_id_matches(key_id, &factor.key_id) {
-            self.store
-                .record_mfa_failure(&digest, self.policy.failure_limit, now)
-                .await?;
             self.record(
                 meta,
                 Some(tenant),
@@ -1148,7 +1147,7 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         );
         match self
             .store
-            .complete_mfa_login(
+            .complete_reserved_mfa_login(
                 &digest,
                 self.policy.failure_limit,
                 &session,
@@ -1164,9 +1163,6 @@ impl<'a, S: AuthStore> Auth<'a, S> {
                 digest_hex,
             }),
             Err(AuthError::Unauthorized) => {
-                self.store
-                    .record_mfa_failure(&digest, self.policy.failure_limit, now)
-                    .await?;
                 self.record(
                     meta,
                     Some(tenant),
