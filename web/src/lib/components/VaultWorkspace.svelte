@@ -1,0 +1,395 @@
+<script lang="ts">
+	/**
+	 * Vaults & Entries workspace: responsive sidebar + kind filter tabs +
+	 * search + create/new-version form + item list + item detail panel.
+	 */
+	import { Badge } from '$lib/components/ui/badge/index.js';
+	import { Button } from '$lib/components/ui/button/index.js';
+	import * as Card from '$lib/components/ui/card/index.js';
+	import * as Empty from '$lib/components/ui/empty/index.js';
+	import { Input } from '$lib/components/ui/input/index.js';
+	import {
+		describeVaultError,
+		isSealedError,
+		isUnauthorizedError,
+		listAllItems,
+		listTypedItems,
+		type ItemDetailDto,
+		type ItemSummaryDto,
+		type VaultDto,
+		type VaultItemKind
+	} from '$lib/vault-api';
+	import ItemDetailPanel from './ItemDetailPanel.svelte';
+	import ItemForm from './ItemForm.svelte';
+	import VaultSidebar from './VaultSidebar.svelte';
+
+	type KindFilter = 'all' | VaultItemKind;
+
+	type Props = {
+		vaults: VaultDto[];
+		selectedVaultId: string | null;
+		loadingVaults: boolean;
+		sealed: boolean;
+		isAdmin: boolean;
+		onselectvault: (vaultId: string | null) => void;
+		onvaultschanged: () => void;
+		onannounce: (message: string) => void;
+		onsealed: () => void;
+		onunauthorized: () => void;
+	};
+
+	let {
+		vaults,
+		selectedVaultId,
+		loadingVaults,
+		sealed,
+		isAdmin,
+		onselectvault,
+		onvaultschanged,
+		onannounce,
+		onsealed,
+		onunauthorized
+	}: Props = $props();
+
+	const KIND_TABS: Array<{ id: KindFilter; label: string }> = [
+		{ id: 'all', label: 'All' },
+		{ id: 'secret', label: 'Secrets' },
+		{ id: 'certificate', label: 'Certificates' },
+		{ id: 'key', label: 'Keys & SSH Keys' },
+		{ id: 'login', label: 'Logins' },
+		{ id: 'note', label: 'Notes' }
+	];
+
+	let kindFilter = $state<KindFilter>('all');
+	let searchQuery = $state('');
+	let includeDeleted = $state(false);
+
+	let items = $state<ItemSummaryDto[]>([]);
+	let allVaultItems = $state<ItemSummaryDto[]>([]);
+	let loadingItems = $state(false);
+	let itemsError = $state<string | null>(null);
+
+	let selectedItemId = $state<string | null>(null);
+	let formMode = $state<'closed' | 'create' | 'edit'>('closed');
+	let editDetail = $state<ItemDetailDto | null>(null);
+
+	const selectedVault = $derived(vaults.find((v) => v.id === selectedVaultId) ?? null);
+	const selectedItem = $derived(items.find((i) => i.id === selectedItemId) ?? null);
+	const availableKeys = $derived(
+		allVaultItems.filter((i) => i.item_kind === 'key' && i.deleted_at === null)
+	);
+
+	async function loadItems() {
+		if (!selectedVault || sealed) {
+			items = [];
+			allVaultItems = [];
+			return;
+		}
+		loadingItems = true;
+		itemsError = null;
+		try {
+			const opts = {
+				q: searchQuery.trim() === '' ? undefined : searchQuery.trim(),
+				include_deleted: includeDeleted
+			};
+			const [filtered, full] = await Promise.all([
+				kindFilter === 'all'
+					? listAllItems(selectedVault.id, opts)
+					: listTypedItems(selectedVault.id, kindFilter, opts),
+				listAllItems(selectedVault.id, { include_deleted: false })
+			]);
+			items = filtered;
+			allVaultItems = full;
+			if (selectedItemId && !filtered.some((i) => i.id === selectedItemId)) {
+				selectedItemId = filtered[0]?.id ?? null;
+			} else if (!selectedItemId && filtered.length > 0) {
+				selectedItemId = filtered[0].id;
+			}
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				onunauthorized();
+				return;
+			}
+			if (isSealedError(error)) {
+				onsealed();
+				return;
+			}
+			itemsError = describeVaultError(error);
+		} finally {
+			loadingItems = false;
+		}
+	}
+
+	$effect(() => {
+		const _vid = selectedVaultId;
+		const _kind = kindFilter;
+		const _del = includeDeleted;
+		const _sealed = sealed;
+		void _vid;
+		void _kind;
+		void _del;
+		void _sealed;
+		formMode = 'closed';
+		editDetail = null;
+		void loadItems();
+	});
+
+	function handleSearchSubmit(event: SubmitEvent) {
+		event.preventDefault();
+		void loadItems();
+	}
+
+	function openCreateForm() {
+		editDetail = null;
+		formMode = 'create';
+	}
+
+	function openEditForm(detail: ItemDetailDto) {
+		editDetail = detail;
+		formMode = 'edit';
+	}
+
+	async function handleItemSaved(saved: ItemSummaryDto, isNew: boolean) {
+		formMode = 'closed';
+		editDetail = null;
+		selectedItemId = saved.id;
+		onannounce(isNew ? `Created ${saved.path}.` : `Saved new version for ${saved.path}.`);
+		await loadItems();
+	}
+</script>
+
+<div class="grid gap-6 lg:grid-cols-[280px_1fr]">
+	<VaultSidebar
+		{vaults}
+		{selectedVaultId}
+		loading={loadingVaults}
+		{sealed}
+		{isAdmin}
+		onselect={(v: VaultDto) => {
+			selectedItemId = null;
+			onselectvault(v.id);
+		}}
+		oncreated={(v: VaultDto) => {
+			onannounce(`Created vault ${v.name} (${v.slug}).`);
+			onselectvault(v.id);
+			onvaultschanged();
+		}}
+		ondeleted={(vaultId: string) => {
+			onannounce('Vault deleted.');
+			if (selectedVaultId === vaultId) {
+				onselectvault(null);
+			}
+			onvaultschanged();
+		}}
+		{onsealed}
+		{onunauthorized}
+	/>
+
+	<section class="flex min-w-0 flex-col gap-4" aria-label="Vault entries">
+		{#if sealed}
+			<Empty.Root class="border border-dashed border-border">
+				<Empty.Header>
+					<Empty.Title>Vaults locked</Empty.Title>
+					<Empty.Description>
+						Unseal the server above to browse vaults, reveal secrets, or create new entries.
+					</Empty.Description>
+				</Empty.Header>
+			</Empty.Root>
+		{:else if !selectedVault}
+			<Empty.Root class="border border-dashed border-border">
+				<Empty.Header>
+					<Empty.Title>No vault selected</Empty.Title>
+					<Empty.Description>
+						Select an existing vault from the sidebar or create a new vault to begin.
+					</Empty.Description>
+				</Empty.Header>
+			</Empty.Root>
+		{:else}
+			<Card.Root>
+				<Card.Header class="pb-3">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<div>
+							<div class="flex flex-wrap items-center gap-2">
+								<Card.Title class="text-base">{selectedVault.name}</Card.Title>
+								<Badge variant="outline" class="font-mono text-[11px]">
+									{selectedVault.slug}
+								</Badge>
+								<Badge variant="secondary" class="text-[11px]">
+									{selectedVault.encryption_mode}
+								</Badge>
+							</div>
+							{#if selectedVault.description}
+								<Card.Description class="mt-1">{selectedVault.description}</Card.Description>
+							{/if}
+						</div>
+
+						<div class="flex items-center gap-2">
+							<Button
+								size="sm"
+								variant="outline"
+								disabled={loadingItems}
+								onclick={() => void loadItems()}
+							>
+								Refresh
+							</Button>
+							<Button
+								size="sm"
+								disabled={selectedVault.encryption_mode === 'client_e2ee_double'}
+								onclick={openCreateForm}
+							>
+								+ New Entry
+							</Button>
+						</div>
+					</div>
+				</Card.Header>
+
+				<Card.Content class="flex flex-col gap-3">
+					{#if selectedVault.encryption_mode === 'client_e2ee_double'}
+						<p
+							class="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+						>
+							This vault uses <code>client_e2ee_double</code>. Server-side plaintext creation is
+							disabled; you can browse item metadata or unwrap ciphertext via CLI/desktop.
+						</p>
+					{/if}
+
+					<div class="flex flex-wrap gap-1.5" role="tablist" aria-label="Resource kind filter">
+						{#each KIND_TABS as tab (tab.id)}
+							<Button
+								type="button"
+								role="tab"
+								aria-selected={kindFilter === tab.id}
+								size="xs"
+								variant={kindFilter === tab.id ? 'default' : 'outline'}
+								onclick={() => {
+									kindFilter = tab.id;
+								}}
+							>
+								{tab.label}
+							</Button>
+						{/each}
+					</div>
+
+					<form class="flex flex-wrap items-center gap-2" onsubmit={handleSearchSubmit}>
+						<div class="min-w-48 flex-1">
+							<label for="item-search" class="sr-only">Search items by path or title</label>
+							<Input
+								id="item-search"
+								bind:value={searchQuery}
+								placeholder="Filter by path or title…"
+							/>
+						</div>
+						<Button type="submit" size="sm" variant="secondary">Search</Button>
+						<label class="flex items-center gap-1.5 text-xs text-muted-foreground">
+							<input type="checkbox" bind:checked={includeDeleted} />
+							Include trashed
+						</label>
+					</form>
+
+					{#if itemsError}
+						<p class="text-sm text-destructive" role="alert">{itemsError}</p>
+					{/if}
+				</Card.Content>
+			</Card.Root>
+
+			{#if formMode !== 'closed'}
+				<ItemForm
+					vaultId={selectedVault.id}
+					defaultKind={kindFilter === 'all' ? 'secret' : kindFilter}
+					editDetail={formMode === 'edit' ? editDetail : null}
+					{availableKeys}
+					onclose={() => {
+						formMode = 'closed';
+						editDetail = null;
+					}}
+					onsaved={(saved: ItemSummaryDto, isNew: boolean) => void handleItemSaved(saved, isNew)}
+					{onsealed}
+					{onunauthorized}
+				/>
+			{/if}
+
+			<div class="grid gap-4 xl:grid-cols-[minmax(240px,340px)_1fr]">
+				<Card.Root class="h-fit">
+					<Card.Header class="pb-2">
+						<Card.Title class="text-sm">Entries ({items.length})</Card.Title>
+					</Card.Header>
+					<Card.Content>
+						{#if loadingItems}
+							<p class="text-xs text-muted-foreground">Loading entries…</p>
+						{:else if items.length === 0}
+							<p class="text-xs text-muted-foreground">No matching entries in this vault.</p>
+						{:else}
+							<ul class="flex flex-col gap-1.5">
+								{#each items as item (item.id)}
+									{@const active = item.id === selectedItemId}
+									<li>
+										<button
+											type="button"
+											class="flex w-full flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none {active
+												? 'border-primary/60 bg-primary/5'
+												: 'border-border hover:bg-muted/40'}"
+											onclick={() => {
+												selectedItemId = item.id;
+												formMode = 'closed';
+											}}
+										>
+											<div class="flex items-center justify-between gap-2">
+												<span class="truncate text-sm font-medium">
+													{item.title ?? item.path}
+												</span>
+												<Badge variant="outline" class="text-[10px]">
+													{item.item_kind}
+												</Badge>
+											</div>
+											<div
+												class="flex items-center justify-between gap-2 text-[11px] text-muted-foreground"
+											>
+												<code class="truncate">{item.path}</code>
+												<span class="shrink-0 font-mono">
+													v{item.current_version_num}
+													{#if item.deleted_at}
+														· trashed
+													{/if}
+												</span>
+											</div>
+										</button>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					</Card.Content>
+				</Card.Root>
+
+				{#if selectedItem}
+					<ItemDetailPanel
+						vaultId={selectedVault.id}
+						itemSummary={selectedItem}
+						vaultItems={allVaultItems}
+						onedit={openEditForm}
+						onmutated={(msg: string) => {
+							onannounce(msg);
+							void loadItems();
+						}}
+						ondeleted={(msg: string) => {
+							onannounce(msg);
+							selectedItemId = null;
+							void loadItems();
+						}}
+						{onsealed}
+						{onunauthorized}
+					/>
+				{:else}
+					<Empty.Root class="h-fit border border-dashed border-border">
+						<Empty.Header>
+							<Empty.Title>Select an entry</Empty.Title>
+							<Empty.Description>
+								Choose an item on the left to view metadata, reveal secret values, inspect version
+								history, or manage links.
+							</Empty.Description>
+						</Empty.Header>
+					</Empty.Root>
+				{/if}
+			</div>
+		{/if}
+	</section>
+</div>

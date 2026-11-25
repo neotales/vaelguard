@@ -2,8 +2,7 @@
 	/**
 	 * The signed-out view: sign in.
 	 *
-	 * Account creation needs a session, so it lives on the signed-in page and
-	 * not here. The password lives in component state only. It is never written
+	 * The password lives in component state only. It is never written
 	 * to storage, never logged, and is cleared once the request settles.
 	 */
 	import { ApiError, describe, signIn } from '$lib/api';
@@ -11,7 +10,7 @@
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
 
-	type Props = { onauthenticated: () => void };
+	type Props = { onauthenticated: (email: string) => void };
 
 	let { onauthenticated }: Props = $props();
 
@@ -38,7 +37,7 @@
 			await signIn(address, candidate);
 			email = '';
 			failure = null;
-			onauthenticated();
+			onauthenticated(address);
 		} catch (error) {
 			if (error instanceof ApiError && error.status === 401) {
 				fail('Those credentials were not accepted.');
@@ -57,34 +56,45 @@
 	}
 </script>
 
-<div class="flex flex-col gap-6">
+<div class="mx-auto flex w-full max-w-md flex-col gap-6 pt-8">
 	<Card.Root>
 		<Card.Header>
-			<Card.Title>Sign in</Card.Title>
+			<Card.Title class="text-lg">Sign in to vaelsguard</Card.Title>
 			<Card.Description>
-				The session is a cookie this page cannot read. Nothing else is kept.
+				Session authentication uses an HttpOnly first-party cookie. Nothing sensitive is persisted
+				in browser storage.
 			</Card.Description>
 		</Card.Header>
 		<Card.Content>
 			<form class="flex flex-col gap-3" onsubmit={signInSubmit}>
-				<Input
-					bind:value={email}
-					type="email"
-					aria-label="Email"
-					placeholder="you@example.com"
-					autocomplete="username"
-					disabled={busy}
-				/>
-				<Input
-					bind:value={password}
-					type="password"
-					aria-label="Password"
-					placeholder="Password"
-					autocomplete="current-password"
-					disabled={busy}
-				/>
-				<div class="flex items-center justify-between gap-2">
-					<Button type="submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}</Button>
+				<div class="flex flex-col gap-1.5">
+					<label for="signin-email" class="text-xs font-medium">Email</label>
+					<Input
+						id="signin-email"
+						bind:value={email}
+						type="email"
+						placeholder="admin@example.com"
+						autocomplete="username"
+						disabled={busy}
+					/>
+				</div>
+
+				<div class="flex flex-col gap-1.5">
+					<label for="signin-password" class="text-xs font-medium">Password</label>
+					<Input
+						id="signin-password"
+						bind:value={password}
+						type="password"
+						placeholder="Password"
+						autocomplete="current-password"
+						disabled={busy}
+					/>
+				</div>
+
+				<div class="flex items-center justify-between gap-2 pt-1">
+					<Button type="submit" class="w-full" disabled={busy}>
+						{busy ? 'Signing in…' : 'Sign in'}
+					</Button>
 				</div>
 				{#if failure !== null}
 					<p class="text-sm text-destructive" role="alert">{failure}</p>
