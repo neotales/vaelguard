@@ -326,7 +326,7 @@ async fn dual_channel_auth_roles_api_keys_and_mixed_auth_rejection() {
     let mixed_resp = router.clone().oneshot(mixed_req).await.unwrap();
     assert_eq!(mixed_resp.status(), StatusCode::BAD_REQUEST);
 
-    // Non-session Cookie + API key on POST without Origin/CSRF must NOT be exempt => 403!
+    // Non-session Cookie + API key on POST is rejected as mixed auth => 400!
     let cookie_plus_key_post = Request::builder()
         .method(Method::POST)
         .uri("/api/v1/vaults")
@@ -337,7 +337,7 @@ async fn dual_channel_auth_roles_api_keys_and_mixed_auth_rejection() {
         .body(Body::from("{}"))
         .unwrap();
     let resp = router.clone().oneshot(cookie_plus_key_post).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // Revoke API key -> subsequent use fails 401
     let (st, _) = admin
@@ -404,6 +404,7 @@ async fn seal_unseal_db_modes_and_wrong_key_rejection() {
             Method::POST,
             "/api/v1/vaults",
             &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
                 slug: "infra".to_owned(),
                 name: "Infra".to_owned(),
                 description: None,
@@ -564,6 +565,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
             Method::POST,
             "/api/v1/vaults",
             &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
                 slug: "prod".to_owned(),
                 name: "Production".to_owned(),
                 description: Some("Shared prod secrets".to_owned()),
@@ -1031,10 +1033,23 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let client_dek = KeyBytes::new([0x77u8; 32]);
     let client_recovery_pw = SecretBytes::from_slice(b"client-recovery-passphrase-1");
     let slot_id = Id::now_v7();
-    let dummy_vault_id = Id::now_v7();
+    let e2ee_vault_id = Id::now_v7();
+    let tenant_id = me_tenant_id(&mut owner).await;
     let wrapped_client_dek = PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {
         dek: KeyBytes::new(*client_dek.expose()),
     }))
+    .unwrap();
+    let slot_aad = ContextAad::key_slot(
+        tenant_id,
+        e2ee_vault_id,
+        SlotLayer::VaultDek,
+        slot_id,
+        client_dek_id,
+        1,
+        PrincipalKind::Recovery,
+        member_id,
+        None,
+    )
     .unwrap();
     let slot_blob = VgEnvelope::seal(
         &SealConfig::passphrase_default(),
@@ -1045,29 +1060,16 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
             slot_id: Some(slot_id),
             ..HeaderExt::default()
         },
-        &ContextAad::key_slot(
-            me_tenant_id(&mut owner).await,
-            dummy_vault_id,
-            SlotLayer::VaultDek,
-            slot_id,
-            client_dek_id,
-            1,
-            PrincipalKind::Recovery,
-            member_id,
-            None,
-        )
-        .unwrap(),
+        &slot_aad,
         wrapped_client_dek.expose(),
     )
     .unwrap();
-    // Create E2EE vault with User/Recovery slot using real tenant_id and vault_id? Wait:
-    // server create_vault generates vault_id unless we pass valid wrapped_dek; note VaultStore validates
-    // VG01 header (pre-KDF) on wrapped_dek! Let's verify E2EE vault creation + item outer wrapping:
     let (st, e2ee_v_body) = owner
         .req(
             Method::POST,
             "/api/v1/vaults",
             &serde_json::to_string(&CreateVaultRequestDto {
+                id: Some(e2ee_vault_id),
                 slug: "e2ee".to_owned(),
                 name: "Zero Knowledge".to_owned(),
                 description: None,
@@ -1088,6 +1090,42 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .await;
     assert_eq!(st, StatusCode::CREATED, "{e2ee_v_body}");
     let e2ee_vault: VaultDto = serde_json::from_str(&e2ee_v_body).unwrap();
+    assert_eq!(e2ee_vault.id, e2ee_vault_id);
+
+    // Verify the stored ClientE2eeDouble slot actually unwraps with VgEnvelope::open using the persisted vault ID
+    {
+        use vaelsguard_core::{StoreKind, VaultStore as _};
+        let store = vaelsguard_store_sqlite::open_with_options(
+            &db,
+            vaelsguard_store_sqlite::OpenOptions {
+                store_kind: StoreKind::Server,
+                ..vaelsguard_store_sqlite::OpenOptions::default()
+            },
+        )
+        .await
+        .expect("open vault store");
+        let slots = store
+            .list_key_slots(tenant_id, e2ee_vault_id)
+            .await
+            .expect("list slots");
+        let recovery_slot = slots
+            .iter()
+            .find(|s| s.id == slot_id)
+            .expect("stored ClientE2eeDouble slot");
+        let (_hdr, unwrapped) = VgEnvelope::open(
+            KeyMaterial::Passphrase(&client_recovery_pw),
+            KeyKind::Passphrase,
+            &OpenLimits::standard(),
+            &slot_aad,
+            &recovery_slot.wrapped_dek,
+        )
+        .expect("stored ClientE2eeDouble slot must unwrap with VgEnvelope::open");
+        let Payload::WrappedDek(dek_body) = PayloadCodec::decode(unwrapped.expose()).unwrap()
+        else {
+            panic!("expected WrappedDek payload");
+        };
+        assert_eq!(dek_body.dek.expose(), client_dek.expose());
+    }
 
     let e2ee_item_id = Id::now_v7();
     let e2ee_ver_id = Id::now_v7();
@@ -1213,4 +1251,959 @@ async fn me_tenant_id(client: &mut TestClient) -> Id {
     let (_, body) = client.req(Method::GET, "/api/v1/me", "").await;
     let me: MeResponseDto = serde_json::from_str(&body).unwrap();
     me.tenant_id
+}
+
+#[tokio::test]
+async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("scopes-auth.sqlite");
+    let router = app_with(
+        Settings::new(&db)
+            .with_key(random_key())
+            .with_initial_vault_kek(KeyBytes::new([0x33u8; 32]))
+            .with_admin("owner@example.test", "owner-passphrase-1")
+            .with_allowed_origins(vec![
+                "http://127.0.0.1".to_owned(),
+                "http://127.0.0.1:8787".to_owned(),
+            ]),
+    )
+    .await
+    .expect("app starts");
+
+    let mut owner = TestClient::new(router.clone());
+    owner
+        .sign_in("owner@example.test", "owner-passphrase-1")
+        .await;
+
+    // 1. Unknown scope rejected with 400
+    let (st, bad_scope_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "bad-scope", "scopes": ["vault:bogus"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_scope_body}");
+
+    // 2. Portless allowed origin ("http://127.0.0.1") must NOT match an explicit port (:9999)
+    let bad_port_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/vaults")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::ORIGIN, "http://127.0.0.1:9999")
+        .header(
+            header::COOKIE,
+            format!(
+                "neotales.session={}; neotales.csrf={}",
+                owner.session.as_deref().unwrap(),
+                owner.csrf.as_deref().unwrap()
+            ),
+        )
+        .header("x-csrf-token", owner.csrf.as_deref().unwrap())
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = router.clone().oneshot(bad_port_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Create baseline vault & item via API key with "*"
+    let (st, wildcard_key_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "wildcard", "scopes": ["*"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{wildcard_key_body}");
+    let wildcard_key: CreateApiKeyResponseDto = serde_json::from_str(&wildcard_key_body).unwrap();
+    let mut wildcard_client = TestClient::with_api_key(
+        router.clone(),
+        wildcard_key.key.as_secret().as_str().to_owned(),
+    );
+
+    let (st, vault_body) = wildcard_client
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
+                slug: "scoped".to_owned(),
+                name: "Scoped".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ServerSealed),
+                dek_id: None,
+                initial_slots: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{vault_body}");
+    let vault: VaultDto = serde_json::from_str(&vault_body).unwrap();
+
+    let (st, item_body) = wildcard_client
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items", vault.id),
+            &serde_json::to_string(&CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Secret,
+                path: "db/pass".to_owned(),
+                folder_id: None,
+                title: Some("DB Pass".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t")),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{item_body}");
+    let item: ItemSummaryDto = serde_json::from_str(&item_body).unwrap();
+
+    // 3. Read-only API key succeeds on GET reads and gets 403 on write/reveal/admin/seal/api-keys/audit
+    let (st, read_key_body) = wildcard_client
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "reader", "scopes": ["vault:read"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{read_key_body}");
+    let read_key: CreateApiKeyResponseDto = serde_json::from_str(&read_key_body).unwrap();
+    let mut read_client =
+        TestClient::with_api_key(router.clone(), read_key.key.as_secret().as_str().to_owned());
+
+    for get_uri in [
+        "/api/v1/me".to_owned(),
+        "/api/v1/vault/status".to_owned(),
+        "/api/v1/vaults".to_owned(),
+        format!("/api/v1/vaults/{}/folders", vault.id),
+        format!("/api/v1/vaults/{}/items", vault.id),
+        format!("/api/v1/vaults/{}/links", vault.id),
+        format!("/api/v1/vaults/{}/changes", vault.id),
+    ] {
+        let (st, body) = read_client.req(Method::GET, &get_uri, "").await;
+        assert_eq!(st, StatusCode::OK, "{get_uri}: {body}");
+    }
+    for (method, uri, body) in [
+        (Method::POST, "/api/v1/vaults".to_owned(), "{}".to_owned()),
+        (
+            Method::POST,
+            format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
+            String::new(),
+        ),
+        (Method::POST, "/api/v1/vault/seal".to_owned(), String::new()),
+        (Method::GET, "/api/v1/api-keys".to_owned(), String::new()),
+        (Method::GET, "/api/v1/audit".to_owned(), String::new()),
+        (Method::GET, "/api/v1/roles".to_owned(), String::new()),
+        (Method::GET, "/api/v1/members".to_owned(), String::new()),
+        (
+            Method::GET,
+            format!("/api/v1/vaults/{}/grants", vault.id),
+            String::new(),
+        ),
+    ] {
+        let (st, resp_body) = read_client.req(method, &uri, &body).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{uri}: {resp_body}");
+    }
+
+    // 4. Write-only API key writes/updates, fails reveal/delete; reveal key reveals, fails write
+    let (st, write_key_body) = wildcard_client
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "writer", "scopes": ["vault:write"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let write_key: CreateApiKeyResponseDto = serde_json::from_str(&write_key_body).unwrap();
+    let mut write_client = TestClient::with_api_key(
+        router.clone(),
+        write_key.key.as_secret().as_str().to_owned(),
+    );
+    let (st, _) = write_client
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/items/{}", vault.id, item.id),
+            &serde_json::to_string(&UpdateItemRequestDto {
+                expected_row_version: 1,
+                version_id: None,
+                path: "db/pass".to_owned(),
+                folder_id: None,
+                title: Some("DB Pass Updated".to_owned()),
+                tags: vec![],
+                summary: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = write_client
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = write_client
+        .req(
+            Method::DELETE,
+            &format!(
+                "/api/v1/vaults/{}/items/{}?expected_row_version=2",
+                vault.id, item.id
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, reveal_key_body) = wildcard_client
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "revealer", "scopes": ["vault:reveal"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let reveal_key: CreateApiKeyResponseDto = serde_json::from_str(&reveal_key_body).unwrap();
+    let mut reveal_client = TestClient::with_api_key(
+        router.clone(),
+        reveal_key.key.as_secret().as_str().to_owned(),
+    );
+    let (st, _) = reveal_client
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = reveal_client
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            "{}",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5. Case-insensitive Bearer scheme on GET
+    let ci_bearer_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/vaults")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(
+            header::AUTHORIZATION,
+            format!("bEaReR {}", read_key.key.as_secret().as_str()),
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(ci_bearer_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 6. Any Cookie + Bearer rejected with 400 even on GET
+    let mixed_get_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/vaults")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::COOKIE, "unrelated=1")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", read_key.key.as_secret().as_str()),
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(mixed_get_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 7. Duplicate session cookie rejected with 400
+    let dup_cookie_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/vaults")
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::COOKIE, "neotales.session=a; neotales.session=b")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(dup_cookie_req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 8. Unknown query key rejected with 400
+    let (st, bad_q) = wildcard_client
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/items?unknown_param=1", vault.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_q}");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middleware() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("rbac-seal-hardening.sqlite");
+    let kek = KeyBytes::new([0x55u8; 32]);
+    let router = app_with(
+        Settings::new(&db)
+            .with_key(random_key())
+            .with_initial_vault_kek(kek)
+            .with_admin("owner@example.test", "owner-passphrase-1"),
+    )
+    .await
+    .expect("app starts");
+
+    let mut owner = TestClient::new(router.clone());
+    owner
+        .sign_in("owner@example.test", "owner-passphrase-1")
+        .await;
+
+    // Create admin_user and member_user
+    let (_, su_admin) = owner
+        .req(
+            Method::POST,
+            "/sign-up",
+            &json!({ "email": "admin2@example.test", "password": "admin2-pass-1" }).to_string(),
+        )
+        .await;
+    let admin2_id = Id::parse_str(
+        serde_json::from_str::<Json>(&su_admin).unwrap()["user"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    owner
+        .req(
+            Method::POST,
+            "/memberships",
+            &json!({ "user_id": admin2_id.to_string(), "status": "active" }).to_string(),
+        )
+        .await;
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{admin2_id}/roles"),
+            &json!({ "role": "admin" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (_, su_mem) = owner
+        .req(
+            Method::POST,
+            "/sign-up",
+            &json!({ "email": "member2@example.test", "password": "member2-pass-1" }).to_string(),
+        )
+        .await;
+    let member2_id = Id::parse_str(
+        serde_json::from_str::<Json>(&su_mem).unwrap()["user"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    owner
+        .req(
+            Method::POST,
+            "/memberships",
+            &json!({ "user_id": member2_id.to_string(), "status": "active" }).to_string(),
+        )
+        .await;
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{member2_id}/roles"),
+            &json!({ "role": "member" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let mut admin2 = TestClient::new(router.clone());
+    admin2.sign_in("admin2@example.test", "admin2-pass-1").await;
+    let mut member2 = TestClient::new(router.clone());
+    member2
+        .sign_in("member2@example.test", "member2-pass-1")
+        .await;
+    let (_, owner_me) = owner.req(Method::GET, "/api/v1/me", "").await;
+    let owner_id = serde_json::from_str::<MeResponseDto>(&owner_me)
+        .unwrap()
+        .user_id;
+
+    // 1. Admin cannot promote self to owner or demote owner; owner CAN promote/demote and removal is audited
+    let (st, _) = admin2
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{admin2_id}/roles"),
+            &json!({ "role": "owner" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = admin2
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/members/{owner_id}/roles/owner"),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{admin2_id}/roles"),
+            &json!({ "role": "owner" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = owner
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/members/{admin2_id}/roles/owner"),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, audit_body) = owner.req(Method::GET, "/api/v1/audit", "").await;
+    assert_eq!(st, StatusCode::OK, "{audit_body}");
+    let audit: ListAuditResponseDto = serde_json::from_str(&audit_body).unwrap();
+    assert!(audit.audit.iter().any(|e| e.action == "member_role.remove"));
+
+    // 2. Create vault, folders f1 & f2, items i1 (f1) & i2 (f2), and link i1 -> i2
+    let (st, v_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
+                slug: "hardened".to_owned(),
+                name: "Hardened".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ServerSealed),
+                dek_id: None,
+                initial_slots: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let vault: VaultDto = serde_json::from_str(&v_body).unwrap();
+
+    let (st, f1_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "Visible" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let f1: vaelsguard_core::api::FolderDto = serde_json::from_str(&f1_body).unwrap();
+
+    let (st, f2_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "Hidden" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let f2: vaelsguard_core::api::FolderDto = serde_json::from_str(&f2_body).unwrap();
+
+    let make_item = |path: &str, folder_id: Id| CreateItemRequestDto {
+        id: None,
+        version_id: None,
+        item_kind: VaultItemKind::Secret,
+        path: path.to_owned(),
+        folder_id: Some(folder_id),
+        title: Some(path.to_owned()),
+        tags: vec![],
+        summary: None,
+        disabled: false,
+        expires_at: None,
+        payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+            value: WireSecretBytes::new(SecretBytes::from_slice(b"val")),
+        })),
+        inner_ciphertext: None,
+        inner_metadata_cipher: None,
+        dek_id: None,
+        dek_epoch: None,
+        key_meta: None,
+        cert_meta: None,
+        login_index: vec![],
+    };
+    let (st, i1_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items", vault.id),
+            &serde_json::to_string(&make_item("vis/a", f1.id)).unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let i1: ItemSummaryDto = serde_json::from_str(&i1_body).unwrap();
+
+    let (st, i2_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items", vault.id),
+            &serde_json::to_string(&make_item("hid/b", f2.id)).unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let i2: ItemSummaryDto = serde_json::from_str(&i2_body).unwrap();
+
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/links", vault.id),
+            &serde_json::to_string(&CreateItemLinkRequestDto {
+                link_kind: ItemLinkKind::RotatesWith,
+                source_id: i1.id,
+                source_kind: VaultItemKind::Secret,
+                target_id: i2.id,
+                target_kind: VaultItemKind::Secret,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Grant member2 ReadMeta+Write on f1 ONLY (no ReadMeta on vault root/f2), and also test Deny filtering:
+    // Give member2 ReadMeta+Write at vault level, Deny(ReadMeta) on f2, and Deny(Write) on i2
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member2_id,
+                scope_kind: GrantScopeKind::Vault,
+                folder_id: None,
+                item_id: None,
+                effect: GrantEffect::Allow,
+                permissions: vec![VaultCapability::ReadMeta, VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member2_id,
+                scope_kind: GrantScopeKind::Folder,
+                folder_id: Some(f2.id),
+                item_id: None,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::ReadMeta],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // list_folders, list_items, list_links filter out f2, i2, and i1->i2 link for member2
+    let (st, mf_body) = member2
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let mf: vaelsguard_core::api::ListFoldersResponseDto = serde_json::from_str(&mf_body).unwrap();
+    assert_eq!(mf.folders.len(), 1);
+    assert_eq!(mf.folders[0].id, f1.id);
+
+    let (st, mi_body) = member2
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/items", vault.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let mi: ListItemsResponseDto = serde_json::from_str(&mi_body).unwrap();
+    assert_eq!(mi.items.len(), 1);
+    assert_eq!(mi.items[0].id, i1.id);
+
+    let (st, ml_body) = member2
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/links", vault.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let ml: vaelsguard_core::api::ListLinksResponseDto = serde_json::from_str(&ml_body).unwrap();
+    assert_eq!(ml.links, Vec::new());
+
+    // create_link & delete_link check Write on BOTH source and target (explicit Deny(Write) on i2)
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member2_id,
+                scope_kind: GrantScopeKind::Item,
+                folder_id: None,
+                item_id: Some(i2.id),
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = member2
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/links", vault.id),
+            &serde_json::to_string(&CreateItemLinkRequestDto {
+                link_kind: ItemLinkKind::RotatesWith,
+                source_id: i1.id,
+                source_kind: VaultItemKind::Secret,
+                target_id: i2.id,
+                target_kind: VaultItemKind::Secret,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = member2
+        .req(
+            Method::DELETE,
+            &format!(
+                "/api/v1/vaults/{}/links/rotates_with:{}:{}",
+                vault.id, i1.id, i2.id
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Move item to root (folder_id: None) requires Write on vault root too; give member2 Deny(Write) on Vault
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member2_id,
+                scope_kind: GrantScopeKind::Vault,
+                folder_id: None,
+                item_id: None,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    // Allow Write specifically on f1 so only root write is denied
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member2_id,
+                scope_kind: GrantScopeKind::Folder,
+                folder_id: Some(f1.id),
+                item_id: None,
+                effect: GrantEffect::Allow,
+                permissions: vec![VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = member2
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/items/{}", vault.id, i1.id),
+            &serde_json::to_string(&UpdateItemRequestDto {
+                expected_row_version: 1,
+                version_id: None,
+                path: "vis/a".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. delete_grant forbids non-owner admin deleting own active Deny grant
+    let (st, self_deny_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: admin2_id,
+                scope_kind: GrantScopeKind::Vault,
+                folder_id: None,
+                item_id: None,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::ReadSecret],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let self_deny: vaelsguard_core::api::GrantDto = serde_json::from_str(&self_deny_body).unwrap();
+    let (st, _) = admin2
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{}/grants/{}", vault.id, self_deny.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. u64::MAX row version returns 409 cleanly without overflow panic
+    let (st, _) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/items/{}", vault.id, i1.id),
+            &serde_json::to_string(&UpdateItemRequestDto {
+                expected_row_version: u64::MAX,
+                version_id: None,
+                path: "vis/a".to_owned(),
+                folder_id: Some(f1.id),
+                title: Some("Overflow".to_owned()),
+                tags: vec![],
+                summary: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 5. DELETE with ?expected_row_version and If-Match, and reveal on soft-deleted item -> 404
+    let (st, _) = owner
+        .req(
+            Method::DELETE,
+            &format!(
+                "/api/v1/vaults/{}/items/{}?expected_row_version=1",
+                vault.id, i1.id
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, i1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let if_match_req = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/api/v1/vaults/{}/folders/{}", vault.id, f1.id))
+        .header(header::HOST, "127.0.0.1:8787")
+        .header(header::ORIGIN, "http://127.0.0.1:8787")
+        .header(
+            header::COOKIE,
+            format!(
+                "neotales.session={}; neotales.csrf={}",
+                owner.session.as_deref().unwrap(),
+                owner.csrf.as_deref().unwrap()
+            ),
+        )
+        .header("x-csrf-token", owner.csrf.as_deref().unwrap())
+        .header(header::IF_MATCH, "\"1\"")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(if_match_req).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // 6. ClientE2eeDouble rejects plaintext tags/summary/name/icon/notes
+    let e2ee_vault_id = Id::now_v7();
+    let e2ee_dek_id = Id::now_v7();
+    let e2ee_slot_id = Id::now_v7();
+    let e2ee_pw = SecretBytes::from_slice(b"e2ee-pass-99");
+    let e2ee_dek = KeyBytes::new([0x88u8; 32]);
+    let wrapped_e2ee_dek = PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {
+        dek: KeyBytes::new(*e2ee_dek.expose()),
+    }))
+    .unwrap();
+    let e2ee_slot_blob = VgEnvelope::seal(
+        &SealConfig::passphrase_default(),
+        KeyMaterial::Passphrase(&e2ee_pw),
+        &HeaderExt {
+            dek_id: Some(e2ee_dek_id),
+            dek_epoch: Some(1),
+            slot_id: Some(e2ee_slot_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::key_slot(
+            me_tenant_id(&mut owner).await,
+            e2ee_vault_id,
+            SlotLayer::VaultDek,
+            e2ee_slot_id,
+            e2ee_dek_id,
+            1,
+            PrincipalKind::Recovery,
+            owner_id,
+            None,
+        )
+        .unwrap(),
+        wrapped_e2ee_dek.expose(),
+    )
+    .unwrap();
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: Some(e2ee_vault_id),
+                slug: "e2ee-pt-check".to_owned(),
+                name: "E2EE".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ClientE2eeDouble),
+                dek_id: Some(e2ee_dek_id),
+                initial_slots: vec![vaelsguard_core::api::InitialKeySlotInputDto {
+                    id: Some(e2ee_slot_id),
+                    principal_kind: PrincipalKind::Recovery,
+                    principal_id: owner_id,
+                    recipient_key_id: None,
+                    wrapped_dek: Base64Bytes(e2ee_slot_blob),
+                }],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, pt_err) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{e2ee_vault_id}/items"),
+            &serde_json::to_string(&CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Secret,
+                path: "e2ee/pt".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec!["plaintext-leak".to_owned()],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: None,
+                inner_ciphertext: Some(Base64Bytes(vec![1u8; 64])),
+                inner_metadata_cipher: Some(Base64Bytes(vec![2u8; 64])),
+                dek_id: Some(e2ee_dek_id),
+                dek_epoch: Some(1),
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{pt_err}");
+    assert!(pt_err.contains("plaintext_forbidden_in_client_e2ee_double"));
+
+    // 7. Seal + pre-extraction 503 on malformed JSON + audit 503 + bad kek_id rejected
+    let (st, _) = owner.req(Method::POST, "/api/v1/vault/seal", "").await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = owner
+        .req(Method::POST, "/api/v1/vaults", "{not-valid-json")
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) = owner.req(Method::GET, "/api/v1/audit", "").await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vault/unseal",
+            &json!({ "kek_hex": "0".repeat(64), "kek_id": "bad/kek!" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

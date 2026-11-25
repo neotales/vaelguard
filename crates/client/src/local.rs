@@ -817,8 +817,17 @@ impl LocalVaultClient {
             .await?;
         let new_path = VaultPath::parse(&req.path)?;
         let now = floor_micros(Timestamp::now_utc())?;
-        let next_ver_num = existing.current_version_num + 1;
-        let next_row_ver = req.expected_row_version + 1;
+        if req.expected_row_version != existing.row_version {
+            return Err(ClientError::Conflict);
+        }
+        let next_ver_num = existing
+            .current_version_num
+            .checked_add(1)
+            .ok_or(ClientError::Conflict)?;
+        let next_row_ver = existing
+            .row_version
+            .checked_add(1)
+            .ok_or(ClientError::Conflict)?;
         let version_id = req.version_id.unwrap_or_else(Id::now_v7);
 
         let payload_dto = req
@@ -1081,7 +1090,28 @@ impl LocalVaultClient {
             .await
         {
             Ok(v) => v,
-            Err(StoreError::Revoked) => return Err(ClientError::KeyRevoked),
+            Err(StoreError::Revoked) => {
+                let now = floor_micros(Timestamp::now_utc())?;
+                self.store
+                    .append_audit(VaultAuditInput {
+                        id: Id::now_v7(),
+                        tenant_id: Some(self.local_tenant_id),
+                        vault_id: Some(vault_id),
+                        actor_kind: ActorKind::User,
+                        actor_id: Some(self.local_tenant_id),
+                        token_id: None,
+                        action: "item.reveal".to_owned(),
+                        subject_kind: Some("item".to_owned()),
+                        subject_id: Some(item_id),
+                        outcome: AuditOutcome::Denied,
+                        ip: None,
+                        user_agent: None,
+                        detail_code: Some("key_revoked".to_owned()),
+                        created_at: now,
+                    })
+                    .await?;
+                return Err(ClientError::KeyRevoked);
+            }
             Err(e) => return Err(e.into()),
         };
 
@@ -1369,7 +1399,7 @@ impl LocalVaultClient {
         let _ = self.require_mk()?;
         Ok(self
             .store
-            .list_audit(self.local_tenant_id, after_seq, limit)
+            .list_audit(self.local_tenant_id, None, after_seq, limit)
             .await?)
     }
 
@@ -1386,6 +1416,12 @@ impl LocalVaultClient {
             .await?;
         if item.disabled {
             return Err(ClientError::Forbidden);
+        }
+        if let Some(exp) = item.expires_at {
+            let now = floor_micros(Timestamp::now_utc())?;
+            if exp <= now {
+                return Err(ClientError::Forbidden);
+            }
         }
         let payload = self.reveal_item(vault.id, item.id, None).await?;
         extract_vg_field(payload, uri.field.as_deref())
@@ -1618,12 +1654,17 @@ fn build_local_aux_meta(
     Ok((key_meta, cert_meta))
 }
 
+fn is_unsafe_yaml_scalar_char(c: char) -> bool {
+    c == '\\' || c.is_control() || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')
+}
+
 /// Generate a valid Litestream YAML configuration for continuous WAL replication of `db_path`
 /// to `replica_url` (e.g. `s3://bucket/path`, `file:///backups/vaelsguard`).
 ///
 /// # Errors
-/// Returns [`ClientError::InvalidInput`] if `db_path` is non-UTF-8/empty/contains control bytes
-/// or `replica_url` is not a valid URL or contains control/quote characters.
+/// Returns [`ClientError::InvalidInput`] if `db_path` is non-UTF-8/empty/contains control bytes,
+/// `replica_url` is not a valid URL with an allowed scheme (`s3`, `gcs`, `abs`, `sftp`, `file`,
+/// `nats`), or either contains unsafe YAML control/backslash characters.
 pub fn generate_litestream_config(
     db_path: &Path,
     replica_url: &str,
@@ -1631,30 +1672,30 @@ pub fn generate_litestream_config(
     let db_str = db_path
         .to_str()
         .ok_or(ClientError::InvalidInput("db_path must be valid UTF-8"))?;
-    if db_str.is_empty()
-        || db_str == ":memory:"
-        || db_str
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7F || b == b'"' || b == b'\'')
-    {
+    if db_str.is_empty() || db_str == ":memory:" || db_str.chars().any(is_unsafe_yaml_scalar_char) {
         return Err(ClientError::InvalidInput("invalid db_path for litestream"));
     }
-    if replica_url.is_empty()
-        || replica_url
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7F || b == b'"' || b == b'\'')
-    {
+    if replica_url.is_empty() || replica_url.chars().any(is_unsafe_yaml_scalar_char) {
         return Err(ClientError::InvalidInput(
             "invalid replica_url for litestream",
         ));
     }
     let parsed = Url::parse(replica_url)
         .map_err(|_| ClientError::InvalidInput("replica_url must be a valid URL"))?;
-    if parsed.scheme().is_empty() {
-        return Err(ClientError::InvalidInput("replica_url missing scheme"));
+    if !matches!(
+        parsed.scheme(),
+        "s3" | "gcs" | "abs" | "sftp" | "file" | "nats"
+    ) {
+        return Err(ClientError::InvalidInput(
+            "unsupported replica_url scheme for litestream",
+        ));
     }
 
+    let path_yaml = serde_json::to_string(db_str)
+        .map_err(|_| ClientError::InvalidInput("invalid db_path for litestream"))?;
+    let url_yaml = serde_json::to_string(replica_url)
+        .map_err(|_| ClientError::InvalidInput("invalid replica_url for litestream"))?;
     Ok(format!(
-        "dbs:\n  - path: \"{db_str}\"\n    replicas:\n      - url: \"{replica_url}\"\n"
+        "dbs:\n  - path: {path_yaml}\n    replicas:\n      - url: {url_yaml}\n"
     ))
 }

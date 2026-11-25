@@ -22,6 +22,10 @@ use crate::types::{
     VaultCapability, VaultItemKind, VaultKind, VaultOwnerKind,
 };
 
+/// Maximum decoded byte length accepted by [`WireSecretBytes`] and [`Base64Bytes`] (`256 KiB`).
+pub const MAX_WIRE_BYTES: usize = 256 * 1024;
+const MAX_WIRE_B64_CHARS: usize = MAX_WIRE_BYTES.div_ceil(3) * 4;
+
 /// Redacted, zeroizing UTF-8 secret wrapper for JSON wire serialization.
 #[derive(Default, PartialEq, Eq, ZeroizeOnDrop)]
 pub struct WireSecretText(SecretText);
@@ -146,9 +150,15 @@ impl<'de> Deserialize<'de> for WireSecretBytes {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_WIRE_B64_CHARS {
+                    return Err(E::custom("base64 payload exceeds 256 KiB limit"));
+                }
                 let mut decoded = Zeroizing::new(Vec::new());
                 B64.decode_vec(v, &mut decoded)
                     .map_err(|_| E::custom("invalid base64"))?;
+                if decoded.len() > MAX_WIRE_BYTES {
+                    return Err(E::custom("decoded payload exceeds 256 KiB limit"));
+                }
                 Ok(WireSecretBytes(SecretBytes::from_zeroizing(decoded)))
             }
 
@@ -215,6 +225,9 @@ impl<'de> Deserialize<'de> for WireKeyBytes {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > 64 {
+                    return Err(E::custom("expected 32-byte base64 key"));
+                }
                 let mut decoded = Zeroizing::new(Vec::new());
                 B64.decode_vec(v, &mut decoded)
                     .map_err(|_| E::custom("invalid base64"))?;
@@ -244,10 +257,26 @@ impl Serialize for Base64Bytes {
 
 impl<'de> Deserialize<'de> for Base64Bytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        B64.decode(s)
-            .map(Base64Bytes)
-            .map_err(|_| de::Error::custom("invalid base64"))
+        struct Base64Visitor;
+        impl Visitor<'_> for Base64Visitor {
+            type Value = Base64Bytes;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a base64-encoded byte string (<= 256 KiB decoded)")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_WIRE_B64_CHARS {
+                    return Err(E::custom("base64 payload exceeds 256 KiB limit"));
+                }
+                let decoded = B64.decode(v).map_err(|_| E::custom("invalid base64"))?;
+                if decoded.len() > MAX_WIRE_BYTES {
+                    return Err(E::custom("decoded payload exceeds 256 KiB limit"));
+                }
+                Ok(Base64Bytes(decoded))
+            }
+        }
+        deserializer.deserialize_str(Base64Visitor)
     }
 }
 
@@ -536,6 +565,9 @@ pub struct InitialKeySlotInputDto {
 /// `POST /api/v1/vaults` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateVaultRequestDto {
+    /// Optional vault UUID (generated if omitted; useful when pre-sealing `ClientE2eeDouble` slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
     /// Vault slug (`1..=64` lowercase `[a-z0-9-]`).
     pub slug: String,
     /// Display name (`1..=128` chars).

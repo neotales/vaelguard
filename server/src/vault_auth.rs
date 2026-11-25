@@ -7,9 +7,10 @@
 #![allow(clippy::result_large_err)]
 
 use std::fmt;
+use std::net::SocketAddr;
 
 use axum::Json;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -81,26 +82,41 @@ const fn is_cookie_octet(byte: u8) -> bool {
     byte.is_ascii_graphic() && !matches!(byte, b'"' | b',' | b';' | b'\\')
 }
 
-/// Extract a named cookie value from `HeaderMap` across split `Cookie` headers.
-#[must_use]
-pub fn cookie_from_headers<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+fn cookie_from_headers_strict<'a>(
+    headers: &'a HeaderMap,
+    name: &str,
+) -> Result<Option<&'a str>, AuthChannelError> {
     let mut found = None;
     for header_value in headers.get_all(header::COOKIE) {
-        let text = header_value.to_str().ok()?;
+        let text = header_value
+            .to_str()
+            .map_err(|_| AuthChannelError::MalformedHeader)?;
         for pair in text.split(';') {
             if pair.trim().is_empty() {
                 continue;
             }
-            let (key, value) = pair.split_once('=')?;
-            if key.trim_start() == name {
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or(AuthChannelError::MalformedHeader)?;
+            let key = key.trim();
+            if key.is_empty() {
+                return Err(AuthChannelError::MalformedHeader);
+            }
+            if key == name {
                 if value.is_empty() || !value.bytes().all(is_cookie_octet) || found.is_some() {
-                    return None;
+                    return Err(AuthChannelError::MalformedHeader);
                 }
                 found = Some(value);
             }
         }
     }
-    found
+    Ok(found)
+}
+
+/// Extract a named cookie value from `HeaderMap` across split `Cookie` headers.
+#[must_use]
+pub fn cookie_from_headers<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    cookie_from_headers_strict(headers, name).ok().flatten()
 }
 
 fn validate_api_key_token(token: &str) -> Result<&str, AuthChannelError> {
@@ -129,7 +145,6 @@ pub fn parse_auth_channel(
     session_cookie_name: &str,
 ) -> Result<AuthChannel, AuthChannelError> {
     let has_cookie_header = headers.get_all(header::COOKIE).iter().next().is_some();
-    let session_cookie = cookie_from_headers(headers, session_cookie_name);
 
     let mut x_api_keys = headers.get_all("x-api-key").iter();
     let x_api_key = match (x_api_keys.next(), x_api_keys.next()) {
@@ -146,10 +161,12 @@ pub fn parse_auth_channel(
     let bearer_key = match (auth_headers.next(), auth_headers.next()) {
         (Some(v), None) => {
             let text = v.to_str().map_err(|_| AuthChannelError::MalformedHeader)?;
-            let token = text
-                .strip_prefix("Bearer ")
-                .or_else(|| text.strip_prefix("bearer "))
+            let (scheme, token) = text
+                .split_once(' ')
                 .ok_or(AuthChannelError::MalformedHeader)?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return Err(AuthChannelError::MalformedHeader);
+            }
             Some(validate_api_key_token(token)?)
         }
         (Some(_), Some(_)) => return Err(AuthChannelError::MalformedHeader),
@@ -162,17 +179,23 @@ pub fn parse_auth_channel(
         (None, None) => None,
     };
 
-    match (session_cookie, api_key) {
-        (Some(_), Some(_)) => Err(AuthChannelError::MixedAuth),
-        (None, Some(k)) => Ok(AuthChannel::ApiKey {
+    if has_cookie_header && api_key.is_some() {
+        return Err(AuthChannelError::MixedAuth);
+    }
+
+    if let Some(k) = api_key {
+        return Ok(AuthChannel::ApiKey {
             token: SecretText::new(k),
-            has_cookie_header,
-        }),
-        (Some(s), None) => Ok(AuthChannel::Session {
+            has_cookie_header: false,
+        });
+    }
+
+    match cookie_from_headers_strict(headers, session_cookie_name)? {
+        Some(s) => Ok(AuthChannel::Session {
             token: SecretText::new(s),
             has_cookie_header: true,
         }),
-        (None, None) => Err(AuthChannelError::Missing),
+        None => Err(AuthChannelError::Missing),
     }
 }
 
@@ -191,10 +214,30 @@ pub struct CallerContext {
     pub group_ids: Vec<Id>,
     /// API key ID when authenticated via API key.
     pub token_id: Option<Id>,
+    /// API key scopes (`None` for browser session auth, `Some(scopes)` for API keys).
+    pub scopes: Option<Vec<String>>,
     /// `true` when `roles` contains `"owner"` or `"admin"`.
     pub is_admin: bool,
     /// Channel used to authenticate this request.
     pub channel: AuthChannelKind,
+    /// Client peer IP address when available from connection info.
+    pub ip: Option<String>,
+    /// Sanitized `User-Agent` header when present.
+    pub user_agent: Option<String>,
+}
+
+impl CallerContext {
+    /// Return `true` for browser sessions (`scopes == None`) or when the API key grants
+    /// `"*"`, `"vault:admin"`, or `required`.
+    #[must_use]
+    pub fn has_scope(&self, required: &str) -> bool {
+        let Some(scopes) = &self.scopes else {
+            return true;
+        };
+        scopes
+            .iter()
+            .any(|s| s == "*" || s == "vault:admin" || s == required)
+    }
 }
 
 fn is_unsafe_method(method: &Method) -> bool {
@@ -219,12 +262,14 @@ fn verify_origin_and_csrf(state: &VaultServerState, headers: &HeaderMap) -> Resu
     if !state
         .allowed_origins
         .iter()
-        .any(|allowed| origin_matches(allowed, origin))
+        .any(|allowed| origin_matches(allowed, origin) && allowed == origin)
     {
         return Err(fail_json(StatusCode::FORBIDDEN, "origin"));
     }
 
-    let cookie_csrf = cookie_from_headers(headers, state.csrf_cookie_name())
+    let cookie_csrf = cookie_from_headers_strict(headers, state.csrf_cookie_name())
+        .ok()
+        .flatten()
         .ok_or_else(|| fail_json(StatusCode::FORBIDDEN, "csrf"))?;
     let mut csrf_headers = headers.get_all("x-csrf-token").iter();
     let header_csrf = match (csrf_headers.next(), csrf_headers.next()) {
@@ -239,9 +284,10 @@ fn verify_origin_and_csrf(state: &VaultServerState, headers: &HeaderMap) -> Resu
     Ok(())
 }
 
-fn rotated_csrf_cookie_header(state: &VaultServerState) -> Option<HeaderValue> {
+fn rotated_csrf_cookie_header(state: &VaultServerState) -> Result<HeaderValue, Response> {
     let mut raw = [0u8; 16];
-    getrandom::fill(&mut raw).ok()?;
+    getrandom::fill(&mut raw)
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let mut hex = String::with_capacity(32);
     for b in raw {
         use std::fmt::Write as _;
@@ -252,7 +298,41 @@ fn rotated_csrf_cookie_header(state: &VaultServerState) -> Option<HeaderValue> {
         "{}={hex}; Path=/; SameSite=Lax{secure_attr}",
         state.csrf_cookie_name()
     );
-    HeaderValue::from_str(&val).ok()
+    HeaderValue::from_str(&val)
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+}
+
+fn sanitize_audit_header(raw: &str, max_bytes: usize) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() <= max_bytes {
+        return Some(cleaned);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    (!cleaned[..end].is_empty()).then(|| cleaned[..end].to_owned())
+}
+
+fn extract_peer_ip(request: &Request) -> Option<String> {
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .and_then(|ConnectInfo(addr)| sanitize_audit_header(&addr.ip().to_string(), 64))
+}
+
+fn extract_user_agent(request: &Request) -> Option<String> {
+    request
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| sanitize_audit_header(s, 512))
 }
 
 /// Dual-channel auth middleware protecting all `/api/v1/**` routes.
@@ -276,6 +356,8 @@ pub async fn vault_auth_middleware(
     };
 
     let unsafe_method = is_unsafe_method(request.method());
+    let peer_ip = extract_peer_ip(&request);
+    let user_agent = extract_user_agent(&request);
     let now = Timestamp::now_utc();
     let auth = Auth::new(
         &*state.auth_store,
@@ -284,11 +366,19 @@ pub async fn vault_auth_middleware(
     )
     .auditing(true);
 
-    let (caller, should_rotate_csrf) = match channel {
+    let (caller, rotated_csrf_hdr) = match channel {
         AuthChannel::Session { token, .. } => {
             if unsafe_method && let Err(resp) = verify_origin_and_csrf(&state, request.headers()) {
                 return resp;
             }
+            let rotated_csrf = if unsafe_method {
+                match rotated_csrf_cookie_header(&state) {
+                    Ok(hdr) => Some(hdr),
+                    Err(resp) => return resp,
+                }
+            } else {
+                None
+            };
             let mut session = match auth.resolve_session_readonly(token.as_str(), now).await {
                 Ok(s) => s,
                 Err(AuthError::Unauthorized) => {
@@ -325,23 +415,16 @@ pub async fn vault_auth_middleware(
                     roles,
                     group_ids,
                     token_id: None,
+                    scopes: None,
                     is_admin,
                     channel: AuthChannelKind::Session,
+                    ip: peer_ip,
+                    user_agent,
                 },
-                unsafe_method,
+                rotated_csrf,
             )
         }
-        AuthChannel::ApiKey {
-            token,
-            has_cookie_header,
-        } => {
-            // API keys are exempt from Origin/CSRF ONLY when Cookie header is absent!
-            if has_cookie_header
-                && unsafe_method
-                && let Err(resp) = verify_origin_and_csrf(&state, request.headers())
-            {
-                return resp;
-            }
+        AuthChannel::ApiKey { token, .. } => {
             let Ok(keys) = ApiKeys::new(
                 &*state.auth_store,
                 *state.digest_key.as_bytes(),
@@ -383,8 +466,11 @@ pub async fn vault_auth_middleware(
                         roles,
                         group_ids,
                         token_id: Some(api_key.id),
+                        scopes: Some(api_key.scopes),
                         is_admin,
                         channel: AuthChannelKind::ApiKey,
+                        ip: peer_ip,
+                        user_agent,
                     }
                 }
                 ApiKeyOwner::ServiceAccount(sa_id) => {
@@ -402,18 +488,21 @@ pub async fn vault_auth_middleware(
                         roles,
                         group_ids,
                         token_id: Some(api_key.id),
+                        scopes: Some(api_key.scopes),
                         is_admin,
                         channel: AuthChannelKind::ApiKey,
+                        ip: peer_ip,
+                        user_agent,
                     }
                 }
             };
-            (caller, false)
+            (caller, None)
         }
     };
 
     request.extensions_mut().insert(caller);
     let mut response = next.run(request).await;
-    if should_rotate_csrf && let Some(hdr) = rotated_csrf_cookie_header(&state) {
+    if let Some(hdr) = rotated_csrf_hdr {
         response.headers_mut().append(header::SET_COOKIE, hdr);
     }
     response

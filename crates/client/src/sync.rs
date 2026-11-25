@@ -3,12 +3,12 @@
 use std::collections::{HashMap, HashSet};
 
 use vaelsguard_core::api::{
-    CertMetaInputDto, CreateItemRequestDto, ItemDetailDto, ItemPayloadDto, KeyMetaInputDto,
-    RevealItemResponseDto, UpdateItemRequestDto,
+    CertMetaInputDto, CreateItemRequestDto, ItemDetailDto, ItemPayloadDto, ItemSummaryDto,
+    KeyMetaInputDto, RevealItemResponseDto, UpdateItemRequestDto,
 };
 use vaelsguard_core::{
-    ChangeEntityKind, ChangeOp, Id, Timestamp, VaultItemKind, VaultPath, VaultStore as _,
-    VaultSyncRemote, floor_micros,
+    ChangeEntityKind, ChangeOp, Id, StoreError, Timestamp, VaultChangeLog, VaultItemKind,
+    VaultPath, VaultStore as _, VaultSyncRemote, floor_micros,
 };
 
 use crate::error::ClientError;
@@ -82,16 +82,46 @@ fn build_conflict_path(
     Err(ClientError::Conflict)
 }
 
+async fn collect_local_changes_since(
+    local: &LocalVaultClient,
+    local_vault_id: Id,
+    since_seq: u64,
+) -> Result<Vec<VaultChangeLog>, ClientError> {
+    const BATCH_LIMIT: usize = 1000;
+    let mut cursor = since_seq;
+    let mut all = Vec::new();
+    loop {
+        let batch = local
+            .store()
+            .list_changes(local.tenant_id(), local_vault_id, cursor, BATCH_LIMIT)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        let count = batch.len();
+        cursor = batch.last().expect("non-empty batch").sync_seq;
+        all.extend(batch);
+        if count < BATCH_LIMIT {
+            break;
+        }
+    }
+    Ok(all)
+}
+
 /// Synchronize a `local_single_user` vault with a `ServerSealed` remote vault on `vaelsguard-server`.
 ///
-/// - Pulls remote changes since `last_pulled_seq` and upserts them locally.
+/// - Pulls remote changes since `last_pulled_seq` and upserts/revokes/purges them locally.
 /// - Detects same-path dual modifications since the last sync, preserving both copies by
 ///   saving the local version to `<path>-conflict-<ts>` and applying the remote version to `<path>`.
-/// - Pushes local changes since `last_pushed_seq` (including any preserved conflict copies) to remote.
+/// - Pushes local changes since `last_pushed_seq` (including conflict copies, revocations, and
+///   hard-purge tombstones) to remote, advancing `last_pushed_seq` only to the contiguous `sync_seq`
+///   actually handled.
 /// - Persists updated sync watermarks in `vault_sync_remote`.
 ///
 /// # Errors
-/// Returns [`ClientError`] if local is locked, remote is sealed/unreachable, or sync operations fail.
+/// Returns [`ClientError`] if local is locked, remote is sealed/unreachable, sync history was
+/// truncated (`pull_cursor < min_sync_seq`), remote binding mismatches `remote_vault_id`, or sync
+/// operations fail.
 #[allow(clippy::too_many_lines)]
 pub async fn sync_vault(
     local: &LocalVaultClient,
@@ -110,16 +140,21 @@ pub async fn sync_vault(
     let existing_remotes = local.store().list_sync_remotes(local_vault_id).await?;
     let existing_binding = existing_remotes
         .into_iter()
-        .find(|r| r.remote_url == remote.base_url() && r.remote_vault_id == remote_vault_id);
+        .find(|r| r.remote_url == remote.base_url());
+    if let Some(ref b) = existing_binding
+        && (b.remote_vault_id != remote_vault_id || b.remote_tenant_id != remote_vault.tenant_id)
+    {
+        return Err(ClientError::Conflict);
+    }
 
+    let binding_id = existing_binding.as_ref().map_or_else(Id::now_v7, |r| r.id);
     let last_pushed_seq = existing_binding.as_ref().map_or(0, |r| r.last_pushed_seq);
-    let mut pull_cursor = existing_binding.as_ref().map_or(0, |r| r.last_pulled_seq);
+    let initial_pulled_seq = existing_binding.as_ref().map_or(0, |r| r.last_pulled_seq);
+    let mut pull_cursor = initial_pulled_seq;
 
     // Snapshot local changes since last_pushed_seq before pull mutates local state.
-    let pre_pull_local_changes = local
-        .store()
-        .list_changes(local.tenant_id(), local_vault_id, last_pushed_seq, 4096)
-        .await?;
+    let pre_pull_local_changes =
+        collect_local_changes_since(local, local_vault_id, last_pushed_seq).await?;
     let mut locally_modified_ids = HashSet::new();
     for ch in &pre_pull_local_changes {
         if matches!(
@@ -130,12 +165,26 @@ pub async fn sync_vault(
         }
     }
 
+    let local_folders: HashSet<Id> = local
+        .list_folders(local_vault_id, false)
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    let remote_folders: HashSet<Id> = remote
+        .list_folders(remote_vault_id)
+        .await?
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+
     let local_items_before = local.list_items(local_vault_id, None, true, None).await?;
-    let mut local_by_key: HashMap<(VaultItemKind, String), vaelsguard_core::api::ItemSummaryDto> =
-        HashMap::new();
+    let mut local_by_key: HashMap<(VaultItemKind, String), ItemSummaryDto> = HashMap::new();
+    let mut local_by_id: HashMap<Id, ItemSummaryDto> = HashMap::new();
     let mut existing_paths: HashSet<String> = HashSet::new();
     for item in local_items_before {
         existing_paths.insert(item.path.clone());
+        local_by_id.insert(item.id, item.clone());
         local_by_key.insert((item.item_kind, item.path.clone()), item);
     }
 
@@ -143,12 +192,16 @@ pub async fn sync_vault(
     let mut pulled_local_item_ids: HashSet<Id> = HashSet::new();
     let mut seen_remote_item_ids: HashSet<Id> = HashSet::new();
     let now = floor_micros(Timestamp::now_utc())?;
+    let created_at = existing_binding.as_ref().map_or(now, |r| r.created_at);
 
     // Step 1: Pull remote changes.
     loop {
         let batch = remote
             .list_changes(remote_vault_id, pull_cursor, 200)
             .await?;
+        if pull_cursor > 0 && pull_cursor < batch.min_sync_seq {
+            return Err(ClientError::Conflict);
+        }
         if batch.changes.is_empty() {
             break;
         }
@@ -160,7 +213,22 @@ pub async fn sync_vault(
             ) {
                 continue;
             }
-            if ch.op == ChangeOp::Delete || !seen_remote_item_ids.insert(ch.entity_id) {
+            if ch.op == ChangeOp::Delete {
+                if let Some(existing_local) = local_by_id.get(&ch.entity_id).cloned()
+                    && !locally_modified_ids.contains(&existing_local.id)
+                    && let Ok(detail) = local.get_item(local_vault_id, existing_local.id).await
+                {
+                    local
+                        .purge_item(local_vault_id, existing_local.id, detail.item.row_version)
+                        .await?;
+                    local_by_id.remove(&existing_local.id);
+                    local_by_key.remove(&(detail.item.item_kind, detail.item.path));
+                    pulled_local_item_ids.insert(existing_local.id);
+                    report.pulled += 1;
+                }
+                continue;
+            }
+            if !seen_remote_item_ids.insert(ch.entity_id) {
                 continue;
             }
 
@@ -173,9 +241,13 @@ pub async fn sync_vault(
                 remote_detail.item.item_kind,
                 remote_detail.item.path.clone(),
             );
+            let existing_local = local_by_key
+                .get(&key)
+                .or_else(|| local_by_id.get(&remote_detail.item.id))
+                .cloned();
 
             if remote_detail.item.deleted_at.is_some() {
-                if let Some(existing_local) = local_by_key.get(&key)
+                if let Some(existing_local) = existing_local
                     && existing_local.deleted_at.is_none()
                     && !locally_modified_ids.contains(&existing_local.id)
                 {
@@ -188,6 +260,30 @@ pub async fn sync_vault(
                         .await?;
                     pulled_local_item_ids.insert(existing_local.id);
                     report.pulled += 1;
+                }
+                continue;
+            }
+
+            if remote_detail
+                .key_meta
+                .as_ref()
+                .is_some_and(|km| km.revoked_at.is_some())
+            {
+                if let Some(existing_local) = existing_local {
+                    let local_detail = local.get_item(local_vault_id, existing_local.id).await?;
+                    if let Some(local_km) = local_detail.key_meta
+                        && local_km.revoked_at.is_none()
+                    {
+                        local
+                            .revoke_key_item(
+                                local_vault_id,
+                                existing_local.id,
+                                local_km.row_version,
+                            )
+                            .await?;
+                        pulled_local_item_ids.insert(existing_local.id);
+                        report.pulled += 1;
+                    }
                 }
                 continue;
             }
@@ -209,7 +305,7 @@ pub async fn sync_vault(
             let cert_meta = detail_to_cert_input(&remote_detail);
             let key_meta = detail_to_key_input(&remote_detail);
 
-            if let Some(existing_local) = local_by_key.get(&key).cloned() {
+            if let Some(existing_local) = existing_local {
                 if existing_local.deleted_at.is_some() {
                     local
                         .restore_item(
@@ -238,7 +334,10 @@ pub async fn sync_vault(
                         version_id: None,
                         item_kind: existing_local.item_kind,
                         path: conflict_path.clone(),
-                        folder_id: None,
+                        folder_id: local_detail
+                            .item
+                            .folder_id
+                            .filter(|fid| local_folders.contains(fid)),
                         title: local_detail.item.title.clone(),
                         tags: local_detail.item.tags.clone(),
                         summary: local_detail.item.summary.clone(),
@@ -253,7 +352,12 @@ pub async fn sync_vault(
                         cert_meta: detail_to_cert_input(&local_detail),
                         login_index: Vec::new(),
                     };
-                    local.create_item(local_vault_id, conflict_req).await?;
+                    let conflict_created = local.create_item(local_vault_id, conflict_req).await?;
+                    local_by_id.insert(conflict_created.id, conflict_created.clone());
+                    local_by_key.insert(
+                        (conflict_created.item_kind, conflict_created.path.clone()),
+                        conflict_created,
+                    );
                     report.conflicts.push(SyncConflict {
                         item_kind: existing_local.item_kind,
                         path: existing_local.path.clone(),
@@ -261,6 +365,11 @@ pub async fn sync_vault(
                     });
                 }
 
+                let target_folder_id = remote_detail
+                    .item
+                    .folder_id
+                    .filter(|fid| local_folders.contains(fid))
+                    .or(local_detail.item.folder_id);
                 let updated = local
                     .update_item(
                         local_vault_id,
@@ -269,7 +378,7 @@ pub async fn sync_vault(
                             expected_row_version: row_ver,
                             version_id: None,
                             path: remote_detail.item.path.clone(),
-                            folder_id: None,
+                            folder_id: target_folder_id,
                             title: remote_detail.item.title.clone(),
                             tags: remote_detail.item.tags.clone(),
                             summary: remote_detail.item.summary.clone(),
@@ -285,6 +394,7 @@ pub async fn sync_vault(
                     )
                     .await?;
                 pulled_local_item_ids.insert(updated.id);
+                local_by_id.insert(updated.id, updated.clone());
                 local_by_key.insert(key, updated);
                 report.pulled += 1;
             } else {
@@ -292,11 +402,14 @@ pub async fn sync_vault(
                     .create_item(
                         local_vault_id,
                         CreateItemRequestDto {
-                            id: None,
+                            id: Some(remote_detail.item.id),
                             version_id: None,
                             item_kind: remote_detail.item.item_kind,
                             path: remote_detail.item.path.clone(),
-                            folder_id: None,
+                            folder_id: remote_detail
+                                .item
+                                .folder_id
+                                .filter(|fid| local_folders.contains(fid)),
                             title: remote_detail.item.title.clone(),
                             tags: remote_detail.item.tags.clone(),
                             summary: remote_detail.item.summary.clone(),
@@ -315,46 +428,94 @@ pub async fn sync_vault(
                     .await?;
                 existing_paths.insert(created.path.clone());
                 pulled_local_item_ids.insert(created.id);
+                local_by_id.insert(created.id, created.clone());
                 local_by_key.insert(key, created);
                 report.pulled += 1;
             }
         }
     }
 
+    // Persist `last_pulled_seq` immediately after Step 1 so Step 2 retries cannot create
+    // false conflicts on already-pulled items.
+    if pull_cursor > initial_pulled_seq || existing_binding.is_none() {
+        local
+            .store()
+            .upsert_sync_remote(&VaultSyncRemote {
+                id: binding_id,
+                vault_id: local_vault_id,
+                remote_url: remote.base_url().to_owned(),
+                remote_tenant_id: remote_vault.tenant_id,
+                remote_vault_id,
+                last_pushed_seq,
+                last_pulled_seq: pull_cursor,
+                last_synced_at: Some(now),
+                created_at,
+                updated_at: now,
+            })
+            .await?;
+    }
+
     // Step 2: Push local changes since last_pushed_seq (excluding items just pulled from remote).
-    let post_pull_local_changes = local
-        .store()
-        .list_changes(local.tenant_id(), local_vault_id, last_pushed_seq, 4096)
-        .await?;
+    let post_pull_local_changes =
+        collect_local_changes_since(local, local_vault_id, last_pushed_seq).await?;
     let mut push_ids: Vec<Id> = Vec::new();
     let mut push_seen: HashSet<Id> = HashSet::new();
-    for ch in post_pull_local_changes {
+    let mut latest_local_op: HashMap<Id, ChangeOp> = HashMap::new();
+    for ch in &post_pull_local_changes {
         if matches!(
             ch.entity_kind,
             ChangeEntityKind::Item | ChangeEntityKind::ItemVersion
         ) && !pulled_local_item_ids.contains(&ch.entity_id)
-            && push_seen.insert(ch.entity_id)
         {
-            push_ids.push(ch.entity_id);
+            latest_local_op.insert(ch.entity_id, ch.op);
+            if push_seen.insert(ch.entity_id) {
+                push_ids.push(ch.entity_id);
+            }
         }
     }
 
+    let mut pushed_ok_ids: HashSet<Id> = HashSet::new();
     if !push_ids.is_empty() {
         let remote_items = remote.list_items(remote_vault_id, None, true, None).await?;
-        let mut remote_by_key: HashMap<(VaultItemKind, String), _> = HashMap::new();
+        let mut remote_by_key: HashMap<(VaultItemKind, String), ItemSummaryDto> = HashMap::new();
+        let mut remote_by_id: HashMap<Id, ItemSummaryDto> = HashMap::new();
         for ri in remote_items {
+            remote_by_id.insert(ri.id, ri.clone());
             remote_by_key.insert((ri.item_kind, ri.path.clone()), ri);
         }
 
         for local_item_id in push_ids {
+            let op = latest_local_op
+                .get(&local_item_id)
+                .copied()
+                .unwrap_or(ChangeOp::Upsert);
             let local_detail = match local.get_item(local_vault_id, local_item_id).await {
                 Ok(d) => d,
-                Err(ClientError::NotFound) => continue,
+                Err(ClientError::NotFound | ClientError::Store(StoreError::NotFound))
+                    if op == ChangeOp::Delete =>
+                {
+                    if let Some(ri) = remote_by_id.get(&local_item_id).cloned() {
+                        remote
+                            .delete_item(remote_vault_id, ri.id, true, Some(ri.row_version))
+                            .await?;
+                        remote_by_id.remove(&ri.id);
+                        remote_by_key.remove(&(ri.item_kind, ri.path));
+                        report.pushed += 1;
+                    }
+                    pushed_ok_ids.insert(local_item_id);
+                    continue;
+                }
+                Err(ClientError::NotFound | ClientError::Store(StoreError::NotFound)) => continue,
                 Err(e) => return Err(e),
             };
             let key = (local_detail.item.item_kind, local_detail.item.path.clone());
+            let matched_remote = remote_by_key
+                .get(&key)
+                .or_else(|| remote_by_id.get(&local_item_id))
+                .cloned();
+
             if local_detail.item.deleted_at.is_some() {
-                if let Some(ri) = remote_by_key.get(&key)
+                if let Some(ri) = matched_remote
                     && ri.deleted_at.is_none()
                 {
                     remote
@@ -362,26 +523,54 @@ pub async fn sync_vault(
                         .await?;
                     report.pushed += 1;
                 }
+                pushed_ok_ids.insert(local_item_id);
+                continue;
+            }
+
+            if local_detail
+                .key_meta
+                .as_ref()
+                .is_some_and(|km| km.revoked_at.is_some())
+            {
+                if let Some(ri) = matched_remote {
+                    let latest_remote = remote.get_item(remote_vault_id, ri.id).await?;
+                    if let Some(remote_km) = latest_remote.key_meta
+                        && remote_km.revoked_at.is_none()
+                    {
+                        remote
+                            .revoke_key_item(remote_vault_id, ri.id, Some(remote_km.row_version))
+                            .await?;
+                        report.pushed += 1;
+                    }
+                    pushed_ok_ids.insert(local_item_id);
+                }
                 continue;
             }
 
             let payload: ItemPayloadDto =
                 match local.reveal_item(local_vault_id, local_item_id, None).await {
                     Ok(p) => p,
-                    Err(ClientError::KeyRevoked) => continue,
+                    Err(ClientError::KeyRevoked | ClientError::Store(StoreError::Revoked)) => {
+                        continue;
+                    }
                     Err(e) => return Err(e),
                 };
             let cert_meta = detail_to_cert_input(&local_detail);
             let key_meta = detail_to_key_input(&local_detail);
 
-            if let Some(ri) = remote_by_key.get(&key) {
+            if let Some(ri) = matched_remote {
                 if ri.deleted_at.is_some() {
                     remote
                         .restore_item(remote_vault_id, ri.id, Some(ri.row_version))
                         .await?;
                 }
                 let latest_remote = remote.get_item(remote_vault_id, ri.id).await?;
-                remote
+                let target_folder_id = local_detail
+                    .item
+                    .folder_id
+                    .filter(|fid| remote_folders.contains(fid))
+                    .or(latest_remote.item.folder_id);
+                let updated = remote
                     .update_item(
                         remote_vault_id,
                         ri.id,
@@ -389,7 +578,7 @@ pub async fn sync_vault(
                             expected_row_version: latest_remote.item.row_version,
                             version_id: None,
                             path: local_detail.item.path.clone(),
-                            folder_id: None,
+                            folder_id: target_folder_id,
                             title: local_detail.item.title.clone(),
                             tags: local_detail.item.tags.clone(),
                             summary: local_detail.item.summary.clone(),
@@ -404,17 +593,23 @@ pub async fn sync_vault(
                         },
                     )
                     .await?;
+                remote_by_id.insert(updated.id, updated.clone());
+                remote_by_key.insert(key, updated);
+                pushed_ok_ids.insert(local_item_id);
                 report.pushed += 1;
             } else {
                 let created = remote
                     .create_item(
                         remote_vault_id,
                         &CreateItemRequestDto {
-                            id: None,
+                            id: Some(local_detail.item.id),
                             version_id: None,
                             item_kind: local_detail.item.item_kind,
                             path: local_detail.item.path.clone(),
-                            folder_id: None,
+                            folder_id: local_detail
+                                .item
+                                .folder_id
+                                .filter(|fid| remote_folders.contains(fid)),
                             title: local_detail.item.title.clone(),
                             tags: local_detail.item.tags.clone(),
                             summary: local_detail.item.summary.clone(),
@@ -431,18 +626,34 @@ pub async fn sync_vault(
                         },
                     )
                     .await?;
+                remote_by_id.insert(created.id, created.clone());
                 remote_by_key.insert(key, created);
+                pushed_ok_ids.insert(local_item_id);
                 report.pushed += 1;
             }
         }
     }
 
-    // Step 3: Persist updated watermarks.
-    let final_local_vault = local.get_vault(local_vault_id).await?;
-    let new_pushed_seq = final_local_vault.sync_seq;
+    // Step 3: Advance `last_pushed_seq` ONLY across the contiguous prefix of local change rows
+    // actually handled (never jump over unhandled rows to `final_local_vault.sync_seq`).
+    let mut new_pushed_seq = last_pushed_seq;
+    for ch in &post_pull_local_changes {
+        let handled = match ch.entity_kind {
+            ChangeEntityKind::Item | ChangeEntityKind::ItemVersion => {
+                pulled_local_item_ids.contains(&ch.entity_id)
+                    || pushed_ok_ids.contains(&ch.entity_id)
+            }
+            _ => true,
+        };
+        if !handled {
+            break;
+        }
+        new_pushed_seq = ch.sync_seq;
+    }
+
     let new_pulled_seq = pull_cursor;
     let remote_rec = VaultSyncRemote {
-        id: existing_binding.as_ref().map_or_else(Id::now_v7, |r| r.id),
+        id: binding_id,
         vault_id: local_vault_id,
         remote_url: remote.base_url().to_owned(),
         remote_tenant_id: remote_vault.tenant_id,
@@ -450,7 +661,7 @@ pub async fn sync_vault(
         last_pushed_seq: new_pushed_seq,
         last_pulled_seq: new_pulled_seq,
         last_synced_at: Some(now),
-        created_at: existing_binding.as_ref().map_or(now, |r| r.created_at),
+        created_at,
         updated_at: now,
     };
     local.store().upsert_sync_remote(&remote_rec).await?;

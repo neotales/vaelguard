@@ -5,15 +5,15 @@
 use std::collections::{BTreeSet, HashMap};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, State};
-use axum::http::StatusCode;
-use axum::middleware;
+use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use neotales_dbapi::{DbType, Parameter, Pool as _, QueryOptions, SqlitePool as _, Value};
 use neotales_x_auth::{ApiKeys, Auth, Policy, token_digest};
-use neotales_x_auth_core::{AuthError, AuthStore as _};
+use neotales_x_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -32,12 +32,13 @@ use vaelsguard_core::api::{
 };
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CreateItemRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody,
-    Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, Payload,
-    PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBody, SecretText, SlotLayer,
-    StoreError, Timestamp, Vault, VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta,
-    VaultFolder, VaultGrant, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
-    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSlug,
-    VaultStore, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
+    GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, ItemMetadataBody, KeyBody,
+    KeyBodyFormat, KeyBytes, KeyStatus, Payload, PayloadCodec, PrincipalKind,
+    PutItemVersionRequest, SecretBody, SecretText, SlotLayer, StoreError, Timestamp, Vault,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultFolder, VaultGrant,
+    VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultKeyMeta, VaultKeySlot,
+    VaultKind, VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSlug, VaultStore, floor_micros,
+    format_rfc3339_micros, parse_rfc3339_micros, validate_uuid_v7,
 };
 use vaelsguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
@@ -46,16 +47,90 @@ use zeroize::Zeroizing;
 
 use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
 use crate::vault_query::{
-    parse_audit_query, parse_changes_query, parse_items_query, parse_optional_item_id_query,
-    parse_purge_query,
+    parse_audit_query, parse_changes_query, parse_delete_item_query, parse_items_query,
+    parse_optional_item_id_query, parse_row_version_query,
 };
 use crate::vault_state::{DEFAULT_KEK_ID, UnsealError, VaultServerState, decode_key_hex};
 
 /// Maximum JSON request body size across `/api/v1/**` (`256 KiB`).
 const MAX_API_BODY_BYTES: usize = 256 * 1024;
 
+/// Allowed API key scopes accepted by `POST /api/v1/api-keys`.
+const ALLOWED_API_KEY_SCOPES: [&str; 8] = [
+    "vault:read",
+    "vault:reveal",
+    "vault:write",
+    "vault:delete",
+    "vault:admin",
+    "audit:read",
+    "keys:manage",
+    "*",
+];
+
+async fn require_unsealed_middleware(
+    State(state): State<VaultServerState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.is_sealed().await {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_sealed");
+    }
+    next.run(request).await
+}
+
 /// Build the `/api/v1` router protected by dual-channel auth, body limit, and `no-store`.
 pub fn vault_api_router(state: VaultServerState) -> Router {
+    let vaults_router = Router::new()
+        .route("/vaults", get(list_vaults).post(create_vault))
+        .route("/vaults/{vault_id}", delete(delete_vault))
+        .route(
+            "/vaults/{vault_id}/folders",
+            get(list_folders).post(create_folder),
+        )
+        .route(
+            "/vaults/{vault_id}/folders/{folder_id}",
+            delete(delete_folder),
+        )
+        .route(
+            "/vaults/{vault_id}/items",
+            get(list_items).post(create_item),
+        )
+        .route(
+            "/vaults/{vault_id}/items/{item_id}",
+            get(get_item).put(update_item).delete(delete_item),
+        )
+        .route(
+            "/vaults/{vault_id}/items/{item_id}/reveal",
+            post(reveal_item),
+        )
+        .route(
+            "/vaults/{vault_id}/items/{item_id}/versions",
+            get(list_item_versions),
+        )
+        .route(
+            "/vaults/{vault_id}/items/{item_id}/restore",
+            post(restore_item),
+        )
+        .route(
+            "/vaults/{vault_id}/items/{item_id}/revoke",
+            post(revoke_key_item),
+        )
+        .route(
+            "/vaults/{vault_id}/links",
+            get(list_links).post(create_link),
+        )
+        .route("/vaults/{vault_id}/links/{link_id}", delete(delete_link))
+        .route(
+            "/vaults/{vault_id}/grants",
+            get(list_grants).post(create_grant),
+        )
+        .route("/vaults/{vault_id}/grants/{grant_id}", delete(delete_grant))
+        .route("/vaults/{vault_id}/changes", get(list_changes))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_unsealed_middleware,
+        ));
+
     let authed = Router::new()
         // Identity, API keys, roles, members
         .route("/me", get(get_me))
@@ -69,41 +144,8 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/vault/status", get(get_vault_status))
         .route("/vault/unseal", post(post_vault_unseal))
         .route("/vault/seal", post(post_vault_seal))
-        // Vaults, folders, items, links, grants, changes, audit
-        .route("/vaults", get(list_vaults).post(create_vault))
-        .route("/vaults/{vault_id}", delete(delete_vault))
-        .route(
-            "/vaults/{vault_id}/folders",
-            get(list_folders).post(create_folder),
-        )
-        .route(
-            "/vaults/{vault_id}/folders/{folder_id}",
-            delete(delete_folder),
-        )
-        .route("/vaults/{vault_id}/items", get(list_items).post(create_item))
-        .route(
-            "/vaults/{vault_id}/items/{item_id}",
-            get(get_item).put(update_item).delete(delete_item),
-        )
-        .route("/vaults/{vault_id}/items/{item_id}/reveal", post(reveal_item))
-        .route(
-            "/vaults/{vault_id}/items/{item_id}/versions",
-            get(list_item_versions),
-        )
-        .route(
-            "/vaults/{vault_id}/items/{item_id}/restore",
-            post(restore_item),
-        )
-        .route("/vaults/{vault_id}/items/{item_id}/revoke", post(revoke_key_item))
-        .route("/vaults/{vault_id}/links", get(list_links).post(create_link))
-        .route("/vaults/{vault_id}/links/{link_id}", delete(delete_link))
-        .route(
-            "/vaults/{vault_id}/grants",
-            get(list_grants).post(create_grant),
-        )
-        .route("/vaults/{vault_id}/grants/{grant_id}", delete(delete_grant))
-        .route("/vaults/{vault_id}/changes", get(list_changes))
         .route("/audit", get(list_audit))
+        .merge(vaults_router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             vault_auth_middleware,
@@ -165,6 +207,59 @@ fn parse_optional_row_version(bytes: &[u8]) -> Result<Option<u64>, Response> {
     Ok(Some(body.expected_row_version))
 }
 
+fn parse_if_match_row_version(headers: &HeaderMap) -> Result<Option<u64>, Response> {
+    let mut vals = headers.get_all(header::IF_MATCH).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_if_match"));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_if_match"))?
+        .trim();
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let ver = inner
+        .parse::<u64>()
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_if_match"))?;
+    Ok(Some(ver))
+}
+
+fn resolve_expected_row_version(
+    headers: &HeaderMap,
+    query_ver: Option<u64>,
+    body: &[u8],
+    current_ver: u64,
+) -> Result<u64, Response> {
+    let if_match_ver = parse_if_match_row_version(headers)?;
+    let body_ver = parse_optional_row_version(body)?;
+    let mut chosen = None;
+    for candidate in [query_ver, if_match_ver, body_ver].into_iter().flatten() {
+        if let Some(prev) = chosen
+            && prev != candidate
+        {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "conflicting_expected_row_version",
+            ));
+        }
+        chosen = Some(candidate);
+    }
+    Ok(chosen.unwrap_or(current_ver))
+}
+
+fn require_scope(caller: &CallerContext, scope: &str) -> Result<(), Response> {
+    if caller.has_scope(scope) {
+        Ok(())
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, "insufficient_scope"))
+    }
+}
+
 fn now_micros() -> Result<Timestamp, Response> {
     floor_micros(Timestamp::now_utc())
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
@@ -184,6 +279,10 @@ fn is_vault_owner(vault: &Vault, caller: &CallerContext) -> bool {
         }
         VaultOwnerKind::Tenant => false,
     }
+}
+
+fn is_role_owner(caller: &CallerContext) -> bool {
+    caller.roles.iter().any(|r| r == "owner")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,8 +307,8 @@ fn make_audit_input(
         subject_kind: subject_kind.map(str::to_owned),
         subject_id,
         outcome,
-        ip: None,
-        user_agent: None,
+        ip: caller.ip.clone(),
+        user_agent: caller.user_agent.clone(),
         detail_code: detail_code.map(str::to_owned),
         created_at: now,
     }
@@ -223,22 +322,138 @@ async fn record_denied_audit(
     subject_kind: Option<&str>,
     subject_id: Option<Id>,
     detail: &str,
-) {
-    if let Ok(now) = now_micros() {
-        let _ = state
-            .vault_store
-            .append_audit(make_audit_input(
-                caller,
-                vault_id,
-                action,
-                subject_kind,
-                subject_id,
-                AuditOutcome::Denied,
-                Some(detail),
-                now,
-            ))
-            .await;
+) -> Result<(), Response> {
+    let now = now_micros()?;
+    state
+        .vault_store
+        .append_audit(make_audit_input(
+            caller,
+            vault_id,
+            action,
+            subject_kind,
+            subject_id,
+            AuditOutcome::Denied,
+            Some(detail),
+            now,
+        ))
+        .await
+        .map_err(map_store_error)?;
+    Ok(())
+}
+
+async fn has_effective_capability(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault: &Vault,
+    folder_id: Option<Id>,
+    item_id: Option<Id>,
+    required: VaultCapability,
+    now: Timestamp,
+) -> Result<bool, Response> {
+    let (allowed, explicit_denied) = state
+        .vault_store
+        .evaluate_effective_grants(&EvalGrantRequest {
+            tenant_id: caller.tenant_id,
+            vault_id: vault.id,
+            folder_id,
+            item_id,
+            principal_kind: caller.principal_kind,
+            principal_id: caller.user_id,
+            group_ids: caller.group_ids.clone(),
+            now,
+        })
+        .await
+        .map_err(map_store_error)?;
+    if explicit_denied.contains(&required) {
+        return Ok(false);
     }
+    Ok(caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required))
+}
+
+struct PreAuth {
+    has_vault_level: bool,
+}
+
+async fn pre_authorize_vault_or_scoped(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault: &Vault,
+    required: VaultCapability,
+    action: &str,
+) -> Result<PreAuth, Response> {
+    let now = now_micros()?;
+    let (allowed, explicit_denied) = state
+        .vault_store
+        .evaluate_effective_grants(&EvalGrantRequest {
+            tenant_id: caller.tenant_id,
+            vault_id: vault.id,
+            folder_id: None,
+            item_id: None,
+            principal_kind: caller.principal_kind,
+            principal_id: caller.user_id,
+            group_ids: caller.group_ids.clone(),
+            now,
+        })
+        .await
+        .map_err(map_store_error)?;
+    if explicit_denied.contains(&required) {
+        record_denied_audit(
+            state,
+            caller,
+            Some(vault.id),
+            action,
+            Some("vault"),
+            Some(vault.id),
+            "explicit_deny",
+        )
+        .await?;
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    let has_vault_level =
+        caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required);
+    if has_vault_level {
+        return Ok(PreAuth {
+            has_vault_level: true,
+        });
+    }
+
+    let grants = state
+        .vault_store
+        .list_grants(caller.tenant_id, vault.id)
+        .await
+        .map_err(map_store_error)?;
+    let has_scoped = grants.iter().any(|g| {
+        g.revoked_at.is_none()
+            && g.effect == GrantEffect::Allow
+            && g.expires_at.is_none_or(|exp| exp > now)
+            && g.permissions.contains(&required)
+            && match g.principal_kind {
+                GrantPrincipalKind::User => {
+                    caller.principal_kind == ActorKind::User && g.principal_id == caller.user_id
+                }
+                GrantPrincipalKind::ServiceAccount => {
+                    caller.principal_kind == ActorKind::ServiceAccount
+                        && g.principal_id == caller.user_id
+                }
+                GrantPrincipalKind::Group => caller.group_ids.contains(&g.principal_id),
+            }
+    });
+    if !has_scoped {
+        record_denied_audit(
+            state,
+            caller,
+            Some(vault.id),
+            action,
+            Some("vault"),
+            Some(vault.id),
+            "missing_capability",
+        )
+        .await?;
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok(PreAuth {
+        has_vault_level: false,
+    })
 }
 
 async fn authorize_vault(
@@ -276,7 +491,7 @@ async fn authorize_vault(
             item_id.or(Some(vault.id)),
             "explicit_deny",
         )
-        .await;
+        .await?;
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
 
@@ -293,7 +508,7 @@ async fn authorize_vault(
         item_id.or(Some(vault.id)),
         "missing_capability",
     )
-    .await;
+    .await?;
     Err(fail(StatusCode::FORBIDDEN, "forbidden"))
 }
 
@@ -328,7 +543,10 @@ fn read_opt_id_col(row: &neotales_dbapi::Row, col: &str) -> Result<Option<Id>, R
 // Identity, API Keys, Roles, Members Endpoints
 // ---------------------------------------------------------------------------
 
-async fn get_me(Extension(caller): Extension<CallerContext>) -> impl IntoResponse {
+async fn get_me(Extension(caller): Extension<CallerContext>) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     Json(MeResponseDto {
         tenant_id: caller.tenant_id,
         user_id: caller.user_id,
@@ -339,12 +557,19 @@ async fn get_me(Extension(caller): Extension<CallerContext>) -> impl IntoRespons
         is_admin: caller.is_admin,
         channel: caller.channel,
     })
+    .into_response()
 }
 
 async fn list_api_keys(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "keys:manage") {
+        return resp;
+    }
+    if caller.principal_kind != ActorKind::User {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
     let rows = if caller.is_admin {
         state
             .auth_store
@@ -420,13 +645,39 @@ async fn create_api_key(
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "keys:manage") {
+        return resp;
+    }
+    if caller.principal_kind != ActorKind::User {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
     let req: CreateApiKeyRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if req
+        .scopes
+        .iter()
+        .any(|s| !ALLOWED_API_KEY_SCOPES.contains(&s.as_str()))
+    {
+        return fail(StatusCode::BAD_REQUEST, "invalid_scope");
+    }
     let target_user_id = req.user_id.unwrap_or(caller.user_id);
     if target_user_id != caller.user_id && !caller.is_admin {
         return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let auth_check = Auth::new(
+        &*state.auth_store,
+        *state.digest_key.as_bytes(),
+        Policy::default(),
+    );
+    match auth_check
+        .membership(caller.tenant_id, target_user_id)
+        .await
+    {
+        Ok(m) if m.status == MembershipStatus::Active => {}
+        Ok(_) => return fail(StatusCode::FORBIDDEN, "inactive_membership"),
+        Err(err) => return map_auth_error(err),
     }
     let now = Timestamp::now_utc();
     let expires_at = match req.expires_at {
@@ -498,6 +749,12 @@ async fn delete_api_key(
     Extension(caller): Extension<CallerContext>,
     Path(key_id): Path<Id>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "keys:manage") {
+        return resp;
+    }
+    if caller.principal_kind != ActorKind::User {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
     let row = match state
         .auth_store
         .provider()
@@ -566,6 +823,9 @@ async fn list_roles(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
     let Ok(rows) = state
         .auth_store
         .provider()
@@ -594,6 +854,9 @@ async fn list_members(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
     if !caller.is_admin {
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
@@ -667,7 +930,10 @@ async fn assign_member_role(
     Path(user_id): Path<Id>,
     body: Bytes,
 ) -> Response {
-    if !caller.is_admin {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
+    if caller.principal_kind != ActorKind::User || !caller.is_admin {
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
     let req: AssignMemberRoleRequestDto = match parse_json_bytes(&body) {
@@ -677,6 +943,22 @@ async fn assign_member_role(
     let role_name = req.role.trim();
     if role_name.is_empty() || role_name.len() > 64 {
         return fail(StatusCode::BAD_REQUEST, "invalid_role");
+    }
+    if role_name == "owner" && !is_role_owner(&caller) {
+        if let Err(resp) = record_denied_audit(
+            &state,
+            &caller,
+            None,
+            "member_role.assign",
+            Some("user"),
+            Some(user_id),
+            "owner_required",
+        )
+        .await
+        {
+            return resp;
+        }
+        return fail(StatusCode::FORBIDDEN, "forbidden");
     }
 
     let auth = Auth::new(
@@ -716,51 +998,71 @@ async fn assign_member_role(
     }
 }
 
-async fn remove_member_role(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((user_id, role_name)): Path<(Id, String)>,
+async fn deny_with_audit(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault_id: Option<Id>,
+    action: &str,
+    target_type: Option<&str>,
+    target_id: Option<Id>,
+    reason: &str,
 ) -> Response {
-    if !caller.is_admin {
-        return fail(StatusCode::FORBIDDEN, "forbidden");
+    if let Err(resp) = record_denied_audit(
+        state,
+        caller,
+        vault_id,
+        action,
+        target_type,
+        target_id,
+        reason,
+    )
+    .await
+    {
+        return resp;
     }
+    fail(StatusCode::FORBIDDEN, "forbidden")
+}
 
+async fn remove_member_role_tx(
+    state: &VaultServerState,
+    tenant_id: Id,
+    user_id: Id,
+    role_name: &str,
+) -> Result<(), Response> {
     let Ok(mut conn) = state.auth_store.provider().acquire_sqlite_async().await else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
     let Ok(mut tx) = conn.begin_immediate_async().await else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
 
     let Ok(Some(m_row)) = tx
         .fetch_first_async(
             "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
             QueryOptions::new()
-                .bind(id_param(caller.tenant_id))
+                .bind(id_param(tenant_id))
                 .bind(id_param(user_id)),
         )
         .await
     else {
-        return fail(StatusCode::NOT_FOUND, "not_found");
+        return Err(fail(StatusCode::NOT_FOUND, "not_found"));
     };
-    let Ok(membership_id) = read_id_col(&m_row, "id") else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-    };
+    let membership_id = read_id_col(&m_row, "id")
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
     let Ok(Some(r_row)) = tx
         .fetch_first_async(
             "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
             QueryOptions::new()
-                .bind(id_param(caller.tenant_id))
-                .bind(text_param(&role_name)),
+                .bind(id_param(tenant_id))
+                .bind(text_param(role_name)),
         )
         .await
     else {
-        return fail(StatusCode::NOT_FOUND, "role_not_found");
+        return Err(fail(StatusCode::NOT_FOUND, "role_not_found"));
     };
-    let Ok(role_id) = read_id_col(&r_row, "id") else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-    };
+    let role_id = read_id_col(&r_row, "id")
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
     if role_name == "owner" {
         let Ok(Some(cnt_row)) = tx
@@ -771,17 +1073,16 @@ async fn remove_member_role(
                  WHERE mr.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
                    AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
                 QueryOptions::new()
-                    .bind(id_param(caller.tenant_id))
+                    .bind(id_param(tenant_id))
                     .bind(id_param(role_id))
                     .bind(id_param(membership_id)),
             )
             .await
         else {
-            return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
         };
-        let remaining_owners = cnt_row.read::<i64>("n").unwrap_or(0);
-        if remaining_owners <= 0 {
-            return fail(StatusCode::CONFLICT, "cannot_remove_last_owner");
+        if cnt_row.read::<i64>("n").unwrap_or(0) <= 0 {
+            return Err(fail(StatusCode::CONFLICT, "cannot_remove_last_owner"));
         }
     }
 
@@ -789,19 +1090,68 @@ async fn remove_member_role(
         .execute_async(
             "DELETE FROM auth_membership_role WHERE tenant_id = ? AND membership_id = ? AND role_id = ?",
             QueryOptions::new()
-                .bind(id_param(caller.tenant_id))
+                .bind(id_param(tenant_id))
                 .bind(id_param(membership_id))
                 .bind(id_param(role_id)),
         )
         .await
     else {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
     if affected == 0 {
-        return fail(StatusCode::NOT_FOUND, "not_found");
+        return Err(fail(StatusCode::NOT_FOUND, "not_found"));
     }
     if tx.commit_async().await.is_err() {
-        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+    }
+    Ok(())
+}
+
+async fn remove_member_role(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((user_id, role_name)): Path<(Id, String)>,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
+    if caller.principal_kind != ActorKind::User || !caller.is_admin {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if role_name == "owner" && !is_role_owner(&caller) {
+        return deny_with_audit(
+            &state,
+            &caller,
+            None,
+            "member_role.remove",
+            Some("user"),
+            Some(user_id),
+            "owner_required",
+        )
+        .await;
+    }
+    if let Err(resp) = remove_member_role_tx(&state, caller.tenant_id, user_id, &role_name).await {
+        return resp;
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    if let Err(err) = state
+        .vault_store
+        .append_audit(make_audit_input(
+            &caller,
+            None,
+            "member_role.remove",
+            Some("user"),
+            Some(user_id),
+            AuditOutcome::Ok,
+            None,
+            now,
+        ))
+        .await
+    {
+        return map_store_error(err);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -810,8 +1160,14 @@ async fn remove_member_role(
 // Seal / Unseal Endpoints
 // ---------------------------------------------------------------------------
 
-async fn get_vault_status(State(state): State<VaultServerState>) -> impl IntoResponse {
-    Json(state.seal_status().await)
+async fn get_vault_status(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
+    Json(state.seal_status().await).into_response()
 }
 
 async fn post_vault_unseal(
@@ -819,8 +1175,11 @@ async fn post_vault_unseal(
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
     if !caller.is_admin {
-        record_denied_audit(
+        if let Err(resp) = record_denied_audit(
             &state,
             &caller,
             None,
@@ -829,7 +1188,10 @@ async fn post_vault_unseal(
             None,
             "admin_required",
         )
-        .await;
+        .await
+        {
+            return resp;
+        }
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
 
@@ -864,7 +1226,7 @@ async fn post_vault_unseal(
         _ => return fail(StatusCode::BAD_REQUEST, "provide_kek_hex_or_passphrase"),
     };
 
-    match state.unseal(kek_id, candidate, &caller, None, None).await {
+    match state.unseal(kek_id, candidate, &caller).await {
         Ok(()) => Json(state.seal_status().await).into_response(),
         Err(UnsealError::InvalidInput) => fail(StatusCode::BAD_REQUEST, "invalid_kek_id"),
         Err(UnsealError::InvalidKey) => fail(StatusCode::FORBIDDEN, "invalid_unseal_key"),
@@ -876,8 +1238,11 @@ async fn post_vault_seal(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
     if !caller.is_admin {
-        record_denied_audit(
+        if let Err(resp) = record_denied_audit(
             &state,
             &caller,
             None,
@@ -886,10 +1251,13 @@ async fn post_vault_seal(
             None,
             "admin_required",
         )
-        .await;
+        .await
+        {
+            return resp;
+        }
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
-    if let Err(err) = state.seal(&caller, None, None).await {
+    if let Err(err) = state.seal(&caller).await {
         return map_store_error(err);
     }
     Json(state.seal_status().await).into_response()
@@ -1046,6 +1414,9 @@ async fn list_vaults(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     if let Err(sealed) = state.require_unsealed_kek().await {
         return sealed;
     }
@@ -1098,6 +1469,9 @@ async fn create_vault(
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
     let (kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1128,7 +1502,7 @@ async fn create_vault(
     let (owner_kind, owner_id, default_vault_kind) = match owner_kind {
         VaultOwnerKind::Tenant => {
             if !caller.is_admin {
-                record_denied_audit(
+                if let Err(resp) = record_denied_audit(
                     &state,
                     &caller,
                     None,
@@ -1137,7 +1511,10 @@ async fn create_vault(
                     None,
                     "admin_required_for_tenant_vault",
                 )
-                .await;
+                .await
+                {
+                    return resp;
+                }
                 return fail(StatusCode::FORBIDDEN, "forbidden");
             }
             (VaultOwnerKind::Tenant, caller.tenant_id, VaultKind::Shared)
@@ -1161,7 +1538,10 @@ async fn create_vault(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let vault_id = Id::now_v7();
+    let vault_id = req.id.unwrap_or_else(Id::now_v7);
+    if !validate_uuid_v7(vault_id) {
+        return fail(StatusCode::BAD_REQUEST, "invalid_vault_id");
+    }
 
     let (dek_id, outer_dek_id, outer_dek_epoch, slots) = match encryption_mode {
         EncryptionMode::ServerSealed => {
@@ -1190,8 +1570,46 @@ async fn create_vault(
             let Some(dek_id) = req.dek_id else {
                 return fail(StatusCode::BAD_REQUEST, "missing_client_dek_id");
             };
+            if !validate_uuid_v7(dek_id) {
+                return fail(StatusCode::BAD_REQUEST, "invalid_dek_id");
+            }
             if req.initial_slots.is_empty() {
                 return fail(StatusCode::BAD_REQUEST, "missing_initial_slots");
+            }
+            let mut slots = Vec::with_capacity(req.initial_slots.len() + 1);
+            for s in req.initial_slots {
+                let slot_id = s.id.unwrap_or_else(Id::now_v7);
+                if !validate_uuid_v7(slot_id) || s.wrapped_dek.0.len() < 62 {
+                    return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
+                }
+                let valid_principal = match s.principal_kind {
+                    PrincipalKind::User
+                    | PrincipalKind::ServiceAccount
+                    | PrincipalKind::OrgEscrow => s.recipient_key_id.is_some(),
+                    PrincipalKind::Recovery => s.recipient_key_id.is_none(),
+                    PrincipalKind::ServerKek | PrincipalKind::LocalMk => false,
+                };
+                if !valid_principal {
+                    return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
+                }
+                slots.push(VaultKeySlot {
+                    id: slot_id,
+                    tenant_id: caller.tenant_id,
+                    vault_id,
+                    slot_layer: SlotLayer::VaultDek,
+                    dek_id,
+                    dek_epoch: 1,
+                    principal_kind: s.principal_kind,
+                    principal_id: s.principal_id,
+                    recipient_key_id: s.recipient_key_id,
+                    wrapped_dek: s.wrapped_dek.0,
+                    status: KeyStatus::Active,
+                    expires_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                    row_version: 1,
+                });
             }
             let outer_id = Id::now_v7();
             let outer_dek = match random_32() {
@@ -1212,27 +1630,6 @@ async fn create_vault(
                 Ok(s) => s,
                 Err(r) => return r,
             };
-            let mut slots = Vec::with_capacity(req.initial_slots.len() + 1);
-            for s in req.initial_slots {
-                slots.push(VaultKeySlot {
-                    id: s.id.unwrap_or_else(Id::now_v7),
-                    tenant_id: caller.tenant_id,
-                    vault_id,
-                    slot_layer: SlotLayer::VaultDek,
-                    dek_id,
-                    dek_epoch: 1,
-                    principal_kind: s.principal_kind,
-                    principal_id: s.principal_id,
-                    recipient_key_id: s.recipient_key_id,
-                    wrapped_dek: s.wrapped_dek.0,
-                    status: KeyStatus::Active,
-                    expires_at: None,
-                    created_at: now,
-                    updated_at: now,
-                    revoked_at: None,
-                    row_version: 1,
-                });
-            }
             slots.push(outer_slot);
             (dek_id, Some(outer_id), Some(1), slots)
         }
@@ -1291,11 +1688,19 @@ async fn delete_vault(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     Path(vault_id): Path<Id>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:delete") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
+    let Ok(query_ver) = parse_row_version_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
     let vault = match state
         .vault_store
         .get_vault(caller.tenant_id, vault_id)
@@ -1318,11 +1723,11 @@ async fn delete_vault(
     {
         return resp;
     }
-    let expected_row_version = match parse_optional_row_version(&body) {
-        Ok(Some(v)) => v,
-        Ok(None) => vault.row_version,
-        Err(resp) => return resp,
-    };
+    let expected_row_version =
+        match resolve_expected_row_version(&headers, query_ver, &body, vault.row_version) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let now = match now_micros() {
         Ok(t) => t,
         Err(r) => return r,
@@ -1358,6 +1763,9 @@ async fn list_folders(
     Extension(caller): Extension<CallerContext>,
     Path(vault_id): Path<Id>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1371,12 +1779,10 @@ async fn list_folders(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
-    if let Err(resp) = authorize_vault(
+    if let Err(resp) = pre_authorize_vault_or_scoped(
         &state,
         &caller,
         &vault,
-        None,
-        None,
         VaultCapability::ReadMeta,
         "folder.list",
     )
@@ -1394,9 +1800,28 @@ async fn list_folders(
         Err(err) => return map_store_error(err),
     };
 
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
     let mut out = Vec::with_capacity(folders.len());
     for folder in folders {
+        match has_effective_capability(
+            &state,
+            &caller,
+            &vault,
+            Some(folder.id),
+            None,
+            VaultCapability::ReadMeta,
+            now,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(r) => return r,
+        }
         match folder_to_dto(&state, &vault, &folder, &server_kek, &mut key_cache).await {
             Ok(dto) => out.push(dto),
             Err(r) => return r,
@@ -1528,6 +1953,9 @@ async fn create_folder(
     Path(vault_id): Path<Id>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1541,6 +1969,17 @@ async fn create_folder(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    if let Err(resp) = pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Write,
+        "folder.create",
+    )
+    .await
+    {
+        return resp;
+    }
     let req: CreateFolderRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -1560,6 +1999,9 @@ async fn create_folder(
     }
 
     let folder_id = req.id.unwrap_or_else(Id::now_v7);
+    if !validate_uuid_v7(folder_id) {
+        return fail(StatusCode::BAD_REQUEST, "invalid_folder_id");
+    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(r) => return r,
@@ -1607,6 +2049,12 @@ async fn create_folder(
             (sealed, None)
         }
         EncryptionMode::ClientE2eeDouble => {
+            if req.name.is_some() || req.icon.is_some() || req.notes.is_some() {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "plaintext_forbidden_in_client_e2ee_double",
+                );
+            }
             let Some(inner) = req.inner_label_cipher else {
                 return fail(StatusCode::BAD_REQUEST, "missing_inner_label_cipher");
             };
@@ -1690,11 +2138,19 @@ async fn delete_folder(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     Path((vault_id, folder_id)): Path<(Id, Id)>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:delete") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
+    let Ok(query_ver) = parse_row_version_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
     let vault = match state
         .vault_store
         .get_vault(caller.tenant_id, vault_id)
@@ -1704,12 +2160,27 @@ async fn delete_folder(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Delete,
+        "folder.delete",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let folder = match state
         .vault_store
         .get_folder(caller.tenant_id, vault_id, folder_id)
         .await
     {
         Ok(f) => f,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
     if let Err(resp) = authorize_vault(
@@ -1725,11 +2196,11 @@ async fn delete_folder(
     {
         return resp;
     }
-    let expected_row_version = match parse_optional_row_version(&body) {
-        Ok(Some(v)) => v,
-        Ok(None) => folder.row_version,
-        Err(resp) => return resp,
-    };
+    let expected_row_version =
+        match resolve_expected_row_version(&headers, query_ver, &body, folder.row_version) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let now = match now_micros() {
         Ok(t) => t,
         Err(r) => return r,
@@ -1902,6 +2373,9 @@ async fn list_items(
     Path(vault_id): Path<Id>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -1918,12 +2392,10 @@ async fn list_items(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
-    if let Err(resp) = authorize_vault(
+    if let Err(resp) = pre_authorize_vault_or_scoped(
         &state,
         &caller,
         &vault,
-        None,
-        None,
         VaultCapability::ReadMeta,
         "item.list",
     )
@@ -1941,6 +2413,10 @@ async fn list_items(
         Err(err) => return map_store_error(err),
     };
 
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     let q_lower = filter.q.as_deref().map(str::to_ascii_lowercase);
     let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
     let mut out = Vec::new();
@@ -1949,6 +2425,21 @@ async fn list_items(
             && item.item_kind != kind
         {
             continue;
+        }
+        match has_effective_capability(
+            &state,
+            &caller,
+            &vault,
+            item.folder_id,
+            Some(item.id),
+            VaultCapability::ReadMeta,
+            now,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(r) => return r,
         }
         let dto =
             match item_to_summary_dto(&state, &vault, &item, &server_kek, &mut key_cache).await {
@@ -1980,6 +2471,148 @@ fn sha256_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn has_control_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7F) || s.chars().any(char::is_control)
+}
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_key_meta_bounds(km: &VaultKeyMeta) -> Result<(), Response> {
+    if km.algorithm.is_empty()
+        || km.algorithm.len() > 64
+        || has_control_or_nul(&km.algorithm)
+        || !is_lower_hex_64(&km.fingerprint)
+        || km.public_blob.as_ref().is_some_and(|b| b.len() > 4096)
+        || km
+            .comment
+            .as_deref()
+            .is_some_and(|c| c.len() > 256 || has_control_or_nul(c))
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_key_meta"));
+    }
+    Ok(())
+}
+
+fn validate_cert_meta_bounds(cm: &VaultCertMeta) -> Result<(), Response> {
+    if !is_lower_hex_64(&cm.fingerprint)
+        || cm.subject.len() > 512
+        || has_control_or_nul(&cm.subject)
+        || cm.issuer.len() > 512
+        || has_control_or_nul(&cm.issuer)
+        || cm.serial.is_empty()
+        || cm.serial.len() > 128
+        || has_control_or_nul(&cm.serial)
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_cert_meta"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_key_meta(
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    payload: Option<&Payload>,
+    key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
+    now: Timestamp,
+) -> Result<VaultKeyMeta, Response> {
+    if let Some(km) = key_meta_in {
+        return Ok(VaultKeyMeta {
+            item_id,
+            tenant_id,
+            vault_id,
+            key_usage: km.key_usage,
+            visibility: km.visibility,
+            algorithm: km.algorithm.clone(),
+            fingerprint: km.fingerprint.clone(),
+            public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
+            comment: km.comment.clone(),
+            revoked_at: None,
+            updated_at: now,
+            row_version: 1,
+        });
+    }
+    let Some(Payload::Key(KeyBody {
+        key_usage,
+        visibility,
+        algorithm,
+        format,
+    })) = payload
+    else {
+        return Err(fail(StatusCode::BAD_REQUEST, "missing_key_meta"));
+    };
+    let (fingerprint, public_blob, comment) = match format {
+        KeyBodyFormat::SshParsed {
+            pub_blob, comment, ..
+        } => (
+            sha256_hex_lower(pub_blob),
+            Some(pub_blob.clone()),
+            (!comment.is_empty()).then(|| comment.clone()),
+        ),
+        KeyBodyFormat::GenericRaw(raw) => (sha256_hex_lower(raw.expose()), None, None),
+    };
+    Ok(VaultKeyMeta {
+        item_id,
+        tenant_id,
+        vault_id,
+        key_usage: *key_usage,
+        visibility: *visibility,
+        algorithm: algorithm.clone(),
+        fingerprint,
+        public_blob,
+        comment,
+        revoked_at: None,
+        updated_at: now,
+        row_version: 1,
+    })
+}
+
+fn build_cert_meta(
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    payload: Option<&Payload>,
+    cm: &vaelsguard_core::api::CertMetaInputDto,
+    now: Timestamp,
+) -> Result<VaultCertMeta, Response> {
+    let (encoding, default_fp) = match payload {
+        Some(Payload::Certificate(cb)) => (
+            cm.encoding.unwrap_or(cb.encoding),
+            Some(sha256_hex_lower(&cb.leaf)),
+        ),
+        _ => (
+            cm.encoding
+                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing_cert_encoding"))?,
+            None,
+        ),
+    };
+    let fingerprint = cm
+        .fingerprint
+        .clone()
+        .or(default_fp)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing_cert_fingerprint"))?;
+    let not_before = parse_rfc3339_micros(&cm.not_before)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_before"))?;
+    let not_after = parse_rfc3339_micros(&cm.not_after)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_after"))?;
+    Ok(VaultCertMeta {
+        item_id,
+        tenant_id,
+        vault_id,
+        encoding,
+        fingerprint,
+        subject: cm.subject.clone(),
+        issuer: cm.issuer.clone(),
+        serial: cm.serial.clone(),
+        not_before,
+        not_after,
+        updated_at: now,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_aux_meta_from_payload(
     tenant_id: Id,
@@ -1993,101 +2626,23 @@ fn build_aux_meta_from_payload(
 ) -> Result<(Option<VaultKeyMeta>, Option<VaultCertMeta>), Response> {
     let key_meta = match item_kind {
         VaultItemKind::Key => {
-            if let Some(km) = key_meta_in {
-                Some(VaultKeyMeta {
-                    item_id,
-                    tenant_id,
-                    vault_id,
-                    key_usage: km.key_usage,
-                    visibility: km.visibility,
-                    algorithm: km.algorithm.clone(),
-                    fingerprint: km.fingerprint.clone(),
-                    public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
-                    comment: km.comment.clone(),
-                    revoked_at: None,
-                    updated_at: now,
-                    row_version: 1,
-                })
-            } else if let Some(Payload::Key(KeyBody {
-                key_usage,
-                visibility,
-                algorithm,
-                format,
-            })) = payload
-            {
-                let (fingerprint, public_blob, comment) = match format {
-                    KeyBodyFormat::SshParsed {
-                        pub_blob, comment, ..
-                    } => (
-                        sha256_hex_lower(pub_blob),
-                        Some(pub_blob.clone()),
-                        (!comment.is_empty()).then(|| comment.clone()),
-                    ),
-                    KeyBodyFormat::GenericRaw(raw) => (sha256_hex_lower(raw.expose()), None, None),
-                };
-                Some(VaultKeyMeta {
-                    item_id,
-                    tenant_id,
-                    vault_id,
-                    key_usage: *key_usage,
-                    visibility: *visibility,
-                    algorithm: algorithm.clone(),
-                    fingerprint,
-                    public_blob,
-                    comment,
-                    revoked_at: None,
-                    updated_at: now,
-                    row_version: 1,
-                })
-            } else {
-                return Err(fail(StatusCode::BAD_REQUEST, "missing_key_meta"));
-            }
+            let km = build_key_meta(tenant_id, vault_id, item_id, payload, key_meta_in, now)?;
+            validate_key_meta_bounds(&km)?;
+            Some(km)
         }
         _ => None,
     };
-
     let cert_meta = match item_kind {
         VaultItemKind::Certificate => {
-            let Some(cm) = cert_meta_in else {
+            let Some(cm_in) = cert_meta_in else {
                 return Err(fail(StatusCode::BAD_REQUEST, "missing_cert_meta"));
             };
-            let (encoding, default_fp) = match payload {
-                Some(Payload::Certificate(cb)) => (
-                    cm.encoding.unwrap_or(cb.encoding),
-                    Some(sha256_hex_lower(&cb.leaf)),
-                ),
-                _ => (
-                    cm.encoding
-                        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing_cert_encoding"))?,
-                    None,
-                ),
-            };
-            let fingerprint = cm
-                .fingerprint
-                .clone()
-                .or(default_fp)
-                .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "missing_cert_fingerprint"))?;
-            let not_before = parse_rfc3339_micros(&cm.not_before)
-                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_before"))?;
-            let not_after = parse_rfc3339_micros(&cm.not_after)
-                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_after"))?;
-            Some(VaultCertMeta {
-                item_id,
-                tenant_id,
-                vault_id,
-                encoding,
-                fingerprint,
-                subject: cm.subject.clone(),
-                issuer: cm.issuer.clone(),
-                serial: cm.serial.clone(),
-                not_before,
-                not_after,
-                updated_at: now,
-            })
+            let cm = build_cert_meta(tenant_id, vault_id, item_id, payload, cm_in, now)?;
+            validate_cert_meta_bounds(&cm)?;
+            Some(cm)
         }
         _ => None,
     };
-
     Ok((key_meta, cert_meta))
 }
 
@@ -2260,7 +2815,7 @@ async fn prepare_item_crypto(
             })
         }
         EncryptionMode::ClientE2eeDouble => {
-            if title.is_some() || payload_dto.is_some() {
+            if title.is_some() || !tags.is_empty() || summary.is_some() || payload_dto.is_some() {
                 return Err(fail(
                     StatusCode::BAD_REQUEST,
                     "plaintext_forbidden_in_client_e2ee_double",
@@ -2372,6 +2927,9 @@ async fn create_item(
     Path(vault_id): Path<Id>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -2385,6 +2943,17 @@ async fn create_item(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    if let Err(resp) = pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Write,
+        "item.create",
+    )
+    .await
+    {
+        return resp;
+    }
     let req: CreateItemRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
@@ -2419,6 +2988,9 @@ async fn create_item(
     };
     let item_id = req.id.unwrap_or_else(Id::now_v7);
     let version_id = req.version_id.unwrap_or_else(Id::now_v7);
+    if !validate_uuid_v7(item_id) || !validate_uuid_v7(version_id) {
+        return fail(StatusCode::BAD_REQUEST, "invalid_id");
+    }
     let login_index =
         match convert_login_index(caller.tenant_id, vault.id, item_id, req.login_index) {
             Ok(idx) => idx,
@@ -2570,6 +3142,9 @@ async fn get_item(
     Extension(caller): Extension<CallerContext>,
     Path((vault_id, item_id)): Path<(Id, Id)>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -2583,12 +3158,27 @@ async fn get_item(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::ReadMeta,
+        "item.read_meta",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let item = match state
         .vault_store
         .get_item(caller.tenant_id, vault_id, item_id)
         .await
     {
         Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
     if let Err(resp) = authorize_vault(
@@ -2664,8 +3254,43 @@ async fn get_item(
         Ok(l) => l,
         Err(err) => return map_store_error(err),
     };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
     let mut links = Vec::with_capacity(links_raw.len());
     for l in &links_raw {
+        let can_src = match has_effective_capability(
+            &state,
+            &caller,
+            &vault,
+            None,
+            Some(l.source_id),
+            VaultCapability::ReadMeta,
+            now,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        let can_dst = match has_effective_capability(
+            &state,
+            &caller,
+            &vault,
+            None,
+            Some(l.target_id),
+            VaultCapability::ReadMeta,
+            now,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(r) => return r,
+        };
+        if !can_src || !can_dst {
+            continue;
+        }
         match link_to_dto(l) {
             Ok(d) => links.push(d),
             Err(r) => return r,
@@ -2689,6 +3314,9 @@ async fn update_item(
     Path((vault_id, item_id)): Path<(Id, Id)>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
@@ -2702,12 +3330,27 @@ async fn update_item(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Write,
+        "item.update",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let existing = match state
         .vault_store
         .get_item(caller.tenant_id, vault_id, item_id)
         .await
     {
         Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
     if let Err(resp) = authorize_vault(
@@ -2728,13 +3371,12 @@ async fn update_item(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if let Some(new_folder) = req.folder_id
-        && req.folder_id != existing.folder_id
+    if req.folder_id != existing.folder_id
         && let Err(resp) = authorize_vault(
             &state,
             &caller,
             &vault,
-            Some(new_folder),
+            req.folder_id,
             None,
             VaultCapability::Write,
             "item.move",
@@ -2744,6 +3386,9 @@ async fn update_item(
         return resp;
     }
 
+    if req.expected_row_version != existing.row_version {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
     let Ok(new_path) = VaultPath::parse(&req.path) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_path");
     };
@@ -2751,9 +3396,16 @@ async fn update_item(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let next_ver_num = existing.current_version_num + 1;
-    let next_row_ver = req.expected_row_version + 1;
+    let Some(next_ver_num) = existing.current_version_num.checked_add(1) else {
+        return fail(StatusCode::CONFLICT, "version_overflow");
+    };
+    let Some(next_row_ver) = existing.row_version.checked_add(1) else {
+        return fail(StatusCode::CONFLICT, "version_overflow");
+    };
     let version_id = req.version_id.unwrap_or_else(Id::now_v7);
+    if !validate_uuid_v7(version_id) {
+        return fail(StatusCode::BAD_REQUEST, "invalid_id");
+    }
     let login_index =
         match convert_login_index(caller.tenant_id, vault.id, item_id, req.login_index) {
             Ok(idx) => idx,
@@ -2864,17 +3516,12 @@ async fn reveal_item(
     Path((vault_id, item_id)): Path<(Id, Id)>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:reveal") {
+        return resp;
+    }
     let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
-    };
-    let req: RevealItemRequestDto = if body.is_empty() {
-        RevealItemRequestDto::default()
-    } else {
-        match parse_json_bytes(&body) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        }
     };
     let vault = match state
         .vault_store
@@ -2885,12 +3532,35 @@ async fn reveal_item(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::ReadSecret,
+        "item.reveal",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let req: RevealItemRequestDto = if body.is_empty() {
+        RevealItemRequestDto::default()
+    } else {
+        match parse_json_bytes(&body) {
+            Ok(r) => r,
+            Err(resp) => return resp,
+        }
+    };
     let item = match state
         .vault_store
         .get_item(caller.tenant_id, vault_id, item_id)
         .await
     {
         Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
     if let Err(resp) = authorize_vault(
@@ -2906,6 +3576,9 @@ async fn reveal_item(
     {
         return resp;
     }
+    if item.deleted_at.is_some() {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    }
 
     let version = match state
         .vault_store
@@ -2914,7 +3587,7 @@ async fn reveal_item(
     {
         Ok(v) => v,
         Err(StoreError::Revoked) => {
-            record_denied_audit(
+            if let Err(resp) = record_denied_audit(
                 &state,
                 &caller,
                 Some(vault.id),
@@ -2923,7 +3596,10 @@ async fn reveal_item(
                 Some(item_id),
                 "key_revoked",
             )
-            .await;
+            .await
+            {
+                return resp;
+            }
             return fail(StatusCode::GONE, "key_revoked");
         }
         Err(err) => return map_store_error(err),
@@ -3061,6 +3737,9 @@ async fn list_item_versions(
     Extension(caller): Extension<CallerContext>,
     Path((vault_id, item_id)): Path<(Id, Id)>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3073,12 +3752,27 @@ async fn list_item_versions(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::ReadMeta,
+        "item.versions",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let item = match state
         .vault_store
         .get_item(caller.tenant_id, vault_id, item_id)
         .await
     {
         Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
     if let Err(resp) = authorize_vault(
@@ -3121,78 +3815,22 @@ async fn list_item_versions(
     Json(ListItemVersionsResponseDto { versions }).into_response()
 }
 
-async fn delete_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-    RawQuery(raw_query): RawQuery,
-    body: Bytes,
+#[allow(clippy::too_many_arguments)]
+async fn execute_item_delete(
+    state: &VaultServerState,
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    purge: bool,
+    expected_row_version: u64,
+    now: Timestamp,
+    audit: VaultAuditInput,
 ) -> Response {
-    if let Err(resp) = state.require_unsealed_kek().await {
-        return resp;
-    }
-    let Ok(purge) = parse_purge_query(raw_query.as_deref().unwrap_or("")) else {
-        return fail(StatusCode::BAD_REQUEST, "invalid_query");
-    };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(err) => return map_store_error(err),
-    };
-    let (cap, action) = if purge {
-        (VaultCapability::Purge, "item.purge")
-    } else {
-        (VaultCapability::Delete, "item.trash")
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        cap,
-        action,
-    )
-    .await
-    {
-        return resp;
-    }
-    let expected_row_version = match parse_optional_row_version(&body) {
-        Ok(Some(v)) => v,
-        Ok(None) => item.row_version,
-        Err(resp) => return resp,
-    };
-    let now = match now_micros() {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let audit = make_audit_input(
-        &caller,
-        Some(vault_id),
-        action,
-        Some("item"),
-        Some(item_id),
-        AuditOutcome::Ok,
-        None,
-        now,
-    );
     let res = if purge {
         state
             .vault_store
             .purge_item(
-                caller.tenant_id,
+                tenant_id,
                 vault_id,
                 item_id,
                 expected_row_version,
@@ -3204,7 +3842,7 @@ async fn delete_item(
         state
             .vault_store
             .trash_item(
-                caller.tenant_id,
+                tenant_id,
                 vault_id,
                 item_id,
                 expected_row_version,
@@ -3219,12 +3857,106 @@ async fn delete_item(
     }
 }
 
+async fn delete_item(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, item_id)): Path<(Id, Id)>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:delete") {
+        return resp;
+    }
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let Ok((purge, query_ver)) = parse_delete_item_query(raw_query.as_deref().unwrap_or("")) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_query");
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let (cap, action) = if purge {
+        (VaultCapability::Purge, "item.purge")
+    } else {
+        (VaultCapability::Delete, "item.trash")
+    };
+    let pre = match pre_authorize_vault_or_scoped(&state, &caller, &vault, cap, action).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let item = match state
+        .vault_store
+        .get_item(caller.tenant_id, vault_id, item_id)
+        .await
+    {
+        Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        item.folder_id,
+        Some(item.id),
+        cap,
+        action,
+    )
+    .await
+    {
+        return resp;
+    }
+    let expected_row_version =
+        match resolve_expected_row_version(&headers, query_ver, &body, item.row_version) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        action,
+        Some("item"),
+        Some(item_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    execute_item_delete(
+        &state,
+        caller.tenant_id,
+        vault_id,
+        item_id,
+        purge,
+        expected_row_version,
+        now,
+        audit,
+    )
+    .await
+}
+
 async fn restore_item(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     Path((vault_id, item_id)): Path<(Id, Id)>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3237,12 +3969,27 @@ async fn restore_item(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Write,
+        "item.restore",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let item = match state
         .vault_store
         .get_item(caller.tenant_id, vault_id, item_id)
         .await
     {
         Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
     if let Err(resp) = authorize_vault(
@@ -3300,6 +4047,9 @@ async fn revoke_key_item(
     Path((vault_id, item_id)): Path<(Id, Id)>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:delete") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3312,17 +4062,29 @@ async fn revoke_key_item(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Write,
+        "key.revoke",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let item = match state
         .vault_store
         .get_item(caller.tenant_id, vault_id, item_id)
         .await
     {
         Ok(i) => i,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
         Err(err) => return map_store_error(err),
     };
-    if item.item_kind != VaultItemKind::Key {
-        return fail(StatusCode::BAD_REQUEST, "not_a_key_item");
-    }
     if let Err(resp) = authorize_vault(
         &state,
         &caller,
@@ -3335,6 +4097,9 @@ async fn revoke_key_item(
     .await
     {
         return resp;
+    }
+    if item.item_kind != VaultItemKind::Key {
+        return fail(StatusCode::BAD_REQUEST, "not_a_key_item");
     }
     let expected_key_row_version = match parse_optional_row_version(&body) {
         Ok(Some(v)) => v,
@@ -3385,12 +4150,51 @@ async fn revoke_key_item(
 // Links, Grants, Changes, Audit
 // ---------------------------------------------------------------------------
 
+async fn filter_readable_links(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault: &Vault,
+    links_raw: &[VaultItemLink],
+    now: Timestamp,
+) -> Result<Vec<ItemLinkDto>, Response> {
+    let mut links = Vec::with_capacity(links_raw.len());
+    for l in links_raw {
+        let can_src = has_effective_capability(
+            state,
+            caller,
+            vault,
+            None,
+            Some(l.source_id),
+            VaultCapability::ReadMeta,
+            now,
+        )
+        .await?;
+        let can_dst = has_effective_capability(
+            state,
+            caller,
+            vault,
+            None,
+            Some(l.target_id),
+            VaultCapability::ReadMeta,
+            now,
+        )
+        .await?;
+        if can_src && can_dst {
+            links.push(link_to_dto(l)?);
+        }
+    }
+    Ok(links)
+}
+
 async fn list_links(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     Path(vault_id): Path<Id>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3406,18 +4210,43 @@ async fn list_links(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
-    if let Err(resp) = authorize_vault(
+    let pre = match pre_authorize_vault_or_scoped(
         &state,
         &caller,
         &vault,
-        None,
-        item_filter,
         VaultCapability::ReadMeta,
         "link.list",
     )
     .await
     {
-        return resp;
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    if let Some(item_id) = item_filter {
+        let item = match state
+            .vault_store
+            .get_item(caller.tenant_id, vault_id, item_id)
+            .await
+        {
+            Ok(i) => i,
+            Err(StoreError::NotFound) if !pre.has_vault_level => {
+                return fail(StatusCode::FORBIDDEN, "forbidden");
+            }
+            Err(err) => return map_store_error(err),
+        };
+        if let Err(resp) = authorize_vault(
+            &state,
+            &caller,
+            &vault,
+            item.folder_id,
+            Some(item.id),
+            VaultCapability::ReadMeta,
+            "link.list",
+        )
+        .await
+        {
+            return resp;
+        }
     }
 
     let raw = match item_filter {
@@ -3438,14 +4267,14 @@ async fn list_links(
         Ok(l) => l,
         Err(err) => return map_store_error(err),
     };
-    let mut links = Vec::with_capacity(links_raw.len());
-    for l in &links_raw {
-        match link_to_dto(l) {
-            Ok(d) => links.push(d),
-            Err(r) => return r,
-        }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    match filter_readable_links(&state, &caller, &vault, &links_raw, now).await {
+        Ok(links) => Json(ListLinksResponseDto { links }).into_response(),
+        Err(resp) => resp,
     }
-    Json(ListLinksResponseDto { links }).into_response()
 }
 
 async fn create_link(
@@ -3454,6 +4283,9 @@ async fn create_link(
     Path(vault_id): Path<Id>,
     body: Bytes,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3466,22 +4298,47 @@ async fn create_link(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
-    let req: CreateItemLinkRequestDto = match parse_json_bytes(&body) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    if let Err(resp) = authorize_vault(
+    let pre = match pre_authorize_vault_or_scoped(
         &state,
         &caller,
         &vault,
-        None,
-        Some(req.source_id),
         VaultCapability::Write,
         "link.create",
     )
     .await
     {
-        return resp;
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let req: CreateItemLinkRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    for target in [req.source_id, req.target_id] {
+        let item = match state
+            .vault_store
+            .get_item(caller.tenant_id, vault_id, target)
+            .await
+        {
+            Ok(i) => i,
+            Err(StoreError::NotFound) if !pre.has_vault_level => {
+                return fail(StatusCode::FORBIDDEN, "forbidden");
+            }
+            Err(err) => return map_store_error(err),
+        };
+        if let Err(resp) = authorize_vault(
+            &state,
+            &caller,
+            &vault,
+            item.folder_id,
+            Some(item.id),
+            VaultCapability::Write,
+            "link.create",
+        )
+        .await
+        {
+            return resp;
+        }
     }
     let now = match now_micros() {
         Ok(t) => t,
@@ -3516,7 +4373,11 @@ async fn create_link(
     }
 }
 
-fn parse_composite_link_id(raw: &str) -> Result<(ItemLinkKind, Id, Id), Response> {
+/// Parse composite `<link_kind>:<source_id>:<target_id>` path segment.
+///
+/// # Errors
+/// Returns a `400 Bad Request` Axum [`Response`] if syntax, link kind, or UUIDs are invalid.
+pub fn parse_composite_link_id(raw: &str) -> Result<(ItemLinkKind, Id, Id), Response> {
     let mut parts = raw.split(':');
     let (Some(kind_s), Some(src_s), Some(dst_s), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -3535,13 +4396,12 @@ async fn delete_link(
     Extension(caller): Extension<CallerContext>,
     Path((vault_id, link_id)): Path<(Id, String)>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:delete") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
-    let (link_kind, source_id, target_id) = match parse_composite_link_id(&link_id) {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
     let vault = match state
         .vault_store
         .get_vault(caller.tenant_id, vault_id)
@@ -3551,18 +4411,47 @@ async fn delete_link(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
-    if let Err(resp) = authorize_vault(
+    let pre = match pre_authorize_vault_or_scoped(
         &state,
         &caller,
         &vault,
-        None,
-        Some(source_id),
         VaultCapability::Write,
         "link.delete",
     )
     .await
     {
-        return resp;
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (link_kind, source_id, target_id) = match parse_composite_link_id(&link_id) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    for target in [source_id, target_id] {
+        let item = match state
+            .vault_store
+            .get_item(caller.tenant_id, vault_id, target)
+            .await
+        {
+            Ok(i) => i,
+            Err(StoreError::NotFound) if !pre.has_vault_level => {
+                return fail(StatusCode::FORBIDDEN, "forbidden");
+            }
+            Err(err) => return map_store_error(err),
+        };
+        if let Err(resp) = authorize_vault(
+            &state,
+            &caller,
+            &vault,
+            item.folder_id,
+            Some(item.id),
+            VaultCapability::Write,
+            "link.delete",
+        )
+        .await
+        {
+            return resp;
+        }
     }
     let now = match now_micros() {
         Ok(t) => t,
@@ -3618,6 +4507,9 @@ async fn list_grants(
     Extension(caller): Extension<CallerContext>,
     Path(vault_id): Path<Id>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3662,64 +4554,54 @@ async fn list_grants(
     Json(ListGrantsResponseDto { grants }).into_response()
 }
 
-async fn create_grant(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path(vault_id): Path<Id>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = state.require_unsealed_kek().await {
-        return resp;
-    }
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
+fn validate_grant_request(req: &CreateGrantRequestDto) -> Result<(), Response> {
+    let valid_scope = match req.scope_kind {
+        GrantScopeKind::Vault => req.folder_id.is_none() && req.item_id.is_none(),
+        GrantScopeKind::Folder => req.folder_id.is_some() && req.item_id.is_none(),
+        GrantScopeKind::Item => req.folder_id.is_none() && req.item_id.is_some(),
     };
-    let req: CreateGrantRequestDto = match parse_json_bytes(&body) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        req.folder_id,
-        req.item_id,
-        VaultCapability::Grant,
-        "grant.create",
-    )
-    .await
-    {
-        return resp;
+    if !valid_scope {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_grant_scope"));
     }
     if req.permissions.is_empty() {
-        return fail(StatusCode::BAD_REQUEST, "empty_permissions");
+        return Err(fail(StatusCode::BAD_REQUEST, "empty_permissions"));
     }
+    Ok(())
+}
+
+fn grant_targets_caller(grant: &VaultGrant, caller: &CallerContext) -> bool {
+    match grant.principal_kind {
+        GrantPrincipalKind::User => {
+            caller.principal_kind == ActorKind::User && grant.principal_id == caller.user_id
+        }
+        GrantPrincipalKind::ServiceAccount => {
+            caller.principal_kind == ActorKind::ServiceAccount
+                && grant.principal_id == caller.user_id
+        }
+        GrantPrincipalKind::Group => caller.group_ids.contains(&grant.principal_id),
+    }
+}
+
+fn build_grant_record(
+    caller: &CallerContext,
+    vault_id: Id,
+    req: CreateGrantRequestDto,
+    now: Timestamp,
+) -> Result<VaultGrant, Response> {
     let canonical_perms: Vec<VaultCapability> = req
         .permissions
         .into_iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let expires_at = match req.expires_at {
-        Some(ref raw) => match parse_rfc3339_micros(raw) {
-            Ok(ts) => Some(ts),
-            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_expires_at"),
-        },
-        None => None,
-    };
-    let now = match now_micros() {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
-    let grant_id = Id::now_v7();
-    let grant = VaultGrant {
-        id: grant_id,
+    let expires_at = req
+        .expires_at
+        .as_deref()
+        .map(parse_rfc3339_micros)
+        .transpose()
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_expires_at"))?;
+    Ok(VaultGrant {
+        id: Id::now_v7(),
         tenant_id: caller.tenant_id,
         vault_id,
         scope_kind: req.scope_kind,
@@ -3735,13 +4617,75 @@ async fn create_grant(
         created_at: now,
         updated_at: now,
         revoked_at: None,
+    })
+}
+
+async fn create_grant(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Grant,
+        "grant.create",
+    )
+    .await
+    {
+        return resp;
+    }
+    let req: CreateGrantRequestDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_grant_request(&req) {
+        return resp;
+    }
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        req.folder_id,
+        req.item_id,
+        VaultCapability::Grant,
+        "grant.create",
+    )
+    .await
+    {
+        return resp;
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let grant = match build_grant_record(&caller, vault_id, req, now) {
+        Ok(g) => g,
+        Err(resp) => return resp,
     };
     let audit = make_audit_input(
         &caller,
         Some(vault_id),
         "grant.create",
         Some("grant"),
-        Some(grant_id),
+        Some(grant.id),
         AuditOutcome::Ok,
         None,
         now,
@@ -3760,6 +4704,9 @@ async fn delete_grant(
     Extension(caller): Extension<CallerContext>,
     Path((vault_id, grant_id)): Path<(Id, Id)>,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:admin") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3772,12 +4719,36 @@ async fn delete_grant(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Grant,
+        "grant.revoke",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let grant = match state
+        .vault_store
+        .get_grant(caller.tenant_id, vault_id, grant_id)
+        .await
+    {
+        Ok(g) if g.revoked_at.is_none() => g,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
+        Err(err) => return map_store_error(err),
+    };
     if let Err(resp) = authorize_vault(
         &state,
         &caller,
         &vault,
-        None,
-        None,
+        grant.folder_id,
+        grant.item_id,
         VaultCapability::Grant,
         "grant.revoke",
     )
@@ -3789,6 +4760,22 @@ async fn delete_grant(
         Ok(t) => t,
         Err(r) => return r,
     };
+    if grant.effect == GrantEffect::Deny
+        && grant.expires_at.is_none_or(|exp| exp > now)
+        && grant_targets_caller(&grant, &caller)
+        && !(is_role_owner(&caller) || is_vault_owner(&vault, &caller))
+    {
+        return deny_with_audit(
+            &state,
+            &caller,
+            Some(vault_id),
+            "grant.revoke",
+            Some("grant"),
+            Some(grant_id),
+            "cannot_revoke_self_deny",
+        )
+        .await;
+    }
     let audit = make_audit_input(
         &caller,
         Some(vault_id),
@@ -3815,6 +4802,9 @@ async fn list_changes(
     Path(vault_id): Path<Id>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
     if let Err(resp) = state.require_unsealed_kek().await {
         return resp;
     }
@@ -3899,6 +4889,12 @@ async fn list_audit(
     Extension(caller): Extension<CallerContext>,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    if let Err(resp) = require_scope(&caller, "audit:read") {
+        return resp;
+    }
+    if let Err(resp) = state.require_unsealed_kek().await {
+        return resp;
+    }
     let Ok(filter) = parse_audit_query(raw_query.as_deref().unwrap_or("")) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_query");
     };
@@ -3926,7 +4922,7 @@ async fn list_audit(
             return resp;
         }
     } else if !caller.is_admin {
-        record_denied_audit(
+        if let Err(resp) = record_denied_audit(
             &state,
             &caller,
             None,
@@ -3935,37 +4931,31 @@ async fn list_audit(
             None,
             "admin_required",
         )
-        .await;
+        .await
+        {
+            return resp;
+        }
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
 
-    // Fetch up to 4096 rows from after_seq when filtering by vault_id so we return up to `filter.limit` matching rows.
-    let fetch_limit = if filter.vault_id.is_some() {
-        4096
-    } else {
-        filter.limit
-    };
     let rows = match state
         .vault_store
-        .list_audit(caller.tenant_id, filter.after_seq, fetch_limit)
+        .list_audit(
+            caller.tenant_id,
+            filter.vault_id,
+            filter.after_seq,
+            filter.limit,
+        )
         .await
     {
         Ok(r) => r,
         Err(err) => return map_store_error(err),
     };
-    let mut audit = Vec::new();
+    let mut audit = Vec::with_capacity(rows.len());
     for entry in rows {
-        if let Some(vid) = filter.vault_id
-            && entry.vault_id != Some(vid)
-        {
-            continue;
-        }
         match audit_to_dto(&entry) {
             Ok(d) => audit.push(d),
             Err(r) => return r,
-        }
-        if audit.len() >= filter.limit {
-            break;
         }
     }
     Json(ListAuditResponseDto { audit }).into_response()

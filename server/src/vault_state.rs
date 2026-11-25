@@ -9,13 +9,14 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use neotales_x_auth_axum::constant_time_eq;
 use neotales_x_auth_store_sqlite::SqliteStore;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 use vaelsguard_core::api::{DbModeDto, VaultStatusDto};
 use vaelsguard_core::{
-    AuditOutcome, Id, KeyBytes, KeyStatus, PrincipalKind, SecretText, StoreError, Timestamp,
+    AuditOutcome, Id, KeyBytes, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
     VaultAuditInput, VaultStore, floor_micros,
 };
 use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
@@ -161,9 +162,14 @@ impl VaultServerState {
         }
     }
 
-    /// Validate `kek_id` string (`1..=64` printable ASCII/UTF-8 without NUL/control bytes).
+    /// Validate `kek_id` string (`1..=64` ASCII bytes in `[a-zA-Z0-9._-]`).
     pub fn validate_kek_id(kek_id: &str) -> Result<(), UnsealError> {
-        if kek_id.is_empty() || kek_id.len() > 64 || kek_id.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        if kek_id.is_empty()
+            || kek_id.len() > 64
+            || !kek_id
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+        {
             return Err(UnsealError::InvalidInput);
         }
         Ok(())
@@ -211,78 +217,88 @@ impl VaultServerState {
         .map_err(|_| UnsealError::Internal)?
     }
 
-    /// Verify `candidate_kek` against existing active `ServerKek` key slots (if any exist).
+    /// Verify `candidate_kek` against ALL existing non-revoked `ServerKek` key slots in the
+    /// tenant (including trashed vaults).
     ///
     /// # Errors
-    /// Returns [`UnsealError::InvalidKey`] if any active `ServerKek` slot fails AEAD authentication.
+    /// Returns [`UnsealError::InvalidKey`] if any non-revoked `ServerKek` slot fails AEAD
+    /// authentication or carries a mismatched `kek_id`.
     pub async fn verify_kek_against_existing_slots(
         &self,
         candidate_kek: &KeyBytes,
     ) -> Result<(), UnsealError> {
-        let vaults = self
+        self.verify_kek_against_existing_slots_with_id(None, candidate_kek)
+            .await
+    }
+
+    async fn verify_kek_against_existing_slots_with_id(
+        &self,
+        expected_kek_id: Option<&str>,
+        candidate_kek: &KeyBytes,
+    ) -> Result<(), UnsealError> {
+        let slots = self
             .vault_store
-            .list_vaults(self.tenant_id)
+            .list_server_kek_slots(self.tenant_id)
             .await
             .map_err(|_| UnsealError::Internal)?;
-        for vault in vaults {
-            let slots = self
-                .vault_store
-                .list_key_slots(self.tenant_id, vault.id)
-                .await
-                .map_err(|_| UnsealError::Internal)?;
-            for slot in slots {
-                if slot.status == KeyStatus::Active
-                    && slot.principal_kind == PrincipalKind::ServerKek
-                {
-                    let aad = ContextAad::key_slot(
-                        slot.tenant_id,
-                        slot.vault_id,
-                        slot.slot_layer,
-                        slot.id,
-                        slot.dek_id,
-                        slot.dek_epoch,
-                        slot.principal_kind,
-                        slot.principal_id,
-                        slot.recipient_key_id,
-                    )
-                    .map_err(|_| UnsealError::Internal)?;
-                    if VgEnvelope::open(
-                        KeyMaterial::Symmetric(candidate_kek),
-                        KeyKind::SymmetricKey,
-                        &OpenLimits::standard(),
-                        &aad,
-                        &slot.wrapped_dek,
-                    )
-                    .is_err()
-                    {
-                        return Err(UnsealError::InvalidKey);
-                    }
-                    return Ok(());
-                }
+        for slot in slots {
+            let aad = ContextAad::key_slot(
+                slot.tenant_id,
+                slot.vault_id,
+                slot.slot_layer,
+                slot.id,
+                slot.dek_id,
+                slot.dek_epoch,
+                slot.principal_kind,
+                slot.principal_id,
+                slot.recipient_key_id,
+            )
+            .map_err(|_| UnsealError::Internal)?;
+            let (hdr, pt) = VgEnvelope::open(
+                KeyMaterial::Symmetric(candidate_kek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &aad,
+                &slot.wrapped_dek,
+            )
+            .map_err(|_| UnsealError::InvalidKey)?;
+            if let Some(expected) = expected_kek_id
+                && let Some(slot_kek_id) = hdr.header_ext.kek_id.as_deref()
+                && slot_kek_id != expected
+            {
+                return Err(UnsealError::InvalidKey);
+            }
+            if !matches!(
+                PayloadCodec::decode(pt.expose()),
+                Ok(Payload::WrappedDek(_))
+            ) {
+                return Err(UnsealError::Internal);
             }
         }
         Ok(())
     }
 
-    /// Verify and install `candidate_kek`, appending a `vault.unseal` audit entry.
+    /// Verify and install `candidate_kek`, holding `seal_key.write()` across verification,
+    /// `vault_audit` append, and key installation.
     ///
     /// # Errors
-    /// Returns [`UnsealError`] if `kek_id` is invalid, verification fails against existing slots,
-    /// or audit persistence fails.
+    /// Returns [`UnsealError`] if `kek_id` is invalid, the server is already unsealed with a
+    /// different key, verification fails against existing slots, or audit persistence fails.
     pub async fn unseal(
         &self,
         kek_id: String,
         candidate_kek: KeyBytes,
         caller: &CallerContext,
-        ip: Option<String>,
-        user_agent: Option<String>,
     ) -> Result<(), UnsealError> {
         Self::validate_kek_id(&kek_id)?;
         let now = floor_micros(Timestamp::now_utc()).map_err(|_| UnsealError::Internal)?;
-        if let Err(err) = self.verify_kek_against_existing_slots(&candidate_kek).await {
-            if err == UnsealError::InvalidKey {
-                let _ = self
-                    .vault_store
+        let mut guard = self.seal_key.write().await;
+
+        if let Some(existing) = guard.as_ref() {
+            let matches_existing = existing.kek_id == kek_id
+                && constant_time_eq(existing.kek.expose(), candidate_kek.expose());
+            if !matches_existing {
+                self.vault_store
                     .append_audit(VaultAuditInput {
                         id: Id::now_v7(),
                         tenant_id: Some(self.tenant_id),
@@ -294,22 +310,44 @@ impl VaultServerState {
                         subject_kind: Some("server_kek".to_owned()),
                         subject_id: None,
                         outcome: AuditOutcome::Denied,
-                        ip,
-                        user_agent,
+                        ip: caller.ip.clone(),
+                        user_agent: caller.user_agent.clone(),
                         detail_code: Some("invalid_unseal_key".to_owned()),
                         created_at: now,
                     })
-                    .await;
+                    .await
+                    .map_err(|_| UnsealError::Internal)?;
+                return Err(UnsealError::InvalidKey);
+            }
+        }
+
+        if let Err(err) = self
+            .verify_kek_against_existing_slots_with_id(Some(&kek_id), &candidate_kek)
+            .await
+        {
+            if err == UnsealError::InvalidKey {
+                self.vault_store
+                    .append_audit(VaultAuditInput {
+                        id: Id::now_v7(),
+                        tenant_id: Some(self.tenant_id),
+                        vault_id: None,
+                        actor_kind: caller.principal_kind,
+                        actor_id: Some(caller.user_id),
+                        token_id: caller.token_id,
+                        action: "vault.unseal".to_owned(),
+                        subject_kind: Some("server_kek".to_owned()),
+                        subject_id: None,
+                        outcome: AuditOutcome::Denied,
+                        ip: caller.ip.clone(),
+                        user_agent: caller.user_agent.clone(),
+                        detail_code: Some("invalid_unseal_key".to_owned()),
+                        created_at: now,
+                    })
+                    .await
+                    .map_err(|_| UnsealError::Internal)?;
             }
             return Err(err);
         }
-
-        let mut guard = self.seal_key.write().await;
-        *guard = Some(ServerSealKey {
-            kek_id,
-            kek: candidate_kek,
-        });
-        drop(guard);
 
         self.vault_store
             .append_audit(VaultAuditInput {
@@ -323,30 +361,28 @@ impl VaultServerState {
                 subject_kind: Some("server_kek".to_owned()),
                 subject_id: None,
                 outcome: AuditOutcome::Ok,
-                ip,
-                user_agent,
+                ip: caller.ip.clone(),
+                user_agent: caller.user_agent.clone(),
                 detail_code: None,
                 created_at: now,
             })
             .await
             .map_err(|_| UnsealError::Internal)?;
+
+        *guard = Some(ServerSealKey {
+            kek_id,
+            kek: candidate_kek,
+        });
         Ok(())
     }
 
-    /// Seal the server by dropping and zeroizing the in-memory KEK, appending a `vault.seal` audit entry.
+    /// Seal the server by appending `vault.seal` audit and then dropping and zeroizing the
+    /// in-memory KEK while holding `seal_key.write()`.
     ///
     /// # Errors
     /// Returns [`StoreError`] if audit persistence fails.
-    pub async fn seal(
-        &self,
-        caller: &CallerContext,
-        ip: Option<String>,
-        user_agent: Option<String>,
-    ) -> Result<(), StoreError> {
+    pub async fn seal(&self, caller: &CallerContext) -> Result<(), StoreError> {
         let mut guard = self.seal_key.write().await;
-        let _dropped = guard.take();
-        drop(guard);
-
         let now = floor_micros(Timestamp::now_utc())?;
         self.vault_store
             .append_audit(VaultAuditInput {
@@ -360,12 +396,13 @@ impl VaultServerState {
                 subject_kind: Some("server_kek".to_owned()),
                 subject_id: None,
                 outcome: AuditOutcome::Ok,
-                ip,
-                user_agent,
+                ip: caller.ip.clone(),
+                user_agent: caller.user_agent.clone(),
                 detail_code: None,
                 created_at: now,
             })
             .await?;
+        let _dropped = guard.take();
         Ok(())
     }
 
