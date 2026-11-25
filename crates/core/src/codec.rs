@@ -11,7 +11,7 @@ use ed25519_dalek::SigningKey;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::secret::{KeyBytes, SecretBytes};
+use crate::secret::{KeyBytes, SecretBytes, SecretText};
 use crate::types::{CertEncoding, Id, KeyUsage, KeyVisibility, VaultItemKind};
 use crate::uri::VaultPath;
 
@@ -217,7 +217,7 @@ pub struct LoginBody {
     /// Optional TOTP configuration.
     pub totp: Option<TotpConfig>,
     /// Associated URLs (`0..=32`, each `1..=2048` UTF-8 bytes; zeroized on drop).
-    pub urls: Vec<Zeroizing<String>>,
+    pub urls: Vec<SecretText>,
     /// Recovery codes (`0..=32`, each `1..=256` bytes).
     pub recovery_codes: Vec<SecretBytes>,
     /// Custom fields (`0..=32`).
@@ -381,7 +381,7 @@ pub struct NoteBody {
     /// UTF-8 note text.
     pub body: SecretBytes,
     /// Tags (`0..=32`, each `1..=64` UTF-8 bytes; zeroized on drop).
-    pub tags: Vec<Zeroizing<String>>,
+    pub tags: Vec<SecretText>,
     /// Custom fields (`0..=32`).
     pub custom_fields: Vec<CustomField>,
 }
@@ -403,11 +403,11 @@ pub struct ItemMetadataBody {
     /// Mirrors `vault_item.folder_id`; verified on open.
     pub folder_id: Option<Id>,
     /// Encrypted title (`0..=256` UTF-8 bytes; zeroized on drop).
-    pub title: Zeroizing<String>,
+    pub title: SecretText,
     /// Tags (`0..=32`, each `1..=64` UTF-8 bytes; zeroized on drop).
-    pub tags: Vec<Zeroizing<String>>,
+    pub tags: Vec<SecretText>,
     /// Summary (`0..=1024` UTF-8 bytes; zeroized on drop).
-    pub summary: Zeroizing<String>,
+    pub summary: SecretText,
 }
 
 impl fmt::Debug for ItemMetadataBody {
@@ -425,11 +425,11 @@ impl fmt::Debug for ItemMetadataBody {
 /// Encrypted folder label payload (`profile_tag = 0x11`), stored in `vault_folder.label_cipher`.
 pub struct FolderLabelBody {
     /// Folder display name (`1..=128` UTF-8 bytes; zeroized on drop).
-    pub name: Zeroizing<String>,
+    pub name: SecretText,
     /// Optional icon identifier (`0..=64` UTF-8 bytes; zeroized on drop).
-    pub icon: Zeroizing<String>,
+    pub icon: SecretText,
     /// Optional notes (`0..=512` UTF-8 bytes; zeroized on drop).
-    pub notes: Zeroizing<String>,
+    pub notes: SecretText,
 }
 
 impl fmt::Debug for FolderLabelBody {
@@ -981,7 +981,7 @@ fn measure_login(body: &LoginBody) -> Result<usize, CodecError> {
     }
     len += 1;
     for u in &body.urls {
-        if u.is_empty() || u.len() > 2048 || u.bytes().any(|b| b == 0) {
+        if u.is_empty() || u.len() > 2048 || u.as_bytes().contains(&0) {
             return Err(CodecError::Refused);
         }
         len = len.checked_add(2 + u.len()).ok_or(CodecError::TooLarge)?;
@@ -1144,7 +1144,7 @@ fn measure_note(body: &NoteBody) -> Result<usize, CodecError> {
     }
     let mut len = 4 + body.body.len() + 1;
     for tag in &body.tags {
-        validate_tag_str(tag)?;
+        validate_tag_str(tag.as_str())?;
         len = len.checked_add(1 + tag.len()).ok_or(CodecError::TooLarge)?;
     }
     len.checked_add(validate_custom_fields(&body.custom_fields)?)
@@ -1159,7 +1159,7 @@ fn measure_item_metadata(body: &ItemMetadataBody) -> Result<usize, CodecError> {
     let mut len = 2 + body.path.as_str().len() + 1 + usize::from(body.folder_id.is_some()) * 16;
     len += 2 + body.title.len() + 1;
     for tag in &body.tags {
-        validate_tag_str(tag)?;
+        validate_tag_str(tag.as_str())?;
         len += 1 + tag.len();
     }
     Ok(len + 2 + body.summary.len())
@@ -1449,36 +1449,20 @@ impl<'a> Reader<'a> {
         Ok(s.to_owned())
     }
 
-    fn read_u8_zeroizing_str(
-        &mut self,
-        min: usize,
-        max: usize,
-    ) -> Result<Zeroizing<String>, CodecError> {
+    fn read_u8_secret_text(&mut self, min: usize, max: usize) -> Result<SecretText, CodecError> {
         let len = usize::from(self.read_u8()?);
         if len < min || len > max {
             return Err(CodecError::Refused);
         }
-        let slice = self.take(len)?;
-        let s = std::str::from_utf8(slice).map_err(|_| CodecError::Refused)?;
-        let mut out = Zeroizing::new(String::with_capacity(len));
-        out.push_str(s);
-        Ok(out)
+        SecretText::from_utf8(self.take(len)?).map_err(|_| CodecError::Refused)
     }
 
-    fn read_u16_zeroizing_str(
-        &mut self,
-        min: usize,
-        max: usize,
-    ) -> Result<Zeroizing<String>, CodecError> {
+    fn read_u16_secret_text(&mut self, min: usize, max: usize) -> Result<SecretText, CodecError> {
         let len = usize::from(self.read_u16()?);
         if len < min || len > max {
             return Err(CodecError::Refused);
         }
-        let slice = self.take(len)?;
-        let s = std::str::from_utf8(slice).map_err(|_| CodecError::Refused)?;
-        let mut out = Zeroizing::new(String::with_capacity(len));
-        out.push_str(s);
-        Ok(out)
+        SecretText::from_utf8(self.take(len)?).map_err(|_| CodecError::Refused)
     }
 
     fn read_u16_secret(&mut self, min: usize, max: usize) -> Result<SecretBytes, CodecError> {
@@ -1576,8 +1560,8 @@ fn decode_login(r: &mut Reader<'_>) -> Result<LoginBody, CodecError> {
     }
     let mut urls = Vec::with_capacity(url_count);
     for _ in 0..url_count {
-        let u = r.read_u16_zeroizing_str(1, 2048)?;
-        if u.bytes().any(|b| b == 0) {
+        let u = r.read_u16_secret_text(1, 2048)?;
+        if u.as_bytes().contains(&0) {
             return Err(CodecError::Refused);
         }
         urls.push(u);
@@ -1733,8 +1717,8 @@ fn decode_note(r: &mut Reader<'_>) -> Result<NoteBody, CodecError> {
     }
     let mut tags = Vec::with_capacity(tag_count);
     for _ in 0..tag_count {
-        let tag = r.read_u8_zeroizing_str(1, 64)?;
-        validate_tag_str(&tag)?;
+        let tag = r.read_u8_secret_text(1, 64)?;
+        validate_tag_str(tag.as_str())?;
         tags.push(tag);
     }
     let custom_fields = decode_custom_fields(r)?;
@@ -1756,18 +1740,18 @@ fn decode_item_metadata(r: &mut Reader<'_>) -> Result<ItemMetadataBody, CodecErr
         }
         _ => return Err(CodecError::Refused),
     };
-    let title = r.read_u16_zeroizing_str(0, 256)?;
+    let title = r.read_u16_secret_text(0, 256)?;
     let tag_count = usize::from(r.read_u8()?);
     if tag_count > MAX_COLLECTION_ITEMS {
         return Err(CodecError::TooLarge);
     }
     let mut tags = Vec::with_capacity(tag_count);
     for _ in 0..tag_count {
-        let tag = r.read_u8_zeroizing_str(1, 64)?;
-        validate_tag_str(&tag)?;
+        let tag = r.read_u8_secret_text(1, 64)?;
+        validate_tag_str(tag.as_str())?;
         tags.push(tag);
     }
-    let summary = r.read_u16_zeroizing_str(0, 1024)?;
+    let summary = r.read_u16_secret_text(0, 1024)?;
     Ok(ItemMetadataBody {
         path,
         folder_id,
@@ -1778,9 +1762,9 @@ fn decode_item_metadata(r: &mut Reader<'_>) -> Result<ItemMetadataBody, CodecErr
 }
 
 fn decode_folder_label(r: &mut Reader<'_>) -> Result<FolderLabelBody, CodecError> {
-    let name = r.read_u16_zeroizing_str(1, 128)?;
-    let icon = r.read_u8_zeroizing_str(0, 64)?;
-    let notes = r.read_u16_zeroizing_str(0, 512)?;
+    let name = r.read_u16_secret_text(1, 128)?;
+    let icon = r.read_u8_secret_text(0, 64)?;
+    let notes = r.read_u16_secret_text(0, 512)?;
     Ok(FolderLabelBody { name, icon, notes })
 }
 

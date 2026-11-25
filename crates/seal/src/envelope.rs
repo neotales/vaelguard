@@ -4,7 +4,7 @@ use aes_gcm::{
     Aes256Gcm,
     aead::{AeadInOut, KeyInit},
 };
-use argon2::{Algorithm, Argon2, Params, Version};
+use argon2::{Algorithm, Argon2, Block, Params, Version};
 use chacha20poly1305::XChaCha20Poly1305;
 use hkdf::Hkdf;
 use pbkdf2::pbkdf2_hmac;
@@ -551,10 +551,11 @@ fn derive_argon2id_key(
 ) -> Result<Zeroizing<[u8; 32]>, SealError> {
     let params =
         Params::new(mem_kib, time, parallelism, Some(32)).map_err(|_| SealError::Corrupt)?;
+    let mut blocks = Zeroizing::new(vec![Block::new(); params.block_count()]);
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut raw_kdf = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase, salt, &mut *raw_kdf)
+        .hash_password_into_with_memory(passphrase, salt, &mut *raw_kdf, &mut *blocks)
         .map_err(|_| SealError::Corrupt)?;
     let info = build_kdf_info(b"vaelsguard-argon2id-v1\0", cipher, context_aad)?;
     let hk = Hkdf::<Sha256>::new(None, &*raw_kdf);

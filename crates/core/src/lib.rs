@@ -32,7 +32,7 @@ pub use codec::{
     PayloadCodec, PrincipalKeyBackupBody, SecretBody, SecretField, SshKeyAlg, SshPrivateKey,
     TotpAlg, TotpConfig, WrappedDekBody, WrappedLocalMkBody, profile_tag,
 };
-pub use secret::{KeyBytes, SecretBytes};
+pub use secret::{KeyBytes, SecretBytes, SecretText};
 pub use store::{
     CreateItemRequest, EvalGrantRequest, PutItemVersionRequest, RotateVaultDekRequest, StoreError,
     VaultStore,

@@ -516,6 +516,21 @@ async fn verify_local_backup_restore(
         .expect_err("sole remaining unlock slot cannot be revoked");
     assert_eq!(lockout_err, StoreError::Refused);
 
+    // Revoked local unlock slots cannot be deleted (prevents slot ID reuse).
+    let local_db = base_dir.join("local-vault.sqlite");
+    let mut conn = sqlx::SqliteConnection::connect(local_db.to_str().expect("utf8"))
+        .await
+        .expect("sqlx connect local db");
+    let delete_revoked_local_err = sqlx::query("DELETE FROM vault_local_unlock_slot WHERE id = ?")
+        .bind(slot2_id.as_bytes().as_slice())
+        .execute(&mut conn)
+        .await;
+    assert!(
+        delete_revoked_local_err.is_err(),
+        "deleting a revoked vault_local_unlock_slot must be aborted by trigger"
+    );
+    drop(conn);
+
     let backup_path = base_dir.join("backup/vaelsguard-local-backup.sqlite");
     store.backup_to(&backup_path).await.expect("backup_to");
 
@@ -1089,4 +1104,13 @@ async fn offline_replica_conformance_and_sql_trigger_guards() {
         .execute(&mut conn)
         .await;
     assert!(unrevoke_err.is_err());
+
+    let delete_revoked_err = sqlx::query("DELETE FROM vault_key_slot WHERE id = ?")
+        .bind(slot_id.as_bytes().as_slice())
+        .execute(&mut conn)
+        .await;
+    assert!(
+        delete_revoked_err.is_err(),
+        "deleting a revoked vault_key_slot must be aborted by trigger"
+    );
 }
