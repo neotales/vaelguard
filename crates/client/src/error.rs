@@ -23,8 +23,8 @@ pub enum ClientError {
     Conflict,
     /// Key item is revoked (`410 Gone`).
     KeyRevoked,
-    /// Server is currently sealed (`503 Service Unavailable`).
-    VaultSealed,
+    /// Server is currently locked (`503 Service Unavailable`).
+    VaultLocked,
     /// Server returned an unexpected HTTP status code.
     HttpStatus(u16),
     /// Network or HTTP transport failure.
@@ -53,7 +53,7 @@ impl fmt::Display for ClientError {
             Self::NotFound => f.write_str("resource not found"),
             Self::Conflict => f.write_str("state conflict"),
             Self::KeyRevoked => f.write_str("key has been revoked"),
-            Self::VaultSealed => f.write_str("remote vault is sealed"),
+            Self::VaultLocked => f.write_str("remote vault is locked"),
             Self::HttpStatus(code) => write!(f, "unexpected HTTP status {code}"),
             Self::Transport => f.write_str("HTTP transport error"),
             Self::Decode => f.write_str("response decoding error"),

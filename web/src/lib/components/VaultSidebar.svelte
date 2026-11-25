@@ -10,7 +10,7 @@
 		createVault,
 		deleteVault,
 		describeVaultError,
-		isSealedError,
+		isLockedError,
 		isUnauthorizedError,
 		type EncryptionMode,
 		type VaultDto,
@@ -21,12 +21,12 @@
 		vaults: VaultDto[];
 		selectedVaultId: string | null;
 		loading: boolean;
-		sealed: boolean;
+		locked: boolean;
 		isAdmin: boolean;
 		onselect: (vault: VaultDto) => void;
 		oncreated: (vault: VaultDto) => void;
 		ondeleted: (vaultId: string) => void;
-		onsealed: () => void;
+		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
@@ -34,12 +34,12 @@
 		vaults,
 		selectedVaultId,
 		loading,
-		sealed,
+		locked,
 		isAdmin,
 		onselect,
 		oncreated,
 		ondeleted,
-		onsealed,
+		onlocked,
 		onunauthorized
 	}: Props = $props();
 
@@ -108,8 +108,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -131,8 +131,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -150,7 +150,7 @@
 				<Button
 					size="xs"
 					variant={showCreate ? 'secondary' : 'outline'}
-					disabled={sealed}
+					disabled={locked}
 					onclick={() => {
 						showCreate = !showCreate;
 						errorMsg = null;
@@ -242,8 +242,8 @@
 				<p class="text-xs text-destructive" role="alert">{errorMsg}</p>
 			{/if}
 
-			{#if sealed}
-				<p class="text-xs text-muted-foreground">Unseal the server to list vaults.</p>
+			{#if locked}
+				<p class="text-xs text-muted-foreground">Unlock the server to list vaults.</p>
 			{:else if loading}
 				<p class="text-xs text-muted-foreground">Loading vaults…</p>
 			{:else if vaults.length === 0}

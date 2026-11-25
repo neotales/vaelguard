@@ -16,8 +16,8 @@ use vaelsguard_core::api::{
     ListFoldersResponseDto, ListGrantsResponseDto, ListItemVersionsResponseDto,
     ListItemsResponseDto, ListLinksResponseDto, ListMembersResponseDto, ListRolesResponseDto,
     ListVaultsResponseDto, MeResponseDto, RevealItemRequestDto, RevealItemResponseDto,
-    RowVersionRequestDto, SyncSeqResponseDto, UnsealRequestDto, UpdateItemRequestDto, VaultDto,
-    VaultHealthDto, VaultStatusDto, WireSecretText,
+    RowVersionRequestDto, SyncSeqResponseDto, SystemStatusDto, UnlockRequestDto,
+    UpdateItemRequestDto, VaultDto, VaultHealthDto, WireSecretText,
 };
 use vaelsguard_core::{
     Id, SecretBytes, SecretText, Timestamp, VaultItemKind, VgUri, floor_micros,
@@ -212,57 +212,57 @@ impl RemoteClient {
             .await
     }
 
-    /// Query `GET /api/v1/vault/status`.
+    /// Query `GET /api/v1/system/status`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP or decode failure.
-    pub async fn vault_status(&self) -> Result<VaultStatusDto, ClientError> {
-        self.request_json(Method::GET, "/api/v1/vault/status", Option::<&()>::None)
+    pub async fn system_status(&self) -> Result<SystemStatusDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/system/status", Option::<&()>::None)
             .await
     }
 
-    /// Unseal the server with a 64-character hex KEK (`POST /api/v1/vault/unseal`).
+    /// Unlock the server with a 64-character hex KEK (`POST /api/v1/system/unlock`).
     ///
     /// # Errors
     /// Returns [`ClientError`] if unauthorized, invalid KEK, or transport fails.
-    pub async fn unseal_with_hex(
+    pub async fn unlock_with_kek_hex(
         &self,
         kek_hex: SecretText,
         kek_id: Option<String>,
-    ) -> Result<VaultStatusDto, ClientError> {
-        let req = UnsealRequestDto {
+    ) -> Result<SystemStatusDto, ClientError> {
+        let req = UnlockRequestDto {
             kek_hex: Some(WireSecretText::new(kek_hex)),
             passphrase: None,
             kek_id,
         };
-        self.request_json(Method::POST, "/api/v1/vault/unseal", Some(&req))
+        self.request_json(Method::POST, "/api/v1/system/unlock", Some(&req))
             .await
     }
 
-    /// Unseal the server with an Argon2id-derived passphrase (`POST /api/v1/vault/unseal`).
+    /// Unlock the server with an Argon2id-derived passphrase (`POST /api/v1/system/unlock`).
     ///
     /// # Errors
     /// Returns [`ClientError`] if unauthorized, wrong passphrase, or transport fails.
-    pub async fn unseal_with_passphrase(
+    pub async fn unlock_with_passphrase(
         &self,
         passphrase: SecretText,
         kek_id: Option<String>,
-    ) -> Result<VaultStatusDto, ClientError> {
-        let req = UnsealRequestDto {
+    ) -> Result<SystemStatusDto, ClientError> {
+        let req = UnlockRequestDto {
             kek_hex: None,
             passphrase: Some(WireSecretText::new(passphrase)),
             kek_id,
         };
-        self.request_json(Method::POST, "/api/v1/vault/unseal", Some(&req))
+        self.request_json(Method::POST, "/api/v1/system/unlock", Some(&req))
             .await
     }
 
-    /// Seal the server (`POST /api/v1/vault/seal`).
+    /// Lock the server (`POST /api/v1/system/lock`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
-    pub async fn seal(&self) -> Result<VaultStatusDto, ClientError> {
-        self.request_json(Method::POST, "/api/v1/vault/seal", Option::<&()>::None)
+    pub async fn lock_server(&self) -> Result<SystemStatusDto, ClientError> {
+        self.request_json(Method::POST, "/api/v1/system/lock", Option::<&()>::None)
             .await
     }
 
@@ -1091,7 +1091,7 @@ impl RemoteClient {
     /// Resolve a `vg://<vault-slug>/<kind>/<path>[#<field>]` URI against a `ServerSealed` vault.
     ///
     /// # Errors
-    /// Returns [`ClientError`] if the vault or item is missing, disabled, revoked, sealed,
+    /// Returns [`ClientError`] if the vault or item is missing, disabled, revoked, locked,
     /// `client_e2ee_double` (requires local DEK), or `#field` is not found.
     pub async fn resolve_vg_uri(&self, uri: &VgUri) -> Result<SecretBytes, ClientError> {
         let detail = self
@@ -1289,7 +1289,7 @@ fn map_status_error(status: StatusCode) -> ClientError {
         StatusCode::NOT_FOUND => ClientError::NotFound,
         StatusCode::CONFLICT => ClientError::Conflict,
         StatusCode::GONE => ClientError::KeyRevoked,
-        StatusCode::SERVICE_UNAVAILABLE => ClientError::VaultSealed,
+        StatusCode::SERVICE_UNAVAILABLE => ClientError::VaultLocked,
         other => ClientError::HttpStatus(other.as_u16()),
     }
 }

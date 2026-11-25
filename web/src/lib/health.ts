@@ -2,13 +2,13 @@ export type Health =
 	| { kind: 'down' }
 	| { kind: 'mismatch' }
 	| { kind: 'not-a-vault' }
-	| { kind: 'vault'; sealed: boolean };
+	| { kind: 'vault'; locked: boolean };
 
 /**
  * Parse the `/health` JSON response from `vaelsguard-server`.
  *
  * Accepts either `{ "status": "ok", "vault": false }` (bare health router) or
- * `{ "status": "ok", "vault": true, "sealed": boolean }` (vault-enabled server).
+ * `{ "status": "ok", "vault": true, "locked": boolean }` (vault-enabled server).
  * Any other shape is treated as a contract mismatch.
  */
 export function parseHealth(value: unknown): Exclude<Health, { kind: 'down' }> {
@@ -25,8 +25,8 @@ export function parseHealth(value: unknown): Exclude<Health, { kind: 'down' }> {
 		return { kind: 'not-a-vault' };
 	}
 
-	if (record.vault === true && typeof record.sealed === 'boolean') {
-		return { kind: 'vault', sealed: record.sealed };
+	if (record.vault === true && typeof record.locked === 'boolean') {
+		return { kind: 'vault', locked: record.locked };
 	}
 
 	return { kind: 'mismatch' };

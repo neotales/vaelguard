@@ -15,7 +15,7 @@
 		createGrant,
 		deleteGrant,
 		describeVaultError,
-		isSealedError,
+		isLockedError,
 		isUnauthorizedError,
 		listGrants,
 		listMembers,
@@ -37,13 +37,13 @@
 		me: MeResponseDto;
 		vaults: VaultDto[];
 		selectedVaultId: string | null;
-		sealed: boolean;
+		locked: boolean;
 		onannounce: (message: string) => void;
-		onsealed: () => void;
+		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
-	let { me, vaults, selectedVaultId, sealed, onannounce, onsealed, onunauthorized }: Props =
+	let { me, vaults, selectedVaultId, locked, onannounce, onlocked, onunauthorized }: Props =
 		$props();
 
 	let members = $state<MemberDto[]>([]);
@@ -108,7 +108,7 @@
 	}
 
 	async function loadVaultGrants() {
-		if (sealed || grantVaultId === '') {
+		if (locked || grantVaultId === '') {
 			grants = [];
 			return;
 		}
@@ -121,8 +121,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			grantError = describeVaultError(error);
@@ -137,9 +137,9 @@
 
 	$effect(() => {
 		const _vid = grantVaultId;
-		const _sealed = sealed;
+		const _locked = locked;
 		void _vid;
-		void _sealed;
+		void _locked;
 		void loadVaultGrants();
 	});
 
@@ -255,8 +255,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			grantError = describeVaultError(error);
@@ -279,8 +279,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			grantError = describeVaultError(error);
@@ -494,9 +494,9 @@
 		</Card.Header>
 
 		<Card.Content class="flex flex-col gap-4">
-			{#if sealed}
+			{#if locked}
 				<p class="text-sm text-muted-foreground">
-					Unseal the server to view or manage vault grants.
+					Unlock the server to view or manage vault grants.
 				</p>
 			{:else if vaults.length === 0}
 				<p class="text-sm text-muted-foreground">Create a vault first to manage its ACL grants.</p>

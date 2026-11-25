@@ -10,7 +10,7 @@
 	import { Input } from '$lib/components/ui/input/index.js';
 	import {
 		describeVaultError,
-		isSealedError,
+		isLockedError,
 		isUnauthorizedError,
 		listAllItems,
 		listTypedItems,
@@ -29,12 +29,12 @@
 		vaults: VaultDto[];
 		selectedVaultId: string | null;
 		loadingVaults: boolean;
-		sealed: boolean;
+		locked: boolean;
 		isAdmin: boolean;
 		onselectvault: (vaultId: string | null) => void;
 		onvaultschanged: () => void;
 		onannounce: (message: string) => void;
-		onsealed: () => void;
+		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
@@ -42,12 +42,12 @@
 		vaults,
 		selectedVaultId,
 		loadingVaults,
-		sealed,
+		locked,
 		isAdmin,
 		onselectvault,
 		onvaultschanged,
 		onannounce,
-		onsealed,
+		onlocked,
 		onunauthorized
 	}: Props = $props();
 
@@ -80,7 +80,7 @@
 	);
 
 	async function loadItems() {
-		if (!selectedVault || sealed) {
+		if (!selectedVault || locked) {
 			items = [];
 			allVaultItems = [];
 			return;
@@ -110,8 +110,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			itemsError = describeVaultError(error);
@@ -124,11 +124,11 @@
 		const _vid = selectedVaultId;
 		const _kind = kindFilter;
 		const _del = includeDeleted;
-		const _sealed = sealed;
+		const _locked = locked;
 		void _vid;
 		void _kind;
 		void _del;
-		void _sealed;
+		void _locked;
 		formMode = 'closed';
 		editDetail = null;
 		void loadItems();
@@ -163,7 +163,7 @@
 		{vaults}
 		{selectedVaultId}
 		loading={loadingVaults}
-		{sealed}
+		{locked}
 		{isAdmin}
 		onselect={(v: VaultDto) => {
 			selectedItemId = null;
@@ -181,17 +181,17 @@
 			}
 			onvaultschanged();
 		}}
-		{onsealed}
+		{onlocked}
 		{onunauthorized}
 	/>
 
 	<section class="flex min-w-0 flex-col gap-4" aria-label="Vault entries">
-		{#if sealed}
+		{#if locked}
 			<Empty.Root class="border border-dashed border-border">
 				<Empty.Header>
 					<Empty.Title>Vaults locked</Empty.Title>
 					<Empty.Description>
-						Unseal the server above to browse vaults, reveal secrets, or create new entries.
+						Unlock the server above to browse vaults, reveal secrets, or create new entries.
 					</Empty.Description>
 				</Empty.Header>
 			</Empty.Root>
@@ -303,7 +303,7 @@
 							editDetail = null;
 						}}
 						onsaved={(saved: ItemSummaryDto, isNew: boolean) => void handleItemSaved(saved, isNew)}
-						{onsealed}
+						{onlocked}
 						{onunauthorized}
 					/>
 				{/key}
@@ -379,7 +379,7 @@
 							selectedItemId = null;
 							void loadItems();
 						}}
-						{onsealed}
+						{onlocked}
 						{onunauthorized}
 					/>
 				{:else}

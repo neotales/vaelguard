@@ -7,7 +7,7 @@
 	import * as Card from '$lib/components/ui/card/index.js';
 	import {
 		describeVaultError,
-		isSealedError,
+		isLockedError,
 		isUnauthorizedError,
 		listAudit,
 		type AuditEntryDto,
@@ -18,12 +18,12 @@
 	type Props = {
 		isAdmin: boolean;
 		vaults: VaultDto[];
-		sealed: boolean;
-		onsealed: () => void;
+		locked: boolean;
+		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
-	let { isAdmin, vaults, sealed, onsealed, onunauthorized }: Props = $props();
+	let { isAdmin, vaults, locked, onlocked, onunauthorized }: Props = $props();
 
 	let vaultFilter = $state('');
 	let entries = $state<AuditEntryDto[]>([]);
@@ -37,7 +37,7 @@
 	});
 
 	async function loadAudit() {
-		if (sealed) {
+		if (locked) {
 			entries = [];
 			return;
 		}
@@ -57,8 +57,8 @@
 				onunauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				onsealed();
+			if (isLockedError(error)) {
+				onlocked();
 				return;
 			}
 			errorMsg = describeVaultError(error);
@@ -69,9 +69,9 @@
 
 	$effect(() => {
 		const _vf = vaultFilter;
-		const _sealed = sealed;
+		const _locked = locked;
 		void _vf;
-		void _sealed;
+		void _locked;
 		void loadAudit();
 	});
 
@@ -115,7 +115,7 @@
 				<Button
 					size="sm"
 					variant="outline"
-					disabled={loading || sealed}
+					disabled={loading || locked}
 					onclick={() => void loadAudit()}
 				>
 					Refresh
@@ -125,8 +125,8 @@
 	</Card.Header>
 
 	<Card.Content>
-		{#if sealed}
-			<p class="text-sm text-muted-foreground">Unseal the server to view vault audit entries.</p>
+		{#if locked}
+			<p class="text-sm text-muted-foreground">Unlock the server to view vault audit entries.</p>
 		{:else if errorMsg}
 			<p class="text-sm text-destructive" role="alert">{errorMsg}</p>
 		{:else if loading}

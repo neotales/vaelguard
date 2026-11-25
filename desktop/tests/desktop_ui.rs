@@ -552,7 +552,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(restored_backend.is_local_unlocked());
     assert_eq!(restored_backend.vaults().len(), 2);
 
-    // 7. Remote vaelsguard-server connect, seal/unseal, API keys, roles/members/audit & sync_vault!
+    // 7. Remote vaelsguard-server connect, lock/unlock, API keys, roles/members/audit & sync_vault!
     let (base_url, kek, server_handle) = spawn_live_server(dir.path()).await;
     let admin_pw = SecretText::new("OwnerPassword#2026!");
     restored_backend
@@ -560,23 +560,23 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .await
         .unwrap();
     assert!(restored_backend.is_remote_connected());
-    assert!(!restored_backend.remote_status().unwrap().sealed);
+    assert!(!restored_backend.remote_status().unwrap().locked);
     assert!(!restored_backend.roles().is_empty());
     assert!(!restored_backend.members().is_empty());
 
-    // Seal & Unseal via KEK hex.
-    let sealed_status = restored_backend.seal_remote().await.unwrap();
-    assert!(sealed_status.sealed);
+    // Lock & Unlock via KEK hex.
+    let locked_status = restored_backend.lock_remote().await.unwrap();
+    assert!(locked_status.locked);
     let mut kek_hex = String::with_capacity(64);
     for b in kek.expose() {
         use std::fmt::Write as _;
         let _ = write!(&mut kek_hex, "{b:02x}");
     }
-    let unsealed_status = restored_backend
-        .unseal_remote_hex(SecretText::new(kek_hex), Some("test-kek".to_owned()))
+    let unlocked_status = restored_backend
+        .unlock_remote_hex(SecretText::new(kek_hex), Some("test-kek".to_owned()))
         .await
         .unwrap();
-    assert!(!unsealed_status.sealed);
+    assert!(!unlocked_status.locked);
 
     // Create API key, authenticate a remote session with it, then revoke it.
     let created_key = restored_backend

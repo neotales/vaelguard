@@ -1,4 +1,4 @@
-//! `/api/v1/**` Vault, Identity, API Key, Role, Seal/Unseal, Sync, and Audit HTTP handlers.
+//! `/api/v1/**` Vault, Identity, API Key, Role, System Lock/Unlock, Sync, and Audit HTTP handlers.
 
 #![allow(clippy::result_large_err)]
 
@@ -29,7 +29,7 @@ use vaelsguard_core::api::{
     ListItemVersionsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
     ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto, LoginIndexInputDto,
     MeResponseDto, MemberDto, RevealItemRequestDto, RevealItemResponseDto, RoleDto,
-    RowVersionRequestDto, SyncSeqResponseDto, UnsealRequestDto, UpdateItemRequestDto, VaultDto,
+    RowVersionRequestDto, SyncSeqResponseDto, UnlockRequestDto, UpdateItemRequestDto, VaultDto,
     WireSecretText,
 };
 use vaelsguard_core::{
@@ -53,7 +53,7 @@ use crate::vault_query::{
     parse_delete_item_query, parse_items_query, parse_optional_item_id_query,
     parse_row_version_query, parse_version_selector,
 };
-use crate::vault_state::{DEFAULT_KEK_ID, UnsealError, VaultServerState, decode_key_hex};
+use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
 
 /// Maximum JSON request body size across `/api/v1/**` (`256 KiB`).
 const MAX_API_BODY_BYTES: usize = 256 * 1024;
@@ -70,13 +70,13 @@ const ALLOWED_API_KEY_SCOPES: [&str; 8] = [
     "*",
 ];
 
-async fn require_unsealed_middleware(
+async fn require_unlocked_middleware(
     State(state): State<VaultServerState>,
     request: Request,
     next: Next,
 ) -> Response {
-    if state.is_sealed().await {
-        return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_sealed");
+    if state.is_locked().await {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_locked");
     }
     next.run(request).await
 }
@@ -190,7 +190,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
 
     let vaults_router = mount_typed_routes(vaults_router).layer(middleware::from_fn_with_state(
         state.clone(),
-        require_unsealed_middleware,
+        require_unlocked_middleware,
     ));
 
     let authed = Router::new()
@@ -202,10 +202,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/members", get(list_members))
         .route("/members/{user_id}/roles", post(assign_member_role))
         .route("/members/{user_id}/roles/{role}", delete(remove_member_role))
-        // Seal / unseal
-        .route("/vault/status", get(get_vault_status))
-        .route("/vault/unseal", post(post_vault_unseal))
-        .route("/vault/seal", post(post_vault_seal))
+        // System lock / unlock
+        .route("/system/status", get(get_system_status))
+        .route("/system/unlock", post(post_system_unlock))
+        .route("/system/lock", post(post_system_lock))
         .route("/audit", get(list_audit))
         .merge(vaults_router)
         .layer(middleware::from_fn_with_state(
@@ -1219,20 +1219,20 @@ async fn remove_member_role(
 }
 
 // ---------------------------------------------------------------------------
-// Seal / Unseal Endpoints
+// System Lock / Unlock Endpoints
 // ---------------------------------------------------------------------------
 
-async fn get_vault_status(
+async fn get_system_status(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    Json(state.seal_status().await).into_response()
+    Json(state.system_status().await).into_response()
 }
 
-async fn post_vault_unseal(
+async fn post_system_unlock(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
@@ -1245,7 +1245,7 @@ async fn post_vault_unseal(
             &state,
             &caller,
             None,
-            "vault.unseal",
+            "system.unlock",
             Some("server_kek"),
             None,
             "admin_required",
@@ -1257,7 +1257,7 @@ async fn post_vault_unseal(
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
 
-    let req: UnsealRequestDto = match parse_json_bytes(&body) {
+    let req: UnlockRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -1279,7 +1279,7 @@ async fn post_vault_unseal(
             .await
             {
                 Ok(k) => k,
-                Err(UnsealError::InvalidInput) => {
+                Err(UnlockError::InvalidInput) => {
                     return fail(StatusCode::BAD_REQUEST, "invalid_passphrase");
                 }
                 Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
@@ -1288,15 +1288,15 @@ async fn post_vault_unseal(
         _ => return fail(StatusCode::BAD_REQUEST, "provide_kek_hex_or_passphrase"),
     };
 
-    match state.unseal(kek_id, candidate, &caller).await {
-        Ok(()) => Json(state.seal_status().await).into_response(),
-        Err(UnsealError::InvalidInput) => fail(StatusCode::BAD_REQUEST, "invalid_kek_id"),
-        Err(UnsealError::InvalidKey) => fail(StatusCode::FORBIDDEN, "invalid_unseal_key"),
-        Err(UnsealError::Internal) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    match state.unlock(kek_id, candidate, &caller).await {
+        Ok(()) => Json(state.system_status().await).into_response(),
+        Err(UnlockError::InvalidInput) => fail(StatusCode::BAD_REQUEST, "invalid_kek_id"),
+        Err(UnlockError::InvalidKey) => fail(StatusCode::FORBIDDEN, "invalid_unlock_key"),
+        Err(UnlockError::Internal) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     }
 }
 
-async fn post_vault_seal(
+async fn post_system_lock(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
 ) -> Response {
@@ -1308,7 +1308,7 @@ async fn post_vault_seal(
             &state,
             &caller,
             None,
-            "vault.seal",
+            "system.lock",
             Some("server_kek"),
             None,
             "admin_required",
@@ -1319,10 +1319,10 @@ async fn post_vault_seal(
         }
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
-    if let Err(err) = state.seal(&caller).await {
+    if let Err(err) = state.lock(&caller).await {
         return map_store_error(err);
     }
-    Json(state.seal_status().await).into_response()
+    Json(state.system_status().await).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1458,7 +1458,7 @@ async fn unwrap_vault_server_key(
         &aad,
         &slot.wrapped_dek,
     )
-    .map_err(|_| fail(StatusCode::FORBIDDEN, "unseal_key_mismatch"))?;
+    .map_err(|_| fail(StatusCode::FORBIDDEN, "unlock_key_mismatch"))?;
     match PayloadCodec::decode(pt.expose()) {
         Ok(Payload::WrappedDek(w)) => Ok(w.dek),
         _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_key_slot")),
@@ -1479,8 +1479,8 @@ async fn list_vaults(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    if let Err(sealed) = state.require_unsealed_kek().await {
-        return sealed;
+    if let Err(resp) = state.require_unlocked_kek().await {
+        return resp;
     }
     let vaults = match state.vault_store.list_vaults(caller.tenant_id).await {
         Ok(v) => v,
@@ -1534,7 +1534,7 @@ async fn create_vault(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    let (kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -1757,7 +1757,7 @@ async fn delete_vault(
     if let Err(resp) = require_scope(&caller, "vault:delete") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let Ok(query_ver) = parse_row_version_query(raw_query.as_deref().unwrap_or("")) else {
@@ -1828,7 +1828,7 @@ async fn list_folders(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -2018,7 +2018,7 @@ async fn create_folder(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -2207,7 +2207,7 @@ async fn delete_folder(
     if let Err(resp) = require_scope(&caller, "vault:delete") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let Ok(query_ver) = parse_row_version_query(raw_query.as_deref().unwrap_or("")) else {
@@ -2559,7 +2559,7 @@ async fn list_items(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -2588,7 +2588,7 @@ async fn list_typed_items(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -3293,7 +3293,7 @@ async fn create_item(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -3334,7 +3334,7 @@ async fn create_typed_item(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -3418,7 +3418,7 @@ async fn authorize_typed_item_access(
     action: &str,
 ) -> Result<LoadedTypedItem, Response> {
     require_scope(caller, scope)?;
-    let (_kek_id, server_kek) = state.require_unsealed_kek().await?;
+    let (_kek_id, server_kek) = state.require_unlocked_kek().await?;
     let vault = resolve_vault(state, caller.tenant_id, raw_vault).await?;
     let pre = pre_authorize_vault_or_scoped(state, caller, &vault, cap, action).await?;
     let item = resolve_typed_item(
@@ -3578,7 +3578,7 @@ async fn get_item(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -3822,7 +3822,7 @@ async fn update_item(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4082,7 +4082,7 @@ async fn reveal_item(
     if let Err(resp) = require_scope(&caller, "vault:reveal") {
         return resp;
     }
-    let (_kek_id, server_kek) = match state.require_unsealed_kek().await {
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
         Ok(k) => k,
         Err(resp) => return resp,
     };
@@ -4306,7 +4306,7 @@ async fn list_item_versions(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -4535,7 +4535,7 @@ async fn delete_item(
     if let Err(resp) = require_scope(&caller, "vault:delete") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let Ok((purge, query_ver)) = parse_delete_item_query(raw_query.as_deref().unwrap_or("")) else {
@@ -4689,7 +4689,7 @@ async fn restore_item(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -4830,7 +4830,7 @@ async fn revoke_key_item(
     if let Err(resp) = require_scope(&caller, "vault:delete") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -4955,7 +4955,7 @@ async fn list_links(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let Ok(item_filter) = parse_optional_item_id_query(raw_query.as_deref().unwrap_or("")) else {
@@ -5046,7 +5046,7 @@ async fn create_link(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -5159,7 +5159,7 @@ async fn delete_link(
     if let Err(resp) = require_scope(&caller, "vault:delete") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -5270,7 +5270,7 @@ async fn list_grants(
     if let Err(resp) = require_scope(&caller, "vault:admin") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -5389,7 +5389,7 @@ async fn create_grant(
     if let Err(resp) = require_scope(&caller, "vault:admin") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -5467,7 +5467,7 @@ async fn delete_grant(
     if let Err(resp) = require_scope(&caller, "vault:admin") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let vault = match state
@@ -5565,7 +5565,7 @@ async fn list_changes(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let Ok(filter) = parse_changes_query(raw_query.as_deref().unwrap_or("")) else {
@@ -5652,7 +5652,7 @@ async fn list_audit(
     if let Err(resp) = require_scope(&caller, "audit:read") {
         return resp;
     }
-    if let Err(resp) = state.require_unsealed_kek().await {
+    if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
     let Ok(filter) = parse_audit_query(raw_query.as_deref().unwrap_or("")) else {

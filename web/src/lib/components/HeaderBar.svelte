@@ -1,23 +1,23 @@
 <script lang="ts">
 	/**
-	 * Top application header bar: brand, vault seal status & DB mode,
-	 * signed-in identity + role badges, Seal Vault button, theme toggle, and Sign Out.
+	 * Top application header bar: brand, vault lock status & DB mode,
+	 * signed-in identity + role badges, Lock button, theme toggle, and Sign Out.
 	 */
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import type { Health } from '$lib/health';
-	import type { MeResponseDto, VaultStatusDto } from '$lib/vault-api';
+	import type { MeResponseDto, SystemStatusDto } from '$lib/vault-api';
 
 	type Props = {
 		health: Health;
 		me: MeResponseDto | null;
 		userEmail: string | null;
-		vaultStatus: VaultStatusDto | null;
+		systemStatus: SystemStatusDto | null;
 		theme: 'dark' | 'light';
-		sealing: boolean;
+		locking: boolean;
 		signingOut: boolean;
 		ontoggletheme: () => void;
-		onseal: () => void;
+		onlock: () => void;
 		onsignout: () => void;
 	};
 
@@ -25,17 +25,17 @@
 		health,
 		me,
 		userEmail,
-		vaultStatus,
+		systemStatus,
 		theme,
-		sealing,
+		locking,
 		signingOut,
 		ontoggletheme,
-		onseal,
+		onlock,
 		onsignout
 	}: Props = $props();
 
-	const isSealed = $derived(
-		vaultStatus?.sealed ?? (health.kind === 'vault' ? health.sealed : null)
+	const isLocked = $derived(
+		systemStatus?.locked ?? (health.kind === 'vault' ? health.locked : null)
 	);
 
 	const shortUserId = $derived(
@@ -68,21 +68,21 @@
 
 			{#if health.kind === 'down'}
 				<Badge variant="destructive">API unreachable</Badge>
-			{:else if isSealed === true}
-				<Badge variant="destructive">Sealed</Badge>
-			{:else if isSealed === false}
-				<Badge variant="default">Unsealed</Badge>
+			{:else if isLocked === true}
+				<Badge variant="destructive">Locked</Badge>
+			{:else if isLocked === false}
+				<Badge variant="default">Unlocked</Badge>
 			{:else}
 				<Badge variant="outline">Checking</Badge>
 			{/if}
 
-			{#if vaultStatus}
+			{#if systemStatus}
 				<Badge variant="outline" class="font-mono text-[11px]">
-					db:{vaultStatus.db_mode}
+					db:{systemStatus.db_mode}
 				</Badge>
-				{#if !vaultStatus.sealed && vaultStatus.kek_id}
+				{#if !systemStatus.locked && systemStatus.kek_id}
 					<Badge variant="outline" class="font-mono text-[11px]">
-						kek:{vaultStatus.kek_id}
+						kek:{systemStatus.kek_id}
 					</Badge>
 				{/if}
 			{/if}
@@ -102,9 +102,9 @@
 				</div>
 			{/if}
 
-			{#if me?.is_admin && vaultStatus && !vaultStatus.sealed}
-				<Button variant="outline" size="sm" disabled={sealing} onclick={onseal}>
-					{sealing ? 'Sealing…' : 'Seal Vault'}
+			{#if me?.is_admin && systemStatus && !systemStatus.locked}
+				<Button variant="outline" size="sm" disabled={locking} onclick={onlock}>
+					{locking ? 'Locking…' : 'Lock'}
 				</Button>
 			{/if}
 

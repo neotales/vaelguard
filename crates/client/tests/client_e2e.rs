@@ -428,7 +428,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     let session_client = RemoteClient::new(&base_url).unwrap();
     let health = session_client.health().await.unwrap();
     assert!(health.vault);
-    assert_eq!(health.sealed, Some(false));
+    assert_eq!(health.locked, Some(false));
 
     let admin_pw = SecretText::new("OwnerPassword#2026!");
     session_client
@@ -830,7 +830,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         Err(ClientError::Forbidden)
     ));
     assert!(matches!(
-        read_only_client.seal().await,
+        read_only_client.lock_server().await,
         Err(ClientError::Forbidden)
     ));
     assert!(matches!(

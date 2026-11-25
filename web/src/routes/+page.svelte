@@ -1,8 +1,8 @@
 <script lang="ts">
 	/**
 	 * Vaelsguard Web UI MVP:
-	 * - Top header bar (brand, seal status, identity/role badges, theme toggle, sign out)
-	 * - Prominent Sealed Banner / Unseal Card when server KEK is sealed
+	 * - Top header bar (brand, lock status, identity/role badges, theme toggle, sign out)
+	 * - Prominent Locked Banner / Unlock Card when server KEK is locked
 	 * - Workspace tabs: Vaults & Entries, API Keys, Access & Roles, Audit Log
 	 */
 	import { describe, session, signOut, type Session } from '$lib/api';
@@ -18,15 +18,15 @@
 	import {
 		describeVaultError,
 		getMe,
-		getVaultStatus,
-		isSealedError,
+		getSystemStatus,
+		isLockedError,
 		isUnauthorizedError,
 		listMembers,
 		listVaults,
-		sealVault,
+		lockSystem,
 		type MeResponseDto,
-		type VaultDto,
-		type VaultStatusDto
+		type SystemStatusDto,
+		type VaultDto
 	} from '$lib/vault-api';
 	import { onMount } from 'svelte';
 
@@ -45,19 +45,19 @@
 
 	let me = $state<MeResponseDto | null>(null);
 	let userEmail = $state<string | null>(null);
-	let vaultStatus = $state<VaultStatusDto | null>(null);
+	let systemStatus = $state<SystemStatusDto | null>(null);
 	let vaults = $state<VaultDto[]>([]);
 	let selectedVaultId = $state<string | null>(null);
 	let loadingVaults = $state(false);
 
 	let activeTab = $state<WorkspaceTab>('vaults');
 	let theme = $state<'dark' | 'light'>('dark');
-	let sealing = $state(false);
+	let locking = $state(false);
 	let signingOut = $state(false);
 	let announcement = $state('');
 	let workspaceError = $state<string | null>(null);
 
-	const isSealed = $derived(vaultStatus?.sealed ?? false);
+	const isLocked = $derived(systemStatus?.locked ?? false);
 
 	function applyTheme(next: 'dark' | 'light') {
 		theme = next;
@@ -80,7 +80,7 @@
 	function resetSignedInState() {
 		me = null;
 		userEmail = null;
-		vaultStatus = null;
+		systemStatus = null;
 		vaults = [];
 		selectedVaultId = null;
 		workspaceError = null;
@@ -107,7 +107,7 @@
 	}
 
 	async function loadVaultList() {
-		if (!vaultStatus || vaultStatus.sealed) {
+		if (!systemStatus || systemStatus.locked) {
 			vaults = [];
 			selectedVaultId = null;
 			return;
@@ -125,8 +125,8 @@
 				handleUnauthorized();
 				return;
 			}
-			if (isSealedError(error)) {
-				await refreshVaultStatus();
+			if (isLockedError(error)) {
+				await refreshSystemStatus();
 				return;
 			}
 			workspaceError = describeVaultError(error);
@@ -135,10 +135,10 @@
 		}
 	}
 
-	async function refreshVaultStatus() {
+	async function refreshSystemStatus() {
 		try {
-			vaultStatus = await getVaultStatus();
-			if (vaultStatus.sealed) {
+			systemStatus = await getSystemStatus();
+			if (systemStatus.locked) {
 				vaults = [];
 				selectedVaultId = null;
 			} else {
@@ -159,9 +159,9 @@
 			userEmail = signedInEmail;
 		}
 		try {
-			const [profile, status] = await Promise.all([getMe(), getVaultStatus()]);
+			const [profile, status] = await Promise.all([getMe(), getSystemStatus()]);
 			me = profile;
-			vaultStatus = status;
+			systemStatus = status;
 
 			if (profile.is_admin) {
 				try {
@@ -173,7 +173,7 @@
 				}
 			}
 
-			if (!status.sealed) {
+			if (!status.locked) {
 				await loadVaultList();
 			} else {
 				vaults = [];
@@ -202,15 +202,15 @@
 		}
 	}
 
-	async function handleSeal() {
-		if (sealing) return;
-		sealing = true;
+	async function handleLock() {
+		if (locking) return;
+		locking = true;
 		workspaceError = null;
 		try {
-			vaultStatus = await sealVault();
+			systemStatus = await lockSystem();
 			vaults = [];
 			selectedVaultId = null;
-			announce('Vault sealed. Server KEK wiped from memory.');
+			announce('Vault locked. Server KEK wiped from memory.');
 			void checkHealth();
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -219,7 +219,7 @@
 			}
 			workspaceError = describeVaultError(error);
 		} finally {
-			sealing = false;
+			locking = false;
 		}
 	}
 
@@ -258,12 +258,12 @@
 		{health}
 		{me}
 		{userEmail}
-		{vaultStatus}
+		{systemStatus}
 		{theme}
-		{sealing}
+		{locking}
 		{signingOut}
 		ontoggletheme={toggleTheme}
-		onseal={() => void handleSeal()}
+		onlock={() => void handleLock()}
 		onsignout={() => void handleSignOut()}
 	/>
 
@@ -294,13 +294,13 @@
 				</p>
 			{/if}
 
-			{#if vaultStatus?.sealed && me}
+			{#if systemStatus?.locked && me}
 				<SealBanner
 					isAdmin={me.is_admin}
-					{vaultStatus}
-					onunsealed={(status: VaultStatusDto) => {
-						vaultStatus = status;
-						announce('Vault unsealed.');
+					{systemStatus}
+					onunlocked={(status: SystemStatusDto) => {
+						systemStatus = status;
+						announce('Vault unlocked.');
 						void checkHealth();
 						void loadVaultList();
 					}}
@@ -329,14 +329,14 @@
 					{vaults}
 					{selectedVaultId}
 					{loadingVaults}
-					sealed={isSealed}
+					locked={isLocked}
 					isAdmin={me?.is_admin ?? false}
 					onselectvault={(id: string | null) => {
 						selectedVaultId = id;
 					}}
 					onvaultschanged={() => void loadVaultList()}
 					onannounce={announce}
-					onsealed={() => void refreshVaultStatus()}
+					onlocked={() => void refreshSystemStatus()}
 					onunauthorized={handleUnauthorized}
 				/>
 			{:else if activeTab === 'api-keys'}
@@ -346,17 +346,17 @@
 					{me}
 					{vaults}
 					{selectedVaultId}
-					sealed={isSealed}
+					locked={isLocked}
 					onannounce={announce}
-					onsealed={() => void refreshVaultStatus()}
+					onlocked={() => void refreshSystemStatus()}
 					onunauthorized={handleUnauthorized}
 				/>
 			{:else if activeTab === 'audit'}
 				<AuditLogPanel
 					isAdmin={me?.is_admin ?? false}
 					{vaults}
-					sealed={isSealed}
-					onsealed={() => void refreshVaultStatus()}
+					locked={isLocked}
+					onlocked={() => void refreshSystemStatus()}
 					onunauthorized={handleUnauthorized}
 				/>
 			{/if}
