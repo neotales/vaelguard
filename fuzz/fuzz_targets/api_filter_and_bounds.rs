@@ -11,10 +11,11 @@ use axum::http::{HeaderMap, HeaderValue, header};
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::api::{Base64Bytes, MAX_WIRE_BYTES, WireSecretBytes};
 use vaelsguard_server::{
-    AuthChannel, AuthChannelError, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, decode_key_hex,
-    parse_audit_query, parse_auth_channel, parse_changes_query, parse_composite_link_id,
-    parse_delete_item_query, parse_items_query, parse_optional_item_id_query, parse_purge_query,
-    parse_row_version_query,
+    AuthChannel, AuthChannelError, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, VersionSelector,
+    decode_key_hex, parse_audit_query, parse_auth_channel, parse_changes_query,
+    parse_composite_link_id, parse_delete_item_query, parse_items_query,
+    parse_optional_item_id_query, parse_purge_query, parse_row_version_query,
+    parse_version_selector,
 };
 
 fn assert_exact_redacted_debug(ch: &AuthChannel) {
@@ -131,6 +132,11 @@ fuzz_target!(|data: &[u8]| {
         let _ = parse_delete_item_query(text);
         let _ = parse_optional_item_id_query(text);
         let _ = parse_composite_link_id(text);
+        match parse_version_selector(text) {
+            Ok(VersionSelector::Latest) => assert_eq!(text, "latest"),
+            Ok(VersionSelector::Num(n)) => assert!(n >= 1),
+            Ok(VersionSelector::Id(_)) | Err(_) => {}
+        }
 
         if let Some(key) = decode_key_hex(text) {
             assert_eq!(format!("{key:?}"), "KeyBytes([redacted])");

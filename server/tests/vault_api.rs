@@ -19,12 +19,12 @@ use tower::ServiceExt;
 use vaelsguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyResponseDto,
     CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto, CreateVaultRequestDto,
-    DbModeDto, ItemDetailDto, ItemPayloadDto, ItemSummaryDto, KeyFormatDto, KeyPayloadDto,
-    ListAuditResponseDto, ListChangesResponseDto, ListItemVersionsResponseDto,
+    DbModeDto, ItemDetailDto, ItemPayloadDto, ItemSummaryDto, ItemVersionMetaDto, KeyFormatDto,
+    KeyPayloadDto, ListAuditResponseDto, ListChangesResponseDto, ListItemVersionsResponseDto,
     ListItemsResponseDto, ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto,
     LoginPayloadDto, MeResponseDto, NotePayloadDto, RevealItemResponseDto, SecretFieldDto,
-    SecretPayloadDto, SshKeyAlgDto, SshPrivateKeyDto, UpdateItemRequestDto, VaultDto,
-    VaultStatusDto, WireKeyBytes, WireSecretBytes, WireSecretText,
+    SecretPayloadDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto, UpdateItemRequestDto,
+    VaultDto, VaultStatusDto, WireKeyBytes, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
     CertEncoding, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
@@ -2206,4 +2206,736 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         )
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("typed-routes.sqlite");
+    let kek_hex = random_kek_hex();
+    let router = app_with(
+        Settings::new(&db)
+            .with_key(random_key())
+            .with_admin("owner@example.test", "owner-typed-pass-1"),
+    )
+    .await
+    .expect("app starts");
+
+    let mut owner = TestClient::new(router.clone());
+    owner
+        .sign_in("owner@example.test", "owner-typed-pass-1")
+        .await;
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vault/unseal",
+            &json!({ "kek_hex": kek_hex }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create a member user for grant/deny tests.
+    let (st, su_body) = owner
+        .req(
+            Method::POST,
+            "/sign-up",
+            &json!({ "email": "reader@example.test", "password": "reader-typed-pass-1" })
+                .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{su_body}");
+    let reader_id = Id::parse_str(
+        serde_json::from_str::<Json>(&su_body).unwrap()["user"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/memberships",
+            &json!({ "user_id": reader_id.to_string(), "status": "active" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{reader_id}/roles"),
+            &json!({ "role": "member" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let mut reader = TestClient::new(router.clone());
+    reader
+        .sign_in("reader@example.test", "reader-typed-pass-1")
+        .await;
+
+    // Create vault `app-prod`.
+    let (st, v_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
+                slug: "app-prod".to_owned(),
+                name: "App Prod".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ServerSealed),
+                dek_id: None,
+                initial_slots: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v_body}");
+    let vault: VaultDto = serde_json::from_str(&v_body).unwrap();
+
+    // POST /secrets with omitted item_kind works and forces Secret; mismatched item_kind fails 400.
+    let (st, bad_kind) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets",
+            &json!({
+                "item_kind": "key",
+                "path": "wrong-kind",
+                "payload": { "kind": "secret", "mode": "opaque", "value": B64.encode(b"x") }
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_kind}");
+
+    let (st, sec_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets",
+            &json!({
+                "path": "db-postgres",
+                "title": "Postgres",
+                "payload": {
+                    "kind": "secret",
+                    "mode": "kv_fields",
+                    "fields": [{ "name": "password", "value": B64.encode(b"v1-pg-pass") }]
+                }
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sec_body}");
+    let secret_v1: ItemSummaryDto = serde_json::from_str(&sec_body).unwrap();
+    assert_eq!(secret_v1.item_kind, VaultItemKind::Secret);
+
+    // Also create a nested-path secret to verify percent-encoded `%2F` segment resolution.
+    let (st, nested_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets",
+            &json!({
+                "path": "db/postgres",
+                "payload": {
+                    "kind": "secret",
+                    "mode": "opaque",
+                    "value": B64.encode(b"nested-pg-secret")
+                }
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{nested_body}");
+    let (st, nested_rev_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets/db%2Fpostgres/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{nested_rev_body}");
+    let nested_rev: RevealItemResponseDto = serde_json::from_str(&nested_rev_body).unwrap();
+    match nested_rev {
+        RevealItemResponseDto::ServerSealed {
+            payload: ItemPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
+            ..
+        } => assert_eq!(value.as_secret().expose(), b"nested-pg-secret"),
+        other => panic!("unexpected reveal: {other:?}"),
+    }
+
+    // Update `db-postgres` to v2 via PUT /secrets/db-postgres.
+    let (st, upd_body) = owner
+        .req(
+            Method::PUT,
+            "/api/v1/vaults/app-prod/secrets/db-postgres",
+            &serde_json::to_string(&UpdateItemRequestDto {
+                expected_row_version: secret_v1.row_version,
+                version_id: None,
+                path: "db-postgres".to_owned(),
+                folder_id: None,
+                title: Some("Postgres v2".to_owned()),
+                tags: vec![],
+                summary: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                    fields: vec![SecretFieldDto {
+                        name: "password".to_owned(),
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"v2-pg-pass")),
+                    }],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{upd_body}");
+    let secret_v2: ItemSummaryDto = serde_json::from_str(&upd_body).unwrap();
+    assert_eq!(secret_v2.current_version_num, 2);
+
+    // GET by slug+name AND by vault_id+item_id
+    let (st, detail_slug) = owner
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_slug}");
+    let d1: ItemDetailDto = serde_json::from_str(&detail_slug).unwrap();
+    assert_eq!(d1.item.id, secret_v1.id);
+
+    let (st, detail_id) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/secrets/{}", vault.id, secret_v1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detail_id}");
+    let d2: ItemDetailDto = serde_json::from_str(&detail_id).unwrap();
+    assert_eq!(d2.item.id, secret_v1.id);
+
+    // GET .../versions + GET .../{version} (`1`, `latest`, version_id UUID) + invalid_version 400
+    let (st, vers_body) = owner
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/versions",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{vers_body}");
+    let vers: ListItemVersionsResponseDto = serde_json::from_str(&vers_body).unwrap();
+    assert_eq!(vers.versions.len(), 2);
+    let v1_meta_expected = vers.versions.iter().find(|v| v.version_num == 1).unwrap();
+
+    let (st, ver1_body) = owner
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/1",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ver1_body}");
+    let ver1: ItemVersionMetaDto = serde_json::from_str(&ver1_body).unwrap();
+    assert_eq!(ver1.id, v1_meta_expected.id);
+    assert_eq!(ver1.version_num, 1);
+
+    let (st, ver_latest_body) = owner
+        .req(
+            Method::GET,
+            &format!(
+                "/api/v1/vaults/{}/secrets/{}/latest",
+                vault.id, secret_v1.id
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ver_latest_body}");
+    let ver_latest: ItemVersionMetaDto = serde_json::from_str(&ver_latest_body).unwrap();
+    assert_eq!(ver_latest.version_num, 2);
+
+    let (st, ver_uuid_body) = owner
+        .req(
+            Method::GET,
+            &format!(
+                "/api/v1/vaults/app-prod/secrets/db-postgres/{}",
+                v1_meta_expected.id
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ver_uuid_body}");
+    let ver_uuid: ItemVersionMetaDto = serde_json::from_str(&ver_uuid_body).unwrap();
+    assert_eq!(ver_uuid.version_num, 1);
+
+    for bad_ver in ["0", "01", "not-a-version"] {
+        let (st, err_body) = owner
+            .req(
+                Method::GET,
+                &format!("/api/v1/vaults/app-prod/secrets/db-postgres/{bad_ver}"),
+                "",
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ver}: {err_body}");
+        assert!(err_body.contains("invalid_version"), "{err_body}");
+    }
+
+    // POST .../{version}/reveal by slug+name (`2`, `1`, version_id UUID) AND by vault_id+item_id
+    let (st, rev2_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/2/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rev2_body}");
+    match serde_json::from_str::<RevealItemResponseDto>(&rev2_body).unwrap() {
+        RevealItemResponseDto::ServerSealed {
+            version_num,
+            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            ..
+        } => {
+            assert_eq!(version_num, 2);
+            assert_eq!(fields[0].value.as_secret().expose(), b"v2-pg-pass");
+        }
+        other => panic!("unexpected v2 reveal: {other:?}"),
+    }
+
+    let (st, rev1_id_body) = owner
+        .req(
+            Method::POST,
+            &format!(
+                "/api/v1/vaults/{}/secrets/{}/{}/reveal",
+                vault.id, secret_v1.id, v1_meta_expected.id
+            ),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rev1_id_body}");
+    match serde_json::from_str::<RevealItemResponseDto>(&rev1_id_body).unwrap() {
+        RevealItemResponseDto::ServerSealed {
+            version_num,
+            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            ..
+        } => {
+            assert_eq!(version_num, 1);
+            assert_eq!(fields[0].value.as_secret().expose(), b"v1-pg-pass");
+        }
+        other => panic!("unexpected v1 reveal: {other:?}"),
+    }
+
+    // Create Certificate via /certs and verify cert_meta on /certs/{name} and /certificates/{name}.
+    let cert_der = build_minimal_x509_der();
+    let (st, cert_created) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/certs",
+            &serde_json::to_string(&CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Certificate,
+                path: "tls-api".to_owned(),
+                folder_id: None,
+                title: Some("API Cert".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Certificate(CertificatePayloadDto {
+                    encoding: CertEncoding::Der,
+                    leaf: Base64Bytes(cert_der),
+                    chain: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: Some(CertMetaInputDto {
+                    encoding: Some(CertEncoding::Der),
+                    fingerprint: Some("a".repeat(64)),
+                    subject: "CN=api.internal".to_owned(),
+                    issuer: "CN=org-ca".to_owned(),
+                    serial: "01ab".to_owned(),
+                    not_before: "2026-01-01T00:00:00Z".to_owned(),
+                    not_after: "2027-01-01T00:00:00Z".to_owned(),
+                }),
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{cert_created}");
+
+    for cert_prefix in ["certs", "certificates"] {
+        let (st, cert_detail_body) = owner
+            .req(
+                Method::GET,
+                &format!("/api/v1/vaults/app-prod/{cert_prefix}/tls-api"),
+                "",
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{cert_detail_body}");
+        let cert_detail: ItemDetailDto = serde_json::from_str(&cert_detail_body).unwrap();
+        let cm = cert_detail.cert_meta.expect("cert_meta");
+        assert_eq!(cm.encoding, CertEncoding::Der);
+        assert_eq!(cm.fingerprint, "a".repeat(64));
+        assert_eq!(cm.subject, "CN=api.internal");
+        assert_eq!(cm.issuer, "CN=org-ca");
+        assert_eq!(cm.serial, "01ab");
+        assert_eq!(cm.not_before, "2026-01-01T00:00:00.000000000Z");
+        assert_eq!(cm.not_after, "2027-01-01T00:00:00.000000000Z");
+    }
+
+    // Create Key via /keys + GET /keys/{name} + POST /keys/{name}/revoke.
+    let key_pub = build_ed25519_ssh_pub_blob(&[0x44u8; 32]);
+    let (st, key_created) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/keys",
+            &serde_json::to_string(&CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Key,
+                path: "deploy-ssh".to_owned(),
+                folder_id: None,
+                title: Some("Deploy SSH".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Ssh,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ssh-ed25519".to_owned(),
+                    body: KeyFormatDto::SshParsed {
+                        alg: SshKeyAlgDto::Ed25519,
+                        pub_blob: Base64Bytes(key_pub),
+                        comment: "ci".to_owned(),
+                        private: Some(SshPrivateKeyDto::Ed25519 {
+                            seed: WireKeyBytes::new(KeyBytes::new([0x44u8; 32])),
+                        }),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{key_created}");
+    let key_summary: ItemSummaryDto = serde_json::from_str(&key_created).unwrap();
+
+    // Kind-mismatch: GET /vaults/{slug}/secrets/{key_id} -> 404!
+    let (st, _) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/app-prod/secrets/{}", key_summary.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/app-prod/secrets/{}/reveal", key_summary.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, key_detail_body) = owner
+        .req(Method::GET, "/api/v1/vaults/app-prod/keys/deploy-ssh", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{key_detail_body}");
+    let key_detail: ItemDetailDto = serde_json::from_str(&key_detail_body).unwrap();
+    assert!(key_detail.key_meta.is_some());
+
+    // Create Login via /logins and Note via /notes.
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/logins",
+            &serde_json::to_string(&CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Login,
+                path: "github-ci".to_owned(),
+                folder_id: None,
+                title: Some("GitHub CI".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Login(LoginPayloadDto {
+                    username: WireSecretText::from_str_slice("ci-bot"),
+                    password: WireSecretText::new(SecretText::new("ci-pass")),
+                    totp: None,
+                    urls: vec![WireSecretText::from_str_slice("https://github.com")],
+                    recovery_codes: vec![],
+                    notes: WireSecretText::from_str_slice(""),
+                    custom_fields: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, login_detail) = owner
+        .req(Method::GET, "/api/v1/vaults/app-prod/logins/github-ci", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{login_detail}");
+
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/notes",
+            &serde_json::to_string(&CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Note,
+                path: "runbook".to_owned(),
+                folder_id: None,
+                title: Some("Runbook".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Note(NotePayloadDto {
+                    body: WireSecretText::new(SecretText::new("Rotate keys quarterly.")),
+                    tags: vec![],
+                    custom_fields: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, note_detail) = owner
+        .req(Method::GET, "/api/v1/vaults/app-prod/notes/runbook", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{note_detail}");
+
+    // Typed list returns only that kind.
+    let (st, secrets_list_body) = owner
+        .req(Method::GET, "/api/v1/vaults/app-prod/secrets", "")
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let secrets_list: ListItemsResponseDto = serde_json::from_str(&secrets_list_body).unwrap();
+    assert_eq!(secrets_list.items.len(), 2);
+    assert!(
+        secrets_list
+            .items
+            .iter()
+            .all(|i| i.item_kind == VaultItemKind::Secret)
+    );
+
+    // Revoke key via /keys/{name}/revoke -> subsequent reveal returns 410 Gone.
+    let (st, revoke_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/keys/deploy-ssh/revoke",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{revoke_body}");
+    let _: SyncSeqResponseDto = serde_json::from_str(&revoke_body).unwrap();
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/keys/deploy-ssh/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::GONE);
+
+    // Deny(ReadMeta) and Deny(ReadSecret) enforcement on typed routes.
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                scope_kind: GrantScopeKind::Vault,
+                folder_id: None,
+                item_id: None,
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: reader_id,
+                effect: GrantEffect::Allow,
+                permissions: vec![VaultCapability::ReadMeta, VaultCapability::ReadSecret],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Deny ReadSecret on `db-postgres`: reader can GET metadata & version meta, but NOT reveal!
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                scope_kind: GrantScopeKind::Item,
+                folder_id: None,
+                item_id: Some(secret_v1.id),
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: reader_id,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::ReadSecret],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = reader
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = reader
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = reader
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/2/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Also Deny ReadMeta on `db-postgres`: reader can no longer GET metadata or version meta!
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                scope_kind: GrantScopeKind::Item,
+                folder_id: None,
+                item_id: Some(secret_v1.id),
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: reader_id,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::ReadMeta],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = reader
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = reader
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/1",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // API key scope enforcement: `vault:read` can GET metadata & versions, but NOT reveal/write/delete!
+    let (st, ro_key_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "ro-typed", "scopes": ["vault:read"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ro_key: CreateApiKeyResponseDto = serde_json::from_str(&ro_key_body).unwrap();
+    let mut ro_client =
+        TestClient::with_api_key(router.clone(), ro_key.key.as_secret().as_str().to_owned());
+
+    let (st, _) = ro_client
+        .req(
+            Method::GET,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/1",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = ro_client
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = ro_client
+        .req(
+            Method::POST,
+            "/api/v1/vaults/app-prod/secrets/db-postgres/2/reveal",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = ro_client
+        .req(
+            Method::DELETE,
+            "/api/v1/vaults/app-prod/secrets/db-postgres",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Trash via typed DELETE and restore via typed POST /restore (by UUID since path is trashed).
+    let (st, _) = owner
+        .req(
+            Method::DELETE,
+            "/api/v1/vaults/app-prod/secrets/db-postgres",
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/app-prod/secrets/{}/restore", secret_v1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 }

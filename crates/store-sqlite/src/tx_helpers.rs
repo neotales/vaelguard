@@ -267,7 +267,7 @@ pub async fn eval_grants_with_denies_in_tx(
         let params = [id(req.tenant_id), id(req.vault_id), id(item_id)];
         let row = tx
             .fetch_first_async(
-                "SELECT folder_id FROM vault_item WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT folder_id FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),

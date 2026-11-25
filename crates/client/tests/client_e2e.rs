@@ -1089,5 +1089,212 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         .unwrap();
     assert!(!remote_after_purge.iter().any(|i| i.id == folder_item.id));
 
+    // 4. RemoteClient typed resource routes E2E (slug+name, nested path, vault_id+item_id, versions, kind-mismatch, scopes)
+    let created_sec = read_write_client
+        .create_by_kind(
+            "sync-hardening",
+            VaultItemKind::Secret,
+            &CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Secret,
+                path: "db/postgres".to_owned(),
+                folder_id: None,
+                title: Some("PG".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                    fields: vec![SecretFieldDto {
+                        name: "password".to_owned(),
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v1")),
+                    }],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let updated_sec = read_write_client
+        .update_by_name_or_id(
+            "sync-hardening",
+            VaultItemKind::Secret,
+            "db/postgres",
+            &UpdateItemRequestDto {
+                expected_row_version: created_sec.row_version,
+                version_id: None,
+                path: "db/postgres".to_owned(),
+                folder_id: None,
+                title: Some("PG v2".to_owned()),
+                tags: vec![],
+                summary: None,
+                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                    fields: vec![SecretFieldDto {
+                        name: "password".to_owned(),
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v2")),
+                    }],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_sec.current_version_num, 2);
+
+    let typed_secrets = read_only_client
+        .list_by_kind("sync-hardening", VaultItemKind::Secret, false, None)
+        .await
+        .unwrap();
+    assert!(typed_secrets.iter().any(|s| s.id == created_sec.id));
+
+    let by_slug_name = read_only_client
+        .get_by_name_or_id("sync-hardening", VaultItemKind::Secret, "db/postgres")
+        .await
+        .unwrap();
+    let v1_id_str = v1.id.to_string();
+    let sec_id_str = created_sec.id.to_string();
+    let by_uuid = read_only_client
+        .get_by_name_or_id(&v1_id_str, VaultItemKind::Secret, &sec_id_str)
+        .await
+        .unwrap();
+    assert_eq!(by_slug_name.item.id, by_uuid.item.id);
+
+    let ver1_meta = read_only_client
+        .get_version("sync-hardening", VaultItemKind::Secret, "db/postgres", "1")
+        .await
+        .unwrap();
+    assert_eq!(ver1_meta.version_num, 1);
+    let ver_latest_meta = read_only_client
+        .get_version(&v1_id_str, VaultItemKind::Secret, &sec_id_str, "latest")
+        .await
+        .unwrap();
+    assert_eq!(ver_latest_meta.version_num, 2);
+
+    // Kind mismatch returns NotFound.
+    assert!(matches!(
+        read_only_client
+            .get_by_name_or_id("sync-hardening", VaultItemKind::Key, &sec_id_str)
+            .await,
+        Err(ClientError::NotFound)
+    ));
+
+    // Scope enforcement: vault:read cannot reveal typed routes.
+    assert!(matches!(
+        read_only_client
+            .reveal_by_name_or_id("sync-hardening", VaultItemKind::Secret, "db/postgres", None)
+            .await,
+        Err(ClientError::Forbidden)
+    ));
+    assert!(matches!(
+        read_only_client
+            .reveal_version("sync-hardening", VaultItemKind::Secret, "db/postgres", "2")
+            .await,
+        Err(ClientError::Forbidden)
+    ));
+
+    // Reveal specific version by number and by version_id UUID.
+    match rev_client
+        .reveal_version("sync-hardening", VaultItemKind::Secret, "db/postgres", "2")
+        .await
+        .unwrap()
+    {
+        RevealItemResponseDto::ServerSealed {
+            version_num,
+            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            ..
+        } => {
+            assert_eq!(version_num, 2);
+            assert_eq!(fields[0].value.as_secret().expose(), b"pg-v2");
+        }
+        other => panic!("unexpected typed reveal: {other:?}"),
+    }
+    match rev_client
+        .reveal_version(
+            &v1_id_str,
+            VaultItemKind::Secret,
+            &sec_id_str,
+            &ver1_meta.id.to_string(),
+        )
+        .await
+        .unwrap()
+    {
+        RevealItemResponseDto::ServerSealed {
+            version_num,
+            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            ..
+        } => {
+            assert_eq!(version_num, 1);
+            assert_eq!(fields[0].value.as_secret().expose(), b"pg-v1");
+        }
+        other => panic!("unexpected typed v1 reveal: {other:?}"),
+    }
+
+    // O(1) resolve_vg_uri works with rev_client, and vault:reveal-only key can reveal directly.
+    let rev_only_key = session_client
+        .create_api_key(&CreateApiKeyRequestDto {
+            name: "rev-only".to_owned(),
+            user_id: None,
+            scopes: vec!["vault:reveal".to_owned()],
+            expires_at: None,
+        })
+        .await
+        .unwrap();
+    let rev_only_client = RemoteClient::with_api_key(
+        &base_url,
+        SecretText::new(rev_only_key.key.as_secret().as_str()),
+    )
+    .unwrap();
+    assert!(
+        rev_only_client
+            .reveal_by_name_or_id("sync-hardening", VaultItemKind::Secret, "db/postgres", None)
+            .await
+            .is_ok()
+    );
+    let pg_uri = VgUri::parse("vg://sync-hardening/secrets/db/postgres#password").unwrap();
+    assert_eq!(
+        rev_client.resolve_vg_uri(&pg_uri).await.unwrap().expose(),
+        b"pg-v2"
+    );
+
+    // Typed key revoke + trash/restore.
+    star_client
+        .revoke_key_by_name_or_id("sync-hardening", "ssh/rsa", None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        rev_only_client
+            .reveal_by_name_or_id("sync-hardening", VaultItemKind::Key, "ssh/rsa", None)
+            .await,
+        Err(ClientError::KeyRevoked)
+    ));
+    star_client
+        .delete_by_name_or_id(
+            "sync-hardening",
+            VaultItemKind::Secret,
+            "db/postgres",
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    star_client
+        .restore_by_name_or_id("sync-hardening", VaultItemKind::Secret, &sec_id_str, None)
+        .await
+        .unwrap();
+
     server_handle.abort();
 }

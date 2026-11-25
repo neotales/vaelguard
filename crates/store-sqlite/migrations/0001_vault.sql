@@ -369,7 +369,7 @@ BEGIN
        OR NEW.sync_seq <= OLD.sync_seq
        OR NEW.min_sync_seq <> NEW.sync_seq
        OR EXISTS (
-           SELECT 1 FROM vault_item
+           SELECT 1 FROM vault_secrets
            WHERE tenant_id = NEW.tenant_id AND vault_id = NEW.id
              AND (title IS NOT NULL OR dek_epoch <> NEW.current_dek_epoch OR outer_dek_epoch IS NULL OR outer_dek_epoch <> NEW.outer_dek_epoch)
        )
@@ -379,7 +379,7 @@ BEGIN
              AND (dek_epoch <> NEW.current_dek_epoch OR outer_dek_epoch IS NULL OR outer_dek_epoch <> NEW.outer_dek_epoch)
        )
        OR EXISTS (
-           SELECT 1 FROM vault_item_version
+           SELECT 1 FROM vault_secret_versions
            WHERE tenant_id = NEW.tenant_id AND vault_id = NEW.id
              AND (field_manifest IS NOT NULL OR dek_id <> NEW.current_dek_id OR dek_epoch <> NEW.current_dek_epoch OR outer_dek_id IS NULL OR outer_dek_id <> NEW.outer_dek_id OR outer_dek_epoch IS NULL OR outer_dek_epoch <> NEW.outer_dek_epoch)
        )
@@ -695,7 +695,7 @@ BEGIN
     );
 END;
 
-CREATE TABLE vault_item (
+CREATE TABLE vault_secrets (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     tenant_id BLOB NOT NULL CHECK (length(tenant_id) = 16),
     vault_id BLOB NOT NULL CHECK (length(vault_id) = 16),
@@ -739,25 +739,25 @@ CREATE TABLE vault_item (
     FOREIGN KEY (tenant_id, vault_id, folder_id) REFERENCES vault_folder(tenant_id, vault_id, id) ON DELETE RESTRICT
 );
 
-CREATE UNIQUE INDEX vault_item_path_live
-    ON vault_item(tenant_id, vault_id, item_kind, path)
+CREATE UNIQUE INDEX vault_secrets_path_live
+    ON vault_secrets(tenant_id, vault_id, item_kind, path)
     WHERE deleted_at IS NULL;
 
-CREATE INDEX vault_item_folder_live
-    ON vault_item(tenant_id, vault_id, folder_id, item_kind)
+CREATE INDEX vault_secrets_folder_live
+    ON vault_secrets(tenant_id, vault_id, folder_id, item_kind)
     WHERE deleted_at IS NULL;
 
-CREATE INDEX vault_item_dek_epoch
-    ON vault_item(tenant_id, vault_id, dek_epoch);
+CREATE INDEX vault_secrets_dek_epoch
+    ON vault_secrets(tenant_id, vault_id, dek_epoch);
 
-CREATE INDEX vault_item_outer_dek_epoch
-    ON vault_item(tenant_id, vault_id, outer_dek_epoch);
+CREATE INDEX vault_secrets_outer_dek_epoch
+    ON vault_secrets(tenant_id, vault_id, outer_dek_epoch);
 
-CREATE INDEX vault_item_updated
-    ON vault_item(tenant_id, vault_id, updated_at);
+CREATE INDEX vault_secrets_updated
+    ON vault_secrets(tenant_id, vault_id, updated_at);
 
-CREATE TRIGGER vault_item_no_plaintext_title_in_e2ee_ins
-BEFORE INSERT ON vault_item
+CREATE TRIGGER vault_secrets_no_plaintext_title_in_e2ee_ins
+BEFORE INSERT ON vault_secrets
 WHEN NEW.title IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'plaintext title forbidden on client_e2ee_double vault')
@@ -769,8 +769,8 @@ BEGIN
     );
 END;
 
-CREATE TRIGGER vault_item_no_plaintext_title_in_e2ee_upd
-BEFORE UPDATE OF title, vault_id, tenant_id ON vault_item
+CREATE TRIGGER vault_secrets_no_plaintext_title_in_e2ee_upd
+BEFORE UPDATE OF title, vault_id, tenant_id ON vault_secrets
 WHEN NEW.title IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'plaintext title forbidden on client_e2ee_double vault')
@@ -782,8 +782,8 @@ BEGIN
     );
 END;
 
-CREATE TRIGGER vault_item_outer_layer_ins
-BEFORE INSERT ON vault_item
+CREATE TRIGGER vault_secrets_outer_layer_ins
+BEFORE INSERT ON vault_secrets
 BEGIN
     SELECT RAISE(ABORT, 'outer_dek forbidden on offline_replica, local_single_user, or server_sealed')
     WHERE NEW.outer_dek_epoch IS NOT NULL
@@ -798,8 +798,8 @@ BEGIN
       AND EXISTS (SELECT 1 FROM vault WHERE tenant_id = NEW.tenant_id AND id = NEW.vault_id AND encryption_mode = 'client_e2ee_double');
 END;
 
-CREATE TRIGGER vault_item_outer_layer_upd
-BEFORE UPDATE OF dek_epoch, outer_dek_epoch, vault_id, tenant_id ON vault_item
+CREATE TRIGGER vault_secrets_outer_layer_upd
+BEFORE UPDATE OF dek_epoch, outer_dek_epoch, vault_id, tenant_id ON vault_secrets
 BEGIN
     SELECT RAISE(ABORT, 'outer_dek forbidden on offline_replica or local_single_user')
     WHERE NEW.outer_dek_epoch IS NOT NULL
@@ -824,7 +824,7 @@ BEGIN
       );
 END;
 
-CREATE TABLE vault_item_version (
+CREATE TABLE vault_secret_versions (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
     tenant_id BLOB NOT NULL CHECK (length(tenant_id) = 16),
     vault_id BLOB NOT NULL CHECK (length(vault_id) = 16),
@@ -843,21 +843,21 @@ CREATE TABLE vault_item_version (
     UNIQUE (item_id, version_num),
     UNIQUE (tenant_id, item_id, id),
     CHECK ((outer_dek_id IS NULL AND outer_dek_epoch IS NULL) OR (outer_dek_id IS NOT NULL AND outer_dek_epoch >= 1)),
-    FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_item(tenant_id, vault_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (tenant_id, item_id, item_kind) REFERENCES vault_item(tenant_id, id, item_kind) ON DELETE RESTRICT
+    FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, item_id, item_kind) REFERENCES vault_secrets(tenant_id, id, item_kind) ON DELETE RESTRICT
 );
 
-CREATE INDEX vault_item_version_history
-    ON vault_item_version(item_id, version_num DESC, id DESC);
+CREATE INDEX vault_secret_versions_history
+    ON vault_secret_versions(item_id, version_num DESC, id DESC);
 
-CREATE INDEX vault_item_version_dek_epoch
-    ON vault_item_version(tenant_id, vault_id, dek_epoch);
+CREATE INDEX vault_secret_versions_dek_epoch
+    ON vault_secret_versions(tenant_id, vault_id, dek_epoch);
 
-CREATE INDEX vault_item_version_outer_dek_epoch
-    ON vault_item_version(tenant_id, vault_id, outer_dek_epoch);
+CREATE INDEX vault_secret_versions_outer_dek_epoch
+    ON vault_secret_versions(tenant_id, vault_id, outer_dek_epoch);
 
-CREATE TRIGGER vault_item_version_no_manifest_in_e2ee_ins
-BEFORE INSERT ON vault_item_version
+CREATE TRIGGER vault_secret_versions_no_manifest_in_e2ee_ins
+BEFORE INSERT ON vault_secret_versions
 WHEN NEW.field_manifest IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'field_manifest forbidden on client_e2ee_double vault')
@@ -869,8 +869,8 @@ BEGIN
     );
 END;
 
-CREATE TRIGGER vault_item_version_no_manifest_in_e2ee_upd
-BEFORE UPDATE OF field_manifest, vault_id, tenant_id ON vault_item_version
+CREATE TRIGGER vault_secret_versions_no_manifest_in_e2ee_upd
+BEFORE UPDATE OF field_manifest, vault_id, tenant_id ON vault_secret_versions
 WHEN NEW.field_manifest IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'field_manifest forbidden on client_e2ee_double vault')
@@ -882,8 +882,8 @@ BEGIN
     );
 END;
 
-CREATE TRIGGER vault_item_version_outer_layer_ins
-BEFORE INSERT ON vault_item_version
+CREATE TRIGGER vault_secret_versions_outer_layer_ins
+BEFORE INSERT ON vault_secret_versions
 BEGIN
     SELECT RAISE(ABORT, 'outer_dek forbidden on offline_replica, local_single_user, or server_sealed')
     WHERE (NEW.outer_dek_id IS NOT NULL OR NEW.outer_dek_epoch IS NOT NULL)
@@ -898,8 +898,8 @@ BEGIN
       AND EXISTS (SELECT 1 FROM vault WHERE tenant_id = NEW.tenant_id AND id = NEW.vault_id AND encryption_mode = 'client_e2ee_double');
 END;
 
-CREATE TRIGGER vault_item_version_outer_layer_upd
-BEFORE UPDATE OF dek_epoch, outer_dek_id, outer_dek_epoch, vault_id, tenant_id ON vault_item_version
+CREATE TRIGGER vault_secret_versions_outer_layer_upd
+BEFORE UPDATE OF dek_epoch, outer_dek_id, outer_dek_epoch, vault_id, tenant_id ON vault_secret_versions
 BEGIN
     SELECT RAISE(ABORT, 'outer_dek forbidden on offline_replica or local_single_user')
     WHERE (NEW.outer_dek_id IS NOT NULL OR NEW.outer_dek_epoch IS NOT NULL)
@@ -938,7 +938,7 @@ CREATE TABLE vault_key_meta (
     revoked_at TEXT CHECK (revoked_at IS NULL OR revoked_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     row_version INTEGER NOT NULL DEFAULT 0 CHECK (row_version >= 0),
-    FOREIGN KEY (tenant_id, vault_id, item_id, item_kind) REFERENCES vault_item(tenant_id, vault_id, id, item_kind) ON DELETE RESTRICT
+    FOREIGN KEY (tenant_id, vault_id, item_id, item_kind) REFERENCES vault_secrets(tenant_id, vault_id, id, item_kind) ON DELETE RESTRICT
 );
 
 CREATE INDEX vault_key_meta_fingerprint
@@ -957,7 +957,7 @@ CREATE TABLE vault_cert_meta (
     not_before TEXT NOT NULL CHECK (not_before GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     not_after TEXT NOT NULL CHECK (not_after GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
-    FOREIGN KEY (tenant_id, vault_id, item_id, item_kind) REFERENCES vault_item(tenant_id, vault_id, id, item_kind) ON DELETE RESTRICT
+    FOREIGN KEY (tenant_id, vault_id, item_id, item_kind) REFERENCES vault_secrets(tenant_id, vault_id, id, item_kind) ON DELETE RESTRICT
 );
 
 CREATE INDEX vault_cert_meta_fingerprint
@@ -975,8 +975,8 @@ CREATE TABLE vault_login_index (
     match_kind TEXT NOT NULL CHECK (match_kind IN ('origin', 'etld1')),
     origin_hmac BLOB NOT NULL CHECK (length(origin_hmac) = 32),
     PRIMARY KEY (item_id, match_kind, origin_hmac),
-    FOREIGN KEY (tenant_id, item_id, item_kind) REFERENCES vault_item(tenant_id, id, item_kind) ON DELETE RESTRICT,
-    FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_item(tenant_id, vault_id, id) ON DELETE RESTRICT
+    FOREIGN KEY (tenant_id, item_id, item_kind) REFERENCES vault_secrets(tenant_id, id, item_kind) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX vault_login_index_lookup
@@ -985,7 +985,7 @@ CREATE INDEX vault_login_index_lookup
 CREATE INDEX vault_login_index_dek_epoch
     ON vault_login_index(tenant_id, vault_id, dek_epoch);
 
-CREATE TABLE vault_item_link (
+CREATE TABLE vault_secret_links (
     tenant_id BLOB NOT NULL CHECK (length(tenant_id) = 16),
     vault_id BLOB NOT NULL CHECK (length(vault_id) = 16),
     link_kind TEXT NOT NULL CHECK (link_kind IN ('cert_key', 'login_ssh_key', 'rotates_with')),
@@ -998,18 +998,18 @@ CREATE TABLE vault_item_link (
     CHECK (source_id <> target_id),
     CHECK (link_kind <> 'cert_key' OR (source_kind = 'certificate' AND target_kind = 'key')),
     CHECK (link_kind <> 'login_ssh_key' OR (source_kind = 'login' AND target_kind = 'key')),
-    FOREIGN KEY (tenant_id, source_id, source_kind) REFERENCES vault_item(tenant_id, id, item_kind) ON DELETE RESTRICT,
-    FOREIGN KEY (tenant_id, target_id, target_kind) REFERENCES vault_item(tenant_id, id, item_kind) ON DELETE RESTRICT,
-    FOREIGN KEY (tenant_id, vault_id, source_id) REFERENCES vault_item(tenant_id, vault_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (tenant_id, vault_id, target_id) REFERENCES vault_item(tenant_id, vault_id, id) ON DELETE RESTRICT
+    FOREIGN KEY (tenant_id, source_id, source_kind) REFERENCES vault_secrets(tenant_id, id, item_kind) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, target_id, target_kind) REFERENCES vault_secrets(tenant_id, id, item_kind) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, vault_id, source_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id, vault_id, target_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT
 );
 
-CREATE UNIQUE INDEX vault_item_link_cert_one_key
-    ON vault_item_link(tenant_id, source_id)
+CREATE UNIQUE INDEX vault_secret_links_cert_one_key
+    ON vault_secret_links(tenant_id, source_id)
     WHERE link_kind = 'cert_key';
 
-CREATE INDEX vault_item_link_target
-    ON vault_item_link(tenant_id, target_id, link_kind);
+CREATE INDEX vault_secret_links_target
+    ON vault_secret_links(tenant_id, target_id, link_kind);
 
 CREATE TABLE vault_grant (
     id BLOB PRIMARY KEY CHECK (length(id) = 16),
@@ -1035,7 +1035,7 @@ CREATE TABLE vault_grant (
     ),
     FOREIGN KEY (tenant_id, vault_id) REFERENCES vault(tenant_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (tenant_id, vault_id, folder_id) REFERENCES vault_folder(tenant_id, vault_id, id) ON DELETE RESTRICT,
-    FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_item(tenant_id, vault_id, id) ON DELETE RESTRICT
+    FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT
 );
 
 CREATE INDEX vault_grant_principal

@@ -231,7 +231,9 @@ async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
     .await
     .expect("query sqlite_master");
     assert!(tables.iter().any(|t| t == "auth_user"));
-    assert!(tables.iter().any(|t| t == "vault_item"));
+    assert!(tables.iter().any(|t| t == "vault_secrets"));
+    assert!(tables.iter().any(|t| t == "vault_secret_versions"));
+    assert!(tables.iter().any(|t| t == "vault_secret_links"));
 
     for table in tables.iter().filter(|t| t.starts_with("vault_")) {
         let pragma_sql = format!("PRAGMA foreign_key_list(\"{table}\")");
@@ -802,11 +804,12 @@ async fn assert_purge_and_scan_db(
     let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8 path"))
         .await
         .expect("sqlx connect");
-    let cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM vault_item_version WHERE item_id = ?")
-        .bind(item_id.as_bytes().as_slice())
-        .fetch_one(&mut conn)
-        .await
-        .expect("count versions");
+    let cnt: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM vault_secret_versions WHERE item_id = ?")
+            .bind(item_id.as_bytes().as_slice())
+            .fetch_one(&mut conn)
+            .await
+            .expect("count versions");
     assert_eq!(cnt, 0);
     drop(conn);
 
