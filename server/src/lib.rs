@@ -9,7 +9,9 @@
 
 mod auth;
 
-pub use auth::{DEFAULT_DATABASE, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with};
+pub use auth::{
+    DEFAULT_DATABASE, DigestKey, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with,
+};
 // The header and hex parsers are public so the fuzz targets can call them; nothing
 // else in this module is exported.
 pub use auth::{cookie, decode_hex, host_matches, origin_matches};

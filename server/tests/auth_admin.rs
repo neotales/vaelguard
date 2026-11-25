@@ -1499,4 +1499,40 @@ async fn bootstrap_refuses_suspended_single_user_and_deleted_or_suspended_admin_
         navault_server::StartupError::Auth(AuthError::Unauthorized)
     ));
     assert_eq!(bootstrap_rows(&database2).await, Vec::<Id>::new());
+
+    // 3. Inactive (suspended/pending) auth_user status is refused by single-user recovery.
+    let directory3 = tempfile::tempdir().expect("temp dir");
+    let database3 = directory3.path().join("nav.sqlite");
+    {
+        let store = neotales_x_auth_store_sqlite::open(&database3)
+            .await
+            .expect("store");
+        let tenant3 = Id::now_v7();
+        store
+            .create_tenant(tenant3, "navault", Timestamp::now_utc())
+            .await
+            .expect("tenant");
+        let auth = Auth::new(&store, key, Policy::default());
+        let hash = hash_password(admin_password.as_bytes()).expect("hash");
+        auth.sign_up(tenant3, "admin@example.test", &hash, Timestamp::now_utc())
+            .await
+            .expect("user");
+        store
+            .provider()
+            .execute_async("UPDATE auth_user SET status='suspended'", QueryOptions::new())
+            .await
+            .expect("suspend user");
+    }
+    let err = app_with(
+        Settings::new(&database3)
+            .with_key(key)
+            .with_admin("admin@example.test", &admin_password),
+    )
+    .await
+    .expect_err("inactive auth_user must not be promoted to singleton admin");
+    assert!(matches!(
+        err,
+        navault_server::StartupError::Auth(AuthError::Unauthorized)
+    ));
+    assert_eq!(bootstrap_rows(&database3).await, Vec::<Id>::new());
 }

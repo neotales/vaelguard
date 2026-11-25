@@ -79,6 +79,32 @@ const TENANT_NAME: &str = "navault";
 const CSP_HEADER_VALUE: &str =
     "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
 
+/// A 32-byte digest key held in [`Zeroizing`] with redacted [`Debug`] output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DigestKey(Zeroizing<[u8; KEY_LEN]>);
+
+impl DigestKey {
+    /// Wrap a 32-byte digest key.
+    #[must_use]
+    pub fn from_bytes(mut bytes: [u8; KEY_LEN]) -> Self {
+        let key = Zeroizing::new(bytes);
+        zeroize::Zeroize::zeroize(&mut bytes);
+        Self(key)
+    }
+
+    /// Borrow the underlying 32-byte key material.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; KEY_LEN] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for DigestKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DigestKey([redacted])")
+    }
+}
+
 /// How [`app`] and [`app_with`] find the database, the digest key, the first
 /// administrator, and HTTP transport security policies.
 ///
@@ -88,7 +114,7 @@ const CSP_HEADER_VALUE: &str =
 /// recovery verification).
 pub struct Settings {
     database: PathBuf,
-    key: Option<Zeroizing<[u8; KEY_LEN]>>,
+    key: Option<DigestKey>,
     admin: Option<Admin>,
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
@@ -147,7 +173,7 @@ impl Settings {
     /// Use `key` as the digest key instead of `NAV_AUTH_KEY` or `auth.key`.
     #[must_use]
     pub fn with_key(mut self, mut key: [u8; KEY_LEN]) -> Self {
-        self.key = Some(Zeroizing::new(key));
+        self.key = Some(DigestKey::from_bytes(key));
         zeroize::Zeroize::zeroize(&mut key);
         self
     }
@@ -300,7 +326,7 @@ pub async fn app() -> Result<Router, StartupError> {
 /// Returns [`StartupError`] when the store cannot be opened, the key is
 /// malformed, or bootstrap/recovery fails closed.
 pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
-    let key: Zeroizing<[u8; KEY_LEN]> = match &settings.key {
+    let key: DigestKey = match &settings.key {
         Some(key) => key.clone(),
         None => match std::env::var(KEY_VARIABLE) {
             Ok(value) => {
@@ -320,8 +346,12 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
     let tenant = bootstrap(&store, &settings).await?;
     let store = Arc::new(store);
 
-    let mut auth_builder =
-        AuthRouter::new(Arc::clone(&store), tenant, *key, settings.cookie_secure)
+    let mut auth_builder = AuthRouter::new(
+        Arc::clone(&store),
+        tenant,
+        *key.as_bytes(),
+        settings.cookie_secure,
+    )
             .auditing(true)
             .roles(true)
             .allowed_origins(settings.allowed_origins.iter().map(String::as_str))
@@ -372,9 +402,20 @@ async fn bootstrap(store: &SqliteStore, settings: &Settings) -> Result<Id, Start
     conn.execute_async("PRAGMA foreign_keys = ON", QueryOptions::new())
         .await
         .map_err(|_| StartupError::Query)?;
-    conn.fetch_scalar_async("PRAGMA secure_delete = ON", QueryOptions::new())
+    let fk = conn
+        .fetch_scalar_async("PRAGMA foreign_keys", QueryOptions::new())
         .await
         .map_err(|_| StartupError::Query)?;
+    if fk != Value::I64(1) {
+        return Err(StartupError::Query);
+    }
+    let sd = conn
+        .fetch_scalar_async("PRAGMA secure_delete = ON", QueryOptions::new())
+        .await
+        .map_err(|_| StartupError::Query)?;
+    if sd != Value::I64(1) {
+        return Err(StartupError::Query);
+    }
     let mut tx = conn
         .begin_immediate_async()
         .await
@@ -501,7 +542,7 @@ async fn first_live_user_tx(
     tenant: Id,
 ) -> Result<Option<(Id, String)>, StartupError> {
     conn.fetch_first_async(
-        "SELECT id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL ORDER BY created_at LIMIT 1",
+        "SELECT id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL AND status='active' ORDER BY created_at LIMIT 1",
         QueryOptions::new().bind(id_parameter(tenant)),
     )
     .await
@@ -627,6 +668,19 @@ async fn complete_administrator_access_tx(
     tenant: Id,
     user: Id,
 ) -> Result<(), StartupError> {
+    let user_active = conn
+        .fetch_first_async(
+            "SELECT 1 FROM auth_user WHERE id=? AND tenant_id=? AND deleted_at IS NULL AND status='active'",
+            QueryOptions::new()
+                .bind(id_parameter(user))
+                .bind(id_parameter(tenant)),
+        )
+        .await
+        .map_err(|_| StartupError::Query)?
+        .is_some();
+    if !user_active {
+        return Err(StartupError::Auth(AuthError::Unauthorized));
+    }
     let existing = conn
         .fetch_first_async(
             "SELECT id,status FROM auth_membership WHERE tenant_id=? AND user_id=?",
@@ -711,9 +765,9 @@ fn admin_from_env() -> Result<Admin, StartupError> {
     })
 }
 
-/// Decode 64 hexadecimal characters into the 32-byte digest key held in [`Zeroizing`].
+/// Decode 64 hexadecimal characters into a redacted [`DigestKey`].
 #[must_use]
-pub fn decode_hex(value: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
+pub fn decode_hex(value: &str) -> Option<DigestKey> {
     let bytes = value.as_bytes();
     if bytes.len() != KEY_LEN * 2 || !bytes.iter().all(u8::is_ascii_hexdigit) {
         return None;
@@ -723,7 +777,7 @@ pub fn decode_hex(value: &str) -> Option<Zeroizing<[u8; KEY_LEN]>> {
         let pair = std::str::from_utf8(pair).ok()?;
         *slot = u8::from_str_radix(pair, 16).ok()?;
     }
-    Some(key)
+    Some(DigestKey(key))
 }
 
 /// A file's path in the database's directory.
@@ -740,8 +794,26 @@ fn key_path(database: &Path) -> PathBuf {
     beside_database(database, KEY_FILE)
 }
 
+#[cfg(unix)]
+fn verify_key_parent(parent: &Path) -> Result<(), StartupError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let meta = std::fs::symlink_metadata(parent).map_err(StartupError::Io)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(StartupError::Key(
+            "auth.key parent directory must be a real directory",
+        ));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(StartupError::Key(
+            "auth.key parent directory permissions must not allow group or world access",
+        ));
+    }
+    Ok(())
+}
+
 /// Read the key file, or create it atomically with 32 random bytes.
-fn load_or_create_key(database: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
+fn load_or_create_key(database: &Path) -> Result<DigestKey, StartupError> {
     let path = key_path(database);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => read_key(&path),
@@ -751,7 +823,16 @@ fn load_or_create_key(database: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, Start
 }
 
 /// Read an existing key file; rejects symlinks, group/world permissions, and wrong lengths.
-fn read_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
+fn read_key(path: &Path) -> Result<DigestKey, StartupError> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        verify_key_parent(parent)?;
+    }
+
     let meta = std::fs::symlink_metadata(path).map_err(StartupError::Io)?;
     if meta.file_type().is_symlink() {
         return Err(StartupError::Key("auth.key must not be a symlink"));
@@ -792,7 +873,7 @@ fn read_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
     }
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     key.copy_from_slice(&bytes);
-    Ok(key)
+    Ok(DigestKey(key))
 }
 
 #[cfg(unix)]
@@ -829,15 +910,17 @@ fn prepare_key_dir(parent: &Path) -> Result<(), StartupError> {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                     .map_err(StartupError::Io)?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                verify_key_parent(&dir)?;
+            }
             Err(error) => return Err(StartupError::Io(error)),
         }
     }
-    Ok(())
+    verify_key_parent(parent)
 }
 
 /// Create the key file atomically via temp file (`0o600` in `0o700` dir) + `hard_link`.
-fn create_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
+fn create_key(path: &Path) -> Result<DigestKey, StartupError> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -887,7 +970,7 @@ fn create_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>, StartupError> {
     let link_result = std::fs::hard_link(&tmp_path, path);
     let _ = std::fs::remove_file(&tmp_path);
     match link_result {
-        Ok(()) => Ok(key),
+        Ok(()) => Ok(DigestKey(key)),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => read_key(path),
         Err(error) => Err(StartupError::Io(error)),
     }
@@ -1503,9 +1586,10 @@ mod tests {
     #[test]
     fn a_sixty_four_character_hex_key_decodes() {
         let key = decode_hex(&"ab".repeat(32)).expect("valid hex");
-        assert_eq!(*key, [0xab; KEY_LEN]);
+        assert_eq!(*key.as_bytes(), [0xab; KEY_LEN]);
+        assert_eq!(format!("{key:?}"), "DigestKey([redacted])");
         assert_eq!(
-            *decode_hex(&"AB".repeat(32)).expect("uppercase"),
+            *decode_hex(&"AB".repeat(32)).expect("uppercase").as_bytes(),
             [0xab; 32]
         );
     }
@@ -1534,10 +1618,16 @@ mod tests {
     #[test]
     fn the_key_file_is_created_once_and_reused() {
         let directory = tempfile::tempdir().expect("temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("0700 dir");
+        }
         let database = directory.path().join("nav.sqlite");
         let first = load_or_create_key(&database).expect("created key");
         let second = load_or_create_key(&database).expect("reused key");
-        assert_eq!(*first, *second);
+        assert_eq!(first.as_bytes(), second.as_bytes());
         let stored = std::fs::read(directory.path().join("auth.key")).expect("key file");
         assert_eq!(stored.len(), KEY_LEN);
     }
@@ -1548,6 +1638,8 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let directory = tempfile::tempdir().expect("temp dir");
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("0700 dir");
         let db = directory.path().join("nav.sqlite");
         let key_path = directory.path().join("auth.key");
         let target = directory.path().join("other.key");
@@ -1562,9 +1654,18 @@ mod tests {
 
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("0600");
         assert_eq!(
-            *load_or_create_key(&db).expect("0600 allowed"),
+            *load_or_create_key(&db).expect("0600 allowed").as_bytes(),
             [0x44u8; KEY_LEN]
         );
+
+        // Permissive parent directory (0755) must be refused on both read and create.
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("0755 dir");
+        assert!(matches!(load_or_create_key(&db), Err(StartupError::Key(_))));
+        std::fs::remove_file(&key_path).expect("remove key");
+        assert!(matches!(load_or_create_key(&db), Err(StartupError::Key(_))));
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700");
     }
 
     #[test]

@@ -163,24 +163,35 @@ pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), OpenErro
         .map_err(OpenError::Migration)
 }
 
-#[cfg(all(feature = "sqlx-compat", unix))]
-fn filesystem_db_path(path: &std::path::Path) -> Option<&std::path::Path> {
-    if path.as_os_str().is_empty()
-        || path == std::path::Path::new(":memory:")
-        || path.to_str().is_some_and(|raw| raw.starts_with("file:"))
-    {
-        return None;
+#[cfg(feature = "sqlx-compat")]
+fn validate_sqlite_open_path(path: &std::path::Path) -> Result<bool, OpenError> {
+    if path.as_os_str().is_empty() {
+        return Err(OpenError::Database(DbError::new(
+            ErrorKind::InvalidArgument,
+        )));
     }
-    Some(path)
+    if path == std::path::Path::new(":memory:") {
+        return Ok(false);
+    }
+    if path.to_str().is_some_and(|raw| {
+        raw.get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    }) {
+        return Err(OpenError::Database(DbError::new(
+            ErrorKind::InvalidArgument,
+        )));
+    }
+    Ok(true)
 }
 
 #[cfg(all(feature = "sqlx-compat", unix))]
 fn prepare_unix_sqlite_path(path: &std::path::Path) -> Result<(), OpenError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-    let Some(fs_path) = filesystem_db_path(path) else {
+    if !validate_sqlite_open_path(path)? {
         return Ok(());
-    };
+    }
+    let fs_path = path;
     if let Some(parent) = fs_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -291,6 +302,7 @@ async fn configure_session(session: &mut dyn DbSession) -> Result<(), DbError> {
 #[cfg(feature = "sqlx-compat")]
 pub async fn open(path: impl Into<std::path::PathBuf>) -> Result<SqliteStore, OpenError> {
     let path = path.into();
+    let _is_disk = validate_sqlite_open_path(&path)?;
     #[cfg(unix)]
     prepare_unix_sqlite_path(&path)?;
     let provider = SqlitePoolProvider::connect(SqliteConfig::new(path))
@@ -832,8 +844,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         now: Timestamp,
     ) -> Result<Id, AuthError> {
         let parameters = [bytes(digest), time(now)?, integer(i64::from(max_attempts))];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_first_async(
                 "SELECT user_id FROM auth_mfa_challenge WHERE token_digest=? AND consumed_at IS NULL AND expires_at>? AND attempt_count<?",
                 QueryOptions::new().bind_all(&parameters),
@@ -860,7 +872,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             time(expires)?,
             text(ceremony),
         ];
-        self.provider
+        let mut connection = self.acquire_configured().await?;
+        connection
             .execute_async(
                 "INSERT INTO auth_webauthn_challenge(id,user_id,kind,challenge,expires_at,ceremony) VALUES(?,?,?,?,?,?)",
                 QueryOptions::new().bind_all(&parameters),
@@ -877,8 +890,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         now: Timestamp,
     ) -> Result<(Id, String), AuthError> {
         let parameters = [text(kind), bytes(challenge), time(now)?];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_first_async(
                 "SELECT user_id, ceremony FROM auth_webauthn_challenge WHERE kind=? AND challenge=? AND ceremony IS NOT NULL AND expires_at>?",
                 QueryOptions::new().bind_all(&parameters),
@@ -939,8 +952,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
     }
 
     async fn list_passkeys(&self, user: Id) -> Result<Vec<PasskeyRecord>, AuthError> {
-        let rows = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let rows = connection
             .fetch_all_async(
                 "SELECT credential_id, public_key, sign_count FROM auth_passkey WHERE user_id=? ORDER BY created_at",
                 QueryOptions::new().bind(id(user)),
@@ -1038,8 +1051,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
     }
 
     async fn user_tenant(&self, user: Id) -> Result<Id, AuthError> {
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT tenant_id FROM auth_user WHERE id=? AND deleted_at IS NULL",
                 QueryOptions::new().bind(id(user)),
@@ -1067,7 +1080,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             time(expires)?,
             time(now)?,
         ];
-        self.provider
+        let mut connection = self.acquire_configured().await?;
+        connection
             .execute_async(
                 "INSERT INTO auth_mfa_challenge(id,user_id,tenant_id,token_digest,expected_password_hash,attempt_count,expires_at,consumed_at,created_at) VALUES(?,?,?,?,?,0,?,NULL,?)",
                 QueryOptions::new().bind_all(&parameters),
@@ -1194,8 +1208,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
     }
 
     async fn load_mfa(&self, user: Id) -> Result<neotales_x_auth_core::MfaFactor, AuthError> {
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT totp_secret_crypt,key_id,enabled_at FROM auth_mfa WHERE user_id=?",
                 QueryOptions::new().bind(id(user)),
@@ -1252,7 +1266,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         digest: &[u8],
     ) -> Result<(), AuthError> {
         let parameters = [id(id_value), id(user), bytes(digest)];
-        self.provider
+        let mut connection = self.acquire_configured().await?;
+        connection
             .execute_async(
                 "INSERT INTO auth_recovery_code(id,user_id,code_digest) VALUES(?,?,?)",
                 QueryOptions::new().bind_all(&parameters),
@@ -1269,8 +1284,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let parameters = [time(now)?, id(user), bytes(digest)];
-        let n = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let n = connection
             .execute_async(
                 "UPDATE auth_recovery_code SET consumed_at=? WHERE user_id=? AND code_digest=? AND consumed_at IS NULL",
                 QueryOptions::new().bind_all(&parameters),
@@ -1351,8 +1366,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn find_user(&self, tenant: Id, email: &str) -> Result<User, AuthError> {
         let parameters = [id(tenant), text(email)];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT u.id,u.tenant_id,u.email FROM auth_user u JOIN auth_tenant t ON t.id=u.tenant_id WHERE u.tenant_id=? AND u.email=? AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active'",
                 QueryOptions::new().bind_all(&parameters),
@@ -1367,8 +1382,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
     }
 
     async fn password(&self, user: Id) -> Result<PasswordCredential, AuthError> {
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT password_hash,failed_attempts,locked_until FROM auth_password WHERE user_id=?",
                 QueryOptions::new().bind(id(user)),
@@ -1481,8 +1496,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn find_session(&self, digest: &[u8], now: Timestamp) -> Result<Session, AuthError> {
         let parameters = [bytes(digest), time(now)?];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT s.* FROM auth_session s JOIN auth_user u ON u.id=s.user_id AND u.tenant_id=s.tenant_id JOIN auth_tenant t ON t.id=s.tenant_id WHERE s.token_digest=? AND s.revoked_at IS NULL AND s.expires_at>? AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND NOT EXISTS(SELECT 1 FROM auth_membership m WHERE m.tenant_id=s.tenant_id AND m.user_id=s.user_id AND m.status='suspended')",
                 QueryOptions::new().bind_all(&parameters),
@@ -1550,8 +1565,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn list_sessions(&self, user: Id, now: Timestamp) -> Result<Vec<Session>, AuthError> {
         let parameters = [id(user), time(now)?];
-        let rows = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let rows = connection
             .fetch_all_async(
                 "SELECT id,user_id,tenant_id,token_digest,expires_at FROM auth_session WHERE user_id=? AND revoked_at IS NULL AND expires_at>? ORDER BY created_at DESC,id DESC",
                 QueryOptions::new().bind_all(&parameters),
@@ -1938,8 +1953,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             time(now)?,
             id(tenant),
         ];
-        let count = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let count = connection
             .execute_async(
                 "INSERT INTO auth_social_state(id,tenant_id,provider,token_digest,expires_at,created_at) SELECT ?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM auth_tenant WHERE id=? AND status='active')",
                 QueryOptions::new().bind_all(&parameters),
@@ -1961,8 +1976,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         now: Timestamp,
     ) -> Result<(), AuthError> {
         let parameters = [bytes(digest), id(tenant), text(provider), time(now)?];
-        let found = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let found = connection
             .fetch_first_async(
                 "SELECT 1 AS found FROM auth_social_state WHERE token_digest=? AND tenant_id=? AND provider=? AND consumed_at IS NULL AND expires_at>?",
                 QueryOptions::new().bind_all(&parameters),
@@ -2305,8 +2320,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
             optional_text(field("user_agent")),
             time(now)?,
         ];
-        let affected = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let affected = connection
             .execute_async(
                 "INSERT INTO auth_audit(id,tenant_id,actor_id,action,subject_kind,subject_id,outcome,ip,user_agent,created_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                 QueryOptions::new().bind_all(&parameters),
@@ -2321,8 +2336,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn suspend_tenant(&self, tenant: Id, now: Timestamp) -> Result<(), AuthError> {
         let parameters = [time(now)?, id(tenant)];
-        let count = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let count = connection
             .execute_async(
                 "UPDATE auth_tenant SET status='suspended',updated_at=?,row_version=row_version+1 WHERE id=?",
                 QueryOptions::new().bind_all(&parameters),
@@ -2372,8 +2387,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn find_membership(&self, tenant: Id, user: Id) -> Result<Membership, AuthError> {
         let parameters = [id(tenant), id(user)];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT id,tenant_id,user_id,status FROM auth_membership WHERE tenant_id=? AND user_id=? LIMIT 1",
                 QueryOptions::new().bind_all(&parameters),
@@ -2679,8 +2694,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         id_value: Id,
     ) -> Result<ServiceAccount, AuthError> {
         let parameters = [id(tenant), id(id_value)];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT id,tenant_id,name,status FROM auth_service_account WHERE tenant_id=? AND id=?",
                 QueryOptions::new().bind_all(&parameters),
@@ -2762,8 +2777,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn user_roles(&self, tenant: Id, user: Id) -> Result<Vec<String>, AuthError> {
         let parameters = [id(tenant), id(tenant), id(user)];
-        let rows = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let rows = connection
             .fetch_all_async(
                 "SELECT DISTINCT r.name FROM auth_role r WHERE r.tenant_id=? AND EXISTS(SELECT 1 FROM auth_membership m JOIN auth_user u ON u.id=m.user_id AND u.tenant_id=m.tenant_id JOIN auth_tenant t ON t.id=m.tenant_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND (EXISTS(SELECT 1 FROM auth_membership_role mr WHERE mr.tenant_id=m.tenant_id AND mr.membership_id=m.id AND mr.role_id=r.id) OR EXISTS(SELECT 1 FROM auth_group_member gm JOIN auth_group_role gr ON gr.tenant_id=gm.tenant_id AND gr.group_id=gm.group_id WHERE gm.tenant_id=m.tenant_id AND gm.membership_id=m.id AND gr.role_id=r.id))) ORDER BY r.name ASC",
                 QueryOptions::new().bind_all(&parameters),
@@ -2777,8 +2792,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn user_permissions(&self, tenant: Id, user: Id) -> Result<Vec<String>, AuthError> {
         let parameters = [id(tenant), id(user)];
-        let rows = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let rows = connection
             .fetch_all_async(
                 "SELECT DISTINCT p.name FROM auth_permission p JOIN auth_role_permission rp ON rp.tenant_id=p.tenant_id AND rp.permission_id=p.id JOIN auth_membership m ON m.tenant_id=p.tenant_id JOIN auth_user u ON u.id=m.user_id AND u.tenant_id=m.tenant_id JOIN auth_tenant t ON t.id=m.tenant_id WHERE m.tenant_id=? AND m.user_id=? AND m.status='active' AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND (EXISTS(SELECT 1 FROM auth_membership_role mr WHERE mr.tenant_id=m.tenant_id AND mr.membership_id=m.id AND mr.role_id=rp.role_id) OR EXISTS(SELECT 1 FROM auth_group_member gm JOIN auth_group_role gr ON gr.tenant_id=gm.tenant_id AND gr.group_id=gm.group_id WHERE gm.tenant_id=m.tenant_id AND gm.membership_id=m.id AND gr.role_id=rp.role_id)) ORDER BY p.name ASC",
                 QueryOptions::new().bind_all(&parameters),
@@ -2792,8 +2807,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn has_role(&self, tenant: Id, user: Id, role: &str) -> Result<bool, AuthError> {
         let parameters = [id(tenant), id(user), text(role)];
-        let found = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let found = connection
             .fetch_first_async(
                 "SELECT 1 AS found FROM auth_role r JOIN auth_membership m ON m.tenant_id=r.tenant_id JOIN auth_user u ON u.id=m.user_id AND u.tenant_id=m.tenant_id JOIN auth_tenant t ON t.id=m.tenant_id WHERE m.tenant_id=? AND m.user_id=? AND r.name=? AND m.status='active' AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND (EXISTS(SELECT 1 FROM auth_membership_role mr WHERE mr.tenant_id=m.tenant_id AND mr.membership_id=m.id AND mr.role_id=r.id) OR EXISTS(SELECT 1 FROM auth_group_member gm JOIN auth_group_role gr ON gr.tenant_id=gm.tenant_id AND gr.group_id=gm.group_id WHERE gm.tenant_id=m.tenant_id AND gm.membership_id=m.id AND gr.role_id=r.id))",
                 QueryOptions::new().bind_all(&parameters),
@@ -2810,8 +2825,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         permission: &str,
     ) -> Result<bool, AuthError> {
         let parameters = [id(tenant), id(user), text(permission)];
-        let found = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let found = connection
             .fetch_first_async(
                 "SELECT 1 AS found FROM auth_permission p JOIN auth_role_permission rp ON rp.tenant_id=p.tenant_id AND rp.permission_id=p.id JOIN auth_membership m ON m.tenant_id=p.tenant_id JOIN auth_user u ON u.id=m.user_id AND u.tenant_id=m.tenant_id JOIN auth_tenant t ON t.id=m.tenant_id WHERE m.tenant_id=? AND m.user_id=? AND p.name=? AND m.status='active' AND u.deleted_at IS NULL AND u.status IN ('active','pending') AND t.status='active' AND (EXISTS(SELECT 1 FROM auth_membership_role mr WHERE mr.tenant_id=m.tenant_id AND mr.membership_id=m.id AND mr.role_id=rp.role_id) OR EXISTS(SELECT 1 FROM auth_group_member gm JOIN auth_group_role gr ON gr.tenant_id=gm.tenant_id AND gr.group_id=gm.group_id WHERE gm.tenant_id=m.tenant_id AND gm.membership_id=m.id AND gr.role_id=rp.role_id))",
                 QueryOptions::new().bind_all(&parameters),
@@ -2827,8 +2842,8 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         service_account: Id,
     ) -> Result<Vec<String>, AuthError> {
         let parameters = [id(tenant), id(service_account)];
-        let rows = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let rows = connection
             .fetch_all_async(
                 "SELECT DISTINCT p.name FROM auth_permission p JOIN auth_role_permission rp ON rp.tenant_id=p.tenant_id AND rp.permission_id=p.id JOIN auth_service_account sa ON sa.tenant_id=p.tenant_id JOIN auth_tenant t ON t.id=sa.tenant_id WHERE sa.tenant_id=? AND sa.id=? AND sa.status='active' AND t.status='active' AND (EXISTS(SELECT 1 FROM auth_service_account_role sar WHERE sar.tenant_id=sa.tenant_id AND sar.service_account_id=sa.id AND sar.role_id=rp.role_id) OR EXISTS(SELECT 1 FROM auth_group_service_account gsa JOIN auth_group_role gr ON gr.tenant_id=gsa.tenant_id AND gr.group_id=gsa.group_id WHERE gsa.tenant_id=sa.tenant_id AND gsa.service_account_id=sa.id AND gr.role_id=rp.role_id)) ORDER BY p.name ASC",
                 QueryOptions::new().bind_all(&parameters),
