@@ -112,6 +112,15 @@ async fn open_enforces_unix_permissions_refuses_symlinks_and_enables_pragmas() {
     std::os::unix::fs::symlink(&db_path, &link_path).expect("symlink");
     let err = open(&link_path).await.expect_err("symlink must be refused");
     assert!(matches!(err, OpenError::Database(_)));
+
+    // Disk-backed file: SQLite URIs are rejected so 0700/0600 + symlink checks cannot be bypassed.
+    let uri_path = format!("file:{}?mode=rwc", dir.path().join("uri.sqlite").display());
+    let uri_err = open(&uri_path).await.expect_err("file: URI must be refused");
+    assert!(matches!(uri_err, OpenError::Database(_)));
+    let upper_uri_err = open("FILE:/tmp/bypass.sqlite")
+        .await
+        .expect_err("uppercase FILE: URI must be refused");
+    assert!(matches!(upper_uri_err, OpenError::Database(_)));
 }
 
 #[tokio::test]
