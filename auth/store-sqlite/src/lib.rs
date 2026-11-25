@@ -798,6 +798,31 @@ fn validate_api_key_fields(key: &ApiKey, now: Timestamp) -> Result<String, AuthE
     Ok(trimmed.to_owned())
 }
 
+fn read_api_key_row(row: &Row) -> Result<ApiKey, AuthError> {
+    let user_id: Option<Vec<u8>> = row.read("user_id").map_err(error)?;
+    let sa_id: Option<Vec<u8>> = row.read("service_account_id").map_err(error)?;
+    let owner = match (user_id, sa_id) {
+        (Some(raw), None) => ApiKeyOwner::User(Id::from_slice(&raw).map_err(|_| AuthError::Store)?),
+        (None, Some(raw)) => {
+            ApiKeyOwner::ServiceAccount(Id::from_slice(&raw).map_err(|_| AuthError::Store)?)
+        }
+        _ => return Err(AuthError::Store),
+    };
+    let scopes: String = row.read("scopes").map_err(error)?;
+    let scopes = serde_json::from_str(&scopes).map_err(|_| AuthError::Store)?;
+    Ok(ApiKey {
+        id: read_id(row, "id")?,
+        tenant_id: read_id(row, "tenant_id")?,
+        owner,
+        name: row.read("name").map_err(error)?,
+        prefix: row.read("prefix").map_err(error)?,
+        secret_digest: row.read("secret_digest").map_err(error)?,
+        scopes,
+        expires_at: read_time(row, "expires_at")?,
+        last_used_at: read_optional_time(row, "last_used_at")?,
+    })
+}
+
 #[async_trait::async_trait]
 impl<P: SqlitePool> AuthStore for SqliteStore<P> {
     async fn mfa_pending_user(
@@ -2128,38 +2153,34 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
         now: Timestamp,
     ) -> Result<ApiKey, AuthError> {
         let parameters = [bytes(digest), text(prefix), time(now)?];
-        let row = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
             .fetch_one_async(
                 "SELECT k.id,k.tenant_id,k.user_id,k.service_account_id,k.name,k.prefix,k.secret_digest,k.scopes,k.expires_at,k.last_used_at FROM auth_api_key k JOIN auth_tenant t ON t.id=k.tenant_id LEFT JOIN auth_user u ON u.id=k.user_id AND u.tenant_id=k.tenant_id LEFT JOIN auth_service_account sa ON sa.id=k.service_account_id AND sa.tenant_id=k.tenant_id WHERE k.secret_digest=? AND k.prefix=? AND k.revoked_at IS NULL AND k.expires_at IS NOT NULL AND k.expires_at>? AND t.status='active' AND ((k.user_id IS NOT NULL AND k.service_account_id IS NULL AND u.deleted_at IS NULL AND u.status='active' AND NOT EXISTS(SELECT 1 FROM auth_membership m WHERE m.tenant_id=k.tenant_id AND m.user_id=k.user_id AND m.status='suspended')) OR (k.service_account_id IS NOT NULL AND k.user_id IS NULL AND sa.status='active'))",
                 QueryOptions::new().bind_all(&parameters),
             )
             .await
             .map_err(error)?;
-        let user_id: Option<Vec<u8>> = row.read("user_id").map_err(error)?;
-        let sa_id: Option<Vec<u8>> = row.read("service_account_id").map_err(error)?;
-        let owner = match (user_id, sa_id) {
-            (Some(raw), None) => {
-                ApiKeyOwner::User(Id::from_slice(&raw).map_err(|_| AuthError::Store)?)
-            }
-            (None, Some(raw)) => {
-                ApiKeyOwner::ServiceAccount(Id::from_slice(&raw).map_err(|_| AuthError::Store)?)
-            }
-            _ => return Err(AuthError::Store),
-        };
-        let scopes: String = row.read("scopes").map_err(error)?;
-        let scopes = serde_json::from_str(&scopes).map_err(|_| AuthError::Store)?;
-        Ok(ApiKey {
-            id: read_id(&row, "id")?,
-            tenant_id: read_id(&row, "tenant_id")?,
-            owner,
-            name: row.read("name").map_err(error)?,
-            prefix: row.read("prefix").map_err(error)?,
-            secret_digest: row.read("secret_digest").map_err(error)?,
-            scopes,
-            expires_at: read_time(&row, "expires_at")?,
-            last_used_at: read_optional_time(&row, "last_used_at")?,
-        })
+        read_api_key_row(&row)
+    }
+
+    async fn find_api_key_in_tenant(
+        &self,
+        tenant: Id,
+        digest: &[u8],
+        prefix: &str,
+        now: Timestamp,
+    ) -> Result<ApiKey, AuthError> {
+        let parameters = [id(tenant), bytes(digest), text(prefix), time(now)?];
+        let mut connection = self.acquire_configured().await?;
+        let row = connection
+            .fetch_one_async(
+                "SELECT k.id,k.tenant_id,k.user_id,k.service_account_id,k.name,k.prefix,k.secret_digest,k.scopes,k.expires_at,k.last_used_at FROM auth_api_key k JOIN auth_tenant t ON t.id=k.tenant_id LEFT JOIN auth_user u ON u.id=k.user_id AND u.tenant_id=k.tenant_id LEFT JOIN auth_service_account sa ON sa.id=k.service_account_id AND sa.tenant_id=k.tenant_id WHERE k.tenant_id=? AND k.secret_digest=? AND k.prefix=? AND k.revoked_at IS NULL AND k.expires_at IS NOT NULL AND k.expires_at>? AND t.status='active' AND ((k.user_id IS NOT NULL AND k.service_account_id IS NULL AND u.deleted_at IS NULL AND u.status='active' AND NOT EXISTS(SELECT 1 FROM auth_membership m WHERE m.tenant_id=k.tenant_id AND m.user_id=k.user_id AND m.status='suspended')) OR (k.service_account_id IS NOT NULL AND k.user_id IS NULL AND sa.status='active'))",
+                QueryOptions::new().bind_all(&parameters),
+            )
+            .await
+            .map_err(error)?;
+        read_api_key_row(&row)
     }
 
     async fn revoke_api_key(
@@ -2227,10 +2248,32 @@ impl<P: SqlitePool> AuthStore for SqliteStore<P> {
 
     async fn record_api_key_use(&self, key: Id, now: Timestamp) -> Result<(), AuthError> {
         let parameters = [time(now)?, id(key)];
-        let count = self
-            .provider
+        let mut connection = self.acquire_configured().await?;
+        let count = connection
             .execute_async(
                 "UPDATE auth_api_key SET last_used_at=? WHERE id=?",
+                QueryOptions::new().bind_all(&parameters),
+            )
+            .await
+            .map_err(error)?;
+        if count == 0 {
+            return Err(AuthError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn record_api_key_use_in_tenant(
+        &self,
+        tenant: Id,
+        key: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let now_time = time(now)?;
+        let parameters = [now_time.clone(), id(key), id(tenant), now_time];
+        let mut connection = self.acquire_configured().await?;
+        let count = connection
+            .execute_async(
+                "UPDATE auth_api_key SET last_used_at=? WHERE id=? AND tenant_id=? AND revoked_at IS NULL AND expires_at>?",
                 QueryOptions::new().bind_all(&parameters),
             )
             .await

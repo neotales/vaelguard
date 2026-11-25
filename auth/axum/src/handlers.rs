@@ -660,6 +660,53 @@ pub async fn session<S: AuthStore + 'static>(
     response
 }
 
+/// Resolve the presented cookie read-only (no sliding extension).
+#[cfg(feature = "session")]
+async fn presented_readonly<S: AuthStore>(
+    state: &AuthState<S>,
+    token: &str,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    state
+        .auth()
+        .resolve_session_readonly(token, now())
+        .await
+        .map_err(|_| fail(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+/// Extend a previously authorized session if sliding renewal applies, recording `Set-Cookie`.
+#[cfg(feature = "session")]
+async fn extend_checked_session<S: AuthStore>(
+    state: &AuthState<S>,
+    token: &str,
+    session: &mut neotales_x_auth_core::Session,
+    refresh: Option<crate::SessionRefresh>,
+    ip: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<(), Response> {
+    let mut call = state.auth().call();
+    if let Some(ip) = ip {
+        call = call.ip(ip);
+    }
+    if let Some(agent) = user_agent {
+        call = call.user_agent(agent);
+    }
+    let extended = call
+        .extend_session_if_sliding(token, session, now())
+        .await
+        .map_err(|_| fail(StatusCode::UNAUTHORIZED, "unauthorized"))?;
+    if extended
+        && let Some(refresh) = refresh
+        && let Ok(mut refresh) = refresh.lock()
+    {
+        *refresh = Some(Zeroizing::new(format!(
+            "{}; Max-Age={}",
+            session_cookie(state, token).as_str(),
+            state.policy.session_ttl.whole_seconds()
+        )));
+    }
+    Ok(())
+}
+
 /// Resolve the presented cookie, recording a renewal for the response when needed.
 #[cfg(feature = "session")]
 async fn presented<S: AuthStore>(
@@ -670,21 +717,8 @@ async fn presented<S: AuthStore>(
     let Some(token) = token else {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
-    let (session, extended) = state
-        .auth()
-        .resolve_session_sliding(&token, now())
-        .await
-        .map_err(|_| fail(StatusCode::UNAUTHORIZED, "unauthorized"))?;
-    if extended
-        && let Some(refresh) = refresh
-        && let Ok(mut refresh) = refresh.lock()
-    {
-        *refresh = Some(Zeroizing::new(format!(
-            "{}; Max-Age={}",
-            session_cookie(state, &token).as_str(),
-            state.policy.session_ttl.whole_seconds()
-        )));
-    }
+    let mut session = presented_readonly(state, &token).await?;
+    extend_checked_session(state, &token, &mut session, refresh, None, None).await?;
     Ok(session)
 }
 
@@ -1099,6 +1133,8 @@ pub async fn delete_user<S: AuthStore + 'static>(
 struct SessionCheck {
     token: Option<Zeroizing<String>>,
     refresh: Option<crate::SessionRefresh>,
+    ip: Option<String>,
+    user_agent: Option<String>,
 }
 
 #[cfg(not(feature = "session"))]
@@ -1110,6 +1146,8 @@ fn session_check<S: AuthStore + 'static>(state: &AuthState<S>, request: &Request
         SessionCheck {
             token: presented_token(state, request),
             refresh: request.extensions().get::<crate::SessionRefresh>().cloned(),
+            ip: crate::client_ip(&state.settings, request),
+            user_agent: crate::user_agent(request),
         }
     }
     #[cfg(not(feature = "session"))]
@@ -1120,14 +1158,14 @@ fn session_check<S: AuthStore + 'static>(state: &AuthState<S>, request: &Request
 }
 
 #[cfg(feature = "session")]
-async fn require_active_member_session<S: AuthStore + 'static>(
+async fn check_active_member_readonly<S: AuthStore + 'static>(
     state: &AuthState<S>,
-    check: SessionCheck,
-) -> Result<neotales_x_auth_core::Session, Response> {
-    let Some(token) = check.token else {
+    check: &SessionCheck,
+) -> Result<(Zeroizing<String>, neotales_x_auth_core::Session), Response> {
+    let Some(token) = check.token.clone() else {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
-    let session = presented(state, Some(token), check.refresh).await?;
+    let session = presented_readonly(state, &token).await?;
     if session.tenant_id != state.tenant() {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
@@ -1136,10 +1174,31 @@ async fn require_active_member_session<S: AuthStore + 'static>(
         .require_active_membership(state.tenant(), session.user_id)
         .await
     {
-        Ok(_) => Ok(session),
+        Ok(_) => Ok((token, session)),
         Err(AuthError::Unauthorized) => Err(fail(StatusCode::FORBIDDEN, "forbidden")),
         Err(error) => Err(auth_error(error)),
     }
+}
+
+#[cfg(all(
+    feature = "session",
+    any(feature = "mfa", feature = "passkey", feature = "apikeys")
+))]
+async fn require_active_member_session<S: AuthStore + 'static>(
+    state: &AuthState<S>,
+    check: SessionCheck,
+) -> Result<neotales_x_auth_core::Session, Response> {
+    let (token, mut session) = check_active_member_readonly(state, &check).await?;
+    extend_checked_session(
+        state,
+        &token,
+        &mut session,
+        check.refresh,
+        check.ip.as_deref(),
+        check.user_agent.as_deref(),
+    )
+    .await?;
+    Ok(session)
 }
 
 #[cfg(feature = "session")]
@@ -1147,7 +1206,7 @@ async fn require_admin_session<S: AuthStore + 'static>(
     state: &AuthState<S>,
     check: SessionCheck,
 ) -> Result<neotales_x_auth_core::Session, Response> {
-    let session = require_active_member_session(state, check).await?;
+    let (token, mut session) = check_active_member_readonly(state, &check).await?;
     let roles = state
         .auth()
         .user_roles(state.tenant(), session.user_id)
@@ -1156,10 +1215,20 @@ async fn require_admin_session<S: AuthStore + 'static>(
     if !state.permits_admin(&session, &roles) {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
+    extend_checked_session(
+        state,
+        &token,
+        &mut session,
+        check.refresh,
+        check.ip.as_deref(),
+        check.user_agent.as_deref(),
+    )
+    .await?;
     Ok(session)
 }
 
 #[cfg(not(feature = "session"))]
+#[allow(dead_code)]
 async fn require_active_member_session<S: AuthStore + 'static>(
     _state: &AuthState<S>,
     _check: SessionCheck,
@@ -1436,6 +1505,12 @@ pub async fn issue_api_key<S: AuthStore + 'static>(
     }
     let check = session_check(&state, &request);
     let keys = api_keys_for(&state, &request);
+    #[cfg(feature = "session")]
+    let (token, mut session) = match check_active_member_readonly(&state, &check).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    #[cfg(not(feature = "session"))]
     let session = match require_active_member_session(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
@@ -1468,6 +1543,19 @@ pub async fn issue_api_key<S: AuthStore + 'static>(
             return fail(StatusCode::FORBIDDEN, "forbidden");
         }
     }
+    #[cfg(feature = "session")]
+    if let Err(response) = extend_checked_session(
+        &state,
+        &token,
+        &mut session,
+        check.refresh,
+        check.ip.as_deref(),
+        check.user_agent.as_deref(),
+    )
+    .await
+    {
+        return response;
+    }
     let expires_at = match parse_time(&body.expires_at) {
         Ok(expires_at) => expires_at,
         Err(response) => return response,
@@ -1498,7 +1586,7 @@ pub async fn verify_api_key<S: AuthStore + 'static>(
     let Some(token) = presented_key(&request) else {
         return fail(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    match keys.lookup(&token, now()).await {
+    match keys.lookup_in_tenant(state.tenant(), &token, now()).await {
         Ok(key) => (
             StatusCode::OK,
             Json(json!({
@@ -1530,13 +1618,9 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
     if let Err(response) = guard(&state, &request) {
         return response;
     }
-    let session = match presented(
-        &state,
-        presented_token(&state, &request),
-        request.extensions().get::<crate::SessionRefresh>().cloned(),
-    )
-    .await
-    {
+    let check = session_check(&state, &request);
+    let keys = api_keys_for(&state, &request);
+    let session = match require_active_member_session(&state, check).await {
         Ok(session) => session,
         Err(response) => return response,
     };
@@ -1544,7 +1628,7 @@ pub async fn revoke_api_key<S: AuthStore + 'static>(
         Ok(id) => id,
         Err(response) => return response,
     };
-    let Some(keys) = api_keys_for(&state, &request) else {
+    let Some(keys) = keys else {
         return fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "api keys are not configured",
