@@ -1,0 +1,1120 @@
+//! Backend-agnostic conformance suite for [`navault_core::VaultStore`].
+//!
+//! Included via `#[path = "../../conformance.rs"] mod shared;` inside each store backend's
+//! integration test crate so every SQLite/Postgres/etc. driver satisfies identical domain,
+//! cryptography, ACL, audit-chain, hard-purge, and redaction invariants.
+
+#![allow(dead_code)]
+
+use navault_core::{
+    ActorKind, AuditOutcome, CertEncoding, CertificateBody, ChangeEntityKind, ChangeOp,
+    CreateItemRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody, GrantEffect,
+    GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat,
+    KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LoginBody, LoginMatchKind, NoteBody, Payload,
+    PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBody, SecretBytes, SecretField,
+    SlotLayer, SshKeyAlg, SshPrivateKey, StoreError, Timestamp, Vault, VaultAuditInput,
+    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultItem, VaultItemKind,
+    VaultItemLink, VaultItemVersion, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex,
+    VaultOwnerKind, VaultPath, VaultSlug, VaultStore, WrappedDekBody, floor_micros,
+};
+use navault_seal::{
+    CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, NavEnvelope, OpenLimits, SealConfig,
+};
+use time::Duration;
+
+/// Deterministic synthetic test timestamp rounded to SQLite microsecond precision.
+pub fn ts(unix_secs: i64) -> Timestamp {
+    floor_micros(Timestamp::from_unix_timestamp(unix_secs).expect("valid unix timestamp"))
+        .expect("floor micros")
+}
+
+/// Deterministic test vault context with freshly generated IDs and sealed DEK.
+pub struct TestCtx {
+    pub tenant_id: Id,
+    pub owner_id: Id,
+    pub user_id: Id,
+    pub group_id: Id,
+    pub vault_id: Id,
+    pub dek_id: Id,
+    pub dek_epoch: u32,
+    pub dek: KeyBytes,
+    pub kek: KeyBytes,
+    pub now: Timestamp,
+}
+
+impl TestCtx {
+    pub fn new(now_secs: i64) -> Self {
+        Self {
+            tenant_id: Id::now_v7(),
+            owner_id: Id::now_v7(),
+            user_id: Id::now_v7(),
+            group_id: Id::now_v7(),
+            vault_id: Id::now_v7(),
+            dek_id: Id::now_v7(),
+            dek_epoch: 1,
+            dek: KeyBytes::new([0x42u8; 32]),
+            kek: KeyBytes::new([0x7Au8; 32]),
+            now: ts(now_secs),
+        }
+    }
+}
+
+/// Wrap `dek` into `WrappedDekBody` inside a `NAV1` envelope using `navault-slot-v1` AAD.
+pub fn seal_vault_dek_slot(
+    ctx: &TestCtx,
+    slot_id: Id,
+    principal_kind: PrincipalKind,
+    principal_id: Id,
+    cipher: CipherId,
+) -> VaultKeySlot {
+    let body = PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {
+        dek: KeyBytes::new(*ctx.dek.expose()),
+    }))
+    .expect("encode wrapped DEK");
+    let mut cfg = SealConfig::symmetric_default();
+    cfg.cipher = cipher;
+    let ext = HeaderExt {
+        dek_id: Some(ctx.dek_id),
+        dek_epoch: Some(ctx.dek_epoch),
+        slot_id: Some(slot_id),
+        ..HeaderExt::default()
+    };
+    let aad = ContextAad::key_slot(
+        ctx.tenant_id,
+        ctx.vault_id,
+        SlotLayer::VaultDek,
+        slot_id,
+        ctx.dek_id,
+        ctx.dek_epoch,
+        principal_kind,
+        principal_id,
+        None,
+    )
+    .expect("slot aad");
+    let wrapped = NavEnvelope::seal(
+        &cfg,
+        KeyMaterial::Symmetric(&ctx.kek),
+        &ext,
+        &aad,
+        body.expose(),
+    )
+    .expect("seal dek slot");
+    VaultKeySlot {
+        id: slot_id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        slot_layer: SlotLayer::VaultDek,
+        dek_id: ctx.dek_id,
+        dek_epoch: ctx.dek_epoch,
+        principal_kind,
+        principal_id,
+        recipient_key_id: None,
+        wrapped_dek: wrapped,
+        status: KeyStatus::Active,
+        expires_at: None,
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        revoked_at: None,
+        row_version: 1,
+    }
+}
+
+/// Seal a domain [`Payload`] into `NAV1` (`navault-v1` AAD) for storing in `vault_item_version`.
+pub fn seal_item_payload(
+    ctx: &TestCtx,
+    item_kind: VaultItemKind,
+    item_id: Id,
+    version_id: Id,
+    version_num: u64,
+    payload: &Payload,
+    cipher: CipherId,
+) -> Vec<u8> {
+    let encoded = PayloadCodec::encode(payload).expect("encode item payload");
+    let mut cfg = SealConfig::symmetric_default();
+    cfg.cipher = cipher;
+    let ext = HeaderExt {
+        dek_id: Some(ctx.dek_id),
+        dek_epoch: Some(ctx.dek_epoch),
+        ..HeaderExt::default()
+    };
+    let aad = ContextAad::item_version(
+        ctx.tenant_id,
+        ctx.vault_id,
+        item_kind,
+        item_id,
+        version_id,
+        version_num,
+        ctx.dek_id,
+        ctx.dek_epoch,
+    )
+    .expect("item aad");
+    NavEnvelope::seal(
+        &cfg,
+        KeyMaterial::Symmetric(&ctx.dek),
+        &ext,
+        &aad,
+        encoded.expose(),
+    )
+    .expect("seal item payload")
+}
+
+/// Open and decode a `NAV1`-sealed `vault_item_version` payload.
+pub fn open_item_payload(ctx: &TestCtx, version: &VaultItemVersion) -> Payload {
+    let aad = ContextAad::item_version(
+        ctx.tenant_id,
+        ctx.vault_id,
+        version.item_kind,
+        version.item_id,
+        version.id,
+        version.version_num,
+        version.dek_id,
+        version.dek_epoch,
+    )
+    .expect("open item aad");
+    let (_hdr, pt) = NavEnvelope::open(
+        KeyMaterial::Symmetric(&ctx.dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::default(),
+        &aad,
+        &version.ciphertext,
+    )
+    .expect("open item envelope");
+    PayloadCodec::decode_for_item_kind(pt.expose(), version.item_kind).expect("decode payload")
+}
+
+/// Seal encrypted item metadata (`0x10` `ItemMetadataBody`) with `navault-meta-v1` AAD.
+pub fn seal_item_metadata(
+    ctx: &TestCtx,
+    folder_id: Option<Id>,
+    item_kind: VaultItemKind,
+    item_id: Id,
+    path: VaultPath,
+    title: &str,
+    row_version: u64,
+) -> Vec<u8> {
+    let meta = Payload::ItemMetadata(ItemMetadataBody {
+        path,
+        folder_id,
+        title: title.to_owned(),
+        tags: vec!["conformance".to_owned()],
+        summary: "fixture".to_owned(),
+    });
+    let encoded = PayloadCodec::encode(&meta).expect("encode metadata");
+    let aad = ContextAad::item_metadata(
+        ctx.tenant_id,
+        ctx.vault_id,
+        folder_id,
+        item_kind,
+        item_id,
+        ctx.dek_epoch,
+        row_version,
+    )
+    .expect("meta aad");
+    NavEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt::default(),
+        &aad,
+        encoded.expose(),
+    )
+    .expect("seal metadata")
+}
+
+/// Seal a folder label (`0x11` `FolderLabelBody`) with `navault-folder-v1` AAD.
+pub fn seal_folder_label(ctx: &TestCtx, folder_id: Id, name: &str, row_version: u64) -> Vec<u8> {
+    let body = Payload::FolderLabel(FolderLabelBody {
+        name: name.to_owned(),
+        icon: String::new(),
+        notes: String::new(),
+    });
+    let encoded = PayloadCodec::encode(&body).expect("encode folder label");
+    let aad = ContextAad::folder_label(
+        ctx.tenant_id,
+        ctx.vault_id,
+        folder_id,
+        ctx.dek_epoch,
+        row_version,
+    )
+    .expect("folder aad");
+    NavEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt::default(),
+        &aad,
+        encoded.expose(),
+    )
+    .expect("seal folder label")
+}
+
+/// Build a sample vault row bound to `ctx`.
+pub fn make_vault(ctx: &TestCtx, slug: &str, mode: EncryptionMode) -> Vault {
+    Vault {
+        id: ctx.vault_id,
+        tenant_id: ctx.tenant_id,
+        vault_kind: VaultKind::Shared,
+        owner_kind: VaultOwnerKind::User,
+        owner_id: ctx.owner_id,
+        slug: VaultSlug::parse(slug).expect("valid slug"),
+        name: format!("Vault {slug}"),
+        description: Some("Conformance fixture vault".to_owned()),
+        encryption_mode: mode,
+        current_dek_id: ctx.dek_id,
+        current_dek_epoch: ctx.dek_epoch,
+        outer_dek_id: None,
+        outer_dek_epoch: None,
+        rekey_required: false,
+        sync_seq: 0,
+        min_sync_seq: 0,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(ctx.owner_id),
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        deleted_at: None,
+        row_version: 1,
+    }
+}
+
+/// Build a baseline `VaultItem` header.
+pub fn make_item_header(
+    ctx: &TestCtx,
+    folder_id: Option<Id>,
+    item_kind: VaultItemKind,
+    path_str: &str,
+    title: Option<&str>,
+) -> (VaultItem, Id) {
+    let item_id = Id::now_v7();
+    let version_id = Id::now_v7();
+    let path = VaultPath::parse(path_str).expect("valid path");
+    let meta_cipher = seal_item_metadata(
+        ctx,
+        folder_id,
+        item_kind,
+        item_id,
+        path.clone(),
+        title.unwrap_or("e2ee"),
+        1,
+    );
+    let item = VaultItem {
+        id: item_id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        folder_id,
+        item_kind,
+        path,
+        title: title.map(str::to_owned),
+        metadata_cipher: meta_cipher,
+        current_version_id: Some(version_id),
+        current_version_num: 1,
+        dek_epoch: ctx.dek_epoch,
+        outer_dek_epoch: None,
+        disabled: false,
+        expires_at: None,
+        deleted_at: None,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(ctx.owner_id),
+        updated_by_kind: ActorKind::User,
+        updated_by_id: Some(ctx.owner_id),
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        row_version: 1,
+    };
+    (item, version_id)
+}
+
+/// Build a `VaultItemVersion` sealing `payload`.
+pub fn make_item_version(
+    ctx: &TestCtx,
+    item: &VaultItem,
+    version_id: Id,
+    version_num: u64,
+    payload: &Payload,
+    cipher: CipherId,
+) -> VaultItemVersion {
+    VaultItemVersion {
+        id: version_id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        item_id: item.id,
+        item_kind: item.item_kind,
+        version_num,
+        dek_id: ctx.dek_id,
+        dek_epoch: ctx.dek_epoch,
+        outer_dek_id: None,
+        outer_dek_epoch: None,
+        ciphertext: seal_item_payload(
+            ctx,
+            item.item_kind,
+            item.id,
+            version_id,
+            version_num,
+            payload,
+            cipher,
+        ),
+        field_manifest: None,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(ctx.owner_id),
+        created_at: ctx.now,
+    }
+}
+
+/// Run the full backend-agnostic [`VaultStore`] conformance suite against an empty or fresh store.
+pub async fn run_vault_store_conformance<S: VaultStore + Sync>(
+    store: &S,
+    tenant_id: Id,
+    owner_id: Id,
+) {
+    let mut ctx = TestCtx::new(1_780_000_000);
+    ctx.tenant_id = tenant_id;
+    ctx.owner_id = owner_id;
+    let slot = seal_vault_dek_slot(
+        &ctx,
+        Id::now_v7(),
+        PrincipalKind::ServerKek,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    let vault = make_vault(&ctx, "team-prod", EncryptionMode::ServerSealed);
+    store
+        .create_vault(&vault, &[slot], None)
+        .await
+        .expect("create vault");
+
+    let (ssh_key_id, cert_id, secret_id) = test_all_five_item_kinds(store, &ctx).await;
+    test_versions_conflict_and_trash(store, &ctx, secret_id).await;
+    test_links_and_revoked_key(store, &ctx, cert_id, ssh_key_id).await;
+    test_grants_and_ancestors(store, &ctx).await;
+    test_audit_chain_and_changes(store, &ctx).await;
+    test_sentinel_redaction(store, &ctx).await;
+}
+
+async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id {
+    let (secret_item, sec_vid) = make_item_header(
+        ctx,
+        None,
+        VaultItemKind::Secret,
+        "infra/api-token",
+        Some("API Token"),
+    );
+    let sec_payload = Payload::Secret(SecretBody::KvFields(vec![SecretField {
+        name: "token".to_owned(),
+        value: SecretBytes::from_slice(b"fixture-api-token-bytes"),
+    }]));
+    let sec_ver = make_item_version(
+        ctx,
+        &secret_item,
+        sec_vid,
+        1,
+        &sec_payload,
+        CipherId::XChaCha20Poly1305,
+    );
+    let secret_id = secret_item.id;
+    store
+        .create_item(CreateItemRequest {
+            item: secret_item,
+            version: sec_ver,
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create secret");
+
+    let (login_item, login_vid) = make_item_header(
+        ctx,
+        None,
+        VaultItemKind::Login,
+        "web/console",
+        Some("Console Login"),
+    );
+    let login_payload = Payload::Login(LoginBody {
+        username: SecretBytes::from_slice(b"ops@example.test"),
+        password: SecretBytes::from_slice(b"fixture-login-pw"),
+        totp: None,
+        urls: vec!["https://console.example.test".to_owned()],
+        recovery_codes: vec![SecretBytes::from_slice(b"REC-0001")],
+        custom_fields: vec![],
+        notes: SecretBytes::from_slice(b"prod console"),
+    });
+    let login_ver = make_item_version(
+        ctx,
+        &login_item,
+        login_vid,
+        1,
+        &login_payload,
+        CipherId::Aes256Gcm,
+    );
+    let hmac = [0xABu8; 32];
+    store
+        .create_item(CreateItemRequest {
+            item: login_item.clone(),
+            version: login_ver,
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![VaultLoginIndex {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                item_id: login_item.id,
+                dek_epoch: ctx.dek_epoch,
+                match_kind: LoginMatchKind::Origin,
+                origin_hmac: hmac,
+            }],
+            audit: None,
+        })
+        .await
+        .expect("create login");
+    let matches = store
+        .lookup_login_index(
+            ctx.tenant_id,
+            ctx.vault_id,
+            LoginMatchKind::Origin,
+            &hmac,
+            ctx.now,
+        )
+        .await
+        .expect("lookup login");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].id, login_item.id);
+    secret_id
+}
+
+async fn create_cert_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id {
+    let (cert_item, cert_ver_id) = make_item_header(
+        ctx,
+        None,
+        VaultItemKind::Certificate,
+        "tls/wildcard",
+        Some("Wildcard Cert"),
+    );
+    let cert_id = cert_item.id;
+    let cert_payload = Payload::Certificate(CertificateBody {
+        encoding: CertEncoding::Der,
+        leaf: vec![
+            0x30, 0x09, 0x30, 0x01, 0x00, 0x30, 0x01, 0x00, 0x03, 0x01, 0x00,
+        ],
+        chain: vec![],
+    });
+    let cert_ver = make_item_version(
+        ctx,
+        &cert_item,
+        cert_ver_id,
+        1,
+        &cert_payload,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_item(CreateItemRequest {
+            item: cert_item,
+            version: cert_ver,
+            key_meta: None,
+            cert_meta: Some(VaultCertMeta {
+                item_id: cert_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                encoding: CertEncoding::Der,
+                fingerprint: "a".repeat(64),
+                subject: "CN=*.example.test".to_owned(),
+                issuer: "CN=Fixture CA".to_owned(),
+                serial: "01".to_owned(),
+                not_before: ctx.now,
+                not_after: ctx.now + Duration::days(365),
+                updated_at: ctx.now,
+            }),
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create certificate");
+    cert_id
+}
+
+async fn create_ssh_key_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id {
+    let (key_item, key_vid) = make_item_header(
+        ctx,
+        None,
+        VaultItemKind::Key,
+        "ssh/deploy",
+        Some("Deploy SSH Key"),
+    );
+    let ssh_key_id = key_item.id;
+    let key_payload = Payload::Key(KeyBody {
+        key_usage: KeyUsage::Ssh,
+        visibility: KeyVisibility::Private,
+        algorithm: "ssh-ed25519".to_owned(),
+        format: KeyBodyFormat::SshParsed {
+            alg: SshKeyAlg::Ed25519,
+            pub_blob: vec![0, 0, 0, 11, b's', b's', b'h', b'-', b'e', b'd', 1, 2, 3, 4],
+            comment: "deploy@example.test".to_owned(),
+            private: Some(SshPrivateKey::Ed25519 {
+                seed: KeyBytes::new([0x33u8; 32]),
+            }),
+        },
+    });
+    let key_ver = make_item_version(
+        ctx,
+        &key_item,
+        key_vid,
+        1,
+        &key_payload,
+        CipherId::Aes256Gcm,
+    );
+    store
+        .create_item(CreateItemRequest {
+            item: key_item,
+            version: key_ver,
+            key_meta: Some(VaultKeyMeta {
+                item_id: ssh_key_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                key_usage: KeyUsage::Ssh,
+                visibility: KeyVisibility::Private,
+                algorithm: "ssh-ed25519".to_owned(),
+                fingerprint: "b".repeat(64),
+                public_blob: Some(b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_vec()),
+                comment: Some("deploy@example.test".to_owned()),
+                revoked_at: None,
+                updated_at: ctx.now,
+                row_version: 1,
+            }),
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create ssh key");
+    ssh_key_id
+}
+
+async fn test_all_five_item_kinds<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> (Id, Id, Id) {
+    let secret_id = create_secret_and_login(store, ctx).await;
+    let cert_id = create_cert_item(store, ctx).await;
+    let ssh_key_id = create_ssh_key_item(store, ctx).await;
+
+    let (note_item, note_ver_id) = make_item_header(
+        ctx,
+        None,
+        VaultItemKind::Note,
+        "runbooks/bootstrap",
+        Some("Bootstrap"),
+    );
+    let note_payload = Payload::Note(NoteBody {
+        body: SecretBytes::from_slice(b"fixture note text"),
+        tags: vec!["ops".to_owned()],
+        custom_fields: vec![],
+    });
+    let note_ver = make_item_version(
+        ctx,
+        &note_item,
+        note_ver_id,
+        1,
+        &note_payload,
+        CipherId::XChaCha20Poly1305,
+    );
+    let note_id = note_item.id;
+    store
+        .create_item(CreateItemRequest {
+            item: note_item,
+            version: note_ver,
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create note");
+
+    let items = store
+        .list_items(ctx.tenant_id, ctx.vault_id, false)
+        .await
+        .expect("list items");
+    assert_eq!(items.len(), 5);
+    let fetched_note = store
+        .get_item_version(ctx.tenant_id, ctx.vault_id, note_id, None)
+        .await
+        .expect("get note version");
+    assert!(matches!(
+        open_item_payload(ctx, &fetched_note),
+        Payload::Note(_)
+    ));
+    let fetched_key = store
+        .get_item_version(ctx.tenant_id, ctx.vault_id, ssh_key_id, None)
+        .await
+        .expect("get ssh key version");
+    assert!(matches!(
+        open_item_payload(ctx, &fetched_key),
+        Payload::Key(_)
+    ));
+    (ssh_key_id, cert_id, secret_id)
+}
+
+async fn test_versions_conflict_and_trash<S: VaultStore + Sync>(
+    store: &S,
+    ctx: &TestCtx,
+    secret_id: Id,
+) {
+    let cur = store
+        .get_item(ctx.tenant_id, ctx.vault_id, secret_id)
+        .await
+        .expect("get item");
+    assert_eq!(cur.current_version_num, 1);
+    let v2_id = Id::now_v7();
+    let v2_payload = Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"v2-rotated")));
+    let v2 = make_item_version(
+        ctx,
+        &cur,
+        v2_id,
+        2,
+        &v2_payload,
+        CipherId::XChaCha20Poly1305,
+    );
+    let new_meta = seal_item_metadata(
+        ctx,
+        cur.folder_id,
+        cur.item_kind,
+        cur.id,
+        cur.path.clone(),
+        "API Token v2",
+        2,
+    );
+    store
+        .put_item_version(PutItemVersionRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            item_id: cur.id,
+            new_version: v2.clone(),
+            new_folder_id: cur.folder_id,
+            new_path: cur.path.clone(),
+            new_title: Some("API Token v2".to_owned()),
+            new_metadata_cipher: new_meta.clone(),
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            updated_by_kind: ActorKind::User,
+            updated_by_id: Some(ctx.owner_id),
+            expected_row_version: cur.row_version,
+            now: ctx.now + Duration::seconds(10),
+            audit: None,
+        })
+        .await
+        .expect("put item version 2");
+
+    // Stale expected_row_version must return StoreError::Conflict.
+    let err = store
+        .put_item_version(PutItemVersionRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            item_id: cur.id,
+            new_version: make_item_version(
+                ctx,
+                &cur,
+                Id::now_v7(),
+                3,
+                &v2_payload,
+                CipherId::Aes256Gcm,
+            ),
+            new_folder_id: cur.folder_id,
+            new_path: cur.path.clone(),
+            new_title: None,
+            new_metadata_cipher: new_meta,
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            updated_by_kind: ActorKind::User,
+            updated_by_id: Some(ctx.owner_id),
+            expected_row_version: 1,
+            now: ctx.now + Duration::seconds(11),
+            audit: None,
+        })
+        .await
+        .expect_err("stale row_version must conflict");
+    assert_eq!(err, StoreError::Conflict);
+
+    let history = store
+        .list_item_versions(ctx.tenant_id, ctx.vault_id, secret_id)
+        .await
+        .expect("list versions");
+    assert_eq!(
+        history.iter().map(|v| v.version_num).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    test_trash_and_restore(store, ctx, secret_id, &cur.path).await;
+}
+
+async fn test_trash_and_restore<S: VaultStore + Sync>(
+    store: &S,
+    ctx: &TestCtx,
+    secret_id: Id,
+    path: &VaultPath,
+) {
+    store
+        .trash_item(
+            ctx.tenant_id,
+            ctx.vault_id,
+            secret_id,
+            2,
+            ctx.now + Duration::seconds(12),
+            None,
+        )
+        .await
+        .expect("trash item");
+    assert!(
+        store
+            .get_item_by_path(ctx.tenant_id, ctx.vault_id, VaultItemKind::Secret, path)
+            .await
+            .is_err()
+    );
+    store
+        .restore_item(
+            ctx.tenant_id,
+            ctx.vault_id,
+            secret_id,
+            3,
+            ctx.now + Duration::seconds(13),
+            None,
+        )
+        .await
+        .expect("restore item");
+    let restored = store
+        .get_item(ctx.tenant_id, ctx.vault_id, secret_id)
+        .await
+        .expect("restored item");
+    assert!(restored.deleted_at.is_none());
+}
+
+async fn test_links_and_revoked_key<S: VaultStore + Sync>(
+    store: &S,
+    ctx: &TestCtx,
+    cert_id: Id,
+    ssh_key_id: Id,
+) {
+    let link = VaultItemLink {
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        link_kind: ItemLinkKind::CertKey,
+        source_id: cert_id,
+        source_kind: VaultItemKind::Certificate,
+        target_id: ssh_key_id,
+        target_kind: VaultItemKind::Key,
+        created_at: ctx.now,
+    };
+    store
+        .create_item_link(&link, None)
+        .await
+        .expect("create cert_key link");
+    assert_eq!(
+        store
+            .list_item_links(ctx.tenant_id, ctx.vault_id, cert_id)
+            .await
+            .expect("list links")
+            .len(),
+        1
+    );
+
+    let purge_err = store
+        .purge_item(
+            ctx.tenant_id,
+            ctx.vault_id,
+            ssh_key_id,
+            1,
+            ctx.now + Duration::seconds(20),
+            None,
+        )
+        .await
+        .expect_err("purge linked item must return Conflict");
+    assert_eq!(purge_err, StoreError::Conflict);
+
+    store
+        .delete_item_link(
+            ctx.tenant_id,
+            ctx.vault_id,
+            ItemLinkKind::CertKey,
+            cert_id,
+            ssh_key_id,
+            ctx.now + Duration::seconds(21),
+            None,
+        )
+        .await
+        .expect("delete link");
+
+    store
+        .revoke_key(
+            ctx.tenant_id,
+            ctx.vault_id,
+            ssh_key_id,
+            1,
+            ActorKind::User,
+            Some(ctx.owner_id),
+            ctx.now + Duration::seconds(22),
+            None,
+        )
+        .await
+        .expect("revoke key");
+    let read_err = store
+        .get_item_version(ctx.tenant_id, ctx.vault_id, ssh_key_id, None)
+        .await
+        .expect_err("revoked key private read must refuse");
+    assert_eq!(read_err, StoreError::Revoked);
+    let meta = store
+        .read_key_meta(ctx.tenant_id, ctx.vault_id, ssh_key_id)
+        .await
+        .expect("key meta remains readable");
+    assert!(meta.revoked_at.is_some());
+}
+
+async fn setup_grant_hierarchy<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> (Id, Id) {
+    let f_parent_id = Id::now_v7();
+    let f_child_id = Id::now_v7();
+    store
+        .create_folder(
+            &VaultFolder {
+                id: f_parent_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                parent_id: None,
+                label_cipher: seal_folder_label(ctx, f_parent_id, "infra", 1),
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_epoch: None,
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                deleted_at: None,
+                row_version: 1,
+            },
+            None,
+        )
+        .await
+        .expect("create parent folder");
+    store
+        .create_folder(
+            &VaultFolder {
+                id: f_child_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                parent_id: Some(f_parent_id),
+                label_cipher: seal_folder_label(ctx, f_child_id, "db", 1),
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_epoch: None,
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                deleted_at: None,
+                row_version: 1,
+            },
+            None,
+        )
+        .await
+        .expect("create child folder");
+    let (child_item, child_vid) = make_item_header(
+        ctx,
+        Some(f_child_id),
+        VaultItemKind::Note,
+        "infra/db/readme",
+        None,
+    );
+    let child_item_id = child_item.id;
+    let ver = make_item_version(
+        ctx,
+        &child_item,
+        child_vid,
+        1,
+        &Payload::Note(NoteBody {
+            body: SecretBytes::from_slice(b"acl note"),
+            tags: vec![],
+            custom_fields: vec![],
+        }),
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_item(CreateItemRequest {
+            item: child_item,
+            version: ver,
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create item in child folder");
+    (f_parent_id, child_item_id)
+}
+
+async fn test_grants_and_ancestors<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
+    let (f_parent_id, child_item_id) = setup_grant_hierarchy(store, ctx).await;
+
+    // Vault-level Allow(ReadSecret, Write) for user; parent-folder Deny(Write) for group.
+    store
+        .create_grant(
+            &VaultGrant {
+                id: Id::now_v7(),
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                scope_kind: GrantScopeKind::Vault,
+                folder_id: None,
+                item_id: None,
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: ctx.user_id,
+                effect: GrantEffect::Allow,
+                permissions: vec![VaultCapability::ReadSecret, VaultCapability::Write],
+                expires_at: None,
+                granted_by_kind: ActorKind::User,
+                granted_by_id: Some(ctx.owner_id),
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                revoked_at: None,
+            },
+            None,
+        )
+        .await
+        .expect("create vault allow grant");
+    store
+        .create_grant(
+            &VaultGrant {
+                id: Id::now_v7(),
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                scope_kind: GrantScopeKind::Folder,
+                folder_id: Some(f_parent_id),
+                item_id: None,
+                principal_kind: GrantPrincipalKind::Group,
+                principal_id: ctx.group_id,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::Write],
+                expires_at: None,
+                granted_by_kind: ActorKind::User,
+                granted_by_id: Some(ctx.owner_id),
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                revoked_at: None,
+            },
+            None,
+        )
+        .await
+        .expect("create folder deny grant");
+    // Expired allow on Grant must be ignored.
+    store
+        .create_grant(
+            &VaultGrant {
+                id: Id::now_v7(),
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                scope_kind: GrantScopeKind::Item,
+                folder_id: None,
+                item_id: Some(child_item_id),
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: ctx.user_id,
+                effect: GrantEffect::Allow,
+                permissions: vec![VaultCapability::Grant],
+                expires_at: Some(ctx.now - Duration::seconds(1)),
+                granted_by_kind: ActorKind::User,
+                granted_by_id: Some(ctx.owner_id),
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                revoked_at: None,
+            },
+            None,
+        )
+        .await
+        .expect("create expired grant");
+
+    let caps = store
+        .evaluate_permissions(&EvalGrantRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            folder_id: None,
+            item_id: Some(child_item_id),
+            principal_kind: ActorKind::User,
+            principal_id: ctx.user_id,
+            group_ids: vec![ctx.group_id],
+            now: ctx.now,
+        })
+        .await
+        .expect("eval permissions");
+    assert_eq!(caps, vec![VaultCapability::ReadSecret]);
+}
+
+async fn test_audit_chain_and_changes<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
+    let e1 = store
+        .append_audit(VaultAuditInput {
+            id: Id::now_v7(),
+            tenant_id: Some(ctx.tenant_id),
+            vault_id: Some(ctx.vault_id),
+            actor_kind: ActorKind::User,
+            actor_id: Some(ctx.owner_id),
+            token_id: None,
+            action: "vault.item.read".to_owned(),
+            subject_kind: Some("item".to_owned()),
+            subject_id: None,
+            outcome: AuditOutcome::Ok,
+            ip: None,
+            user_agent: None,
+            detail_code: None,
+            created_at: ctx.now,
+        })
+        .await
+        .expect("append audit 1");
+    let e2 = store
+        .append_audit(VaultAuditInput {
+            id: Id::now_v7(),
+            tenant_id: Some(ctx.tenant_id),
+            vault_id: Some(ctx.vault_id),
+            actor_kind: ActorKind::User,
+            actor_id: Some(ctx.owner_id),
+            token_id: None,
+            action: "vault.item.purge".to_owned(),
+            subject_kind: Some("item".to_owned()),
+            subject_id: None,
+            outcome: AuditOutcome::Denied,
+            ip: None,
+            user_agent: None,
+            detail_code: Some("acl_denied".to_owned()),
+            created_at: ctx.now + Duration::seconds(1),
+        })
+        .await
+        .expect("append audit 2");
+    assert!(e2.chain_seq > e1.chain_seq);
+
+    let chain = store
+        .list_audit(ctx.tenant_id, 0, 50)
+        .await
+        .expect("list audit");
+    let mut prev = [0u8; 32];
+    for entry in &chain {
+        entry.verify_hash(&prev).expect("audit hash chain valid");
+        prev = entry.entry_hash;
+    }
+
+    let changes = store
+        .list_changes(ctx.tenant_id, ctx.vault_id, 0, 100)
+        .await
+        .expect("list changes");
+    assert_ne!(changes.len(), 0);
+    assert!(changes.windows(2).all(|w| w[0].sync_seq < w[1].sync_seq));
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.entity_kind == ChangeEntityKind::Item && c.op == ChangeOp::Upsert)
+    );
+}
+
+async fn test_sentinel_redaction<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
+    const SENTINEL: &str = "SYNTHETIC_SENTINEL_NEVER_LOG_9F3A";
+    let sb = SecretBytes::from_slice(SENTINEL.as_bytes());
+    let kb = KeyBytes::new(*b"SYNTHETIC_SENTINEL_NEVER_LOG_32B");
+    let payload = Payload::Secret(SecretBody::KvFields(vec![SecretField {
+        name: "api_key".to_owned(),
+        value: SecretBytes::from_slice(SENTINEL.as_bytes()),
+    }]));
+    assert!(!format!("{sb:?}").contains(SENTINEL));
+    assert!(!format!("{kb:?}").contains("SYNTHETIC_SENTINEL"));
+    assert!(!format!("{payload:?}").contains(SENTINEL));
+
+    let bad_path = format!("bad/{SENTINEL}\0byte");
+    let path_err = VaultPath::parse(&bad_path).expect_err("control byte rejected");
+    assert!(!format!("{path_err:?}").contains(SENTINEL));
+    assert!(!format!("{path_err}").contains(SENTINEL));
+
+    let miss_err = store
+        .get_item(ctx.tenant_id, ctx.vault_id, Id::now_v7())
+        .await
+        .expect_err("missing item");
+    assert!(!format!("{miss_err:?}").contains(SENTINEL));
+    assert!(!format!("{miss_err}").contains(SENTINEL));
+}
