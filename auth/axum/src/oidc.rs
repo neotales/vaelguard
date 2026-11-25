@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::social::{
     SocialConfig, base64url_decode, extract_oauth_callback_params, hmac_sha256,
-    start_oauth_redirect, validate_oauth_callback,
+    is_allowed_oauth_url, start_oauth_redirect, validate_oauth_callback,
 };
 use crate::{
     AuthState, append_cookie, auth_error, call_for, cleared_oauth_state_cookie, constant_time_eq,
@@ -99,6 +99,7 @@ impl OidcConfig {
     #[must_use]
     pub fn allow_insecure_http_for_tests(mut self, allow: bool) -> Self {
         self.allow_insecure_http = allow;
+        self.inner = self.inner.allow_insecure_http_for_tests(allow);
         self
     }
     /// Trust asymmetric `id_token` algorithms (`RS256`, `RS384`, `RS512`, `ES256`,
@@ -120,33 +121,15 @@ impl OidcConfig {
     }
 
     fn validate_urls(&self) -> Result<(), AuthError> {
-        for raw in [
-            self.issuer.as_str(),
-            self.inner.authorization_url_str(),
-            self.inner.token_url_str(),
-            self.inner.user_info_url_str(),
-        ] {
-            if !is_allowed_oidc_url(raw, self.allow_insecure_http) {
-                return Err(AuthError::Invalid);
-            }
+        if !is_allowed_oauth_url(self.issuer.as_str(), self.allow_insecure_http) {
+            return Err(AuthError::Invalid);
         }
-        Ok(())
+        self.inner.validate_urls()
     }
-}
 
-fn is_allowed_oidc_url(raw: &str, allow_insecure_http: bool) -> bool {
-    let Ok(url) = Url::parse(raw) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    match url.scheme() {
-        "https" => !host.is_empty(),
-        "http" if allow_insecure_http => {
-            matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1")
-        }
-        _ => false,
+    fn effective_trust_direct_tls_id_token(&self) -> bool {
+        self.trust_direct_tls_id_token
+            && Url::parse(self.inner.token_url_str()).is_ok_and(|url| url.scheme() == "https")
     }
 }
 
@@ -370,7 +353,7 @@ pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
                     config.inner.client_secret(),
                     expected_nonce,
                     &validated.user.subject,
-                    config.trust_direct_tls_id_token,
+                    config.effective_trust_direct_tls_id_token(),
                     now(),
                 ) {
                     let mut err_response = auth_error(error);
@@ -394,4 +377,78 @@ pub(crate) async fn oidc_callback<S: AuthStore + 'static>(
         };
     append_cookie(&mut response, &cleared_oauth_state_cookie(&state));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::social::base64url_encode;
+
+    #[test]
+    fn direct_tls_asymmetric_jwt_trust_requires_https_token_url() {
+        let header = serde_json::json!({ "alg": "RS256", "typ": "JWT" }).to_string();
+        let now = Timestamp::now_utc();
+        let payload = serde_json::json!({
+            "iss": "https://issuer.example",
+            "aud": "client",
+            "exp": now.unix_timestamp() + 600,
+            "nonce": "n1",
+            "sub": "sub1",
+            "email_verified": true,
+        })
+        .to_string();
+        let jwt = format!(
+            "{}.{}.{}",
+            base64url_encode(header.as_bytes()),
+            base64url_encode(payload.as_bytes()),
+            base64url_encode(b"sig")
+        );
+
+        let tls_cfg = OidcConfig::new(
+            OidcProvider::Authentik,
+            "https://issuer.example",
+            "client",
+            "secret",
+            "https://app.example/callback",
+        )
+        .trust_direct_tls_id_token(true);
+        assert!(tls_cfg.effective_trust_direct_tls_id_token());
+        assert!(
+            validate_id_token(
+                &jwt,
+                "https://issuer.example",
+                "client",
+                "secret",
+                "n1",
+                "sub1",
+                tls_cfg.effective_trust_direct_tls_id_token(),
+                now,
+            )
+            .is_ok()
+        );
+
+        let plain_cfg = OidcConfig::new(
+            OidcProvider::Authentik,
+            "http://127.0.0.1:9000",
+            "client",
+            "secret",
+            "https://app.example/callback",
+        )
+        .allow_insecure_http_for_tests(true)
+        .trust_direct_tls_id_token(true);
+        assert!(!plain_cfg.effective_trust_direct_tls_id_token());
+        assert_eq!(
+            validate_id_token(
+                &jwt,
+                "https://issuer.example",
+                "client",
+                "secret",
+                "n1",
+                "sub1",
+                plain_cfg.effective_trust_direct_tls_id_token(),
+                now,
+            ),
+            Err(AuthError::Unauthorized)
+        );
+    }
 }
