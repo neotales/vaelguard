@@ -1079,28 +1079,32 @@ fn session_token(request: &Request, name: &str) -> Option<Zeroizing<String>> {
     cookie(request, name).map(|value| Zeroizing::new(value.to_owned()))
 }
 
-/// Refuse a request whose session token is absent, invalid, or expired.
+/// Refuse a request whose session token is absent, invalid, or expired without extending it.
 async fn require_session<S: AuthStore + 'static>(
     state: &AuthState<S>,
-    token: Option<Zeroizing<String>>,
+    token: Option<&str>,
 ) -> Result<neotales_x_auth_core::Session, Response> {
     let Some(token) = token else {
         return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
     state
         .auth()
-        .resolve_session(&token, Timestamp::now_utc())
+        .resolve_session_readonly(token, Timestamp::now_utc())
         .await
         .map_err(auth_error)
 }
 
 /// Refuse a request unless the caller holds a live session, an active membership in the
-/// router's tenant, and the `admin` or `owner` role.
+/// router's tenant, and the `admin` or `owner` role. Session renewal runs only after
+/// authorization passes so a `403` denial never extends session lifetime.
 async fn require_admin<S: AuthStore + 'static>(
     state: &AuthState<S>,
     token: Option<Zeroizing<String>>,
 ) -> Result<neotales_x_auth_core::Session, Response> {
-    let session = require_session(state, token).await?;
+    let Some(token) = token else {
+        return Err(fail(StatusCode::UNAUTHORIZED, "unauthorized"));
+    };
+    let mut session = require_session(state, Some(&token)).await?;
     if session.tenant_id != state.tenant() {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
@@ -1121,6 +1125,11 @@ async fn require_admin<S: AuthStore + 'static>(
     if !roles.iter().any(|role| role == "admin" || role == "owner") {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
+    let _ = state
+        .auth()
+        .extend_session_if_sliding(&token, &mut session, Timestamp::now_utc())
+        .await
+        .map_err(auth_error)?;
     Ok(session)
 }
 
@@ -1314,7 +1323,7 @@ async fn sign_out<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
+    if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
     }
     neotales_x_auth_axum::default::sign_out::<S>(State(state), request).await
@@ -1329,7 +1338,7 @@ async fn accept_invitation<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
+    if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
     }
     neotales_x_auth_axum::default::accept_invitation::<S>(State(state), request).await
@@ -1344,7 +1353,7 @@ async fn email_verify<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
+    if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
     }
     neotales_x_auth_axum::default::email_verify::<S>(State(state), request).await
@@ -1359,7 +1368,7 @@ async fn password_reset<S: AuthStore + 'static>(
         return response;
     }
     let token = session_token(&request, state.session_cookie());
-    if let Err(response) = require_session(&state, token).await {
+    if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
     }
     neotales_x_auth_axum::default::password_reset::<S>(State(state), request).await

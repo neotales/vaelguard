@@ -3098,3 +3098,163 @@ async fn session_user_id(app: &Router, session: &str) -> String {
         .expect("user id")
         .to_owned()
 }
+
+#[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
+#[tokio::test]
+async fn verify_api_key_rejects_cross_tenant_keys_without_updating_last_used_at() {
+    let database = database().await;
+    let tenant_a = tenant(&database.store).await;
+    let tenant_b = Id::now_v7();
+    database
+        .store
+        .create_tenant(tenant_b, "tenant-b", Timestamp::now_utc())
+        .await
+        .expect("tenant b");
+
+    let app_a = router(&database, tenant_a, false)
+        .api_keys(None)
+        .expect("api keys a")
+        .into_router();
+    let app_b = router(&database, tenant_b, false)
+        .api_keys(None)
+        .expect("api keys b")
+        .into_router();
+
+    let csrf = csrf(&app_a).await;
+    register(&app_a, "tenant-a-key@example.test", &csrf).await;
+    let session_a = sign_in(&app_a, "tenant-a-key@example.test", &csrf).await;
+    let user_a = session_user(&app_a, &session_a).await;
+    activate_memberships(&database, tenant_a, &[&user_a]).await;
+    let key_a = issue_key(&app_a, &user_a, &session_a, &csrf).await;
+
+    let last_used_before: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM auth_api_key WHERE tenant_id = ?")
+            .bind(tenant_a.as_bytes().as_slice())
+            .fetch_one(&database.pool)
+            .await
+            .expect("row");
+    assert!(last_used_before.is_none());
+
+    // Presenting tenant A's key to tenant B's router must return 401 and leave last_used_at NULL.
+    let (status, _, _) = send(&app_b, get("/api-keys/verify", None).layer_request(&key_a)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let last_used_after: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM auth_api_key WHERE tenant_id = ?")
+            .bind(tenant_a.as_bytes().as_slice())
+            .fetch_one(&database.pool)
+            .await
+            .expect("row");
+    assert!(
+        last_used_after.is_none(),
+        "cross-tenant key verification must not update last_used_at"
+    );
+
+    // Same-tenant verification succeeds and sets last_used_at.
+    let (status, _, _) = send(&app_a, get("/api-keys/verify", None).layer_request(&key_a)).await;
+    assert_eq!(status, StatusCode::OK);
+    let last_used_same: Option<String> =
+        sqlx::query_scalar("SELECT last_used_at FROM auth_api_key WHERE tenant_id = ?")
+            .bind(tenant_a.as_bytes().as_slice())
+            .fetch_one(&database.pool)
+            .await
+            .expect("row");
+    assert!(last_used_same.is_some());
+}
+
+#[cfg(all(feature = "apikeys", feature = "session", feature = "password"))]
+#[tokio::test]
+async fn revoke_api_key_requires_active_membership_before_parsing_id() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false)
+        .api_keys(None)
+        .expect("api keys")
+        .into_router();
+    let csrf = csrf(&app).await;
+    register(&app, "no-member-revoke@example.test", &csrf).await;
+    let session = sign_in(&app, "no-member-revoke@example.test", &csrf).await;
+
+    // Even with a malformed id, a non-member session is rejected 403 before parse_id.
+    let (status, _, _) = send(
+        &app,
+        delete(
+            "/api-keys/not-a-uuid",
+            Some(&session),
+            Some(&csrf),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[cfg(all(feature = "password", feature = "session", feature = "apikeys"))]
+#[tokio::test]
+async fn denied_403_requests_never_extend_sliding_session_expiry() {
+    let database = database().await;
+    let tenant = tenant(&database.store).await;
+    let app = router(&database, tenant, false)
+        .roles(true)
+        .api_keys(None)
+        .expect("api keys")
+        .into_router();
+    let csrf = csrf(&app).await;
+    register(&app, "member-403-no-slide@example.test", &csrf).await;
+    let session = sign_in(&app, "member-403-no-slide@example.test", &csrf).await;
+    let user_id = session_user(&app, &session).await;
+    activate_memberships(&database, tenant, &[&user_id]).await;
+
+    // Push expires_at within the sliding window (< half of 86400s TTL).
+    let near_expiry = (Timestamp::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("rfc3339");
+    sqlx::query("UPDATE auth_session SET expires_at = ?")
+        .bind(&near_expiry)
+        .execute(&database.pool)
+        .await
+        .expect("update expiry");
+
+    // 1. Non-admin calling POST /roles gets 403 and must NOT extend session.
+    let (status, headers, _) = send(
+        &app,
+        post_signed("/roles", &json!({ "name": "blocked" }), &session, &csrf),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        cookie_header(&headers, "neotales.session").is_none(),
+        "403 denied request must not emit sliding Set-Cookie"
+    );
+    let stored_after_role: String = sqlx::query_scalar("SELECT expires_at FROM auth_session")
+        .fetch_one(&database.pool)
+        .await
+        .expect("expiry");
+    assert_eq!(stored_after_role, near_expiry);
+
+    // 2. Non-admin calling POST /api-keys for another user gets 403 and must NOT extend session.
+    let other_user = Id::now_v7();
+    let expires = (Timestamp::now_utc() + time::Duration::hours(2))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("rfc3339");
+    let (status, headers, _) = send(
+        &app,
+        post_signed(
+            "/api-keys",
+            &json!({ "user_id": other_user.to_string(), "scopes": ["read"], "expires_at": expires }),
+            &session,
+            &csrf,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        cookie_header(&headers, "neotales.session").is_none(),
+        "403 cross-user api key issue must not emit sliding Set-Cookie"
+    );
+    let stored_after_key: String = sqlx::query_scalar("SELECT expires_at FROM auth_session")
+        .fetch_one(&database.pool)
+        .await
+        .expect("expiry");
+    assert_eq!(stored_after_key, near_expiry);
+}

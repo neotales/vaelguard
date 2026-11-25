@@ -1181,6 +1181,20 @@ pub trait AuthStore: Send + Sync {
         prefix: &str,
         now: Timestamp,
     ) -> Result<ApiKey, AuthError>;
+    /// Lookup an active key scoped to `tenant` by digest and its stored prefix,
+    /// independent of sessions.
+    ///
+    /// A key belonging to another tenant is `NotFound`.
+    async fn find_api_key_in_tenant(
+        &self,
+        tenant: Id,
+        digest: &[u8],
+        prefix: &str,
+        now: Timestamp,
+    ) -> Result<ApiKey, AuthError> {
+        let _ = (tenant, digest, prefix, now);
+        Err(AuthError::Unsupported)
+    }
     /// Revoke one live key by identifier, only when it belongs to `user`.
     ///
     /// Another account's identifier, one already revoked, and one already expired are
@@ -1228,6 +1242,20 @@ pub trait AuthStore: Send + Sync {
     /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
     async fn record_api_key_use(&self, key: Id, now: Timestamp) -> Result<(), AuthError> {
         let _ = (key, now);
+        Err(AuthError::Unsupported)
+    }
+    /// Record `last_used_at` at `now` for a live key belonging to `tenant`.
+    ///
+    /// Keys belonging to another tenant, revoked keys, and expired keys report `NotFound`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    async fn record_api_key_use_in_tenant(
+        &self,
+        tenant: Id,
+        key: Id,
+        now: Timestamp,
+    ) -> Result<(), AuthError> {
+        let _ = (tenant, key, now);
         Err(AuthError::Unsupported)
     }
     /// Validate and append an event; no update/delete API exists. A mutation that

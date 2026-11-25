@@ -1197,6 +1197,79 @@ impl<'a, S: AuthStore> Auth<'a, S> {
             .map(|(session, _)| session)
     }
 
+    /// Resolve an active, unexpired session without extending its expiry.
+    ///
+    /// Use this before authorization checks so a `403` denied request never extends
+    /// session lifetime, then call [`Auth::extend_session_if_sliding`] once authorization
+    /// succeeds.
+    ///
+    /// # Errors
+    /// Returns `Unauthorized` for invalid/revoked/expired sessions or `Store` on I/O failure.
+    #[cfg(feature = "session")]
+    pub async fn resolve_session_readonly(
+        &self,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<Session, AuthError> {
+        let digest = self.digest("session", token);
+        self.store
+            .find_session(&digest, now)
+            .await
+            .map_err(hide_missing)
+    }
+
+    /// Extend a previously resolved session when less than half its configured lifetime
+    /// remains, returning `true` if the expiry was extended.
+    ///
+    /// # Errors
+    /// Returns `Unauthorized` if the session is no longer active or `Store` on I/O failure.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    #[cfg(feature = "session")]
+    pub async fn extend_session_if_sliding(
+        &self,
+        token: &str,
+        session: &mut Session,
+        now: Timestamp,
+    ) -> Result<bool, AuthError> {
+        self.extend_session_if_sliding_with(None, token, session, now)
+            .await
+    }
+
+    #[cfg(feature = "session")]
+    async fn extend_session_if_sliding_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        token: &str,
+        session: &mut Session,
+        now: Timestamp,
+    ) -> Result<bool, AuthError> {
+        let extended = self.policy.session_ttl.is_positive()
+            && session.expires_at - now < self.policy.session_ttl / 2;
+        if extended {
+            let digest = self.digest("session", token);
+            let expires_at = now + self.policy.session_ttl;
+            self.store
+                .extend_session(
+                    &digest,
+                    expires_at,
+                    self.audit_event(
+                        meta,
+                        Some(session.tenant_id),
+                        Some(session.user_id),
+                        ACTION_SESSION_EXTENDED,
+                        Some(("session", session.id)),
+                        "ok",
+                    ),
+                    now,
+                )
+                .await
+                .map_err(hide_missing)?;
+            session.expires_at = expires_at;
+        }
+        Ok(extended)
+    }
+
     /// Resolve a session and report whether its expiry was extended. A caller serving
     /// a cookie must refresh its Max-Age when the second return value is true.
     /// When auditing is enabled, an extension also writes an audit row in the same transaction.
@@ -1211,34 +1284,20 @@ impl<'a, S: AuthStore> Auth<'a, S> {
         token: &str,
         now: Timestamp,
     ) -> Result<(Session, bool), AuthError> {
-        let digest = self.digest("session", token);
-        let mut session = self
-            .store
-            .find_session(&digest, now)
-            .await
-            .map_err(hide_missing)?;
-        let extended = self.policy.session_ttl.is_positive()
-            && session.expires_at - now < self.policy.session_ttl / 2;
-        if extended {
-            let expires_at = now + self.policy.session_ttl;
-            self.store
-                .extend_session(
-                    &digest,
-                    expires_at,
-                    self.audit_event(
-                        None,
-                        Some(session.tenant_id),
-                        Some(session.user_id),
-                        ACTION_SESSION_EXTENDED,
-                        Some(("session", session.id)),
-                        "ok",
-                    ),
-                    now,
-                )
-                .await
-                .map_err(hide_missing)?;
-            session.expires_at = expires_at;
-        }
+        self.resolve_session_sliding_with(None, token, now).await
+    }
+
+    #[cfg(feature = "session")]
+    async fn resolve_session_sliding_with(
+        &self,
+        meta: Option<Meta<'_>>,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<(Session, bool), AuthError> {
+        let mut session = self.resolve_session_readonly(token, now).await?;
+        let extended = self
+            .extend_session_if_sliding_with(meta, token, &mut session, now)
+            .await?;
         Ok((session, extended))
     }
 
@@ -3332,6 +3391,41 @@ impl<S: AuthStore> Call<'_, S> {
             .await
     }
 
+    /// [`Auth::resolve_session_sliding`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::resolve_session_sliding`].
+    #[cfg(feature = "session")]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn resolve_session_sliding(
+        &self,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<(Session, bool), AuthError> {
+        self.auth
+            .resolve_session_sliding_with(Some(self.meta()), token, now)
+            .await
+    }
+
+    /// [`Auth::extend_session_if_sliding`] with this call's request metadata in the audit row.
+    ///
+    /// # Errors
+    /// As [`Auth::extend_session_if_sliding`].
+    #[cfg(feature = "session")]
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn extend_session_if_sliding(
+        &self,
+        token: &str,
+        session: &mut Session,
+        now: Timestamp,
+    ) -> Result<bool, AuthError> {
+        self.auth
+            .extend_session_if_sliding_with(Some(self.meta()), token, session, now)
+            .await
+    }
+
     /// [`Auth::sign_in_with_email_proof`] with this call's request metadata in the
     /// audit row.
     ///
@@ -3888,6 +3982,40 @@ impl<'a, S: AuthStore> ApiKeys<'a, S> {
         self.auth
             .store
             .record_api_key_use(key.id, now)
+            .await
+            .map_err(hide_missing)?;
+        key.last_used_at = Some(now);
+        Ok(key)
+    }
+
+    /// Authenticate a presented API key scoped strictly to `tenant`.
+    ///
+    /// Keys belonging to another tenant return `Unauthorized` without updating `last_used_at`.
+    ///
+    /// # Errors
+    /// Returns `Unauthorized` for invalid, expired, revoked, or cross-tenant keys,
+    /// `Unsupported` for a store that does not implement tenant-scoped lookup, or `Store`.
+    ///
+    /// See [`AuthError::Store`] for uncertain mutation outcomes; reconcile before retrying.
+    pub async fn lookup_in_tenant(
+        &self,
+        tenant: Id,
+        token: &str,
+        now: Timestamp,
+    ) -> Result<neotales_x_auth_core::ApiKey, AuthError> {
+        let (prefix, _) = token.split_once('_').ok_or(AuthError::Unauthorized)?;
+        let mut key = self
+            .auth
+            .store
+            .find_api_key_in_tenant(tenant, &self.auth.digest("api_key", token), prefix, now)
+            .await
+            .map_err(hide_missing)?;
+        if key.tenant_id != tenant {
+            return Err(AuthError::Unauthorized);
+        }
+        self.auth
+            .store
+            .record_api_key_use_in_tenant(tenant, key.id, now)
             .await
             .map_err(hide_missing)?;
         key.last_used_at = Some(now);
