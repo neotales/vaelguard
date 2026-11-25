@@ -10,6 +10,8 @@ cargo-fuzz = true
 [dependencies]
 axum = "0.8"
 libfuzzer-sys = "0.4"
+navault-core = { path = "../crates/core" }
+navault-seal = { path = "../crates/seal" }
 navault-server = { path = "../server" }
 neotales-x-auth = { path = "../auth/auth" }
 neotales-x-auth-axum = { path = "../auth/axum", default-features = false, features = ["apikeys"] }
@@ -28,6 +30,27 @@ bench = false
 [[bin]]
 name = "auth_token_and_hex"
 path = "fuzz_targets/auth_token_and_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope_decoder"
+path = "fuzz_targets/envelope_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secret_body_codec"
+path = "fuzz_targets/secret_body_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nv_uri_and_path"
+path = "fuzz_targets/nv_uri_and_path.rs"
 test = false
 doc = false
 bench = false
