@@ -1,7 +1,6 @@
 //! Bounded, non-symlink regular-file and path-existence guards.
 
 use std::fs::OpenOptions;
-use std::io::Read as _;
 use std::path::Path;
 
 use zeroize::Zeroizing;
@@ -62,6 +61,91 @@ fn check_no_symlinks_on_ancestors(path: &Path) -> Result<(), CliError> {
         cur = p.parent();
     }
     Ok(())
+}
+
+/// Verify that `path` exists as a regular non-symlink file (with no symlinked ancestors)
+/// and does not exceed `max_bytes`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] or [`CliError::Io`] on missing, symlink, non-regular,
+/// or oversized files.
+pub fn ensure_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(), CliError> {
+    check_no_symlinks_on_ancestors(path)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CliError::InvalidArgs(format!("{label} does not exist: {}", path.display()))
+        } else {
+            CliError::Io(format!(
+                "failed inspecting {label} {}: {}",
+                path.display(),
+                err.kind()
+            ))
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} must be a regular non-symlink file: {}",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} exceeds {max_bytes} byte limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Read up to `max_bytes` from `reader` using fixed-size zeroizing chunks (no growing heap
+/// reallocations that could leave secret residue behind in freed slabs), then assemble once into
+/// an exact-sized [`Zeroizing<Vec<u8>>`].
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `max_bytes` is exceeded, or [`CliError::Io`] on read failure.
+pub fn read_bounded_reader<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    const CHUNK_CAP: usize = 8192;
+    let mut chunks: Vec<(Zeroizing<Box<[u8]>>, usize)> = Vec::new();
+    let mut total_len: usize = 0;
+
+    loop {
+        let mut buf = Zeroizing::new(vec![0u8; CHUNK_CAP].into_boxed_slice());
+        let mut used = 0usize;
+        while used < CHUNK_CAP {
+            let n = reader
+                .read(&mut buf[used..])
+                .map_err(|err| CliError::Io(format!("failed reading {label}: {}", err.kind())))?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+            total_len = total_len
+                .checked_add(n)
+                .filter(|&len| len <= max_bytes)
+                .ok_or_else(|| {
+                    CliError::InvalidArgs(format!("{label} exceeds {max_bytes} byte limit"))
+                })?;
+        }
+        if used > 0 {
+            chunks.push((buf, used));
+        }
+        if used < CHUNK_CAP {
+            break;
+        }
+    }
+
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+    for (buf, used) in chunks {
+        out.extend_from_slice(&buf[..used]);
+    }
+    Ok(out)
 }
 
 /// Read a regular non-symlink file up to `max_bytes` into a pre-sized [`Zeroizing<Vec<u8>>`].
@@ -141,25 +225,9 @@ pub fn read_bounded_regular_file(
         }
     }
 
-    let mut buf = Zeroizing::new(Vec::with_capacity(declared_len));
-    let cap_plus_one = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    file.take(cap_plus_one)
-        .read_to_end(&mut buf)
-        .map_err(|err| {
-            CliError::Io(format!(
-                "failed reading {label} {}: {}",
-                path.display(),
-                err.kind()
-            ))
-        })?;
-    if buf.len() > max_bytes {
-        return Err(CliError::InvalidArgs(format!(
-            "{label} exceeds {max_bytes} byte limit"
-        )));
-    }
-    Ok(buf)
+    let _ = declared_len;
+    let mut file = file;
+    read_bounded_reader(&mut file, max_bytes, label)
 }
 
 /// Atomically write `bytes` to `path` with `0600` permissions (refusing symlink ancestors/targets).

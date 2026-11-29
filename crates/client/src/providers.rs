@@ -28,7 +28,7 @@ use vaelsguard_store_sqlite::{OpenOptions, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
-use crate::local::LocalVaultClient;
+use crate::local::{LocalVaultClient, ensure_existing_regular_vgdb};
 
 const HARDWARE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLI_STDOUT_BYTES: usize = 256;
@@ -1139,8 +1139,10 @@ pub async fn list_unlock_slot_hints(
     path: impl AsRef<Path>,
     litestream_managed: bool,
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
+    let path_ref = path.as_ref();
+    ensure_existing_regular_vgdb(path_ref)?;
     let store = open_with_options(
-        path.as_ref(),
+        path_ref,
         OpenOptions {
             store_kind: StoreKind::LocalSingleUser,
             litestream_managed,
@@ -1303,18 +1305,41 @@ impl OwnedFactorMaterial {
 /// Phase-2 unlock: resolve per-slot hardware challenges, FIDO2 PRF salts, and OS keyring secrets
 /// using the supplied providers, then unwrap `local_mk`.
 ///
+/// If explicit `keyfile_path`/`keyfile_bytes` or `recovery` inputs are supplied while `slot_id` is
+/// `None`, candidate slots are filtered so unpinned unlock never silently falls back to a
+/// weaker slot missing that factor.
+///
 /// # Errors
 /// Returns [`ClientError::AuthFailed`] if no candidate slot unlocks, or [`ClientError`] on
 /// missing provider / DB error.
-#[allow(clippy::too_many_lines)]
 pub async fn unlock_with_providers(
     path: impl AsRef<Path>,
     slot_id: Option<Id>,
     inputs: &ProviderUnlockInputs<'_>,
     litestream_managed: bool,
 ) -> Result<LocalVaultClient, ClientError> {
+    unlock_with_required_providers(path, slot_id, inputs, &[], litestream_managed).await
+}
+
+/// Phase-2 unlock enforcing that candidate slots include every factor kind in `required_factors`
+/// (preventing silent downgrade to a 1FA password-only slot when explicit hardware/keyfile flags
+/// are requested).
+///
+/// # Errors
+/// Returns [`ClientError::AuthFailed`] if no matching slot unlocks, or [`ClientError`] on
+/// missing file / provider / DB error.
+#[allow(clippy::too_many_lines)]
+pub async fn unlock_with_required_providers(
+    path: impl AsRef<Path>,
+    slot_id: Option<Id>,
+    inputs: &ProviderUnlockInputs<'_>,
+    required_factors: &[LocalFactorKind],
+    litestream_managed: bool,
+) -> Result<LocalVaultClient, ClientError> {
+    let path_ref = path.as_ref();
+    ensure_existing_regular_vgdb(path_ref)?;
     let store = open_with_options(
-        path.as_ref(),
+        path_ref,
         OpenOptions {
             store_kind: StoreKind::LocalSingleUser,
             litestream_managed,
@@ -1326,11 +1351,32 @@ pub async fn unlock_with_providers(
     let hints = list_unlock_slot_hints_from_store(&store, &slots).await?;
     let limits = OpenLimits::default();
 
+    let require_keyfile = inputs.keyfile_path.is_some()
+        || inputs.keyfile_bytes.is_some()
+        || required_factors.contains(&LocalFactorKind::KeyFile);
+    let require_recovery =
+        inputs.recovery.is_some() || required_factors.contains(&LocalFactorKind::Recovery);
+    let require_yubikey = required_factors.contains(&LocalFactorKind::YubiKeyChallenge);
+    let require_fido2 = required_factors.contains(&LocalFactorKind::Fido2HmacSecret);
+    let require_keyring = required_factors.contains(&LocalFactorKind::OsKeyring);
+
     for slot_hint in &hints {
         if let Some(target) = slot_id
             && slot_hint.slot_id != target
         {
             continue;
+        }
+        if slot_id.is_none() {
+            let has_kind = |k: LocalFactorKind| slot_hint.factors.iter().any(|f| f.kind == k);
+            if (require_keyfile && !has_kind(LocalFactorKind::KeyFile))
+                || (require_recovery && !has_kind(LocalFactorKind::Recovery))
+                || (require_yubikey && !has_kind(LocalFactorKind::YubiKeyChallenge))
+                || (require_fido2 && !has_kind(LocalFactorKind::Fido2HmacSecret))
+                || (require_keyring && !has_kind(LocalFactorKind::OsKeyring))
+                || !required_factors.iter().all(|&req| has_kind(req))
+            {
+                continue;
+            }
         }
         let Some(slot) = slots.iter().find(|s| s.id == slot_hint.slot_id) else {
             continue;
@@ -1410,7 +1456,7 @@ pub async fn unlock_with_providers(
                     };
                     match yk.challenge_response(yk_slot, &chal).await {
                         Ok(resp) => OwnedFactorMaterial::YubiKey(resp),
-                        Err(e) if slot_id.is_some() => return Err(e),
+                        Err(e) if slot_id.is_some() || require_yubikey => return Err(e),
                         Err(_) => {
                             build_ok = false;
                             break;
@@ -1432,7 +1478,7 @@ pub async fn unlock_with_providers(
                     };
                     match fido.evaluate_prf(cid, &salt).await {
                         Ok(prf) => OwnedFactorMaterial::Fido2(prf),
-                        Err(e) if slot_id.is_some() => return Err(e),
+                        Err(e) if slot_id.is_some() || require_fido2 => return Err(e),
                         Err(_) => {
                             build_ok = false;
                             break;
@@ -1450,17 +1496,27 @@ pub async fn unlock_with_providers(
             continue;
         }
 
-        let borrowed: Vec<LocalFactorInput<'_>> =
-            owned.iter().map(OwnedFactorMaterial::as_input).collect();
-        match unlock_local_mk(
-            &slot_hint.db_id,
-            slot.id,
-            1,
-            &slot.factor_manifest,
-            &slot.wrapped_local_mk,
-            &borrowed,
-            &limits,
-        ) {
+        let db_id = slot_hint.db_id;
+        let target_slot_id = slot.id;
+        let manifest_bytes = slot.factor_manifest.clone();
+        let wrapped_mk = slot.wrapped_local_mk.clone();
+        let unlock_res = tokio::task::spawn_blocking(move || {
+            let borrowed: Vec<LocalFactorInput<'_>> =
+                owned.iter().map(OwnedFactorMaterial::as_input).collect();
+            unlock_local_mk(
+                &db_id,
+                target_slot_id,
+                1,
+                &manifest_bytes,
+                &wrapped_mk,
+                &borrowed,
+                &limits,
+            )
+        })
+        .await
+        .map_err(|_| ClientError::Io("local mk unlock task failed"))?;
+
+        match unlock_res {
             Ok(mk) => {
                 return Ok(LocalVaultClient::from_parts(
                     store,

@@ -6,6 +6,7 @@
 //! - Scrypt passphrase encryption/decryption (work factor strictly capped `<= 20` against `DoS`)
 //! - Direct streaming encryption to `0600` temp file + `fsync` + atomic rename (zero plaintext temp files)
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufReader, Read, Write};
@@ -17,10 +18,11 @@ use sha2::{Digest, Sha256};
 use vaelsguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
 use vaelsguard_core::{
     AttachmentMetaBody, CertEncoding, FolderLabelBody, Id, ItemLinkKind, KeyBody, KeyBodyFormat,
-    KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, Payload, PayloadCodec, SecretBytes, SecretText,
-    StoreError, Timestamp, VaultIcon, VaultIconKind, VaultItemKind, VaultKind, VaultPath,
-    VaultSlug, VaultStore, floor_micros, format_rfc3339_micros, timestamp_to_unix_micros,
-    validate_and_normalize_icon, validate_icon_id, validate_tag_key, validate_tag_value,
+    KeyBytes, KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, Payload, PayloadCodec, SecretBytes,
+    SecretText, StoreError, Timestamp, VaultIcon, VaultIconKind, VaultItemKind, VaultKind,
+    VaultPath, VaultSlug, VaultStore, floor_micros, format_rfc3339_micros,
+    timestamp_to_unix_micros, validate_and_normalize_icon, validate_icon_id, validate_tag_key,
+    validate_tag_value,
 };
 use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
 use zeroize::Zeroizing;
@@ -417,17 +419,20 @@ pub async fn build_vga1_archive_from_vault(
         });
     }
 
+    let key_slots = client.store().list_key_slots(tenant_id, vault_id).await?;
+    let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
+
     let folders_raw = client
         .store()
         .list_folders(tenant_id, vault_id, false)
         .await?;
     let mut folders = Vec::with_capacity(folders_raw.len());
     for f in folders_raw {
-        let dek = client.unwrap_vault_dek(vault_id, f.dek_epoch).await?;
+        let dek = client.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, f.dek_epoch)?;
         let aad =
             ContextAad::folder_label(f.tenant_id, f.vault_id, f.id, f.dek_epoch, f.row_version)?;
         let (_hdr, pt) = VgEnvelope::open(
-            KeyMaterial::Symmetric(&dek),
+            KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
             &OpenLimits::standard(),
             &aad,
@@ -461,7 +466,7 @@ pub async fn build_vga1_archive_from_vault(
     let mut items = Vec::with_capacity(items_raw.len());
     let mut attachments = Vec::new();
     for item in items_raw {
-        let dek = client.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
+        let dek = client.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, item.dek_epoch)?;
         let meta_aad = ContextAad::item_metadata(
             item.tenant_id,
             item.vault_id,
@@ -472,7 +477,7 @@ pub async fn build_vga1_archive_from_vault(
             item.row_version,
         )?;
         let (_hdr, meta_pt) = VgEnvelope::open(
-            KeyMaterial::Symmetric(&dek),
+            KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
             &OpenLimits::standard(),
             &meta_aad,
@@ -1703,37 +1708,31 @@ fn read_bounded_ssh_identity_file(path: &Path) -> Result<Zeroizing<String>, Clie
 }
 
 fn verify_existing_dir(dir: &Path) -> Result<(), ClientError> {
-    let pmeta = std::fs::symlink_metadata(dir)
-        .map_err(|_| ClientError::InvalidInput("export parent directory does not exist"))?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let uid = current_uid()?;
-        if pmeta.uid() != 0 && pmeta.uid() != uid {
-            return Err(ClientError::InvalidInput("untrusted export parent owner"));
+    let uid = current_uid()?;
+
+    let mut cur = Some(dir);
+    let mut is_target_parent = true;
+    while let Some(d) = cur {
+        if d.as_os_str().is_empty() {
+            break;
         }
-        if pmeta.file_type().is_symlink() {
-            let target_meta = std::fs::metadata(dir)
-                .map_err(|_| ClientError::InvalidInput("export parent directory invalid"))?;
-            if !target_meta.file_type().is_dir() {
-                return Err(ClientError::InvalidInput(
-                    "export parent is not a directory",
-                ));
+        let pmeta = std::fs::symlink_metadata(d)
+            .map_err(|_| ClientError::InvalidInput("export parent directory does not exist"))?;
+        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+            return Err(ClientError::InvalidInput(
+                "refusing symlinked or non-directory export ancestor",
+            ));
+        }
+        #[cfg(unix)]
+        if is_target_parent {
+            use std::os::unix::fs::MetadataExt;
+            if pmeta.uid() != 0 && pmeta.uid() != uid {
+                return Err(ClientError::InvalidInput("untrusted export parent owner"));
             }
-        } else if !pmeta.file_type().is_dir() {
-            return Err(ClientError::InvalidInput(
-                "export parent is not a directory",
-            ));
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pmeta;
-        if !dir.is_dir() {
-            return Err(ClientError::InvalidInput(
-                "export parent is not a directory",
-            ));
-        }
+        is_target_parent = false;
+        cur = d.parent();
     }
     Ok(())
 }
@@ -1790,6 +1789,12 @@ pub async fn export_vault_age(
             let f = opts
                 .open(&tmp_path)
                 .map_err(|_| ClientError::Io("failed creating temp archive file"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|_| ClientError::Io("failed setting 0600 on temp archive file"))?;
+            }
             let f = write_encrypted_age_stream(&vga1_bytes, &target_owned, armored, f)?;
             f.sync_all()
                 .map_err(|_| ClientError::Io("failed syncing temp archive file"))?;
@@ -1818,11 +1823,6 @@ pub async fn export_vault_age(
         if std::fs::rename(&tmp_path, &out_owned).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(ClientError::Io("failed renaming export archive"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&out_owned, std::fs::Permissions::from_mode(0o600));
         }
 
         Ok(())

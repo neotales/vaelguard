@@ -1,15 +1,15 @@
 //! Secret input readers and composite local unlock factor construction.
 
-use std::io::{IsTerminal as _, Read as _};
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::read_bounded_regular_file;
+use vaelsguard::fs_safe::{read_bounded_reader, read_bounded_regular_file};
 use vaelsguard_core::{KeyBytes, SecretBytes, SecretText};
 use vaelsguard_seal::{LocalFactorInput, MAX_LOCAL_FACTORS};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Maximum API key file size (`4 KiB`).
 pub const MAX_API_KEY_FILE_BYTES: usize = 4096;
@@ -147,24 +147,16 @@ pub fn read_stdin_bytes(
     strip_trailing_newline: bool,
     max_bytes: usize,
 ) -> Result<SecretBytes, CliError> {
-    let mut buf = Zeroizing::new(Vec::with_capacity(max_bytes.min(4096)));
-    let cap_plus_one = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    std::io::stdin()
-        .take(cap_plus_one)
-        .read_to_end(&mut buf)
-        .map_err(|e| CliError::Io(format!("failed reading stdin: {}", e.kind())))?;
-    if buf.len() > max_bytes {
-        return Err(CliError::InvalidArgs(format!(
-            "stdin input exceeds {max_bytes} byte limit"
-        )));
-    }
+    let mut stdin = std::io::stdin().lock();
+    let mut buf = read_bounded_reader(&mut stdin, max_bytes, "stdin input")?;
     if strip_trailing_newline {
         if buf.ends_with(b"\r\n") {
             let new_len = buf.len() - 2;
+            buf[new_len..].zeroize();
             buf.truncate(new_len);
         } else if buf.ends_with(b"\n") {
+            let new_len = buf.len() - 1;
+            buf[new_len..].zeroize();
             buf.pop();
         }
     }

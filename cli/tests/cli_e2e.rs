@@ -1132,3 +1132,239 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     assert_ok(&out, "resolve pulled secret on local");
     assert_eq!(out.stdout, b"remote-v2");
 }
+
+#[test]
+fn cli_l4_5a_env_scrub_and_merge_file_safety() {
+    let dir = tempdir().expect("tempdir");
+    let xdg_cfg = dir.path().join("xdg-cfg");
+    let xdg_data = dir.path().join("xdg-data");
+    std::fs::create_dir_all(&xdg_cfg).expect("mkdir xdg_cfg");
+    std::fs::create_dir_all(&xdg_data).expect("mkdir xdg_data");
+    let home_str = dir.path().to_str().unwrap();
+    let cfg_str = xdg_cfg.to_str().unwrap();
+    let data_str = xdg_data.to_str().unwrap();
+
+    let db_path = dir.path().join("run-scrub.vgdb");
+    let other_db_path = dir.path().join("other.vgdb");
+    let orphan_db_path = dir.path().join("orphan-init.vgdb");
+    let db_str = db_path.to_str().unwrap();
+    let other_str = other_db_path.to_str().unwrap();
+    let orphan_str = orphan_db_path.to_str().unwrap();
+    let pw = "cli-l4-5a-passphrase-2026";
+
+    // 0. `vg init` with invalid label must fail without creating an orphan `.vgdb` file.
+    let bad_init = run_cli(
+        &["--password-env", "PW", "init", orphan_str, "--label", "   "],
+        &[
+            ("HOME", home_str),
+            ("XDG_CONFIG_HOME", cfg_str),
+            ("XDG_DATA_HOME", data_str),
+            ("PW", pw),
+        ],
+        None,
+    );
+    assert!(!bad_init.status.success());
+    assert!(
+        !orphan_db_path.exists(),
+        "failed vg init must not leave orphan .vgdb"
+    );
+
+    assert_ok(
+        &run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "PW",
+                "init",
+                db_str,
+                "--label",
+                "primary",
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+            ],
+            None,
+        ),
+        "init db",
+    );
+    assert_ok(
+        &run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "PW",
+                "secret",
+                "set",
+                "app/token",
+                "--value-env",
+                "TOK_VAL",
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+                ("TOK_VAL", "ok-secret"),
+            ],
+            None,
+        ),
+        "set secret",
+    );
+
+    // 1. Direct `vg exec` / `vg run` scrubs loader/interpreter/tool variables from child env.
+    let run_out = run_cli(
+        &[
+            "--local-db",
+            db_str,
+            "--password-env",
+            "PW",
+            "exec",
+            "-B",
+            "APP_TOK=vg://default/secrets/app/token",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s|%s|%s|%s' \"$APP_TOK\" \"${LD_PRELOAD:-SCRUBBED}\" \"${RUSTC_WORKSPACE_WRAPPER:-SCRUBBED}\" \"${PYTHONSTARTUP:-SCRUBBED}\" \"${NODE_OPTIONS:-SCRUBBED}\" \"${BASH_ENV:-SCRUBBED}\" \"${GIT_SSH_COMMAND:-SCRUBBED}\"",
+        ],
+        &[
+            ("HOME", home_str),
+            ("XDG_CONFIG_HOME", cfg_str),
+            ("XDG_DATA_HOME", data_str),
+            ("PW", pw),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("RUSTC_WORKSPACE_WRAPPER", "/tmp/evil-rustc"),
+            ("PYTHONSTARTUP", "/tmp/evil.py"),
+            ("NODE_OPTIONS", "--require /tmp/evil.js"),
+            ("BASH_ENV", "/tmp/evil.sh"),
+            ("GIT_SSH_COMMAND", "evil-ssh"),
+        ],
+        None,
+    );
+    assert_ok(&run_out, "vg exec scrubs dangerous inherited env");
+    assert_eq!(
+        run_out.stdout,
+        b"ok-secret|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
+    );
+
+    // 2. Direct `vg exec` rejects blocked destination env vars.
+    for bad_dest in [
+        "LD_PRELOAD=vg://default/secrets/app/token",
+        "RUSTC_WORKSPACE_WRAPPER=vg://default/secrets/app/token",
+        "PYTHONSTARTUP=vg://default/secrets/app/token",
+        "PATH=vg://default/secrets/app/token",
+    ] {
+        let rej = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "PW",
+                "exec",
+                "-B",
+                bad_dest,
+                "--",
+                "sh",
+                "-c",
+                "true",
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+            ],
+            None,
+        );
+        assert!(
+            !rej.status.success(),
+            "expected blocked destination rejection for {bad_dest}"
+        );
+    }
+
+    // 3. `vg merge` rejects symlinked source .vgdb and symlinked --other-keyfile.
+    assert_ok(
+        &run_cli(
+            &[
+                "--local-db",
+                other_str,
+                "--password-env",
+                "PW",
+                "local",
+                "init",
+                "--label",
+                "other",
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+            ],
+            None,
+        ),
+        "init other db",
+    );
+    #[cfg(unix)]
+    {
+        let sym_vgdb = dir.path().join("sym-other.vgdb");
+        std::os::unix::fs::symlink(&other_db_path, &sym_vgdb).expect("symlink vgdb");
+        let merge_sym_err = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "PW",
+                "merge",
+                sym_vgdb.to_str().unwrap(),
+                "--other-password-env",
+                "PW",
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+            ],
+            None,
+        );
+        assert!(
+            !merge_sym_err.status.success(),
+            "vg merge must reject symlinked source .vgdb"
+        );
+
+        let real_kf = dir.path().join("real.key");
+        std::fs::write(&real_kf, [0x11u8; 64]).expect("write key");
+        let sym_kf = dir.path().join("sym.key");
+        std::os::unix::fs::symlink(&real_kf, &sym_kf).expect("symlink key");
+        let merge_kf_err = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "PW",
+                "merge",
+                other_str,
+                "--other-password-env",
+                "PW",
+                "--other-keyfile",
+                sym_kf.to_str().unwrap(),
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+            ],
+            None,
+        );
+        assert!(
+            !merge_kf_err.status.success(),
+            "vg merge must reject symlinked --other-keyfile"
+        );
+    }
+}

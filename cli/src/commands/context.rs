@@ -152,6 +152,7 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         create_dir_secure(parent)?;
     }
 
+    let existed_before = db_path.exists();
     let client = if let Some(yk_slot) = yk_slot_opt {
         init_vgdb_with_yubikey(
             &db_path,
@@ -180,7 +181,15 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             .as_ref()
             .expect("pre-validated password_copy for --keyring");
         let kr = SystemKeyringProvider::new();
-        store_unlock_password_in_keyring(&client, client.active_slot_id(), &kr, pw).await?;
+        if let Err(err) =
+            store_unlock_password_in_keyring(&client, client.active_slot_id(), &kr, pw).await
+        {
+            drop(client);
+            if !existed_before {
+                let _ = std::fs::remove_file(&db_path);
+            }
+            return Err(err.into());
+        }
         keyring_cached = true;
     }
 
@@ -282,6 +291,7 @@ async fn init_vgdb_with_yubikey(
         CipherId::XChaCha20Poly1305,
     )?;
 
+    let existed_before = db_path.exists();
     let store = open_with_options(
         db_path,
         OpenOptions {
@@ -291,57 +301,78 @@ async fn init_vgdb_with_yubikey(
         },
     )
     .await?;
-    if !store.list_local_unlock_slots().await?.is_empty() {
-        return Err(CliError::Client(ClientError::Conflict));
-    }
+    let init_res = async {
+        if !store.list_local_unlock_slots().await?.is_empty() {
+            return Err(CliError::Client(ClientError::Conflict));
+        }
 
-    let now = floor_micros(Timestamp::now_utc())?;
-    store
-        .create_local_unlock_slot(&VaultLocalUnlockSlot {
-            id: slot_id,
-            slot_label: slot_label.to_owned(),
-            factor_manifest,
-            wrapped_local_mk,
-            status: KeyStatus::Active,
-            created_at: now,
-            updated_at: now,
-            revoked_at: None,
-            row_version: 1,
-        })
-        .await?;
-    store
-        .append_audit(VaultAuditInput {
-            id: Id::now_v7(),
-            tenant_id: Some(slot_id),
-            vault_id: None,
-            actor_kind: ActorKind::User,
-            actor_id: Some(slot_id),
-            token_id: None,
-            action: "local.init".to_owned(),
-            subject_kind: Some("local_unlock_slot".to_owned()),
-            subject_id: Some(slot_id),
-            outcome: AuditOutcome::Ok,
-            ip: None,
-            user_agent: None,
-            detail_code: None,
-            created_at: now,
-        })
-        .await?;
+        let now = floor_micros(Timestamp::now_utc())?;
+        store
+            .create_local_unlock_slot(&VaultLocalUnlockSlot {
+                id: slot_id,
+                slot_label: slot_label.to_owned(),
+                factor_manifest,
+                wrapped_local_mk,
+                status: KeyStatus::Active,
+                created_at: now,
+                updated_at: now,
+                revoked_at: None,
+                row_version: 1,
+            })
+            .await?;
+        store
+            .append_audit(VaultAuditInput {
+                id: Id::now_v7(),
+                tenant_id: Some(slot_id),
+                vault_id: None,
+                actor_kind: ActorKind::User,
+                actor_id: Some(slot_id),
+                token_id: None,
+                action: "local.init".to_owned(),
+                subject_kind: Some("local_unlock_slot".to_owned()),
+                subject_id: Some(slot_id),
+                outcome: AuditOutcome::Ok,
+                ip: None,
+                user_agent: None,
+                detail_code: None,
+                created_at: now,
+            })
+            .await?;
+        Ok(())
+    }
+    .await;
     drop(store);
+    if let Err(err) = init_res {
+        if !existed_before {
+            let _ = std::fs::remove_file(db_path);
+        }
+        return Err(err);
+    }
 
     let client =
         LocalVaultClient::unlock(db_path, Some(slot_id), &inputs, litestream_managed).await?;
-    upsert_slot_factor_hint(
-        &client,
-        slot_id,
-        yk_idx_u8,
-        LocalFactorKind::YubiKeyChallenge,
-        "{}",
-    )
-    .await?;
-    let _ = client
-        .create_vault("default", "Default", None, VaultKind::Personal)
+    let finish_res = async {
+        upsert_slot_factor_hint(
+            &client,
+            slot_id,
+            yk_idx_u8,
+            LocalFactorKind::YubiKeyChallenge,
+            "{}",
+        )
         .await?;
+        let _ = client
+            .create_vault("default", "Default", None, VaultKind::Personal)
+            .await?;
+        Ok::<(), CliError>(())
+    }
+    .await;
+    if let Err(err) = finish_res {
+        drop(client);
+        if !existed_before {
+            let _ = std::fs::remove_file(db_path);
+        }
+        return Err(err);
+    }
     Ok(client)
 }
 

@@ -976,3 +976,140 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
+    use vaelsguard_core::{
+        Id, KeyBody, KeyBodyFormat, KeyUsage, KeyVisibility, VaultAgentPolicy, floor_micros,
+    };
+    use vaelsguard_daemon::exec::{
+        execute_agent_reveal, prepare_agent_exec, validate_target_env_var,
+    };
+
+    assert!(matches!(
+        validate_target_env_var("RUSTC_WORKSPACE_WRAPPER"),
+        Err(DaemonError::Forbidden(_))
+    ));
+
+    let dir = TempDir::new().expect("tempdir");
+    let probe_bin = build_probe_binary(dir.path());
+    let probe_bin_str = probe_bin.to_str().expect("utf8").to_owned();
+    let db_path = dir.path().join("exec-hardening.vgdb");
+    let pw = SecretBytes::from_slice(b"daemon-l4-5a-pass-2026");
+
+    let client = LocalVaultClient::init_vgdb(
+        &db_path,
+        "primary",
+        &[LocalFactorInput::Password(&pw)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init_vgdb");
+    let vault = client
+        .get_vault_by_slug("default")
+        .await
+        .expect("default vault");
+
+    let _key_item = client
+        .create_item_payload(
+            vault.id,
+            None,
+            "app/priv",
+            Some("Priv"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Private,
+                algorithm: "ed25519".to_owned(),
+                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
+                    b"actual-private-key-material",
+                )),
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("create private key");
+    let now = floor_micros(vaelsguard_core::Timestamp::now_utc()).expect("now");
+    let pol_id = Id::now_v7();
+    client
+        .upsert_agent_policy(&VaultAgentPolicy {
+            id: pol_id,
+            tenant_id: client.tenant_id(),
+            vault_id: vault.id,
+            name: "wildcard".to_owned(),
+            description: None,
+            effect: GrantEffect::Allow,
+            folder_id: None,
+            include_subfolders: true,
+            item_id: None,
+            path_pattern: Some("app/**".to_owned()),
+            tag_key: None,
+            tag_value: None,
+            allowed_fields: vec!["*".to_owned()],
+            can_use: true,
+            can_read_meta: true,
+            can_reveal: true,
+            can_write: false,
+            allowed_commands: vec![probe_bin_str.clone()],
+            priority: 10,
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 1,
+        })
+        .await
+        .expect("upsert policy");
+    let (_tok_rec, raw_tok) = client
+        .issue_agent_token(vault.id, "agent", &[pol_id], None, Some(10))
+        .await
+        .expect("issue token");
+
+    let blocked_binding = prepare_agent_exec(
+        &client,
+        "default",
+        &raw_tok,
+        &[AgentEnvBinding {
+            env_var: "RUSTC_WORKSPACE_WRAPPER".to_owned(),
+            vg_uri: "vg://default/keys/app/priv".to_owned(),
+        }],
+        &probe_bin_str,
+        &[],
+        &[],
+        None,
+        10,
+    )
+    .await
+    .expect_err("RUSTC_WORKSPACE_WRAPPER binding must be rejected");
+    assert!(matches!(blocked_binding, DaemonError::Forbidden(_)));
+
+    let exec_err = prepare_agent_exec(
+        &client,
+        "default",
+        &raw_tok,
+        &[AgentEnvBinding {
+            env_var: "PRIV_KEY".to_owned(),
+            vg_uri: "vg://default/keys/app/priv".to_owned(),
+        }],
+        &probe_bin_str,
+        &[],
+        &[],
+        None,
+        10,
+    )
+    .await
+    .expect_err("wildcard '*' must deny Private key");
+    assert!(matches!(exec_err, DaemonError::Forbidden(_)));
+
+    let rev_err = execute_agent_reveal(&client, "default", &raw_tok, "vg://default/keys/app/priv")
+        .await
+        .expect_err("wildcard '*' reveal must deny Private key");
+    assert!(matches!(rev_err, DaemonError::Forbidden(_)));
+}
