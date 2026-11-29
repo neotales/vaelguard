@@ -74,9 +74,20 @@ pub(crate) fn extract_vg_field(
             }
             Ok(SecretBytes::from_slice(&cert.leaf.0))
         }
-        ItemPayloadDto::Key(key) => {
-            if field.is_some() {
-                return Err(ClientError::InvalidInput("key URI must not specify #field"));
+        ItemPayloadDto::Key(key) => extract_vg_key_dto_field(key, field),
+    }
+}
+
+fn extract_vg_key_dto_field(
+    key: vaelsguard_core::api::KeyPayloadDto,
+    field: Option<&str>,
+) -> Result<SecretBytes, ClientError> {
+    match field {
+        None | Some("private_key") => {
+            if field == Some("private_key") && key.visibility != KeyVisibility::Private {
+                return Err(ClientError::InvalidInput(
+                    "public key item has no private_key field",
+                ));
             }
             match key.body {
                 KeyFormatDto::GenericRaw { bytes } => Ok(bytes.into_inner()),
@@ -98,6 +109,16 @@ pub(crate) fn extract_vg_field(
                 },
             }
         }
+        Some("public_key") => match key.body {
+            KeyFormatDto::SshParsed { pub_blob, .. } => Ok(SecretBytes::from_slice(&pub_blob.0)),
+            KeyFormatDto::GenericRaw { bytes } if key.visibility == KeyVisibility::Public => {
+                Ok(bytes.into_inner())
+            }
+            KeyFormatDto::GenericRaw { .. } => Err(ClientError::InvalidInput(
+                "raw private key has no separate public_key field",
+            )),
+        },
+        Some(_) => Err(ClientError::InvalidInput("unsupported key URI #field")),
     }
 }
 
@@ -223,26 +244,40 @@ fn extract_key_field(
     k: vaelsguard_core::KeyBody,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {
-    if field.is_some() {
-        return Err(ClientError::InvalidInput("key URI must not specify #field"));
-    }
-    match k.format {
-        KeyBodyFormat::GenericRaw(bytes) => Ok(bytes),
-        KeyBodyFormat::SshParsed {
-            pub_blob, private, ..
-        } => match (k.visibility, private) {
-            (KeyVisibility::Private, Some(SshPrivateKey::Ed25519 { seed })) => {
-                Ok(SecretBytes::from_slice(seed.expose()))
+    match field {
+        None | Some("private_key") => {
+            if field == Some("private_key") && k.visibility != KeyVisibility::Private {
+                return Err(ClientError::InvalidInput(
+                    "public key item has no private_key field",
+                ));
             }
-            (KeyVisibility::Private, Some(SshPrivateKey::EcdsaNistP256 { scalar })) => {
-                Ok(SecretBytes::from_slice(scalar.expose()))
+            match k.format {
+                KeyBodyFormat::GenericRaw(bytes) => Ok(bytes),
+                KeyBodyFormat::SshParsed {
+                    pub_blob, private, ..
+                } => match (k.visibility, private) {
+                    (KeyVisibility::Private, Some(SshPrivateKey::Ed25519 { seed })) => {
+                        Ok(SecretBytes::from_slice(seed.expose()))
+                    }
+                    (KeyVisibility::Private, Some(SshPrivateKey::EcdsaNistP256 { scalar })) => {
+                        Ok(SecretBytes::from_slice(scalar.expose()))
+                    }
+                    (KeyVisibility::Private, Some(SshPrivateKey::Rsa { .. })) => {
+                        Err(ClientError::InvalidInput(
+                            "structured RSA key cannot be extracted as a raw scalar; reveal full item",
+                        ))
+                    }
+                    _ => Ok(SecretBytes::from_slice(&pub_blob)),
+                },
             }
-            (KeyVisibility::Private, Some(SshPrivateKey::Rsa { .. })) => {
-                Err(ClientError::InvalidInput(
-                    "structured RSA key cannot be extracted as a raw scalar; reveal full item",
-                ))
-            }
-            _ => Ok(SecretBytes::from_slice(&pub_blob)),
+        }
+        Some("public_key") => match k.format {
+            KeyBodyFormat::SshParsed { pub_blob, .. } => Ok(SecretBytes::from_slice(&pub_blob)),
+            KeyBodyFormat::GenericRaw(bytes) if k.visibility == KeyVisibility::Public => Ok(bytes),
+            KeyBodyFormat::GenericRaw(_) => Err(ClientError::InvalidInput(
+                "raw private key has no separate public_key field",
+            )),
         },
+        Some(_) => Err(ClientError::InvalidInput("unsupported key URI #field")),
     }
 }

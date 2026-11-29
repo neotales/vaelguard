@@ -35,6 +35,8 @@ pub const FRAME_PREFIX_LEN: usize = 9;
 pub const MIN_FRAME_PAYLOAD_BYTES: usize = 12;
 /// Maximum valid `payload_len` (`256 KiB`).
 pub const MAX_FRAME_PAYLOAD_BYTES: usize = 262_144;
+/// Maximum combined stdout + stderr bytes for `AgentExecOutput` (`MAX_FRAME_PAYLOAD_BYTES - 64`).
+pub const MAX_EXEC_COMBINED_OUTPUT_BYTES: usize = MAX_FRAME_PAYLOAD_BYTES - 64;
 /// Flag indicating a 32-byte `daemon.token` authentication prefix precedes the request body on `daemon.sock`.
 pub const FLAG_DAEMON_TOKEN: u16 = 0x0001;
 
@@ -415,7 +417,6 @@ pub struct PolicyUpsertInput {
 }
 
 /// Decoded `VGDA1` request union across `daemon.sock` and `agent.sock`.
-#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonRequest {
     /// `0x0001 Ping`.
@@ -644,6 +645,213 @@ pub enum DaemonRequest {
     },
 }
 
+impl fmt::Debug for DaemonRequest {
+    #[allow(clippy::too_many_lines)]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ping => f.write_str("DaemonRequest::Ping"),
+            Self::DiscoverUnlockSlots {
+                db_path,
+                litestream,
+            } => f
+                .debug_struct("DaemonRequest::DiscoverUnlockSlots")
+                .field("db_path", db_path)
+                .field("litestream", litestream)
+                .finish(),
+            Self::UnlockDb {
+                db_path,
+                slot_id,
+                idle_ttl_secs,
+                litestream,
+                factors,
+            } => f
+                .debug_struct("DaemonRequest::UnlockDb")
+                .field("db_path", db_path)
+                .field("slot_id", slot_id)
+                .field("idle_ttl_secs", idle_ttl_secs)
+                .field("litestream", litestream)
+                .field("factors_len", &factors.len())
+                .field("factors", &"[redacted]")
+                .finish(),
+            Self::LockDb { db_path } => f
+                .debug_struct("DaemonRequest::LockDb")
+                .field("db_path", db_path)
+                .finish(),
+            Self::LockAll => f.write_str("DaemonRequest::LockAll"),
+            Self::Shutdown => f.write_str("DaemonRequest::Shutdown"),
+            Self::ListVaults { db_path } => f
+                .debug_struct("DaemonRequest::ListVaults")
+                .field("db_path", db_path)
+                .finish(),
+            Self::ListItems {
+                db_path,
+                vault_slug,
+                kind,
+                include_deleted,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::ListItems")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("kind", kind)
+                .field("include_deleted", include_deleted)
+                .finish(),
+            Self::GetItem {
+                db_path,
+                vault_slug,
+                item_id,
+            } => f
+                .debug_struct("DaemonRequest::GetItem")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("item_id", item_id)
+                .finish(),
+            Self::RevealItem {
+                db_path,
+                vault_slug,
+                item_id,
+                version_num,
+            } => f
+                .debug_struct("DaemonRequest::RevealItem")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("item_id", item_id)
+                .field("version_num", version_num)
+                .finish(),
+            Self::PutItem {
+                db_path,
+                vault_slug,
+                item_id,
+                path,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::PutItem")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("item_id", item_id)
+                .field("path", path)
+                .field("payload_bytes", &"[redacted]")
+                .finish(),
+            Self::DeleteItem {
+                db_path,
+                vault_slug,
+                item_id,
+                expected_row_version,
+                purge,
+            } => f
+                .debug_struct("DaemonRequest::DeleteItem")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("item_id", item_id)
+                .field("expected_row_version", expected_row_version)
+                .field("purge", purge)
+                .finish(),
+            Self::ComputeOtp {
+                db_path,
+                vault_slug,
+                item_id,
+                is_hotp,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::ComputeOtp")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("item_id", item_id)
+                .field("is_hotp", is_hotp)
+                .finish(),
+            Self::ClipboardSet { ttl_secs, .. } => f
+                .debug_struct("DaemonRequest::ClipboardSet")
+                .field("secret", &"[redacted]")
+                .field("ttl_secs", ttl_secs)
+                .finish(),
+            Self::ClipboardClear => f.write_str("DaemonRequest::ClipboardClear"),
+            Self::PolicyList {
+                db_path,
+                vault_slug,
+                include_revoked,
+            } => f
+                .debug_struct("DaemonRequest::PolicyList")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("include_revoked", include_revoked)
+                .finish(),
+            Self::PolicyUpsert {
+                db_path,
+                vault_slug,
+                policy,
+            } => f
+                .debug_struct("DaemonRequest::PolicyUpsert")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("policy_name", &policy.name)
+                .finish(),
+            Self::PolicyRevoke {
+                db_path,
+                vault_slug,
+                policy_id,
+                expected_row_version,
+            } => f
+                .debug_struct("DaemonRequest::PolicyRevoke")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("policy_id", policy_id)
+                .field("expected_row_version", expected_row_version)
+                .finish(),
+            Self::IssueAgentToken {
+                db_path,
+                vault_slug,
+                label,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::IssueAgentToken")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("label", label)
+                .finish(),
+            Self::AgentExec {
+                db_path,
+                vault_slug,
+                bindings,
+                program,
+                timeout_secs,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::AgentExec")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("token", &"[redacted]")
+                .field("bindings_len", &bindings.len())
+                .field("program", program)
+                .field("timeout_secs", timeout_secs)
+                .finish(),
+            Self::AgentReadMeta {
+                db_path,
+                vault_slug,
+                vg_uri,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::AgentReadMeta")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("token", &"[redacted]")
+                .field("vg_uri", vg_uri)
+                .finish(),
+            Self::AgentReveal {
+                db_path,
+                vault_slug,
+                vg_uri,
+                ..
+            } => f
+                .debug_struct("DaemonRequest::AgentReveal")
+                .field("db_path", db_path)
+                .field("vault_slug", vault_slug)
+                .field("token", &"[redacted]")
+                .field("vg_uri", vg_uri)
+                .finish(),
+        }
+    }
+}
+
 /// Non-secret status summary returned by `Ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingStatus {
@@ -651,6 +859,33 @@ pub struct PingStatus {
     pub unlocked_dbs: Vec<PathBuf>,
     /// Whether an active clipboard clear lease is armed.
     pub clipboard_armed: bool,
+}
+
+/// Non-secret hardware/keyring discovery metadata for a single factor in an unlock slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorHintDto {
+    /// Zero-based factor index in the slot's manifest.
+    pub factor_idx: u8,
+    /// Factor kind.
+    pub kind: LocalFactorKind,
+    /// `YubiKey` slot (`1` or `2`) when `kind == YubiKeyChallenge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yubikey_slot: Option<u8>,
+    /// Domain-bound 32-byte `YubiKey` challenge when `kind == YubiKeyChallenge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yubikey_domain_challenge: Option<[u8; 32]>,
+    /// Optional `YubiKey` serial hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yubikey_serial: Option<u32>,
+    /// FIDO2 `hmac-secret` 32-byte salt when `kind == Fido2HmacSecret`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fido2_salt: Option<[u8; 32]>,
+    /// FIDO2 `rp_id` hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fido2_rp_id: Option<String>,
+    /// FIDO2 `credential_id` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fido2_credential_id: Option<Vec<u8>>,
 }
 
 /// Non-secret discovery response for `DiscoverUnlockSlots`.
@@ -664,6 +899,9 @@ pub struct DiscoverSlotDto {
     pub slot_label: String,
     /// Ordered factor kinds required by this slot.
     pub factor_kinds: Vec<LocalFactorKind>,
+    /// Per-factor non-secret hardware/keyring discovery hints.
+    #[serde(default)]
+    pub factors: Vec<FactorHintDto>,
 }
 
 /// Non-secret `VaultAgentPolicy` wire projection for `PolicyList`.
@@ -719,17 +957,31 @@ impl AgentPolicyDto {
     }
 }
 
-/// Output captured from a hardened `AgentExec` child process (`<= 256 KiB` stdout/stderr each).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Output captured from a hardened `AgentExec` child process (combined stdout+stderr bounded
+/// under `MAX_FRAME_PAYLOAD_BYTES - 64`, stored in zeroizing buffers).
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentExecOutput {
     /// Process exit code (`None` if terminated by signal).
     pub exit_code: Option<i32>,
-    /// Captured stdout bytes (bounded `<= 256 KiB`).
-    pub stdout: Vec<u8>,
-    /// Captured stderr bytes (bounded `<= 256 KiB`).
-    pub stderr: Vec<u8>,
-    /// Whether stdout or stderr was truncated at the 256 KiB cap.
+    /// Captured stdout bytes (zeroizing, combined cap `<= MAX_EXEC_COMBINED_OUTPUT_BYTES`).
+    pub stdout: Zeroizing<Vec<u8>>,
+    /// Captured stderr bytes (zeroizing, combined cap `<= MAX_EXEC_COMBINED_OUTPUT_BYTES`).
+    pub stderr: Zeroizing<Vec<u8>>,
+    /// Whether stdout or stderr was truncated at the combined output cap.
     pub truncated: bool,
+}
+
+impl fmt::Debug for AgentExecOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentExecOutput")
+            .field("exit_code", &self.exit_code)
+            .field("stdout_len", &self.stdout.len())
+            .field("stdout", &"[redacted]")
+            .field("stderr_len", &self.stderr.len())
+            .field("stderr", &"[redacted]")
+            .field("truncated", &self.truncated)
+            .finish()
+    }
 }
 
 /// Error payload returned in `Opcode::ResponseErr` frames.
@@ -742,7 +994,6 @@ pub struct ErrorBody {
 }
 
 /// Typed response returned by `DaemonClient` calls and `DaemonServer` handlers.
-#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonResponse {
     /// Empty acknowledgment (`LockDb`, `LockAll`, `Shutdown`, `DeleteItem`, `ClipboardSet`, `ClipboardClear`, `PolicyRevoke`, `PolicyUpsert`).
@@ -797,6 +1048,73 @@ pub enum DaemonResponse {
     AgentSecret(SecretBytes),
 }
 
+impl fmt::Debug for DaemonResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ack => f.write_str("DaemonResponse::Ack"),
+            Self::Ping(st) => f.debug_tuple("DaemonResponse::Ping").field(st).finish(),
+            Self::Slots(s) => f.debug_tuple("DaemonResponse::Slots").field(s).finish(),
+            Self::Unlocked { db_id_hex } => f
+                .debug_struct("DaemonResponse::Unlocked")
+                .field("db_id_hex", db_id_hex)
+                .finish(),
+            Self::Vaults(v) => f
+                .debug_struct("DaemonResponse::Vaults")
+                .field("count", &v.len())
+                .finish(),
+            Self::Items(i) => f
+                .debug_struct("DaemonResponse::Items")
+                .field("count", &i.len())
+                .finish(),
+            Self::ItemDetail(d) => f
+                .debug_struct("DaemonResponse::ItemDetail")
+                .field("item_id", &d.item.id)
+                .finish(),
+            Self::RevealedPayload { item_kind, .. } => f
+                .debug_struct("DaemonResponse::RevealedPayload")
+                .field("item_kind", item_kind)
+                .field("payload_bytes", &"[redacted]")
+                .finish(),
+            Self::PutItemResult(s) => f
+                .debug_struct("DaemonResponse::PutItemResult")
+                .field("item_id", &s.id)
+                .finish(),
+            Self::Otp {
+                remaining_secs,
+                period_secs,
+                ..
+            } => f
+                .debug_struct("DaemonResponse::Otp")
+                .field("code", &"[redacted]")
+                .field("remaining_secs", remaining_secs)
+                .field("period_secs", period_secs)
+                .finish(),
+            Self::Policies(p) => f
+                .debug_struct("DaemonResponse::Policies")
+                .field("count", &p.len())
+                .finish(),
+            Self::IssuedToken {
+                token_id,
+                token_prefix,
+                ..
+            } => f
+                .debug_struct("DaemonResponse::IssuedToken")
+                .field("token_id", token_id)
+                .field("token_prefix", token_prefix)
+                .field("raw_token", &"[redacted]")
+                .finish(),
+            Self::ExecOutput(eo) => f
+                .debug_tuple("DaemonResponse::ExecOutput")
+                .field(eo)
+                .finish(),
+            Self::AgentSecret(_) => f
+                .debug_tuple("DaemonResponse::AgentSecret")
+                .field(&"[redacted]")
+                .finish(),
+        }
+    }
+}
+
 // ============================================================================
 // Request Encoding / Decoding (Zero bare Strings for secrets!)
 // ============================================================================
@@ -831,22 +1149,42 @@ impl DaemonRequest {
         }
     }
 
-    /// Encode request body into a zeroizing buffer (no bare `String` for any secret!).
+    /// Encode request body into a single exact-sized zeroizing buffer (no bare `String` and zero
+    /// heap reallocations after writing secrets).
     ///
     /// # Errors
     /// Returns [`DaemonError::Protocol`] if fields exceed frame bounds or encoding fails.
     #[allow(clippy::too_many_lines)]
     pub fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, DaemonError> {
-        let mut out = Zeroizing::new(Vec::new());
+        let check_u16 = |len: usize| -> Result<usize, DaemonError> {
+            u16::try_from(len)
+                .map(|_| len)
+                .map_err(|_| DaemonError::Protocol("field exceeds u16"))
+        };
+        let check_u32 = |len: usize| -> Result<usize, DaemonError> {
+            u32::try_from(len)
+                .map(|_| len)
+                .map_err(|_| DaemonError::Protocol("field exceeds u32"))
+        };
+        let checked_total = |len: usize| -> Result<usize, DaemonError> {
+            if len > MAX_FRAME_PAYLOAD_BYTES {
+                return Err(DaemonError::Protocol("body exceeds 256 KiB"));
+            }
+            Ok(len)
+        };
+
         match self {
-            Self::Ping | Self::LockAll | Self::Shutdown | Self::ClipboardClear => {}
+            Self::Ping | Self::LockAll | Self::Shutdown | Self::ClipboardClear => {
+                Ok(Zeroizing::new(Vec::new()))
+            }
             Self::DiscoverUnlockSlots {
                 db_path,
                 litestream,
             } => {
                 let json = serde_json::to_vec(&(db_path, litestream))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::UnlockDb {
                 db_path,
@@ -858,12 +1196,42 @@ impl DaemonRequest {
                 let p_str = db_path
                     .to_str()
                     .ok_or(DaemonError::InvalidInput("db_path must be UTF-8"))?;
+                let cnt = u8::try_from(factors.len())
+                    .map_err(|_| DaemonError::InvalidInput("too many factors"))?;
+                let mut total = 2usize
+                    + check_u16(p_str.len())?
+                    + if slot_id.is_some() { 17 } else { 1 }
+                    + if idle_ttl_secs.is_some() { 9 } else { 1 }
+                    + 1
+                    + 1;
+                for f in factors {
+                    let f_len = match f {
+                        WireFactorInput::Password(s) => 1 + 4 + check_u32(s.expose().len())?,
+                        WireFactorInput::KeyFilePath(p) => {
+                            let s = p
+                                .to_str()
+                                .ok_or(DaemonError::InvalidInput("keyfile path must be UTF-8"))?;
+                            1 + 1 + 4 + check_u32(s.len())?
+                        }
+                        WireFactorInput::KeyFileBytes(b) => {
+                            1 + 1 + 4 + check_u32(b.expose().len())?
+                        }
+                        WireFactorInput::Fido2HmacSecret(_)
+                        | WireFactorInput::OsKeyring(_)
+                        | WireFactorInput::Recovery(_) => 1 + 32,
+                        WireFactorInput::YubiKeyResponse(_) => 1 + 20,
+                    };
+                    total = total
+                        .checked_add(f_len)
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?;
+                }
+                let total = checked_total(total)?;
+
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 push_u16_bytes(&mut out, p_str.as_bytes())?;
                 push_opt_id(&mut out, *slot_id);
                 push_opt_u64(&mut out, *idle_ttl_secs);
                 out.push(u8::from(*litestream));
-                let cnt = u8::try_from(factors.len())
-                    .map_err(|_| DaemonError::InvalidInput("too many factors"))?;
                 out.push(cnt);
                 for f in factors {
                     match f {
@@ -873,7 +1241,7 @@ impl DaemonRequest {
                         }
                         WireFactorInput::KeyFilePath(p) => {
                             out.push(LocalFactorKind::KeyFile.to_byte());
-                            out.push(0); // path variant
+                            out.push(0);
                             let s = p
                                 .to_str()
                                 .ok_or(DaemonError::InvalidInput("keyfile path must be UTF-8"))?;
@@ -881,7 +1249,7 @@ impl DaemonRequest {
                         }
                         WireFactorInput::KeyFileBytes(b) => {
                             out.push(LocalFactorKind::KeyFile.to_byte());
-                            out.push(1); // bytes variant
+                            out.push(1);
                             push_u32_bytes(&mut out, b.expose())?;
                         }
                         WireFactorInput::Fido2HmacSecret(k) => {
@@ -902,11 +1270,14 @@ impl DaemonRequest {
                         }
                     }
                 }
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
             Self::LockDb { db_path } | Self::ListVaults { db_path } => {
                 let json = serde_json::to_vec(&db_path)
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::ListItems {
                 db_path,
@@ -917,7 +1288,8 @@ impl DaemonRequest {
             } => {
                 let json = serde_json::to_vec(&(db_path, vault_slug, kind, include_deleted, query))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::GetItem {
                 db_path,
@@ -926,7 +1298,8 @@ impl DaemonRequest {
             } => {
                 let json = serde_json::to_vec(&(db_path, vault_slug, item_id))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::RevealItem {
                 db_path,
@@ -936,7 +1309,8 @@ impl DaemonRequest {
             } => {
                 let json = serde_json::to_vec(&(db_path, vault_slug, item_id, version_num))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::PutItem {
                 db_path,
@@ -972,8 +1346,20 @@ impl DaemonRequest {
                     cert_meta,
                 ))
                 .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let meta_len = check_u32(meta_json.len())?;
+                let payload_len = check_u32(payload_bytes.expose().len())?;
+                let total = checked_total(
+                    4usize
+                        .checked_add(meta_len)
+                        .and_then(|n| n.checked_add(4))
+                        .and_then(|n| n.checked_add(payload_len))
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?,
+                )?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 push_u32_bytes(&mut out, &meta_json)?;
                 push_u32_bytes(&mut out, payload_bytes.expose())?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
             Self::DeleteItem {
                 db_path,
@@ -990,7 +1376,8 @@ impl DaemonRequest {
                     purge,
                 ))
                 .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::ComputeOtp {
                 db_path,
@@ -1001,11 +1388,22 @@ impl DaemonRequest {
             } => {
                 let json = serde_json::to_vec(&(db_path, vault_slug, item_id, is_hotp, unix_secs))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::ClipboardSet { secret, ttl_secs } => {
+                let sec_len = check_u32(secret.as_bytes().len())?;
+                let total = checked_total(
+                    if ttl_secs.is_some() { 9usize } else { 1usize }
+                        .checked_add(4)
+                        .and_then(|n| n.checked_add(sec_len))
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?,
+                )?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 push_opt_u64(&mut out, *ttl_secs);
                 push_u32_bytes(&mut out, secret.as_bytes())?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
             Self::PolicyList {
                 db_path,
@@ -1014,7 +1412,8 @@ impl DaemonRequest {
             } => {
                 let json = serde_json::to_vec(&(db_path, vault_slug, include_revoked))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::PolicyUpsert {
                 db_path,
@@ -1023,7 +1422,8 @@ impl DaemonRequest {
             } => {
                 let json = serde_json::to_vec(&(db_path, vault_slug, policy))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::PolicyRevoke {
                 db_path,
@@ -1034,7 +1434,8 @@ impl DaemonRequest {
                 let json =
                     serde_json::to_vec(&(db_path, vault_slug, policy_id, expected_row_version))
                         .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::IssueAgentToken {
                 db_path,
@@ -1048,7 +1449,8 @@ impl DaemonRequest {
                 let json =
                     serde_json::to_vec(&(db_path, vault_slug, label, policy_ids, exp, max_uses))
                         .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                let _ = checked_total(json.len())?;
+                Ok(Zeroizing::new(json))
             }
             Self::AgentExec {
                 db_path,
@@ -1061,7 +1463,6 @@ impl DaemonRequest {
                 cwd,
                 timeout_secs,
             } => {
-                push_u16_bytes(&mut out, token.as_bytes())?;
                 let meta: Vec<(&str, &str)> = bindings
                     .iter()
                     .map(|b| (b.env_var.as_str(), b.vg_uri.as_str()))
@@ -1077,7 +1478,20 @@ impl DaemonRequest {
                     timeout_secs,
                 ))
                 .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let tok_len = check_u16(token.as_bytes().len())?;
+                let json_len = check_u32(json.len())?;
+                let total = checked_total(
+                    2usize
+                        .checked_add(tok_len)
+                        .and_then(|n| n.checked_add(4))
+                        .and_then(|n| n.checked_add(json_len))
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?,
+                )?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
+                push_u16_bytes(&mut out, token.as_bytes())?;
                 push_u32_bytes(&mut out, &json)?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
             Self::AgentReadMeta {
                 db_path,
@@ -1091,13 +1505,24 @@ impl DaemonRequest {
                 token,
                 vg_uri,
             } => {
-                push_u16_bytes(&mut out, token.as_bytes())?;
                 let json = serde_json::to_vec(&(db_path, vault_slug, vg_uri))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let tok_len = check_u16(token.as_bytes().len())?;
+                let json_len = check_u32(json.len())?;
+                let total = checked_total(
+                    2usize
+                        .checked_add(tok_len)
+                        .and_then(|n| n.checked_add(4))
+                        .and_then(|n| n.checked_add(json_len))
+                        .ok_or(DaemonError::Protocol("frame size overflow"))?,
+                )?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
+                push_u16_bytes(&mut out, token.as_bytes())?;
                 push_u32_bytes(&mut out, &json)?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
         }
-        Ok(out)
     }
 }
 
@@ -1501,109 +1926,187 @@ const RESP_EXEC_OUTPUT: u8 = 0x0D;
 const RESP_AGENT_SECRET: u8 = 0x0E;
 
 impl DaemonResponse {
-    /// Encode response body into a zeroizing buffer.
+    /// Encode response body into a single exact-sized zeroizing buffer (zero reallocations after
+    /// writing secrets/tokens/OTPs/stdout).
     ///
     /// # Errors
-    /// Returns [`DaemonError::Protocol`] on encoding failure.
+    /// Returns [`DaemonError::Protocol`] on encoding failure or frame bound violation.
+    #[allow(clippy::too_many_lines)]
     pub fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, DaemonError> {
-        let mut out = Zeroizing::new(Vec::new());
+        let check_u16 = |len: usize| -> Result<usize, DaemonError> {
+            u16::try_from(len)
+                .map(|_| len)
+                .map_err(|_| DaemonError::Protocol("field exceeds u16"))
+        };
+        let check_u32 = |len: usize| -> Result<usize, DaemonError> {
+            u32::try_from(len)
+                .map(|_| len)
+                .map_err(|_| DaemonError::Protocol("field exceeds u32"))
+        };
+        let encode_tagged_json =
+            |tag: u8, json: Vec<u8>| -> Result<Zeroizing<Vec<u8>>, DaemonError> {
+                let total = 1usize
+                    .checked_add(json.len())
+                    .filter(|&n| n <= MAX_FRAME_PAYLOAD_BYTES)
+                    .ok_or(DaemonError::Protocol("response body exceeds 256 KiB"))?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
+                out.push(tag);
+                out.extend_from_slice(&json);
+                Ok(out)
+            };
+
         match self {
-            Self::Ack => out.push(RESP_ACK),
-            Self::Ping(st) => {
-                out.push(RESP_PING);
-                let json =
-                    serde_json::to_vec(st).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
-            Self::Slots(s) => {
-                out.push(RESP_SLOTS);
-                let json =
-                    serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
-            Self::Unlocked { db_id_hex } => {
-                out.push(RESP_UNLOCKED);
-                let json = serde_json::to_vec(db_id_hex)
-                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
-            Self::Vaults(v) => {
-                out.push(RESP_VAULTS);
-                let json =
-                    serde_json::to_vec(v).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
-            Self::Items(items) => {
-                out.push(RESP_ITEMS);
-                let json = serde_json::to_vec(items)
-                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
-            Self::ItemDetail(d) => {
-                out.push(RESP_ITEM_DETAIL);
-                let json =
-                    serde_json::to_vec(d).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
+            Self::Ack => Ok(Zeroizing::new(vec![RESP_ACK])),
+            Self::Ping(st) => encode_tagged_json(
+                RESP_PING,
+                serde_json::to_vec(st).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
+            Self::Slots(s) => encode_tagged_json(
+                RESP_SLOTS,
+                serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
+            Self::Unlocked { db_id_hex } => encode_tagged_json(
+                RESP_UNLOCKED,
+                serde_json::to_vec(db_id_hex)
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
+            Self::Vaults(v) => encode_tagged_json(
+                RESP_VAULTS,
+                serde_json::to_vec(v).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
+            Self::Items(items) => encode_tagged_json(
+                RESP_ITEMS,
+                serde_json::to_vec(items).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
+            Self::ItemDetail(d) => encode_tagged_json(
+                RESP_ITEM_DETAIL,
+                serde_json::to_vec(d).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
             Self::RevealedPayload {
                 item_kind,
                 payload_bytes,
             } => {
+                let payload_len = check_u32(payload_bytes.expose().len())?;
+                let total = 2usize
+                    .checked_add(4)
+                    .and_then(|n| n.checked_add(payload_len))
+                    .filter(|&n| n <= MAX_FRAME_PAYLOAD_BYTES)
+                    .ok_or(DaemonError::Protocol("response body exceeds 256 KiB"))?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_REVEALED_PAYLOAD);
                 out.push(item_kind.profile_tag());
                 push_u32_bytes(&mut out, payload_bytes.expose())?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
-            Self::PutItemResult(s) => {
-                out.push(RESP_PUT_ITEM);
-                let json =
-                    serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
+            Self::PutItemResult(s) => encode_tagged_json(
+                RESP_PUT_ITEM,
+                serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
             Self::Otp {
                 code,
                 remaining_secs,
                 period_secs,
             } => {
+                let total = 1usize
+                    + 2
+                    + check_u16(code.as_bytes().len())?
+                    + if remaining_secs.is_some() { 9 } else { 1 }
+                    + if period_secs.is_some() { 9 } else { 1 };
+                if total > MAX_FRAME_PAYLOAD_BYTES {
+                    return Err(DaemonError::Protocol("response body exceeds 256 KiB"));
+                }
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_OTP);
                 push_u16_bytes(&mut out, code.as_bytes())?;
                 push_opt_u64(&mut out, remaining_secs.map(u64::from));
                 push_opt_u64(&mut out, period_secs.map(u64::from));
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
-            Self::Policies(p) => {
-                out.push(RESP_POLICIES);
-                let json =
-                    serde_json::to_vec(p).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
-            }
+            Self::Policies(p) => encode_tagged_json(
+                RESP_POLICIES,
+                serde_json::to_vec(p).map_err(|_| DaemonError::Protocol("encode failed"))?,
+            ),
             Self::IssuedToken {
                 token_id,
                 token_prefix,
                 raw_token,
             } => {
+                let total = 1usize
+                    + 16
+                    + 2
+                    + check_u16(token_prefix.len())?
+                    + 2
+                    + check_u16(raw_token.as_bytes().len())?;
+                if total > MAX_FRAME_PAYLOAD_BYTES {
+                    return Err(DaemonError::Protocol("response body exceeds 256 KiB"));
+                }
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_ISSUED_TOKEN);
                 out.extend_from_slice(token_id.as_bytes());
                 push_u16_bytes(&mut out, token_prefix.as_bytes())?;
                 push_u16_bytes(&mut out, raw_token.as_bytes())?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
             Self::ExecOutput(eo) => {
+                let combined = eo
+                    .stdout
+                    .len()
+                    .checked_add(eo.stderr.len())
+                    .ok_or(DaemonError::Protocol("exec output overflow"))?;
+                if combined > MAX_EXEC_COMBINED_OUTPUT_BYTES {
+                    return Err(DaemonError::Protocol("exec output exceeds frame bound"));
+                }
+                let total = 1usize
+                    + 1
+                    + 4
+                    + 1
+                    + 4
+                    + check_u32(eo.stdout.len())?
+                    + 4
+                    + check_u32(eo.stderr.len())?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_EXEC_OUTPUT);
-                let json =
-                    serde_json::to_vec(eo).map_err(|_| DaemonError::Protocol("encode failed"))?;
-                out.extend_from_slice(&json);
+                if let Some(code) = eo.exit_code {
+                    out.push(1);
+                    out.extend_from_slice(&code.to_le_bytes());
+                } else {
+                    out.push(0);
+                    out.extend_from_slice(&0i32.to_le_bytes());
+                }
+                out.push(u8::from(eo.truncated));
+                push_u32_bytes(&mut out, &eo.stdout)?;
+                push_u32_bytes(&mut out, &eo.stderr)?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
             Self::AgentSecret(sec) => {
+                let sec_len = check_u32(sec.expose().len())?;
+                let total = 1usize
+                    .checked_add(4)
+                    .and_then(|n| n.checked_add(sec_len))
+                    .filter(|&n| n <= MAX_FRAME_PAYLOAD_BYTES)
+                    .ok_or(DaemonError::Protocol("response body exceeds 256 KiB"))?;
+                let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_AGENT_SECRET);
                 push_u32_bytes(&mut out, sec.expose())?;
+                debug_assert_eq!(out.len(), total);
+                Ok(out)
             }
         }
-        Ok(out)
     }
 
     /// Decode a `ResponseOk` body.
     ///
     /// # Errors
     /// Returns [`DaemonError::Protocol`] if malformed.
+    #[allow(clippy::too_many_lines)]
     pub fn decode_body(body: &[u8]) -> Result<Self, DaemonError> {
+        if body.len() > MAX_FRAME_PAYLOAD_BYTES {
+            return Err(DaemonError::Protocol("response body exceeds 256 KiB"));
+        }
         let (&tag, rest) = body
             .split_first()
             .ok_or(DaemonError::Protocol("empty response body"))?;
@@ -1681,10 +2184,33 @@ impl DaemonResponse {
                     raw_token,
                 })
             }
-            RESP_EXEC_OUTPUT => Ok(Self::ExecOutput(
-                serde_json::from_slice(rest)
-                    .map_err(|_| DaemonError::Protocol("bad ExecOutput"))?,
-            )),
+            RESP_EXEC_OUTPUT => {
+                let mut r = BinReader::new(rest);
+                let has_exit = match r.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DaemonError::Protocol("invalid exit_code flag")),
+                };
+                let code_raw = r.read_i32()?;
+                let exit_code = has_exit.then_some(code_raw);
+                let truncated = match r.read_u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(DaemonError::Protocol("invalid truncated flag")),
+                };
+                let stdout = r.read_u32_zeroizing_bytes(MAX_EXEC_COMBINED_OUTPUT_BYTES)?;
+                let stderr = r.read_u32_zeroizing_bytes(MAX_EXEC_COMBINED_OUTPUT_BYTES)?;
+                r.finish()?;
+                if stdout.len().saturating_add(stderr.len()) > MAX_EXEC_COMBINED_OUTPUT_BYTES {
+                    return Err(DaemonError::Protocol("exec output exceeds combined bound"));
+                }
+                Ok(Self::ExecOutput(AgentExecOutput {
+                    exit_code,
+                    stdout,
+                    stderr,
+                    truncated,
+                }))
+            }
             RESP_AGENT_SECRET => {
                 let mut r = BinReader::new(rest);
                 let sec = r.read_u32_secret_bytes(MAX_FRAME_PAYLOAD_BYTES)?;
@@ -1825,6 +2351,14 @@ impl<'a> BinReader<'a> {
         Ok(u32::from_le_bytes(b))
     }
 
+    fn read_i32(&mut self) -> Result<i32, DaemonError> {
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| DaemonError::Protocol("truncated i32"))?;
+        Ok(i32::from_le_bytes(b))
+    }
+
     fn read_u64(&mut self) -> Result<u64, DaemonError> {
         let b: [u8; 8] = self
             .take(8)?
@@ -1891,6 +2425,13 @@ impl<'a> BinReader<'a> {
     fn read_u32_secret_bytes(&mut self, max: usize) -> Result<SecretBytes, DaemonError> {
         let slice = self.read_u32_slice(max)?;
         Ok(SecretBytes::from_slice(slice))
+    }
+
+    fn read_u32_zeroizing_bytes(&mut self, max: usize) -> Result<Zeroizing<Vec<u8>>, DaemonError> {
+        let slice = self.read_u32_slice(max)?;
+        let mut out = Zeroizing::new(Vec::with_capacity(slice.len()));
+        out.extend_from_slice(slice);
+        Ok(out)
     }
 
     fn read_u32_secret_text(&mut self, max: usize) -> Result<SecretText, DaemonError> {

@@ -333,18 +333,14 @@ impl TimedClipboard {
     /// # Errors
     /// Returns [`ClientError`] if writing to the clipboard backend fails.
     pub async fn set_secret(&self, secret: &SecretText, ttl: Duration) -> Result<u64, ClientError> {
-        let expected_mac = {
-            let mut inner = self.state.lock().await;
-            if let Some(mut prev) = inner.active.take()
-                && let Some(task) = prev.timer_task.take()
-            {
-                task.abort();
-            }
-            inner.backend.set_secret_text(secret).await?;
-            Self::keyed_hash(&inner.mac_key, secret.as_bytes())
-        };
-
         let mut inner = self.state.lock().await;
+        if let Some(mut prev) = inner.active.take()
+            && let Some(task) = prev.timer_task.take()
+        {
+            task.abort();
+        }
+        inner.backend.set_secret_text(secret).await?;
+        let expected_mac = Self::keyed_hash(&inner.mac_key, secret.as_bytes());
         let lease_id = inner.next_lease_id;
         inner.next_lease_id = inner.next_lease_id.saturating_add(1);
 
@@ -371,6 +367,36 @@ impl TimedClipboard {
         clear_if_lease_matches(&self.state, None).await
     }
 
+    /// Synchronously clear the clipboard if an active lease is armed (intended for `Drop` paths).
+    pub fn clear_now_blocking(&self) {
+        let needs_clear = match self.state.try_lock() {
+            Ok(mut inner) => {
+                if let Some(ref mut active) = inner.active {
+                    if let Some(task) = active.timer_task.take() {
+                        task.abort();
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(_) => true,
+        };
+        if !needs_clear {
+            return;
+        }
+        let cb = self.clone();
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(2), cb.clear_now()));
+            }
+        })
+        .join();
+    }
+
     /// Returns `true` if a clipboard auto-clear lease is currently armed.
     pub async fn has_active_lease(&self) -> bool {
         let inner = self.state.lock().await;
@@ -382,33 +408,26 @@ async fn clear_if_lease_matches(
     state: &Arc<AsyncMutex<TimedClipboardInner>>,
     expected_lease_id: Option<u64>,
 ) -> Result<(), ClientError> {
-    let (backend, mac_key, expected_mac) = {
-        let mut inner = state.lock().await;
-        let Some(ref active) = inner.active else {
-            return Ok(());
-        };
-        if let Some(req_id) = expected_lease_id
-            && active.lease_id != req_id
-        {
-            return Ok(());
-        }
-        let mut lease = inner.active.take().unwrap();
-        if let Some(task) = lease.timer_task.take()
-            && expected_lease_id.is_none()
-        {
-            task.abort();
-        }
-        (
-            Arc::clone(&inner.backend),
-            KeyBytes::new(*inner.mac_key.expose()),
-            lease.expected_mac,
-        )
+    let mut inner = state.lock().await;
+    let Some(ref active) = inner.active else {
+        return Ok(());
     };
+    if let Some(req_id) = expected_lease_id
+        && active.lease_id != req_id
+    {
+        return Ok(());
+    }
+    let mut lease = inner.active.take().unwrap();
+    if let Some(task) = lease.timer_task.take()
+        && expected_lease_id.is_none()
+    {
+        task.abort();
+    }
 
-    if let Some(current) = backend.get_text().await? {
-        let actual_mac = TimedClipboard::keyed_hash(&mac_key, current.as_bytes());
-        if bool::from(actual_mac.as_slice().ct_eq(expected_mac.as_slice())) {
-            backend.clear().await?;
+    if let Some(current) = inner.backend.get_text().await? {
+        let actual_mac = TimedClipboard::keyed_hash(&inner.mac_key, current.as_bytes());
+        if bool::from(actual_mac.as_slice().ct_eq(lease.expected_mac.as_slice())) {
+            inner.backend.clear().await?;
         }
     }
     Ok(())

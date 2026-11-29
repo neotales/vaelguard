@@ -25,7 +25,7 @@ use vaelsguard_core::{
 use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
 use zeroize::Zeroizing;
 
-use crate::config::{current_uid, ensure_secure_dir_0700, validate_config_path};
+use crate::config::{current_uid, validate_config_path};
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
 use crate::merge::{MergeReport, MergeStrategy, merge_vga1_archive};
@@ -54,6 +54,7 @@ const REC_LINK: u8 = 0x06;
 const REC_END_OF_ARCHIVE: u8 = 0xFF;
 
 /// Export encryption target for [`export_vault_age`] / [`encrypt_age_bytes`].
+#[derive(Clone)]
 pub enum AgeExportTarget {
     /// One or more native `age1...` X25519 recipients.
     X25519Recipients(Vec<String>),
@@ -80,6 +81,7 @@ impl fmt::Debug for AgeExportTarget {
 }
 
 /// Decryption identity for [`import_vault_age`] / [`decrypt_age_bytes`].
+#[derive(Clone)]
 pub enum AgeImportIdentity {
     /// Native `AGE-SECRET-KEY-1...` X25519 secret key.
     X25519Identity(SecretText),
@@ -398,16 +400,22 @@ pub async fn build_vga1_archive_from_vault(
     let exported_at = floor_micros(Timestamp::now_utc())?;
 
     let icons_raw = client.store().list_icons(tenant_id, vault_id).await?;
-    let icons = icons_raw
-        .into_iter()
-        .map(|ic| Vga1IconRecord {
+    let mut running_bytes: usize = 15 + 5 + 128; // header + EndOfArchive + vault header headroom
+    let mut icons = Vec::with_capacity(icons_raw.len());
+    for ic in icons_raw {
+        let icon_bytes_len = ic.bytes.as_ref().map_or(0, Vec::len);
+        running_bytes = running_bytes
+            .checked_add(32 + ic.id.len() + icon_bytes_len)
+            .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        icons.push(Vga1IconRecord {
             id: ic.id,
             kind: ic.kind,
             slug: ic.slug,
             bytes: ic.bytes,
             created_at: ic.created_at,
-        })
-        .collect();
+        });
+    }
 
     let folders_raw = client
         .store()
@@ -428,6 +436,10 @@ pub async fn build_vga1_archive_from_vault(
         let Payload::FolderLabel(label) = PayloadCodec::decode(pt.expose())? else {
             return Err(ClientError::Store(StoreError::Corrupt));
         };
+        running_bytes = running_bytes
+            .checked_add(48 + label.name.len() + label.icon.len() + label.notes.len())
+            .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
         folders.push(Vga1FolderRecord {
             id: f.id,
             parent_id: f.parent_id,
@@ -585,6 +597,10 @@ pub async fn build_vga1_archive_from_vault(
 
         let att_metas = client.list_attachment_meta(vault_id, item.id).await?;
         for am in att_metas {
+            running_bytes = running_bytes
+                .checked_add(128 + usize::try_from(am.byte_len).unwrap_or(usize::MAX))
+                .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+                .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
             let (summary, data) = client.get_attachment(vault_id, am.id).await?;
             attachments.push(Vga1AttachmentRecord {
                 id: summary.id,
@@ -596,6 +612,16 @@ pub async fn build_vga1_archive_from_vault(
                 created_at: summary.created_at,
             });
         }
+
+        let item_est = 128
+            + item.path.as_str().len()
+            + meta_body.title.len()
+            + meta_body.summary.len()
+            + payload_bytes.len();
+        running_bytes = running_bytes
+            .checked_add(item_est)
+            .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
 
         items.push(Vga1ItemRecord {
             id: item.id,
@@ -618,6 +644,11 @@ pub async fn build_vga1_archive_from_vault(
     }
 
     let links_raw = client.store().list_vault_links(tenant_id, vault_id).await?;
+    running_bytes = running_bytes
+        .checked_add(links_raw.len().saturating_mul(40))
+        .filter(|&b| b <= MAX_ARCHIVE_BYTES)
+        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+    let _ = running_bytes;
     let links = links_raw
         .into_iter()
         .map(|l| Vga1LinkRecord {
@@ -645,196 +676,369 @@ pub async fn build_vga1_archive_from_vault(
     })
 }
 
-/// Encode a [`Vga1Archive`] into a bounded zeroizing `VGA1` binary stream (`<= 64 MiB`).
+/// Encode a [`Vga1Archive`] into a single exact-sized zeroizing `VGA1` binary buffer (`<= 64 MiB`,
+/// zero heap reallocations after writing secrets).
 ///
 /// # Errors
 /// Returns [`ClientError`] on oversized archive or invalid fields.
 #[allow(clippy::too_many_lines)]
-pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<SecretBytes, ClientError> {
+pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<Zeroizing<Vec<u8>>, ClientError> {
     if archive.items.len() > MAX_ARCHIVE_ITEMS {
         return Err(ClientError::InvalidInput("archive item limit exceeded"));
     }
 
-    let mut out = Zeroizing::new(Vec::with_capacity(4096));
-    out.extend_from_slice(&VGA1_MAGIC);
-    out.push(VGA1_VERSION);
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&timestamp_to_unix_micros(archive.exported_at)?.to_le_bytes());
+    let exported_at_micros = timestamp_to_unix_micros(archive.exported_at)?;
 
-    // 0x01 VaultHeader
-    {
-        let mut rec = Zeroizing::new(Vec::new());
-        push_u16_str(&mut rec, archive.vault.slug.as_str())?;
-        push_u16_str(&mut rec, &archive.vault.name)?;
-        rec.push(vault_kind_to_u8(archive.vault.kind));
-        match &archive.vault.description {
-            Some(desc) => {
-                rec.push(1);
-                push_u16_str(&mut rec, desc)?;
-            }
-            None => rec.push(0),
+    let check_u16 = |len: usize| -> Result<usize, ClientError> {
+        u16::try_from(len)
+            .map(|_| len)
+            .map_err(|_| ClientError::InvalidInput("field exceeds u16"))
+    };
+    let check_u32 = |len: usize| -> Result<usize, ClientError> {
+        u32::try_from(len)
+            .map(|_| len)
+            .map_err(|_| ClientError::InvalidInput("field exceeds u32"))
+    };
+    let check_rec = |len: usize| -> Result<usize, ClientError> {
+        if len > MAX_ARCHIVE_RECORD_BYTES {
+            return Err(ClientError::InvalidInput("archive record exceeds bound"));
         }
-        push_record(&mut out, REC_VAULT_HEADER, &rec)?;
-    }
+        let _ = u32::try_from(len)
+            .map_err(|_| ClientError::InvalidInput("archive record too large"))?;
+        Ok(len)
+    };
+    let opt_u16_str_len = |s: Option<&str>| -> Result<usize, ClientError> {
+        match s {
+            Some(v) => Ok(1 + 2 + check_u16(v.len())?),
+            None => Ok(1),
+        }
+    };
 
-    // 0x02 IconRecord
+    let mut total_len: usize = 15; // magic(4) + version(1) + flags(2) + exported_at(8)
+
+    // 0x01 VaultHeader size
+    let vault_rec_len = check_rec(
+        2 + check_u16(archive.vault.slug.as_str().len())?
+            + 2
+            + check_u16(archive.vault.name.len())?
+            + 1
+            + opt_u16_str_len(archive.vault.description.as_deref())?,
+    )?;
+    total_len = total_len
+        .checked_add(5 + vault_rec_len)
+        .filter(|&n| n <= MAX_ARCHIVE_BYTES)
+        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+
+    // 0x02 IconRecord sizes
+    let mut icon_rec_lens = Vec::with_capacity(archive.icons.len());
     for ic in &archive.icons {
-        let mut rec = Zeroizing::new(Vec::new());
-        push_u16_str(&mut rec, &ic.id)?;
-        rec.push(match ic.kind {
-            VaultIconKind::BuiltIn => 0,
-            VaultIconKind::CustomPng => 1,
-        });
-        match &ic.slug {
-            Some(s) => {
-                rec.push(1);
-                push_u16_str(&mut rec, s.as_str())?;
-            }
-            None => rec.push(0),
-        }
-        let bytes = ic.bytes.as_deref().unwrap_or(&[]);
-        push_u32_bytes(&mut rec, bytes)?;
-        rec.extend_from_slice(&timestamp_to_unix_micros(ic.created_at)?.to_le_bytes());
-        push_record(&mut out, REC_ICON, &rec)?;
+        let bytes_len = ic.bytes.as_deref().unwrap_or(&[]).len();
+        let rec_len = check_rec(
+            2 + check_u16(ic.id.len())?
+                + 1
+                + opt_u16_str_len(ic.slug.as_ref().map(VaultSlug::as_str))?
+                + 4
+                + check_u32(bytes_len)?
+                + 8,
+        )?;
+        let _ = timestamp_to_unix_micros(ic.created_at)?;
+        total_len = total_len
+            .checked_add(5 + rec_len)
+            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        icon_rec_lens.push(rec_len);
     }
 
-    // 0x03 FolderRecord
+    // 0x03 FolderRecord sizes (pre-encode folder labels into SecretBytes)
+    let mut encoded_folder_labels = Vec::with_capacity(archive.folders.len());
+    let mut folder_rec_lens = Vec::with_capacity(archive.folders.len());
     for f in &archive.folders {
-        let mut rec = Zeroizing::new(Vec::new());
-        rec.extend_from_slice(f.id.as_bytes());
-        push_opt_id(&mut rec, f.parent_id);
-        push_opt_u16_str(&mut rec, f.icon_id.as_deref())?;
         let label_bytes = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
             name: f.name.clone(),
             icon: f.icon.clone(),
             notes: f.notes.clone(),
         }))?;
-        push_u32_bytes(&mut rec, label_bytes.expose())?;
-        push_record(&mut out, REC_FOLDER, &rec)?;
+        let rec_len = check_rec(
+            16 + if f.parent_id.is_some() { 17 } else { 1 }
+                + opt_u16_str_len(f.icon_id.as_deref())?
+                + 4
+                + check_u32(label_bytes.expose().len())?,
+        )?;
+        total_len = total_len
+            .checked_add(5 + rec_len)
+            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        encoded_folder_labels.push(label_bytes);
+        folder_rec_lens.push(rec_len);
+    }
+
+    // 0x04 ItemRecord sizes
+    let mut item_rec_lens = Vec::with_capacity(archive.items.len());
+    for it in &archive.items {
+        let _ = u16::try_from(it.meta_tags.len())
+            .map_err(|_| ClientError::InvalidInput("too many meta tags"))?;
+        let _ = u16::try_from(it.tags.len())
+            .map_err(|_| ClientError::InvalidInput("too many item tags"))?;
+        let _ = timestamp_to_unix_micros(it.created_at)?;
+        let _ = timestamp_to_unix_micros(it.updated_at)?;
+        if let Some(exp) = it.expires_at {
+            let _ = timestamp_to_unix_micros(exp)?;
+        }
+
+        let mut rec_len = 16
+            + if it.folder_id.is_some() { 17 } else { 1 }
+            + 1
+            + 2
+            + check_u16(it.path.as_str().len())?
+            + opt_u16_str_len(it.icon_id.as_deref())?
+            + 2
+            + check_u16(it.title.as_bytes().len())?
+            + 2
+            + check_u16(it.summary.as_bytes().len())?
+            + 2;
+        for mt in &it.meta_tags {
+            rec_len += 2 + check_u16(mt.as_bytes().len())?;
+        }
+        rec_len += 8 + 8 + 1 + if it.expires_at.is_some() { 9 } else { 1 } + 2;
+        for t in &it.tags {
+            rec_len += 2 + check_u16(t.tag_key.len())? + opt_u16_str_len(t.tag_value.as_deref())?;
+        }
+        rec_len += match &it.key_meta {
+            Some(km) => {
+                if let Some(ts) = km.revoked_at {
+                    let _ = timestamp_to_unix_micros(ts)?;
+                }
+                1 + 1
+                    + 1
+                    + 2
+                    + check_u16(km.algorithm.len())?
+                    + 2
+                    + check_u16(km.fingerprint.len())?
+                    + match &km.public_blob {
+                        Some(b) => 1 + 4 + check_u32(b.len())?,
+                        None => 1,
+                    }
+                    + opt_u16_str_len(km.comment.as_deref())?
+                    + if km.revoked_at.is_some() { 9 } else { 1 }
+            }
+            None => 1,
+        };
+        rec_len += match &it.cert_meta {
+            Some(cm) => {
+                let _ = timestamp_to_unix_micros(cm.not_before)?;
+                let _ = timestamp_to_unix_micros(cm.not_after)?;
+                1 + 1
+                    + 2
+                    + check_u16(cm.fingerprint.len())?
+                    + 2
+                    + check_u16(cm.subject.len())?
+                    + 2
+                    + check_u16(cm.issuer.len())?
+                    + 2
+                    + check_u16(cm.serial.len())?
+                    + 8
+                    + 8
+            }
+            None => 1,
+        };
+        rec_len += 4 + check_u32(it.payload_bytes.expose().len())?;
+        let rec_len = check_rec(rec_len)?;
+        total_len = total_len
+            .checked_add(5 + rec_len)
+            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        item_rec_lens.push(rec_len);
+    }
+
+    // 0x05 AttachmentRecord sizes
+    let mut att_rec_lens = Vec::with_capacity(archive.attachments.len());
+    for att in &archive.attachments {
+        let _ = u8::try_from(att.content_type.len())
+            .map_err(|_| ClientError::InvalidInput("content_type too long"))?;
+        let _ = timestamp_to_unix_micros(att.created_at)?;
+        let rec_len = check_rec(
+            16 + 16
+                + 2
+                + check_u16(att.filename.as_bytes().len())?
+                + 1
+                + att.content_type.len()
+                + 32
+                + 4
+                + check_u32(att.data.expose().len())?
+                + 8,
+        )?;
+        total_len = total_len
+            .checked_add(5 + rec_len)
+            .filter(|&n| n <= MAX_ARCHIVE_BYTES)
+            .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+        att_rec_lens.push(rec_len);
+    }
+
+    // 0x06 LinkRecord sizes (35B each) + 0xFF EndOfArchive (5B)
+    let links_bytes = archive
+        .links
+        .len()
+        .checked_mul(5 + 35)
+        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+    total_len = total_len
+        .checked_add(links_bytes)
+        .and_then(|n| n.checked_add(5))
+        .filter(|&n| n <= MAX_ARCHIVE_BYTES)
+        .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
+
+    // Single exact-sized Zeroizing<Vec<u8>> allocation — zero reallocations!
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+    out.extend_from_slice(&VGA1_MAGIC);
+    out.push(VGA1_VERSION);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&exported_at_micros.to_le_bytes());
+
+    // 0x01 VaultHeader
+    push_record_header(&mut out, REC_VAULT_HEADER, vault_rec_len)?;
+    push_u16_str(&mut out, archive.vault.slug.as_str())?;
+    push_u16_str(&mut out, &archive.vault.name)?;
+    out.push(vault_kind_to_u8(archive.vault.kind));
+    push_opt_u16_str(&mut out, archive.vault.description.as_deref())?;
+
+    // 0x02 IconRecord
+    for (ic, rec_len) in archive.icons.iter().zip(icon_rec_lens) {
+        push_record_header(&mut out, REC_ICON, rec_len)?;
+        push_u16_str(&mut out, &ic.id)?;
+        out.push(match ic.kind {
+            VaultIconKind::BuiltIn => 0,
+            VaultIconKind::CustomPng => 1,
+        });
+        push_opt_u16_str(&mut out, ic.slug.as_ref().map(VaultSlug::as_str))?;
+        let bytes = ic.bytes.as_deref().unwrap_or(&[]);
+        push_u32_bytes(&mut out, bytes)?;
+        out.extend_from_slice(&timestamp_to_unix_micros(ic.created_at)?.to_le_bytes());
+    }
+
+    // 0x03 FolderRecord
+    for ((f, label_bytes), rec_len) in archive
+        .folders
+        .iter()
+        .zip(encoded_folder_labels.iter())
+        .zip(folder_rec_lens)
+    {
+        push_record_header(&mut out, REC_FOLDER, rec_len)?;
+        out.extend_from_slice(f.id.as_bytes());
+        push_opt_id(&mut out, f.parent_id);
+        push_opt_u16_str(&mut out, f.icon_id.as_deref())?;
+        push_u32_bytes(&mut out, label_bytes.expose())?;
     }
 
     // 0x04 ItemRecord
-    for it in &archive.items {
-        let mut rec = Zeroizing::new(Vec::new());
-        rec.extend_from_slice(it.id.as_bytes());
-        push_opt_id(&mut rec, it.folder_id);
-        rec.push(it.item_kind.profile_tag());
-        push_u16_str(&mut rec, it.path.as_str())?;
-        push_opt_u16_str(&mut rec, it.icon_id.as_deref())?;
-        push_u16_bytes(&mut rec, it.title.as_bytes())?;
-        push_u16_bytes(&mut rec, it.summary.as_bytes())?;
+    for (it, rec_len) in archive.items.iter().zip(item_rec_lens) {
+        push_record_header(&mut out, REC_ITEM, rec_len)?;
+        out.extend_from_slice(it.id.as_bytes());
+        push_opt_id(&mut out, it.folder_id);
+        out.push(it.item_kind.profile_tag());
+        push_u16_str(&mut out, it.path.as_str())?;
+        push_opt_u16_str(&mut out, it.icon_id.as_deref())?;
+        push_u16_bytes(&mut out, it.title.as_bytes())?;
+        push_u16_bytes(&mut out, it.summary.as_bytes())?;
         let meta_tag_cnt = u16::try_from(it.meta_tags.len())
             .map_err(|_| ClientError::InvalidInput("too many meta tags"))?;
-        rec.extend_from_slice(&meta_tag_cnt.to_le_bytes());
+        out.extend_from_slice(&meta_tag_cnt.to_le_bytes());
         for mt in &it.meta_tags {
-            push_u16_bytes(&mut rec, mt.as_bytes())?;
+            push_u16_bytes(&mut out, mt.as_bytes())?;
         }
-        rec.extend_from_slice(&timestamp_to_unix_micros(it.created_at)?.to_le_bytes());
-        rec.extend_from_slice(&timestamp_to_unix_micros(it.updated_at)?.to_le_bytes());
-        rec.push(u8::from(it.disabled));
+        out.extend_from_slice(&timestamp_to_unix_micros(it.created_at)?.to_le_bytes());
+        out.extend_from_slice(&timestamp_to_unix_micros(it.updated_at)?.to_le_bytes());
+        out.push(u8::from(it.disabled));
         match it.expires_at {
             Some(exp) => {
-                rec.push(1);
-                rec.extend_from_slice(&timestamp_to_unix_micros(exp)?.to_le_bytes());
+                out.push(1);
+                out.extend_from_slice(&timestamp_to_unix_micros(exp)?.to_le_bytes());
             }
-            None => rec.push(0),
+            None => out.push(0),
         }
         let tag_cnt = u16::try_from(it.tags.len())
             .map_err(|_| ClientError::InvalidInput("too many item tags"))?;
-        rec.extend_from_slice(&tag_cnt.to_le_bytes());
+        out.extend_from_slice(&tag_cnt.to_le_bytes());
         for t in &it.tags {
-            push_u16_str(&mut rec, &t.tag_key)?;
-            match &t.tag_value {
-                Some(v) => {
-                    rec.push(1);
-                    push_u16_str(&mut rec, v)?;
-                }
-                None => rec.push(0),
-            }
+            push_u16_str(&mut out, &t.tag_key)?;
+            push_opt_u16_str(&mut out, t.tag_value.as_deref())?;
         }
         match &it.key_meta {
             Some(km) => {
-                rec.push(1);
-                rec.push(km.key_usage.to_byte());
-                rec.push(match km.visibility {
+                out.push(1);
+                out.push(km.key_usage.to_byte());
+                out.push(match km.visibility {
                     KeyVisibility::Public => 0,
                     KeyVisibility::Private => 1,
                 });
-                push_u16_str(&mut rec, &km.algorithm)?;
-                push_u16_str(&mut rec, &km.fingerprint)?;
+                push_u16_str(&mut out, &km.algorithm)?;
+                push_u16_str(&mut out, &km.fingerprint)?;
                 match &km.public_blob {
                     Some(b) => {
-                        rec.push(1);
-                        push_u32_bytes(&mut rec, b)?;
+                        out.push(1);
+                        push_u32_bytes(&mut out, b)?;
                     }
-                    None => rec.push(0),
+                    None => out.push(0),
                 }
-                push_opt_u16_str(&mut rec, km.comment.as_deref())?;
+                push_opt_u16_str(&mut out, km.comment.as_deref())?;
                 match km.revoked_at {
                     Some(ts) => {
-                        rec.push(1);
-                        rec.extend_from_slice(&timestamp_to_unix_micros(ts)?.to_le_bytes());
+                        out.push(1);
+                        out.extend_from_slice(&timestamp_to_unix_micros(ts)?.to_le_bytes());
                     }
-                    None => rec.push(0),
+                    None => out.push(0),
                 }
             }
-            None => rec.push(0),
+            None => out.push(0),
         }
         match &it.cert_meta {
             Some(cm) => {
-                rec.push(1);
-                rec.push(cm.encoding.to_byte());
-                push_u16_str(&mut rec, &cm.fingerprint)?;
-                push_u16_str(&mut rec, &cm.subject)?;
-                push_u16_str(&mut rec, &cm.issuer)?;
-                push_u16_str(&mut rec, &cm.serial)?;
-                rec.extend_from_slice(&timestamp_to_unix_micros(cm.not_before)?.to_le_bytes());
-                rec.extend_from_slice(&timestamp_to_unix_micros(cm.not_after)?.to_le_bytes());
+                out.push(1);
+                out.push(cm.encoding.to_byte());
+                push_u16_str(&mut out, &cm.fingerprint)?;
+                push_u16_str(&mut out, &cm.subject)?;
+                push_u16_str(&mut out, &cm.issuer)?;
+                push_u16_str(&mut out, &cm.serial)?;
+                out.extend_from_slice(&timestamp_to_unix_micros(cm.not_before)?.to_le_bytes());
+                out.extend_from_slice(&timestamp_to_unix_micros(cm.not_after)?.to_le_bytes());
             }
-            None => rec.push(0),
+            None => out.push(0),
         }
-        push_u32_bytes(&mut rec, it.payload_bytes.expose())?;
-        push_record(&mut out, REC_ITEM, &rec)?;
+        push_u32_bytes(&mut out, it.payload_bytes.expose())?;
     }
 
     // 0x05 AttachmentRecord
-    for att in &archive.attachments {
-        let mut rec = Zeroizing::new(Vec::new());
-        rec.extend_from_slice(att.id.as_bytes());
-        rec.extend_from_slice(att.item_id.as_bytes());
-        push_u16_bytes(&mut rec, att.filename.as_bytes())?;
+    for (att, rec_len) in archive.attachments.iter().zip(att_rec_lens) {
+        push_record_header(&mut out, REC_ATTACHMENT, rec_len)?;
+        out.extend_from_slice(att.id.as_bytes());
+        out.extend_from_slice(att.item_id.as_bytes());
+        push_u16_bytes(&mut out, att.filename.as_bytes())?;
         let ct_len = u8::try_from(att.content_type.len())
             .map_err(|_| ClientError::InvalidInput("content_type too long"))?;
-        rec.push(ct_len);
-        rec.extend_from_slice(att.content_type.as_bytes());
-        rec.extend_from_slice(&att.sha256);
-        push_u32_bytes(&mut rec, att.data.expose())?;
-        rec.extend_from_slice(&timestamp_to_unix_micros(att.created_at)?.to_le_bytes());
-        push_record(&mut out, REC_ATTACHMENT, &rec)?;
+        out.push(ct_len);
+        out.extend_from_slice(att.content_type.as_bytes());
+        out.extend_from_slice(&att.sha256);
+        push_u32_bytes(&mut out, att.data.expose())?;
+        out.extend_from_slice(&timestamp_to_unix_micros(att.created_at)?.to_le_bytes());
     }
 
     // 0x06 LinkRecord
     for l in &archive.links {
-        let mut rec = Zeroizing::new(Vec::with_capacity(35));
-        rec.push(match l.link_kind {
+        push_record_header(&mut out, REC_LINK, 35)?;
+        out.push(match l.link_kind {
             ItemLinkKind::CertKey => 1,
             ItemLinkKind::LoginSshKey => 2,
             ItemLinkKind::RotatesWith => 3,
         });
-        rec.extend_from_slice(l.source_id.as_bytes());
-        rec.push(l.source_kind.profile_tag());
-        rec.extend_from_slice(l.target_id.as_bytes());
-        rec.push(l.target_kind.profile_tag());
-        push_record(&mut out, REC_LINK, &rec)?;
+        out.extend_from_slice(l.source_id.as_bytes());
+        out.push(l.source_kind.profile_tag());
+        out.extend_from_slice(l.target_id.as_bytes());
+        out.push(l.target_kind.profile_tag());
     }
 
     // 0xFF EndOfArchive
-    push_record(&mut out, REC_END_OF_ARCHIVE, &[])?;
+    push_record_header(&mut out, REC_END_OF_ARCHIVE, 0)?;
 
-    if out.len() > MAX_ARCHIVE_BYTES {
-        return Err(ClientError::InvalidInput("archive exceeds 64 MiB limit"));
-    }
-    Ok(SecretBytes::from_zeroizing(out))
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
 }
 
 /// Pure, bounded decoder for `VGA1` archive byte streams (`<= 64 MiB`, `<= 10_000` items).
@@ -933,17 +1137,22 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 let created_at = micros_to_timestamp(r.read_i64()?)?;
                 r.finish()?;
 
-                let norm_bytes = match kind {
+                let (norm_bytes, width, height, sha256) = match kind {
                     VaultIconKind::BuiltIn => {
                         if !raw_bytes.is_empty() {
                             return Err(ClientError::Decode);
                         }
-                        None
+                        (None, None, None, None)
                     }
                     VaultIconKind::CustomPng => {
                         let norm = validate_and_normalize_icon(&raw_bytes)
                             .map_err(|_| ClientError::Decode)?;
-                        Some(norm.png_bytes)
+                        (
+                            Some(norm.png_bytes),
+                            Some(norm.width),
+                            Some(norm.height),
+                            Some(norm.sha256),
+                        )
                     }
                 };
                 let check_icon = VaultIcon {
@@ -952,15 +1161,13 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                     vault_id: Id::nil(),
                     kind,
                     slug: slug.clone(),
-                    sha256: norm_bytes.as_ref().map(|b| Sha256::digest(b).into()),
-                    width: norm_bytes.as_ref().map(|_| 1),
-                    height: norm_bytes.as_ref().map(|_| 1),
+                    sha256,
+                    width,
+                    height,
                     bytes: norm_bytes.clone(),
                     created_at,
                 };
-                if kind == VaultIconKind::BuiltIn {
-                    check_icon.validate().map_err(|_| ClientError::Decode)?;
-                }
+                check_icon.validate().map_err(|_| ClientError::Decode)?;
                 icons.push(Vga1IconRecord {
                     id,
                     kind,
@@ -1108,6 +1315,12 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 };
                 let raw_payload = r.read_u32_secret_bytes(65_536)?;
                 r.finish()?;
+                if key_meta.is_some() && item_kind != VaultItemKind::Key {
+                    return Err(ClientError::Decode);
+                }
+                if cert_meta.is_some() && item_kind != VaultItemKind::Certificate {
+                    return Err(ClientError::Decode);
+                }
                 // Validate payload matches item_kind and canonical binary codec rules.
                 let decoded_payload =
                     PayloadCodec::decode_for_item_kind(raw_payload.expose(), item_kind)?;
@@ -1322,12 +1535,33 @@ pub fn decrypt_age_bytes(
     encrypted: &[u8],
     identity: &AgeImportIdentity,
 ) -> Result<SecretBytes, ClientError> {
+    decrypt_age_bytes_with_max_work_factor(encrypted, identity, MAX_SCRYPT_WORK_FACTOR)
+}
+
+/// Bounded `age` decryptor with configurable `scrypt` `max_work_factor` (for low-work-factor fuzzing).
+///
+/// # Errors
+/// Returns [`ClientError::Age`] if decryption, authentication, or bounds fail.
+#[doc(hidden)]
+pub fn decrypt_age_bytes_with_max_work_factor(
+    encrypted: &[u8],
+    identity: &AgeImportIdentity,
+    max_work_factor: u8,
+) -> Result<SecretBytes, ClientError> {
     // Allow generous armor overhead over 64 MiB max archive.
     if encrypted.is_empty() || encrypted.len() > MAX_ARCHIVE_BYTES + 24 * 1024 * 1024 {
         return Err(ClientError::Age("encrypted age input empty or oversized"));
     }
+    decrypt_age_reader(std::io::Cursor::new(encrypted), identity, max_work_factor)
+}
 
-    let reader = ArmoredReader::new(std::io::Cursor::new(encrypted));
+fn decrypt_age_reader<R: Read>(
+    raw_reader: R,
+    identity: &AgeImportIdentity,
+    max_work_factor: u8,
+) -> Result<SecretBytes, ClientError> {
+    const CHUNK_CAP: usize = 65_536;
+    let reader = ArmoredReader::new(raw_reader);
     let decryptor =
         age::Decryptor::new(reader).map_err(|_| ClientError::Age("invalid age header or armor"))?;
 
@@ -1345,7 +1579,7 @@ pub fn decrypt_age_bytes(
         AgeImportIdentity::Passphrase(pass) => {
             let secret = SecretString::from(Box::<str>::from(pass.as_str()));
             let mut id = age::scrypt::Identity::new(secret);
-            id.set_max_work_factor(MAX_SCRYPT_WORK_FACTOR);
+            id.set_max_work_factor(max_work_factor.min(MAX_SCRYPT_WORK_FACTOR));
             decryptor
                 .decrypt(std::iter::once(&id as &dyn age::Identity))
                 .map_err(|_| ClientError::Age("age passphrase decryption failed"))?
@@ -1365,19 +1599,36 @@ pub fn decrypt_age_bytes(
         }
     };
 
-    let mut out = Zeroizing::new(Vec::new());
-    let mut chunk = Zeroizing::new([0u8; 8192]);
+    // Stage into fixed-capacity Zeroizing boxed chunks so no secret-bearing buffer ever reallocates,
+    // then assemble into one exact-sized Zeroizing<Vec<u8>>.
+    let mut chunks: Vec<(Zeroizing<Box<[u8]>>, usize)> = Vec::new();
+    let mut total_len: usize = 0;
     loop {
-        let n = plain_reader
-            .read(&mut *chunk)
-            .map_err(|_| ClientError::Age("failed reading decrypted age stream"))?;
-        if n == 0 {
+        let mut buf = Zeroizing::new(vec![0u8; CHUNK_CAP].into_boxed_slice());
+        let mut used = 0usize;
+        while used < CHUNK_CAP {
+            let n = plain_reader
+                .read(&mut buf[used..])
+                .map_err(|_| ClientError::Age("failed reading decrypted age stream"))?;
+            if n == 0 {
+                break;
+            }
+            used += n;
+            total_len = total_len
+                .checked_add(n)
+                .filter(|&len| len <= MAX_ARCHIVE_BYTES)
+                .ok_or(ClientError::Age("decrypted archive exceeds 64 MiB limit"))?;
+        }
+        if used > 0 {
+            chunks.push((buf, used));
+        }
+        if used < CHUNK_CAP {
             break;
         }
-        if out.len() + n > MAX_ARCHIVE_BYTES {
-            return Err(ClientError::Age("decrypted archive exceeds 64 MiB limit"));
-        }
-        out.extend_from_slice(&chunk[..n]);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+    for (buf, used) in chunks {
+        out.extend_from_slice(&buf[..used]);
     }
     Ok(SecretBytes::from_zeroizing(out))
 }
@@ -1420,7 +1671,21 @@ fn read_bounded_ssh_identity_file(path: &Path) -> Result<Zeroizing<String>, Clie
             "SSH identity is not a regular file",
         ));
     }
-    let mut buf = Zeroizing::new(Vec::new());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_uid()? {
+            return Err(ClientError::InvalidInput(
+                "SSH identity file owner mismatch",
+            ));
+        }
+    }
+    if meta.len() > MAX_SSH_IDENTITY_FILE_BYTES as u64 {
+        return Err(ClientError::InvalidInput(
+            "SSH identity file exceeds 64 KiB",
+        ));
+    }
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_SSH_IDENTITY_FILE_BYTES + 1));
     std::io::Read::by_ref(&mut file)
         .take((MAX_SSH_IDENTITY_FILE_BYTES + 1) as u64)
         .read_to_end(&mut buf)
@@ -1437,6 +1702,42 @@ fn read_bounded_ssh_identity_file(path: &Path) -> Result<Zeroizing<String>, Clie
     Ok(z)
 }
 
+fn verify_existing_dir(dir: &Path) -> Result<(), ClientError> {
+    let pmeta = std::fs::symlink_metadata(dir)
+        .map_err(|_| ClientError::InvalidInput("export parent directory does not exist"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = current_uid()?;
+        if pmeta.uid() != 0 && pmeta.uid() != uid {
+            return Err(ClientError::InvalidInput("untrusted export parent owner"));
+        }
+        if pmeta.file_type().is_symlink() {
+            let target_meta = std::fs::metadata(dir)
+                .map_err(|_| ClientError::InvalidInput("export parent directory invalid"))?;
+            if !target_meta.file_type().is_dir() {
+                return Err(ClientError::InvalidInput(
+                    "export parent is not a directory",
+                ));
+            }
+        } else if !pmeta.file_type().is_dir() {
+            return Err(ClientError::InvalidInput(
+                "export parent is not a directory",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pmeta;
+        if !dir.is_dir() {
+            return Err(ClientError::InvalidInput(
+                "export parent is not a directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Export an entire vault (`vault_id`) as an `age`-encrypted `VGA1` archive written atomically
 /// to `out_path` (`0600` temp file -> `sync_all` -> atomic rename, zero plaintext temp files).
 ///
@@ -1451,77 +1752,83 @@ pub async fn export_vault_age(
 ) -> Result<(), ClientError> {
     validate_config_path(out_path)?;
     let archive = build_vga1_archive_from_vault(client, vault_id).await?;
-    let vga1_bytes = encode_vga1_archive(&archive)?;
+    let out_owned = out_path.to_path_buf();
+    let target_owned = target.clone();
 
-    let parent = out_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or(ClientError::InvalidInput(
-            "export path has no parent directory",
-        ))?;
-    ensure_secure_dir_0700(parent)?;
+    tokio::task::spawn_blocking(move || -> Result<(), ClientError> {
+        let vga1_bytes = encode_vga1_archive(&archive)?;
+        let parent = out_owned
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or(ClientError::InvalidInput(
+                "export path has no parent directory",
+            ))?;
+        verify_existing_dir(parent)?;
 
-    let mut rand_bytes = [0u8; 8];
-    getrandom::fill(&mut rand_bytes).map_err(|_| ClientError::Io("rng failure"))?;
-    let mut suffix = String::with_capacity(16);
-    for b in rand_bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut suffix, "{b:02x}");
-    }
-    let file_name = out_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(ClientError::InvalidInput("invalid export file name"))?;
-    let tmp_path = parent.join(format!(".{file_name}.tmp-{suffix}"));
+        let mut rand_bytes = [0u8; 8];
+        getrandom::fill(&mut rand_bytes).map_err(|_| ClientError::Io("rng failure"))?;
+        let mut suffix = String::with_capacity(16);
+        for b in rand_bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut suffix, "{b:02x}");
+        }
+        let file_name = out_owned
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ClientError::InvalidInput("invalid export file name"))?;
+        let tmp_path = parent.join(format!(".{file_name}.tmp-{suffix}"));
 
-    let write_res = (|| -> Result<(), ClientError> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
+        let write_res = (|| -> Result<(), ClientError> {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let f = opts
+                .open(&tmp_path)
+                .map_err(|_| ClientError::Io("failed creating temp archive file"))?;
+            let f = write_encrypted_age_stream(&vga1_bytes, &target_owned, armored, f)?;
+            f.sync_all()
+                .map_err(|_| ClientError::Io("failed syncing temp archive file"))?;
+            Ok(())
+        })();
+
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::symlink_metadata(&out_owned) {
+            use std::os::unix::fs::MetadataExt;
+            if meta.file_type().is_symlink()
+                || !meta.file_type().is_file()
+                || meta.uid() != current_uid()?
+            {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ClientError::InvalidInput(
+                    "refusing symlinked or unowned export target",
+                ));
+            }
+        }
+
+        if std::fs::rename(&tmp_path, &out_owned).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io("failed renaming export archive"));
+        }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out_owned, std::fs::Permissions::from_mode(0o600));
         }
-        let f = opts
-            .open(&tmp_path)
-            .map_err(|_| ClientError::Io("failed creating temp archive file"))?;
-        let f = write_encrypted_age_stream(vga1_bytes.expose(), target, armored, f)?;
-        f.sync_all()
-            .map_err(|_| ClientError::Io("failed syncing temp archive file"))?;
+
         Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::symlink_metadata(out_path) {
-        use std::os::unix::fs::MetadataExt;
-        if meta.file_type().is_symlink()
-            || !meta.file_type().is_file()
-            || meta.uid() != current_uid()
-        {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ClientError::InvalidInput(
-                "refusing symlinked or unowned export target",
-            ));
-        }
-    }
-
-    if std::fs::rename(&tmp_path, out_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(ClientError::Io("failed renaming export archive"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600));
-    }
-
-    Ok(())
+    })
+    .await
+    .map_err(|_| ClientError::Io("age export task failed"))?
 }
 
 /// Decrypt an `age`-encrypted `VGA1` archive at `archive_path` and merge it into `vault_slug` in `client`.
@@ -1536,53 +1843,53 @@ pub async fn import_vault_age(
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
     validate_config_path(archive_path)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let mut f = opts
-        .open(archive_path)
-        .map_err(|_| ClientError::Io("failed opening age archive"))?;
-    let meta = f
-        .metadata()
-        .map_err(|_| ClientError::Io("failed stating age archive"))?;
-    if !meta.file_type().is_file() {
-        return Err(ClientError::InvalidInput(
-            "archive path is not a regular file",
-        ));
-    }
-    let max_enc = MAX_ARCHIVE_BYTES + 24 * 1024 * 1024;
-    let mut enc_buf = Vec::new();
-    std::io::Read::by_ref(&mut f)
-        .take((max_enc + 1) as u64)
-        .read_to_end(&mut enc_buf)
-        .map_err(|_| ClientError::Io("failed reading age archive"))?;
-    if enc_buf.len() > max_enc {
-        return Err(ClientError::Age("age archive exceeds size limit"));
-    }
+    let path_owned = archive_path.to_path_buf();
+    let id_owned = identity.clone();
 
-    let plain = decrypt_age_bytes(&enc_buf, identity)?;
-    let archive = decode_vga1_archive(plain.expose())?;
+    let archive = tokio::task::spawn_blocking(move || -> Result<Vga1Archive, ClientError> {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let f = opts
+            .open(&path_owned)
+            .map_err(|_| ClientError::Io("failed opening age archive"))?;
+        let meta = f
+            .metadata()
+            .map_err(|_| ClientError::Io("failed stating age archive"))?;
+        if !meta.file_type().is_file() {
+            return Err(ClientError::InvalidInput(
+                "archive path is not a regular file",
+            ));
+        }
+        let max_enc = MAX_ARCHIVE_BYTES + 24 * 1024 * 1024;
+        if meta.len() == 0 || meta.len() > max_enc as u64 {
+            return Err(ClientError::Age("encrypted age input empty or oversized"));
+        }
+
+        let bounded = BufReader::new(f.take((max_enc + 1) as u64));
+        let plain = decrypt_age_reader(bounded, &id_owned, MAX_SCRYPT_WORK_FACTOR)?;
+        decode_vga1_archive(plain.expose())
+    })
+    .await
+    .map_err(|_| ClientError::Io("age import task failed"))??;
+
     merge_vga1_archive(client, &archive, vault_slug, strategy).await
 }
 
 // --- Binary helpers ---
 
-fn push_record(out: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), ClientError> {
-    let len = u32::try_from(body.len())
+fn push_record_header(out: &mut Vec<u8>, tag: u8, rec_len: usize) -> Result<(), ClientError> {
+    let len = u32::try_from(rec_len)
         .map_err(|_| ClientError::InvalidInput("archive record too large"))?;
-    if body.len() > MAX_ARCHIVE_RECORD_BYTES {
+    if rec_len > MAX_ARCHIVE_RECORD_BYTES {
         return Err(ClientError::InvalidInput("archive record exceeds bound"));
     }
     out.push(tag);
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(body);
-    if out.len() > MAX_ARCHIVE_BYTES {
-        return Err(ClientError::InvalidInput("archive exceeds 64 MiB"));
-    }
     Ok(())
 }
 

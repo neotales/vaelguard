@@ -868,6 +868,20 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
+    /// Verify a `vgc_*` agent token hash and active status (`revoked_at`, `expires_at`,
+    /// `max_uses`) without evaluating item policies or consuming a token use.
+    async fn verify_agent_token_status(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        token_prefix: &str,
+        presented_token_hash: &KeyBytes,
+        now: Timestamp,
+    ) -> Result<VaultAgentToken, StoreError> {
+        let _ = (tenant_id, vault_id, token_prefix, presented_token_hash, now);
+        Err(StoreError::Unsupported)
+    }
+
     /// Set or clear a [`VaultItem`]'s `icon_id` while updating `metadata_cipher` for `row_version + 1`.
     #[allow(clippy::too_many_arguments)]
     async fn set_item_icon(

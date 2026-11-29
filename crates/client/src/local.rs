@@ -2231,7 +2231,6 @@ impl LocalVaultClient {
     /// # Errors
     /// Returns [`ClientError`] on lock, codec/validation failure, or DB failure.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     pub async fn create_item_payload(
         &self,
         vault_id: Id,
@@ -2247,6 +2246,42 @@ impl LocalVaultClient {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
     ) -> Result<VaultItem, ClientError> {
+        self.create_item_payload_with_revoked_at(
+            vault_id,
+            folder_id,
+            path,
+            title,
+            tags,
+            summary,
+            icon_id,
+            disabled,
+            expires_at,
+            payload,
+            key_meta_in,
+            cert_meta_in,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn create_item_payload_with_revoked_at(
+        &self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        path: &str,
+        title: Option<&str>,
+        tags: Vec<String>,
+        summary: Option<&str>,
+        icon_id: Option<&str>,
+        disabled: bool,
+        expires_at: Option<Timestamp>,
+        payload: Payload,
+        key_meta_in: Option<&KeyMetaInputDto>,
+        cert_meta_in: Option<&CertMetaInputDto>,
+        key_revoked_at: Option<Timestamp>,
+    ) -> Result<VaultItem, ClientError> {
         let vault = self.get_vault(vault_id).await?;
         let dek = self
             .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
@@ -2261,7 +2296,7 @@ impl LocalVaultClient {
         let version_id = Id::now_v7();
 
         let encoded_payload = PayloadCodec::encode(&payload)?;
-        let (key_meta, cert_meta) = build_local_aux_meta(
+        let (mut key_meta, cert_meta) = build_local_aux_meta(
             self.local_tenant_id,
             vault_id,
             item_id,
@@ -2271,6 +2306,9 @@ impl LocalVaultClient {
             cert_meta_in,
             now,
         )?;
+        if let (Some(rev), Some(km)) = (key_revoked_at, &mut key_meta) {
+            km.revoked_at = Some(rev);
+        }
 
         let ver_aad = ContextAad::item_version(
             self.local_tenant_id,
@@ -3250,6 +3288,37 @@ impl LocalVaultClient {
         Ok(())
     }
 
+    /// Pre-check a `vgc_*` agent token hash and active status (`revoked_at`, `expires_at`,
+    /// `max_uses`) without touching item paths or consuming a token use.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Locked`] if locked, [`ClientError::Forbidden`] if invalid/revoked/
+    /// expired/exhausted, or [`ClientError`] on DB failure.
+    pub async fn verify_agent_token_precheck(
+        &self,
+        vault_id: Id,
+        raw_token: &SecretText,
+    ) -> Result<(), ClientError> {
+        let _ = self.require_mk()?;
+        let (token_prefix, presented_token_hash) = parse_and_hash_agent_token(raw_token)?;
+        let now = floor_micros(Timestamp::now_utc())?;
+        let _ = self
+            .store
+            .verify_agent_token_status(
+                self.local_tenant_id,
+                vault_id,
+                &token_prefix,
+                &presented_token_hash,
+                now,
+            )
+            .await
+            .map_err(|e| match e {
+                StoreError::Denied | StoreError::Revoked => ClientError::Forbidden,
+                other => ClientError::Store(other),
+            })?;
+        Ok(())
+    }
+
     /// Constant-time verify a raw `vgc_*` token, evaluate bound policies, atomically increment
     /// `used_count`, and append a `vault_audit` entry.
     ///
@@ -3455,7 +3524,14 @@ fn sha256_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn parse_and_hash_agent_token(raw_token: &SecretText) -> Result<(String, KeyBytes), ClientError> {
+/// Parse and hash a raw `vgc_*` agent token, returning `(token_prefix, sha256_hash)`.
+///
+/// # Errors
+/// Returns [`ClientError::Forbidden`] if the `vgc_` prefix or structure is malformed.
+#[doc(hidden)]
+pub fn parse_and_hash_agent_token(
+    raw_token: &SecretText,
+) -> Result<(String, KeyBytes), ClientError> {
     let bytes = raw_token.as_bytes();
     if bytes.len() < 18 || !bytes.starts_with(b"vgc_") || bytes[16] != b'_' {
         return Err(ClientError::Forbidden);

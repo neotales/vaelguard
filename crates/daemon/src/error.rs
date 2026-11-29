@@ -26,6 +26,8 @@ pub enum DaemonError {
     Unavailable(&'static str),
     /// Resource conflict (e.g. optimistic `row_version` mismatch).
     Conflict,
+    /// Target key item has been permanently revoked.
+    KeyRevoked,
     /// Child process or IPC operation timed out.
     Timeout(&'static str),
     /// Sanitized local I/O failure.
@@ -40,19 +42,27 @@ impl DaemonError {
     pub const fn code(&self) -> u16 {
         match self {
             Self::InvalidInput(_)
-            | Self::Protocol(_)
             | Self::Client(
                 ClientError::InvalidInput(_)
                 | ClientError::Uri(_)
                 | ClientError::Codec(_)
-                | ClientError::Decode,
+                | ClientError::Decode
+                | ClientError::Store(StoreError::Invalid | StoreError::PolicyViolation),
             ) => 400,
+            Self::Protocol(_) => 502,
             Self::Unauthorized(_) | Self::Client(ClientError::AuthFailed) => 401,
-            Self::Forbidden(_) | Self::Client(ClientError::Forbidden) => 403,
-            Self::NotFound(_) | Self::Client(ClientError::NotFound) => 404,
+            Self::Forbidden(_)
+            | Self::Client(
+                ClientError::Forbidden
+                | ClientError::Store(StoreError::Denied | StoreError::Revoked),
+            ) => 403,
+            Self::NotFound(_)
+            | Self::Client(ClientError::NotFound | ClientError::Store(StoreError::NotFound)) => 404,
             Self::Timeout(_) => 408,
-            Self::AlreadyRunning | Self::Conflict | Self::Client(ClientError::Conflict) => 409,
-            Self::Client(ClientError::KeyRevoked) => 410,
+            Self::AlreadyRunning
+            | Self::Conflict
+            | Self::Client(ClientError::Conflict | ClientError::Store(StoreError::Conflict)) => 409,
+            Self::KeyRevoked | Self::Client(ClientError::KeyRevoked) => 410,
             Self::Locked(_) | Self::Client(ClientError::Locked | ClientError::VaultLocked) => 423,
             Self::Unavailable(_) => 503,
             Self::Io(_) | Self::Client(_) => 500,
@@ -72,6 +82,7 @@ impl fmt::Display for DaemonError {
             Self::Locked(m) => write!(f, "locked: {m}"),
             Self::Unavailable(m) => write!(f, "unavailable: {m}"),
             Self::Conflict => f.write_str("state conflict"),
+            Self::KeyRevoked => f.write_str("key item permanently revoked"),
             Self::Timeout(m) => write!(f, "timed out: {m}"),
             Self::Io(m) => write!(f, "I/O error: {m}"),
             Self::Client(e) => write!(f, "{e}"),

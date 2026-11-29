@@ -1,13 +1,18 @@
-//! Fuzz XDG `config.json` parser (`parse_config_json`) and local unlock slot factor hint validator.
+//! Fuzz XDG `config.json` parser (`parse_config_json`), local unlock slot factor hints,
+//! provider output/address parsers, hint hex decoder, and `vgc_*` agent token format parsing.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use vaelsguard_client::local::parse_and_hash_agent_token;
+use vaelsguard_client::providers::{
+    decode_hex_bytes, is_safe_dbus_unix_address, parse_hex_20_response,
+};
 use vaelsguard_client::{
     MAX_CLIPBOARD_TTL_SECS, MAX_CONFIG_BYTES, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS,
     MIN_IDLE_LOCK_SECS, parse_config_json, validate_config,
 };
-use vaelsguard_core::{LocalFactorKind, validate_local_factor_hint_json};
+use vaelsguard_core::{LocalFactorKind, SecretText, validate_local_factor_hint_json};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(cfg) = parse_config_json(data) {
@@ -19,7 +24,9 @@ fuzz_target!(|data: &[u8]| {
         assert!(validate_config(&cfg).is_ok());
     }
 
-    if let Ok(hint_str) = std::str::from_utf8(data) {
+    let _ = parse_hex_20_response(data);
+
+    if let Ok(s) = std::str::from_utf8(data) {
         for kind in [
             LocalFactorKind::Password,
             LocalFactorKind::KeyFile,
@@ -28,7 +35,12 @@ fuzz_target!(|data: &[u8]| {
             LocalFactorKind::Recovery,
             LocalFactorKind::YubiKeyChallenge,
         ] {
-            let _ = validate_local_factor_hint_json(kind, hint_str);
+            let _ = validate_local_factor_hint_json(kind, s);
+        }
+        let _ = decode_hex_bytes(s);
+        let _ = is_safe_dbus_unix_address(s);
+        if !s.contains('\0') {
+            let _ = parse_and_hash_agent_token(&SecretText::new(s));
         }
     }
 });

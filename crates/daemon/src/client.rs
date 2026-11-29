@@ -172,6 +172,9 @@ impl DaemonClient {
 }
 
 fn decode_response_frame(frame: &OwnedFrame) -> Result<DaemonResponse, DaemonError> {
+    if frame.flags() != 0 {
+        return Err(DaemonError::Protocol("unexpected response frame flags"));
+    }
     let op =
         Opcode::from_u16(frame.opcode()).ok_or(DaemonError::Protocol("unknown response opcode"))?;
     match op {
@@ -194,7 +197,8 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
         403 => "forbidden",
         404 => "not found",
         408 => "timed out",
-        409 => "conflict or already running",
+        409 => "conflict",
+        410 => "key revoked",
         423 => "locked",
         502 => "bad ipc frame",
         503 => "unavailable",
@@ -206,7 +210,8 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
         403 => DaemonError::Forbidden(static_msg),
         404 => DaemonError::NotFound(static_msg),
         408 => DaemonError::Timeout(static_msg),
-        409 => DaemonError::AlreadyRunning,
+        409 => DaemonError::Conflict,
+        410 => DaemonError::KeyRevoked,
         423 => DaemonError::Locked(static_msg),
         502 => DaemonError::Protocol(static_msg),
         503 => DaemonError::Unavailable(static_msg),
@@ -223,7 +228,7 @@ async fn connect_and_verify_peer(socket_path: &Path) -> Result<UnixStream, Daemo
         let cred = stream
             .peer_cred()
             .map_err(|_| DaemonError::Unauthorized("failed reading daemon socket peer_cred"))?;
-        if cred.uid() != current_unix_uid() {
+        if cred.uid() != current_unix_uid()? {
             return Err(DaemonError::Unauthorized("daemon socket peer UID mismatch"));
         }
     }
@@ -238,19 +243,32 @@ fn read_daemon_token_file(path: &Path) -> Result<KeyBytes, DaemonError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = opts
+    let mut file = opts
         .open(path)
         .map_err(|_| DaemonError::Unauthorized("failed opening daemon.token"))?;
     let meta = file
         .metadata()
         .map_err(|_| DaemonError::Unauthorized("failed reading daemon.token metadata"))?;
-    if !meta.is_file() || meta.len() != 32 {
-        return Err(DaemonError::Unauthorized("invalid daemon.token length"));
+    if !meta.file_type().is_file() {
+        return Err(DaemonError::Unauthorized(
+            "daemon.token is not a regular file",
+        ));
     }
-    let mut buf = Zeroizing::new([0u8; 32]);
-    let mut exact = Zeroizing::new(Vec::with_capacity(33));
-    std::io::Read::by_ref(&mut { file })
-        .take(33)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != current_unix_uid()? || (meta.permissions().mode() & 0o777) != 0o600 {
+            return Err(DaemonError::Unauthorized(
+                "invalid daemon.token ownership or 0600 permissions",
+            ));
+        }
+    }
+    if meta.len() > 128 {
+        return Err(DaemonError::Unauthorized("daemon.token exceeds 128 bytes"));
+    }
+    let mut exact = Zeroizing::new(Vec::with_capacity(129));
+    std::io::Read::by_ref(&mut file)
+        .take(129)
         .read_to_end(&mut exact)
         .map_err(|_| DaemonError::Unauthorized("failed reading daemon.token"))?;
     if exact.len() != 32 {
@@ -258,6 +276,7 @@ fn read_daemon_token_file(path: &Path) -> Result<KeyBytes, DaemonError> {
             "unexpected daemon.token byte count",
         ));
     }
+    let mut buf = Zeroizing::new([0u8; 32]);
     buf.copy_from_slice(&exact);
-    Ok(KeyBytes::new(*buf))
+    Ok(KeyBytes::from_zeroizing(buf))
 }

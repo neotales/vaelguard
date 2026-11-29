@@ -231,7 +231,13 @@ pub fn load_config(path: &Path) -> Result<VaelsguardConfig, ClientError> {
     validate_config_path(path)?;
     match open_regular_nofollow_readonly(path) {
         Ok(mut file) => {
-            let mut buf = Vec::with_capacity(4096);
+            let meta = file
+                .metadata()
+                .map_err(|_| ClientError::Io("failed stating config file"))?;
+            if meta.len() > MAX_CONFIG_BYTES as u64 {
+                return Err(ClientError::InvalidInput("config file exceeds 64 KiB"));
+            }
+            let mut buf = Vec::with_capacity(MAX_CONFIG_BYTES + 1);
             std::io::Read::by_ref(&mut file)
                 .take((MAX_CONFIG_BYTES + 1) as u64)
                 .read_to_end(&mut buf)
@@ -308,7 +314,7 @@ pub fn save_config(path: &Path, cfg: &VaelsguardConfig) -> Result<(), ClientErro
         use std::os::unix::fs::MetadataExt;
         if meta.file_type().is_symlink()
             || !meta.file_type().is_file()
-            || meta.uid() != current_uid()
+            || meta.uid() != current_uid()?
         {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(ClientError::InvalidInput(
@@ -337,7 +343,8 @@ pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let uid = current_uid();
+        let uid = current_uid()?;
+
         let mut missing = Vec::new();
         let mut cur = dir;
         while !cur.as_os_str().is_empty() {
@@ -346,8 +353,13 @@ pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
                     if cur == dir && (meta.file_type().is_symlink() || !meta.file_type().is_dir()) {
                         return Err(ClientError::InvalidInput("config dir is not a real dir"));
                     }
-                    if meta.file_type().is_symlink() && meta.uid() != 0 && meta.uid() != uid {
-                        return Err(ClientError::InvalidInput("untrusted symlink ancestor"));
+                    if meta.uid() != 0 && meta.uid() != uid {
+                        return Err(ClientError::InvalidInput("untrusted ancestor owner"));
+                    }
+                    if cur != dir && !meta.file_type().is_symlink() && !meta.file_type().is_dir() {
+                        return Err(ClientError::InvalidInput(
+                            "ancestor path is not a directory",
+                        ));
                     }
                     break;
                 }
@@ -359,6 +371,17 @@ pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
                     cur = next;
                 }
                 Err(_) => return Err(ClientError::Io("failed inspecting config dir")),
+            }
+        }
+        if let Some(parent) = dir.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+        {
+            if pmeta.uid() != 0 && pmeta.uid() != uid {
+                return Err(ClientError::InvalidInput("untrusted parent dir owner"));
+            }
+            if !pmeta.file_type().is_symlink() && !pmeta.file_type().is_dir() {
+                return Err(ClientError::InvalidInput("parent path is not a directory"));
             }
         }
         for d in missing.into_iter().rev() {
@@ -373,14 +396,14 @@ pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
         }
         let meta = std::fs::symlink_metadata(dir)
             .map_err(|_| ClientError::Io("failed verifying config dir"))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != uid {
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_dir()
+            || meta.uid() != uid
+            || (meta.mode() & 0o777) != 0o700
+        {
             return Err(ClientError::InvalidInput(
-                "config dir ownership or type invalid",
+                "config dir ownership, type, or 0700 mode invalid",
             ));
-        }
-        if (meta.mode() & 0o777) != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| ClientError::Io("failed enforcing 0700 on config dir"))?;
         }
         Ok(())
     }
@@ -413,7 +436,7 @@ fn open_regular_nofollow_readonly(path: &Path) -> Result<File, ClientError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.uid() != current_uid() {
+        if meta.uid() != current_uid()? {
             return Err(ClientError::InvalidInput("config file owner mismatch"));
         }
     }
@@ -421,22 +444,30 @@ fn open_regular_nofollow_readonly(path: &Path) -> Result<File, ClientError> {
 }
 
 #[cfg(unix)]
-pub(crate) fn current_uid() -> u32 {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+pub(crate) fn current_uid() -> Result<u32, ClientError> {
+    use std::os::unix::fs::MetadataExt;
     if let Ok(meta) = std::fs::metadata("/proc/self") {
-        return meta.uid();
+        return Ok(meta.uid());
     }
-    let probe = std::env::temp_dir().join(format!(".vaelsguard-uid-{}", uuid::Uuid::now_v7()));
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&probe)
-    {
-        let uid = file.metadata().map_or(u32::MAX, |m| m.uid());
-        drop(file);
-        let _ = std::fs::remove_file(&probe);
-        return uid;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let _guard = handle.enter();
+        let (a, _b) = tokio::net::UnixStream::pair()
+            .map_err(|_| ClientError::Io("failed creating unix socket pair for uid check"))?;
+        let cred = a
+            .peer_cred()
+            .map_err(|_| ClientError::Io("failed reading peer_cred for uid check"))?;
+        return Ok(cred.uid());
     }
-    u32::MAX
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|_| ClientError::Io("failed creating runtime for uid check"))?;
+    rt.block_on(async {
+        let (a, _b) = tokio::net::UnixStream::pair()
+            .map_err(|_| ClientError::Io("failed creating unix socket pair for uid check"))?;
+        let cred = a
+            .peer_cred()
+            .map_err(|_| ClientError::Io("failed reading peer_cred for uid check"))?;
+        Ok(cred.uid())
+    })
 }

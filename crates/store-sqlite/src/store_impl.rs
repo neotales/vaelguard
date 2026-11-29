@@ -2662,6 +2662,35 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         Ok(consume_result)
     }
 
+    async fn verify_agent_token_status(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        token_prefix: &str,
+        presented_token_hash: &KeyBytes,
+        now: Timestamp,
+    ) -> Result<VaultAgentToken, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(map_db_error)?;
+        let probe = AgentTokenConsumeRequest {
+            tenant_id,
+            vault_id,
+            item_id: Id::nil(),
+            token_prefix: token_prefix.to_owned(),
+            presented_token_hash: KeyBytes::new(*presented_token_hash.expose()),
+            capability: vaelsguard_core::AgentCapability::UseSecret,
+            field_name: None,
+            command: None,
+            now,
+        };
+        let token = verify_agent_token_row_tx(&mut *tx, &probe).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(token)
+    }
+
     async fn set_item_icon(
         &self,
         tenant_id: Id,
@@ -4482,12 +4511,9 @@ async fn load_active_item_for_agent_tx(
                     .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
             )
             .await
-            .map_err(map_db_error)?;
-        if key_row
-            .as_ref()
-            .and_then(|r| read_opt_ts(r, "revoked_at").ok().flatten())
-            .is_some()
-        {
+            .map_err(map_db_error)?
+            .ok_or(StoreError::Denied)?;
+        if read_opt_ts(&key_row, "revoked_at")?.is_some() {
             return Err(StoreError::Denied);
         }
     }
@@ -4497,12 +4523,12 @@ async fn load_active_item_for_agent_tx(
     Ok((folder_id, path))
 }
 
-async fn load_tags_and_policies_tx(
+async fn load_item_tags_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     tenant_id: Id,
     vault_id: Id,
     item_id: Id,
-) -> Result<(Vec<(String, String)>, Vec<VaultAgentPolicy>), StoreError> {
+) -> Result<Vec<(String, String)>, StoreError> {
     let item_lookup = [id(tenant_id), id(vault_id), id(item_id)];
     let tag_rows = tx
         .fetch_all_async(
@@ -4518,7 +4544,14 @@ async fn load_tags_and_policies_tx(
         let t = row_to_tag(row)?;
         tags.push((t.tag_key, t.tag_value.unwrap_or_default()));
     }
+    Ok(tags)
+}
 
+async fn load_active_policies_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+) -> Result<Vec<VaultAgentPolicy>, StoreError> {
     let vault_lookup = [id(tenant_id), id(vault_id)];
     let policy_rows = tx
         .fetch_all_async(
@@ -4529,11 +4562,7 @@ async fn load_tags_and_policies_tx(
         )
         .await
         .map_err(map_db_error)?;
-    let policies: Vec<VaultAgentPolicy> = policy_rows
-        .iter()
-        .map(row_to_agent_policy)
-        .collect::<Result<_, _>>()?;
-    Ok((tags, policies))
+    policy_rows.iter().map(row_to_agent_policy).collect()
 }
 
 async fn verify_agent_token_row_tx(
@@ -4589,14 +4618,14 @@ async fn verify_and_consume_agent_token_batch_tx(
         }
     }
     let mut token = verify_agent_token_row_tx(tx, first).await?;
+    let policies = load_active_policies_tx(tx, first.tenant_id, first.vault_id).await?;
 
     let mut last_decision: Option<AgentPolicyDecision> = None;
     for req in reqs {
         let (folder_id, item_path) = load_active_item_for_agent_tx(tx, req).await?;
         let folder_ancestors =
             collect_ordered_ancestor_folders(tx, req.tenant_id, req.vault_id, folder_id).await?;
-        let (tags, policies) =
-            load_tags_and_policies_tx(tx, req.tenant_id, req.vault_id, req.item_id).await?;
+        let tags = load_item_tags_tx(tx, req.tenant_id, req.vault_id, req.item_id).await?;
 
         let ctx = AgentPolicyEvalContext {
             tenant_id: req.tenant_id,
