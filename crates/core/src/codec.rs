@@ -1,4 +1,4 @@
-//! Versioned, length-prefixed binary payload codec (`0x01`..=`0x05`, `0x10`..=`0x14`).
+//! Versioned, length-prefixed binary payload codec (`0x01`..=`0x06`, `0x10`..=`0x15`, `v1` & `v2`).
 //!
 //! All integers are unsigned little-endian. Encoders compute exact output size up front and
 //! allocate a single pre-sized [`Zeroizing<Vec<u8>>`] buffer without `Vec` reallocations.
@@ -8,15 +8,19 @@ use std::collections::HashSet;
 use std::fmt;
 
 use ed25519_dalek::SigningKey;
+use p256::SecretKey as P256SecretKey;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
-use crate::types::{CertEncoding, Id, KeyUsage, KeyVisibility, VaultItemKind};
+use crate::types::{CertEncoding, Id, KeyUsage, KeyVisibility, VaultItemKind, validate_rp_id};
 use crate::uri::VaultPath;
 
-/// Binary codec format version.
+/// Binary codec format version 1.
 pub const CODEC_VERSION: u8 = 1;
+/// Binary codec format version 2 (`Payload::Extended` for custom fields on Secret/Certificate/Key
+/// and HOTP on Login).
+pub const CODEC_VERSION_V2: u8 = 2;
 /// Hard 64 KiB plaintext ceiling across all payload profiles.
 pub const MAX_PAYLOAD_BYTES: usize = 65_536;
 /// Maximum number of KV fields, URLs, recovery codes, custom fields, or tags per body.
@@ -25,6 +29,8 @@ pub const MAX_COLLECTION_ITEMS: usize = 32;
 pub const MAX_FIELD_NAME_BYTES: usize = 128;
 /// Maximum combined byte length of RSA private components (`e_be`, `p_be`, `q_be`).
 pub const MAX_RSA_PRIVATE_BYTES: usize = 8192;
+/// Maximum attachment plaintext size (`16 MiB`).
+pub const MAX_ATTACHMENT_BYTES: u64 = 16_777_216;
 
 /// Profile tag identifiers.
 pub mod profile_tag {
@@ -38,6 +44,8 @@ pub mod profile_tag {
     pub const KEY: u8 = 0x04;
     /// `NoteBody` (`0x05`).
     pub const NOTE: u8 = 0x05;
+    /// `PasskeyBody` (`0x06`).
+    pub const PASSKEY: u8 = 0x06;
     /// `ItemMetadataBody` (`0x10`).
     pub const ITEM_METADATA: u8 = 0x10;
     /// `FolderLabelBody` (`0x11`).
@@ -48,6 +56,8 @@ pub mod profile_tag {
     pub const PRINCIPAL_KEY_BACKUP: u8 = 0x13;
     /// `WrappedLocalMkBody` (`0x14`).
     pub const WRAPPED_LOCAL_MK: u8 = 0x14;
+    /// `AttachmentMetaBody` (`0x15`).
+    pub const ATTACHMENT_META: u8 = 0x15;
 }
 
 /// Sanitized error returned by [`PayloadCodec::encode`] and [`PayloadCodec::decode`].
@@ -480,6 +490,120 @@ impl fmt::Debug for WrappedLocalMkBody {
     }
 }
 
+/// Supported WebAuthn / FIDO2 passkey algorithms inside [`PasskeyBody`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyAlg {
+    /// ECDSA NIST P-256 with SHA-256 (`COSE alg = -7`, binary tag `1`).
+    Es256 = 1,
+    /// Ed25519 (`COSE alg = -8`, binary tag `2`).
+    Ed25519 = 2,
+}
+
+impl PasskeyAlg {
+    const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Es256),
+            2 => Some(Self::Ed25519),
+            _ => None,
+        }
+    }
+}
+
+/// WebAuthn / FIDO2 passkey credential payload (`profile_tag = 0x06`).
+pub struct PasskeyBody {
+    /// Canonical Relying Party domain (`1..=253` ASCII bytes).
+    pub rp_id: String,
+    /// Relying Party display name (`0..=128` UTF-8 bytes, no NUL/control).
+    pub rp_name: String,
+    /// Account user name (`0..=256` UTF-8 bytes, no NUL).
+    pub user_name: SecretText,
+    /// Opaque user handle (`1..=64` bytes).
+    pub user_handle: SecretBytes,
+    /// Credential identifier (`1..=1024` bytes).
+    pub credential_id: Vec<u8>,
+    /// Signing algorithm (`Es256` or `Ed25519`).
+    pub alg: PasskeyAlg,
+    /// 32-byte non-zero private scalar (`Es256`) or seed (`Ed25519`).
+    pub private_key: KeyBytes,
+    /// Raw public key (`65`-byte SEC1 / `32`-byte Ed25519) or canonical `COSE_Key` (`1..=512` bytes),
+    /// verified against `private_key` on both encode and decode.
+    pub public_key: Vec<u8>,
+    /// Signature counter.
+    pub sign_count: u32,
+    /// Backup eligibility flag (`BE`).
+    pub backup_eligible: bool,
+    /// Current backup state flag (`BS`).
+    pub backup_state: bool,
+    /// Custom fields (`0..=32`).
+    pub custom_fields: Vec<CustomField>,
+}
+
+impl fmt::Debug for PasskeyBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasskeyBody")
+            .field("rp_id", &self.rp_id)
+            .field("rp_name", &self.rp_name)
+            .field("user_name", &"[redacted]")
+            .field("user_handle", &"[redacted]")
+            .field("credential_id_len", &self.credential_id.len())
+            .field("alg", &self.alg)
+            .field("private_key", &"[redacted]")
+            .field("public_key_len", &self.public_key.len())
+            .field("sign_count", &self.sign_count)
+            .field("backup_eligible", &self.backup_eligible)
+            .field("backup_state", &self.backup_state)
+            .field("custom_count", &self.custom_fields.len())
+            .finish()
+    }
+}
+
+/// Encrypted attachment metadata payload (`profile_tag = 0x15`).
+pub struct AttachmentMetaBody {
+    /// Original filename (`1..=256` UTF-8 bytes; rejects `\`, `/`, `:`, `.`, `..`, NUL, control).
+    pub filename: SecretText,
+    /// MIME content type (`1..=128` UTF-8 bytes, no NUL/control).
+    pub content_type: String,
+    /// Unencrypted attachment byte length (`0..=16_777_216`).
+    pub byte_len: u64,
+    /// SHA-256 digest of plaintext attachment bytes.
+    pub sha256: [u8; 32],
+}
+
+impl fmt::Debug for AttachmentMetaBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentMetaBody")
+            .field("filename", &"[redacted]")
+            .field("content_type", &self.content_type)
+            .field("byte_len", &self.byte_len)
+            .field("sha256", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Optional RFC 4226 HOTP parameters encoded inside `CODEC_VERSION = 2` [`Payload::Extended`]
+/// for [`VaultItemKind::Login`].
+pub struct HotpConfig {
+    /// Hash algorithm.
+    pub alg: TotpAlg,
+    /// Code digits (`6` or `8`).
+    pub digits: u8,
+    /// Next counter value.
+    pub counter: u64,
+    /// Raw HOTP secret bytes (`1..=128`).
+    pub secret: SecretBytes,
+}
+
+impl fmt::Debug for HotpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotpConfig")
+            .field("alg", &self.alg)
+            .field("digits", &self.digits)
+            .field("counter", &self.counter)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Tagged binary payload union encoded and decoded by [`PayloadCodec`].
 pub enum Payload {
     /// `0x01` secret body.
@@ -492,6 +616,8 @@ pub enum Payload {
     Key(KeyBody),
     /// `0x05` note body.
     Note(NoteBody),
+    /// `0x06` passkey body.
+    Passkey(PasskeyBody),
     /// `0x10` item metadata body.
     ItemMetadata(ItemMetadataBody),
     /// `0x11` folder label body.
@@ -502,6 +628,18 @@ pub enum Payload {
     PrincipalKeyBackup(PrincipalKeyBackupBody),
     /// `0x14` wrapped local MK body.
     WrappedLocalMk(WrappedLocalMkBody),
+    /// `0x15` attachment metadata body.
+    AttachmentMeta(AttachmentMetaBody),
+    /// `CODEC_VERSION = 2` extension wrapper for custom fields on `Secret`/`Certificate`/`Key`
+    /// and `HotpConfig` on `Login`.
+    Extended {
+        /// Inner v1 payload (`Secret`, `Certificate`, `Key`, or `Login`).
+        inner: Box<Payload>,
+        /// Encrypted custom fields (`1..=32` for `Secret`/`Certificate`/`Key`, empty for `Login`).
+        custom_fields: Vec<CustomField>,
+        /// Optional HOTP configuration (`Some` for `Login` only).
+        hotp: Option<HotpConfig>,
+    },
 }
 
 impl Payload {
@@ -514,11 +652,14 @@ impl Payload {
             Self::Certificate(_) => profile_tag::CERTIFICATE,
             Self::Key(_) => profile_tag::KEY,
             Self::Note(_) => profile_tag::NOTE,
+            Self::Passkey(_) => profile_tag::PASSKEY,
             Self::ItemMetadata(_) => profile_tag::ITEM_METADATA,
             Self::FolderLabel(_) => profile_tag::FOLDER_LABEL,
             Self::WrappedDek(_) => profile_tag::WRAPPED_DEK,
             Self::PrincipalKeyBackup(_) => profile_tag::PRINCIPAL_KEY_BACKUP,
             Self::WrappedLocalMk(_) => profile_tag::WRAPPED_LOCAL_MK,
+            Self::AttachmentMeta(_) => profile_tag::ATTACHMENT_META,
+            Self::Extended { inner, .. } => inner.profile_tag(),
         }
     }
 }
@@ -531,6 +672,7 @@ impl fmt::Debug for Payload {
             Self::Certificate(b) => f.debug_tuple("Payload::Certificate").field(b).finish(),
             Self::Key(b) => f.debug_tuple("Payload::Key").field(b).finish(),
             Self::Note(b) => f.debug_tuple("Payload::Note").field(b).finish(),
+            Self::Passkey(b) => f.debug_tuple("Payload::Passkey").field(b).finish(),
             Self::ItemMetadata(b) => f.debug_tuple("Payload::ItemMetadata").field(b).finish(),
             Self::FolderLabel(b) => f.debug_tuple("Payload::FolderLabel").field(b).finish(),
             Self::WrappedDek(b) => f.debug_tuple("Payload::WrappedDek").field(b).finish(),
@@ -539,6 +681,17 @@ impl fmt::Debug for Payload {
                 .field(b)
                 .finish(),
             Self::WrappedLocalMk(b) => f.debug_tuple("Payload::WrappedLocalMk").field(b).finish(),
+            Self::AttachmentMeta(b) => f.debug_tuple("Payload::AttachmentMeta").field(b).finish(),
+            Self::Extended {
+                inner,
+                custom_fields,
+                hotp,
+            } => f
+                .debug_struct("Payload::Extended")
+                .field("inner", inner)
+                .field("custom_count", &custom_fields.len())
+                .field("has_hotp", &hotp.is_some())
+                .finish(),
         }
     }
 }
@@ -567,8 +720,9 @@ impl PayloadCodec {
     /// Decode and strictly validate `bytes` into a [`Payload`].
     ///
     /// Rejects oversized inputs (`> 65,536` B), trailing bytes, invalid UTF-8, duplicate field
-    /// names, private keys inside `CertificateBody`, `generic_raw` on SSH keys, and non-canonical
-    /// RSA private parameters.
+    /// names, private keys inside `CertificateBody`, `generic_raw` on SSH keys, non-canonical
+    /// RSA private parameters, invalid passkeys, unsafe attachment filenames, and invalid `v2`
+    /// `Extended` combinations.
     ///
     /// # Errors
     /// Returns [`CodecError`] on any structural or validation failure.
@@ -578,25 +732,12 @@ impl PayloadCodec {
         }
         let mut r = Reader::new(bytes);
         let ver = r.read_u8()?;
-        if ver != CODEC_VERSION {
-            return Err(CodecError::UnsupportedVersionOrTag);
-        }
-        let tag = r.read_u8()?;
-        let payload = match tag {
-            profile_tag::SECRET => Payload::Secret(decode_secret(&mut r)?),
-            profile_tag::LOGIN => Payload::Login(decode_login(&mut r)?),
-            profile_tag::CERTIFICATE => Payload::Certificate(decode_certificate(&mut r)?),
-            profile_tag::KEY => Payload::Key(decode_key(&mut r)?),
-            profile_tag::NOTE => Payload::Note(decode_note(&mut r)?),
-            profile_tag::ITEM_METADATA => Payload::ItemMetadata(decode_item_metadata(&mut r)?),
-            profile_tag::FOLDER_LABEL => Payload::FolderLabel(decode_folder_label(&mut r)?),
-            profile_tag::WRAPPED_DEK => Payload::WrappedDek(decode_wrapped_dek(&mut r)?),
-            profile_tag::PRINCIPAL_KEY_BACKUP => {
-                Payload::PrincipalKeyBackup(decode_principal_key_backup(&mut r)?)
+        let payload = match ver {
+            CODEC_VERSION => {
+                let tag = r.read_u8()?;
+                decode_v1_tag(tag, &mut r)?
             }
-            profile_tag::WRAPPED_LOCAL_MK => {
-                Payload::WrappedLocalMk(decode_wrapped_local_mk(&mut r)?)
-            }
+            CODEC_VERSION_V2 => decode_extended(&mut r)?,
             _ => return Err(CodecError::UnsupportedVersionOrTag),
         };
         if r.remaining() != 0 {
@@ -618,6 +759,26 @@ impl PayloadCodec {
             return Err(CodecError::KindMismatch);
         }
         Ok(payload)
+    }
+}
+
+fn decode_v1_tag(tag: u8, r: &mut Reader<'_>) -> Result<Payload, CodecError> {
+    match tag {
+        profile_tag::SECRET => Ok(Payload::Secret(decode_secret(r)?)),
+        profile_tag::LOGIN => Ok(Payload::Login(decode_login(r)?)),
+        profile_tag::CERTIFICATE => Ok(Payload::Certificate(decode_certificate(r)?)),
+        profile_tag::KEY => Ok(Payload::Key(decode_key(r)?)),
+        profile_tag::NOTE => Ok(Payload::Note(decode_note(r)?)),
+        profile_tag::PASSKEY => Ok(Payload::Passkey(decode_passkey(r)?)),
+        profile_tag::ITEM_METADATA => Ok(Payload::ItemMetadata(decode_item_metadata(r)?)),
+        profile_tag::FOLDER_LABEL => Ok(Payload::FolderLabel(decode_folder_label(r)?)),
+        profile_tag::WRAPPED_DEK => Ok(Payload::WrappedDek(decode_wrapped_dek(r)?)),
+        profile_tag::PRINCIPAL_KEY_BACKUP => {
+            Ok(Payload::PrincipalKeyBackup(decode_principal_key_backup(r)?))
+        }
+        profile_tag::WRAPPED_LOCAL_MK => Ok(Payload::WrappedLocalMk(decode_wrapped_local_mk(r)?)),
+        profile_tag::ATTACHMENT_META => Ok(Payload::AttachmentMeta(decode_attachment_meta(r)?)),
+        _ => Err(CodecError::UnsupportedVersionOrTag),
     }
 }
 
@@ -925,10 +1086,17 @@ fn validate_and_measure(payload: &Payload) -> Result<usize, CodecError> {
         Payload::Certificate(body) => measure_certificate(body)?,
         Payload::Key(body) => measure_key(body)?,
         Payload::Note(body) => measure_note(body)?,
+        Payload::Passkey(body) => measure_passkey(body)?,
         Payload::ItemMetadata(body) => measure_item_metadata(body)?,
         Payload::FolderLabel(body) => measure_folder_label(body)?,
         Payload::WrappedDek(_) | Payload::WrappedLocalMk(_) => 32,
         Payload::PrincipalKeyBackup(_) => 64,
+        Payload::AttachmentMeta(body) => measure_attachment_meta(body)?,
+        Payload::Extended {
+            inner,
+            custom_fields,
+            hotp,
+        } => measure_extended(inner, custom_fields, hotp.as_ref())?,
     };
     2usize.checked_add(body_len).ok_or(CodecError::TooLarge)
 }
@@ -1177,8 +1345,34 @@ fn measure_folder_label(body: &FolderLabelBody) -> Result<usize, CodecError> {
 }
 
 fn write_payload(payload: &Payload, buf: &mut [u8], pos: &mut usize) -> Result<(), CodecError> {
+    if let Payload::Extended {
+        inner,
+        custom_fields,
+        hotp,
+    } = payload
+    {
+        write_u8(buf, pos, CODEC_VERSION_V2)?;
+        write_u8(buf, pos, inner.profile_tag())?;
+        write_inner_body(inner, buf, pos)?;
+        write_custom_fields(buf, pos, custom_fields)?;
+        if let Some(h) = hotp {
+            write_u8(buf, pos, 1)?;
+            write_u8(buf, pos, h.alg as u8)?;
+            write_u8(buf, pos, h.digits)?;
+            write_slice(buf, pos, &h.counter.to_le_bytes())?;
+            write_u16_bytes(buf, pos, h.secret.expose())?;
+        } else {
+            write_u8(buf, pos, 0)?;
+        }
+        return Ok(());
+    }
+
     write_u8(buf, pos, CODEC_VERSION)?;
     write_u8(buf, pos, payload.profile_tag())?;
+    write_inner_body(payload, buf, pos)
+}
+
+fn write_inner_body(payload: &Payload, buf: &mut [u8], pos: &mut usize) -> Result<(), CodecError> {
     match payload {
         Payload::Secret(body) => write_secret(body, buf, pos),
         Payload::Login(body) => write_login(body, buf, pos),
@@ -1208,6 +1402,7 @@ fn write_payload(payload: &Payload, buf: &mut [u8], pos: &mut usize) -> Result<(
             }
             write_custom_fields(buf, pos, &body.custom_fields)
         }
+        Payload::Passkey(body) => write_passkey(body, buf, pos),
         Payload::ItemMetadata(body) => {
             write_u16_bytes(buf, pos, body.path.as_str().as_bytes())?;
             if let Some(id) = body.folder_id {
@@ -1238,6 +1433,8 @@ fn write_payload(payload: &Payload, buf: &mut [u8], pos: &mut usize) -> Result<(
             write_slice(buf, pos, body.encryption_sk.expose())
         }
         Payload::WrappedLocalMk(body) => write_slice(buf, pos, body.local_mk.expose()),
+        Payload::AttachmentMeta(body) => write_attachment_meta(body, buf, pos),
+        Payload::Extended { .. } => Err(CodecError::Refused),
     }
 }
 
@@ -1785,4 +1982,339 @@ fn decode_principal_key_backup(r: &mut Reader<'_>) -> Result<PrincipalKeyBackupB
 fn decode_wrapped_local_mk(r: &mut Reader<'_>) -> Result<WrappedLocalMkBody, CodecError> {
     let local_mk = KeyBytes::from_slice(r.take(32)?).ok_or(CodecError::Truncated)?;
     Ok(WrappedLocalMkBody { local_mk })
+}
+
+fn validate_passkey_keypair(
+    alg: PasskeyAlg,
+    private_key: &KeyBytes,
+    public_key: &[u8],
+) -> Result<(), CodecError> {
+    if public_key.is_empty() || public_key.len() > 512 {
+        return Err(CodecError::Refused);
+    }
+    if bool::from(private_key.expose().ct_eq(&[0u8; 32])) {
+        return Err(CodecError::Refused);
+    }
+    match alg {
+        PasskeyAlg::Es256 => {
+            let sk =
+                P256SecretKey::from_slice(private_key.expose()).map_err(|_| CodecError::Refused)?;
+            let sec1 = sk.public_key().to_sec1_bytes();
+            if sec1.len() != 65 || sec1[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+            let mut cose = [0u8; 77];
+            cose[..10]
+                .copy_from_slice(&[0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+            cose[10..42].copy_from_slice(&sec1[1..33]);
+            cose[42..45].copy_from_slice(&[0x22, 0x58, 0x20]);
+            cose[45..77].copy_from_slice(&sec1[33..65]);
+            let matches_raw = public_key.len() == sec1.len() && bool::from(public_key.ct_eq(&sec1));
+            let matches_cose =
+                public_key.len() == cose.len() && bool::from(public_key.ct_eq(&cose));
+            if !matches_raw && !matches_cose {
+                return Err(CodecError::Refused);
+            }
+            Ok(())
+        }
+        PasskeyAlg::Ed25519 => {
+            let sk = SigningKey::from_bytes(private_key.expose());
+            let vk = sk.verifying_key();
+            let vk_bytes = vk.as_bytes();
+            let mut cose = [0u8; 42];
+            cose[..10]
+                .copy_from_slice(&[0xA4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20]);
+            cose[10..42].copy_from_slice(vk_bytes);
+            let matches_raw =
+                public_key.len() == vk_bytes.len() && bool::from(public_key.ct_eq(vk_bytes));
+            let matches_cose =
+                public_key.len() == cose.len() && bool::from(public_key.ct_eq(&cose));
+            if !matches_raw && !matches_cose {
+                return Err(CodecError::Refused);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_passkey_body(body: &PasskeyBody) -> Result<(), CodecError> {
+    validate_rp_id(&body.rp_id).map_err(|_| CodecError::Refused)?;
+    if body.rp_name.len() > 128
+        || body.rp_name.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || body.rp_name.chars().any(char::is_control)
+        || body.user_name.len() > 256
+        || body.user_name.as_bytes().contains(&0)
+        || body.user_handle.is_empty()
+        || body.user_handle.len() > 64
+        || body.credential_id.is_empty()
+        || body.credential_id.len() > 1024
+    {
+        return Err(CodecError::Refused);
+    }
+    validate_passkey_keypair(body.alg, &body.private_key, &body.public_key)?;
+    Ok(())
+}
+
+fn measure_passkey(body: &PasskeyBody) -> Result<usize, CodecError> {
+    validate_passkey_body(body)?;
+    let base = 2
+        + body.rp_id.len()
+        + 2
+        + body.rp_name.len()
+        + 2
+        + body.user_name.len()
+        + 1
+        + body.user_handle.len()
+        + 2
+        + body.credential_id.len()
+        + 1
+        + 2
+        + 32
+        + 2
+        + body.public_key.len()
+        + 4
+        + 1
+        + 1;
+    base.checked_add(validate_custom_fields(&body.custom_fields)?)
+        .ok_or(CodecError::TooLarge)
+}
+
+fn write_passkey(body: &PasskeyBody, buf: &mut [u8], pos: &mut usize) -> Result<(), CodecError> {
+    write_u16_bytes(buf, pos, body.rp_id.as_bytes())?;
+    write_u16_bytes(buf, pos, body.rp_name.as_bytes())?;
+    write_u16_bytes(buf, pos, body.user_name.as_bytes())?;
+    write_u8_bytes(buf, pos, body.user_handle.expose())?;
+    write_u16_bytes(buf, pos, &body.credential_id)?;
+    write_u8(buf, pos, body.alg as u8)?;
+    write_u16_bytes(buf, pos, body.private_key.expose())?;
+    write_u16_bytes(buf, pos, &body.public_key)?;
+    write_slice(buf, pos, &body.sign_count.to_le_bytes())?;
+    write_u8(buf, pos, u8::from(body.backup_eligible))?;
+    write_u8(buf, pos, u8::from(body.backup_state))?;
+    write_custom_fields(buf, pos, &body.custom_fields)
+}
+
+fn decode_passkey(r: &mut Reader<'_>) -> Result<PasskeyBody, CodecError> {
+    let rp_id = r.read_u16_str(1, 253)?;
+    let rp_name = r.read_u16_str(0, 128)?;
+    let user_name = r.read_u16_secret_text(0, 256)?;
+    let uh_len = usize::from(r.read_u8()?);
+    if uh_len == 0 || uh_len > 64 {
+        return Err(CodecError::Refused);
+    }
+    let user_handle = SecretBytes::from_slice(r.take(uh_len)?);
+    let cred_len = usize::from(r.read_u16()?);
+    if cred_len == 0 || cred_len > 1024 {
+        return Err(CodecError::Refused);
+    }
+    let credential_id = r.take(cred_len)?.to_vec();
+    let alg = PasskeyAlg::from_byte(r.read_u8()?).ok_or(CodecError::Refused)?;
+    let priv_len = usize::from(r.read_u16()?);
+    if priv_len != 32 {
+        return Err(CodecError::Refused);
+    }
+    let private_key = KeyBytes::from_slice(r.take(32)?).ok_or(CodecError::Refused)?;
+    let pub_len = usize::from(r.read_u16()?);
+    if pub_len == 0 || pub_len > 512 {
+        return Err(CodecError::Refused);
+    }
+    let public_key = r.take(pub_len)?.to_vec();
+    let sign_count = r.read_u32()?;
+    let backup_eligible = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(CodecError::Refused),
+    };
+    let backup_state = match r.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(CodecError::Refused),
+    };
+    let custom_fields = decode_custom_fields(r)?;
+    let body = PasskeyBody {
+        rp_id,
+        rp_name,
+        user_name,
+        user_handle,
+        credential_id,
+        alg,
+        private_key,
+        public_key,
+        sign_count,
+        backup_eligible,
+        backup_state,
+        custom_fields,
+    };
+    validate_passkey_body(&body)?;
+    Ok(body)
+}
+
+fn validate_attachment_filename(name: &str) -> Result<(), CodecError> {
+    if name.is_empty()
+        || name.len() > 256
+        || name == "."
+        || name == ".."
+        || name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b':'))
+        || name.chars().any(char::is_control)
+    {
+        return Err(CodecError::Refused);
+    }
+    Ok(())
+}
+
+fn validate_attachment_meta(body: &AttachmentMetaBody) -> Result<(), CodecError> {
+    validate_attachment_filename(body.filename.as_str())?;
+    if body.content_type.is_empty()
+        || body.content_type.len() > 128
+        || body.content_type.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || body.content_type.chars().any(char::is_control)
+        || body.byte_len > MAX_ATTACHMENT_BYTES
+    {
+        return Err(CodecError::Refused);
+    }
+    Ok(())
+}
+
+fn measure_attachment_meta(body: &AttachmentMetaBody) -> Result<usize, CodecError> {
+    validate_attachment_meta(body)?;
+    Ok(2 + body.filename.len() + 1 + body.content_type.len() + 8 + 32)
+}
+
+fn write_attachment_meta(
+    body: &AttachmentMetaBody,
+    buf: &mut [u8],
+    pos: &mut usize,
+) -> Result<(), CodecError> {
+    write_u16_bytes(buf, pos, body.filename.as_bytes())?;
+    write_u8_bytes(buf, pos, body.content_type.as_bytes())?;
+    write_slice(buf, pos, &body.byte_len.to_le_bytes())?;
+    write_slice(buf, pos, &body.sha256)
+}
+
+fn decode_attachment_meta(r: &mut Reader<'_>) -> Result<AttachmentMetaBody, CodecError> {
+    let filename = r.read_u16_secret_text(1, 256)?;
+    let content_type = r.read_u8_str(1, 128)?;
+    let len_bytes = r.take(8)?;
+    let byte_len = u64::from_le_bytes(len_bytes.try_into().map_err(|_| CodecError::Truncated)?);
+    let sha256: [u8; 32] = r.take(32)?.try_into().map_err(|_| CodecError::Truncated)?;
+    let body = AttachmentMetaBody {
+        filename,
+        content_type,
+        byte_len,
+        sha256,
+    };
+    validate_attachment_meta(&body)?;
+    Ok(body)
+}
+
+fn validate_hotp_config(hotp: &HotpConfig) -> Result<usize, CodecError> {
+    if !matches!(hotp.digits, 6 | 8) || hotp.secret.is_empty() || hotp.secret.len() > 128 {
+        return Err(CodecError::Refused);
+    }
+    Ok(1 + 1 + 8 + 2 + hotp.secret.len())
+}
+
+fn validate_extended_combination(
+    inner: &Payload,
+    custom_fields: &[CustomField],
+    hotp: Option<&HotpConfig>,
+) -> Result<(), CodecError> {
+    match inner {
+        Payload::Secret(_) | Payload::Certificate(_) | Payload::Key(_) => {
+            if custom_fields.is_empty()
+                || custom_fields.len() > MAX_COLLECTION_ITEMS
+                || hotp.is_some()
+            {
+                return Err(CodecError::Refused);
+            }
+            Ok(())
+        }
+        Payload::Login(_) => {
+            if !custom_fields.is_empty() || hotp.is_none() {
+                return Err(CodecError::Refused);
+            }
+            Ok(())
+        }
+        Payload::Note(_)
+        | Payload::Passkey(_)
+        | Payload::ItemMetadata(_)
+        | Payload::FolderLabel(_)
+        | Payload::WrappedDek(_)
+        | Payload::PrincipalKeyBackup(_)
+        | Payload::WrappedLocalMk(_)
+        | Payload::AttachmentMeta(_)
+        | Payload::Extended { .. } => Err(CodecError::Refused),
+    }
+}
+
+fn measure_extended(
+    inner: &Payload,
+    custom_fields: &[CustomField],
+    hotp: Option<&HotpConfig>,
+) -> Result<usize, CodecError> {
+    validate_extended_combination(inner, custom_fields, hotp)?;
+    let inner_body_len = match inner {
+        Payload::Secret(b) => measure_secret(b)?,
+        Payload::Certificate(b) => measure_certificate(b)?,
+        Payload::Key(b) => measure_key(b)?,
+        Payload::Login(b) => measure_login(b)?,
+        _ => return Err(CodecError::Refused),
+    };
+    let cf_len = validate_custom_fields(custom_fields)?;
+    let hotp_len = match hotp {
+        Some(h) => 1 + validate_hotp_config(h)?,
+        None => 1,
+    };
+    inner_body_len
+        .checked_add(cf_len)
+        .and_then(|n| n.checked_add(hotp_len))
+        .ok_or(CodecError::TooLarge)
+}
+
+fn decode_extended(r: &mut Reader<'_>) -> Result<Payload, CodecError> {
+    let inner_tag = r.read_u8()?;
+    let inner = match inner_tag {
+        profile_tag::SECRET => Payload::Secret(decode_secret(r)?),
+        profile_tag::LOGIN => Payload::Login(decode_login(r)?),
+        profile_tag::CERTIFICATE => Payload::Certificate(decode_certificate(r)?),
+        profile_tag::KEY => Payload::Key(decode_key(r)?),
+        profile_tag::NOTE
+        | profile_tag::PASSKEY
+        | profile_tag::ITEM_METADATA
+        | profile_tag::FOLDER_LABEL
+        | profile_tag::WRAPPED_DEK
+        | profile_tag::PRINCIPAL_KEY_BACKUP
+        | profile_tag::WRAPPED_LOCAL_MK
+        | profile_tag::ATTACHMENT_META => return Err(CodecError::Refused),
+        _ => return Err(CodecError::UnsupportedVersionOrTag),
+    };
+    let custom_fields = decode_custom_fields(r)?;
+    let hotp = match r.read_u8()? {
+        0 => None,
+        1 => {
+            let alg = TotpAlg::from_byte(r.read_u8()?).ok_or(CodecError::Refused)?;
+            let digits = r.read_u8()?;
+            let counter_bytes: [u8; 8] =
+                r.take(8)?.try_into().map_err(|_| CodecError::Truncated)?;
+            let counter = u64::from_le_bytes(counter_bytes);
+            let secret = r.read_u16_secret(1, 128)?;
+            let cfg = HotpConfig {
+                alg,
+                digits,
+                counter,
+                secret,
+            };
+            validate_hotp_config(&cfg)?;
+            Some(cfg)
+        }
+        _ => return Err(CodecError::Refused),
+    };
+    validate_extended_combination(&inner, &custom_fields, hotp.as_ref())?;
+    Ok(Payload::Extended {
+        inner: Box::new(inner),
+        custom_fields,
+        hotp,
+    })
 }

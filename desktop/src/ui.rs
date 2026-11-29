@@ -599,6 +599,10 @@ impl DesktopApp {
                 }),
                 None,
             )),
+            VaultItemKind::Passkey => Err(
+                "Passkey creation is managed via WebAuthn/CLI and is not yet supported in this editor."
+                    .to_owned(),
+            ),
         }
     }
 
@@ -1412,6 +1416,7 @@ fn kind_badge_label(kind: VaultItemKind) -> &'static str {
         VaultItemKind::Key => "Key",
         VaultItemKind::Login => "Login",
         VaultItemKind::Note => "Note",
+        VaultItemKind::Passkey => "Passkey",
     }
 }
 
@@ -2140,7 +2145,7 @@ fn build_entry_editor_panel(
                     .build(k),
             );
         }
-        VaultItemKind::Secret | VaultItemKind::Note => {}
+        VaultItemKind::Secret | VaultItemKind::Note | VaultItemKind::Passkey => {}
     }
 
     form = form

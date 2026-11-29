@@ -17,8 +17,9 @@ use zeroize::Zeroizing;
 use crate::aad::{ContextAad, build_full_aad};
 use crate::error::SealError;
 use crate::header::{
-    AEAD_TAG_LEN, CipherId, HeaderExt, KdfId, KdfParams, KeyKind, MAX_DECODED_OUTER_BYTES,
-    OpenLimits, ParsedHeader, Pbkdf2Hash, parse_header,
+    AEAD_TAG_LEN, CipherId, HeaderExt, KdfId, KdfParams, KeyKind, MAX_ATTACHMENT_ENVELOPE_BYTES,
+    MAX_ATTACHMENT_PLAINTEXT_BYTES, MAX_DECODED_INNER_BYTES, MAX_DECODED_OUTER_BYTES,
+    MAX_ENVELOPE_BYTES, OpenLimits, ParsedHeader, Pbkdf2Hash, parse_header,
 };
 
 /// Write-side KDF configuration (`SealConfig::kdf`).
@@ -59,8 +60,10 @@ pub struct SealConfig {
     pub cipher: CipherId,
     /// KDF / key-agreement profile.
     pub kdf: WriteKdfConfig,
-    /// Maximum plaintext size permitted on `seal` (`MAX_DECODED_INNER_BYTES` or `MAX_DECODED_OUTER_BYTES`).
+    /// Maximum plaintext size permitted on `seal`.
     pub max_plaintext_len: usize,
+    /// Maximum total `VG01` envelope size permitted on `seal` (`<= MAX_ATTACHMENT_ENVELOPE_BYTES`).
+    pub max_envelope_bytes: usize,
 }
 
 impl SealConfig {
@@ -70,7 +73,8 @@ impl SealConfig {
         Self {
             cipher: CipherId::XChaCha20Poly1305,
             kdf: WriteKdfConfig::HkdfSha256,
-            max_plaintext_len: crate::header::MAX_DECODED_INNER_BYTES,
+            max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
         }
     }
 
@@ -81,6 +85,18 @@ impl SealConfig {
             cipher: CipherId::XChaCha20Poly1305,
             kdf: WriteKdfConfig::HkdfSha256,
             max_plaintext_len: MAX_DECODED_OUTER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
+        }
+    }
+
+    /// Default write configuration for encrypted attachments (`<= 16 MiB` plaintext, `<= 16,779,400` B envelope).
+    #[must_use]
+    pub const fn attachment_default() -> Self {
+        Self {
+            cipher: CipherId::XChaCha20Poly1305,
+            kdf: WriteKdfConfig::HkdfSha256,
+            max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES,
+            max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES,
         }
     }
 
@@ -95,7 +111,8 @@ impl SealConfig {
                 parallelism: 1,
                 salt_len: 32,
             },
-            max_plaintext_len: crate::header::MAX_DECODED_INNER_BYTES,
+            max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
         }
     }
 
@@ -105,7 +122,8 @@ impl SealConfig {
         Self {
             cipher: CipherId::XChaCha20Poly1305,
             kdf: WriteKdfConfig::X25519HkdfSha256,
-            max_plaintext_len: crate::header::MAX_DECODED_INNER_BYTES,
+            max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
         }
     }
 }
@@ -194,7 +212,7 @@ impl VgEnvelope {
             .checked_add(plaintext.len())
             .and_then(|n| n.checked_add(AEAD_TAG_LEN))
             .ok_or(SealError::Oversized)?;
-        if total_len > crate::header::MAX_ENVELOPE_BYTES {
+        if total_len > config.max_envelope_bytes || total_len > MAX_ATTACHMENT_ENVELOPE_BYTES {
             return Err(SealError::Oversized);
         }
 

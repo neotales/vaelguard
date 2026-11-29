@@ -1297,6 +1297,7 @@ impl ItemPayloadDto {
     /// # Errors
     /// Returns [`CodecError::Refused`] if text fields are invalid UTF-8 or payload is an internal
     /// metadata/wrapping profile.
+    #[allow(clippy::too_many_lines)]
     pub fn from_payload(payload: Payload) -> Result<Self, CodecError> {
         match payload {
             Payload::Secret(s) => Ok(Self::Secret(match s {
@@ -1396,7 +1397,10 @@ impl ItemPayloadDto {
             | Payload::FolderLabel(_)
             | Payload::WrappedDek(_)
             | Payload::PrincipalKeyBackup(_)
-            | Payload::WrappedLocalMk(_) => Err(CodecError::UnsupportedVersionOrTag),
+            | Payload::WrappedLocalMk(_)
+            | Payload::Passkey(_)
+            | Payload::AttachmentMeta(_)
+            | Payload::Extended { .. } => Err(CodecError::UnsupportedVersionOrTag),
         }
     }
 }

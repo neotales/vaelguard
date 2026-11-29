@@ -5,7 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{Id, KeyBytes, SecretBytes};
 use vaelsguard_seal::{
-    CipherId, FactorManifest, LocalFactorInput, LocalPasswordParams, OpenLimits,
+    CipherId, FactorManifest, LocalFactorInput, LocalPasswordParams, OpenLimits, YubiKeyResponse,
     combine_factors_and_seal_local_mk, unlock_local_mk,
 };
 
@@ -40,6 +40,16 @@ fuzz_target!(|data: &[u8]| {
         manifest_part,
         wrapped_part,
         &[LocalFactorInput::Password(&pwd)],
+        &limits,
+    );
+    let yk_resp = YubiKeyResponse::new([0x55u8; 20]);
+    let _ = unlock_local_mk(
+        &db_id,
+        slot_id,
+        1,
+        manifest_part,
+        wrapped_part,
+        &[LocalFactorInput::YubiKeyResponse(&yk_resp)],
         &limits,
     );
 

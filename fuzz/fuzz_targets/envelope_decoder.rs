@@ -191,16 +191,15 @@ fuzz_target!(|data: &[u8]| {
 
         // Fast Argon2id passphrase round-trip on small inputs.
         if data.len() <= 256 {
-            let fast_cfg = SealConfig {
-                cipher: cfg.cipher,
-                kdf: WriteKdfConfig::Argon2id {
-                    mem_kib: 19_456,
-                    time: 1,
-                    parallelism: 1,
-                    salt_len: 16,
-                },
-                max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            let mut fast_cfg = SealConfig::passphrase_default();
+            fast_cfg.cipher = cfg.cipher;
+            fast_cfg.kdf = WriteKdfConfig::Argon2id {
+                mem_kib: 19_456,
+                time: 1,
+                parallelism: 1,
+                salt_len: 16,
             };
+            fast_cfg.max_plaintext_len = MAX_DECODED_INNER_BYTES;
             if let Ok(pw_sealed) = VgEnvelope::seal(
                 &fast_cfg,
                 KeyMaterial::Passphrase(&pw),

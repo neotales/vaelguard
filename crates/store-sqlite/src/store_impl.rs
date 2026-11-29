@@ -10,15 +10,21 @@ use neotales_dbapi::{
 #[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use vaelsguard_core::{
-    ActorKind, ChangeEntityKind, ChangeOp, CreateItemRequest, EncryptionMode, EvalGrantRequest, Id,
-    ItemLinkKind, KeyStatus, KeyUsage, KeyVisibility, LoginMatchKind, ModePolicy, PolicyScopeKind,
-    PrincipalKind, PutItemVersionRequest, RotateVaultDekRequest, SlotLayer, StoreError, StoreKind,
-    Timestamp, Vault, VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog,
-    VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultItem, VaultItemKind, VaultItemLink,
-    VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalUnlockSlot,
-    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPath, VaultPrincipalKey,
-    VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote, encode_canonical_permissions,
-    encode_field_manifest, resolve_mode,
+    ActorKind, AgentPolicyEvalContext, AgentTokenConsumeRequest, AgentTokenConsumeResult,
+    AuditOutcome, ChangeEntityKind, ChangeOp, CreateItemRequest, EncryptionMode, EvalGrantRequest,
+    GrantEffect, Id, ItemLinkKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LoginMatchKind,
+    ModePolicy, PolicyScopeKind, PrincipalKind, PutItemVersionRequest, RotateVaultDekRequest,
+    SlotLayer, StoreError, StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken,
+    VaultAttachment, VaultAttachmentMeta, VaultAudit, VaultAuditInput, VaultCapability,
+    VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon,
+    VaultIconKind, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta,
+    VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot, VaultLoginIndex,
+    VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultPrincipalKey,
+    VaultSecretTag, VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote,
+    encode_agent_allowed_commands, encode_agent_allowed_fields, encode_agent_policy_ids,
+    encode_canonical_permissions, encode_field_manifest, evaluate_agent_policies, resolve_mode,
+    validate_agent_policy, validate_icon_id, validate_tag_key, validate_tag_value,
+    validate_token_prefix,
 };
 use vaelsguard_seal::{KeyKind, OpenLimits, VgEnvelope};
 
@@ -28,14 +34,15 @@ use crate::params::{
     read_bool, read_id, read_opt_ts, read_u32, read_u64, text, ts_p, u64_p,
 };
 use crate::rows::{
-    row_to_audit, row_to_cert_meta, row_to_change_log, row_to_folder, row_to_grant, row_to_item,
-    row_to_item_link, row_to_item_version, row_to_item_version_meta, row_to_key_meta,
-    row_to_key_slot, row_to_local_unlock_slot, row_to_policy, row_to_sync_cursor,
-    row_to_sync_remote, row_to_vault,
+    row_to_agent_policy, row_to_agent_token, row_to_attachment, row_to_attachment_meta,
+    row_to_audit, row_to_cert_meta, row_to_change_log, row_to_folder, row_to_grant, row_to_icon,
+    row_to_item, row_to_item_link, row_to_item_version, row_to_item_version_meta, row_to_key_meta,
+    row_to_key_slot, row_to_local_factor_hint, row_to_local_unlock_slot, row_to_policy,
+    row_to_sync_cursor, row_to_sync_remote, row_to_tag, row_to_vault,
 };
 use crate::tx_helpers::{
-    bump_sync_seq, count_rows, eval_grants_in_tx, eval_grants_with_denies_in_tx,
-    insert_audit_in_tx, insert_change_log, verify_folder_lineage,
+    bump_sync_seq, collect_ordered_ancestor_folders, count_rows, eval_grants_in_tx,
+    eval_grants_with_denies_in_tx, insert_audit_in_tx, insert_change_log, verify_folder_lineage,
 };
 
 #[cfg(feature = "sqlx-compat")]
@@ -375,11 +382,15 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         if let Some(pid) = folder.parent_id {
             verify_folder_lineage(&mut *tx, folder.tenant_id, folder.vault_id, pid, None).await?;
         }
+        if let Some(ref icon_id) = folder.icon_id {
+            validate_icon_id(icon_id)?;
+        }
         let params = [
             id(folder.id),
             id(folder.tenant_id),
             id(folder.vault_id),
             opt_id(folder.parent_id),
+            opt_text(folder.icon_id.as_deref()),
             bytes(&folder.label_cipher),
             i64_p(i64::from(folder.dek_epoch)),
             opt_u32_p(folder.outer_dek_epoch),
@@ -389,8 +400,8 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             u64_p(folder.row_version)?,
         ];
         tx.execute_async(
-            "INSERT INTO vault_folder (id, tenant_id, vault_id, parent_id, label_cipher, dek_epoch, outer_dek_epoch, created_at, updated_at, deleted_at, row_version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO vault_folder (id, tenant_id, vault_id, parent_id, icon_id, label_cipher, dek_epoch, outer_dek_epoch, created_at, updated_at, deleted_at, row_version) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             QueryOptions::new().bind_all(&params),
         )
         .await
@@ -2045,6 +2056,612 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         }
         tx.commit_async().await.map_err(map_db_error)
     }
+
+    async fn upsert_icon(&self, icon: &VaultIcon) -> Result<(), StoreError> {
+        icon.validate()?;
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let params = [
+            text(&icon.id),
+            id(icon.tenant_id),
+            id(icon.vault_id),
+            text(match icon.kind {
+                VaultIconKind::BuiltIn => "built_in",
+                VaultIconKind::CustomPng => "custom_png",
+            }),
+            opt_text(icon.slug.as_ref().map(VaultSlug::as_str)),
+            opt_bytes(icon.bytes.as_deref()),
+            icon.width
+                .map_or_else(|| opt_u32_p(None), |w| i64_p(i64::from(w))),
+            icon.height
+                .map_or_else(|| opt_u32_p(None), |h| i64_p(i64::from(h))),
+            opt_bytes(icon.sha256.as_ref().map(<[u8; 32]>::as_slice)),
+            ts_p(icon.created_at)?,
+        ];
+        tx.execute_async(
+            "INSERT INTO vault_icons \
+             (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(tenant_id, vault_id, id) DO UPDATE SET \
+              png_bytes = excluded.png_bytes, \
+              width = excluded.width, \
+              height = excluded.height",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    async fn get_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        icon_id: &str,
+    ) -> Result<VaultIcon, StoreError> {
+        validate_icon_id(icon_id)?;
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id), text(icon_id)];
+        let row = session
+            .fetch_first_async(
+                "SELECT * FROM vault_icons WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        row_to_icon(&row)
+    }
+
+    async fn list_icons(&self, tenant_id: Id, vault_id: Id) -> Result<Vec<VaultIcon>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT * FROM vault_icons WHERE tenant_id = ? AND vault_id = ? ORDER BY created_at ASC, id ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(512, 16 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_icon).collect()
+    }
+
+    async fn delete_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        icon_id: &str,
+    ) -> Result<(), StoreError> {
+        validate_icon_id(icon_id)?;
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let params = [id(tenant_id), id(vault_id), text(icon_id)];
+        let in_items = count_rows(
+            &mut *tx,
+            "SELECT count(*) AS cnt FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND icon_id = ? AND icon_id IS NOT NULL",
+            &params,
+        )
+        .await?;
+        let in_folders = count_rows(
+            &mut *tx,
+            "SELECT count(*) AS cnt FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND icon_id = ? AND icon_id IS NOT NULL",
+            &params,
+        )
+        .await?;
+        if in_items > 0 || in_folders > 0 {
+            return Err(StoreError::Conflict);
+        }
+        let deleted = tx
+            .execute_async(
+                "DELETE FROM vault_icons WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if deleted == 0 {
+            return Err(StoreError::NotFound);
+        }
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    async fn set_item_tags(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        tags: &[VaultSecretTag],
+        now: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = set_item_tags_tx(&mut *tx, tenant_id, vault_id, item_id, tags, now).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn list_item_tags(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<Vec<VaultSecretTag>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id), id(item_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT * FROM vault_secret_tags WHERE tenant_id = ? AND vault_id = ? AND item_id = ? ORDER BY tag_key ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(64, 262_144).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_tag).collect()
+    }
+
+    async fn find_item_ids_by_tag(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        tag_key: &str,
+        tag_value: Option<&str>,
+    ) -> Result<Vec<Id>, StoreError> {
+        validate_tag_key(tag_key)?;
+        if let Some(val) = tag_value {
+            validate_tag_value(val)?;
+        }
+        let mut session = self.acquire_configured().await?;
+        let rows = if let Some(val) = tag_value {
+            let params = [id(tenant_id), id(vault_id), text(tag_key), text(val)];
+            session
+                .fetch_all_async(
+                    "SELECT t.item_id FROM vault_secret_tags t \
+                     JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
+                     WHERE t.tenant_id = ? AND t.vault_id = ? AND t.tag_key = ? AND t.has_value = 1 AND t.tag_value = ? \
+                       AND i.deleted_at IS NULL \
+                     ORDER BY t.item_id ASC",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+        } else {
+            let params = [id(tenant_id), id(vault_id), text(tag_key)];
+            session
+                .fetch_all_async(
+                    "SELECT t.item_id FROM vault_secret_tags t \
+                     JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
+                     WHERE t.tenant_id = ? AND t.vault_id = ? AND t.tag_key = ? \
+                       AND i.deleted_at IS NULL \
+                     ORDER BY t.item_id ASC",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+        };
+        rows.iter().map(|r| read_id(r, "item_id")).collect()
+    }
+
+    async fn put_attachment(
+        &self,
+        attachment: &VaultAttachment,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = put_attachment_tx(&mut *tx, attachment, audit).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn list_attachment_meta(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<Vec<VaultAttachmentMeta>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id), id(item_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT id, tenant_id, vault_id, item_id, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
+                 meta_cipher, plaintext_size, created_by_kind, created_by_id, created_at \
+                 FROM vault_secret_files \
+                 WHERE tenant_id = ? AND vault_id = ? AND item_id = ? \
+                 ORDER BY created_at ASC, id ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(256, 4 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_attachment_meta).collect()
+    }
+
+    async fn get_attachment(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        attachment_id: Id,
+    ) -> Result<VaultAttachment, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id), id(attachment_id)];
+        let row = session
+            .fetch_first_async(
+                "SELECT id, tenant_id, vault_id, item_id, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
+                 meta_cipher, ciphertext, plaintext_size, created_by_kind, created_by_id, created_at \
+                 FROM vault_secret_files WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 20 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        row_to_attachment(&row)
+    }
+
+    async fn delete_attachment(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        attachment_id: Id,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let params = [id(tenant_id), id(vault_id), id(attachment_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT item_id FROM vault_secret_files WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        let item_id = read_id(&existing, "item_id")?;
+        let _ = item_id;
+        tx.execute_async(
+            "DELETE FROM vault_secret_files WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+        let sync_seq = bump_sync_seq(&mut *tx, tenant_id, vault_id, now).await?;
+        insert_change_log(
+            &mut *tx,
+            vault_id,
+            sync_seq,
+            tenant_id,
+            None,
+            ChangeEntityKind::Attachment,
+            attachment_id,
+            None,
+            ChangeOp::Delete,
+            now,
+        )
+        .await?;
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn upsert_passkey_index(&self, index: &VaultPasskeyIndex) -> Result<(), StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let params = [
+            id(index.item_id),
+            id(index.tenant_id),
+            id(index.vault_id),
+            i64_p(i64::from(index.dek_epoch)),
+            bytes(&index.rp_id_hmac),
+            bytes(&index.cred_id_hmac),
+        ];
+        tx.execute_async(
+            "INSERT INTO vault_passkey_index \
+             (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
+             VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
+             ON CONFLICT(item_id, cred_id_hmac) DO UPDATE SET \
+              dek_epoch = excluded.dek_epoch, \
+              rp_id_hmac = excluded.rp_id_hmac",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    async fn list_passkeys_by_rp(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        rp_id_hmac: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<Vec<VaultItem>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id), bytes(rp_id_hmac), ts_p(now)?];
+        let rows = session
+            .fetch_all_async(
+                "SELECT i.* FROM vault_passkey_index idx \
+                 JOIN vault_secrets i ON i.tenant_id = idx.tenant_id AND i.vault_id = idx.vault_id AND i.id = idx.item_id \
+                 WHERE idx.tenant_id = ? AND idx.vault_id = ? AND idx.rp_id_hmac = ? \
+                   AND i.deleted_at IS NULL AND i.disabled = 0 AND (i.expires_at IS NULL OR i.expires_at > ?) \
+                 ORDER BY i.updated_at DESC, i.id DESC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_item).collect()
+    }
+
+    async fn upsert_agent_policy(
+        &self,
+        policy: &VaultAgentPolicy,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = upsert_agent_policy_tx(&mut *tx, policy, audit).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn list_agent_policies(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        include_revoked: bool,
+    ) -> Result<Vec<VaultAgentPolicy>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id)];
+        let sql = if include_revoked {
+            "SELECT * FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ? ORDER BY created_at ASC, id ASC"
+        } else {
+            "SELECT * FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ? AND revoked_at IS NULL ORDER BY created_at ASC, id ASC"
+        };
+        let rows = session
+            .fetch_all_async(
+                sql,
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_agent_policy).collect()
+    }
+
+    async fn revoke_agent_policy(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        policy_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let now_p = ts_p(now)?;
+        let params = [
+            now_p.clone(),
+            now_p,
+            id(tenant_id),
+            id(vault_id),
+            id(policy_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault_agent_policy SET revoked_at = ?, updated_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ? AND revoked_at IS NULL AND row_version = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
+        let sync_seq = bump_sync_seq(&mut *tx, tenant_id, vault_id, now).await?;
+        insert_change_log(
+            &mut *tx,
+            vault_id,
+            sync_seq,
+            tenant_id,
+            None,
+            ChangeEntityKind::AgentPolicy,
+            policy_id,
+            None,
+            ChangeOp::Delete,
+            now,
+        )
+        .await?;
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn create_agent_token(
+        &self,
+        token: &VaultAgentToken,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        create_agent_token_tx(&mut *tx, token, audit).await?;
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    async fn list_agent_tokens(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        include_revoked: bool,
+    ) -> Result<Vec<VaultAgentToken>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id)];
+        let sql = if include_revoked {
+            "SELECT * FROM vault_agent_token WHERE tenant_id = ? AND vault_id = ? ORDER BY created_at ASC, id ASC"
+        } else {
+            "SELECT * FROM vault_agent_token WHERE tenant_id = ? AND vault_id = ? AND revoked_at IS NULL ORDER BY created_at ASC, id ASC"
+        };
+        let rows = session
+            .fetch_all_async(
+                sql,
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(1024, 2 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_agent_token).collect()
+    }
+
+    async fn revoke_agent_token(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        token_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let params = [
+            ts_p(now)?,
+            id(tenant_id),
+            id(vault_id),
+            id(token_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault_agent_token SET revoked_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ? AND revoked_at IS NULL AND row_version = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    async fn verify_and_consume_agent_token(
+        &self,
+        req: &AgentTokenConsumeRequest,
+    ) -> Result<AgentTokenConsumeResult, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let res = verify_and_consume_agent_token_tx(&mut *tx, req).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(res)
+    }
+
+    async fn upsert_local_factor_hint(
+        &self,
+        hint: &VaultLocalFactorHint,
+    ) -> Result<(), StoreError> {
+        hint.validate()?;
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let now = time::OffsetDateTime::now_utc();
+        let params = [
+            id(hint.slot_id),
+            i64_p(i64::from(hint.factor_idx)),
+            text(hint.factor_kind.as_str()),
+            text(&hint.hint_json),
+            ts_p(now)?,
+        ];
+        tx.execute_async(
+            "INSERT INTO vault_local_factor_hint \
+             (slot_id, factor_idx, factor_kind, hint_json, updated_at) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT(slot_id, factor_idx) DO UPDATE SET \
+              factor_kind = excluded.factor_kind, \
+              hint_json = excluded.hint_json, \
+              updated_at = excluded.updated_at",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+        tx.commit_async().await.map_err(map_db_error)
+    }
+
+    async fn list_local_factor_hints(
+        &self,
+        slot_id: Id,
+    ) -> Result<Vec<VaultLocalFactorHint>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(slot_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT * FROM vault_local_factor_hint WHERE slot_id = ? ORDER BY factor_idx ASC",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(8, 32_768).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        rows.iter().map(row_to_local_factor_hint).collect()
+    }
 }
 
 fn validate_key_slot_envelope(slot: &VaultKeySlot) -> Result<(), StoreError> {
@@ -2564,6 +3181,10 @@ async fn create_item_tx(
         verify_folder_lineage(tx, req.item.tenant_id, req.item.vault_id, fid, None).await?;
     }
 
+    if let Some(ref icon_id) = req.item.icon_id {
+        validate_icon_id(icon_id)?;
+    }
+
     let item_params = [
         id(req.item.id),
         id(req.item.tenant_id),
@@ -2572,6 +3193,7 @@ async fn create_item_tx(
         text(req.item.item_kind.as_str()),
         text(req.item.path.as_str()),
         opt_text(req.item.title.as_deref()),
+        opt_text(req.item.icon_id.as_deref()),
         bytes(&req.item.metadata_cipher),
         opt_id(req.item.current_version_id),
         u64_p(req.item.current_version_num)?,
@@ -2590,10 +3212,10 @@ async fn create_item_tx(
     ];
     tx.execute_async(
         "INSERT INTO vault_secrets \
-         (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, \
+         (id, tenant_id, vault_id, folder_id, item_kind, path, title, icon_id, metadata_cipher, current_version_id, \
           current_version_num, dek_epoch, outer_dek_epoch, disabled, expires_at, deleted_at, created_by_kind, \
           created_by_id, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         QueryOptions::new().bind_all(&item_params),
     )
     .await
@@ -3065,7 +3687,7 @@ async fn purge_item_tx(
     let kind_str: String = item_row.read("item_kind").map_err(map_db_error)?;
     let item_kind = VaultItemKind::parse(&kind_str)?;
 
-    // Block purge if any link references this item.
+    // Block purge if any link or agent policy references this item.
     let link_params = [id(tenant_id), id(item_id), id(item_id)];
     let link_count = count_rows(
         tx,
@@ -3076,37 +3698,30 @@ async fn purge_item_tx(
     if link_count > 0 {
         return Err(StoreError::Conflict);
     }
+    let policy_count = count_rows(
+        tx,
+        "SELECT count(*) AS cnt FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND item_id IS NOT NULL",
+        &lookup,
+    )
+    .await?;
+    if policy_count > 0 {
+        return Err(StoreError::Conflict);
+    }
 
-    tx.execute_async(
+    for sql in [
         "DELETE FROM vault_grant WHERE tenant_id = ? AND vault_id = ? AND scope_kind = 'item' AND item_id = ?",
-        QueryOptions::new().bind_all(&lookup),
-    )
-    .await
-    .map_err(map_db_error)?;
-    tx.execute_async(
+        "DELETE FROM vault_secret_tags WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+        "DELETE FROM vault_secret_files WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+        "DELETE FROM vault_passkey_index WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
         "DELETE FROM vault_login_index WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
-        QueryOptions::new().bind_all(&lookup),
-    )
-    .await
-    .map_err(map_db_error)?;
-    tx.execute_async(
         "DELETE FROM vault_key_meta WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
-        QueryOptions::new().bind_all(&lookup),
-    )
-    .await
-    .map_err(map_db_error)?;
-    tx.execute_async(
         "DELETE FROM vault_cert_meta WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
-        QueryOptions::new().bind_all(&lookup),
-    )
-    .await
-    .map_err(map_db_error)?;
-    tx.execute_async(
         "DELETE FROM vault_secret_versions WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
-        QueryOptions::new().bind_all(&lookup),
-    )
-    .await
-    .map_err(map_db_error)?;
+    ] {
+        tx.execute_async(sql, QueryOptions::new().bind_all(&lookup))
+            .await
+            .map_err(map_db_error)?;
+    }
 
     let del_item_params = [
         id(tenant_id),
@@ -3222,4 +3837,506 @@ async fn validate_link_targets_tx(
         return Err(StoreError::Refused);
     }
     Ok(())
+}
+
+async fn set_item_tags_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    tags: &[VaultSecretTag],
+    now: Timestamp,
+) -> Result<u64, StoreError> {
+    if tags.len() > 32 {
+        return Err(StoreError::Invalid);
+    }
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for tag in tags {
+        if tag.tenant_id != tenant_id || tag.vault_id != vault_id || tag.item_id != item_id {
+            return Err(StoreError::Invalid);
+        }
+        tag.validate()?;
+        if !seen_keys.insert(tag.tag_key.as_str()) {
+            return Err(StoreError::Invalid);
+        }
+    }
+    check_write_policy_guards_tx(tx, tenant_id, vault_id).await?;
+
+    let lookup = [id(tenant_id), id(vault_id), id(item_id)];
+    let item_row = tx
+        .fetch_first_async(
+            "SELECT folder_id, deleted_at FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&lookup)
+                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+    if read_opt_ts(&item_row, "deleted_at")?.is_some() {
+        return Err(StoreError::Conflict);
+    }
+    let folder_id = crate::params::read_opt_id(&item_row, "folder_id")?;
+
+    tx.execute_async(
+        "DELETE FROM vault_secret_tags WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+        QueryOptions::new().bind_all(&lookup),
+    )
+    .await
+    .map_err(map_db_error)?;
+
+    for tag in tags {
+        let params = [
+            id(tag.tenant_id),
+            id(tag.vault_id),
+            id(tag.item_id),
+            text(&tag.tag_key),
+            bool_p(tag.tag_value.is_some()),
+            text(tag.tag_value.as_deref().unwrap_or("")),
+            ts_p(tag.created_at)?,
+        ];
+        tx.execute_async(
+            "INSERT INTO vault_secret_tags \
+             (tenant_id, vault_id, item_id, tag_key, has_value, tag_value, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    }
+
+    let sync_seq = bump_sync_seq(tx, tenant_id, vault_id, now).await?;
+    insert_change_log(
+        tx,
+        vault_id,
+        sync_seq,
+        tenant_id,
+        folder_id,
+        ChangeEntityKind::Tag,
+        item_id,
+        None,
+        ChangeOp::Upsert,
+        now,
+    )
+    .await?;
+    Ok(sync_seq)
+}
+
+async fn put_attachment_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    attachment: &VaultAttachment,
+    audit: Option<VaultAuditInput>,
+) -> Result<u64, StoreError> {
+    let m = &attachment.meta;
+    if m.plaintext_size > 16_777_216
+        || m.meta_cipher.len() < 73
+        || !(73..=16_779_400).contains(&attachment.ciphertext.len())
+    {
+        return Err(StoreError::Invalid);
+    }
+    check_write_policy_guards_tx(tx, m.tenant_id, m.vault_id).await?;
+
+    let item_lookup = [id(m.tenant_id), id(m.vault_id), id(m.item_id)];
+    let item_row = tx
+        .fetch_first_async(
+            "SELECT folder_id, deleted_at FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&item_lookup)
+                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+    if read_opt_ts(&item_row, "deleted_at")?.is_some() {
+        return Err(StoreError::Conflict);
+    }
+    let folder_id = crate::params::read_opt_id(&item_row, "folder_id")?;
+
+    let params = [
+        id(m.id),
+        id(m.tenant_id),
+        id(m.vault_id),
+        id(m.item_id),
+        id(m.dek_id),
+        i64_p(i64::from(m.dek_epoch)),
+        opt_id(m.outer_dek_id),
+        opt_u32_p(m.outer_dek_epoch),
+        bytes(&m.meta_cipher),
+        bytes(&attachment.ciphertext),
+        u64_p(m.plaintext_size)?,
+        text(m.created_by_kind.as_str()),
+        opt_id(m.created_by_id),
+        ts_p(m.created_at)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_secret_files \
+         (id, tenant_id, vault_id, item_id, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
+          meta_cipher, ciphertext, plaintext_size, created_by_kind, created_by_id, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        QueryOptions::new().bind_all(&params),
+    )
+    .await
+    .map_err(map_db_error)?;
+
+    let sync_seq = bump_sync_seq(tx, m.tenant_id, m.vault_id, m.created_at).await?;
+    insert_change_log(
+        tx,
+        m.vault_id,
+        sync_seq,
+        m.tenant_id,
+        folder_id,
+        ChangeEntityKind::Attachment,
+        m.id,
+        None,
+        ChangeOp::Upsert,
+        m.created_at,
+    )
+    .await?;
+    if let Some(a) = audit {
+        insert_audit_in_tx(tx, a).await?;
+    }
+    Ok(sync_seq)
+}
+
+async fn upsert_agent_policy_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    policy: &VaultAgentPolicy,
+    audit: Option<VaultAuditInput>,
+) -> Result<u64, StoreError> {
+    validate_agent_policy(policy)?;
+    let fields_json = encode_agent_allowed_fields(&policy.allowed_fields)?;
+    let cmds_json = encode_agent_allowed_commands(&policy.allowed_commands)?;
+
+    let params = [
+        id(policy.id),
+        id(policy.tenant_id),
+        id(policy.vault_id),
+        text(&policy.name),
+        opt_text(policy.description.as_deref()),
+        text(policy.effect.as_str()),
+        opt_id(policy.folder_id),
+        bool_p(policy.include_subfolders),
+        opt_id(policy.item_id),
+        opt_text(policy.path_pattern.as_deref()),
+        opt_text(policy.tag_key.as_deref()),
+        opt_text(policy.tag_value.as_deref()),
+        text(&fields_json),
+        bool_p(policy.can_use),
+        bool_p(policy.can_read_meta),
+        bool_p(policy.can_reveal),
+        bool_p(policy.can_write),
+        text(&cmds_json),
+        i64_p(i64::from(policy.priority)),
+        bool_p(policy.disabled),
+        ts_p(policy.created_at)?,
+        ts_p(policy.updated_at)?,
+        opt_ts_p(policy.revoked_at)?,
+        u64_p(policy.row_version)?,
+    ];
+    let affected = tx
+        .execute_async(
+            "INSERT INTO vault_agent_policy \
+             (id, tenant_id, vault_id, name, description, effect, folder_id, include_subfolders, item_id, \
+              path_pattern, tag_key, tag_value, allowed_fields, can_use, can_read_meta, can_reveal, \
+              can_write, allowed_commands, priority, disabled, created_at, updated_at, revoked_at, row_version) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET \
+              name = excluded.name, \
+              description = excluded.description, \
+              include_subfolders = excluded.include_subfolders, \
+              path_pattern = excluded.path_pattern, \
+              tag_key = excluded.tag_key, \
+              tag_value = excluded.tag_value, \
+              allowed_fields = excluded.allowed_fields, \
+              can_use = excluded.can_use, \
+              can_read_meta = excluded.can_read_meta, \
+              can_reveal = excluded.can_reveal, \
+              can_write = excluded.can_write, \
+              allowed_commands = excluded.allowed_commands, \
+              priority = excluded.priority, \
+              disabled = excluded.disabled, \
+              updated_at = excluded.updated_at, \
+              row_version = vault_agent_policy.row_version + 1 \
+             WHERE vault_agent_policy.tenant_id = excluded.tenant_id \
+               AND vault_agent_policy.vault_id = excluded.vault_id \
+               AND vault_agent_policy.revoked_at IS NULL",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if affected == 0 {
+        return Err(StoreError::Conflict);
+    }
+
+    let sync_seq = bump_sync_seq(tx, policy.tenant_id, policy.vault_id, policy.updated_at).await?;
+    insert_change_log(
+        tx,
+        policy.vault_id,
+        sync_seq,
+        policy.tenant_id,
+        policy.folder_id,
+        ChangeEntityKind::AgentPolicy,
+        policy.id,
+        None,
+        ChangeOp::Upsert,
+        policy.updated_at,
+    )
+    .await?;
+    if let Some(a) = audit {
+        insert_audit_in_tx(tx, a).await?;
+    }
+    Ok(sync_seq)
+}
+
+async fn create_agent_token_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    token: &VaultAgentToken,
+    audit: Option<VaultAuditInput>,
+) -> Result<(), StoreError> {
+    validate_token_prefix(&token.token_prefix)?;
+    if token.label.is_empty()
+        || token.label.len() > 128
+        || token.label.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || token.max_uses == Some(0)
+        || token.used_count != 0
+        || token.expires_at.is_some_and(|exp| exp <= token.created_at)
+    {
+        return Err(StoreError::Invalid);
+    }
+    let policy_json = encode_agent_policy_ids(&token.policy_ids)?;
+    for &pid in &token.policy_ids {
+        let p = [id(token.tenant_id), id(token.vault_id), id(pid)];
+        let row = tx
+            .fetch_first_async(
+                "SELECT revoked_at FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&p)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        if read_opt_ts(&row, "revoked_at")?.is_some() {
+            return Err(StoreError::Revoked);
+        }
+    }
+
+    let max_uses_p = match token.max_uses {
+        Some(v) => u64_p(v)?,
+        None => opt_u32_p(None),
+    };
+    let params = [
+        id(token.id),
+        id(token.tenant_id),
+        id(token.vault_id),
+        text(&token.label),
+        text(&token.token_prefix),
+        bytes(&token.token_hash),
+        text(&policy_json),
+        opt_ts_p(token.expires_at)?,
+        max_uses_p,
+        u64_p(token.used_count)?,
+        opt_ts_p(token.last_used_at)?,
+        ts_p(token.created_at)?,
+        opt_ts_p(token.revoked_at)?,
+        u64_p(token.row_version)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_agent_token \
+         (id, tenant_id, vault_id, label, token_prefix, token_hash, policy_ids, \
+          expires_at, max_uses, used_count, last_used_at, created_at, revoked_at, row_version) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        QueryOptions::new().bind_all(&params),
+    )
+    .await
+    .map_err(map_db_error)?;
+    if let Some(a) = audit {
+        insert_audit_in_tx(tx, a).await?;
+    }
+    Ok(())
+}
+
+async fn load_active_item_for_agent_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: &AgentTokenConsumeRequest,
+) -> Result<(Option<Id>, VaultPath), StoreError> {
+    let item_lookup = [id(req.tenant_id), id(req.vault_id), id(req.item_id)];
+    let row = tx
+        .fetch_first_async(
+            "SELECT folder_id, item_kind, path, disabled, expires_at, deleted_at \
+             FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&item_lookup)
+                .limit(RowLimit::new(1, 2048).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::Denied)?;
+    let disabled = read_bool(&row, "disabled")?;
+    let deleted_at = read_opt_ts(&row, "deleted_at")?;
+    let expires_at = read_opt_ts(&row, "expires_at")?;
+    if disabled || deleted_at.is_some() || expires_at.is_some_and(|exp| exp <= req.now) {
+        return Err(StoreError::Denied);
+    }
+    let kind_str: String = row.read("item_kind").map_err(map_db_error)?;
+    if VaultItemKind::parse(&kind_str)? == VaultItemKind::Key {
+        let key_row = tx
+            .fetch_first_async(
+                "SELECT revoked_at FROM vault_key_meta WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+                QueryOptions::new()
+                    .bind_all(&item_lookup)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if key_row
+            .as_ref()
+            .and_then(|r| read_opt_ts(r, "revoked_at").ok().flatten())
+            .is_some()
+        {
+            return Err(StoreError::Denied);
+        }
+    }
+    let folder_id = crate::params::read_opt_id(&row, "folder_id")?;
+    let path_str: String = row.read("path").map_err(map_db_error)?;
+    let path = VaultPath::parse(&path_str).map_err(|_| StoreError::Corrupt)?;
+    Ok((folder_id, path))
+}
+
+async fn load_tags_and_policies_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+) -> Result<(Vec<(String, String)>, Vec<VaultAgentPolicy>), StoreError> {
+    let item_lookup = [id(tenant_id), id(vault_id), id(item_id)];
+    let tag_rows = tx
+        .fetch_all_async(
+            "SELECT * FROM vault_secret_tags WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+            QueryOptions::new()
+                .bind_all(&item_lookup)
+                .limit(RowLimit::new(64, 262_144).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    let mut tags = Vec::with_capacity(tag_rows.len());
+    for row in &tag_rows {
+        let t = row_to_tag(row)?;
+        tags.push((t.tag_key, t.tag_value.unwrap_or_default()));
+    }
+
+    let vault_lookup = [id(tenant_id), id(vault_id)];
+    let policy_rows = tx
+        .fetch_all_async(
+            "SELECT * FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ?",
+            QueryOptions::new()
+                .bind_all(&vault_lookup)
+                .limit(RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    let policies: Vec<VaultAgentPolicy> = policy_rows
+        .iter()
+        .map(row_to_agent_policy)
+        .collect::<Result<_, _>>()?;
+    Ok((tags, policies))
+}
+
+async fn verify_and_consume_agent_token_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: &AgentTokenConsumeRequest,
+) -> Result<AgentTokenConsumeResult, StoreError> {
+    if validate_token_prefix(&req.token_prefix).is_err() {
+        return Err(StoreError::Denied);
+    }
+    let tok_params = [text(&req.token_prefix)];
+    let tok_row = tx
+        .fetch_first_async(
+            "SELECT * FROM vault_agent_token WHERE token_prefix = ?",
+            QueryOptions::new()
+                .bind_all(&tok_params)
+                .limit(RowLimit::new(1, 8192).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::Denied)?;
+    let mut token = row_to_agent_token(&tok_row)?;
+
+    // Verify full 256-bit SHA-256 token hash in constant time BEFORE status/scope checks.
+    if KeyBytes::new(token.token_hash) != req.presented_token_hash {
+        return Err(StoreError::Denied);
+    }
+    if token.tenant_id != req.tenant_id
+        || token.vault_id != req.vault_id
+        || token.revoked_at.is_some()
+        || token.expires_at.is_some_and(|exp| exp <= req.now)
+        || token.max_uses.is_some_and(|max| token.used_count >= max)
+    {
+        return Err(StoreError::Denied);
+    }
+
+    let (folder_id, item_path) = load_active_item_for_agent_tx(tx, req).await?;
+    let folder_ancestors =
+        collect_ordered_ancestor_folders(tx, req.tenant_id, req.vault_id, folder_id).await?;
+    let (tags, policies) =
+        load_tags_and_policies_tx(tx, req.tenant_id, req.vault_id, req.item_id).await?;
+
+    let ctx = AgentPolicyEvalContext {
+        tenant_id: req.tenant_id,
+        vault_id: req.vault_id,
+        item_id: Some(req.item_id),
+        item_path: Some(&item_path),
+        folder_ancestors: &folder_ancestors,
+        tags: &tags,
+        capability: req.capability,
+        field_name: req.field_name.as_deref(),
+        command: req.command.as_deref(),
+    };
+    let decision = evaluate_agent_policies(&token, &policies, &ctx);
+    if decision.effect != GrantEffect::Allow {
+        return Err(StoreError::Denied);
+    }
+
+    let now_p = ts_p(req.now)?;
+    let inc_params = [now_p.clone(), id(token.id), u64_p(token.used_count)?, now_p];
+    let affected = tx
+        .execute_async(
+            "UPDATE vault_agent_token \
+             SET used_count = used_count + 1, last_used_at = ?, row_version = row_version + 1 \
+             WHERE id = ? AND used_count = ? AND (max_uses IS NULL OR used_count < max_uses) \
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            QueryOptions::new().bind_all(&inc_params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if affected == 0 {
+        return Err(StoreError::Denied);
+    }
+
+    token.used_count = token.used_count.saturating_add(1);
+    token.last_used_at = Some(req.now);
+    token.row_version = token.row_version.saturating_add(1);
+
+    insert_audit_in_tx(
+        tx,
+        VaultAuditInput {
+            id: Id::now_v7(),
+            tenant_id: Some(req.tenant_id),
+            vault_id: Some(req.vault_id),
+            actor_kind: ActorKind::ServiceAccount,
+            actor_id: None,
+            token_id: Some(token.id),
+            action: format!("agent.{}", req.capability.as_str()),
+            subject_kind: Some("item".to_owned()),
+            subject_id: Some(req.item_id),
+            outcome: AuditOutcome::Ok,
+            ip: None,
+            user_agent: None,
+            detail_code: None,
+            created_at: req.now,
+        },
+    )
+    .await?;
+
+    Ok(AgentTokenConsumeResult { token, decision })
 }

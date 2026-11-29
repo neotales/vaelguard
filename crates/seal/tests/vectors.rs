@@ -5,9 +5,13 @@ use vaelsguard_core::{
     VaultItemKind,
 };
 use vaelsguard_seal::{
-    CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
-    MAX_DECODED_INNER_BYTES, OpenLimits, Pbkdf2Hash, SealConfig, SealError, VgEnvelope,
-    WriteKdfConfig, combine_factors_and_seal_local_mk, unlock_local_mk,
+    CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor,
+    LocalFactorInput, LocalPasswordParams, MAX_ATTACHMENT_ENVELOPE_BYTES, MAX_DECODED_INNER_BYTES,
+    OpenLimits, OtpAlgorithm, OtpAuthUri, OtpKind, PassphraseGenConfig, PasswordGenConfig,
+    Pbkdf2Hash, SealConfig, SealError, VgEnvelope, WORDLIST, WriteKdfConfig, YubiKeyResponse,
+    check_password_offline, combine_factors_and_seal_local_mk, compute_hotp, compute_totp,
+    generate_passphrase, generate_password, parse_hibp_range_response, seal_local_mk_with_manifest,
+    sha1_prefix_and_suffix, unlock_local_mk, yubikey_domain_challenge,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -108,6 +112,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
             salt_len: 16,
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
+        max_envelope_bytes: vaelsguard_seal::MAX_ENVELOPE_BYTES,
     };
     let blob_argon = VgEnvelope::seal(
         &cfg_argon,
@@ -126,6 +131,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
             salt_len: 16,
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
+        max_envelope_bytes: vaelsguard_seal::MAX_ENVELOPE_BYTES,
     };
     let blob_pbkdf2 = VgEnvelope::seal(
         &cfg_pbkdf2,
@@ -733,4 +739,313 @@ fn keyfile_rejects_symlinks_sockets_and_fifos_without_blocking() {
             SealError::InvalidInput
         );
     }
+}
+
+#[test]
+fn rfc4226_hotp_and_rfc6238_totp_vectors_and_otpauth_uri() {
+    // RFC 4226 Appendix D official 6-digit SHA-1 HOTP vectors
+    let hotp_secret = SecretBytes::from_slice(b"12345678901234567890");
+    let expected_hotp = [
+        "755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871",
+        "520489",
+    ];
+    for (counter, expected) in expected_hotp.iter().enumerate() {
+        let code = compute_hotp(OtpAlgorithm::Sha1, &hotp_secret, counter as u64, 6)
+            .expect("compute hotp");
+        assert_eq!(code.as_str(), *expected, "counter={counter}");
+        assert_eq!(format!("{code:?}"), "SecretText([redacted])");
+    }
+
+    // RFC 6238 Appendix B official 8-digit SHA-1 / SHA-256 / SHA-512 TOTP vectors
+    let s1 = SecretBytes::from_slice(b"12345678901234567890");
+    let s256 = SecretBytes::from_slice(b"12345678901234567890123456789012");
+    let s512 = SecretBytes::from_slice(
+        b"1234567890123456789012345678901234567890123456789012345678901234",
+    );
+    let rfc6238 = [
+        (59u64, "94287082", "46119246", "90693936"),
+        (1_111_111_109, "07081804", "68084774", "25091201"),
+        (1_111_111_111, "14050471", "67062674", "99943326"),
+        (1_234_567_890, "89005924", "91819424", "93441116"),
+        (2_000_000_000, "69279037", "90698825", "38618901"),
+        (20_000_000_000, "65353130", "77737706", "47863826"),
+    ];
+    for (ts, e1, e256, e512) in rfc6238 {
+        assert_eq!(
+            compute_totp(OtpAlgorithm::Sha1, &s1, ts, 30, 8)
+                .expect("sha1 totp")
+                .code
+                .as_str(),
+            e1
+        );
+        assert_eq!(
+            compute_totp(OtpAlgorithm::Sha256, &s256, ts, 30, 8)
+                .expect("sha256 totp")
+                .code
+                .as_str(),
+            e256
+        );
+        assert_eq!(
+            compute_totp(OtpAlgorithm::Sha512, &s512, ts, 30, 8)
+                .expect("sha512 totp")
+                .code
+                .as_str(),
+            e512
+        );
+    }
+
+    // Strict otpauth:// parsing + Debug redaction + invalid rejections
+    let parsed = OtpAuthUri::parse(
+        "otpauth://totp/Example%3Aalice@example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA256&digits=8&period=30",
+    )
+    .expect("valid totp uri");
+    assert_eq!(parsed.kind, OtpKind::Totp);
+    assert_eq!(parsed.alg, OtpAlgorithm::Sha256);
+    assert_eq!(parsed.digits, 8);
+    assert_eq!(parsed.period_secs, Some(30));
+    assert!(format!("{parsed:?}").contains("[redacted]"));
+
+    let hotp_parsed = OtpAuthUri::parse(
+        "otpauth://hotp/Corp:bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=7&digits=6",
+    )
+    .expect("valid hotp uri");
+    assert_eq!(hotp_parsed.kind, OtpKind::Hotp);
+    assert_eq!(hotp_parsed.counter, Some(7));
+
+    // Reject duplicate params, too-short secret (< 10B), invalid digits, counter on TOTP, period on HOTP
+    for bad in [
+        "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&secret=JBSWY3DPEHPK3PXP",
+        "otpauth://totp/a?secret=MFRGGZDF",
+        "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&digits=7",
+        "otpauth://totp/a?secret=JBSWY3DPEHPK3PXP&counter=1",
+        "otpauth://hotp/a?secret=JBSWY3DPEHPK3PXP&period=30&counter=1",
+        "otpauth://hotp/a?secret=JBSWY3DPEHPK3PXP",
+    ] {
+        assert!(OtpAuthUri::parse(bad).is_err(), "accepted bad uri: {bad}");
+    }
+}
+
+#[test]
+fn pwgen_and_diceware_wordlist_contracts() {
+    assert!(WORDLIST.len() >= 1024);
+    let mut seen = std::collections::HashSet::with_capacity(WORDLIST.len());
+    for word in WORDLIST {
+        assert!(
+            !word.is_empty() && word.is_ascii() && word.bytes().all(|b| b.is_ascii_lowercase())
+        );
+        assert!(seen.insert(word), "duplicate wordlist word: {word}");
+    }
+
+    let pw = generate_password(&PasswordGenConfig {
+        length: 20,
+        upper: true,
+        lower: true,
+        digits: true,
+        symbols: true,
+        exclude_ambiguous: true,
+    })
+    .expect("generate password");
+    assert_eq!(pw.value.as_str().len(), 20);
+    assert!(pw.entropy_bits > 100.0);
+    assert!(pw.value.as_str().bytes().any(|b| b.is_ascii_uppercase()));
+    assert!(pw.value.as_str().bytes().any(|b| b.is_ascii_lowercase()));
+    assert!(pw.value.as_str().bytes().any(|b| b.is_ascii_digit()));
+    assert!(!pw.value.as_str().contains(['0', 'O', '1', 'l', 'I', '|']));
+
+    let phrase = generate_passphrase(&PassphraseGenConfig {
+        words: 6,
+        separator: '-',
+        capitalize: true,
+        include_number: true,
+    })
+    .expect("generate passphrase");
+    assert_eq!(phrase.value.as_str().split('-').count(), 6);
+    assert!(phrase.value.as_str().bytes().any(|b| b.is_ascii_digit()));
+    assert!(phrase.entropy_bits > 70.0);
+}
+
+#[test]
+fn breach_offline_search_and_hibp_padded_range_parser() {
+    let pw = SecretBytes::from_slice(b"password");
+    let (prefix, suffix) = sha1_prefix_and_suffix(&pw);
+    assert_eq!(prefix, "5BAA6");
+    assert_eq!(
+        std::str::from_utf8(&*suffix).expect("ascii"),
+        "1E4C9B93F3F0682250B6CF8331B7EE68FD8"
+    );
+
+    // HIBP padded range response: `:0` padding must be ignored; real match parsed cleanly.
+    let suffix_str = std::str::from_utf8(&*suffix).expect("ascii");
+    let body = format!(
+        "00000000000000000000000000000000000:0\r\n{suffix_str}:3861493\r\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0\r\n"
+    );
+    assert_eq!(
+        parse_hibp_range_response(suffix_str, body.as_bytes()).expect("parse range"),
+        Some(3_861_493)
+    );
+    let padded_only = format!("{suffix_str}:0\r\n");
+    assert_eq!(
+        parse_hibp_range_response(suffix_str, padded_only.as_bytes()).expect("parse padded"),
+        None
+    );
+
+    // Offline sorted hashlist binary search (first, middle, last, absent)
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hashlist = dir.path().join("pwned.txt");
+    let full_target = format!("{prefix}{suffix_str}");
+    let contents = format!(
+        "0000000000000000000000000000000000000001:5\n\
+         {full_target}:998877\n\
+         FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:2\n"
+    );
+    std::fs::write(&hashlist, contents).expect("write hashlist");
+
+    let hit = check_password_offline(&pw, &hashlist).expect("offline hit");
+    assert!(hit.compromised);
+    assert_eq!(hit.count, 998_877);
+
+    let miss = check_password_offline(&SecretBytes::from_slice(b"not-in-list-999"), &hashlist)
+        .expect("offline miss");
+    assert!(!miss.compromised);
+    assert_eq!(miss.count, 0);
+
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("pwned-link.txt");
+        std::os::unix::fs::symlink(&hashlist, &link).expect("symlink");
+        assert_eq!(
+            check_password_offline(&pw, &link).unwrap_err(),
+            SealError::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn yubikey_composite_unlock_and_large_attachment_roundtrip() {
+    let db_id = [0x99u8; 16];
+    let slot_id = Id::now_v7();
+    let mk = KeyBytes::new([0xC3u8; 32]);
+    let manifest_chal = [0x42u8; 32];
+    let domain_chal =
+        yubikey_domain_challenge(&db_id, slot_id, 1, &manifest_chal).expect("domain challenge");
+    assert_ne!(domain_chal, manifest_chal);
+    assert_ne!(
+        domain_chal,
+        yubikey_domain_challenge(&db_id, slot_id, 0, &manifest_chal).expect("domain challenge 0")
+    );
+
+    let pwd = SecretBytes::from_slice(b"yubikey-composite-pw");
+    let yk_resp = YubiKeyResponse::new([0xABu8; 20]);
+    assert_eq!(format!("{yk_resp:?}"), "YubiKeyResponse([redacted])");
+
+    let manifest = FactorManifest {
+        descriptors: vec![
+            LocalFactorDescriptor::Password {
+                mem_kib: 19_456,
+                time: 1,
+                parallelism: 1,
+                salt: [0x11u8; 32],
+            },
+            LocalFactorDescriptor::YubiKeyChallenge {
+                slot: 2,
+                challenge: manifest_chal,
+            },
+        ],
+    };
+    let inputs = [
+        LocalFactorInput::Password(&pwd),
+        LocalFactorInput::YubiKeyResponse(&yk_resp),
+    ];
+    let (manifest_bytes, wrapped) = seal_local_mk_with_manifest(
+        &db_id,
+        slot_id,
+        1,
+        &mk,
+        &manifest,
+        &inputs,
+        CipherId::XChaCha20Poly1305,
+    )
+    .expect("seal composite yubikey slot");
+
+    let decoded_manifest =
+        FactorManifest::decode(&manifest_bytes, &OpenLimits::standard()).expect("decode manifest");
+    assert_eq!(decoded_manifest.descriptors, manifest.descriptors);
+
+    let unlocked = unlock_local_mk(
+        &db_id,
+        slot_id,
+        1,
+        &manifest_bytes,
+        &wrapped,
+        &inputs,
+        &OpenLimits::standard(),
+    )
+    .expect("unlock composite yubikey slot");
+    assert_eq!(unlocked.expose(), mk.expose());
+
+    // Wrong response or swapped response fails cleanly
+    let wrong_yk = YubiKeyResponse::new([0xACu8; 20]);
+    assert!(
+        unlock_local_mk(
+            &db_id,
+            slot_id,
+            1,
+            &manifest_bytes,
+            &wrapped,
+            &[
+                LocalFactorInput::Password(&pwd),
+                LocalFactorInput::YubiKeyResponse(&wrong_yk),
+            ],
+            &OpenLimits::standard(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn large_attachment_envelope_roundtrip() {
+    // >128 KiB attachment seal + open round-trip (256 KiB payload)
+    let dek_id = Id::now_v7();
+    let item_id = Id::now_v7();
+    let att_id = Id::now_v7();
+    let tid = Id::now_v7();
+    let vid = Id::now_v7();
+    let dek = KeyBytes::new([0x55u8; 32]);
+    let att_aad = ContextAad::attachment(tid, vid, item_id, att_id, dek_id, 1).expect("att aad");
+    let big_payload = vec![0x7Eu8; 256 * 1024];
+    let sealed_att = VgEnvelope::seal(
+        &SealConfig::attachment_default(),
+        KeyMaterial::Symmetric(&dek),
+        &HeaderExt {
+            dek_epoch: Some(1),
+            dek_id: Some(dek_id),
+            ..HeaderExt::default()
+        },
+        &att_aad,
+        &big_payload,
+    )
+    .expect("seal 256 KiB attachment");
+    assert!(sealed_att.len() <= MAX_ATTACHMENT_ENVELOPE_BYTES);
+
+    let (_, opened_att) = VgEnvelope::open(
+        KeyMaterial::Symmetric(&dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::for_attachment(),
+        &att_aad,
+        &sealed_att,
+    )
+    .expect("open 256 KiB attachment");
+    assert_eq!(opened_att.expose(), big_payload.as_slice());
+
+    // Standard inner limits must still reject >128 KiB attachment blobs
+    assert!(
+        VgEnvelope::open(
+            KeyMaterial::Symmetric(&dek),
+            KeyKind::SymmetricKey,
+            &OpenLimits::for_inner(),
+            &att_aad,
+            &sealed_att,
+        )
+        .is_err()
+    );
 }

@@ -251,6 +251,52 @@ impl ContextAad {
         buf.extend_from_slice(&mk_epoch.to_le_bytes());
         Ok(Self(buf))
     }
+
+    /// Build `"vaelsguard-attach-v1"` AAD for `vault_attachments.ciphertext` (single/inner layer).
+    ///
+    /// # Errors
+    /// Returns [`SealError::InvalidInput`] if serialization fails.
+    pub fn attachment(
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        attachment_id: Id,
+        dek_id: Id,
+        dek_epoch: u32,
+    ) -> Result<Self, SealError> {
+        let mut buf = Vec::with_capacity(112);
+        push_u8_str(&mut buf, "vaelsguard-attach-v1")?;
+        buf.extend_from_slice(tenant_id.as_bytes());
+        buf.extend_from_slice(vault_id.as_bytes());
+        buf.extend_from_slice(item_id.as_bytes());
+        buf.extend_from_slice(attachment_id.as_bytes());
+        buf.extend_from_slice(dek_id.as_bytes());
+        buf.extend_from_slice(&dek_epoch.to_le_bytes());
+        Ok(Self(buf))
+    }
+
+    /// Build `"vaelsguard-attach-meta-v1"` AAD for `vault_attachments.meta_cipher` (single/inner layer).
+    ///
+    /// # Errors
+    /// Returns [`SealError::InvalidInput`] if serialization fails.
+    pub fn attachment_meta(
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        attachment_id: Id,
+        dek_id: Id,
+        dek_epoch: u32,
+    ) -> Result<Self, SealError> {
+        let mut buf = Vec::with_capacity(112);
+        push_u8_str(&mut buf, "vaelsguard-attach-meta-v1")?;
+        buf.extend_from_slice(tenant_id.as_bytes());
+        buf.extend_from_slice(vault_id.as_bytes());
+        buf.extend_from_slice(item_id.as_bytes());
+        buf.extend_from_slice(attachment_id.as_bytes());
+        buf.extend_from_slice(dek_id.as_bytes());
+        buf.extend_from_slice(&dek_epoch.to_le_bytes());
+        Ok(Self(buf))
+    }
 }
 
 /// Construct full AEAD associated data: `header_bytes[0..nonce_end] || u32_le(ctx.len()) || ctx`.

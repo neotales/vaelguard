@@ -93,6 +93,86 @@ pub enum LocalFactorInput<'a> {
     OsKeyring(&'a KeyBytes),
     /// 32-byte offline recovery key.
     Recovery(&'a KeyBytes),
+    /// 20-byte `YubiKey` HMAC-SHA1 challenge-response output.
+    YubiKeyResponse(&'a YubiKeyResponse),
+}
+
+/// Fixed 20-byte `YubiKey` HMAC-SHA1 challenge-response buffer with zeroization and redacted `Debug`.
+pub struct YubiKeyResponse(Zeroizing<[u8; 20]>);
+
+impl YubiKeyResponse {
+    /// Wrap a 20-byte HMAC-SHA1 response in a zeroizing buffer.
+    #[must_use]
+    pub fn new(bytes: [u8; 20]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// Copy an exact 20-byte slice into a zeroizing response buffer.
+    #[must_use]
+    pub fn from_slice(slice: &[u8]) -> Option<Self> {
+        if slice.len() != 20 {
+            return None;
+        }
+        let mut out = Self::zeroed();
+        out.expose_mut().copy_from_slice(slice);
+        Some(out)
+    }
+
+    /// Allocate a zero-initialized 20-byte response buffer.
+    #[must_use]
+    pub fn zeroed() -> Self {
+        Self(Zeroizing::new([0u8; 20]))
+    }
+
+    /// Borrow the 20-byte response array.
+    #[must_use]
+    pub fn expose(&self) -> &[u8; 20] {
+        &self.0
+    }
+
+    /// Mutably borrow the 20-byte response array in place.
+    #[must_use]
+    pub fn expose_mut(&mut self) -> &mut [u8; 20] {
+        &mut self.0
+    }
+}
+
+impl fmt::Debug for YubiKeyResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("YubiKeyResponse([redacted])")
+    }
+}
+
+impl PartialEq for YubiKeyResponse {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice().ct_eq(other.0.as_slice()).into()
+    }
+}
+
+impl Eq for YubiKeyResponse {}
+
+/// Derive the 32-byte domain-bound `YubiKey` challenge sent to the hardware token for
+/// `(db_id, slot_id, factor_idx, manifest_challenge)` to prevent cross-DB/cross-slot replay.
+///
+/// # Errors
+/// Returns [`SealError::InvalidInput`] if `factor_idx` overflows `u16` or `manifest_challenge` is all zero.
+pub fn yubikey_domain_challenge(
+    db_id: &[u8; 16],
+    slot_id: Id,
+    factor_idx: usize,
+    manifest_challenge: &[u8; 32],
+) -> Result<[u8; 32], SealError> {
+    if bool::from(manifest_challenge.ct_eq(&[0u8; 32])) {
+        return Err(SealError::InvalidInput);
+    }
+    let idx_u16 = u16::try_from(factor_idx).map_err(|_| SealError::InvalidInput)?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"vaelsguard-yk-chal-v1\0");
+    hasher.update(db_id);
+    hasher.update(slot_id.as_bytes());
+    hasher.update(idx_u16.to_le_bytes());
+    hasher.update(manifest_challenge);
+    Ok(hasher.finalize().into())
 }
 
 impl LocalFactorInput<'_> {
@@ -105,6 +185,7 @@ impl LocalFactorInput<'_> {
             Self::Fido2HmacSecret(_) => LocalFactorKind::Fido2HmacSecret,
             Self::OsKeyring(_) => LocalFactorKind::OsKeyring,
             Self::Recovery(_) => LocalFactorKind::Recovery,
+            Self::YubiKeyResponse(_) => LocalFactorKind::YubiKeyChallenge,
         }
     }
 }
@@ -120,6 +201,9 @@ impl fmt::Debug for LocalFactorInput<'_> {
             }
             Self::OsKeyring(_) => f.write_str("LocalFactorInput::OsKeyring([redacted])"),
             Self::Recovery(_) => f.write_str("LocalFactorInput::Recovery([redacted])"),
+            Self::YubiKeyResponse(_) => {
+                f.write_str("LocalFactorInput::YubiKeyResponse([redacted])")
+            }
         }
     }
 }
@@ -158,6 +242,13 @@ pub enum LocalFactorDescriptor {
         /// 32-byte CSPRNG salt.
         salt: [u8; 32],
     },
+    /// `YubiKey` HMAC-SHA1 challenge-response descriptor (`slot` in `{1, 2}`, non-zero `challenge`).
+    YubiKeyChallenge {
+        /// `YubiKey` configuration slot (`1` or `2`).
+        slot: u8,
+        /// 32-byte CSPRNG manifest challenge (non-zero).
+        challenge: [u8; 32],
+    },
 }
 
 impl LocalFactorDescriptor {
@@ -170,10 +261,11 @@ impl LocalFactorDescriptor {
             Self::Fido2HmacSecret { .. } => LocalFactorKind::Fido2HmacSecret,
             Self::OsKeyring { .. } => LocalFactorKind::OsKeyring,
             Self::Recovery { .. } => LocalFactorKind::Recovery,
+            Self::YubiKeyChallenge { .. } => LocalFactorKind::YubiKeyChallenge,
         }
     }
 
-    fn write_to(&self, out: &mut Vec<u8>) {
+    fn write_to(&self, out: &mut Vec<u8>) -> Result<(), SealError> {
         out.push(self.kind().to_byte());
         match self {
             Self::Password {
@@ -195,7 +287,16 @@ impl LocalFactorDescriptor {
                 out.push(32);
                 out.extend_from_slice(salt);
             }
+            Self::YubiKeyChallenge { slot, challenge } => {
+                if !matches!(slot, 1 | 2) || bool::from(challenge.ct_eq(&[0u8; 32])) {
+                    return Err(SealError::InvalidInput);
+                }
+                out.push(33);
+                out.push(*slot);
+                out.extend_from_slice(challenge);
+            }
         }
+        Ok(())
     }
 }
 
@@ -210,7 +311,7 @@ impl FactorManifest {
     /// Serialize into canonical binary encoding (`ver=1 || count(1..=8) || descriptors...`).
     ///
     /// # Errors
-    /// Returns [`SealError::InvalidInput`] if factor count is outside `1..=8`.
+    /// Returns [`SealError::InvalidInput`] if factor count is outside `1..=8` or a descriptor is invalid.
     pub fn encode(&self) -> Result<Vec<u8>, SealError> {
         if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&self.descriptors.len()) {
             return Err(SealError::InvalidInput);
@@ -219,7 +320,7 @@ impl FactorManifest {
         out.push(1); // manifest_ver = 1
         out.push(u8::try_from(self.descriptors.len()).map_err(|_| SealError::InvalidInput)?);
         for d in &self.descriptors {
-            d.write_to(&mut out);
+            d.write_to(&mut out)?;
         }
         Ok(out)
     }
@@ -305,6 +406,21 @@ impl FactorManifest {
                 LocalFactorKind::Recovery => LocalFactorDescriptor::Recovery {
                     salt: slice.try_into().map_err(|_| SealError::Corrupt)?,
                 },
+                LocalFactorKind::YubiKeyChallenge => {
+                    if slice.len() != 33 {
+                        return Err(SealError::Corrupt);
+                    }
+                    let slot = slice[0];
+                    if !matches!(slot, 1 | 2) {
+                        return Err(SealError::Corrupt);
+                    }
+                    let challenge: [u8; 32] =
+                        slice[1..33].try_into().map_err(|_| SealError::Corrupt)?;
+                    if bool::from(challenge.ct_eq(&[0u8; 32])) {
+                        return Err(SealError::Corrupt);
+                    }
+                    LocalFactorDescriptor::YubiKeyChallenge { slot, challenge }
+                }
             };
             descriptors.push(desc);
         }
@@ -364,18 +480,50 @@ pub fn combine_factors_and_seal_local_mk(
             LocalFactorInput::Fido2HmacSecret(_) => LocalFactorDescriptor::Fido2HmacSecret { salt },
             LocalFactorInput::OsKeyring(_) => LocalFactorDescriptor::OsKeyring { salt },
             LocalFactorInput::Recovery(_) => LocalFactorDescriptor::Recovery { salt },
+            LocalFactorInput::YubiKeyResponse(_) => return Err(SealError::InvalidInput),
         };
         descriptors.push(desc);
     }
 
     let manifest = FactorManifest { descriptors };
+    seal_local_mk_with_manifest(db_id, slot_id, epoch, local_mk, &manifest, factors, cipher)
+}
+
+/// Seal `local_mk` using a caller-constructed [`FactorManifest`] (required when enrolling a
+/// [`LocalFactorDescriptor::YubiKeyChallenge`] factor so the caller can compute
+/// [`yubikey_domain_challenge`] first).
+///
+/// # Errors
+/// Returns [`SealError`] on manifest/factor mismatch, weak/duplicate inputs, or CSPRNG failure.
+pub fn seal_local_mk_with_manifest(
+    db_id: &[u8; 16],
+    slot_id: Id,
+    epoch: u32,
+    local_mk: &KeyBytes,
+    manifest: &FactorManifest,
+    factors: &[LocalFactorInput<'_>],
+    cipher: CipherId,
+) -> Result<(Vec<u8>, Vec<u8>), SealError> {
+    if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&factors.len())
+        || factors.len() != manifest.descriptors.len()
+        || epoch < 1
+    {
+        return Err(SealError::InvalidInput);
+    }
+    for (desc, input) in manifest.descriptors.iter().zip(factors.iter()) {
+        if desc.kind() != input.kind() {
+            return Err(SealError::InvalidInput);
+        }
+    }
+    validate_factor_inputs(factors, true)?;
+
     let manifest_bytes = manifest.encode()?;
     let manifest_sha256: [u8; 32] = Sha256::digest(&manifest_bytes).into();
 
     let slot_kek = derive_slot_kek(
         db_id,
         slot_id,
-        &manifest,
+        manifest,
         &manifest_bytes,
         &manifest_sha256,
         factors,
@@ -483,6 +631,7 @@ fn validate_factor_inputs(
     };
     let mut password_count = 0usize;
     let mut key_32_inputs: Vec<&[u8; 32]> = Vec::with_capacity(factors.len());
+    let mut yk_20_inputs: Vec<&[u8; 20]> = Vec::with_capacity(factors.len());
     let mut keyfile_paths: Vec<&Path> = Vec::with_capacity(factors.len());
 
     for factor in factors {
@@ -515,6 +664,16 @@ fn validate_factor_inputs(
                     return Err(SealError::InvalidInput);
                 }
                 key_32_inputs.push(raw);
+            }
+            LocalFactorInput::YubiKeyResponse(resp) => {
+                let raw = resp.expose();
+                if bool::from(raw.ct_eq(&[0u8; 20])) {
+                    return Err(SealError::InvalidInput);
+                }
+                if yk_20_inputs.iter().any(|prev| bool::from(prev.ct_eq(raw))) {
+                    return Err(SealError::InvalidInput);
+                }
+                yk_20_inputs.push(raw);
             }
         }
     }
@@ -564,6 +723,32 @@ fn derive_slot_kek(
     Ok(KeyBytes::from_zeroizing(slot_kek))
 }
 
+fn derive_password_factor_share(
+    slot_id: Id,
+    idx: usize,
+    argon: (u32, u32, u32, &[u8; 32]),
+    pwd: &SecretBytes,
+    out: &mut [u8],
+) -> Result<(), SealError> {
+    let (mem_kib, time, parallelism, salt) = argon;
+    let params =
+        Params::new(mem_kib, time, parallelism, Some(32)).map_err(|_| SealError::Corrupt)?;
+    let mut blocks = Zeroizing::new(vec![Block::new(); params.block_count()]);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut raw_pw = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into_with_memory(pwd.expose(), salt, &mut *raw_pw, &mut *blocks)
+        .map_err(|_| SealError::Corrupt)?;
+    expand_factor_share(
+        salt,
+        b"vaelsguard-local-password-v1\0",
+        slot_id,
+        idx,
+        &*raw_pw,
+        out,
+    )
+}
+
 fn derive_single_factor_share(
     slot_id: Id,
     idx: usize,
@@ -581,20 +766,11 @@ fn derive_single_factor_share(
             },
             LocalFactorInput::Password(pwd),
         ) => {
-            let params = Params::new(*mem_kib, *time, *parallelism, Some(32))
-                .map_err(|_| SealError::Corrupt)?;
-            let mut blocks = Zeroizing::new(vec![Block::new(); params.block_count()]);
-            let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-            let mut raw_pw = Zeroizing::new([0u8; 32]);
-            argon2
-                .hash_password_into_with_memory(pwd.expose(), salt, &mut *raw_pw, &mut *blocks)
-                .map_err(|_| SealError::Corrupt)?;
-            expand_factor_share(
-                salt,
-                b"vaelsguard-local-password-v1\0",
+            derive_password_factor_share(
                 slot_id,
                 idx,
-                &*raw_pw,
+                (*mem_kib, *time, *parallelism, salt),
+                pwd,
                 out,
             )?;
             Ok(None)
@@ -627,43 +803,27 @@ fn derive_single_factor_share(
             )?;
             Ok(Some(file_hash))
         }
-        (
-            LocalFactorDescriptor::Fido2HmacSecret { salt },
-            LocalFactorInput::Fido2HmacSecret(key),
-        ) => {
-            expand_factor_share(
-                salt,
-                b"vaelsguard-local-fido2-v1\0",
-                slot_id,
-                idx,
-                key.expose(),
-                out,
-            )?;
+        _ => {
+            let (salt, label, ikm): (&[u8; 32], &[u8], &[u8]) = match (desc, input) {
+                (
+                    LocalFactorDescriptor::Fido2HmacSecret { salt },
+                    LocalFactorInput::Fido2HmacSecret(key),
+                ) => (salt, b"vaelsguard-local-fido2-v1\0", key.expose()),
+                (LocalFactorDescriptor::OsKeyring { salt }, LocalFactorInput::OsKeyring(key)) => {
+                    (salt, b"vaelsguard-local-keyring-v1\0", key.expose())
+                }
+                (LocalFactorDescriptor::Recovery { salt }, LocalFactorInput::Recovery(key)) => {
+                    (salt, b"vaelsguard-local-recovery-v1\0", key.expose())
+                }
+                (
+                    LocalFactorDescriptor::YubiKeyChallenge { slot: _, challenge },
+                    LocalFactorInput::YubiKeyResponse(resp),
+                ) => (challenge, b"vaelsguard-local-yubikey-v1\0", resp.expose()),
+                _ => return Err(SealError::InvalidInput),
+            };
+            expand_factor_share(salt, label, slot_id, idx, ikm, out)?;
             Ok(None)
         }
-        (LocalFactorDescriptor::OsKeyring { salt }, LocalFactorInput::OsKeyring(key)) => {
-            expand_factor_share(
-                salt,
-                b"vaelsguard-local-keyring-v1\0",
-                slot_id,
-                idx,
-                key.expose(),
-                out,
-            )?;
-            Ok(None)
-        }
-        (LocalFactorDescriptor::Recovery { salt }, LocalFactorInput::Recovery(key)) => {
-            expand_factor_share(
-                salt,
-                b"vaelsguard-local-recovery-v1\0",
-                slot_id,
-                idx,
-                key.expose(),
-                out,
-            )?;
-            Ok(None)
-        }
-        _ => Err(SealError::InvalidInput),
     }
 }
 
