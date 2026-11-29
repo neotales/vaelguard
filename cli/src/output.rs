@@ -4,20 +4,16 @@ use std::io::Write as _;
 
 use serde::Serialize;
 use vaelsguard::error::CliError;
-use zeroize::Zeroizing;
 
-/// Print `value` as pretty JSON into a zeroizing buffer written directly to locked `stdout`
-/// when `json` is `true`, otherwise run `text_fn`.
+/// Stream `value` as pretty JSON directly to locked `stdout` when `json` is `true`,
+/// otherwise run `text_fn`.
 pub fn emit<T: Serialize>(json: bool, value: &T, text_fn: impl FnOnce(&T)) -> Result<(), CliError> {
     if json {
-        let out = Zeroizing::new(
-            serde_json::to_string_pretty(value)
-                .map_err(|e| CliError::Json(format!("failed serializing output: {e}")))?,
-        );
         let mut stdout = std::io::stdout().lock();
+        serde_json::to_writer_pretty(&mut stdout, value)
+            .map_err(|e| CliError::Json(format!("failed serializing output: {e}")))?;
         stdout
-            .write_all(out.as_bytes())
-            .and_then(|()| stdout.write_all(b"\n"))
+            .write_all(b"\n")
             .and_then(|()| stdout.flush())
             .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
     } else {

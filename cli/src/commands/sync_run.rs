@@ -10,6 +10,7 @@ use serde::Serialize;
 use vaelsguard::error::CliError;
 use vaelsguard_client::{extract_vg_field_from_payload, sync_vault};
 use vaelsguard_core::{Id, PayloadCodec, SecretBytes, VgUri};
+use vaelsguard_daemon::exec::validate_target_env_var;
 use vaelsguard_daemon::protocol::AgentEnvBinding;
 use vaelsguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse};
 
@@ -131,7 +132,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         }
         if is_scrubbed_env_dest(name, &factor_env_vars) {
             return Err(CliError::InvalidArgs(format!(
-                "refusing destination '{name}' because VAELSGUARD_*, VG_*, VGC_*, and factor/token env vars are scrubbed"
+                "refusing destination '{name}': blocked by loader/interpreter/vault security policy"
             )));
         }
         let uri = VgUri::parse(raw_uri)?;
@@ -285,10 +286,11 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     let mut child = Command::new(&program);
     child.args(&args);
 
-    // Scrub ALL VAELSGUARD_*, VG_*, and VGC_* variables (case-insensitive) so the child never inherits credentials or tokens.
+    // Scrub all loader, interpreter, shell-startup, tool-injection, and vault variables
+    // (case-insensitive) so the child never inherits credentials, tokens, or execution hijacks.
     for (key, _) in std::env::vars_os() {
         let key_str = key.to_string_lossy();
-        if has_scrubbed_prefix(&key_str) {
+        if is_scrubbed_inherited_env(&key_str) {
             child.env_remove(key);
         }
     }
@@ -316,18 +318,80 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     }
 }
 
-fn has_scrubbed_prefix(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.get(..11)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VAELSGUARD_"))
-        || b.get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VG_"))
-        || b.get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VGC_"))
+const SCRUBBED_INHERITED_EXACT: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "CDPATH",
+    "GLOBIGNORE",
+    "IFS",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "PROMPT_COMMAND",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PSQLRC",
+    "PGPASSFILE",
+    "CURL_HOME",
+    "WGETRC",
+    "SSLKEYLOGFILE",
+    "OPENSSL_CONF",
+    "OPENSSL_ENGINES",
+    "OPENSSL_MODULES",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "NLSPATH",
+    "RES_OPTIONS",
+    "GLIBC_TUNABLES",
+    "MALLOC_CHECK_",
+    "ZDOTDIR",
+    "SSH_ASKPASS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "GOENV",
+];
+
+const SCRUBBED_INHERITED_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "NODE_",
+    "PERL",
+    "RUBY",
+    "PHP_",
+    "LUA_",
+    "GIT_",
+    "VAELSGUARD_",
+    "VG_",
+    "VGC_",
+    "NPM_CONFIG_",
+];
+
+fn is_scrubbed_inherited_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    SCRUBBED_INHERITED_EXACT.contains(&upper.as_str())
+        || SCRUBBED_INHERITED_PREFIXES
+            .iter()
+            .any(|pfx| upper.starts_with(pfx))
 }
 
 fn is_scrubbed_env_dest(name: &str, factor_env_vars: &[&str]) -> bool {
-    has_scrubbed_prefix(name) || factor_env_vars.contains(&name)
+    validate_target_env_var(name).is_err() || factor_env_vars.contains(&name)
 }
 
 fn collect_factor_env_var_names<'a>(root: &'a ArgMatches, sub: &'a ArgMatches) -> Vec<&'a str> {

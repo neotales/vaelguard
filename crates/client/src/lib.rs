@@ -50,7 +50,8 @@ pub use providers::{
     KeyringPurpose, OsKeyringProvider, ProviderUnlockInputs, SoftwareFido2Provider,
     SoftwareYubiKeyProvider, SystemKeyringProvider, UnlockSlotHint, YkmanCliProvider,
     YubiKeyProvider, canonical_keyring_account, list_unlock_slot_hints,
-    store_unlock_password_in_keyring, unlock_with_providers, upsert_slot_factor_hint,
+    store_unlock_password_in_keyring, unlock_with_providers, unlock_with_required_providers,
+    upsert_slot_factor_hint,
 };
 pub use remote::RemoteClient;
 pub use sync::{SyncConflict, SyncReport, sync_vault};

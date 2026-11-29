@@ -2665,4 +2665,38 @@ async fn milestone_l1_5_store_hardening_regressions() {
     verify_agent_immutability_regressions(&store, &mut conn, &ctx).await;
     verify_folder_depth_regression(&store, &ctx, folder_id).await;
     verify_attachment_delete_change_log_regression(&store, &mut conn, &ctx, folder_id, pk_id).await;
+    verify_find_item_ids_by_tag_eqp_regression(&mut conn).await;
+}
+
+async fn verify_find_item_ids_by_tag_eqp_regression(conn: &mut sqlx::SqliteConnection) {
+    for eqp_sql in [
+        "EXPLAIN QUERY PLAN \
+         SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
+         JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
+         WHERE t.tenant_id = X'00000000000000000000000000000000' AND t.vault_id = X'00000000000000000000000000000000' \
+           AND t.tag_key = 'team' AND t.has_value = 1 AND t.tag_value = 'infra' AND i.deleted_at IS NULL",
+        "EXPLAIN QUERY PLAN \
+         SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
+         JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
+         WHERE t.tenant_id = X'00000000000000000000000000000000' AND t.vault_id = X'00000000000000000000000000000000' \
+           AND t.tag_key = 'team' AND i.deleted_at IS NULL",
+    ] {
+        let rows = sqlx::query(eqp_sql)
+            .fetch_all(&mut *conn)
+            .await
+            .expect("explain query plan");
+        let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("vault_secret_tags_lookup")),
+            "expected vault_secret_tags_lookup in EQP for `{eqp_sql}`, got {details:?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|d| d.contains("sqlite_autoindex_vault_secret_tags_1")),
+            "unexpected sqlite_autoindex_vault_secret_tags_1 in EQP for `{eqp_sql}`, got {details:?}"
+        );
+    }
 }
