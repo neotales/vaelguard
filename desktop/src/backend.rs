@@ -27,7 +27,7 @@ use vaelsguard_client::{
     export_vault_age as client_export_vault_age, generate_litestream_config,
     import_vault_age as client_import_vault_age, list_unlock_slot_hints, load_config,
     merge_vgdb as client_merge_vgdb, save_config, store_unlock_password_in_keyring, sync_vault,
-    unlock_with_providers, validate_config_path,
+    unlock_with_providers, upsert_slot_factor_hint, validate_config_path,
 };
 use vaelsguard_core::api::{
     ApiKeyMetaDto, AuditEntryDto, CertMetaInputDto, CreateApiKeyRequestDto, CreateItemRequestDto,
@@ -38,20 +38,28 @@ use vaelsguard_core::api::{
 };
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, CustomField, CustomFieldKind, EncryptionMode,
-    GrantEffect, HotpConfig, Id, KeyBytes, KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES,
-    MAX_ICON_BYTES, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBytes, SecretText,
-    Timestamp, VaultAgentPolicy, VaultAgentToken, VaultIcon, VaultItemKind, VaultKind,
-    VaultLocalUnlockSlot, VaultSecretTag, VaultSlug, VaultStore, floor_micros,
-    format_rfc3339_micros, parse_rfc3339_micros, validate_agent_policy,
+    GrantEffect, HotpConfig, Id, KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LocalFactorKind,
+    MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, PasskeyAlg, PasskeyBody, Payload, PayloadCodec,
+    SecretBytes, SecretText, StoreKind, Timestamp, VaultAgentPolicy, VaultAgentToken,
+    VaultAuditInput, VaultIcon, VaultItemKind, VaultKind, VaultLocalUnlockSlot, VaultSecretTag,
+    VaultSlug, VaultStore, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
+    validate_agent_policy,
 };
 use vaelsguard_daemon::{
     AgentPolicyDto, DaemonClient, DaemonError, DaemonRequest, DaemonResponse, PingStatus,
     PolicyUpsertInput, WireFactorInput,
 };
 use vaelsguard_seal::{
-    BreachResult, GeneratedSecret, LocalFactorInput, LocalPasswordParams, PassphraseGenConfig,
-    PasswordGenConfig, TotpCode, generate_passphrase, generate_password,
+    BreachResult, CipherId, FactorManifest, GeneratedSecret, LocalFactorDescriptor,
+    LocalFactorInput, LocalPasswordParams, PassphraseGenConfig, PasswordGenConfig, TotpCode,
+    generate_passphrase, generate_password, seal_local_mk_with_manifest, yubikey_domain_challenge,
 };
+use vaelsguard_store_sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
+
+/// Maximum permitted `.vgdb` source file size (`256 MiB`) for `merge_vgdb_file`.
+const MAX_MERGE_VGDB_BYTES: usize = 256 * 1024 * 1024;
+/// Fixed zeroizing chunk size (`8 KiB`) used when reading bounded secret files.
+const READ_CHUNK_BYTES: usize = 8192;
 
 /// Active backend target mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1359,10 +1367,13 @@ pub struct DesktopBackend {
     kind_filter: Option<VaultItemKind>,
     tag_filter: Option<(String, Option<String>)>,
     vault_tags: Vec<(String, Option<String>)>,
+    item_tags_by_id: HashMap<Id, Vec<(String, Option<String>)>>,
     icons: Vec<VaultIcon>,
     item_icon_ids: HashMap<Id, Option<String>>,
     search_query: String,
+    all_vault_items: Vec<ItemSummaryDto>,
     items: Vec<ItemSummaryDto>,
+    vault_refresh_count: u64,
     selected_detail: Option<ItemDetailDto>,
     selected_item_icon_id: Option<String>,
     selected_item_tags: Vec<VaultSecretTag>,
@@ -1467,10 +1478,13 @@ impl DesktopBackend {
             kind_filter: None,
             tag_filter: None,
             vault_tags: Vec::new(),
+            item_tags_by_id: HashMap::new(),
             icons: Vec::new(),
             item_icon_ids: HashMap::new(),
             search_query: String::new(),
+            all_vault_items: Vec::new(),
             items: Vec::new(),
+            vault_refresh_count: 0,
             selected_detail: None,
             selected_item_icon_id: None,
             selected_item_tags: Vec::new(),
@@ -1509,25 +1523,7 @@ impl DesktopBackend {
     /// Switch active backend mode (`Local` or `Remote`), wiping all sensitive transient state.
     pub fn set_mode(&mut self, mode: BackendMode) {
         if self.mode != mode {
-            self.wipe_transient_secrets();
-            self.selected_detail = None;
-            self.selected_item_icon_id = None;
-            self.selected_item_tags.clear();
-            self.selected_attachments.clear();
-            self.selected_versions.clear();
-            self.vaults.clear();
-            self.items.clear();
-            self.folders.clear();
-            self.folder_icon_ids.clear();
-            self.selected_folder_id = None;
-            self.tag_filter = None;
-            self.vault_tags.clear();
-            self.icons.clear();
-            self.item_icon_ids.clear();
-            self.agent_policies.clear();
-            self.agent_tokens.clear();
-            self.audit.clear();
-            self.selected_vault_id = None;
+            self.wipe_active_view_cache();
             self.mode = mode;
         }
     }
@@ -1686,6 +1682,12 @@ impl DesktopBackend {
     #[must_use]
     pub fn items(&self) -> &[ItemSummaryDto] {
         &self.items
+    }
+
+    /// Number of vault-level item decryption/query refreshes executed on this backend.
+    #[must_use]
+    pub const fn vault_refresh_count(&self) -> u64 {
+        self.vault_refresh_count
     }
 
     /// Cached folders/groups in the active vault.
@@ -1913,25 +1915,19 @@ impl DesktopBackend {
         self.last_issued_agent_token = None;
     }
 
-    /// Immediately lock local & remote sessions (`local_mk` zeroized) and wipe all decrypted UI/cache state.
-    pub fn lock(&mut self) {
-        if let Some(ref mut local) = self.local {
-            local.lock();
-        }
-        self.local = None;
-        self.daemon_unlocked = false;
-        self.daemon_ping = None;
-        self.disconnect_remote();
+    fn wipe_active_view_cache(&mut self) {
         self.wipe_transient_secrets();
-        self.unlock_slots.clear();
         self.search_query.clear();
         self.vaults.clear();
+        self.all_vault_items.clear();
         self.items.clear();
         self.folders.clear();
         self.folder_icon_ids.clear();
         self.selected_folder_id = None;
+        self.kind_filter = None;
         self.tag_filter = None;
         self.vault_tags.clear();
+        self.item_tags_by_id.clear();
         self.icons.clear();
         self.item_icon_ids.clear();
         self.selected_vault_id = None;
@@ -1946,6 +1942,36 @@ impl DesktopBackend {
         self.last_sync_report = None;
         self.last_merge_report = None;
         self.last_litestream_yaml = None;
+    }
+
+    fn wipe_local_session_and_caches(&mut self) {
+        if let Some(ref mut local) = self.local {
+            local.lock();
+        }
+        self.local = None;
+        self.daemon_unlocked = false;
+        self.unlock_slots.clear();
+        self.wipe_active_view_cache();
+    }
+
+    fn wipe_remote_session_and_caches(&mut self) {
+        self.wipe_transient_secrets();
+        self.remote_vaults.clear();
+        self.api_keys.clear();
+        self.roles.clear();
+        self.members.clear();
+        self.remote_audit.clear();
+        if self.mode == BackendMode::Remote {
+            self.wipe_active_view_cache();
+        }
+    }
+
+    /// Immediately lock local & remote sessions (`local_mk` zeroized) and wipe all decrypted UI/cache state.
+    pub fn lock(&mut self) {
+        self.wipe_local_session_and_caches();
+        self.daemon_ping = None;
+        self.disconnect_remote();
+        self.wipe_active_view_cache();
     }
 
     /// Lock the active database session in the shared `vaelsguard-daemon` (if connected) and
@@ -1976,54 +2002,87 @@ impl DesktopBackend {
 
     /// Disconnect from the remote server and clear remote cached state & revealed secrets.
     pub fn disconnect_remote(&mut self) {
-        self.hide_revealed();
-        self.last_created_api_key = None;
         self.remote = None;
         self.remote_me = None;
         self.remote_status = None;
-        self.remote_vaults.clear();
-        self.api_keys.clear();
-        self.roles.clear();
-        self.members.clear();
-        self.remote_audit.clear();
-        if self.mode == BackendMode::Remote {
-            self.vaults.clear();
-            self.items.clear();
-            self.folders.clear();
-            self.folder_icon_ids.clear();
-            self.selected_folder_id = None;
-            self.tag_filter = None;
-            self.vault_tags.clear();
-            self.icons.clear();
-            self.item_icon_ids.clear();
-            self.selected_vault_id = None;
-            self.selected_detail = None;
-            self.selected_item_icon_id = None;
-            self.selected_item_tags.clear();
-            self.selected_attachments.clear();
-            self.selected_versions.clear();
-            self.audit.clear();
-        }
+        self.wipe_remote_session_and_caches();
     }
 
-    /// Update the item kind filter (`None` = All).
+    /// Re-compute [`Self::items`] purely in memory from the cached vault item list using the
+    /// active kind, folder, search-query, and KV tag filters (zero SQLite queries or decryption).
+    pub fn apply_item_filters(&mut self) {
+        let q_trimmed = self.search_query.trim();
+        let q_lower = (!q_trimmed.is_empty()).then(|| q_trimmed.to_ascii_lowercase());
+        let kind_filter = self.kind_filter;
+        let folder_filter = self.selected_folder_id;
+        let tag_filter = self.tag_filter.as_ref();
+
+        self.items = self
+            .all_vault_items
+            .iter()
+            .filter(|it| {
+                if let Some(k) = kind_filter
+                    && it.item_kind != k
+                {
+                    return false;
+                }
+                if let Some(fid) = folder_filter
+                    && it.folder_id != Some(fid)
+                {
+                    return false;
+                }
+                if let Some(ref q) = q_lower {
+                    let path_match = it.path.to_ascii_lowercase().contains(q.as_str());
+                    let title_match = it
+                        .title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(q.as_str()));
+                    if !path_match && !title_match {
+                        return false;
+                    }
+                }
+                if let Some((tk, tv)) = tag_filter {
+                    let matched = self.item_tags_by_id.get(&it.id).is_some_and(|tags| {
+                        tags.iter().any(|(k, v)| {
+                            k == tk
+                                && match tv {
+                                    Some(expected) => v.as_deref() == Some(expected.as_str()),
+                                    None => true,
+                                }
+                        })
+                    });
+                    if !matched {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+    }
+
+    /// Update the item kind filter (`None` = All) in memory.
     pub fn set_kind_filter(&mut self, kind: Option<VaultItemKind>) {
         self.kind_filter = kind;
+        self.apply_item_filters();
     }
 
-    /// Update the active group/folder filter (`None` = All groups).
+    /// Update the active group/folder filter (`None` = All groups) in memory.
     pub fn set_folder_filter(&mut self, folder_id: Option<Id>) {
         self.selected_folder_id = folder_id;
+        self.apply_item_filters();
     }
 
-    /// Update the active KV tag filter (`None` = All tags).
+    /// Update the active KV tag filter (`None` = All tags) in memory.
     pub fn set_tag_filter(&mut self, tag: Option<(String, Option<String>)>) {
         self.tag_filter = tag;
+        self.apply_item_filters();
     }
 
-    /// Update the item search query string.
+    /// Update the item search query string and filter cached items in memory.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
+        self.apply_item_filters();
     }
 
     // -----------------------------------------------------------------------
@@ -2159,30 +2218,7 @@ impl DesktopBackend {
             .ok_or(ClientError::NotFound)?
             .clone();
 
-        if let Some(ref mut local) = self.local {
-            local.lock();
-        }
-        self.local = None;
-        self.daemon_unlocked = false;
-        self.wipe_transient_secrets();
-        self.unlock_slots.clear();
-        self.vaults.clear();
-        self.items.clear();
-        self.folders.clear();
-        self.folder_icon_ids.clear();
-        self.selected_folder_id = None;
-        self.tag_filter = None;
-        self.vault_tags.clear();
-        self.icons.clear();
-        self.item_icon_ids.clear();
-        self.selected_vault_id = None;
-        self.selected_detail = None;
-        self.selected_item_icon_id = None;
-        self.selected_item_tags.clear();
-        self.selected_attachments.clear();
-        self.selected_versions.clear();
-        self.agent_policies.clear();
-        self.agent_tokens.clear();
+        self.wipe_local_session_and_caches();
 
         self.active_db_alias = Some(alias.to_owned());
         self.config.active_db = Some(alias.to_owned());
@@ -2405,14 +2441,214 @@ impl DesktopBackend {
         password_params: LocalPasswordParams,
         litestream_managed: bool,
     ) -> Result<(), ClientError> {
+        self.init_vgdb_with_factors(
+            alias,
+            path,
+            slot_label,
+            passphrase,
+            keyfile_path,
+            recovery_key,
+            use_os_keyring_factor,
+            cache_password_in_keyring,
+            fido2_prf_factor,
+            password_params,
+            litestream_managed,
+            false,
+            1,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// Initialize a brand-new `.vgdb` database with optional hardware (`YubiKeyChallenge` &
+    /// `Fido2HmacSecret`) enrollment, pre-validating alias/path/anti-collapse/factors BEFORE
+    /// creating any `.vgdb` file on disk so failed creation never leaves an orphan database.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on validation, anti-collapse, hardware provider, or DB/config error.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub async fn init_vgdb_with_factors(
+        &mut self,
+        alias: Option<&str>,
+        path: impl AsRef<Path>,
+        slot_label: &str,
+        passphrase: Option<&SecretBytes>,
+        keyfile_path: Option<&Path>,
+        recovery_key: Option<&KeyBytes>,
+        use_os_keyring_factor: bool,
+        cache_password_in_keyring: bool,
+        fido2_prf_factor: Option<&KeyBytes>,
+        password_params: LocalPasswordParams,
+        litestream_managed: bool,
+        use_yubikey_factor: bool,
+        yubikey_slot: u8,
+        use_fido2_factor: bool,
+        fido2_credential_id: Option<&[u8]>,
+    ) -> Result<(), ClientError> {
         let mut kr_secret = Zeroizing::new([0u8; 32]);
         if use_os_keyring_factor && cache_password_in_keyring {
             return Err(ClientError::Forbidden);
         }
 
+        let slot_label_trimmed = slot_label.trim();
+        if slot_label_trimmed.is_empty() || slot_label_trimmed.len() > 128 {
+            return Err(ClientError::InvalidInput("invalid unlock slot label"));
+        }
+
+        let clean_alias = alias.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(al) = clean_alias {
+            VaultSlug::parse(al)?;
+        }
+
+        let path_ref = path.as_ref();
+        validate_config_path(path_ref)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path_ref)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(ClientError::InvalidInput(
+                "refusing symlinked or non-regular database path",
+            ));
+        }
+
+        if use_yubikey_factor && !matches!(yubikey_slot, 1 | 2) {
+            return Err(ClientError::InvalidInput("yubikey slot must be 1 or 2"));
+        }
+        if let Some(cred_id) = fido2_credential_id
+            && (cred_id.is_empty() || cred_id.len() > 256)
+        {
+            return Err(ClientError::InvalidInput(
+                "FIDO2 credential ID must be 1..=256 bytes",
+            ));
+        }
+        if use_fido2_factor && fido2_prf_factor.is_none() && fido2_credential_id.is_none() {
+            return Err(ClientError::InvalidInput(
+                "FIDO2 credential ID is required to enroll FIDO2 PRF",
+            ));
+        }
+
+        let needs_keyring = use_os_keyring_factor
+            || (cache_password_in_keyring && passphrase.is_some_and(|p| !p.is_empty()));
+        if needs_keyring {
+            let sys_kr;
+            let kr_provider: &dyn OsKeyringProvider = match self.keyring_provider.as_deref() {
+                Some(p) => p,
+                None => {
+                    sys_kr = SystemKeyringProvider::new();
+                    &sys_kr
+                }
+            };
+            if !kr_provider.is_available() {
+                return Err(ClientError::Unavailable("OS keyring provider unavailable"));
+            }
+        }
+
         let kr_key = if use_os_keyring_factor {
             getrandom::fill(&mut *kr_secret).map_err(|_| ClientError::Io("rng failure"))?;
             Some(KeyBytes::new(*kr_secret))
+        } else {
+            None
+        };
+
+        let slot_id = Id::now_v7();
+        let db_id = *slot_id.as_bytes();
+        let mut mk_raw = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *mk_raw).map_err(|_| ClientError::Io("rng failure"))?;
+        let local_mk = KeyBytes::from_zeroizing(mk_raw);
+
+        // Pre-resolve hardware factors and pre-seal BEFORE creating any `.vgdb` file on disk so
+        // invalid factors/passwords/keyfiles/missing tokens fail closed without orphan files.
+        let mut yk_response = None;
+        let mut enrolled_fido_prf: Option<KeyBytes> = None;
+        let mut descriptors = Vec::new();
+        let mut factor_count: usize = 0;
+
+        let push_salt = || -> Result<[u8; 32], ClientError> {
+            let mut salt = [0u8; 32];
+            getrandom::fill(&mut salt).map_err(|_| ClientError::Io("rng failure"))?;
+            Ok(salt)
+        };
+
+        if let Some(pw) = passphrase
+            && !pw.is_empty()
+        {
+            descriptors.push(LocalFactorDescriptor::Password {
+                mem_kib: password_params.mem_kib,
+                time: password_params.time,
+                parallelism: password_params.parallelism,
+                salt: push_salt()?,
+            });
+            factor_count += 1;
+        }
+        if keyfile_path.is_some() {
+            descriptors.push(LocalFactorDescriptor::KeyFile { salt: push_salt()? });
+            factor_count += 1;
+        }
+        if recovery_key.is_some() {
+            descriptors.push(LocalFactorDescriptor::Recovery { salt: push_salt()? });
+            factor_count += 1;
+        }
+        if kr_key.is_some() {
+            descriptors.push(LocalFactorDescriptor::OsKeyring { salt: push_salt()? });
+            factor_count += 1;
+        }
+
+        let fido_factor_idx: Option<u8> = if let Some(fido) = fido2_prf_factor {
+            let idx = u8::try_from(factor_count)
+                .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
+            let _ = fido;
+            descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt: push_salt()? });
+            factor_count += 1;
+            Some(idx)
+        } else if use_fido2_factor {
+            let idx = u8::try_from(factor_count)
+                .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
+            let cred_id = fido2_credential_id.ok_or(ClientError::InvalidInput(
+                "FIDO2 credential ID is required to enroll FIDO2 PRF",
+            ))?;
+            let salt = push_salt()?;
+            let cli_fido = if self.fido2_provider.is_none() {
+                Some(Fido2TokenCliProvider::new(
+                    "vaelsguard.local",
+                    "/dev/hidraw0",
+                )?)
+            } else {
+                None
+            };
+            let fido_provider: &dyn Fido2PrfProvider = self
+                .fido2_provider
+                .as_deref()
+                .or(cli_fido.as_ref().map(|p| p as &dyn Fido2PrfProvider))
+                .ok_or(ClientError::Unavailable("FIDO2 PRF provider unavailable"))?;
+            let prf = fido_provider.evaluate_prf(cred_id, &salt).await?;
+            enrolled_fido_prf = Some(prf);
+            descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt });
+            factor_count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let yk_factor_idx: Option<u8> = if use_yubikey_factor {
+            let idx = factor_count;
+            let idx_u8 = u8::try_from(idx)
+                .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
+            let challenge = push_salt()?;
+            let domain_chal = yubikey_domain_challenge(&db_id, slot_id, idx, &challenge)?;
+            let cli_yk = YkmanCliProvider::new();
+            let yk_provider: &dyn YubiKeyProvider = self
+                .yubikey_provider
+                .as_deref()
+                .unwrap_or(&cli_yk as &dyn YubiKeyProvider);
+            let resp = yk_provider
+                .challenge_response(yubikey_slot, &domain_chal)
+                .await?;
+            yk_response = Some(resp);
+            descriptors.push(LocalFactorDescriptor::YubiKeyChallenge {
+                slot: yubikey_slot,
+                challenge,
+            });
+            Some(idx_u8)
         } else {
             None
         };
@@ -2434,6 +2670,11 @@ impl DesktopBackend {
         }
         if let Some(fido) = fido2_prf_factor {
             factors.push(LocalFactorInput::Fido2HmacSecret(fido));
+        } else if let Some(ref prf) = enrolled_fido_prf {
+            factors.push(LocalFactorInput::Fido2HmacSecret(prf));
+        }
+        if let Some(ref yk_resp) = yk_response {
+            factors.push(LocalFactorInput::YubiKeyResponse(yk_resp));
         }
         if factors.is_empty() {
             return Err(ClientError::InvalidInput(
@@ -2441,57 +2682,172 @@ impl DesktopBackend {
             ));
         }
 
-        let path_ref = path.as_ref();
-        let client = LocalVaultClient::init_vgdb(
-            path_ref,
-            slot_label,
+        let manifest = FactorManifest { descriptors };
+        let (factor_manifest, wrapped_local_mk) = seal_local_mk_with_manifest(
+            &db_id,
+            slot_id,
+            1,
+            &local_mk,
+            &manifest,
             &factors,
-            password_params,
-            litestream_managed,
-        )
-        .await?;
+            CipherId::XChaCha20Poly1305,
+        )?;
+        drop(local_mk);
 
-        if let Some(ref kr_val) = kr_key {
-            let sys_kr;
-            let kr_provider: &dyn OsKeyringProvider = match self.keyring_provider.as_deref() {
-                Some(p) => p,
-                None => {
-                    sys_kr = SystemKeyringProvider::new();
-                    &sys_kr
-                }
-            };
-            kr_provider
-                .store_secret(
-                    *client.db_id(),
-                    client.active_slot_id(),
-                    KeyringPurpose::Factor,
-                    &SecretBytes::from_slice(kr_val.expose()),
+        let existed_before = std::fs::symlink_metadata(path_ref).is_ok();
+        let init_res: Result<LocalVaultClient, ClientError> = async {
+            let client = if use_yubikey_factor || use_fido2_factor {
+                let store = open_with_options(
+                    path_ref,
+                    SqliteOpenOptions {
+                        store_kind: StoreKind::LocalSingleUser,
+                        litestream_managed,
+                        ..SqliteOpenOptions::default()
+                    },
                 )
                 .await?;
-        }
-
-        if cache_password_in_keyring
-            && let Some(pw) = passphrase
-            && !pw.is_empty()
-        {
-            let sys_kr;
-            let kr_provider: &dyn OsKeyringProvider = match self.keyring_provider.as_deref() {
-                Some(p) => p,
-                None => {
-                    sys_kr = SystemKeyringProvider::new();
-                    &sys_kr
+                if !store.list_local_unlock_slots().await?.is_empty() {
+                    return Err(ClientError::Conflict);
                 }
+                let now = floor_micros(Timestamp::now_utc())?;
+                store
+                    .create_local_unlock_slot(&VaultLocalUnlockSlot {
+                        id: slot_id,
+                        slot_label: slot_label_trimmed.to_owned(),
+                        factor_manifest,
+                        wrapped_local_mk,
+                        status: KeyStatus::Active,
+                        created_at: now,
+                        updated_at: now,
+                        revoked_at: None,
+                        row_version: 1,
+                    })
+                    .await?;
+                store
+                    .append_audit(VaultAuditInput {
+                        id: Id::now_v7(),
+                        tenant_id: Some(slot_id),
+                        vault_id: None,
+                        actor_kind: ActorKind::User,
+                        actor_id: Some(slot_id),
+                        token_id: None,
+                        action: "local.init".to_owned(),
+                        subject_kind: Some("local_unlock_slot".to_owned()),
+                        subject_id: Some(slot_id),
+                        outcome: AuditOutcome::Ok,
+                        ip: None,
+                        user_agent: None,
+                        detail_code: None,
+                        created_at: now,
+                    })
+                    .await?;
+                drop(store);
+
+                let client =
+                    LocalVaultClient::unlock(path_ref, Some(slot_id), &factors, litestream_managed)
+                        .await?;
+                if let Some(yk_idx) = yk_factor_idx {
+                    upsert_slot_factor_hint(
+                        &client,
+                        slot_id,
+                        yk_idx,
+                        LocalFactorKind::YubiKeyChallenge,
+                        &format!(r#"{{"slot":{yubikey_slot}}}"#),
+                    )
+                    .await?;
+                }
+                if let Some(f_idx) = fido_factor_idx
+                    && let Some(cred_id) = fido2_credential_id
+                {
+                    let mut cred_hex = String::with_capacity(cred_id.len() * 2);
+                    for b in cred_id {
+                        let _ = write!(&mut cred_hex, "{b:02x}");
+                    }
+                    upsert_slot_factor_hint(
+                        &client,
+                        slot_id,
+                        f_idx,
+                        LocalFactorKind::Fido2HmacSecret,
+                        &format!(r#"{{"rp_id":"vaelsguard.local","credential_id":"{cred_hex}"}}"#),
+                    )
+                    .await?;
+                }
+                let _ = client
+                    .create_vault("default", "Default", None, VaultKind::Personal)
+                    .await?;
+                client
+            } else {
+                LocalVaultClient::init_vgdb(
+                    path_ref,
+                    slot_label_trimmed,
+                    &factors,
+                    password_params,
+                    litestream_managed,
+                )
+                .await?
             };
-            store_unlock_password_in_keyring(&client, client.active_slot_id(), kr_provider, pw)
-                .await?;
+
+            if let Some(ref kr_val) = kr_key {
+                let sys_kr;
+                let kr_provider: &dyn OsKeyringProvider = match self.keyring_provider.as_deref() {
+                    Some(p) => p,
+                    None => {
+                        sys_kr = SystemKeyringProvider::new();
+                        &sys_kr
+                    }
+                };
+                kr_provider
+                    .store_secret(
+                        *client.db_id(),
+                        client.active_slot_id(),
+                        KeyringPurpose::Factor,
+                        &SecretBytes::from_slice(kr_val.expose()),
+                    )
+                    .await?;
+            }
+
+            if cache_password_in_keyring
+                && let Some(pw) = passphrase
+                && !pw.is_empty()
+            {
+                let sys_kr;
+                let kr_provider: &dyn OsKeyringProvider = match self.keyring_provider.as_deref() {
+                    Some(p) => p,
+                    None => {
+                        sys_kr = SystemKeyringProvider::new();
+                        &sys_kr
+                    }
+                };
+                store_unlock_password_in_keyring(&client, client.active_slot_id(), kr_provider, pw)
+                    .await?;
+            }
+
+            Ok(client)
         }
+        .await;
+
+        let client = match init_res {
+            Ok(c) => c,
+            Err(e) => {
+                if !existed_before {
+                    let _ = std::fs::remove_file(path_ref);
+                    let mut wal = path_ref.as_os_str().to_os_string();
+                    wal.push("-wal");
+                    let _ = std::fs::remove_file(PathBuf::from(wal));
+                    let mut shm = path_ref.as_os_str().to_os_string();
+                    shm.push("-shm");
+                    let _ = std::fs::remove_file(PathBuf::from(shm));
+                }
+                return Err(e);
+            }
+        };
 
         self.lock();
         self.local_db_path = Some(path_ref.to_path_buf());
         self.local = Some(client);
         self.mode = BackendMode::Local;
 
-        if let Some(al) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(al) = clean_alias {
             self.attach_vgdb(al, path_ref, Some("default"), litestream_managed)?;
             self.active_db_alias = Some(al.to_owned());
             self.config.active_db = Some(al.to_owned());
@@ -2637,6 +2993,10 @@ impl DesktopBackend {
             }
         }
 
+        if use_yubikey && !matches!(yubikey_slot, 1 | 2) {
+            return Err(ClientError::InvalidInput("yubikey slot must be 1 or 2"));
+        }
+
         let sys_kr = SystemKeyringProvider::new();
         let kr_ref: Option<&dyn OsKeyringProvider> = if use_os_keyring {
             Some(
@@ -2650,7 +3010,6 @@ impl DesktopBackend {
 
         let cli_yk = YkmanCliProvider::new();
         let yk_ref: Option<&dyn YubiKeyProvider> = if use_yubikey {
-            let _ = yubikey_slot;
             Some(
                 self.yubikey_provider
                     .as_deref()
@@ -2687,7 +3046,55 @@ impl DesktopBackend {
             fido2_credential_id_override,
         };
 
-        let client = unlock_with_providers(path_ref, slot_id, &inputs, litestream_managed).await?;
+        let client = if use_yubikey || use_fido2 {
+            // Fail closed when hardware factors are requested: never fall back to a password-only
+            // slot or a different YubiKey slot than the user-selected `yubikey_slot`.
+            let hints = list_unlock_slot_hints(path_ref, litestream_managed).await?;
+            let matching_slots: Vec<UnlockSlotHint> = hints
+                .into_iter()
+                .filter(|h| slot_id.is_none_or(|target| h.slot_id == target))
+                .filter(|h| {
+                    !use_yubikey
+                        || (h.factors.iter().any(|f| {
+                            f.kind == LocalFactorKind::YubiKeyChallenge
+                                && f.yubikey_slot == Some(yubikey_slot)
+                        }) && !h.factors.iter().any(|f| {
+                            f.kind == LocalFactorKind::YubiKeyChallenge
+                                && f.yubikey_slot != Some(yubikey_slot)
+                        }))
+                })
+                .filter(|h| {
+                    !use_fido2
+                        || h.factors
+                            .iter()
+                            .any(|f| f.kind == LocalFactorKind::Fido2HmacSecret)
+                })
+                .collect();
+            if matching_slots.is_empty() {
+                return Err(ClientError::AuthFailed);
+            }
+            let mut unlocked = None;
+            let mut last_err = ClientError::AuthFailed;
+            for cand in matching_slots {
+                match unlock_with_providers(
+                    path_ref,
+                    Some(cand.slot_id),
+                    &inputs,
+                    litestream_managed,
+                )
+                .await
+                {
+                    Ok(c) => {
+                        unlocked = Some(c);
+                        break;
+                    }
+                    Err(e) => last_err = e,
+                }
+            }
+            unlocked.ok_or(last_err)?
+        } else {
+            unlock_with_providers(path_ref, slot_id, &inputs, litestream_managed).await?
+        };
         self.lock();
         self.local_db_path = Some(path_ref.to_path_buf());
         self.local = Some(client);
@@ -2758,14 +3165,28 @@ impl DesktopBackend {
 
     /// Generate a Litestream continuous replication YAML configuration for the active local DB.
     ///
+    /// Rejects replica URLs containing inline credentials (`scheme://user:pass@host` / `@` in
+    /// authority) before generating or caching YAML.
+    ///
     /// # Errors
-    /// Returns [`ClientError`] if no local DB path is open or `replica_url` is invalid.
+    /// Returns [`ClientError`] if no local DB path is open or `replica_url` is invalid or carries
+    /// inline credentials.
     pub fn generate_litestream_config(&mut self, replica_url: &str) -> Result<String, ClientError> {
         let db_path = self
             .local_db_path
             .as_deref()
             .ok_or(ClientError::InvalidInput("no local vault database open"))?;
-        let yaml = generate_litestream_config(db_path, replica_url)?;
+        if let Err(e) = validate_litestream_replica_url(replica_url) {
+            self.last_litestream_yaml = None;
+            return Err(e);
+        }
+        let yaml = match generate_litestream_config(db_path, replica_url) {
+            Ok(y) => y,
+            Err(e) => {
+                self.last_litestream_yaml = None;
+                return Err(e);
+            }
+        };
         self.last_litestream_yaml = Some(yaml.clone());
         Ok(yaml)
     }
@@ -3590,7 +4011,7 @@ impl DesktopBackend {
             });
         }
         validate_config_path(src_path)?;
-        validate_regular_nonsymlink_file(src_path, None)?;
+        validate_regular_nonsymlink_file(src_path, Some(MAX_MERGE_VGDB_BYTES))?;
         if let Some(kp) = src_keyfile_path {
             validate_config_path(kp)?;
             validate_regular_nonsymlink_file(kp, Some(64 * 1024))?;
@@ -3956,16 +4377,16 @@ impl DesktopBackend {
             self.remote_me = Some(me);
         }
 
-        if !status.locked {
-            self.remote_vaults = remote
-                .list_vaults()
-                .await?
-                .into_iter()
-                .map(VaultSummary::from)
-                .collect();
-        } else {
-            self.remote_vaults.clear();
+        if status.locked {
+            self.wipe_remote_session_and_caches();
+            return Ok(());
         }
+        self.remote_vaults = remote
+            .list_vaults()
+            .await?
+            .into_iter()
+            .map(VaultSummary::from)
+            .collect();
 
         self.api_keys = remote
             .list_api_keys()
@@ -4044,17 +4465,7 @@ impl DesktopBackend {
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         let status = remote.lock_server().await?;
         self.remote_status = Some(status.clone());
-        self.remote_vaults.clear();
-        self.clear_created_api_key();
-        if self.mode == BackendMode::Remote {
-            self.hide_revealed();
-            self.vaults.clear();
-            self.items.clear();
-            self.folders.clear();
-            self.selected_vault_id = None;
-            self.selected_detail = None;
-            self.selected_versions.clear();
-        }
+        self.wipe_remote_session_and_caches();
         Ok(status)
     }
 
@@ -4173,12 +4584,7 @@ impl DesktopBackend {
                 let status = remote.system_status().await?;
                 self.remote_status = Some(status.clone());
                 if status.locked {
-                    self.vaults.clear();
-                    self.items.clear();
-                    self.folders.clear();
-                    self.selected_vault_id = None;
-                    self.selected_detail = None;
-                    self.selected_versions.clear();
+                    self.wipe_remote_session_and_caches();
                     return Ok(());
                 }
                 self.vaults = remote
@@ -4295,26 +4701,32 @@ impl DesktopBackend {
         {
             self.config.active_vault = Some(slug);
         }
-        self.refresh_items().await
+        self.refresh_vault_items().await
     }
 
     /// Refresh the entry list, groups, KV tags, icons, and agent policies for the active vault.
     ///
+    /// Loads and decrypts vault item summaries, `item_icon_ids`, and `item_tags_by_id` once per
+    /// vault load/mutation and caches them on [`Self`] so search-query, folder, kind, and tag
+    /// filtering runs purely in memory.
+    ///
     /// # Errors
     /// Returns [`ClientError`] if locked/sealed or IO fails.
-    pub async fn refresh_items(&mut self) -> Result<(), ClientError> {
+    pub async fn refresh_vault_items(&mut self) -> Result<(), ClientError> {
         let Some(vault_id) = self.selected_vault_id else {
+            self.all_vault_items.clear();
             self.items.clear();
             self.folders.clear();
             self.folder_icon_ids.clear();
             self.vault_tags.clear();
+            self.item_tags_by_id.clear();
             self.icons.clear();
             self.item_icon_ids.clear();
             self.agent_policies.clear();
             self.agent_tokens.clear();
             return Ok(());
         };
-        let query = (!self.search_query.trim().is_empty()).then_some(self.search_query.trim());
+        self.vault_refresh_count = self.vault_refresh_count.saturating_add(1);
         match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -4325,16 +4737,14 @@ impl DesktopBackend {
                         .map(|v| v.slug.clone())
                         .ok_or(ClientError::NotFound)?;
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
-                    let kind_filter = self.kind_filter;
-                    let query_owned = query.map(str::to_owned);
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-                    let mut items = match daemon
+                    let all_items = match daemon
                         .request(&DaemonRequest::ListItems {
                             db_path,
                             vault_slug,
-                            kind: kind_filter,
+                            kind: None,
                             include_deleted: false,
-                            query: query_owned,
+                            query: None,
                         })
                         .await
                         .map_err(map_daemon_err)?
@@ -4342,15 +4752,14 @@ impl DesktopBackend {
                         DaemonResponse::Items(it) => it,
                         _ => return Err(ClientError::Io("unexpected daemon list items")),
                     };
-                    if let Some(fid) = self.selected_folder_id {
-                        items.retain(|it| it.folder_id == Some(fid));
-                    }
-                    self.items = items;
                     self.folders.clear();
                     self.folder_icon_ids.clear();
                     self.vault_tags.clear();
+                    self.item_tags_by_id.clear();
                     self.icons.clear();
                     self.item_icon_ids.clear();
+                    self.all_vault_items = all_items;
+                    self.apply_item_filters();
                     let _ = self.refresh_agent_state(vault_id).await;
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
@@ -4370,55 +4779,52 @@ impl DesktopBackend {
                         .await?;
                     self.item_icon_ids = raw_items.into_iter().map(|i| (i.id, i.icon_id)).collect();
 
-                    let mut items = local
-                        .list_items(vault_id, self.kind_filter, false, query)
-                        .await?;
+                    let all_items = local.list_items(vault_id, None, false, None).await?;
 
                     let mut tag_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
-                    let all_items = local.list_items(vault_id, None, false, None).await?;
+                    let mut tags_by_id: HashMap<Id, Vec<(String, Option<String>)>> =
+                        HashMap::with_capacity(all_items.len());
                     for it in &all_items {
                         if let Ok(tags) = local.list_item_tags(vault_id, it.id).await {
+                            let mut per_item = Vec::with_capacity(tags.len());
                             for t in tags {
-                                tag_set.insert((t.tag_key, t.tag_value));
+                                tag_set.insert((t.tag_key.clone(), t.tag_value.clone()));
+                                per_item.push((t.tag_key, t.tag_value));
                             }
+                            tags_by_id.insert(it.id, per_item);
                         }
                     }
                     self.vault_tags = tag_set.into_iter().collect();
-
-                    if let Some(fid) = self.selected_folder_id {
-                        items.retain(|it| it.folder_id == Some(fid));
-                    }
-                    if let Some((ref tk, ref tv)) = self.tag_filter {
-                        let matching_ids: BTreeSet<Id> = local
-                            .find_item_ids_by_tag(vault_id, tk, tv.as_deref())
-                            .await?
-                            .into_iter()
-                            .collect();
-                        items.retain(|it| matching_ids.contains(&it.id));
-                    }
-                    self.items = items;
+                    self.item_tags_by_id = tags_by_id;
+                    self.all_vault_items = all_items;
+                    self.apply_item_filters();
                     let _ = self.refresh_agent_state(vault_id).await;
                 }
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 self.folders = remote.list_folders(vault_id).await?;
-                let mut items = remote
-                    .list_items(vault_id, self.kind_filter, false, query)
-                    .await?;
-                if let Some(fid) = self.selected_folder_id {
-                    items.retain(|it| it.folder_id == Some(fid));
-                }
-                self.items = items;
+                let all_items = remote.list_items(vault_id, None, false, None).await?;
                 self.folder_icon_ids.clear();
                 self.vault_tags.clear();
+                self.item_tags_by_id.clear();
                 self.icons.clear();
                 self.item_icon_ids.clear();
                 self.agent_policies.clear();
                 self.agent_tokens.clear();
+                self.all_vault_items = all_items;
+                self.apply_item_filters();
             }
         }
         Ok(())
+    }
+
+    /// Alias for [`Self::refresh_vault_items`].
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if locked/sealed or IO fails.
+    pub async fn refresh_items(&mut self) -> Result<(), ClientError> {
+        self.refresh_vault_items().await
     }
 
     /// Select an entry and load its non-secret metadata + attachments + tags + version history,
@@ -4918,10 +5324,68 @@ impl DesktopBackend {
     }
 }
 
+/// Validate a Litestream replica URL, rejecting inline credentials (`scheme://user:pass@host` /
+/// `@` in authority) before generating, caching, or rendering YAML.
+///
+/// # Errors
+/// Returns [`ClientError::InvalidInput`] if `replica_url` is empty, contains control bytes, or
+/// includes `@` inside the URL authority.
+pub fn validate_litestream_replica_url(replica_url: &str) -> Result<(), ClientError> {
+    let trimmed = replica_url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(ClientError::InvalidInput(
+            "invalid replica_url for litestream",
+        ));
+    }
+    if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(after_scheme);
+        if authority.contains('@') {
+            return Err(ClientError::InvalidInput(
+                "litestream replica URL must not contain inline credentials",
+            ));
+        }
+    } else if let Some((_, after_colon)) = trimmed.split_once(':') {
+        let authority = after_colon
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(after_colon);
+        if authority.contains('@') {
+            return Err(ClientError::InvalidInput(
+                "litestream replica URL must not contain inline credentials",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_no_symlink_ancestors(dir: &Path) -> Result<(), ClientError> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() {
+            break;
+        }
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|_| ClientError::InvalidInput("ancestor directory does not exist"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(ClientError::InvalidInput(
+                "refusing symlinked or non-directory ancestor",
+            ));
+        }
+        cur = p.parent();
+    }
+    Ok(())
+}
+
 fn read_bounded_zeroizing(
     path: &Path,
     max_bytes: usize,
 ) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        check_no_symlink_ancestors(parent)?;
+    }
     let lmeta = std::fs::symlink_metadata(path)
         .map_err(|_| ClientError::Io("failed inspecting source file"))?;
     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
@@ -4964,14 +5428,33 @@ fn read_bounded_zeroizing(
         }
     }
 
-    let mut buf = Zeroizing::new(Vec::with_capacity((fmeta.len() as usize).min(max_bytes)));
-    std::io::Read::by_ref(&mut file)
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|_| ClientError::Io("failed reading source file"))?;
-    if buf.len() > max_bytes {
-        return Err(ClientError::InvalidInput("file exceeds size bound"));
+    let est_chunks = (fmeta.len() as usize)
+        .min(max_bytes)
+        .div_ceil(READ_CHUNK_BYTES)
+        .max(1);
+    let mut chunks: Vec<(Box<Zeroizing<[u8; READ_CHUNK_BYTES]>>, usize)> =
+        Vec::with_capacity(est_chunks);
+    let mut total: usize = 0;
+    loop {
+        let mut chunk = Box::new(Zeroizing::new([0u8; READ_CHUNK_BYTES]));
+        let n = match file.read(&mut **chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(ClientError::Io("failed reading source file")),
+        };
+        total = total
+            .checked_add(n)
+            .filter(|&t| t <= max_bytes)
+            .ok_or(ClientError::InvalidInput("file exceeds size bound"))?;
+        chunks.push((chunk, n));
     }
+
+    let mut buf = Zeroizing::new(Vec::with_capacity(total));
+    for (chunk, n) in &chunks {
+        buf.extend_from_slice(&chunk[..*n]);
+    }
+    drop(chunks);
     Ok(buf)
 }
 
@@ -5008,6 +5491,9 @@ fn validate_regular_nonsymlink_file(
     path: &Path,
     max_bytes: Option<usize>,
 ) -> Result<(), ClientError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        check_no_symlink_ancestors(parent)?;
+    }
     let lmeta =
         std::fs::symlink_metadata(path).map_err(|_| ClientError::Io("failed inspecting file"))?;
     if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
@@ -5065,6 +5551,7 @@ fn write_secret_file_0600(dest: &Path, bytes: &[u8]) -> Result<(), ClientError> 
             .ok_or(ClientError::InvalidInput(
                 "destination has no parent directory",
             ))?;
+    check_no_symlink_ancestors(parent)?;
     let pmeta = std::fs::symlink_metadata(parent)
         .map_err(|_| ClientError::InvalidInput("destination parent directory does not exist"))?;
     if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
@@ -5122,6 +5609,12 @@ fn write_secret_file_0600(dest: &Path, bytes: &[u8]) -> Result<(), ClientError> 
         let mut f = opts
             .open(&tmp_path)
             .map_err(|_| ClientError::Io("failed creating temp output file"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| ClientError::Io("failed setting output file permissions"))?;
+        }
         f.write_all(bytes)
             .map_err(|_| ClientError::Io("failed writing output file"))?;
         f.sync_all()
