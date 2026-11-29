@@ -180,7 +180,8 @@ pub fn generate_passphrase(cfg: &PassphraseGenConfig) -> Result<GeneratedSecret,
         None
     };
 
-    let mut out = Zeroizing::new(String::with_capacity(cfg.words * 10 + 8));
+    let cap = cfg.words * 11 + cfg.words.saturating_sub(1) * cfg.separator.len_utf8() + 4;
+    let mut out = Zeroizing::new(String::with_capacity(cap));
     for i in 0..cfg.words {
         if i > 0 {
             out.push(cfg.separator);

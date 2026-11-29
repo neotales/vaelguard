@@ -901,7 +901,7 @@ pub struct AgentTokenConsumeRequest {
 }
 
 /// Result returned by [`VaultStore::verify_and_consume_agent_token`] after atomic consumption.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct AgentTokenConsumeResult {
     /// Updated token row (with incremented `used_count`).
     pub token: VaultAgentToken,

@@ -40,7 +40,7 @@ const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Every database object owned by the `"vault"` migration ledger.
-const MANAGED_OBJECTS: [&str; 132] = [
+const MANAGED_OBJECTS: [&str; 133] = [
     // Tables (27)
     "vault_meta",
     "vault_encryption_policy",
@@ -69,7 +69,7 @@ const MANAGED_OBJECTS: [&str; 132] = [
     "vault_agent_policy",
     "vault_agent_token",
     "vault_local_factor_hint",
-    // Indexes (49)
+    // Indexes (50)
     "vault_org_ca_active_root",
     "vault_principal_key_cert_serial_uniq",
     "vault_principal_key_prev_uniq",
@@ -117,6 +117,7 @@ const MANAGED_OBJECTS: [&str; 132] = [
     "vault_agent_policy_vault",
     "vault_agent_policy_item",
     "vault_agent_policy_folder",
+    "vault_agent_policy_active_lookup",
     "vault_agent_token_prefix",
     "vault_agent_token_vault",
     // Triggers (56)
@@ -440,9 +441,9 @@ pub(crate) fn prepare_unix_sqlite_path(path: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
-/// Enforce mandatory session PRAGMAs (`foreign_keys`, `secure_delete`, `journal_mode`,
-/// `synchronous`, `wal_autocheckpoint`, `busy_timeout`) and assert active enforcement before
-/// returning a session.
+/// Enforce mandatory session PRAGMAs (`foreign_keys`, `recursive_triggers`, `secure_delete`,
+/// `journal_mode`, `synchronous`, `wal_autocheckpoint`, `busy_timeout`) and assert active enforcement
+/// before returning a session.
 pub(crate) async fn configure_session(
     session: &mut dyn DbSession,
     is_disk: bool,
@@ -455,6 +456,16 @@ pub(crate) async fn configure_session(
         .fetch_scalar_async("PRAGMA foreign_keys", QueryOptions::new())
         .await?;
     if fk != Value::I64(1) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+
+    session
+        .execute_async("PRAGMA recursive_triggers = ON", QueryOptions::new())
+        .await?;
+    let rt = session
+        .fetch_scalar_async("PRAGMA recursive_triggers", QueryOptions::new())
+        .await?;
+    if rt != Value::I64(1) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
 
@@ -949,5 +960,27 @@ fn create_dir_0700(dir: &Path) -> Result<(), StoreError> {
     #[cfg(not(unix))]
     {
         std::fs::create_dir(dir).map_err(|_| StoreError::Store)
+    }
+}
+
+#[cfg(all(test, feature = "sqlx-compat"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configure_session_enables_recursive_triggers() {
+        let provider =
+            SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+                .await
+                .expect("connect memory");
+        let mut session = provider.acquire_async().await.expect("acquire");
+        configure_session(&mut *session, false, false)
+            .await
+            .expect("configure session");
+        let rt = session
+            .fetch_scalar_async("PRAGMA recursive_triggers", QueryOptions::new())
+            .await
+            .expect("query pragma");
+        assert_eq!(rt, Value::I64(1));
     }
 }

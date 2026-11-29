@@ -593,6 +593,17 @@ impl OpenLimits {
         limits
     }
 
+    /// Limits for outer at-rest `server_dek` envelopes wrapping `vault_attachments` (`<= 16 MiB`
+    /// double-layer attachments: `max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280`,
+    /// `max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES + 256`).
+    #[must_use]
+    pub const fn for_outer_attachment() -> Self {
+        let mut limits = Self::standard();
+        limits.max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280;
+        limits.max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES + 256;
+        limits
+    }
+
     /// Stricter limits for `0x13` `PrincipalKeyBackupBody` (`Argon2id` only, `>= 64 MiB`, `t >= 3`).
     #[must_use]
     pub const fn for_key_backup() -> Self {

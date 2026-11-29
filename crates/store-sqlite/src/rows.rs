@@ -3,7 +3,7 @@
 use neotales_dbapi::Row;
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, ItemLinkKind, KeyStatus, KeyUsage, KeyVisibility,
+    GrantPrincipalKind, GrantScopeKind, ItemLinkKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
     LocalFactorKind, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SlotLayer,
     StoreError, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta,
     VaultAudit, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant,
@@ -11,7 +11,7 @@ use vaelsguard_core::{
     VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint,
     VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecretTag, VaultSlug,
     VaultSyncCursor, VaultSyncRemote, parse_agent_allowed_commands, parse_agent_allowed_fields,
-    parse_agent_policy_ids, parse_canonical_permissions,
+    parse_agent_policy_ids, parse_canonical_permissions, validate_agent_policy,
 };
 
 use crate::params::{
@@ -364,11 +364,7 @@ pub fn row_to_grant(row: &Row) -> Result<VaultGrant, StoreError> {
 
 pub fn row_to_icon(row: &Row) -> Result<VaultIcon, StoreError> {
     let kind_str: String = row.read("kind").map_err(map_db_error)?;
-    let kind = match kind_str.as_str() {
-        "built_in" => VaultIconKind::BuiltIn,
-        "custom_png" => VaultIconKind::CustomPng,
-        _ => return Err(StoreError::Corrupt),
-    };
+    let kind = VaultIconKind::parse(&kind_str)?;
     let slug_raw: Option<String> = row.read("slug").map_err(map_db_error)?;
     let slug = slug_raw
         .as_deref()
@@ -469,7 +465,7 @@ pub fn row_to_agent_policy(row: &Row) -> Result<VaultAgentPolicy, StoreError> {
     let cmds_json: String = row.read("allowed_commands").map_err(map_db_error)?;
     let prio_raw: i64 = row.read("priority").map_err(map_db_error)?;
     let priority = i32::try_from(prio_raw).map_err(|_| StoreError::Corrupt)?;
-    Ok(VaultAgentPolicy {
+    let policy = VaultAgentPolicy {
         id: read_id(row, "id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
@@ -494,7 +490,9 @@ pub fn row_to_agent_policy(row: &Row) -> Result<VaultAgentPolicy, StoreError> {
         updated_at: read_ts(row, "updated_at")?,
         revoked_at: read_opt_ts(row, "revoked_at")?,
         row_version: read_u64(row, "row_version")?,
-    })
+    };
+    validate_agent_policy(&policy).map_err(|_| StoreError::CorruptAcl)?;
+    Ok(policy)
 }
 
 pub fn row_to_agent_token(row: &Row) -> Result<VaultAgentToken, StoreError> {
@@ -509,7 +507,7 @@ pub fn row_to_agent_token(row: &Row) -> Result<VaultAgentToken, StoreError> {
         vault_id: read_id(row, "vault_id")?,
         label: row.read("label").map_err(map_db_error)?,
         token_prefix: row.read("token_prefix").map_err(map_db_error)?,
-        token_hash: read_bytes32(row, "token_hash")?,
+        token_hash: KeyBytes::new(read_bytes32(row, "token_hash")?),
         policy_ids: parse_agent_policy_ids(&policy_json)?,
         expires_at: read_opt_ts(row, "expires_at")?,
         max_uses,

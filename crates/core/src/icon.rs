@@ -123,6 +123,8 @@ pub fn validate_and_normalize_icon(raw: &[u8]) -> Result<NormalizedIcon, IconErr
 
 fn decode_png_to_rgba8(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), IconError> {
     let mut opts = DecodeOptions::default();
+    opts.set_ignore_checksums(false);
+    opts.set_skip_ancillary_crc_failures(false);
     opts.set_ignore_text_chunk(true);
     opts.set_ignore_iccp_chunk(true);
 
@@ -164,6 +166,7 @@ fn decode_png_to_rgba8(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), IconError> {
     if info.width != width || info.height != height || info.bit_depth != BitDepth::Eight {
         return Err(IconError::DecodeFailed);
     }
+    reader.finish().map_err(|_| IconError::DecodeFailed)?;
     let data = &buf[..info.buffer_size()];
     let pixel_count = usize::try_from(width)
         .ok()
@@ -214,7 +217,11 @@ fn decode_png_to_rgba8(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), IconError> {
 }
 
 fn decode_jpeg_to_rgba8(raw: &[u8]) -> Result<(u32, u32, Vec<u8>), IconError> {
+    if raw.len() < 4 || !raw.ends_with(&[0xFF, 0xD9]) {
+        return Err(IconError::DecodeFailed);
+    }
     let options = JpegDecoderOptions::default()
+        .set_strict_mode(true)
         .set_max_width(MAX_ICON_DIMENSION as usize)
         .set_max_height(MAX_ICON_DIMENSION as usize)
         .jpeg_set_out_colorspace(ColorSpace::RGBA);

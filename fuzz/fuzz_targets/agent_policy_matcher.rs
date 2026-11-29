@@ -4,8 +4,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{
-    AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, GrantEffect, Id, LocalFactorKind,
-    VaultAgentPolicy, VaultAgentToken, VaultPath, evaluate_agent_policies,
+    AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, GrantEffect, Id, KeyBytes,
+    LocalFactorKind, VaultAgentPolicy, VaultAgentToken, VaultPath, evaluate_agent_policies,
     parse_agent_allowed_commands, parse_agent_allowed_fields, parse_agent_policy_ids,
     parse_rfc3339_micros, validate_local_factor_hint_json,
 };
@@ -14,6 +14,8 @@ fuzz_target!(|data: &[u8]| {
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
+
+    let _ = AgentPolicyMatcher::validate_command_path(raw);
 
     if let Ok(fields) = parse_agent_allowed_fields(raw) {
         assert!(fields.len() <= 64);
@@ -79,7 +81,7 @@ fuzz_target!(|data: &[u8]| {
         vault_id: vid,
         label: "fuzz-token".to_owned(),
         token_prefix: "vgc_aaaaaaaaaaaa".to_owned(),
-        token_hash: [0x22; 32],
+        token_hash: KeyBytes::new([0x22; 32]),
         policy_ids: vec![pid],
         expires_at: None,
         max_uses: None,

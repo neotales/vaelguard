@@ -62,7 +62,7 @@ pub struct SealConfig {
     pub kdf: WriteKdfConfig,
     /// Maximum plaintext size permitted on `seal`.
     pub max_plaintext_len: usize,
-    /// Maximum total `VG01` envelope size permitted on `seal` (`<= MAX_ATTACHMENT_ENVELOPE_BYTES`).
+    /// Maximum total `VG01` envelope size permitted on `seal` (`<= MAX_ATTACHMENT_ENVELOPE_BYTES + 256`).
     pub max_envelope_bytes: usize,
 }
 
@@ -97,6 +97,18 @@ impl SealConfig {
             kdf: WriteKdfConfig::HkdfSha256,
             max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES,
             max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES,
+        }
+    }
+
+    /// Default write configuration for outer at-rest `server_dek` wrapping of `vault_attachments`
+    /// (`<= 16 MiB` double-layer attachments).
+    #[must_use]
+    pub const fn outer_attachment_default() -> Self {
+        Self {
+            cipher: CipherId::XChaCha20Poly1305,
+            kdf: WriteKdfConfig::HkdfSha256,
+            max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280,
+            max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES + 256,
         }
     }
 
@@ -212,7 +224,8 @@ impl VgEnvelope {
             .checked_add(plaintext.len())
             .and_then(|n| n.checked_add(AEAD_TAG_LEN))
             .ok_or(SealError::Oversized)?;
-        if total_len > config.max_envelope_bytes || total_len > MAX_ATTACHMENT_ENVELOPE_BYTES {
+        if total_len > config.max_envelope_bytes || total_len > MAX_ATTACHMENT_ENVELOPE_BYTES + 256
+        {
             return Err(SealError::Oversized);
         }
 
@@ -249,7 +262,22 @@ impl VgEnvelope {
         if config.kdf != WriteKdfConfig::HkdfSha256 {
             return Err(SealError::InvalidConfig);
         }
-        Self::parse_header(inner_bytes, KeyKind::SymmetricKey, &OpenLimits::standard())?;
+        let base_limits = if config.max_plaintext_len <= MAX_DECODED_OUTER_BYTES {
+            OpenLimits::standard()
+        } else {
+            OpenLimits::for_attachment()
+        };
+        let inner_limits = base_limits.with_tightened(
+            Some(config.max_plaintext_len),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        Self::parse_header(inner_bytes, KeyKind::SymmetricKey, &inner_limits)?;
         Self::seal(
             config,
             KeyMaterial::Symmetric(outer_key),

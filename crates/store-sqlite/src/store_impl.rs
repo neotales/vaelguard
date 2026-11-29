@@ -17,21 +17,21 @@ use vaelsguard_core::{
     SlotLayer, StoreError, StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken,
     VaultAttachment, VaultAttachmentMeta, VaultAudit, VaultAuditInput, VaultCapability,
     VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon,
-    VaultIconKind, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta,
-    VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot, VaultLoginIndex,
-    VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultPrincipalKey,
-    VaultSecretTag, VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote,
-    encode_agent_allowed_commands, encode_agent_allowed_fields, encode_agent_policy_ids,
-    encode_canonical_permissions, encode_field_manifest, evaluate_agent_policies, resolve_mode,
-    validate_agent_policy, validate_icon_id, validate_tag_key, validate_tag_value,
-    validate_token_prefix,
+    VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta,
+    VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa,
+    VaultOrgCaCrl, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultPrincipalKey, VaultSecretTag,
+    VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote, encode_agent_allowed_commands,
+    encode_agent_allowed_fields, encode_agent_policy_ids, encode_canonical_permissions,
+    encode_field_manifest, evaluate_agent_policies, resolve_mode, validate_agent_policy,
+    validate_icon_id, validate_tag_key, validate_tag_value, validate_token_prefix,
 };
 use vaelsguard_seal::{KeyKind, OpenLimits, VgEnvelope};
 
 use crate::open::configure_session;
 use crate::params::{
     bool_p, bytes, i64_p, id, map_db_error, opt_bytes, opt_id, opt_text, opt_ts_p, opt_u32_p,
-    read_bool, read_id, read_opt_ts, read_u32, read_u64, text, ts_p, u64_p,
+    read_bool, read_bytes32, read_id, read_opt_id, read_opt_ts, read_u32, read_u64, text, ts_p,
+    u64_p,
 };
 use crate::rows::{
     row_to_agent_policy, row_to_agent_token, row_to_attachment, row_to_attachment_meta,
@@ -380,7 +380,12 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if let Some(pid) = folder.parent_id {
-            verify_folder_lineage(&mut *tx, folder.tenant_id, folder.vault_id, pid, None).await?;
+            let parent_depth =
+                verify_folder_lineage(&mut *tx, folder.tenant_id, folder.vault_id, pid, None)
+                    .await?;
+            if parent_depth >= crate::tx_helpers::MAX_FOLDER_DEPTH {
+                return Err(StoreError::Conflict);
+            }
         }
         if let Some(ref icon_id) = folder.icon_id {
             validate_icon_id(icon_id)?;
@@ -2068,10 +2073,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             text(&icon.id),
             id(icon.tenant_id),
             id(icon.vault_id),
-            text(match icon.kind {
-                VaultIconKind::BuiltIn => "built_in",
-                VaultIconKind::CustomPng => "custom_png",
-            }),
+            text(icon.kind.as_str()),
             opt_text(icon.slug.as_ref().map(VaultSlug::as_str)),
             opt_bytes(icon.bytes.as_deref()),
             icon.width
@@ -2081,18 +2083,24 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             opt_bytes(icon.sha256.as_ref().map(<[u8; 32]>::as_slice)),
             ts_p(icon.created_at)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_icons \
-             (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(tenant_id, vault_id, id) DO UPDATE SET \
-              png_bytes = excluded.png_bytes, \
-              width = excluded.width, \
-              height = excluded.height",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_icons \
+                 (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(tenant_id, vault_id, id) DO UPDATE SET \
+                  png_bytes = excluded.png_bytes, \
+                  width = excluded.width, \
+                  height = excluded.height \
+                 WHERE vault_icons.sha256 IS excluded.sha256 \
+                   AND vault_icons.kind = excluded.kind",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::Conflict);
+        }
         tx.commit_async().await.map_err(map_db_error)
     }
 
@@ -2336,7 +2344,10 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         let params = [id(tenant_id), id(vault_id), id(attachment_id)];
         let existing = tx
             .fetch_first_async(
-                "SELECT item_id FROM vault_secret_files WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT i.folder_id \
+                 FROM vault_secret_files f \
+                 JOIN vault_secrets i ON i.tenant_id = f.tenant_id AND i.vault_id = f.vault_id AND i.id = f.item_id \
+                 WHERE f.tenant_id = ? AND f.vault_id = ? AND f.id = ?",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -2344,8 +2355,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .await
             .map_err(map_db_error)?
             .ok_or(StoreError::NotFound)?;
-        let item_id = read_id(&existing, "item_id")?;
-        let _ = item_id;
+        let folder_id = read_opt_id(&existing, "folder_id")?;
         tx.execute_async(
             "DELETE FROM vault_secret_files WHERE tenant_id = ? AND vault_id = ? AND id = ?",
             QueryOptions::new().bind_all(&params),
@@ -2358,7 +2368,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             vault_id,
             sync_seq,
             tenant_id,
-            None,
+            folder_id,
             ChangeEntityKind::Attachment,
             attachment_id,
             None,
@@ -2370,6 +2380,11 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             insert_audit_in_tx(&mut *tx, a).await?;
         }
         tx.commit_async().await.map_err(map_db_error)?;
+        drop(session);
+
+        if !self.litestream_managed {
+            self.checkpoint_truncate().await?;
+        }
         Ok(sync_seq)
     }
 
@@ -2387,14 +2402,33 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             bytes(&index.rp_id_hmac),
             bytes(&index.cred_id_hmac),
         ];
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_passkey_index \
+                 (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
+                 VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
+                 ON CONFLICT(tenant_id, vault_id, item_id, cred_id_hmac) DO UPDATE SET \
+                  dek_epoch = excluded.dek_epoch, \
+                  rp_id_hmac = excluded.rp_id_hmac \
+                 WHERE vault_passkey_index.tenant_id = excluded.tenant_id \
+                   AND vault_passkey_index.vault_id = excluded.vault_id",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::Conflict);
+        }
+        let prune_params = [
+            id(index.tenant_id),
+            id(index.vault_id),
+            id(index.item_id),
+            i64_p(i64::from(index.dek_epoch)),
+        ];
         tx.execute_async(
-            "INSERT INTO vault_passkey_index \
-             (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
-             VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
-             ON CONFLICT(item_id, cred_id_hmac) DO UPDATE SET \
-              dek_epoch = excluded.dek_epoch, \
-              rp_id_hmac = excluded.rp_id_hmac",
-            QueryOptions::new().bind_all(&params),
+            "DELETE FROM vault_passkey_index \
+             WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND dek_epoch < ?",
+            QueryOptions::new().bind_all(&prune_params),
         )
         .await
         .map_err(map_db_error)?;
@@ -4059,6 +4093,9 @@ async fn upsert_agent_policy_tx(
               row_version = vault_agent_policy.row_version + 1 \
              WHERE vault_agent_policy.tenant_id = excluded.tenant_id \
                AND vault_agent_policy.vault_id = excluded.vault_id \
+               AND vault_agent_policy.effect = excluded.effect \
+               AND vault_agent_policy.folder_id IS excluded.folder_id \
+               AND vault_agent_policy.item_id IS excluded.item_id \
                AND vault_agent_policy.revoked_at IS NULL",
             QueryOptions::new().bind_all(&params),
         )
@@ -4131,7 +4168,7 @@ async fn create_agent_token_tx(
         id(token.vault_id),
         text(&token.label),
         text(&token.token_prefix),
-        bytes(&token.token_hash),
+        bytes(token.token_hash.expose()),
         text(&policy_json),
         opt_ts_p(token.expires_at)?,
         max_uses_p,
@@ -4228,7 +4265,7 @@ async fn load_tags_and_policies_tx(
     let vault_lookup = [id(tenant_id), id(vault_id)];
     let policy_rows = tx
         .fetch_all_async(
-            "SELECT * FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ?",
+            "SELECT * FROM vault_agent_policy WHERE tenant_id = ? AND vault_id = ? AND revoked_at IS NULL",
             QueryOptions::new()
                 .bind_all(&vault_lookup)
                 .limit(RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?),
@@ -4260,12 +4297,14 @@ async fn verify_and_consume_agent_token_tx(
         .await
         .map_err(map_db_error)?
         .ok_or(StoreError::Denied)?;
-    let mut token = row_to_agent_token(&tok_row)?;
 
-    // Verify full 256-bit SHA-256 token hash in constant time BEFORE status/scope checks.
-    if KeyBytes::new(token.token_hash) != req.presented_token_hash {
+    // Verify full 256-bit SHA-256 token hash in constant time BEFORE decoding policy_ids or status checks.
+    let stored_hash =
+        KeyBytes::new(read_bytes32(&tok_row, "token_hash").map_err(|_| StoreError::Denied)?);
+    if stored_hash != req.presented_token_hash {
         return Err(StoreError::Denied);
     }
+    let mut token = row_to_agent_token(&tok_row)?;
     if token.tenant_id != req.tenant_id
         || token.vault_id != req.vault_id
         || token.revoked_at.is_some()

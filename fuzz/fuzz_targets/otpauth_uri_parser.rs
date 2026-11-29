@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
         match parsed.kind {
             OtpKind::Totp => {
                 let period = parsed.period_secs.expect("TOTP always carries period");
-                assert!((15..=120).contains(&period));
+                assert!((15..=300).contains(&period));
                 assert!(parsed.counter.is_none());
             }
             OtpKind::Hotp => {

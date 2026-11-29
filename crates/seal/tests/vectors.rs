@@ -1,5 +1,7 @@
 //! Cryptographic contract and vector tests for `vaelsguard-seal`.
 
+use std::fmt::Write as _;
+
 use vaelsguard_core::{
     Id, KeyBytes, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SlotLayer,
     VaultItemKind,
@@ -803,7 +805,32 @@ fn rfc4226_hotp_and_rfc6238_totp_vectors_and_otpauth_uri() {
     assert_eq!(parsed.alg, OtpAlgorithm::Sha256);
     assert_eq!(parsed.digits, 8);
     assert_eq!(parsed.period_secs, Some(30));
-    assert!(format!("{parsed:?}").contains("[redacted]"));
+    assert_eq!(
+        parsed
+            .issuer
+            .as_ref()
+            .map(vaelsguard_core::SecretText::as_str),
+        Some("Example")
+    );
+    let uri_dbg = format!("{parsed:?}");
+    assert!(uri_dbg.contains("[redacted]"));
+    assert!(!uri_dbg.contains("Example"));
+
+    // TOTP period up to 300s is accepted (matching codec.rs); control bytes in percent-decoded label rejected.
+    let period_300 = OtpAuthUri::parse(
+        "otpauth://totp/Corp:alice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&period=300",
+    )
+    .expect("period=300 valid");
+    assert_eq!(period_300.period_secs, Some(300));
+    assert!(compute_totp(OtpAlgorithm::Sha1, &s1, 1_234_567_890, 300, 6).is_ok());
+    assert!(
+        OtpAuthUri::parse("otpauth://totp/Corp%0Aalice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+            .is_err()
+    );
+    assert!(
+        OtpAuthUri::parse("otpauth://totp/Corp%7Falice?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+            .is_err()
+    );
 
     let hotp_parsed = OtpAuthUri::parse(
         "otpauth://hotp/Corp:bob?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=7&digits=6",
@@ -867,15 +894,16 @@ fn pwgen_and_diceware_wordlist_contracts() {
 #[test]
 fn breach_offline_search_and_hibp_padded_range_parser() {
     let pw = SecretBytes::from_slice(b"password");
-    let (prefix, suffix) = sha1_prefix_and_suffix(&pw);
-    assert_eq!(prefix, "5BAA6");
-    assert_eq!(
-        std::str::from_utf8(&*suffix).expect("ascii"),
-        "1E4C9B93F3F0682250B6CF8331B7EE68FD8"
-    );
+    let split = sha1_prefix_and_suffix(&pw);
+    assert_eq!(split.prefix(), "5BAA6");
+    assert_eq!(split.suffix_str(), "1E4C9B93F3F0682250B6CF8331B7EE68FD8");
+    let split_dbg = format!("{split:?}");
+    assert!(split_dbg.contains("[redacted]"));
+    assert!(!split_dbg.contains("5BAA6"));
+    assert!(!split_dbg.contains("1E4C9B93"));
 
     // HIBP padded range response: `:0` padding must be ignored; real match parsed cleanly.
-    let suffix_str = std::str::from_utf8(&*suffix).expect("ascii");
+    let suffix_str = split.suffix_str();
     let body = format!(
         "00000000000000000000000000000000000:0\r\n{suffix_str}:3861493\r\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:0\r\n"
     );
@@ -892,7 +920,7 @@ fn breach_offline_search_and_hibp_padded_range_parser() {
     // Offline sorted hashlist binary search (first, middle, last, absent)
     let dir = tempfile::tempdir().expect("tempdir");
     let hashlist = dir.path().join("pwned.txt");
-    let full_target = format!("{prefix}{suffix_str}");
+    let full_target = format!("{}{suffix_str}", split.prefix());
     let contents = format!(
         "0000000000000000000000000000000000000001:5\n\
          {full_target}:998877\n\
@@ -908,6 +936,22 @@ fn breach_offline_search_and_hibp_padded_range_parser() {
         .expect("offline miss");
     assert!(!miss.compromised);
     assert_eq!(miss.count, 0);
+
+    // Regression: >4 KiB hashlist with blank lines around the midpoint must still find targets after blanks.
+    let blank_hashlist = dir.path().join("pwned-blanks.txt");
+    let mut big_buf = String::new();
+    for i in 0..160u32 {
+        let _ = writeln!(big_buf, "00000000000000000000000000000000{i:08X}:1");
+    }
+    big_buf.push_str("\n\r\n\n\n\n\r\n\n");
+    let _ = writeln!(big_buf, "{full_target}:42");
+    for i in 0..160u32 {
+        let _ = writeln!(big_buf, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF{i:08X}:1");
+    }
+    std::fs::write(&blank_hashlist, big_buf).expect("write blank hashlist");
+    let blank_hit = check_password_offline(&pw, &blank_hashlist).expect("offline hit with blanks");
+    assert!(blank_hit.compromised);
+    assert_eq!(blank_hit.count, 42);
 
     #[cfg(unix)]
     {
@@ -1048,4 +1092,104 @@ fn large_attachment_envelope_roundtrip() {
         )
         .is_err()
     );
+
+    // Double-layer >128 KiB attachment seal/open round-trip (256 KiB and full 16 MiB).
+    let outer_dek_id = Id::now_v7();
+    let outer_dek = KeyBytes::new([0x66u8; 32]);
+    let outer_att_aad =
+        ContextAad::attachment(tid, vid, item_id, att_id, outer_dek_id, 1).expect("outer aad");
+    let outer_256k = VgEnvelope::seal_outer_envelope(
+        &SealConfig::outer_attachment_default(),
+        &outer_dek,
+        &HeaderExt {
+            dek_epoch: Some(1),
+            dek_id: Some(outer_dek_id),
+            ..HeaderExt::default()
+        },
+        &outer_att_aad,
+        &sealed_att,
+    )
+    .expect("seal outer 256 KiB attachment");
+    let (_, unwrapped_256k) = VgEnvelope::open(
+        KeyMaterial::Symmetric(&outer_dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::for_outer_attachment(),
+        &outer_att_aad,
+        &outer_256k,
+    )
+    .expect("open outer 256 KiB attachment");
+    assert_eq!(unwrapped_256k.expose(), sealed_att.as_slice());
+
+    // Full 16 MiB double-layer attachment roundtrip
+    let max_payload = vec![0xA5u8; vaelsguard_seal::MAX_ATTACHMENT_PLAINTEXT_BYTES];
+    let inner_16m = VgEnvelope::seal(
+        &SealConfig::attachment_default(),
+        KeyMaterial::Symmetric(&dek),
+        &HeaderExt {
+            dek_epoch: Some(1),
+            dek_id: Some(dek_id),
+            ..HeaderExt::default()
+        },
+        &att_aad,
+        &max_payload,
+    )
+    .expect("seal 16 MiB inner attachment");
+    let outer_16m = VgEnvelope::seal_outer_envelope(
+        &SealConfig::outer_attachment_default(),
+        &outer_dek,
+        &HeaderExt {
+            dek_epoch: Some(1),
+            dek_id: Some(outer_dek_id),
+            ..HeaderExt::default()
+        },
+        &outer_att_aad,
+        &inner_16m,
+    )
+    .expect("seal 16 MiB outer attachment");
+    let (_, unwrapped_16m) = VgEnvelope::open(
+        KeyMaterial::Symmetric(&outer_dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::for_outer_attachment(),
+        &outer_att_aad,
+        &outer_16m,
+    )
+    .expect("open 16 MiB outer attachment");
+    assert_eq!(unwrapped_16m.expose(), inner_16m.as_slice());
+}
+
+#[test]
+fn factor_manifest_encode_validation_guards() {
+    // FactorManifest::encode rejects all-zero salt, >1 Password, and weak Argon2id bounds.
+    let zero_salt_manifest = FactorManifest {
+        descriptors: vec![LocalFactorDescriptor::Recovery { salt: [0u8; 32] }],
+    };
+    assert!(zero_salt_manifest.encode().is_err());
+
+    let dup_pw_manifest = FactorManifest {
+        descriptors: vec![
+            LocalFactorDescriptor::Password {
+                mem_kib: 19_456,
+                time: 1,
+                parallelism: 1,
+                salt: [0x11; 32],
+            },
+            LocalFactorDescriptor::Password {
+                mem_kib: 19_456,
+                time: 1,
+                parallelism: 1,
+                salt: [0x22; 32],
+            },
+        ],
+    };
+    assert!(dup_pw_manifest.encode().is_err());
+
+    let weak_pw_manifest = FactorManifest {
+        descriptors: vec![LocalFactorDescriptor::Password {
+            mem_kib: 1024,
+            time: 1,
+            parallelism: 1,
+            salt: [0x11; 32],
+        }],
+    };
+    assert!(weak_pw_manifest.encode().is_err());
 }

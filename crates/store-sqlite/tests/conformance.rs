@@ -1625,6 +1625,7 @@ async fn verify_v2_eqp_all_indexes(db_path: &Path) {
         "EXPLAIN QUERY PLAN SELECT item_id FROM vault_passkey_index WHERE tenant_id = X'00' AND vault_id = X'00' AND rp_id_hmac = X'00'",
         "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_policy WHERE tenant_id = X'00' AND vault_id = X'00' AND item_id = X'00' AND item_id IS NOT NULL",
         "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_policy WHERE tenant_id = X'00' AND vault_id = X'00' AND folder_id = X'00' AND folder_id IS NOT NULL",
+        "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_policy WHERE tenant_id = X'00' AND vault_id = X'00' AND effect = 'allow' AND revoked_at IS NULL",
         "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_token WHERE token_prefix = 'vgc_aaaaaaaaaaaa'",
         "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_token WHERE tenant_id = X'00' AND vault_id = X'00'",
     ] {
@@ -1971,7 +1972,7 @@ async fn seed_policies_and_token(
                 vault_id: ctx.vault_id,
                 label: "ci-runner".to_owned(),
                 token_prefix: token_prefix.to_owned(),
-                token_hash,
+                token_hash: KeyBytes::new(token_hash),
                 policy_ids: vec![p_allow],
                 expires_at: Some(ctx.now + Duration::hours(1)),
                 max_uses: Some(2),
@@ -2258,4 +2259,410 @@ async fn server_e2ee_blocks_tags_and_custom_icons() {
             .await
             .is_err()
     );
+}
+
+async fn verify_icon_regressions(
+    store: &SqliteVaultStore,
+    conn: &mut sqlx::SqliteConnection,
+    ctx: &shared::TestCtx,
+) {
+    assert!(
+        sqlx::query(
+            "INSERT INTO vault_icons (id, tenant_id, vault_id, kind, slug, created_at) \
+             VALUES ('evil', ?, ?, 'built_in', 'evil', '2026-01-01T00:00:00.000000000Z')"
+        )
+        .bind(ctx.tenant_id.as_bytes().as_slice())
+        .bind(ctx.vault_id.as_bytes().as_slice())
+        .execute(&mut *conn)
+        .await
+        .is_err()
+    );
+
+    let norm1 = vaelsguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("norm1");
+    let icon_id = Id::now_v7();
+    let icon1 = VaultIcon::custom_png(icon_id, ctx.tenant_id, ctx.vault_id, None, norm1, ctx.now);
+    store.upsert_icon(&icon1).await.expect("upsert icon1");
+
+    let jpeg_hex = "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080002000203012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f008e8a28af903f373fffd9";
+    let mut jpeg = Vec::with_capacity(jpeg_hex.len() / 2);
+    for i in (0..jpeg_hex.len()).step_by(2) {
+        jpeg.push(u8::from_str_radix(&jpeg_hex[i..i + 2], 16).expect("hex"));
+    }
+    let norm2 = vaelsguard_core::validate_and_normalize_icon(&jpeg).expect("norm2");
+    let icon2 = VaultIcon::custom_png(icon_id, ctx.tenant_id, ctx.vault_id, None, norm2, ctx.now);
+    assert_eq!(
+        store.upsert_icon(&icon2).await.unwrap_err(),
+        StoreError::Conflict
+    );
+}
+
+async fn verify_passkey_index_regressions(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+) -> (Id, Id) {
+    let folder_id = Id::now_v7();
+    store
+        .create_folder(
+            &VaultFolder {
+                id: folder_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                parent_id: None,
+                icon_id: None,
+                label_cipher: shared::seal_folder_label(ctx, folder_id, "pk", 1),
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_epoch: None,
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                deleted_at: None,
+                row_version: 1,
+            },
+            None,
+        )
+        .await
+        .expect("create folder");
+    let pk_id = create_rich_passkey_item(store, ctx, folder_id).await;
+
+    let other_ctx = shared::TestCtx::new(1_780_040_010);
+    assert_eq!(
+        store
+            .upsert_passkey_index(&VaultPasskeyIndex {
+                item_id: pk_id,
+                tenant_id: other_ctx.tenant_id,
+                vault_id: other_ctx.vault_id,
+                dek_epoch: 1,
+                rp_id_hmac: [0x11; 32],
+                cred_id_hmac: [0x22; 32],
+            })
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+
+    for (epoch, rp, cred) in [(1, [0x31; 32], [0x32; 32]), (2, [0x41; 32], [0x42; 32])] {
+        store
+            .upsert_passkey_index(&VaultPasskeyIndex {
+                item_id: pk_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                dek_epoch: epoch,
+                rp_id_hmac: rp,
+                cred_id_hmac: cred,
+            })
+            .await
+            .expect("upsert passkey index");
+    }
+    assert_eq!(
+        store
+            .list_passkeys_by_rp(ctx.tenant_id, ctx.vault_id, &[0x31; 32], ctx.now)
+            .await
+            .expect("old rp"),
+        Vec::new()
+    );
+    assert_eq!(
+        store
+            .list_passkeys_by_rp(ctx.tenant_id, ctx.vault_id, &[0x41; 32], ctx.now)
+            .await
+            .expect("new rp")
+            .len(),
+        1
+    );
+    (folder_id, pk_id)
+}
+
+async fn verify_agent_immutability_regressions(
+    store: &SqliteVaultStore,
+    conn: &mut sqlx::SqliteConnection,
+    ctx: &shared::TestCtx,
+) {
+    let pol_id = Id::now_v7();
+    let mut pol = VaultAgentPolicy {
+        id: pol_id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        name: "allow-pol".to_owned(),
+        description: None,
+        effect: GrantEffect::Allow,
+        folder_id: None,
+        include_subfolders: true,
+        item_id: None,
+        path_pattern: Some("**".to_owned()),
+        tag_key: None,
+        tag_value: None,
+        allowed_fields: vec!["*".to_owned()],
+        can_use: true,
+        can_read_meta: true,
+        can_reveal: false,
+        can_write: false,
+        allowed_commands: vec!["/usr/bin/psql".to_owned()],
+        priority: 1,
+        disabled: false,
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        revoked_at: None,
+        row_version: 0,
+    };
+    store
+        .upsert_agent_policy(&pol, None)
+        .await
+        .expect("upsert allow pol");
+    pol.effect = GrantEffect::Deny;
+    assert_eq!(
+        store.upsert_agent_policy(&pol, None).await.unwrap_err(),
+        StoreError::Conflict
+    );
+
+    let tok_id = Id::now_v7();
+    store
+        .create_agent_token(
+            &VaultAgentToken {
+                id: tok_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                label: "tok".to_owned(),
+                token_prefix: "vgc_RegTestTok01".to_owned(),
+                token_hash: KeyBytes::new([0xAAu8; 32]),
+                policy_ids: vec![pol_id],
+                expires_at: Some(ctx.now + Duration::hours(1)),
+                max_uses: Some(5),
+                used_count: 0,
+                last_used_at: None,
+                created_at: ctx.now,
+                revoked_at: None,
+                row_version: 0,
+            },
+            None,
+        )
+        .await
+        .expect("create token");
+    for q in [
+        "UPDATE vault_agent_token SET max_uses = 999 WHERE id = ?",
+        "UPDATE vault_agent_token SET expires_at = NULL WHERE id = ?",
+    ] {
+        assert!(
+            sqlx::query(q)
+                .bind(tok_id.as_bytes().as_slice())
+                .execute(&mut *conn)
+                .await
+                .is_err()
+        );
+    }
+    store
+        .revoke_agent_token(ctx.tenant_id, ctx.vault_id, tok_id, 0, ctx.now, None)
+        .await
+        .expect("revoke token");
+    assert!(
+        sqlx::query("UPDATE vault_agent_token SET label = 'tampered' WHERE id = ?")
+            .bind(tok_id.as_bytes().as_slice())
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+    store
+        .revoke_agent_policy(ctx.tenant_id, ctx.vault_id, pol_id, 0, ctx.now, None)
+        .await
+        .expect("revoke policy");
+    assert!(
+        sqlx::query("UPDATE vault_agent_policy SET name = 'tampered' WHERE id = ?")
+            .bind(pol_id.as_bytes().as_slice())
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+}
+
+async fn verify_folder_depth_regression(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+    folder_id: Id,
+) {
+    let mut parent = Some(folder_id);
+    for depth in 2..=64 {
+        let fid = Id::now_v7();
+        store
+            .create_folder(
+                &VaultFolder {
+                    id: fid,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    parent_id: parent,
+                    icon_id: None,
+                    label_cipher: shared::seal_folder_label(ctx, fid, &format!("d{depth}"), 1),
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_epoch: None,
+                    created_at: ctx.now,
+                    updated_at: ctx.now,
+                    deleted_at: None,
+                    row_version: 1,
+                },
+                None,
+            )
+            .await
+            .expect("create folder up to depth 64");
+        parent = Some(fid);
+    }
+    let too_deep_id = Id::now_v7();
+    assert_eq!(
+        store
+            .create_folder(
+                &VaultFolder {
+                    id: too_deep_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    parent_id: parent,
+                    icon_id: None,
+                    label_cipher: shared::seal_folder_label(ctx, too_deep_id, "d65", 1),
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_epoch: None,
+                    created_at: ctx.now,
+                    updated_at: ctx.now,
+                    deleted_at: None,
+                    row_version: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+}
+
+async fn verify_attachment_delete_change_log_regression(
+    store: &SqliteVaultStore,
+    conn: &mut sqlx::SqliteConnection,
+    ctx: &shared::TestCtx,
+    folder_id: Id,
+    pk_id: Id,
+) {
+    let att_id = Id::now_v7();
+    let att_meta = PayloadCodec::encode(&Payload::AttachmentMeta(
+        vaelsguard_core::AttachmentMetaBody {
+            filename: vaelsguard_core::SecretText::new("a.bin"),
+            content_type: "application/octet-stream".to_owned(),
+            byte_len: 4,
+            sha256: [0x11; 32],
+        },
+    ))
+    .expect("meta");
+    let att_meta_cipher = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt {
+            dek_epoch: Some(ctx.dek_epoch),
+            dek_id: Some(ctx.dek_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::attachment_meta(
+            ctx.tenant_id,
+            ctx.vault_id,
+            pk_id,
+            att_id,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("aad"),
+        att_meta.expose(),
+    )
+    .expect("seal meta");
+    let att_cipher = VgEnvelope::seal(
+        &SealConfig::attachment_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt {
+            dek_epoch: Some(ctx.dek_epoch),
+            dek_id: Some(ctx.dek_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::attachment(
+            ctx.tenant_id,
+            ctx.vault_id,
+            pk_id,
+            att_id,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("aad"),
+        b"data",
+    )
+    .expect("seal att");
+    store
+        .put_attachment(
+            &VaultAttachment {
+                meta: VaultAttachmentMeta {
+                    id: att_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    item_id: pk_id,
+                    dek_id: ctx.dek_id,
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_id: None,
+                    outer_dek_epoch: None,
+                    meta_cipher: att_meta_cipher,
+                    plaintext_size: 4,
+                    created_by_kind: ActorKind::User,
+                    created_by_id: Some(ctx.owner_id),
+                    created_at: ctx.now,
+                },
+                ciphertext: att_cipher,
+            },
+            None,
+        )
+        .await
+        .expect("put attachment");
+    let del_seq = store
+        .delete_attachment(ctx.tenant_id, ctx.vault_id, att_id, ctx.now, None)
+        .await
+        .expect("delete attachment");
+    let logged_folder: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT folder_id FROM vault_change_log WHERE vault_id = ? AND sync_seq = ?",
+    )
+    .bind(ctx.vault_id.as_bytes().as_slice())
+    .bind(i64::try_from(del_seq).expect("seq"))
+    .fetch_one(&mut *conn)
+    .await
+    .expect("change log folder");
+    assert_eq!(
+        logged_folder.as_deref(),
+        Some(folder_id.as_bytes().as_slice())
+    );
+}
+
+#[tokio::test]
+async fn milestone_l1_5_store_hardening_regressions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("l1-5-regressions.sqlite");
+    let store = open_with_options(
+        &db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open local v2");
+
+    let ctx = shared::TestCtx::new(1_780_040_000);
+    let mut vault = shared::make_vault(&ctx, "reg-vault", EncryptionMode::ClientE2eeDouble);
+    vault.vault_kind = VaultKind::Personal;
+    vault.owner_kind = VaultOwnerKind::User;
+    vault.owner_id = ctx.owner_id;
+    let slot = shared::seal_vault_dek_slot(
+        &ctx,
+        Id::now_v7(),
+        PrincipalKind::LocalMk,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_vault(&vault, &[slot], None)
+        .await
+        .expect("create vault");
+
+    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("connect");
+    verify_icon_regressions(&store, &mut conn, &ctx).await;
+    let (folder_id, pk_id) = verify_passkey_index_regressions(&store, &ctx).await;
+    verify_agent_immutability_regressions(&store, &mut conn, &ctx).await;
+    verify_folder_depth_regression(&store, &ctx, folder_id).await;
+    verify_attachment_delete_change_log_regression(&store, &mut conn, &ctx, folder_id, pk_id).await;
 }
