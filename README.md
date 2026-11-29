@@ -10,11 +10,18 @@ MIT.
   with envelope-encrypted vault storage, tenant RBAC, API keys, audit logging,
   and an optional embedded SvelteKit web client (`--features embed-ui`).
 - **`vaelsguard`** (`cli/`): Standalone CLI binary (users may symlink or rename
-  it to `vguard`, `vg`, or `vgd`). Works against a remote `vaelsguard-server`
-  or a standalone 1-file local SQLite vault (`--local-db`), supports `vg://` URI
-  resolution, `vaelsguard run` env injection with `VAELSGUARD_*` scrubbing,
-  bidirectional `vaelsguard sync`, `VACUUM INTO` backups, and Litestream config
-  generation.
+  it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
+  (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
+  nested groups, KV tags, custom fields, encrypted attachments, icons, passkeys,
+  Diceware/CSPRNG `vg gen`, TOTP/HOTP `vg otp`, offline HIBP `vg leak`,
+  `age` archive `vg exp`/`imp`, and `.vgdb` `vg merge`), a shared split-socket
+  daemon (`daemon.sock` + `agent.sock` via `vg daemon start`, `vg u`/`l`),
+  scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), remote
+  `vaelsguard-server` access (`--server`), `vg://` URI resolution,
+  `vaelsguard sync`, `VACUUM INTO` backups, and Litestream config generation.
+- **`vaelsguard-daemon`** (`crates/daemon/`): Split-socket local session daemon
+  (`daemon.sock` for unlocked human sessions + timed clipboard, `agent.sock`
+  for `vgc_*` scoped `AgentExec` without revealing raw secrets to agents).
 - **`web/`**: SvelteKit + Tailwind CSS + shadcn-svelte web client (built
   statically via `VAELSGUARD_UI=static` for embedding in `vaelsguard-server` or
   run via Vite dev/preview).
@@ -44,12 +51,12 @@ pnpm run build:offline
 pnpm run test
 pnpm run test:offline
 
-# Start an interactive local demo server + seeded vaults/items/local 2FA SQLite vault
+# Start an interactive local demo server + seeded vaults/items + local .vgdb / daemon / AgentExec showcase
 pnpm run demo
 pnpm run demo:offline
 pnpm run demo:reset
 
-# Run automated end-to-end smoke check (seeds, verifies API/UI/CLI/local backup, cleans .demo/)
+# Run automated end-to-end smoke check (verifies server/UI/CLI, local .vgdb, daemon, age, AgentExec, cleans .demo/)
 pnpm run demo:smoke
 
 # Build and test everything
