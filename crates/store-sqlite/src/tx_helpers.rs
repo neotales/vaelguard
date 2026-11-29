@@ -207,12 +207,30 @@ async fn collect_ancestor_folders(
     vault_id: Id,
     start_folder_id: Option<Id>,
 ) -> Result<HashSet<Id>, StoreError> {
-    let mut folder_set = HashSet::new();
+    Ok(
+        collect_ordered_ancestor_folders(tx, tenant_id, vault_id, start_folder_id)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+/// Collect upward folder ancestor IDs (`[direct, parent, ..., root]`, depth `<= 64`) without
+/// filtering `deleted_at IS NULL` so trashed folders cannot detach parent `deny` policies.
+pub async fn collect_ordered_ancestor_folders(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    start_folder_id: Option<Id>,
+) -> Result<Vec<Id>, StoreError> {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
     let mut cur = start_folder_id;
     while let Some(fid) = cur {
-        if folder_set.len() >= MAX_FOLDER_DEPTH || !folder_set.insert(fid) {
+        if ordered.len() >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
             return Err(StoreError::Conflict);
         }
+        ordered.push(fid);
         let params = [id(tenant_id), id(vault_id), id(fid)];
         let row = tx
             .fetch_first_async(
@@ -226,7 +244,7 @@ async fn collect_ancestor_folders(
             .ok_or(StoreError::NotFound)?;
         cur = read_opt_id(&row, "parent_id")?;
     }
-    Ok(folder_set)
+    Ok(ordered)
 }
 
 /// Evaluate effective permissions for `(principal, groups)` across `vault -> folder ancestors -> item`.

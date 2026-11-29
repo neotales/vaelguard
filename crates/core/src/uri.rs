@@ -20,7 +20,7 @@ pub enum UriError {
     InvalidPath,
     /// URI scheme is not `vg://`, or the authority/kind/path structure is malformed.
     InvalidUri,
-    /// Item kind segment is outside `{secrets, logins, keys, certificates, notes}`.
+    /// Item kind segment is outside `{secrets, logins, keys, certificates, notes, passkeys}`.
     UnknownKind,
     /// Fragment `#field` is empty, malformed, or forbidden for `keys`/`certificates`.
     InvalidFragment,
@@ -146,7 +146,7 @@ impl AsRef<str> for VaultPath {
 pub struct VgUri {
     /// Target vault slug.
     pub vault_slug: VaultSlug,
-    /// Item kind (`secrets`, `logins`, `keys`, `certificates`, or `notes`).
+    /// Item kind (`secrets`, `logins`, `keys`, `certificates`, `notes`, or `passkeys`).
     pub kind: VaultItemKind,
     /// Validated hierarchical item path.
     pub path: VaultPath,
@@ -202,6 +202,7 @@ impl VgUri {
             "keys" => VaultItemKind::Key,
             "certificates" => VaultItemKind::Certificate,
             "notes" => VaultItemKind::Note,
+            "passkeys" => VaultItemKind::Passkey,
             _ => return Err(UriError::UnknownKind),
         };
 

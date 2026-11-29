@@ -4,11 +4,14 @@ use neotales_dbapi::Row;
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, ItemLinkKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SlotLayer, StoreError, Vault,
+    LocalFactorKind, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SlotLayer,
+    StoreError, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta,
     VaultAudit, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant,
-    VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta,
-    VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultOwnerKind, VaultPath, VaultSlug,
-    VaultSyncCursor, VaultSyncRemote, parse_canonical_permissions,
+    VaultIcon, VaultIconKind, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
+    VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint,
+    VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecretTag, VaultSlug,
+    VaultSyncCursor, VaultSyncRemote, parse_agent_allowed_commands, parse_agent_allowed_fields,
+    parse_agent_policy_ids, parse_canonical_permissions,
 };
 
 use crate::params::{
@@ -79,6 +82,7 @@ pub fn row_to_folder(row: &Row) -> Result<VaultFolder, StoreError> {
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         parent_id: read_opt_id(row, "parent_id")?,
+        icon_id: row.read("icon_id").map_err(map_db_error)?,
         label_cipher: row.read("label_cipher").map_err(map_db_error)?,
         dek_epoch: read_u32(row, "dek_epoch")?,
         outer_dek_epoch: read_opt_u32(row, "outer_dek_epoch")?,
@@ -102,6 +106,7 @@ pub fn row_to_item(row: &Row) -> Result<VaultItem, StoreError> {
         item_kind: VaultItemKind::parse(&item_kind)?,
         path: VaultPath::parse(&path).map_err(|_| StoreError::Corrupt)?,
         title: row.read("title").map_err(map_db_error)?,
+        icon_id: row.read("icon_id").map_err(map_db_error)?,
         metadata_cipher: row.read("metadata_cipher").map_err(map_db_error)?,
         current_version_id: read_opt_id(row, "current_version_id")?,
         current_version_num: read_u64(row, "current_version_num")?,
@@ -355,6 +360,180 @@ pub fn row_to_grant(row: &Row) -> Result<VaultGrant, StoreError> {
         updated_at: read_ts(row, "updated_at")?,
         revoked_at: read_opt_ts(row, "revoked_at")?,
     })
+}
+
+pub fn row_to_icon(row: &Row) -> Result<VaultIcon, StoreError> {
+    let kind_str: String = row.read("kind").map_err(map_db_error)?;
+    let kind = match kind_str.as_str() {
+        "built_in" => VaultIconKind::BuiltIn,
+        "custom_png" => VaultIconKind::CustomPng,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let slug_raw: Option<String> = row.read("slug").map_err(map_db_error)?;
+    let slug = slug_raw
+        .as_deref()
+        .map(VaultSlug::parse)
+        .transpose()
+        .map_err(|_| StoreError::Corrupt)?;
+    let sha_raw: Option<Vec<u8>> = row.read("sha256").map_err(map_db_error)?;
+    let sha256 = sha_raw
+        .map(|b| <[u8; 32]>::try_from(b).map_err(|_| StoreError::Corrupt))
+        .transpose()?;
+    let width_raw: Option<i64> = row.read("width").map_err(map_db_error)?;
+    let width = width_raw
+        .map(|v| u16::try_from(v).map_err(|_| StoreError::Corrupt))
+        .transpose()?;
+    let height_raw: Option<i64> = row.read("height").map_err(map_db_error)?;
+    let height = height_raw
+        .map(|v| u16::try_from(v).map_err(|_| StoreError::Corrupt))
+        .transpose()?;
+    let icon = VaultIcon {
+        id: row.read("id").map_err(map_db_error)?,
+        tenant_id: read_id(row, "tenant_id")?,
+        vault_id: read_id(row, "vault_id")?,
+        kind,
+        slug,
+        sha256,
+        width,
+        height,
+        bytes: row.read("png_bytes").map_err(map_db_error)?,
+        created_at: read_ts(row, "created_at")?,
+    };
+    icon.validate().map_err(|_| StoreError::Corrupt)?;
+    Ok(icon)
+}
+
+pub fn row_to_tag(row: &Row) -> Result<VaultSecretTag, StoreError> {
+    let has_value = read_bool(row, "has_value")?;
+    let val_raw: String = row.read("tag_value").map_err(map_db_error)?;
+    let tag_value = if has_value {
+        Some(val_raw)
+    } else if val_raw.is_empty() {
+        None
+    } else {
+        return Err(StoreError::Corrupt);
+    };
+    let tag = VaultSecretTag {
+        tenant_id: read_id(row, "tenant_id")?,
+        vault_id: read_id(row, "vault_id")?,
+        item_id: read_id(row, "item_id")?,
+        tag_key: row.read("tag_key").map_err(map_db_error)?,
+        tag_value,
+        created_at: read_ts(row, "created_at")?,
+    };
+    tag.validate().map_err(|_| StoreError::Corrupt)?;
+    Ok(tag)
+}
+
+pub fn row_to_attachment_meta(row: &Row) -> Result<VaultAttachmentMeta, StoreError> {
+    let created_by_kind: String = row.read("created_by_kind").map_err(map_db_error)?;
+    Ok(VaultAttachmentMeta {
+        id: read_id(row, "id")?,
+        tenant_id: read_id(row, "tenant_id")?,
+        vault_id: read_id(row, "vault_id")?,
+        item_id: read_id(row, "item_id")?,
+        dek_id: read_id(row, "dek_id")?,
+        dek_epoch: read_u32(row, "dek_epoch")?,
+        outer_dek_id: read_opt_id(row, "outer_dek_id")?,
+        outer_dek_epoch: read_opt_u32(row, "outer_dek_epoch")?,
+        meta_cipher: row.read("meta_cipher").map_err(map_db_error)?,
+        plaintext_size: read_u64(row, "plaintext_size")?,
+        created_by_kind: ActorKind::parse(&created_by_kind)?,
+        created_by_id: read_opt_id(row, "created_by_id")?,
+        created_at: read_ts(row, "created_at")?,
+    })
+}
+
+pub fn row_to_attachment(row: &Row) -> Result<VaultAttachment, StoreError> {
+    Ok(VaultAttachment {
+        meta: row_to_attachment_meta(row)?,
+        ciphertext: row.read("ciphertext").map_err(map_db_error)?,
+    })
+}
+
+#[allow(dead_code)]
+pub fn row_to_passkey_index(row: &Row) -> Result<VaultPasskeyIndex, StoreError> {
+    Ok(VaultPasskeyIndex {
+        item_id: read_id(row, "item_id")?,
+        tenant_id: read_id(row, "tenant_id")?,
+        vault_id: read_id(row, "vault_id")?,
+        dek_epoch: read_u32(row, "dek_epoch")?,
+        rp_id_hmac: read_bytes32(row, "rp_id_hmac")?,
+        cred_id_hmac: read_bytes32(row, "cred_id_hmac")?,
+    })
+}
+
+pub fn row_to_agent_policy(row: &Row) -> Result<VaultAgentPolicy, StoreError> {
+    let effect_str: String = row.read("effect").map_err(map_db_error)?;
+    let fields_json: String = row.read("allowed_fields").map_err(map_db_error)?;
+    let cmds_json: String = row.read("allowed_commands").map_err(map_db_error)?;
+    let prio_raw: i64 = row.read("priority").map_err(map_db_error)?;
+    let priority = i32::try_from(prio_raw).map_err(|_| StoreError::Corrupt)?;
+    Ok(VaultAgentPolicy {
+        id: read_id(row, "id")?,
+        tenant_id: read_id(row, "tenant_id")?,
+        vault_id: read_id(row, "vault_id")?,
+        name: row.read("name").map_err(map_db_error)?,
+        description: row.read("description").map_err(map_db_error)?,
+        effect: GrantEffect::parse(&effect_str)?,
+        folder_id: read_opt_id(row, "folder_id")?,
+        include_subfolders: read_bool(row, "include_subfolders")?,
+        item_id: read_opt_id(row, "item_id")?,
+        path_pattern: row.read("path_pattern").map_err(map_db_error)?,
+        tag_key: row.read("tag_key").map_err(map_db_error)?,
+        tag_value: row.read("tag_value").map_err(map_db_error)?,
+        allowed_fields: parse_agent_allowed_fields(&fields_json)?,
+        can_use: read_bool(row, "can_use")?,
+        can_read_meta: read_bool(row, "can_read_meta")?,
+        can_reveal: read_bool(row, "can_reveal")?,
+        can_write: read_bool(row, "can_write")?,
+        allowed_commands: parse_agent_allowed_commands(&cmds_json)?,
+        priority,
+        disabled: read_bool(row, "disabled")?,
+        created_at: read_ts(row, "created_at")?,
+        updated_at: read_ts(row, "updated_at")?,
+        revoked_at: read_opt_ts(row, "revoked_at")?,
+        row_version: read_u64(row, "row_version")?,
+    })
+}
+
+pub fn row_to_agent_token(row: &Row) -> Result<VaultAgentToken, StoreError> {
+    let policy_json: String = row.read("policy_ids").map_err(map_db_error)?;
+    let max_uses_raw: Option<i64> = row.read("max_uses").map_err(map_db_error)?;
+    let max_uses = max_uses_raw
+        .map(|v| u64::try_from(v).map_err(|_| StoreError::Corrupt))
+        .transpose()?;
+    Ok(VaultAgentToken {
+        id: read_id(row, "id")?,
+        tenant_id: read_id(row, "tenant_id")?,
+        vault_id: read_id(row, "vault_id")?,
+        label: row.read("label").map_err(map_db_error)?,
+        token_prefix: row.read("token_prefix").map_err(map_db_error)?,
+        token_hash: read_bytes32(row, "token_hash")?,
+        policy_ids: parse_agent_policy_ids(&policy_json)?,
+        expires_at: read_opt_ts(row, "expires_at")?,
+        max_uses,
+        used_count: read_u64(row, "used_count")?,
+        last_used_at: read_opt_ts(row, "last_used_at")?,
+        created_at: read_ts(row, "created_at")?,
+        revoked_at: read_opt_ts(row, "revoked_at")?,
+        row_version: read_u64(row, "row_version")?,
+    })
+}
+
+pub fn row_to_local_factor_hint(row: &Row) -> Result<VaultLocalFactorHint, StoreError> {
+    let idx_raw: i64 = row.read("factor_idx").map_err(map_db_error)?;
+    let factor_idx = u8::try_from(idx_raw).map_err(|_| StoreError::Corrupt)?;
+    let kind_str: String = row.read("factor_kind").map_err(map_db_error)?;
+    let factor_kind = LocalFactorKind::parse(&kind_str)?;
+    let hint = VaultLocalFactorHint {
+        slot_id: read_id(row, "slot_id")?,
+        factor_idx,
+        factor_kind,
+        hint_json: row.read("hint_json").map_err(map_db_error)?,
+    };
+    hint.validate().map_err(|_| StoreError::Corrupt)?;
+    Ok(hint)
 }
 
 #[allow(dead_code)]

@@ -11,6 +11,10 @@
 7. `grant_permissions_and_manifest` — `parse_canonical_permissions`, `parse_field_manifest`, RFC3339 microsecond timestamp parsing, and `validate_sqlite_open_path` (including arbitrary non-UTF-8 `OsStr` bytes on Unix).
 8. `api_filter_and_bounds` — `vaelsguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_optional_item_id_query`).
 9. `key_import_parsers` — `vaelsguard::key_import` certificate and SSH key untrusted byte parsers (`detect_cert_encoding`, `split_pem_cert_blocks`, `decode_openssh_cert_bytes`, `parse_openssh_public_blob`, `parse_openssh_private_key`).
+10. `otpauth_uri_parser` — strict `&str`-slicing `OtpAuthUri::parse`, Base32 secret/period/counter bounds, and `[redacted]` `Debug`.
+11. `icon_image_validator` — `validate_and_normalize_icon` (PNG `zTXt` bomb / JPEG dimension bounds, RGBA8 canonical PNG re-encode stability).
+12. `agent_policy_matcher` — `parse_agent_allowed_fields`, `parse_agent_allowed_commands`, `parse_agent_policy_ids`, `validate_local_factor_hint_json`, and `evaluate_agent_policies` invariants.
+13. `hibp_range_parser` — bounded HIBP k-anonymity range response parser (`parse_hibp_range_response`).
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

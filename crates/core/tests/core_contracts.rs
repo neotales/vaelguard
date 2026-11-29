@@ -1,17 +1,23 @@
 //! Integration contract tests for `vaelsguard-core`.
 
 use ed25519_dalek::SigningKey;
+use p256::SecretKey as P256SecretKey;
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use vaelsguard_core::{
-    ActorKind, AuditOutcome, CODEC_VERSION, CertEncoding, CertificateBody, CodecError, CustomField,
-    CustomFieldKind, EncryptionMode, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
-    KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, Payload,
-    PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody, SecretBytes,
-    SecretField, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig, UriError,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultEncryptionPolicy, VaultItemKind,
+    ActorKind, AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, AttachmentMetaBody,
+    AuditOutcome, BUILTIN_ICONS, CODEC_VERSION, CODEC_VERSION_V2, CertEncoding, CertificateBody,
+    CodecError, CustomField, CustomFieldKind, EncryptionMode, FolderLabelBody, GrantEffect,
+    HotpConfig, IconError, Id, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage,
+    KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, PasskeyAlg, PasskeyBody,
+    Payload, PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody,
+    SecretBytes, SecretField, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg,
+    TotpConfig, UriError, VaultAgentPolicy, VaultAgentToken, VaultAudit, VaultAuditInput,
+    VaultCapability, VaultEncryptionPolicy, VaultIcon, VaultIconKind, VaultItemKind,
     VaultOwnerKind, VaultPath, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody,
-    encode_canonical_permissions, format_rfc3339_micros, parse_canonical_permissions,
-    parse_field_manifest, parse_rfc3339_micros, profile_tag, resolve_mode, validate_uuid_v7,
+    encode_canonical_permissions, evaluate_agent_policies, format_rfc3339_micros, is_builtin_icon,
+    parse_canonical_permissions, parse_field_manifest, parse_rfc3339_micros, profile_tag,
+    resolve_mode, validate_and_normalize_icon, validate_rp_id, validate_uuid_v7,
 };
 
 const SENTINEL: &str = "VAELSGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
@@ -568,4 +574,494 @@ fn audit_hash_chain_and_microsecond_timestamp_floor() {
         Err(StoreError::Corrupt)
     );
     assert_eq!(parse_field_manifest(r#"[""]"#), Err(StoreError::Corrupt));
+}
+
+#[test]
+fn passkey_codec_cose_and_rp_id_validation() {
+    let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let mut ed_cose = vec![0xA4, 0x01, 0x01, 0x03, 0x27, 0x20, 0x06, 0x21, 0x58, 0x20];
+    ed_cose.extend_from_slice(verifying_key.as_bytes());
+
+    for pub_key in [verifying_key.as_bytes().to_vec(), ed_cose] {
+        let pk = Payload::Passkey(PasskeyBody {
+            rp_id: "github.com".to_owned(),
+            rp_name: "GitHub".to_owned(),
+            user_name: SecretText::new(SENTINEL),
+            user_handle: SecretBytes::from_slice(b"uid-42"),
+            credential_id: vec![0xCA, 0xFE, 0xBA, 0xBE],
+            alg: PasskeyAlg::Ed25519,
+            private_key: KeyBytes::new([0x33u8; 32]),
+            public_key: pub_key,
+            sign_count: 7,
+            backup_eligible: true,
+            backup_state: false,
+            custom_fields: vec![CustomField {
+                name: "env".to_owned(),
+                kind: CustomFieldKind::Text,
+                value: SecretBytes::from_slice(b"prod"),
+            }],
+        });
+        let dbg = format!("{pk:?}");
+        assert!(dbg.contains("[redacted]"));
+        assert!(!dbg.contains(SENTINEL));
+
+        let enc = PayloadCodec::encode(&pk).expect("encode ed25519 passkey");
+        assert_eq!(enc.expose()[0], CODEC_VERSION);
+        assert_eq!(enc.expose()[1], profile_tag::PASSKEY);
+        let dec = PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Passkey)
+            .expect("decode passkey");
+        assert_eq!(
+            PayloadCodec::encode(&dec).expect("reencode").expose(),
+            enc.expose()
+        );
+        assert!(PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Login).is_err());
+    }
+
+    // ES256 (P-256) raw SEC1 + canonical COSE_Key
+    let p256_sk = P256SecretKey::from_slice(&[0x44u8; 32]).expect("valid p256 scalar");
+    let sec1 = p256_sk.public_key().to_sec1_bytes();
+    let mut p256_cose = vec![0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+    p256_cose.extend_from_slice(&sec1[1..33]);
+    p256_cose.extend_from_slice(&[0x22, 0x58, 0x20]);
+    p256_cose.extend_from_slice(&sec1[33..65]);
+
+    for pub_key in [sec1.to_vec(), p256_cose] {
+        let pk = Payload::Passkey(PasskeyBody {
+            rp_id: "auth.example.com".to_owned(),
+            rp_name: "Example".to_owned(),
+            user_name: SecretText::new("alice"),
+            user_handle: SecretBytes::from_slice(&[1, 2, 3, 4]),
+            credential_id: vec![0x10; 24],
+            alg: PasskeyAlg::Es256,
+            private_key: KeyBytes::new([0x44u8; 32]),
+            public_key: pub_key,
+            sign_count: 0,
+            backup_eligible: false,
+            backup_state: false,
+            custom_fields: Vec::new(),
+        });
+        let enc = PayloadCodec::encode(&pk).expect("encode es256 passkey");
+        let dec = PayloadCodec::decode(enc.expose()).expect("decode es256 passkey");
+        assert_eq!(
+            PayloadCodec::encode(&dec).expect("reencode").expose(),
+            enc.expose()
+        );
+    }
+
+    // Reject zero private key, wrong public key, non-canonical rp_id, and VgUri passkeys check.
+}
+
+#[test]
+fn passkey_validation_guards_and_vg_uri() {
+    let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let bad_pk = Payload::Passkey(PasskeyBody {
+        rp_id: "github.com".to_owned(),
+        rp_name: "GitHub".to_owned(),
+        user_name: SecretText::new("alice"),
+        user_handle: SecretBytes::from_slice(b"uid"),
+        credential_id: vec![1, 2, 3],
+        alg: PasskeyAlg::Ed25519,
+        private_key: KeyBytes::zeroed(),
+        public_key: verifying_key.as_bytes().to_vec(),
+        sign_count: 0,
+        backup_eligible: false,
+        backup_state: false,
+        custom_fields: Vec::new(),
+    });
+    assert!(PayloadCodec::encode(&bad_pk).is_err());
+
+    let mismatch_pk = Payload::Passkey(PasskeyBody {
+        rp_id: "github.com".to_owned(),
+        rp_name: "GitHub".to_owned(),
+        user_name: SecretText::new("alice"),
+        user_handle: SecretBytes::from_slice(b"uid"),
+        credential_id: vec![1, 2, 3],
+        alg: PasskeyAlg::Ed25519,
+        private_key: KeyBytes::new([0x33u8; 32]),
+        public_key: vec![0xAA; 32],
+        sign_count: 0,
+        backup_eligible: false,
+        backup_state: false,
+        custom_fields: Vec::new(),
+    });
+    assert!(PayloadCodec::encode(&mismatch_pk).is_err());
+
+    assert!(validate_rp_id("localhost").is_ok());
+    assert!(validate_rp_id("sub.example-1.org").is_ok());
+    assert!(validate_rp_id("Example.com").is_err());
+    assert!(validate_rp_id("127.0.0.1").is_err());
+    assert!(validate_rp_id("https://example.com").is_err());
+    assert!(validate_rp_id("example.com.").is_err());
+
+    let uri = VgUri::parse("vg://my-vault/passkeys/web/github#user_name").expect("passkey uri");
+    assert_eq!(uri.kind, VaultItemKind::Passkey);
+    assert_eq!(
+        uri.to_string(),
+        "vg://my-vault/passkeys/web/github#user_name"
+    );
+}
+
+#[test]
+fn attachment_meta_and_codec_v2_extended_whitelist() {
+    let meta = Payload::AttachmentMeta(AttachmentMetaBody {
+        filename: SecretText::new("tls-backup_01.tar.gz"),
+        content_type: "application/gzip".to_owned(),
+        byte_len: 1_048_576,
+        sha256: [0x5A; 32],
+    });
+    let enc = PayloadCodec::encode(&meta).expect("encode attachment meta");
+    assert_eq!(enc.expose()[0], CODEC_VERSION);
+    assert_eq!(enc.expose()[1], profile_tag::ATTACHMENT_META);
+    let dec_meta = PayloadCodec::decode(enc.expose()).expect("decode meta");
+    assert_eq!(
+        PayloadCodec::encode(&dec_meta).expect("reencode").expose(),
+        enc.expose()
+    );
+
+    for bad_name in ["", ".", "..", "a/b", "a\\b", "c:d", "bad\x00name"] {
+        let bad = Payload::AttachmentMeta(AttachmentMetaBody {
+            filename: SecretText::new(bad_name),
+            content_type: "text/plain".to_owned(),
+            byte_len: 10,
+            sha256: [0x11; 32],
+        });
+        assert!(PayloadCodec::encode(&bad).is_err(), "accepted {bad_name:?}");
+    }
+}
+
+#[test]
+fn codec_v2_extended_whitelist_and_rejections() {
+    // CODEC_VERSION = 2: Secret + CustomFields (hotp = None)
+    let ext_secret = Payload::Extended {
+        inner: Box::new(Payload::Secret(SecretBody::Opaque(
+            SecretBytes::from_slice(SENTINEL.as_bytes()),
+        ))),
+        custom_fields: vec![CustomField {
+            name: "token_id".to_owned(),
+            kind: CustomFieldKind::Text,
+            value: SecretBytes::from_slice(b"tok_123"),
+        }],
+        hotp: None,
+    };
+    let enc_ext = PayloadCodec::encode(&ext_secret).expect("encode v2 secret");
+    assert_eq!(enc_ext.expose()[0], CODEC_VERSION_V2);
+    let dec_ext = PayloadCodec::decode_for_item_kind(enc_ext.expose(), VaultItemKind::Secret)
+        .expect("decode v2 secret");
+    assert_eq!(
+        PayloadCodec::encode(&dec_ext).expect("reencode").expose(),
+        enc_ext.expose()
+    );
+
+    // CODEC_VERSION = 2: Login + HotpConfig (custom_fields = [])
+    let ext_login = Payload::Extended {
+        inner: Box::new(Payload::Login(LoginBody {
+            username: SecretBytes::from_slice(b"ops"),
+            password: SecretBytes::from_slice(SENTINEL.as_bytes()),
+            totp: None,
+            urls: vec![],
+            recovery_codes: vec![],
+            custom_fields: vec![],
+            notes: SecretBytes::from_slice(b""),
+        })),
+        custom_fields: Vec::new(),
+        hotp: Some(HotpConfig {
+            alg: TotpAlg::Sha256,
+            digits: 8,
+            counter: 42,
+            secret: SecretBytes::from_slice(b"12345678901234567890"),
+        }),
+    };
+    let enc_hotp = PayloadCodec::encode(&ext_login).expect("encode v2 login hotp");
+    assert_eq!(enc_hotp.expose()[0], CODEC_VERSION_V2);
+    let dec_hotp = PayloadCodec::decode_for_item_kind(enc_hotp.expose(), VaultItemKind::Login)
+        .expect("decode v2 login hotp");
+    assert_eq!(
+        PayloadCodec::encode(&dec_hotp).expect("reencode").expose(),
+        enc_hotp.expose()
+    );
+
+    // Reject disallowed Extended combinations: Note inside Extended, nested Extended, HOTP on Secret
+    let bad_note = Payload::Extended {
+        inner: Box::new(Payload::Note(NoteBody {
+            body: SecretBytes::from_slice(b"hi"),
+            tags: vec![],
+            custom_fields: vec![],
+        })),
+        custom_fields: vec![CustomField {
+            name: "a".to_owned(),
+            kind: CustomFieldKind::Text,
+            value: SecretBytes::from_slice(b"b"),
+        }],
+        hotp: None,
+    };
+    assert!(PayloadCodec::encode(&bad_note).is_err());
+
+    let bad_hotp_on_secret = Payload::Extended {
+        inner: Box::new(Payload::Secret(SecretBody::Opaque(
+            SecretBytes::from_slice(b"abc"),
+        ))),
+        custom_fields: vec![],
+        hotp: Some(HotpConfig {
+            alg: TotpAlg::Sha1,
+            digits: 6,
+            counter: 0,
+            secret: SecretBytes::from_slice(b"12345678901234567890"),
+        }),
+    };
+    assert!(PayloadCodec::encode(&bad_hotp_on_secret).is_err());
+
+    let nested = Payload::Extended {
+        inner: Box::new(ext_secret),
+        custom_fields: vec![CustomField {
+            name: "outer".to_owned(),
+            kind: CustomFieldKind::Text,
+            value: SecretBytes::from_slice(b"x"),
+        }],
+        hotp: None,
+    };
+    assert!(PayloadCodec::encode(&nested).is_err());
+}
+
+fn make_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().expect("png header");
+    let pixels = vec![0xAAu8; (width as usize) * (height as usize) * 4];
+    writer.write_image_data(&pixels).expect("png pixels");
+    drop(writer);
+    out
+}
+
+fn insert_png_chunk_before_iend(png_bytes: &[u8], chunk_type: [u8; 4], data: &[u8]) -> Vec<u8> {
+    // Minimal PNG ends with 12-byte IEND chunk (0 length + "IEND" + CRC).
+    let iend_pos = png_bytes.len() - 12;
+    let mut out = Vec::with_capacity(png_bytes.len() + data.len() + 12);
+    out.extend_from_slice(&png_bytes[..iend_pos]);
+    out.extend_from_slice(&u32::try_from(data.len()).expect("len").to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    // Recompute CRC-32 over chunk_type + data.
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^= 0xFFFF_FFFF;
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png_bytes[iend_pos..]);
+    out
+}
+
+const JPEG_2X2_HEX: &str = "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080002000203012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f008e8a28af903f373fffd9";
+
+#[test]
+fn icon_registry_normalization_strips_metadata_and_blocks_oversized() {
+    assert_eq!(BUILTIN_ICONS.len(), 16);
+    assert!(is_builtin_icon("dragon"));
+    assert!(is_builtin_icon("passkey"));
+    assert!(!is_builtin_icon("not-an-icon"));
+
+    // Reject non-image / oversized / SVG / GIF inputs.
+    assert_eq!(validate_and_normalize_icon(b""), Err(IconError::Empty));
+    assert_eq!(
+        validate_and_normalize_icon(b"<svg/>"),
+        Err(IconError::UnsupportedFormat)
+    );
+    assert_eq!(
+        validate_and_normalize_icon(b"GIF89a\x01\x00\x01\x00"),
+        Err(IconError::UnsupportedFormat)
+    );
+    let oversized_png = make_png(257, 4);
+    assert_eq!(
+        validate_and_normalize_icon(&oversized_png),
+        Err(IconError::InvalidDimensions)
+    );
+
+    // Valid PNG with embedded tEXt chunk -> stripped cleanly into canonical RGBA8 PNG.
+    let raw_png = make_png(4, 4);
+    let with_text = insert_png_chunk_before_iend(&raw_png, *b"tEXt", b"Comment\x00secret_leak");
+    let norm = validate_and_normalize_icon(&with_text).expect("normalize png");
+    assert_eq!(norm.width, 4);
+    assert_eq!(norm.height, 4);
+    assert!(
+        !norm
+            .png_bytes
+            .windows(4)
+            .any(|w| w == b"tEXt" || w == b"zTXt" || w == b"eXIf" || w == b"iCCP")
+    );
+    assert_eq!(
+        norm.sha256,
+        <[u8; 32]>::from(Sha256::digest(&norm.png_bytes))
+    );
+
+    // Valid 2x2 baseline JPEG -> decoded & normalized to canonical PNG.
+    let mut jpeg = Vec::with_capacity(JPEG_2X2_HEX.len() / 2);
+    for i in (0..JPEG_2X2_HEX.len()).step_by(2) {
+        jpeg.push(u8::from_str_radix(&JPEG_2X2_HEX[i..i + 2], 16).expect("hex"));
+    }
+    let norm_jpg = validate_and_normalize_icon(&jpeg).expect("normalize jpeg");
+    assert_eq!((norm_jpg.width, norm_jpg.height), (2, 2));
+    assert!(norm_jpg.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let icon = VaultIcon::custom_png(
+        Id::now_v7(),
+        Id::now_v7(),
+        Id::now_v7(),
+        Some(VaultSlug::parse("my-icon").expect("slug")),
+        norm_jpg,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    assert_eq!(icon.kind, VaultIconKind::CustomPng);
+    assert!(icon.validate().is_ok());
+}
+
+#[test]
+fn agent_policy_matcher_and_evaluator_security_rules() {
+    let tid = Id::now_v7();
+    let vid = Id::now_v7();
+    let f_root = Id::now_v7();
+    let f_leaf = Id::now_v7();
+    let iid = Id::now_v7();
+    let p_allow_id = Id::now_v7();
+    let p_deny_id = Id::now_v7();
+    let now = OffsetDateTime::UNIX_EPOCH;
+
+    // Banned shells, interpreters, wildcards, and relative commands must be rejected.
+    for bad_cmd in [
+        "/bin/sh",
+        "/usr/bin/bash",
+        "/usr/bin/python3",
+        "/usr/bin/node",
+        "/usr/bin/env",
+        "/usr/bin/*",
+        "psql",
+        "./psql",
+    ] {
+        assert!(
+            AgentPolicyMatcher::validate_command_path(bad_cmd).is_err(),
+            "{bad_cmd}"
+        );
+    }
+    assert!(AgentPolicyMatcher::validate_command_path("/usr/bin/psql").is_ok());
+
+    let allow = VaultAgentPolicy {
+        id: p_allow_id,
+        tenant_id: tid,
+        vault_id: vid,
+        name: "allow-prod-psql".to_owned(),
+        description: None,
+        effect: GrantEffect::Allow,
+        folder_id: Some(f_root),
+        include_subfolders: true,
+        item_id: None,
+        path_pattern: Some("prod/**".to_owned()),
+        tag_key: Some("env".to_owned()),
+        tag_value: Some("prod".to_owned()),
+        allowed_fields: vec!["*".to_owned()],
+        can_use: true,
+        can_read_meta: true,
+        can_reveal: true,
+        can_write: false,
+        allowed_commands: vec!["/usr/bin/psql".to_owned()],
+        priority: 10,
+        disabled: false,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+        row_version: 0,
+    };
+    let token = VaultAgentToken {
+        id: Id::now_v7(),
+        tenant_id: tid,
+        vault_id: vid,
+        label: "ci".to_owned(),
+        token_prefix: "vgc_AbCdEfGh1234".to_owned(),
+        token_hash: [0x11; 32],
+        policy_ids: vec![p_allow_id],
+        expires_at: None,
+        max_uses: Some(5),
+        used_count: 0,
+        last_used_at: None,
+        created_at: now,
+        revoked_at: None,
+        row_version: 0,
+    };
+    let path = VaultPath::parse("prod/db/primary").expect("path");
+    let tags = vec![("env".to_owned(), "prod".to_owned())];
+
+    // Normal password reveal & UseSecret with /usr/bin/psql succeed; `"*"` blocks `private_key`!
+    let ctx_ok = AgentPolicyEvalContext {
+        tenant_id: tid,
+        vault_id: vid,
+        item_id: Some(iid),
+        item_path: Some(&path),
+        folder_ancestors: &[f_leaf, f_root],
+        tags: &tags,
+        capability: AgentCapability::UseSecret,
+        field_name: Some("password"),
+        command: Some("/usr/bin/psql"),
+    };
+    assert_eq!(
+        evaluate_agent_policies(&token, std::slice::from_ref(&allow), &ctx_ok).effect,
+        GrantEffect::Allow
+    );
+
+    let mut ctx_priv = ctx_ok.clone();
+    ctx_priv.capability = AgentCapability::ReadSecret;
+    ctx_priv.field_name = Some("private_key");
+    ctx_priv.command = None;
+    assert_eq!(
+        evaluate_agent_policies(&token, std::slice::from_ref(&allow), &ctx_priv).effect,
+        GrantEffect::Deny
+    );
+
+    // Deny overrides allow even if allow priority is higher.
+    let deny = VaultAgentPolicy {
+        id: p_deny_id,
+        tenant_id: tid,
+        vault_id: vid,
+        name: "deny-leaf".to_owned(),
+        description: None,
+        effect: GrantEffect::Deny,
+        folder_id: Some(f_leaf),
+        include_subfolders: false,
+        item_id: None,
+        path_pattern: None,
+        tag_key: None,
+        tag_value: None,
+        allowed_fields: vec!["*".to_owned()],
+        can_use: true,
+        can_read_meta: true,
+        can_reveal: true,
+        can_write: true,
+        allowed_commands: Vec::new(),
+        priority: 1,
+        disabled: false,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+        row_version: 0,
+    };
+    assert_eq!(
+        evaluate_agent_policies(&token, &[allow.clone(), deny], &ctx_ok).effect,
+        GrantEffect::Deny
+    );
+
+    // Missing bound policy fails closed.
+    let mut missing_token = token;
+    missing_token.policy_ids.push(Id::now_v7());
+    assert_eq!(
+        evaluate_agent_policies(&missing_token, &[allow], &ctx_ok).effect,
+        GrantEffect::Deny
+    );
 }

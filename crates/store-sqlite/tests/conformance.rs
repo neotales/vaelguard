@@ -6,7 +6,10 @@ mod shared;
 
 use std::path::Path;
 
+use neotales_dbapi::SqlitePool;
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
+use neotales_migration::{Migration, Migrations};
+use neotales_migration_sqlite::SqliteBackend;
 use neotales_x_auth_core::{AuthStore, User};
 use neotales_x_auth_store_sqlite::{
     SqliteStore as AuthSqliteStore, migrate_with_pool as migrate_auth,
@@ -14,18 +17,21 @@ use neotales_x_auth_store_sqlite::{
 use sqlx::{Connection, Row};
 use time::Duration;
 use vaelsguard_core::{
-    ActorKind, AuditOutcome, CreateItemRequest, EncryptionMode, EvalGrantRequest, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, Id, KeyBytes, KeyStatus, LocalFactorKind, Payload,
-    PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBody, SecretBytes, SlotLayer,
-    StoreError, StoreKind, VaultAuditInput, VaultCapability, VaultGrant, VaultItemKind,
-    VaultItemVersion, VaultLocalUnlockSlot, VaultStore, VaultSyncRemote, WrappedDekBody,
+    ActorKind, AgentCapability, AgentTokenConsumeRequest, AuditOutcome, BUILTIN_ICONS,
+    CreateItemRequest, EncryptionMode, EvalGrantRequest, GrantEffect, GrantPrincipalKind,
+    GrantScopeKind, Id, KeyBytes, KeyStatus, LocalFactorKind, Payload, PayloadCodec, PrincipalKind,
+    PutItemVersionRequest, SecretBody, SecretBytes, SlotLayer, StoreError, StoreKind,
+    VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta, VaultAuditInput,
+    VaultCapability, VaultFolder, VaultGrant, VaultIcon, VaultItem, VaultItemKind,
+    VaultItemVersion, VaultKind, VaultLocalFactorHint, VaultLocalUnlockSlot, VaultOwnerKind,
+    VaultPasskeyIndex, VaultPath, VaultSecretTag, VaultStore, VaultSyncRemote, WrappedDekBody,
 };
 use vaelsguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
     OpenLimits, SealConfig, VgEnvelope, combine_factors_and_seal_local_mk, unlock_local_mk,
 };
 use vaelsguard_store_sqlite::{
-    OpenError, OpenOptions, SqliteVaultStore, open, open_with_options, open_with_pool,
+    OpenError, OpenOptions, SCHEMA, SqliteVaultStore, open, open_with_options, open_with_pool,
 };
 
 fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1158,5 +1164,1098 @@ async fn offline_replica_conformance_and_sql_trigger_guards() {
     assert!(
         delete_revoked_err.is_err(),
         "deleting a revoked vault_key_slot must be aborted by trigger"
+    );
+}
+
+fn minimal_1x1_png() -> Vec<u8> {
+    // Valid 1x1 RGBA8 PNG bytes validated through `validate_and_normalize_icon`.
+    let raw: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0xF8,
+        0xCF, 0xC0, 0xF0, 0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00,
+        0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+    ];
+    raw.to_vec()
+}
+
+async fn assert_eqp_uses_index(conn: &mut sqlx::SqliteConnection, eqp_sql: &'static str) {
+    let rows = sqlx::query(eqp_sql)
+        .fetch_all(conn)
+        .await
+        .expect("explain query plan");
+    assert!(!rows.is_empty(), "empty EQP for: {eqp_sql}");
+    let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+    for d in &details {
+        assert!(
+            !d.contains("SCAN "),
+            "unexpected full table SCAN in EQP for `{eqp_sql}`: {details:?}"
+        );
+    }
+}
+
+async fn seed_populated_v1_db(db_path: &Path) -> (Id, Id, Id, Id, Vec<u8>) {
+    let cfg = SqliteConfig::new(db_path)
+        .max_connections(1)
+        .durability(SqliteDurability::Durable);
+    let pool = SqlitePoolProvider::connect(cfg)
+        .await
+        .expect("connect v1 pool");
+    {
+        let mut sess = pool.acquire_sqlite_async().await.expect("acquire");
+        sess.execute_async(
+            "PRAGMA foreign_keys = ON",
+            neotales_dbapi::QueryOptions::new(),
+        )
+        .await
+        .expect("fk on");
+    }
+    let v1 = Migration::new(1, "vault_schema", SCHEMA, None).expect("v1 migration");
+    let v1_migrations = Migrations::new(vec![v1]).expect("v1 migrations");
+    let backend = SqliteBackend::new("vault_schema_history", 5_000).expect("backend");
+    backend
+        .up_with_pool(
+            &pool,
+            "vault",
+            &v1_migrations,
+            "vaelsguard-vault/sqlite/v1",
+            &[
+                "vault_meta",
+                "vault_encryption_policy",
+                "vault_org_ca",
+                "vault_org_ca_crl",
+                "vault_principal_key",
+                "vault",
+                "vault_folder",
+                "vault_key_slot",
+                "vault_secrets",
+                "vault_secret_versions",
+                "vault_key_meta",
+                "vault_cert_meta",
+                "vault_login_index",
+                "vault_secret_links",
+                "vault_grant",
+                "vault_audit",
+                "vault_change_log",
+                "vault_sync_cursor",
+                "vault_local_unlock_slot",
+                "vault_sync_remote",
+            ],
+        )
+        .await
+        .expect("apply v1 schema");
+    drop(pool);
+
+    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("sqlx connect v1");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut conn)
+        .await
+        .expect("fk");
+    sqlx::query("UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1")
+        .execute(&mut conn)
+        .await
+        .expect("set local_single_user");
+
+    let tid = Id::now_v7();
+    let vid = Id::now_v7();
+    let fid = Id::now_v7();
+    let iid = Id::now_v7();
+    let dummy_cipher = vec![0x56u8; 80];
+    insert_legacy_v1_rows(&mut conn, tid, vid, fid, iid, &dummy_cipher).await;
+    (tid, vid, fid, iid, dummy_cipher)
+}
+
+async fn insert_legacy_v1_rows(
+    conn: &mut sqlx::SqliteConnection,
+    tid: Id,
+    vid: Id,
+    fid: Id,
+    iid: Id,
+    dummy_cipher: &[u8],
+) {
+    let ver_id = Id::now_v7();
+    let dek_id = Id::now_v7();
+    let ts = "2026-01-01T00:00:00.000000000Z";
+
+    sqlx::query(
+        "INSERT INTO vault (id, tenant_id, vault_kind, owner_kind, owner_id, slug, name, encryption_mode, current_dek_id, current_dek_epoch, sync_seq, min_sync_seq, created_by_kind, created_at, updated_at, row_version) \
+         VALUES (?, ?, 'personal', 'user', ?, 'legacy-v1', 'Legacy V1', 'client_e2ee_double', ?, 1, 2, 0, 'user', ?, ?, 1)",
+    )
+    .bind(vid.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(dek_id.as_bytes().as_slice())
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *conn)
+    .await
+    .expect("insert v1 vault");
+    sqlx::query(
+        "INSERT INTO vault_folder (id, tenant_id, vault_id, parent_id, label_cipher, dek_epoch, created_at, updated_at, row_version) \
+         VALUES (?, ?, ?, NULL, ?, 1, ?, ?, 1)",
+    )
+    .bind(fid.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(dummy_cipher)
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *conn)
+    .await
+    .expect("insert v1 folder");
+    sqlx::query(
+        "INSERT INTO vault_secrets (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, current_version_num, dek_epoch, disabled, created_by_kind, updated_by_kind, created_at, updated_at, row_version) \
+         VALUES (?, ?, ?, ?, 'secret', 'legacy/key', NULL, ?, ?, 1, 1, 0, 'user', 'user', ?, ?, 1)",
+    )
+    .bind(iid.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(fid.as_bytes().as_slice())
+    .bind(dummy_cipher)
+    .bind(ver_id.as_bytes().as_slice())
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *conn)
+    .await
+    .expect("insert v1 secret");
+    sqlx::query(
+        "INSERT INTO vault_secret_versions (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, ciphertext, created_by_kind, created_at) \
+         VALUES (?, ?, ?, ?, 'secret', 1, ?, 1, ?, 'user', ?)",
+    )
+    .bind(ver_id.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(iid.as_bytes().as_slice())
+    .bind(dek_id.as_bytes().as_slice())
+    .bind(dummy_cipher)
+    .bind(ts)
+    .execute(&mut *conn)
+    .await
+    .expect("insert v1 version");
+}
+
+#[tokio::test]
+async fn populated_v1_to_v2_migration_preserves_data_and_upgrades_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("populated-v1.sqlite");
+    let (tid, vid, fid, iid, dummy_cipher) = seed_populated_v1_db(&db_path).await;
+
+    // Step 2: Reopen with v2 binary (`open_with_options`), verifying automatic v1 -> v2 upgrade!
+    let store = open_with_options(
+        &db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upgrade v1 -> v2 store");
+
+    let vault = store.get_vault(tid, vid).await.expect("get upgraded vault");
+    assert_eq!(vault.slug.as_str(), "legacy-v1");
+    let folder = store
+        .get_folder(tid, vid, fid)
+        .await
+        .expect("get upgraded folder");
+    assert_eq!(folder.icon_id, None);
+    let item = store
+        .get_item(tid, vid, iid)
+        .await
+        .expect("get upgraded item");
+    assert_eq!(item.path.as_str(), "legacy/key");
+    assert_eq!(item.icon_id, None);
+    let ver = store
+        .get_item_version(tid, vid, iid, None)
+        .await
+        .expect("get upgraded version");
+    assert_eq!(ver.ciphertext, dummy_cipher);
+
+    let mut conn2 = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("reconnect sqlx");
+    let meta_row = sqlx::query(
+        "SELECT schema_version, min_reader_version FROM vault_meta WHERE singleton = 1",
+    )
+    .fetch_one(&mut conn2)
+    .await
+    .expect("vault_meta");
+    assert_eq!(meta_row.get::<i64, _>("schema_version"), 2);
+    assert_eq!(meta_row.get::<i64, _>("min_reader_version"), 2);
+}
+
+async fn create_rich_passkey_item(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+    folder_id: Id,
+) -> Id {
+    let pk_id = Id::now_v7();
+    let ver_id = Id::now_v7();
+    let path = VaultPath::parse("apps/github-passkey").expect("path");
+    let item = VaultItem {
+        id: pk_id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        folder_id: Some(folder_id),
+        item_kind: VaultItemKind::Passkey,
+        path: path.clone(),
+        title: None,
+        icon_id: Some(BUILTIN_ICONS[6].to_owned()),
+        metadata_cipher: shared::seal_item_metadata(
+            ctx,
+            Some(folder_id),
+            VaultItemKind::Passkey,
+            pk_id,
+            path,
+            "github",
+            1,
+        ),
+        current_version_id: Some(ver_id),
+        current_version_num: 1,
+        dek_epoch: ctx.dek_epoch,
+        outer_dek_epoch: None,
+        disabled: false,
+        expires_at: None,
+        deleted_at: None,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(ctx.owner_id),
+        updated_by_kind: ActorKind::User,
+        updated_by_id: Some(ctx.owner_id),
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        row_version: 1,
+    };
+    let ver_cipher = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt {
+            dek_epoch: Some(ctx.dek_epoch),
+            dek_id: Some(ctx.dek_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::item_version(
+            ctx.tenant_id,
+            ctx.vault_id,
+            VaultItemKind::Passkey,
+            pk_id,
+            ver_id,
+            1,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("aad"),
+        b"dummy-passkey-payload",
+    )
+    .expect("seal");
+    store
+        .create_item(CreateItemRequest {
+            item,
+            version: VaultItemVersion {
+                id: ver_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                item_id: pk_id,
+                item_kind: VaultItemKind::Passkey,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: ver_cipher,
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(ctx.owner_id),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: Vec::new(),
+            audit: None,
+        })
+        .await
+        .expect("create passkey item");
+    pk_id
+}
+
+async fn verify_256kib_attachment_and_hints(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+    pk_id: Id,
+) {
+    let att_id = Id::now_v7();
+    let big_bytes = vec![0x4Bu8; 256 * 1024];
+    let att_cipher = VgEnvelope::seal(
+        &SealConfig::attachment_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt {
+            dek_epoch: Some(ctx.dek_epoch),
+            dek_id: Some(ctx.dek_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::attachment(
+            ctx.tenant_id,
+            ctx.vault_id,
+            pk_id,
+            att_id,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("att aad"),
+        &big_bytes,
+    )
+    .expect("seal 256 KiB attachment");
+    let meta_cipher = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt {
+            dek_epoch: Some(ctx.dek_epoch),
+            dek_id: Some(ctx.dek_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::attachment_meta(
+            ctx.tenant_id,
+            ctx.vault_id,
+            pk_id,
+            att_id,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("att meta aad"),
+        b"meta",
+    )
+    .expect("seal att meta");
+    store
+        .put_attachment(
+            &VaultAttachment {
+                meta: VaultAttachmentMeta {
+                    id: att_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    item_id: pk_id,
+                    dek_id: ctx.dek_id,
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_id: None,
+                    outer_dek_epoch: None,
+                    meta_cipher,
+                    plaintext_size: big_bytes.len() as u64,
+                    created_by_kind: ActorKind::User,
+                    created_by_id: Some(ctx.owner_id),
+                    created_at: ctx.now,
+                },
+                ciphertext: att_cipher,
+            },
+            None,
+        )
+        .await
+        .expect("put attachment");
+    let metas = store
+        .list_attachment_meta(ctx.tenant_id, ctx.vault_id, pk_id)
+        .await
+        .expect("list attachment meta");
+    assert_eq!(metas.len(), 1);
+    assert_eq!(metas[0].plaintext_size, 256 * 1024);
+    let fetched = store
+        .get_attachment(ctx.tenant_id, ctx.vault_id, att_id)
+        .await
+        .expect("get attachment");
+    let (_, opened) = VgEnvelope::open(
+        KeyMaterial::Symmetric(&ctx.dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::for_attachment(),
+        &ContextAad::attachment(
+            ctx.tenant_id,
+            ctx.vault_id,
+            pk_id,
+            att_id,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("aad"),
+        &fetched.ciphertext,
+    )
+    .expect("open 256 KiB attachment");
+    assert_eq!(opened.expose(), big_bytes.as_slice());
+}
+
+async fn verify_local_factor_hints(store: &SqliteVaultStore, ctx: &shared::TestCtx) {
+    let unlock_slot_id = Id::now_v7();
+    store
+        .create_local_unlock_slot(&VaultLocalUnlockSlot {
+            id: unlock_slot_id,
+            slot_label: "yk".to_owned(),
+            factor_manifest: vec![1, 1],
+            wrapped_local_mk: vec![0x77; 80],
+            status: KeyStatus::Active,
+            created_at: ctx.now,
+            updated_at: ctx.now,
+            revoked_at: None,
+            row_version: 1,
+        })
+        .await
+        .expect("create local slot");
+    store
+        .upsert_local_factor_hint(&VaultLocalFactorHint {
+            slot_id: unlock_slot_id,
+            factor_idx: 0,
+            factor_kind: LocalFactorKind::YubiKeyChallenge,
+            hint_json: r#"{"serial":12345,"slot":2}"#.to_owned(),
+        })
+        .await
+        .expect("upsert hint");
+    assert_eq!(
+        store
+            .list_local_factor_hints(unlock_slot_id)
+            .await
+            .expect("list hints")
+            .len(),
+        1
+    );
+}
+
+async fn verify_v2_eqp_all_indexes(db_path: &Path) {
+    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("connect eqp");
+    for eqp_sql in [
+        "EXPLAIN QUERY PLAN SELECT 1 FROM vault_secrets WHERE tenant_id = X'00' AND vault_id = X'00' AND icon_id = 'dragon' AND icon_id IS NOT NULL",
+        "EXPLAIN QUERY PLAN SELECT 1 FROM vault_folder WHERE tenant_id = X'00' AND vault_id = X'00' AND icon_id = 'dragon' AND icon_id IS NOT NULL",
+        "EXPLAIN QUERY PLAN SELECT item_id FROM vault_secret_tags WHERE tenant_id = X'00' AND vault_id = X'00' AND tag_key = 'team' AND has_value = 1 AND tag_value = 'infra'",
+        "EXPLAIN QUERY PLAN SELECT id FROM vault_secret_files WHERE tenant_id = X'00' AND vault_id = X'00' AND item_id = X'00'",
+        "EXPLAIN QUERY PLAN SELECT item_id FROM vault_passkey_index WHERE tenant_id = X'00' AND vault_id = X'00' AND rp_id_hmac = X'00'",
+        "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_policy WHERE tenant_id = X'00' AND vault_id = X'00' AND item_id = X'00' AND item_id IS NOT NULL",
+        "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_policy WHERE tenant_id = X'00' AND vault_id = X'00' AND folder_id = X'00' AND folder_id IS NOT NULL",
+        "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_token WHERE token_prefix = 'vgc_aaaaaaaaaaaa'",
+        "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_token WHERE tenant_id = X'00' AND vault_id = X'00'",
+    ] {
+        assert_eqp_uses_index(&mut conn, eqp_sql).await;
+    }
+}
+
+async fn verify_icons_and_passkey_index(store: &SqliteVaultStore, ctx: &shared::TestCtx) -> Id {
+    let norm = vaelsguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("normalize");
+    let icon_uuid = Id::now_v7();
+    let icon_id_str = icon_uuid.hyphenated().to_string();
+    let custom_icon =
+        VaultIcon::custom_png(icon_uuid, ctx.tenant_id, ctx.vault_id, None, norm, ctx.now);
+    store.upsert_icon(&custom_icon).await.expect("upsert icon");
+    assert_eq!(
+        store
+            .get_icon(ctx.tenant_id, ctx.vault_id, &icon_id_str)
+            .await
+            .expect("get icon"),
+        custom_icon
+    );
+    assert_eq!(
+        store
+            .list_icons(ctx.tenant_id, ctx.vault_id)
+            .await
+            .expect("list icons")
+            .len(),
+        1
+    );
+
+    let folder_id = Id::now_v7();
+    store
+        .create_folder(
+            &VaultFolder {
+                id: folder_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                parent_id: None,
+                icon_id: Some(icon_id_str.clone()),
+                label_cipher: shared::seal_folder_label(ctx, folder_id, "apps", 1),
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_epoch: None,
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                deleted_at: None,
+                row_version: 1,
+            },
+            None,
+        )
+        .await
+        .expect("create folder with custom icon");
+    assert_eq!(
+        store
+            .delete_icon(ctx.tenant_id, ctx.vault_id, &icon_id_str)
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+
+    let pk_id = create_rich_passkey_item(store, ctx, folder_id).await;
+    let rp_hmac = [0x9Au8; 32];
+    store
+        .upsert_passkey_index(&VaultPasskeyIndex {
+            item_id: pk_id,
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            dek_epoch: ctx.dek_epoch,
+            rp_id_hmac: rp_hmac,
+            cred_id_hmac: [0x11u8; 32],
+        })
+        .await
+        .expect("upsert passkey index");
+    let found_pks = store
+        .list_passkeys_by_rp(ctx.tenant_id, ctx.vault_id, &rp_hmac, ctx.now)
+        .await
+        .expect("list passkeys");
+    assert_eq!(found_pks.len(), 1);
+    assert_eq!(found_pks[0].id, pk_id);
+    pk_id
+}
+
+#[tokio::test]
+async fn rich_v2_features_triggers_and_explain_query_plan_no_scan() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("rich-v2.sqlite");
+    let store = open_with_options(
+        &db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open local v2");
+
+    let ctx = shared::TestCtx::new(1_780_010_000);
+    let mut vault = shared::make_vault(&ctx, "rich-vault", EncryptionMode::ClientE2eeDouble);
+    vault.vault_kind = VaultKind::Personal;
+    vault.owner_kind = VaultOwnerKind::User;
+    vault.owner_id = ctx.owner_id;
+    let slot = shared::seal_vault_dek_slot(
+        &ctx,
+        Id::now_v7(),
+        PrincipalKind::LocalMk,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_vault(&vault, &[slot], None)
+        .await
+        .expect("create vault");
+
+    let pk_id = verify_icons_and_passkey_index(&store, &ctx).await;
+
+    // Tags
+    let tags = vec![
+        VaultSecretTag {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            item_id: pk_id,
+            tag_key: "prod".to_owned(),
+            tag_value: None,
+            created_at: ctx.now,
+        },
+        VaultSecretTag {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            item_id: pk_id,
+            tag_key: "team".to_owned(),
+            tag_value: Some("infra".to_owned()),
+            created_at: ctx.now,
+        },
+    ];
+    store
+        .set_item_tags(ctx.tenant_id, ctx.vault_id, pk_id, &tags, ctx.now)
+        .await
+        .expect("set tags");
+    assert_eq!(
+        store
+            .list_item_tags(ctx.tenant_id, ctx.vault_id, pk_id)
+            .await
+            .expect("list tags")
+            .len(),
+        2
+    );
+    assert_eq!(
+        store
+            .find_item_ids_by_tag(ctx.tenant_id, ctx.vault_id, "team", Some("infra"))
+            .await
+            .expect("find tag"),
+        vec![pk_id]
+    );
+    assert_eq!(
+        store
+            .find_item_ids_by_tag(ctx.tenant_id, ctx.vault_id, "team", Some("other"))
+            .await
+            .expect("miss tag"),
+        Vec::<Id>::new()
+    );
+
+    verify_256kib_attachment_and_hints(&store, &ctx, pk_id).await;
+    verify_local_factor_hints(&store, &ctx).await;
+    verify_v2_eqp_all_indexes(&db_path).await;
+
+    store
+        .purge_item(ctx.tenant_id, ctx.vault_id, pk_id, 1, ctx.now, None)
+        .await
+        .expect("purge passkey item");
+    assert_eq!(
+        store
+            .list_attachment_meta(ctx.tenant_id, ctx.vault_id, pk_id)
+            .await
+            .expect("empty att"),
+        Vec::new()
+    );
+    assert_eq!(
+        store
+            .list_item_tags(ctx.tenant_id, ctx.vault_id, pk_id)
+            .await
+            .expect("empty tags"),
+        Vec::new()
+    );
+}
+
+async fn seed_secret_for_agent_test(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+    fid: Id,
+    path_str: &str,
+) -> Id {
+    let iid = Id::now_v7();
+    let ver_id = Id::now_v7();
+    let path = VaultPath::parse(path_str).expect("path");
+    let item = VaultItem {
+        id: iid,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        folder_id: Some(fid),
+        item_kind: VaultItemKind::Secret,
+        path: path.clone(),
+        title: None,
+        icon_id: None,
+        metadata_cipher: shared::seal_item_metadata(
+            ctx,
+            Some(fid),
+            VaultItemKind::Secret,
+            iid,
+            path,
+            "s",
+            1,
+        ),
+        current_version_id: Some(ver_id),
+        current_version_num: 1,
+        dek_epoch: ctx.dek_epoch,
+        outer_dek_epoch: None,
+        disabled: false,
+        expires_at: None,
+        deleted_at: None,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(ctx.owner_id),
+        updated_by_kind: ActorKind::User,
+        updated_by_id: Some(ctx.owner_id),
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        row_version: 1,
+    };
+    let payload = PayloadCodec::encode(&Payload::Secret(SecretBody::Opaque(
+        SecretBytes::from_slice(b"secret-val"),
+    )))
+    .expect("encode");
+    let cipher = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&ctx.dek),
+        &HeaderExt {
+            dek_epoch: Some(ctx.dek_epoch),
+            dek_id: Some(ctx.dek_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::item_version(
+            ctx.tenant_id,
+            ctx.vault_id,
+            VaultItemKind::Secret,
+            iid,
+            ver_id,
+            1,
+            ctx.dek_id,
+            ctx.dek_epoch,
+        )
+        .expect("aad"),
+        payload.expose(),
+    )
+    .expect("seal");
+    store
+        .create_item(CreateItemRequest {
+            item,
+            version: VaultItemVersion {
+                id: ver_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                item_id: iid,
+                item_kind: VaultItemKind::Secret,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: cipher,
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(ctx.owner_id),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: Vec::new(),
+            audit: None,
+        })
+        .await
+        .expect("create item");
+    iid
+}
+
+async fn seed_policies_and_token(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+    f_root: Id,
+) -> (Id, Id, [u8; 32], &'static str) {
+    let p_allow = Id::now_v7();
+    let p_deny = Id::now_v7();
+    let allow = VaultAgentPolicy {
+        id: p_allow,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        name: "vault-use".to_owned(),
+        description: None,
+        effect: GrantEffect::Allow,
+        folder_id: None,
+        include_subfolders: true,
+        item_id: None,
+        path_pattern: Some("**".to_owned()),
+        tag_key: None,
+        tag_value: None,
+        allowed_fields: vec!["*".to_owned()],
+        can_use: true,
+        can_read_meta: true,
+        can_reveal: false,
+        can_write: false,
+        allowed_commands: vec!["/usr/bin/psql".to_owned()],
+        priority: 100,
+        disabled: false,
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        revoked_at: None,
+        row_version: 0,
+    };
+    let mut deny = allow.clone();
+    deny.id = p_deny;
+    "root-deny".clone_into(&mut deny.name);
+    deny.effect = GrantEffect::Deny;
+    deny.folder_id = Some(f_root);
+    deny.path_pattern = None;
+    deny.can_reveal = true;
+    deny.can_write = true;
+    deny.allowed_commands = Vec::new();
+    deny.priority = 1;
+
+    store
+        .upsert_agent_policy(&allow, None)
+        .await
+        .expect("upsert allow");
+    store
+        .upsert_agent_policy(&deny, None)
+        .await
+        .expect("upsert deny");
+
+    let token_hash = [0xD4u8; 32];
+    let token_prefix = "vgc_TestPref1234";
+    let tok_id = Id::now_v7();
+    store
+        .create_agent_token(
+            &VaultAgentToken {
+                id: tok_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                label: "ci-runner".to_owned(),
+                token_prefix: token_prefix.to_owned(),
+                token_hash,
+                policy_ids: vec![p_allow],
+                expires_at: Some(ctx.now + Duration::hours(1)),
+                max_uses: Some(2),
+                used_count: 0,
+                last_used_at: None,
+                created_at: ctx.now,
+                revoked_at: None,
+                row_version: 0,
+            },
+            None,
+        )
+        .await
+        .expect("create token");
+    (p_allow, tok_id, token_hash, token_prefix)
+}
+
+async fn setup_agent_policy_and_token(
+    store: &SqliteVaultStore,
+    ctx: &shared::TestCtx,
+) -> (Id, Id, Id, Id, Id, [u8; 32], &'static str) {
+    let mut vault = shared::make_vault(ctx, "agent-vault", EncryptionMode::ClientE2eeDouble);
+    vault.vault_kind = VaultKind::Personal;
+    vault.owner_kind = VaultOwnerKind::User;
+    vault.owner_id = ctx.owner_id;
+    let slot = shared::seal_vault_dek_slot(
+        ctx,
+        Id::now_v7(),
+        PrincipalKind::LocalMk,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_vault(&vault, &[slot], None)
+        .await
+        .expect("create vault");
+
+    let f_root = Id::now_v7();
+    let f_mid = Id::now_v7();
+    let f_clean = Id::now_v7();
+    for (fid, parent, name) in [
+        (f_root, None, "root"),
+        (f_mid, Some(f_root), "mid"),
+        (f_clean, None, "clean"),
+    ] {
+        store
+            .create_folder(
+                &VaultFolder {
+                    id: fid,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    parent_id: parent,
+                    icon_id: None,
+                    label_cipher: shared::seal_folder_label(ctx, fid, name, 1),
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_epoch: None,
+                    created_at: ctx.now,
+                    updated_at: ctx.now,
+                    deleted_at: None,
+                    row_version: 1,
+                },
+                None,
+            )
+            .await
+            .expect("create folder");
+    }
+
+    let denied_item_id = seed_secret_for_agent_test(store, ctx, f_mid, "root/mid/db").await;
+    let clean_item_id = seed_secret_for_agent_test(store, ctx, f_clean, "clean/api").await;
+    let (p_allow, tok_id, token_hash, token_prefix) =
+        seed_policies_and_token(store, ctx, f_root).await;
+
+    (
+        denied_item_id,
+        clean_item_id,
+        f_mid,
+        p_allow,
+        tok_id,
+        token_hash,
+        token_prefix,
+    )
+}
+
+fn make_consume_req(
+    ctx: &shared::TestCtx,
+    item_id: Id,
+    token_prefix: &str,
+    hash: [u8; 32],
+    capability: AgentCapability,
+    command: Option<&str>,
+    offset_secs: i64,
+) -> AgentTokenConsumeRequest {
+    AgentTokenConsumeRequest {
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        item_id,
+        token_prefix: token_prefix.to_owned(),
+        presented_token_hash: KeyBytes::new(hash),
+        capability,
+        field_name: Some("password".to_owned()),
+        command: command.map(str::to_owned),
+        now: ctx.now + Duration::seconds(offset_secs),
+    }
+}
+
+async fn assert_agent_trigger_guards(conn: &mut sqlx::SqliteConnection, p_allow: Id, tok_id: Id) {
+    assert!(
+        sqlx::query("DELETE FROM vault_agent_policy WHERE id = ?")
+            .bind(p_allow.as_bytes().as_slice())
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("UPDATE vault_agent_token SET used_count = 0 WHERE id = ?")
+            .bind(tok_id.as_bytes().as_slice())
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM vault_agent_token WHERE id = ?")
+            .bind(tok_id.as_bytes().as_slice())
+            .execute(&mut *conn)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn agent_policy_trashed_folder_deny_atomic_token_consume_and_server_e2ee_guards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("agent-policy.sqlite");
+    let store = open_with_options(
+        &db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open store");
+
+    let ctx = shared::TestCtx::new(1_780_020_000);
+    let (denied_item_id, clean_item_id, f_mid, p_allow, tok_id, token_hash, token_prefix) =
+        setup_agent_policy_and_token(&store, &ctx).await;
+
+    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("connect");
+    sqlx::query(
+        "UPDATE vault_folder SET deleted_at = '2026-01-01T00:00:01.000000000Z' WHERE id = ?",
+    )
+    .bind(f_mid.as_bytes().as_slice())
+    .execute(&mut conn)
+    .await
+    .expect("mark mid folder trashed");
+
+    for (iid, cap, cmd, h) in [
+        (
+            denied_item_id,
+            AgentCapability::UseSecret,
+            Some("/usr/bin/psql"),
+            token_hash,
+        ),
+        (clean_item_id, AgentCapability::ReadSecret, None, token_hash),
+        (
+            clean_item_id,
+            AgentCapability::UseSecret,
+            Some("/usr/bin/psql"),
+            [0xFFu8; 32],
+        ),
+    ] {
+        let req = make_consume_req(&ctx, iid, token_prefix, h, cap, cmd, 2);
+        assert_eq!(
+            store
+                .verify_and_consume_agent_token(&req)
+                .await
+                .unwrap_err(),
+            StoreError::Denied
+        );
+    }
+
+    let c1 = store
+        .verify_and_consume_agent_token(&make_consume_req(
+            &ctx,
+            clean_item_id,
+            token_prefix,
+            token_hash,
+            AgentCapability::UseSecret,
+            Some("/usr/bin/psql"),
+            3,
+        ))
+        .await
+        .expect("consume 1");
+    assert_eq!(c1.token.used_count, 1);
+    let c2 = store
+        .verify_and_consume_agent_token(&make_consume_req(
+            &ctx,
+            clean_item_id,
+            token_prefix,
+            token_hash,
+            AgentCapability::UseSecret,
+            Some("/usr/bin/psql"),
+            4,
+        ))
+        .await
+        .expect("consume 2");
+    assert_eq!(c2.token.used_count, 2);
+    let exhausted = make_consume_req(
+        &ctx,
+        clean_item_id,
+        token_prefix,
+        token_hash,
+        AgentCapability::UseSecret,
+        Some("/usr/bin/psql"),
+        5,
+    );
+    assert_eq!(
+        store
+            .verify_and_consume_agent_token(&exhausted)
+            .await
+            .unwrap_err(),
+        StoreError::Denied
+    );
+
+    let audits = store
+        .list_audit(ctx.tenant_id, Some(ctx.vault_id), 0, 100)
+        .await
+        .expect("audit");
+    assert_eq!(
+        audits.iter().filter(|a| a.token_id == Some(tok_id)).count(),
+        2
+    );
+    assert_agent_trigger_guards(&mut conn, p_allow, tok_id).await;
+}
+
+#[tokio::test]
+async fn server_e2ee_blocks_tags_and_custom_icons() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = open(&dir.path().join("server-e2ee-guards.sqlite"))
+        .await
+        .expect("open server store");
+    let ctx = shared::TestCtx::new(1_780_030_000);
+    let outer_dek_id = Id::now_v7();
+    let outer_dek = KeyBytes::new([0x91u8; 32]);
+    let vault_slot = shared::seal_vault_dek_slot(
+        &ctx,
+        Id::now_v7(),
+        PrincipalKind::Recovery,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    let mut vault = shared::make_vault(&ctx, "server-e2ee", EncryptionMode::ClientE2eeDouble);
+    vault.outer_dek_id = Some(outer_dek_id);
+    vault.outer_dek_epoch = Some(1);
+    store
+        .create_vault(&vault, &[vault_slot], None)
+        .await
+        .expect("create server e2ee vault");
+    let (item_id, _, _) = seed_double_layer_item(&store, &ctx, outer_dek_id, &outer_dek).await;
+
+    let norm = vaelsguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("normalize");
+    let icon = VaultIcon::custom_png(
+        Id::now_v7(),
+        ctx.tenant_id,
+        ctx.vault_id,
+        None,
+        norm,
+        ctx.now,
+    );
+    assert!(store.upsert_icon(&icon).await.is_err());
+
+    let tag = VaultSecretTag {
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        item_id,
+        tag_key: "env".to_owned(),
+        tag_value: Some("prod".to_owned()),
+        created_at: ctx.now,
+    };
+    assert!(
+        store
+            .set_item_tags(ctx.tenant_id, ctx.vault_id, item_id, &[tag], ctx.now)
+            .await
+            .is_err()
     );
 }

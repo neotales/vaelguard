@@ -29,8 +29,10 @@ use crate::store_impl::SqliteVaultStore;
 
 /// Embedded initial SQLite vault schema (`0001_vault.sql`).
 pub const SCHEMA: &str = include_str!("../migrations/0001_vault.sql");
+/// Embedded SQLite vault schema v2 migration (`0002_local_rich_features.sql`).
+pub const SCHEMA_V2: &str = include_str!("../migrations/0002_local_rich_features.sql");
 /// Highest `vault_meta.schema_version` supported by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_MODULE: &str = "vault";
 const MIGRATION_FINGERPRINT: &str = "vaelsguard-vault/sqlite/v1";
@@ -38,8 +40,8 @@ const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Every database object owned by the `"vault"` migration ledger.
-const MANAGED_OBJECTS: [&str; 95] = [
-    // Tables (20)
+const MANAGED_OBJECTS: [&str; 132] = [
+    // Tables (27)
     "vault_meta",
     "vault_encryption_policy",
     "vault_org_ca",
@@ -60,7 +62,14 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_sync_cursor",
     "vault_local_unlock_slot",
     "vault_sync_remote",
-    // Indexes (36)
+    "vault_icons",
+    "vault_secret_tags",
+    "vault_secret_files",
+    "vault_passkey_index",
+    "vault_agent_policy",
+    "vault_agent_token",
+    "vault_local_factor_hint",
+    // Indexes (49)
     "vault_org_ca_active_root",
     "vault_principal_key_cert_serial_uniq",
     "vault_principal_key_prev_uniq",
@@ -71,6 +80,7 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_folder_tree",
     "vault_folder_dek_epoch",
     "vault_folder_outer_dek_epoch",
+    "vault_folder_icon",
     "vault_key_slot_active_keyed_uniq",
     "vault_key_slot_active_unkeyed_uniq",
     "vault_key_slot_epoch_lookup",
@@ -80,6 +90,7 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_secrets_dek_epoch",
     "vault_secrets_outer_dek_epoch",
     "vault_secrets_updated",
+    "vault_secrets_icon",
     "vault_secret_versions_history",
     "vault_secret_versions_dek_epoch",
     "vault_secret_versions_outer_dek_epoch",
@@ -97,7 +108,18 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_change_log_entity",
     "vault_local_unlock_slot_active",
     "vault_sync_remote_vault",
-    // Triggers (39)
+    "vault_secret_tags_lookup",
+    "vault_secret_files_item",
+    "vault_secret_files_dek_epoch",
+    "vault_secret_files_outer_dek_epoch",
+    "vault_passkey_index_lookup",
+    "vault_passkey_index_dek_epoch",
+    "vault_agent_policy_vault",
+    "vault_agent_policy_item",
+    "vault_agent_policy_folder",
+    "vault_agent_token_prefix",
+    "vault_agent_token_vault",
+    // Triggers (56)
     "vault_org_ca_ins_refs",
     "vault_org_ca_immutable_fields",
     "vault_org_ca_crl_monotonic",
@@ -114,6 +136,8 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_encryption_mode_upgrade_check",
     "vault_folder_outer_layer_ins",
     "vault_folder_outer_layer_upd",
+    "vault_folder_icon_ref_ins",
+    "vault_folder_icon_ref_upd",
     "vault_key_slot_no_server_kek_in_e2ee_ins",
     "vault_key_slot_no_server_kek_in_e2ee_upd",
     "vault_key_slot_outer_layer_guard_ins",
@@ -126,6 +150,8 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_secrets_no_plaintext_title_in_e2ee_upd",
     "vault_secrets_outer_layer_ins",
     "vault_secrets_outer_layer_upd",
+    "vault_secrets_icon_ref_ins",
+    "vault_secrets_icon_ref_upd",
     "vault_secret_versions_no_manifest_in_e2ee_ins",
     "vault_secret_versions_no_manifest_in_e2ee_upd",
     "vault_secret_versions_outer_layer_ins",
@@ -137,6 +163,19 @@ const MANAGED_OBJECTS: [&str; 95] = [
     "vault_local_unlock_slot_no_lockout_del",
     "vault_local_unlock_slot_no_unrevoke",
     "vault_local_unlock_slot_no_delete_revoked",
+    "vault_icons_no_custom_in_e2ee_server_ins",
+    "vault_icons_immutable_ids",
+    "vault_icons_no_delete_in_use",
+    "vault_secret_tags_no_e2ee_server_ins",
+    "vault_secret_tags_no_e2ee_server_upd",
+    "vault_secret_files_outer_layer_ins",
+    "vault_secret_files_outer_layer_upd",
+    "vault_agent_policy_immutable",
+    "vault_agent_policy_no_unrevoke",
+    "vault_agent_policy_no_delete",
+    "vault_agent_token_immutable",
+    "vault_agent_token_no_unrevoke",
+    "vault_agent_token_no_delete",
 ];
 
 /// Options controlling how [`open_with_options`] opens and manages a SQLite vault database.
@@ -209,7 +248,9 @@ impl std::error::Error for OpenError {}
 fn migrations() -> Result<Migrations, neotales_migration_sqlite::Error> {
     let v1 = Migration::new(1, "vault_schema", SCHEMA, None)
         .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    Migrations::new(vec![v1]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
+    let v2 = Migration::new(2, "local_rich_features", SCHEMA_V2, None)
+        .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
+    Migrations::new(vec![v1, v2]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
 /// Apply or verify the vault migration through an existing `neotales-dbapi` SQLite pool.

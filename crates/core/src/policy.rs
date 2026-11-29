@@ -1,0 +1,591 @@
+//! Pure agent authorization policy matcher and evaluator (`deny > allow`, fail-closed).
+
+use std::collections::HashSet;
+
+use crate::store::StoreError;
+use crate::types::{GrantEffect, Id, VaultAgentPolicy, VaultAgentToken};
+use crate::uri::VaultPath;
+
+/// Maximum number of bound policy IDs per [`VaultAgentToken`] (`32`).
+pub const MAX_AGENT_POLICIES_PER_TOKEN: usize = 32;
+/// Maximum number of `allowed_fields` entries per [`VaultAgentPolicy`] (`64`).
+pub const MAX_AGENT_ALLOWED_FIELDS: usize = 64;
+/// Maximum number of `allowed_commands` entries per [`VaultAgentPolicy`] (`64`).
+pub const MAX_AGENT_ALLOWED_COMMANDS: usize = 64;
+/// Maximum byte length of `allowed_fields` JSON (`16 KiB`).
+pub const MAX_AGENT_FIELDS_JSON_BYTES: usize = 16_384;
+/// Maximum byte length of `allowed_commands` JSON (`16 KiB`).
+pub const MAX_AGENT_COMMANDS_JSON_BYTES: usize = 16_384;
+/// Maximum byte length of a `path_pattern` (`1024`).
+pub const MAX_AGENT_PATH_PATTERN_BYTES: usize = 1024;
+/// Maximum byte length of a command path (`1024`).
+pub const MAX_AGENT_COMMAND_BYTES: usize = 1024;
+
+const BANNED_SHELLS_AND_INTERPRETERS: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "fish",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "busybox",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "env",
+    "printenv",
+    "python",
+    "python2",
+    "python3",
+    "node",
+    "nodejs",
+    "perl",
+    "ruby",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+];
+
+/// Requested capability evaluated against [`VaultAgentPolicy`] rules.
+///
+/// `UseSecret` (`vg x`) NEVER implies `ReadSecret` (`reveal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AgentCapability {
+    /// Inject secret into an allowlisted child command without revealing plaintext (`can_use`).
+    UseSecret,
+    /// Read non-secret item/folder metadata (`can_read_meta`).
+    ReadMeta,
+    /// Decrypt and return secret plaintext to caller (`can_reveal`).
+    ReadSecret,
+    /// Create or update vault items (`can_write`).
+    Write,
+}
+
+impl AgentCapability {
+    /// Stable audit/string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UseSecret => "use_secret",
+            Self::ReadMeta => "read_meta",
+            Self::ReadSecret => "read_secret",
+            Self::Write => "write",
+        }
+    }
+
+    const fn granted_by(self, policy: &VaultAgentPolicy) -> bool {
+        match self {
+            Self::UseSecret => policy.can_use,
+            Self::ReadMeta => policy.can_read_meta,
+            Self::ReadSecret => policy.can_reveal,
+            Self::Write => policy.can_write,
+        }
+    }
+}
+
+/// Target item context supplied to [`evaluate_agent_policies`].
+#[derive(Debug, Clone)]
+pub struct AgentPolicyEvalContext<'a> {
+    /// Target tenant ID.
+    pub tenant_id: Id,
+    /// Target vault ID.
+    pub vault_id: Id,
+    /// Target item ID (`None` only for vault/folder-level `ReadMeta` or `Write` checks).
+    pub item_id: Option<Id>,
+    /// Target item path (`None` only when `item_id` is `None`).
+    pub item_path: Option<&'a VaultPath>,
+    /// Target item's direct `folder_id` followed by all upward ancestor folder IDs (`depth <= 64`,
+    /// including trashed ancestors so trashing cannot detach a parent `deny`).
+    pub folder_ancestors: &'a [Id],
+    /// Indexed `(tag_key, tag_value)` pairs for the target item (`""` for plain tags).
+    pub tags: &'a [(String, String)],
+    /// Requested capability.
+    pub capability: AgentCapability,
+    /// Requested field name (e.g. `"password"`, `"private_key"`, or `None` for primary/metadata).
+    pub field_name: Option<&'a str>,
+    /// Canonical absolute command path when `capability == AgentCapability::UseSecret`.
+    pub command: Option<&'a str>,
+}
+
+/// Result of evaluating an agent token and its bound policies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPolicyDecision {
+    /// Whether access is granted (`Allow`) or denied (`Deny`).
+    pub effect: GrantEffect,
+    /// Policy ID that granted (for `Allow`) or denied/failed-closed (for `Deny`), if identifiable.
+    pub matched_policy_id: Option<Id>,
+}
+
+/// Stateless matcher helpers for [`VaultAgentPolicy`] predicates.
+pub struct AgentPolicyMatcher;
+
+impl AgentPolicyMatcher {
+    /// Validate a non-regex `path_pattern` (`1..=1024` bytes; exact path, `"*"`, `"**"`,
+    /// `"<prefix>/*"`, or `"<prefix>/**"`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] if the pattern contains `?`, control/NUL bytes,
+    /// invalid segments, or unsupported wildcard positions.
+    pub fn validate_path_pattern(pattern: &str) -> Result<(), StoreError> {
+        if pattern.is_empty()
+            || pattern.len() > MAX_AGENT_PATH_PATTERN_BYTES
+            || pattern.bytes().any(|b| b < 0x20 || b == 0x7F)
+            || pattern.chars().any(char::is_control)
+            || pattern.contains(['?', '[', ']', '\\', '#'])
+        {
+            return Err(StoreError::Invalid);
+        }
+        if pattern == "*" || pattern == "**" {
+            return Ok(());
+        }
+        if let Some(prefix) = pattern.strip_suffix("/**") {
+            VaultPath::parse(prefix).map_err(|_| StoreError::Invalid)?;
+            if prefix.contains('*') {
+                return Err(StoreError::Invalid);
+            }
+            return Ok(());
+        }
+        if let Some(prefix) = pattern.strip_suffix("/*") {
+            VaultPath::parse(prefix).map_err(|_| StoreError::Invalid)?;
+            if prefix.contains('*') {
+                return Err(StoreError::Invalid);
+            }
+            return Ok(());
+        }
+        if pattern.contains('*') {
+            return Err(StoreError::Invalid);
+        }
+        VaultPath::parse(pattern).map_err(|_| StoreError::Invalid)?;
+        Ok(())
+    }
+
+    /// Match a validated `path_pattern` against `path` in strict linear time (zero backtracking).
+    #[must_use]
+    pub fn matches_path(pattern: &str, path: &VaultPath) -> bool {
+        if Self::validate_path_pattern(pattern).is_err() {
+            return false;
+        }
+        let p = path.as_str();
+        if pattern == "**" {
+            return true;
+        }
+        if pattern == "*" {
+            return !p.contains('/');
+        }
+        if let Some(prefix) = pattern.strip_suffix("/**") {
+            return p == prefix
+                || (p.starts_with(prefix) && p.as_bytes().get(prefix.len()) == Some(&b'/'));
+        }
+        if let Some(prefix) = pattern.strip_suffix("/*") {
+            if let Some(rest) = p.strip_prefix(prefix).and_then(|r| r.strip_prefix('/')) {
+                return !rest.is_empty() && !rest.contains('/');
+            }
+            return false;
+        }
+        p == pattern
+    }
+
+    /// Validate a canonical absolute executable path for `allowed_commands` or `AgentExec`.
+    ///
+    /// Bans wildcards (`*`, `?`), relative paths, shell metacharacters, traversal segments,
+    /// whitespace, and default shells/interpreters (`sh`, `bash`, `dash`, `zsh`, `fish`, `cmd`,
+    /// `powershell`, `pwsh`, `env`, `printenv`, `python*`, `node`, `perl`, `ruby`, `awk`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] if validation fails.
+    pub fn validate_command_path(cmd: &str) -> Result<(), StoreError> {
+        if cmd.is_empty()
+            || cmd.len() > MAX_AGENT_COMMAND_BYTES
+            || !cmd.starts_with('/')
+            || cmd.ends_with('/')
+            || cmd.contains("//")
+            || cmd.bytes().any(|b| b <= 0x20 || b == 0x7F)
+            || cmd.chars().any(|c| c.is_control() || c.is_whitespace())
+            || cmd.contains([
+                '*', '?', '[', ']', '{', '}', '$', '`', ';', '&', '|', '<', '>', '(', ')', '\'',
+                '"', '\\', '!', '~',
+            ])
+        {
+            return Err(StoreError::Invalid);
+        }
+        for seg in cmd[1..].split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(StoreError::Invalid);
+            }
+        }
+        let basename = cmd.rsplit('/').next().unwrap_or("");
+        let lower = basename.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        if BANNED_SHELLS_AND_INTERPRETERS.contains(&stem)
+            || stem.starts_with("python2.")
+            || stem.starts_with("python3.")
+        {
+            return Err(StoreError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Match whether `field_name` is permitted by `allowed_fields` for an `Allow` rule.
+    ///
+    /// `"private_key"` is **excluded** from `"*"` and must be explicitly listed.
+    #[must_use]
+    pub fn allows_field(allowed_fields: &[String], field_name: Option<&str>) -> bool {
+        match field_name {
+            Some("private_key") => allowed_fields.iter().any(|f| f == "private_key"),
+            Some(name) => allowed_fields.iter().any(|f| f == name || f == "*"),
+            None => allowed_fields.iter().any(|f| f == "*"),
+        }
+    }
+
+    /// Match whether `field_name` is covered by a `Deny` rule's `allowed_fields`.
+    ///
+    /// An empty `allowed_fields` on a `Deny` rule denies **all** fields / item access.
+    #[must_use]
+    pub fn denies_field(denied_fields: &[String], field_name: Option<&str>) -> bool {
+        if denied_fields.is_empty() {
+            return true;
+        }
+        match field_name {
+            Some(name) => denied_fields.iter().any(|f| f == name || f == "*"),
+            None => denied_fields.iter().any(|f| f == "*"),
+        }
+    }
+
+    /// Check whether `policy`'s scope predicates (`vault_id`, `folder_id`, `item_id`,
+    /// `path_pattern`, `tag_key`/`tag_value`) match `ctx`.
+    #[must_use]
+    pub fn matches_scope(policy: &VaultAgentPolicy, ctx: &AgentPolicyEvalContext<'_>) -> bool {
+        if policy.tenant_id != ctx.tenant_id || policy.vault_id != ctx.vault_id {
+            return false;
+        }
+        if let Some(target_item) = policy.item_id
+            && ctx.item_id != Some(target_item)
+        {
+            return false;
+        }
+        if let Some(target_folder) = policy.folder_id {
+            let folder_match = if policy.include_subfolders {
+                ctx.folder_ancestors.contains(&target_folder)
+            } else {
+                ctx.folder_ancestors.first().copied() == Some(target_folder)
+            };
+            if !folder_match {
+                return false;
+            }
+        }
+        if let Some(pattern) = &policy.path_pattern {
+            let Some(item_path) = ctx.item_path else {
+                return false;
+            };
+            if !Self::matches_path(pattern, item_path) {
+                return false;
+            }
+        }
+        if let Some(req_key) = &policy.tag_key {
+            let tag_match = match &policy.tag_value {
+                Some(req_val) => ctx.tags.iter().any(|(k, v)| k == req_key && v == req_val),
+                None => ctx.tags.iter().any(|(k, _)| k == req_key),
+            };
+            if !tag_match {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Validate all structural bounds of a [`VaultAgentPolicy`] before persistence.
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if any field, pattern, or command violates policy rules.
+pub fn validate_agent_policy(policy: &VaultAgentPolicy) -> Result<(), StoreError> {
+    if policy.name.is_empty()
+        || policy.name.len() > 128
+        || policy.name.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(StoreError::Invalid);
+    }
+    if policy
+        .description
+        .as_ref()
+        .is_some_and(|d| d.len() > 512 || d.bytes().any(|b| b < 0x20 || b == 0x7F))
+    {
+        return Err(StoreError::Invalid);
+    }
+    if let Some(pat) = &policy.path_pattern {
+        AgentPolicyMatcher::validate_path_pattern(pat)?;
+    }
+    if policy.tag_value.is_some() && policy.tag_key.is_none() {
+        return Err(StoreError::Invalid);
+    }
+    if let Some(k) = &policy.tag_key {
+        crate::types::validate_tag_key(k)?;
+    }
+    if let Some(v) = &policy.tag_value {
+        crate::types::validate_tag_value(v)?;
+    }
+    validate_allowed_fields_slice(&policy.allowed_fields)?;
+    validate_allowed_commands_slice(&policy.allowed_commands)?;
+    Ok(())
+}
+
+/// Validate `allowed_fields` slice (`<= 64` entries, `1..=128` bytes each, no NUL/control).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] on bound or character violations.
+pub fn validate_allowed_fields_slice(fields: &[String]) -> Result<(), StoreError> {
+    if fields.len() > MAX_AGENT_ALLOWED_FIELDS {
+        return Err(StoreError::Invalid);
+    }
+    for f in fields {
+        if f.is_empty()
+            || f.len() > 128
+            || f.bytes().any(|b| b < 0x20 || b == 0x7F)
+            || f.chars().any(char::is_control)
+        {
+            return Err(StoreError::Invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Validate `allowed_commands` slice (`<= 64` entries, canonical absolute non-shell paths).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if any command fails validation.
+pub fn validate_allowed_commands_slice(cmds: &[String]) -> Result<(), StoreError> {
+    if cmds.len() > MAX_AGENT_ALLOWED_COMMANDS {
+        return Err(StoreError::Invalid);
+    }
+    for cmd in cmds {
+        AgentPolicyMatcher::validate_command_path(cmd)?;
+    }
+    Ok(())
+}
+
+/// Serialize `allowed_fields` into validated JSON (`<= 16_384` bytes).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] on bound or serialization failure.
+pub fn encode_agent_allowed_fields(fields: &[String]) -> Result<String, StoreError> {
+    validate_allowed_fields_slice(fields)?;
+    let json = serde_json::to_string(fields).map_err(|_| StoreError::Invalid)?;
+    if json.len() > MAX_AGENT_FIELDS_JSON_BYTES {
+        return Err(StoreError::Invalid);
+    }
+    Ok(json)
+}
+
+/// Parse `vault_agent_policy.allowed_fields` JSON strictly, failing closed on corruption.
+///
+/// # Errors
+/// Returns [`StoreError::CorruptAcl`] on malformed JSON or bound violations.
+pub fn parse_agent_allowed_fields(json: &str) -> Result<Vec<String>, StoreError> {
+    if json.len() < 2 || json.len() > MAX_AGENT_FIELDS_JSON_BYTES {
+        return Err(StoreError::CorruptAcl);
+    }
+    let fields: Vec<String> = serde_json::from_str(json).map_err(|_| StoreError::CorruptAcl)?;
+    validate_allowed_fields_slice(&fields).map_err(|_| StoreError::CorruptAcl)?;
+    Ok(fields)
+}
+
+/// Serialize `allowed_commands` into validated JSON (`<= 16_384` bytes).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] on bound or validation failure.
+pub fn encode_agent_allowed_commands(cmds: &[String]) -> Result<String, StoreError> {
+    validate_allowed_commands_slice(cmds)?;
+    let json = serde_json::to_string(cmds).map_err(|_| StoreError::Invalid)?;
+    if json.len() > MAX_AGENT_COMMANDS_JSON_BYTES {
+        return Err(StoreError::Invalid);
+    }
+    Ok(json)
+}
+
+/// Parse `vault_agent_policy.allowed_commands` JSON strictly, failing closed on corruption or
+/// disallowed commands/wildcards/shells.
+///
+/// # Errors
+/// Returns [`StoreError::CorruptAcl`] on malformed JSON or validation failure.
+pub fn parse_agent_allowed_commands(json: &str) -> Result<Vec<String>, StoreError> {
+    if json.len() < 2 || json.len() > MAX_AGENT_COMMANDS_JSON_BYTES {
+        return Err(StoreError::CorruptAcl);
+    }
+    let cmds: Vec<String> = serde_json::from_str(json).map_err(|_| StoreError::CorruptAcl)?;
+    validate_allowed_commands_slice(&cmds).map_err(|_| StoreError::CorruptAcl)?;
+    Ok(cmds)
+}
+
+/// Evaluate `token.policy_ids` against `policies` and `ctx`, enforcing:
+/// - Fail-closed if `token.policy_ids` is empty or any referenced policy is missing, wrong vault/tenant, or revoked.
+/// - `UseSecret` NEVER implies `ReadSecret`.
+/// - `allowed_commands` requires canonical absolute non-shell paths; banned shells/wildcards always fail.
+/// - `"private_key"` is excluded from `"*"` in `allowed_fields`.
+/// - Disabling a bound `Deny` policy fails closed (cannot silently lift a `Deny` rule).
+/// - Strict `deny > allow`.
+#[must_use]
+pub fn evaluate_agent_policies(
+    token: &VaultAgentToken,
+    policies: &[VaultAgentPolicy],
+    ctx: &AgentPolicyEvalContext<'_>,
+) -> AgentPolicyDecision {
+    if token.tenant_id != ctx.tenant_id
+        || token.vault_id != ctx.vault_id
+        || token.policy_ids.is_empty()
+        || token.policy_ids.len() > MAX_AGENT_POLICIES_PER_TOKEN
+    {
+        return AgentPolicyDecision {
+            effect: GrantEffect::Deny,
+            matched_policy_id: None,
+        };
+    }
+
+    if let Some(cmd) = ctx.command
+        && AgentPolicyMatcher::validate_command_path(cmd).is_err()
+    {
+        return AgentPolicyDecision {
+            effect: GrantEffect::Deny,
+            matched_policy_id: None,
+        };
+    }
+
+    if ctx.capability == AgentCapability::UseSecret && ctx.command.is_none() {
+        return AgentPolicyDecision {
+            effect: GrantEffect::Deny,
+            matched_policy_id: None,
+        };
+    }
+
+    let bound = match resolve_bound_policies(token, policies, ctx) {
+        Ok(b) => b,
+        Err(deny) => return deny,
+    };
+
+    if let Some(deny) = find_matching_deny(policies, ctx) {
+        return deny;
+    }
+
+    match find_matching_allow(&bound, ctx) {
+        Some(pol) => AgentPolicyDecision {
+            effect: GrantEffect::Allow,
+            matched_policy_id: Some(pol.id),
+        },
+        None => AgentPolicyDecision {
+            effect: GrantEffect::Deny,
+            matched_policy_id: None,
+        },
+    }
+}
+
+fn resolve_bound_policies<'a>(
+    token: &VaultAgentToken,
+    policies: &'a [VaultAgentPolicy],
+    ctx: &AgentPolicyEvalContext<'_>,
+) -> Result<Vec<&'a VaultAgentPolicy>, AgentPolicyDecision> {
+    let mut bound = Vec::with_capacity(token.policy_ids.len());
+    let mut seen = HashSet::with_capacity(token.policy_ids.len());
+    for pid in &token.policy_ids {
+        if !seen.insert(*pid) {
+            return Err(AgentPolicyDecision {
+                effect: GrantEffect::Deny,
+                matched_policy_id: Some(*pid),
+            });
+        }
+        let Some(pol) = policies
+            .iter()
+            .find(|p| p.id == *pid && p.tenant_id == ctx.tenant_id && p.vault_id == ctx.vault_id)
+        else {
+            return Err(AgentPolicyDecision {
+                effect: GrantEffect::Deny,
+                matched_policy_id: Some(*pid),
+            });
+        };
+        if pol.revoked_at.is_some()
+            || validate_agent_policy(pol).is_err()
+            || (pol.disabled && pol.effect == GrantEffect::Deny)
+        {
+            return Err(AgentPolicyDecision {
+                effect: GrantEffect::Deny,
+                matched_policy_id: Some(pol.id),
+            });
+        }
+        bound.push(pol);
+    }
+    Ok(bound)
+}
+
+fn find_matching_deny(
+    policies: &[VaultAgentPolicy],
+    ctx: &AgentPolicyEvalContext<'_>,
+) -> Option<AgentPolicyDecision> {
+    for pol in policies {
+        if pol.tenant_id == ctx.tenant_id
+            && pol.vault_id == ctx.vault_id
+            && pol.effect == GrantEffect::Deny
+            && pol.revoked_at.is_none()
+            && !pol.disabled
+            && AgentPolicyMatcher::matches_scope(pol, ctx)
+            && ctx.capability.granted_by(pol)
+        {
+            let field_denied = match ctx.capability {
+                AgentCapability::UseSecret | AgentCapability::ReadSecret => {
+                    AgentPolicyMatcher::denies_field(&pol.allowed_fields, ctx.field_name)
+                }
+                AgentCapability::ReadMeta | AgentCapability::Write => true,
+            };
+            let cmd_denied = match ctx.command {
+                Some(cmd) => {
+                    pol.allowed_commands.is_empty() || pol.allowed_commands.iter().any(|c| c == cmd)
+                }
+                None => true,
+            };
+            if field_denied && cmd_denied {
+                return Some(AgentPolicyDecision {
+                    effect: GrantEffect::Deny,
+                    matched_policy_id: Some(pol.id),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_allow<'a>(
+    bound: &[&'a VaultAgentPolicy],
+    ctx: &AgentPolicyEvalContext<'_>,
+) -> Option<&'a VaultAgentPolicy> {
+    let mut allowing_policy: Option<&VaultAgentPolicy> = None;
+    for &pol in bound {
+        if pol.disabled
+            || pol.effect != GrantEffect::Allow
+            || !AgentPolicyMatcher::matches_scope(pol, ctx)
+            || !ctx.capability.granted_by(pol)
+        {
+            continue;
+        }
+        let permitted = match ctx.capability {
+            AgentCapability::UseSecret => {
+                AgentPolicyMatcher::allows_field(&pol.allowed_fields, ctx.field_name)
+                    && ctx
+                        .command
+                        .is_some_and(|cmd| pol.allowed_commands.iter().any(|c| c == cmd))
+            }
+            AgentCapability::ReadSecret => {
+                AgentPolicyMatcher::allows_field(&pol.allowed_fields, ctx.field_name)
+            }
+            AgentCapability::ReadMeta | AgentCapability::Write => {
+                ctx.field_name.is_none_or(|field| {
+                    AgentPolicyMatcher::allows_field(&pol.allowed_fields, Some(field))
+                })
+            }
+        };
+        if permitted && allowing_policy.is_none_or(|prev| pol.priority > prev.priority) {
+            allowing_policy = Some(pol);
+        }
+    }
+    allowing_policy
+}

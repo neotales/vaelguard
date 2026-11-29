@@ -569,6 +569,7 @@ impl LocalVaultClient {
             tenant_id: self.local_tenant_id,
             vault_id,
             parent_id,
+            icon_id: None,
             label_cipher,
             dek_epoch: vault.current_dek_epoch,
             outer_dek_epoch: None,
@@ -741,6 +742,7 @@ impl LocalVaultClient {
             item_kind: req.item_kind,
             path,
             title: None, // LocalSingleUser uses ClientE2eeDouble -> plaintext title column stays NULL.
+            icon_id: None,
             metadata_cipher,
             current_version_id: Some(version_id),
             current_version_num: 1,

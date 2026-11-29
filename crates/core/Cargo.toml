@@ -12,7 +12,9 @@ description = "Pure domain types, secret wrappers, URI/path validation, binary p
 async-trait = "0.1.92"
 base64.workspace = true
 ed25519-dalek = "3.0.0"
+p256.workspace = true
 pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
+png = "0.18.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11"
@@ -20,6 +22,8 @@ subtle = "2.6.1"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 zeroize.workspace = true
+zune-core = "0.5.3"
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

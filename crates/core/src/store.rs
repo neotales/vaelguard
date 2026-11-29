@@ -4,13 +4,16 @@ use std::fmt;
 
 use async_trait::async_trait;
 
+use crate::policy::{AgentCapability, AgentPolicyDecision};
+use crate::secret::KeyBytes;
 use crate::types::{
     ActorKind, Id, ItemLinkKind, LoginMatchKind, PolicyScopeKind, StoreKind, Timestamp, Vault,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog,
-    VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultItem, VaultItemKind, VaultItemLink,
-    VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalUnlockSlot,
-    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultPrincipalKey, VaultSyncCursor,
-    VaultSyncRemote,
+    VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta, VaultAudit,
+    VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy,
+    VaultFolder, VaultGrant, VaultIcon, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
+    VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot,
+    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultPasskeyIndex, VaultPrincipalKey,
+    VaultSecretTag, VaultSyncCursor, VaultSyncRemote,
 };
 use crate::uri::{VaultPath, VaultSlug};
 
@@ -626,4 +629,282 @@ pub trait VaultStore: Send + Sync {
         let _ = (tenant_id, key_id, reason, now);
         Err(StoreError::Unsupported)
     }
+
+    /// Insert or update a [`VaultIcon`] entry (`vault_icons`).
+    async fn upsert_icon(&self, icon: &VaultIcon) -> Result<(), StoreError> {
+        let _ = icon;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Fetch a [`VaultIcon`] entry by `icon_id` (built-in slug or custom `UUIDv7` string).
+    async fn get_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        icon_id: &str,
+    ) -> Result<VaultIcon, StoreError> {
+        let _ = (tenant_id, vault_id, icon_id);
+        Err(StoreError::Unsupported)
+    }
+
+    /// List all [`VaultIcon`] entries in a vault.
+    async fn list_icons(&self, tenant_id: Id, vault_id: Id) -> Result<Vec<VaultIcon>, StoreError> {
+        let _ = (tenant_id, vault_id);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Delete a [`VaultIcon`] entry (fails with [`StoreError::Conflict`] if referenced by items or folders).
+    async fn delete_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        icon_id: &str,
+    ) -> Result<(), StoreError> {
+        let _ = (tenant_id, vault_id, icon_id);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Replace all [`VaultSecretTag`] rows for an item (`<= 32` tags); returns `sync_seq`.
+    async fn set_item_tags(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        tags: &[VaultSecretTag],
+        now: Timestamp,
+    ) -> Result<u64, StoreError> {
+        let _ = (tenant_id, vault_id, item_id, tags, now);
+        Err(StoreError::Unsupported)
+    }
+
+    /// List [`VaultSecretTag`] rows for an item.
+    async fn list_item_tags(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<Vec<VaultSecretTag>, StoreError> {
+        let _ = (tenant_id, vault_id, item_id);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Find live item IDs matching `(tag_key, optional tag_value)`.
+    async fn find_item_ids_by_tag(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        tag_key: &str,
+        tag_value: Option<&str>,
+    ) -> Result<Vec<Id>, StoreError> {
+        let _ = (tenant_id, vault_id, tag_key, tag_value);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Store an encrypted attachment (`vault_attachments`); returns `sync_seq`.
+    async fn put_attachment(
+        &self,
+        attachment: &VaultAttachment,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (attachment, audit);
+        Err(StoreError::Unsupported)
+    }
+
+    /// List attachment metadata projections for an item (deliberately omits `ciphertext` BLOBs).
+    async fn list_attachment_meta(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+    ) -> Result<Vec<VaultAttachmentMeta>, StoreError> {
+        let _ = (tenant_id, vault_id, item_id);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Fetch a full encrypted attachment including `ciphertext`.
+    async fn get_attachment(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        attachment_id: Id,
+    ) -> Result<VaultAttachment, StoreError> {
+        let _ = (tenant_id, vault_id, attachment_id);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Permanently delete an encrypted attachment; returns `sync_seq`.
+    async fn delete_attachment(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        attachment_id: Id,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (tenant_id, vault_id, attachment_id, now, audit);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Insert or update a keyed blind passkey index entry (`vault_passkey_index`).
+    async fn upsert_passkey_index(&self, index: &VaultPasskeyIndex) -> Result<(), StoreError> {
+        let _ = index;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Lookup live, enabled, unexpired passkey items by keyed blind `rp_id_hmac`.
+    async fn list_passkeys_by_rp(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        rp_id_hmac: &[u8; 32],
+        now: Timestamp,
+    ) -> Result<Vec<VaultItem>, StoreError> {
+        let _ = (tenant_id, vault_id, rp_id_hmac, now);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Insert or update an active [`VaultAgentPolicy`] (`vault_agent_policy`); returns `sync_seq`.
+    async fn upsert_agent_policy(
+        &self,
+        policy: &VaultAgentPolicy,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (policy, audit);
+        Err(StoreError::Unsupported)
+    }
+
+    /// List [`VaultAgentPolicy`] rows for a vault.
+    async fn list_agent_policies(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        include_revoked: bool,
+    ) -> Result<Vec<VaultAgentPolicy>, StoreError> {
+        let _ = (tenant_id, vault_id, include_revoked);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Revoke a [`VaultAgentPolicy`] atomically (no-unrevoke, optimistic `row_version`); returns `sync_seq`.
+    async fn revoke_agent_policy(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        policy_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (
+            tenant_id,
+            vault_id,
+            policy_id,
+            expected_row_version,
+            now,
+            audit,
+        );
+        Err(StoreError::Unsupported)
+    }
+
+    /// Create a new [`VaultAgentToken`] (`vault_agent_token`).
+    async fn create_agent_token(
+        &self,
+        token: &VaultAgentToken,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError> {
+        let _ = (token, audit);
+        Err(StoreError::Unsupported)
+    }
+
+    /// List [`VaultAgentToken`] rows for a vault.
+    async fn list_agent_tokens(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        include_revoked: bool,
+    ) -> Result<Vec<VaultAgentToken>, StoreError> {
+        let _ = (tenant_id, vault_id, include_revoked);
+        Err(StoreError::Unsupported)
+    }
+
+    /// Revoke a [`VaultAgentToken`] atomically (no-unrevoke, optimistic `row_version`).
+    async fn revoke_agent_token(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        token_id: Id,
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<(), StoreError> {
+        let _ = (
+            tenant_id,
+            vault_id,
+            token_id,
+            expected_row_version,
+            now,
+            audit,
+        );
+        Err(StoreError::Unsupported)
+    }
+
+    /// Constant-time verify an agent token hash, evaluate bound policies (upward folder walk
+    /// including trashed folders, `deny > allow`, fail-closed), atomically increment `used_count`,
+    /// and append a tamper-evident `vault_audit` row in the same transaction.
+    async fn verify_and_consume_agent_token(
+        &self,
+        req: &AgentTokenConsumeRequest,
+    ) -> Result<AgentTokenConsumeResult, StoreError> {
+        let _ = req;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Insert or update a non-secret local factor discovery hint (`vault_local_factor_hint`).
+    async fn upsert_local_factor_hint(
+        &self,
+        hint: &VaultLocalFactorHint,
+    ) -> Result<(), StoreError> {
+        let _ = hint;
+        Err(StoreError::Unsupported)
+    }
+
+    /// List non-secret local factor discovery hints for a local unlock slot.
+    async fn list_local_factor_hints(
+        &self,
+        slot_id: Id,
+    ) -> Result<Vec<VaultLocalFactorHint>, StoreError> {
+        let _ = slot_id;
+        Err(StoreError::Unsupported)
+    }
+}
+
+/// Request payload for atomic [`VaultStore::verify_and_consume_agent_token`].
+#[derive(Debug)]
+pub struct AgentTokenConsumeRequest {
+    /// Target tenant ID.
+    pub tenant_id: Id,
+    /// Target vault ID.
+    pub vault_id: Id,
+    /// Target item ID.
+    pub item_id: Id,
+    /// Public 16-char `vgc_*` lookup prefix.
+    pub token_prefix: String,
+    /// SHA-256 digest of the presented `vgc_*` token (redacted via [`KeyBytes`]).
+    pub presented_token_hash: KeyBytes,
+    /// Requested capability (`UseSecret` NEVER implies `ReadSecret`).
+    pub capability: AgentCapability,
+    /// Optional target field name.
+    pub field_name: Option<String>,
+    /// Optional canonical absolute command path (`AgentCapability::UseSecret`).
+    pub command: Option<String>,
+    /// Evaluation timestamp.
+    pub now: Timestamp,
+}
+
+/// Result returned by [`VaultStore::verify_and_consume_agent_token`] after atomic consumption.
+#[derive(Debug, Clone)]
+pub struct AgentTokenConsumeResult {
+    /// Updated token row (with incremented `used_count`).
+    pub token: VaultAgentToken,
+    /// Policy decision (`GrantEffect::Allow` with granting `matched_policy_id`).
+    pub decision: AgentPolicyDecision,
 }

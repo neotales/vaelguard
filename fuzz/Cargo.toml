@@ -90,3 +90,31 @@ path = "fuzz_targets/key_import_parsers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "otpauth_uri_parser"
+path = "fuzz_targets/otpauth_uri_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "icon_image_validator"
+path = "fuzz_targets/icon_image_validator.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_policy_matcher"
+path = "fuzz_targets/agent_policy_matcher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hibp_range_parser"
+path = "fuzz_targets/hibp_range_parser.rs"
+test = false
+doc = false
+bench = false

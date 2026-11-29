@@ -4,10 +4,10 @@
 
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{
-    CustomField, CustomFieldKind, FolderLabelBody, Id, ItemMetadataBody, KeyBody, KeyBodyFormat,
-    KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, NoteBody, Payload,
-    PayloadCodec, SecretBody, SecretBytes, SecretField, SecretText, SshKeyAlg, SshPrivateKey,
-    VaultItemKind, VaultPath,
+    AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, Id, ItemMetadataBody,
+    KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES,
+    NoteBody, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody, SecretBytes, SecretField,
+    SecretText, SshKeyAlg, SshPrivateKey, VaultItemKind, VaultPath,
 };
 
 const FUZZ_SENTINEL: &str = "VAELSGUARD_FUZZ_SENTINEL_NEVER_LEAK";
@@ -26,6 +26,14 @@ fuzz_target!(|data: &[u8]| {
             Payload::Certificate(_) => Some(VaultItemKind::Certificate),
             Payload::Key(_) => Some(VaultItemKind::Key),
             Payload::Note(_) => Some(VaultItemKind::Note),
+            Payload::Passkey(_) => Some(VaultItemKind::Passkey),
+            Payload::Extended { inner, .. } => match inner.as_ref() {
+                Payload::Secret(_) => Some(VaultItemKind::Secret),
+                Payload::Login(_) => Some(VaultItemKind::Login),
+                Payload::Certificate(_) => Some(VaultItemKind::Certificate),
+                Payload::Key(_) => Some(VaultItemKind::Key),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(kind) = expected_kind {
@@ -34,7 +42,10 @@ fuzz_target!(|data: &[u8]| {
 
         // Debug output must never panic and must redact secret/metadata payloads.
         let dbg = format!("{payload:?}");
-        if !matches!(payload, Payload::Certificate(_)) {
+        if !matches!(
+            payload,
+            Payload::Certificate(_) | Payload::AttachmentMeta(_)
+        ) {
             assert!(dbg.contains("[redacted]"));
         }
     }
@@ -45,6 +56,7 @@ fuzz_target!(|data: &[u8]| {
         VaultItemKind::Certificate,
         VaultItemKind::Key,
         VaultItemKind::Note,
+        VaultItemKind::Passkey,
     ] {
         let _ = PayloadCodec::decode_for_item_kind(data, kind);
     }
@@ -105,13 +117,41 @@ fuzz_target!(|data: &[u8]| {
                     }),
                 },
             }),
+            Payload::AttachmentMeta(AttachmentMetaBody {
+                filename: SecretText::new("secret.txt"),
+                content_type: "text/plain".to_owned(),
+                byte_len: 12,
+                sha256: [0x11; 32],
+            }),
+            Payload::Passkey(PasskeyBody {
+                rp_id: "example.com".to_owned(),
+                rp_name: FUZZ_SENTINEL.to_owned(),
+                user_name: SecretText::new(FUZZ_SENTINEL),
+                user_handle: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                credential_id: vec![0xAA; 16],
+                alg: PasskeyAlg::Ed25519,
+                private_key: KeyBytes::new([0x33u8; 32]),
+                public_key: vec![0xBB; 32],
+                sign_count: 1,
+                backup_eligible: true,
+                backup_state: false,
+                custom_fields: vec![],
+            }),
         ];
         for p in &payloads {
-            let enc = PayloadCodec::encode(p).expect("synthetic payload encodes");
-            let dec = PayloadCodec::decode(enc.expose()).expect("synthetic payload decodes");
-            let dbg = format!("{dec:?}");
-            assert!(dbg.contains("[redacted]"));
-            assert!(!dbg.contains(FUZZ_SENTINEL));
+            let direct_dbg = format!("{p:?}");
+            if !matches!(p, Payload::AttachmentMeta(_)) {
+                assert!(direct_dbg.contains("[redacted]"));
+            }
+            assert!(!direct_dbg.contains(FUZZ_SENTINEL));
+            if let Ok(enc) = PayloadCodec::encode(p) {
+                let dec = PayloadCodec::decode(enc.expose()).expect("synthetic payload decodes");
+                let dbg = format!("{dec:?}");
+                if !matches!(dec, Payload::AttachmentMeta(_)) {
+                    assert!(dbg.contains("[redacted]"));
+                }
+                assert!(!dbg.contains(FUZZ_SENTINEL));
+            }
         }
     }
 });

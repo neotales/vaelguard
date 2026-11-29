@@ -25,6 +25,10 @@ pub const MAX_HEADER_EXT_BYTES: usize = 1024;
 pub const MAX_DECODED_INNER_BYTES: usize = 66_560;
 /// Maximum decoded inner-envelope length for outer `client_e2ee_double` envelopes (`68,608` bytes).
 pub const MAX_DECODED_OUTER_BYTES: usize = 68_608;
+/// Maximum decoded attachment plaintext length (`16 MiB`).
+pub const MAX_ATTACHMENT_PLAINTEXT_BYTES: usize = 16_777_216;
+/// Maximum `VG01` attachment envelope length (`16 MiB + 2184` bytes overhead headroom).
+pub const MAX_ATTACHMENT_ENVELOPE_BYTES: usize = 16_779_400;
 
 /// Critical TLV bit (`0x8000`).
 pub const TLV_CRITICAL_BIT: u16 = 0x8000;
@@ -577,6 +581,15 @@ impl OpenLimits {
     pub const fn for_outer() -> Self {
         let mut limits = Self::standard();
         limits.max_decoded_len = MAX_DECODED_OUTER_BYTES;
+        limits
+    }
+
+    /// Limits for `vault_attachments` envelopes (`max_total_len = 16,779,400`, `max_decoded_len = 16,777,216`).
+    #[must_use]
+    pub const fn for_attachment() -> Self {
+        let mut limits = Self::standard();
+        limits.max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES;
+        limits.max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES;
         limits
     }
 

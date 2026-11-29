@@ -589,6 +589,8 @@ pub struct VaultFolder {
     pub vault_id: Id,
     /// Optional parent folder ID (same tenant and vault).
     pub parent_id: Option<Id>,
+    /// Optional icon identifier (built-in slug or custom `UUIDv7` string).
+    pub icon_id: Option<String>,
     /// Self-contained `VG01` envelope encrypting `FolderLabelBody` (`0x11`).
     pub label_cipher: Vec<u8>,
     /// DEK epoch used to encrypt `label_cipher` (inner DEK in E2EE mode).
@@ -619,6 +621,8 @@ pub enum VaultItemKind {
     Certificate,
     /// Secure UTF-8 note (`0x05`).
     Note,
+    /// WebAuthn / FIDO2 passkey credential (`0x06`).
+    Passkey,
 }
 
 impl VaultItemKind {
@@ -631,6 +635,7 @@ impl VaultItemKind {
             Self::Key => "key",
             Self::Certificate => "certificate",
             Self::Note => "note",
+            Self::Passkey => "passkey",
         }
     }
 
@@ -643,6 +648,7 @@ impl VaultItemKind {
             Self::Key => "keys",
             Self::Certificate => "certificates",
             Self::Note => "notes",
+            Self::Passkey => "passkeys",
         }
     }
 
@@ -655,6 +661,7 @@ impl VaultItemKind {
             Self::Certificate => 0x03,
             Self::Key => 0x04,
             Self::Note => 0x05,
+            Self::Passkey => 0x06,
         }
     }
 
@@ -669,6 +676,7 @@ impl VaultItemKind {
             "key" => Ok(Self::Key),
             "certificate" => Ok(Self::Certificate),
             "note" => Ok(Self::Note),
+            "passkey" => Ok(Self::Passkey),
             _ => Err(StoreError::Corrupt),
         }
     }
@@ -691,6 +699,8 @@ pub struct VaultItem {
     pub path: VaultPath,
     /// Optional plaintext title (`NULL` in `client_e2ee_double` mode).
     pub title: Option<String>,
+    /// Optional icon identifier (built-in slug or custom `UUIDv7` string).
+    pub icon_id: Option<String>,
     /// Self-contained `VG01` envelope encrypting `ItemMetadataBody` (`0x10`).
     pub metadata_cipher: Vec<u8>,
     /// Active version ID (`NULL` only before first version).
@@ -1816,6 +1826,14 @@ pub enum ChangeEntityKind {
     ItemLink,
     /// Grant create/revoke.
     Grant,
+    /// Encrypted item attachment create/delete.
+    Attachment,
+    /// Vault icon upsert/delete.
+    Icon,
+    /// Item tag set update.
+    Tag,
+    /// Agent authorization policy upsert/revoke.
+    AgentPolicy,
 }
 
 impl ChangeEntityKind {
@@ -1830,6 +1848,10 @@ impl ChangeEntityKind {
             Self::ItemVersion => "item_version",
             Self::ItemLink => "item_link",
             Self::Grant => "grant",
+            Self::Attachment => "file",
+            Self::Icon => "icon",
+            Self::Tag => "tag",
+            Self::AgentPolicy => "agent_policy",
         }
     }
 
@@ -1846,6 +1868,10 @@ impl ChangeEntityKind {
             "item_version" => Ok(Self::ItemVersion),
             "item_link" => Ok(Self::ItemLink),
             "grant" => Ok(Self::Grant),
+            "file" | "item_file" | "attachment" => Ok(Self::Attachment),
+            "icon" => Ok(Self::Icon),
+            "tag" => Ok(Self::Tag),
+            "agent_policy" => Ok(Self::AgentPolicy),
             _ => Err(StoreError::Corrupt),
         }
     }
@@ -1944,6 +1970,8 @@ pub enum LocalFactorKind {
     OsKeyring,
     /// Offline 32-byte recovery key.
     Recovery,
+    /// `YubiKey` HMAC-SHA1 challenge-response (20-byte response bound to domain challenge).
+    YubiKeyChallenge,
 }
 
 impl LocalFactorKind {
@@ -1956,6 +1984,7 @@ impl LocalFactorKind {
             Self::Fido2HmacSecret => "fido2_hmac_secret",
             Self::OsKeyring => "os_keyring",
             Self::Recovery => "recovery",
+            Self::YubiKeyChallenge => "yubikey_challenge",
         }
     }
 
@@ -1968,6 +1997,7 @@ impl LocalFactorKind {
             Self::Fido2HmacSecret => 3,
             Self::OsKeyring => 4,
             Self::Recovery => 5,
+            Self::YubiKeyChallenge => 6,
         }
     }
 
@@ -1980,6 +2010,7 @@ impl LocalFactorKind {
             3 => Some(Self::Fido2HmacSecret),
             4 => Some(Self::OsKeyring),
             5 => Some(Self::Recovery),
+            6 => Some(Self::YubiKeyChallenge),
             _ => None,
         }
     }
@@ -1995,6 +2026,7 @@ impl LocalFactorKind {
             "fido2_hmac_secret" => Ok(Self::Fido2HmacSecret),
             "os_keyring" => Ok(Self::OsKeyring),
             "recovery" => Ok(Self::Recovery),
+            "yubikey_challenge" => Ok(Self::YubiKeyChallenge),
             _ => Err(StoreError::Corrupt),
         }
     }
@@ -2208,4 +2240,613 @@ pub struct VaultPrincipalKey {
     pub revoked_reason: Option<String>,
     /// Optimistic concurrency counter.
     pub row_version: u64,
+}
+
+/// Classification of a [`VaultIcon`] entry (`vault_icons.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultIconKind {
+    /// Curated built-in icon referenced by slug (`bytes` = `None`).
+    BuiltIn,
+    /// Validated, stripped canonical RGBA8 PNG custom icon (`<= 128 KiB`, `<= 256x256`).
+    CustomPng,
+}
+
+impl VaultIconKind {
+    /// Stable SQL string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BuiltIn => "builtin",
+            Self::CustomPng => "custom_png",
+        }
+    }
+
+    /// Parse from SQL column text.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Corrupt`] for unknown values.
+    pub fn parse(raw: &str) -> Result<Self, StoreError> {
+        match raw {
+            "builtin" => Ok(Self::BuiltIn),
+            "custom_png" => Ok(Self::CustomPng),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
+}
+
+/// Persisted icon entry (`vault_icons`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultIcon {
+    /// Built-in slug (e.g. `"dragon"`) or canonical lowercase `UUIDv7` string.
+    pub id: String,
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Built-in or custom PNG kind.
+    pub kind: VaultIconKind,
+    /// Optional validated slug (`Some` for built-in, optional alias for custom).
+    pub slug: Option<VaultSlug>,
+    /// SHA-256 digest of canonical PNG bytes (`Some` for `CustomPng`, `None` for `BuiltIn`).
+    pub sha256: Option<[u8; 32]>,
+    /// Pixel width (`1..=256`, `Some` for `CustomPng`).
+    pub width: Option<u16>,
+    /// Pixel height (`1..=256`, `Some` for `CustomPng`).
+    pub height: Option<u16>,
+    /// Canonical stripped PNG bytes (`1..=131_072`, `Some` for `CustomPng`).
+    pub bytes: Option<Vec<u8>>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+impl VaultIcon {
+    /// Construct a built-in [`VaultIcon`] entry for `slug` (must be in [`crate::icon::BUILTIN_ICONS`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] if `slug` is not a recognized built-in icon.
+    pub fn built_in(
+        tenant_id: Id,
+        vault_id: Id,
+        slug: &str,
+        created_at: Timestamp,
+    ) -> Result<Self, StoreError> {
+        if !crate::icon::is_builtin_icon(slug) {
+            return Err(StoreError::Invalid);
+        }
+        let parsed_slug = VaultSlug::parse(slug).map_err(|_| StoreError::Invalid)?;
+        Ok(Self {
+            id: slug.to_owned(),
+            tenant_id,
+            vault_id,
+            kind: VaultIconKind::BuiltIn,
+            slug: Some(parsed_slug),
+            sha256: None,
+            width: None,
+            height: None,
+            bytes: None,
+            created_at,
+        })
+    }
+
+    /// Construct a validated `CustomPng` [`VaultIcon`] entry from [`crate::icon::NormalizedIcon`].
+    #[must_use]
+    pub fn custom_png(
+        id: Id,
+        tenant_id: Id,
+        vault_id: Id,
+        slug: Option<VaultSlug>,
+        normalized: crate::icon::NormalizedIcon,
+        created_at: Timestamp,
+    ) -> Self {
+        Self {
+            id: id.hyphenated().to_string(),
+            tenant_id,
+            vault_id,
+            kind: VaultIconKind::CustomPng,
+            slug,
+            sha256: Some(normalized.sha256),
+            width: Some(normalized.width),
+            height: Some(normalized.height),
+            bytes: Some(normalized.png_bytes),
+            created_at,
+        }
+    }
+
+    /// Validate structural invariants before persistence.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] if fields violate kind, length, or ID rules.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        match self.kind {
+            VaultIconKind::BuiltIn => {
+                if !crate::icon::is_builtin_icon(&self.id)
+                    || self.slug.as_ref().map(VaultSlug::as_str) != Some(self.id.as_str())
+                    || self.sha256.is_some()
+                    || self.width.is_some()
+                    || self.height.is_some()
+                    || self.bytes.is_some()
+                {
+                    return Err(StoreError::Invalid);
+                }
+            }
+            VaultIconKind::CustomPng => {
+                let parsed_id = Uuid::parse_str(&self.id).map_err(|_| StoreError::Invalid)?;
+                if !validate_uuid_v7(parsed_id) || parsed_id.hyphenated().to_string() != self.id {
+                    return Err(StoreError::Invalid);
+                }
+                let Some(bytes) = &self.bytes else {
+                    return Err(StoreError::Invalid);
+                };
+                if self.sha256.is_none()
+                    || !self.width.is_some_and(|w| (1..=256).contains(&w))
+                    || !self.height.is_some_and(|h| (1..=256).contains(&h))
+                    || bytes.is_empty()
+                    || bytes.len() > crate::icon::MAX_ICON_BYTES
+                {
+                    return Err(StoreError::Invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate `VaultItem.icon_id` or `VaultFolder.icon_id`: either a curated built-in slug or a
+/// canonical lowercase `UUIDv7` string.
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if malformed.
+pub fn validate_icon_id(icon_id: &str) -> Result<(), StoreError> {
+    if crate::icon::is_builtin_icon(icon_id) {
+        return Ok(());
+    }
+    let parsed = Uuid::parse_str(icon_id).map_err(|_| StoreError::Invalid)?;
+    if !validate_uuid_v7(parsed) || parsed.hyphenated().to_string() != icon_id {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
+}
+
+/// Indexed item tag (`vault_secret_tags`).
+///
+/// Plain tags use `tag_value: None` (persisted as `has_value = 0, tag_value = ''`).
+/// Key-value tags use `tag_value: Some(val)` (`has_value = 1`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct VaultSecretTag {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Owning item ID.
+    pub item_id: Id,
+    /// Tag key (`1..=64` UTF-8 bytes, no NUL, control characters, or `=`).
+    pub tag_key: String,
+    /// Optional tag value (`0..=128` UTF-8 bytes, no NUL or control characters).
+    pub tag_value: Option<String>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+impl VaultSecretTag {
+    /// Validate tag key and optional value bounds and characters.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] if any bound or character check fails.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        validate_tag_key(&self.tag_key)?;
+        if let Some(val) = &self.tag_value {
+            validate_tag_value(val)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate a tag key (`1..=64` UTF-8 bytes, no NUL, control chars, or `=`).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] on violation.
+pub fn validate_tag_key(key: &str) -> Result<(), StoreError> {
+    if key.is_empty() || key.len() > 64 || key.contains('=') || has_control_or_nul(key) {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
+}
+
+/// Validate a tag value (`0..=128` UTF-8 bytes, no NUL or control chars).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] on violation.
+pub fn validate_tag_value(val: &str) -> Result<(), StoreError> {
+    if val.len() > 128 || has_control_or_nul(val) {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
+}
+
+/// Non-blob attachment metadata projection (`vault_attachments` without `ciphertext`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAttachmentMeta {
+    /// `UUIDv7` attachment identifier.
+    pub id: Id,
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Owning item ID.
+    pub item_id: Id,
+    /// Inner DEK `UUIDv7`.
+    pub dek_id: Id,
+    /// Inner DEK epoch (`>= 1`).
+    pub dek_epoch: u32,
+    /// Outer server DEK `UUIDv7` (only on server `client_e2ee_double`).
+    pub outer_dek_id: Option<Id>,
+    /// Outer server DEK epoch (only on server `client_e2ee_double`).
+    pub outer_dek_epoch: Option<u32>,
+    /// Self-contained `VG01` envelope encrypting `AttachmentMetaBody` (`0x15`).
+    pub meta_cipher: Vec<u8>,
+    /// Plaintext byte length (`0..=16_777_216`).
+    pub plaintext_size: u64,
+    /// Creator actor kind.
+    pub created_by_kind: ActorKind,
+    /// Creator actor ID.
+    pub created_by_id: Option<Id>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+/// Full encrypted attachment row (`vault_attachments`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAttachment {
+    /// Attachment metadata projection.
+    pub meta: VaultAttachmentMeta,
+    /// Self-contained `VG01` envelope encrypting raw attachment bytes (`73..=16_779_400`).
+    pub ciphertext: Vec<u8>,
+}
+
+/// Keyed blind passkey RP / credential index row (`vault_passkey_index`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultPasskeyIndex {
+    /// Linked `vault_secrets.id` (`item_kind = 'passkey'`).
+    pub item_id: Id,
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// DEK epoch under which `rp_id_hmac` and `cred_id_hmac` were derived.
+    pub dek_epoch: u32,
+    /// 32-byte keyed HMAC-SHA256 of canonical `rp_id`.
+    pub rp_id_hmac: [u8; 32],
+    /// 32-byte keyed HMAC-SHA256 of `credential_id`.
+    pub cred_id_hmac: [u8; 32],
+}
+
+/// Scoped agent authorization policy row (`vault_agent_policy`).
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultAgentPolicy {
+    /// `UUIDv7` policy identifier.
+    pub id: Id,
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Policy name (`1..=128` bytes).
+    pub name: String,
+    /// Optional policy description (`<= 512` bytes).
+    pub description: Option<String>,
+    /// Evaluation effect (`allow` or `deny`; `deny` always overrides `allow`).
+    pub effect: GrantEffect,
+    /// Optional folder scope.
+    pub folder_id: Option<Id>,
+    /// When `folder_id` is `Some`, whether descendant folders are also matched.
+    pub include_subfolders: bool,
+    /// Optional specific item scope.
+    pub item_id: Option<Id>,
+    /// Optional non-regex path glob pattern (`<= 1024` bytes).
+    pub path_pattern: Option<String>,
+    /// Optional tag key scope (`1..=64` bytes).
+    pub tag_key: Option<String>,
+    /// Optional tag value scope (`0..=128` bytes; requires `tag_key.is_some()`).
+    pub tag_value: Option<String>,
+    /// Allowed field names (`<= 64` entries; `"*"` excludes `"private_key"`).
+    pub allowed_fields: Vec<String>,
+    /// Permits `vg x` secret injection without revealing plaintext to caller.
+    pub can_use: bool,
+    /// Permits reading non-secret item/folder metadata.
+    pub can_read_meta: bool,
+    /// Permits revealing decrypted secret values.
+    pub can_reveal: bool,
+    /// Permits creating/updating items.
+    pub can_write: bool,
+    /// Allowed canonical absolute executable paths (`<= 64` entries; shells/wildcards banned).
+    pub allowed_commands: Vec<String>,
+    /// Policy priority hint.
+    pub priority: i32,
+    /// Administrative disable flag (disabled `Allow` never grants; disabled `Deny` fails closed when bound).
+    pub disabled: bool,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Revocation timestamp (revoked policies fail closed on bound tokens).
+    pub revoked_at: Option<Timestamp>,
+    /// Optimistic concurrency counter.
+    pub row_version: u64,
+}
+
+/// Persisted agent bearer token metadata (`vault_agent_token`).
+///
+/// `token_hash` is redacted in [`fmt::Debug`]; plaintext `vgc_*` tokens are never persisted.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VaultAgentToken {
+    /// `UUIDv7` token identifier.
+    pub id: Id,
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Human-readable token label (`1..=128` bytes).
+    pub label: String,
+    /// Public 16-character token lookup prefix (`"vgc_"` + 12 base64url chars).
+    pub token_prefix: String,
+    /// SHA-256 digest of the full `vgc_*` token.
+    pub token_hash: [u8; 32],
+    /// Bound `vault_agent_policy.id` list (`1..=32` policies).
+    pub policy_ids: Vec<Id>,
+    /// Optional expiry timestamp (`expires_at > created_at`).
+    pub expires_at: Option<Timestamp>,
+    /// Optional maximum invocation cap (`>= 1`).
+    pub max_uses: Option<u64>,
+    /// Atomic invocation counter (`0 <= used_count <= max_uses`).
+    pub used_count: u64,
+    /// Timestamp of last accepted use.
+    pub last_used_at: Option<Timestamp>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Revocation timestamp.
+    pub revoked_at: Option<Timestamp>,
+    /// Optimistic concurrency counter.
+    pub row_version: u64,
+}
+
+impl fmt::Debug for VaultAgentToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultAgentToken")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("vault_id", &self.vault_id)
+            .field("label", &self.label)
+            .field("token_prefix", &self.token_prefix)
+            .field("token_hash", &"[redacted]")
+            .field("policy_ids", &self.policy_ids)
+            .field("expires_at", &self.expires_at)
+            .field("max_uses", &self.max_uses)
+            .field("used_count", &self.used_count)
+            .field("last_used_at", &self.last_used_at)
+            .field("created_at", &self.created_at)
+            .field("revoked_at", &self.revoked_at)
+            .field("row_version", &self.row_version)
+            .finish()
+    }
+}
+
+/// Validate a `vgc_<12_base64url>` agent token prefix (16 ASCII bytes).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if length, prefix, or base64url characters are invalid.
+pub fn validate_token_prefix(prefix: &str) -> Result<(), StoreError> {
+    let bytes = prefix.as_bytes();
+    if bytes.len() != 16 || !bytes.starts_with(b"vgc_") {
+        return Err(StoreError::Invalid);
+    }
+    if !bytes[4..]
+        .iter()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
+}
+
+/// Parse `vault_agent_token.policy_ids` JSON array (`1..=32` unique `UUIDv7` IDs, `<= 2048` bytes).
+///
+/// # Errors
+/// Returns [`StoreError::CorruptAcl`] on malformed JSON or invalid/duplicate/empty policy IDs.
+pub fn parse_agent_policy_ids(json: &str) -> Result<Vec<Id>, StoreError> {
+    if json.len() < 38 || json.len() > 2048 {
+        return Err(StoreError::CorruptAcl);
+    }
+    let raw: Vec<String> = serde_json::from_str(json).map_err(|_| StoreError::CorruptAcl)?;
+    if raw.is_empty() || raw.len() > 32 {
+        return Err(StoreError::CorruptAcl);
+    }
+    let mut ids = Vec::with_capacity(raw.len());
+    let mut seen = BTreeSet::new();
+    for s in raw {
+        let id = Uuid::parse_str(&s).map_err(|_| StoreError::CorruptAcl)?;
+        if !validate_uuid_v7(id) || !seen.insert(id) {
+            return Err(StoreError::CorruptAcl);
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+/// Serialize `vault_agent_token.policy_ids` into canonical JSON (`1..=32` unique `UUIDv7` IDs).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if empty, oversized, duplicated, or non-`UUIDv7`.
+pub fn encode_agent_policy_ids(ids: &[Id]) -> Result<String, StoreError> {
+    if ids.is_empty() || ids.len() > 32 {
+        return Err(StoreError::Invalid);
+    }
+    let mut seen = BTreeSet::new();
+    let mut strs = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !validate_uuid_v7(*id) || !seen.insert(*id) {
+            return Err(StoreError::Invalid);
+        }
+        strs.push(id.hyphenated().to_string());
+    }
+    let json = serde_json::to_string(&strs).map_err(|_| StoreError::Invalid)?;
+    if json.len() > 2048 {
+        return Err(StoreError::Invalid);
+    }
+    Ok(json)
+}
+
+/// Non-secret hardware/keyring discovery metadata (`vault_local_factor_hint`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultLocalFactorHint {
+    /// Owning `vault_local_unlock_slot.id`.
+    pub slot_id: Id,
+    /// Factor index within the slot (`0..=7`).
+    pub factor_idx: u8,
+    /// Factor kind (`Fido2HmacSecret`, `YubiKeyChallenge`, or `OsKeyring`).
+    pub factor_kind: LocalFactorKind,
+    /// Validated JSON object (`2..=1024` bytes, zero secret material or control chars).
+    pub hint_json: String,
+}
+
+impl VaultLocalFactorHint {
+    /// Validate `factor_idx`, `factor_kind`, and `hint_json`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] on out-of-range index, disallowed kind, or unsafe JSON.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.factor_idx > 7 {
+            return Err(StoreError::Invalid);
+        }
+        if !matches!(
+            self.factor_kind,
+            LocalFactorKind::Fido2HmacSecret
+                | LocalFactorKind::YubiKeyChallenge
+                | LocalFactorKind::OsKeyring
+        ) {
+            return Err(StoreError::Invalid);
+        }
+        validate_local_factor_hint_json(self.factor_kind, &self.hint_json)
+    }
+}
+
+/// Parse and validate `vault_local_factor_hint.hint_json` against CLI/hardware safety rules.
+///
+/// Rejects control chars (`\r`, `\n`, `\0`), non-object JSON, oversized values (`> 1024` bytes),
+/// and leading `'-'` in `rp_id` / `credential_id` / `service` / `account` (flag-injection guard).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if validation fails.
+pub fn validate_local_factor_hint_json(
+    kind: LocalFactorKind,
+    hint_json: &str,
+) -> Result<(), StoreError> {
+    if hint_json.len() < 2 || hint_json.len() > 1024 || has_control_or_nul(hint_json) {
+        return Err(StoreError::Invalid);
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(hint_json).map_err(|_| StoreError::Invalid)?;
+    let obj = val.as_object().ok_or(StoreError::Invalid)?;
+
+    for (k, v) in obj {
+        if k.is_empty() || k.len() > 64 || has_control_or_nul(k) {
+            return Err(StoreError::Invalid);
+        }
+        match v {
+            serde_json::Value::String(s) => {
+                if s.len() > 512 || has_control_or_nul(s) || s.starts_with('-') {
+                    return Err(StoreError::Invalid);
+                }
+            }
+            serde_json::Value::Number(n) => {
+                if n.as_u64().is_none() {
+                    return Err(StoreError::Invalid);
+                }
+            }
+            serde_json::Value::Null => {}
+            _ => return Err(StoreError::Invalid),
+        }
+    }
+
+    match kind {
+        LocalFactorKind::Fido2HmacSecret => {
+            let rp_id = obj
+                .get("rp_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(StoreError::Invalid)?;
+            validate_rp_id(rp_id)?;
+            let cred = obj
+                .get("credential_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(StoreError::Invalid)?;
+            if cred.is_empty() || cred.len() > 512 || !cred.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(StoreError::Invalid);
+            }
+        }
+        LocalFactorKind::YubiKeyChallenge => {
+            if let Some(serial) = obj.get("serial")
+                && serial
+                    .as_u64()
+                    .is_none_or(|n| n == 0 || n > u64::from(u32::MAX))
+            {
+                return Err(StoreError::Invalid);
+            }
+        }
+        LocalFactorKind::OsKeyring => {
+            let service = obj
+                .get("service")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(StoreError::Invalid)?;
+            let account = obj
+                .get("account")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(StoreError::Invalid)?;
+            if service.is_empty()
+                || service.len() > 128
+                || account.is_empty()
+                || account.len() > 128
+            {
+                return Err(StoreError::Invalid);
+            }
+        }
+        _ => return Err(StoreError::Invalid),
+    }
+
+    Ok(())
+}
+
+/// Validate a canonical WebAuthn Relying Party ID (`rp_id`) domain string (`1..=253` ASCII bytes,
+/// lowercase DNS hostname labels `1..=63`, no leading/trailing `.` or `-`, no `..`, no whitespace).
+///
+/// # Errors
+/// Returns [`StoreError::Invalid`] if `rp_id` is not a canonical domain.
+pub fn validate_rp_id(rp_id: &str) -> Result<(), StoreError> {
+    let bytes = rp_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 || bytes[0] == b'.' || bytes[bytes.len() - 1] == b'.' {
+        return Err(StoreError::Invalid);
+    }
+    if rp_id.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Err(StoreError::Invalid);
+    }
+    for label in rp_id.split('.') {
+        let lb = label.as_bytes();
+        if lb.is_empty()
+            || lb.len() > 63
+            || lb[0] == b'-'
+            || lb[lb.len() - 1] == b'-'
+            || !lb
+                .iter()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(StoreError::Invalid);
+        }
+    }
+    if rp_id
+        .rsplit('.')
+        .next()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(StoreError::Invalid);
+    }
+    Ok(())
 }
