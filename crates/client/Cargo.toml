@@ -9,19 +9,41 @@ authors.workspace = true
 description = "Unified client SDK for remote vaelsguard-server HTTP API, local single-user SQLite vaults, and bidirectional sync."
 
 [dependencies]
+age = { version = "0.12.1", default-features = false, features = ["armor", "ssh"] }
+arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
+async-trait = "0.1.92"
 base64.workspace = true
+blake3 = { version = "1.8.7", features = ["zeroize"] }
+directories = "6.0.0"
 getrandom = "0.3"
+hkdf = "0.13.0"
+hmac = { version = "0.13.0", features = ["zeroize"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 serde.workspace = true
 serde_json.workspace = true
+sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 sha2 = "0.11"
+subtle = "2.6.1"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
+tokio = { version = "1.54.1", features = ["fs", "io-util", "process", "sync", "time"] }
 url.workspace = true
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vaelsguard-core = { path = "../core" }
 vaelsguard-seal = { path = "../seal" }
 vaelsguard-store-sqlite = { path = "../store-sqlite" }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Credentials"] }
 
 [dev-dependencies]
 axum = "0.8.9"

@@ -858,6 +858,97 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
+    /// Atomically verify an agent token hash and evaluate bound policies across all `reqs`
+    /// in a single transaction, incrementing `used_count` ONCE for the entire invocation.
+    async fn verify_and_consume_agent_token_batch(
+        &self,
+        reqs: &[AgentTokenConsumeRequest],
+    ) -> Result<AgentTokenConsumeResult, StoreError> {
+        let _ = reqs;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Set or clear a [`VaultItem`]'s `icon_id` while updating `metadata_cipher` for `row_version + 1`.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_item_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        icon_id: Option<&str>,
+        new_metadata_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (
+            tenant_id,
+            vault_id,
+            item_id,
+            icon_id,
+            new_metadata_cipher,
+            expected_row_version,
+            now,
+            audit,
+        );
+        Err(StoreError::Unsupported)
+    }
+
+    /// Set or clear a [`VaultFolder`]'s `icon_id` while updating `label_cipher` for `row_version + 1`.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_folder_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        folder_id: Id,
+        icon_id: Option<&str>,
+        new_label_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (
+            tenant_id,
+            vault_id,
+            folder_id,
+            icon_id,
+            new_label_cipher,
+            expected_row_version,
+            now,
+            audit,
+        );
+        Err(StoreError::Unsupported)
+    }
+
+    /// Update a [`VaultItem`]'s `disabled` flag and `expires_at` timestamp while re-sealing
+    /// `metadata_cipher` for `row_version + 1`.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_item_status(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        disabled: bool,
+        expires_at: Option<Timestamp>,
+        new_metadata_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (
+            tenant_id,
+            vault_id,
+            item_id,
+            disabled,
+            expires_at,
+            new_metadata_cipher,
+            expected_row_version,
+            now,
+            audit,
+        );
+        Err(StoreError::Unsupported)
+    }
+
     /// Insert or update a non-secret local factor discovery hint (`vault_local_factor_hint`).
     async fn upsert_local_factor_hint(
         &self,

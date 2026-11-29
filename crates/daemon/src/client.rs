@@ -1,0 +1,263 @@
+//! Hardened async IPC client for connecting to `daemon.sock` (human/GUI/CLI) and `agent.sock` (`vgc_*`).
+
+use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::net::UnixStream;
+use vaelsguard_core::KeyBytes;
+use zeroize::Zeroizing;
+
+use crate::error::DaemonError;
+use crate::protocol::{
+    DaemonRequest, DaemonResponse, ErrorBody, FLAG_DAEMON_TOKEN, Opcode, OwnedFrame, encode_frame,
+    read_frame, write_frame,
+};
+use crate::server::{
+    agent_socket_path, current_unix_uid, daemon_token_path, default_runtime_dir, human_socket_path,
+};
+
+const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(320);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientRole {
+    Human,
+    Agent,
+}
+
+/// Async IPC client for `vaelsguard-daemon` (`daemon.sock` or `agent.sock`).
+///
+/// Verifies `peer_cred().uid() == current_unix_uid()` on Unix before sending any credential,
+/// `daemon.token`, or `vgc_*` token over the wire.
+pub struct DaemonClient {
+    stream: UnixStream,
+    role: ClientRole,
+    daemon_token: Option<KeyBytes>,
+    next_req_id: AtomicU64,
+}
+
+impl fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("role", &self.role)
+            .field(
+                "daemon_token",
+                &self.daemon_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl DaemonClient {
+    /// Connect to `daemon.sock` using the default runtime directory resolution.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] if the runtime dir cannot be resolved, `daemon.token` cannot be
+    /// read, socket connection fails, or the server peer UID does not match the current user.
+    pub async fn connect_human_default() -> Result<Self, DaemonError> {
+        let dir = default_runtime_dir()?;
+        Self::connect_human(&dir).await
+    }
+
+    /// Connect to `daemon.sock` inside `runtime_dir` and load `daemon.token`.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on missing/invalid `daemon.token`, connection error, or peer UID mismatch.
+    pub async fn connect_human(runtime_dir: &Path) -> Result<Self, DaemonError> {
+        let token = read_daemon_token_file(&daemon_token_path(runtime_dir))?;
+        Self::connect_human_with_token(&human_socket_path(runtime_dir), Some(token)).await
+    }
+
+    /// Connect to a `daemon.sock` path with an explicit optional `daemon.token` (useful for tests).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on connection failure or peer UID mismatch.
+    pub async fn connect_human_with_token(
+        socket_path: &Path,
+        daemon_token: Option<KeyBytes>,
+    ) -> Result<Self, DaemonError> {
+        let stream = connect_and_verify_peer(socket_path).await?;
+        Ok(Self {
+            stream,
+            role: ClientRole::Human,
+            daemon_token,
+            next_req_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Connect to `agent.sock` using the default runtime directory resolution.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on connection failure or peer UID mismatch.
+    pub async fn connect_agent_default() -> Result<Self, DaemonError> {
+        let dir = default_runtime_dir()?;
+        Self::connect_agent(&dir).await
+    }
+
+    /// Connect to `agent.sock` inside `runtime_dir` (no `daemon.token` attached).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on connection failure or peer UID mismatch.
+    pub async fn connect_agent(runtime_dir: &Path) -> Result<Self, DaemonError> {
+        let stream = connect_and_verify_peer(&agent_socket_path(runtime_dir)).await?;
+        Ok(Self {
+            stream,
+            role: ClientRole::Agent,
+            daemon_token: None,
+            next_req_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Send a typed [`DaemonRequest`] and decode its [`DaemonResponse`].
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on framing/IO error or server-side error response.
+    pub async fn request(&mut self, req: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let body = req.encode_body()?;
+        let (flags, tok_ref) = match self.role {
+            ClientRole::Human => {
+                if let Some(ref tok) = self.daemon_token {
+                    (FLAG_DAEMON_TOKEN, Some(tok))
+                } else {
+                    (0, None)
+                }
+            }
+            ClientRole::Agent => (0, None),
+        };
+        let frame = encode_frame(req.opcode() as u16, flags, req_id, tok_ref, &body)?;
+        let resp_frame = self.exchange_frame(&frame).await?;
+        if resp_frame.req_id() != req_id {
+            return Err(DaemonError::Protocol("response req_id mismatch"));
+        }
+        decode_response_frame(&resp_frame)
+    }
+
+    /// Send a raw opcode/flags/body frame (primarily for negative protocol/authorization tests)
+    /// and return the raw [`OwnedFrame`] response.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on encoding or stream I/O failure.
+    pub async fn send_raw_frame(
+        &mut self,
+        opcode: u16,
+        flags: u16,
+        daemon_token: Option<&KeyBytes>,
+        body: &[u8],
+    ) -> Result<OwnedFrame, DaemonError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_frame(opcode, flags, req_id, daemon_token, body)?;
+        self.exchange_frame(&frame).await
+    }
+
+    /// Decode a raw [`OwnedFrame`] returned by [`Self::send_raw_frame`] into [`DaemonResponse`].
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] if the frame was `ResponseErr` or malformed.
+    pub fn decode_raw_response(frame: &OwnedFrame) -> Result<DaemonResponse, DaemonError> {
+        decode_response_frame(frame)
+    }
+
+    async fn exchange_frame(&mut self, encoded: &[u8]) -> Result<OwnedFrame, DaemonError> {
+        tokio::time::timeout(CLIENT_IO_TIMEOUT, write_frame(&mut self.stream, encoded))
+            .await
+            .map_err(|_| DaemonError::Timeout("daemon IPC write timed out"))??;
+        tokio::time::timeout(CLIENT_IO_TIMEOUT, read_frame(&mut self.stream))
+            .await
+            .map_err(|_| DaemonError::Timeout("daemon IPC read timed out"))?
+    }
+}
+
+fn decode_response_frame(frame: &OwnedFrame) -> Result<DaemonResponse, DaemonError> {
+    let op =
+        Opcode::from_u16(frame.opcode()).ok_or(DaemonError::Protocol("unknown response opcode"))?;
+    match op {
+        Opcode::ResponseOk => DaemonResponse::decode_body(frame.body()),
+        Opcode::ResponseErr => {
+            let err: ErrorBody = serde_json::from_slice(frame.body())
+                .map_err(|_| DaemonError::Protocol("invalid ResponseErr body"))?;
+            Err(map_error_code(err.code, &err.message))
+        }
+        _ => Err(DaemonError::Protocol(
+            "unexpected non-response frame opcode",
+        )),
+    }
+}
+
+fn map_error_code(code: u16, _msg: &str) -> DaemonError {
+    let static_msg: &'static str = match code {
+        400 => "invalid request",
+        401 => "unauthorized",
+        403 => "forbidden",
+        404 => "not found",
+        408 => "timed out",
+        409 => "conflict or already running",
+        423 => "locked",
+        502 => "bad ipc frame",
+        503 => "unavailable",
+        _ => "daemon request failed",
+    };
+    match code {
+        400 => DaemonError::InvalidInput(static_msg),
+        401 => DaemonError::Unauthorized(static_msg),
+        403 => DaemonError::Forbidden(static_msg),
+        404 => DaemonError::NotFound(static_msg),
+        408 => DaemonError::Timeout(static_msg),
+        409 => DaemonError::AlreadyRunning,
+        423 => DaemonError::Locked(static_msg),
+        502 => DaemonError::Protocol(static_msg),
+        503 => DaemonError::Unavailable(static_msg),
+        _ => DaemonError::Io(static_msg),
+    }
+}
+
+async fn connect_and_verify_peer(socket_path: &Path) -> Result<UnixStream, DaemonError> {
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|_| DaemonError::Unavailable("failed connecting to daemon unix socket"))?;
+    #[cfg(unix)]
+    {
+        let cred = stream
+            .peer_cred()
+            .map_err(|_| DaemonError::Unauthorized("failed reading daemon socket peer_cred"))?;
+        if cred.uid() != current_unix_uid() {
+            return Err(DaemonError::Unauthorized("daemon socket peer UID mismatch"));
+        }
+    }
+    Ok(stream)
+}
+
+fn read_daemon_token_file(path: &Path) -> Result<KeyBytes, DaemonError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|_| DaemonError::Unauthorized("failed opening daemon.token"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| DaemonError::Unauthorized("failed reading daemon.token metadata"))?;
+    if !meta.is_file() || meta.len() != 32 {
+        return Err(DaemonError::Unauthorized("invalid daemon.token length"));
+    }
+    let mut buf = Zeroizing::new([0u8; 32]);
+    let mut exact = Zeroizing::new(Vec::with_capacity(33));
+    std::io::Read::by_ref(&mut { file })
+        .take(33)
+        .read_to_end(&mut exact)
+        .map_err(|_| DaemonError::Unauthorized("failed reading daemon.token"))?;
+    if exact.len() != 32 {
+        return Err(DaemonError::Unauthorized(
+            "unexpected daemon.token byte count",
+        ));
+    }
+    buf.copy_from_slice(&exact);
+    Ok(KeyBytes::new(*buf))
+}

@@ -1,7 +1,9 @@
-//! Shared `vg://<slug>/<kind>/<path>[#<field>]` field extraction from [`ItemPayloadDto`].
+//! Shared `vg://<slug>/<kind>/<path>[#<field>]` field extraction from [`ItemPayloadDto`] and [`Payload`].
 
 use vaelsguard_core::api::{ItemPayloadDto, KeyFormatDto, SecretPayloadDto, SshPrivateKeyDto};
-use vaelsguard_core::{KeyVisibility, SecretBytes};
+use vaelsguard_core::{
+    KeyBodyFormat, KeyVisibility, Payload, SecretBody, SecretBytes, SshPrivateKey,
+};
 
 use crate::error::ClientError;
 
@@ -96,5 +98,151 @@ pub(crate) fn extract_vg_field(
                 },
             }
         }
+    }
+}
+
+/// Extract the requested field (or default secret value) from a decoded domain [`Payload`],
+/// supporting all 6 item kinds (`Secret`, `Login`, `Certificate`, `Key`, `Note`, `Passkey`) and
+/// `CODEC_VERSION = 2` [`Payload::Extended`] wrappers.
+///
+/// # Errors
+/// Returns [`ClientError`] if the field does not exist or cannot be extracted from the payload kind.
+pub fn extract_vg_field_from_payload(
+    payload: Payload,
+    field: Option<&str>,
+) -> Result<SecretBytes, ClientError> {
+    match payload {
+        Payload::Extended {
+            inner,
+            custom_fields,
+            hotp,
+        } => {
+            if let Some(target) = field {
+                if target == "hotp_secret"
+                    && matches!(*inner, Payload::Login(_))
+                    && let Some(h) = hotp
+                {
+                    return Ok(h.secret);
+                }
+                if let Some(cf) = custom_fields.into_iter().find(|c| c.name == target) {
+                    return Ok(cf.value);
+                }
+            }
+            extract_vg_field_from_payload(*inner, field)
+        }
+        Payload::Passkey(pk) => extract_passkey_field(pk, field),
+        Payload::Secret(s) => extract_secret_field(s, field),
+        Payload::Login(l) => match field {
+            None | Some("password") => Ok(l.password),
+            Some("username") => Ok(l.username),
+            Some("notes") => Ok(l.notes),
+            Some("totp_secret") => l.totp.map(|t| t.secret).ok_or(ClientError::NotFound),
+            Some(other) => l
+                .custom_fields
+                .into_iter()
+                .find(|c| c.name == other)
+                .map(|c| c.value)
+                .ok_or(ClientError::NotFound),
+        },
+        Payload::Note(n) => match field {
+            None | Some("body") => Ok(n.body),
+            Some(other) => n
+                .custom_fields
+                .into_iter()
+                .find(|c| c.name == other)
+                .map(|c| c.value)
+                .ok_or(ClientError::NotFound),
+        },
+        Payload::Certificate(c) => {
+            if field.is_some() {
+                return Err(ClientError::InvalidInput(
+                    "certificate URI must not specify #field",
+                ));
+            }
+            Ok(SecretBytes::from_slice(&c.leaf))
+        }
+        Payload::Key(k) => extract_key_field(k, field),
+        _ => Err(ClientError::Decode),
+    }
+}
+
+fn extract_passkey_field(
+    pk: vaelsguard_core::PasskeyBody,
+    field: Option<&str>,
+) -> Result<SecretBytes, ClientError> {
+    match field {
+        None | Some("credential_id") => Ok(pk.credential_id),
+        Some("rp_id") => Ok(SecretBytes::from_slice(pk.rp_id.as_bytes())),
+        Some("rp_name") => Ok(SecretBytes::from_slice(pk.rp_name.as_bytes())),
+        Some("user_name") => Ok(SecretBytes::from_slice(pk.user_name.as_bytes())),
+        Some("user_handle") => Ok(pk.user_handle),
+        Some("sign_count") => Ok(SecretBytes::from_slice(
+            pk.sign_count.to_string().as_bytes(),
+        )),
+        Some("private_key") => Ok(SecretBytes::from_slice(pk.private_key.expose())),
+        Some(other) => pk
+            .custom_fields
+            .into_iter()
+            .find(|c| c.name == other)
+            .map(|c| c.value)
+            .ok_or(ClientError::NotFound),
+    }
+}
+
+fn extract_secret_field(s: SecretBody, field: Option<&str>) -> Result<SecretBytes, ClientError> {
+    match s {
+        SecretBody::Opaque(val) => {
+            if field.is_some() {
+                return Err(ClientError::InvalidInput(
+                    "opaque secret does not support #field",
+                ));
+            }
+            Ok(val)
+        }
+        SecretBody::KvFields(fields) => {
+            let Some(target) = field else {
+                if fields.len() == 1
+                    && let Some(single) = fields.into_iter().next()
+                {
+                    return Ok(single.value);
+                }
+                return Err(ClientError::InvalidInput(
+                    "kv secret with multiple fields requires #field",
+                ));
+            };
+            fields
+                .into_iter()
+                .find(|f| f.name == target)
+                .map(|f| f.value)
+                .ok_or(ClientError::NotFound)
+        }
+    }
+}
+
+fn extract_key_field(
+    k: vaelsguard_core::KeyBody,
+    field: Option<&str>,
+) -> Result<SecretBytes, ClientError> {
+    if field.is_some() {
+        return Err(ClientError::InvalidInput("key URI must not specify #field"));
+    }
+    match k.format {
+        KeyBodyFormat::GenericRaw(bytes) => Ok(bytes),
+        KeyBodyFormat::SshParsed {
+            pub_blob, private, ..
+        } => match (k.visibility, private) {
+            (KeyVisibility::Private, Some(SshPrivateKey::Ed25519 { seed })) => {
+                Ok(SecretBytes::from_slice(seed.expose()))
+            }
+            (KeyVisibility::Private, Some(SshPrivateKey::EcdsaNistP256 { scalar })) => {
+                Ok(SecretBytes::from_slice(scalar.expose()))
+            }
+            (KeyVisibility::Private, Some(SshPrivateKey::Rsa { .. })) => {
+                Err(ClientError::InvalidInput(
+                    "structured RSA key cannot be extracted as a raw scalar; reveal full item",
+                ))
+            }
+            _ => Ok(SecretBytes::from_slice(&pub_blob)),
+        },
     }
 }

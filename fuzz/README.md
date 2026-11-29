@@ -15,6 +15,9 @@
 11. `icon_image_validator` — `validate_and_normalize_icon` (PNG `zTXt` bomb / JPEG dimension bounds, RGBA8 canonical PNG re-encode stability).
 12. `agent_policy_matcher` — `parse_agent_allowed_fields`, `parse_agent_allowed_commands`, `parse_agent_policy_ids`, `validate_local_factor_hint_json`, and `evaluate_agent_policies` invariants.
 13. `hibp_range_parser` — bounded HIBP k-anonymity range response parser (`parse_hibp_range_response`).
+14. `age_archive_import` — `VGA1` binary archive decoder/round-tripper and bounded `age` decryptor (`decode_vga1_archive`, `decrypt_age_bytes`) with `[redacted]` `Debug` checks.
+15. `daemon_ipc_frame` — `VGDA1` IPC wire frame decoder and request body parser (`decode_frame`, `decode_request`) with `[redacted]` `Debug` checks.
+16. `config_and_hints_parser` — strict XDG `config.json` parser (`parse_config_json`) and local unlock slot factor hint JSON validator (`validate_local_factor_hint_json`).
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same
