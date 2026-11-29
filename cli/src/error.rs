@@ -4,6 +4,7 @@ use std::fmt;
 
 use vaelsguard_client::ClientError;
 use vaelsguard_core::{CodecError, StoreError, UriError};
+use vaelsguard_daemon::DaemonError;
 use vaelsguard_seal::SealError;
 use vaelsguard_store_sqlite::OpenError;
 
@@ -18,6 +19,8 @@ pub enum CliError {
     Io(String),
     /// Client SDK error.
     Client(ClientError),
+    /// Local daemon IPC error.
+    Daemon(DaemonError),
     /// Direct SQLite store error.
     Store(StoreError),
     /// SQLite open/migration error.
@@ -41,6 +44,7 @@ impl fmt::Display for CliError {
             Self::EnvVar(msg) => write!(f, "environment error: {msg}"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::Client(err) => write!(f, "{err}"),
+            Self::Daemon(err) => write!(f, "{err}"),
             Self::Store(err) => write!(f, "{err}"),
             Self::Open(err) => write!(f, "{err}"),
             Self::Seal(err) => write!(f, "{err}"),
@@ -57,6 +61,12 @@ impl std::error::Error for CliError {}
 impl From<ClientError> for CliError {
     fn from(err: ClientError) -> Self {
         Self::Client(err)
+    }
+}
+
+impl From<DaemonError> for CliError {
+    fn from(err: DaemonError) -> Self {
+        Self::Daemon(err)
     }
 }
 

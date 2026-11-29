@@ -5331,13 +5331,17 @@ dependencies = [
 name = "vaelsguard"
 version = "0.0.0-alpha.0"
 dependencies = [
+ "age",
  "axum",
  "base64 0.22.1",
  "clap",
  "ed25519-dalek",
+ "getrandom 0.3.4",
  "hex",
  "libc",
+ "p256 0.14.0",
  "pem-rfc7468",
+ "reqwest",
  "rpassword",
  "serde",
  "serde_json",
@@ -5345,6 +5349,7 @@ dependencies = [
  "tokio",
  "vaelsguard-client",
  "vaelsguard-core",
+ "vaelsguard-daemon",
  "vaelsguard-seal",
  "vaelsguard-server",
  "vaelsguard-store-sqlite",

@@ -161,3 +161,84 @@ pub fn read_bounded_regular_file(
     }
     Ok(buf)
 }
+
+/// Atomically write `bytes` to `path` with `0600` permissions (refusing symlink ancestors/targets).
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] or [`CliError::Io`] on symlink, missing parent, or write failure.
+pub fn write_regular_file_0600(path: &Path, bytes: &[u8], label: &str) -> Result<(), CliError> {
+    use std::io::Write as _;
+
+    check_no_symlinks_on_ancestors(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} parent directory does not exist: {}",
+            parent.display()
+        )));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(CliError::InvalidArgs(format!(
+            "{label} destination must not be a symlink or directory: {}",
+            path.display()
+        )));
+    }
+
+    let mut rand_bytes = [0u8; 8];
+    getrandom::fill(&mut rand_bytes).map_err(|_| CliError::Io("rng failure".to_owned()))?;
+    let mut suffix = String::with_capacity(16);
+    for b in rand_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| CliError::InvalidArgs(format!("invalid {label} file name")))?;
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{suffix}"));
+
+    let write_res = (|| -> Result<(), CliError> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts
+            .open(&tmp_path)
+            .map_err(|err| CliError::Io(format!("failed creating temp {label}: {}", err.kind())))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    CliError::Io(format!("failed setting 0600 on {label}: {}", err.kind()))
+                })?;
+        }
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|err| CliError::Io(format!("failed writing {label}: {}", err.kind())))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CliError::Io(format!(
+            "failed renaming {label}: {}",
+            err.kind()
+        )));
+    }
+    Ok(())
+}

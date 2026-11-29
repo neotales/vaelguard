@@ -1,14 +1,20 @@
-//! `vaelsguard vault ...` command handlers (works with `--local-db` and `--server`).
+//! `vaelsguard vault ...` (`v ...`) command handlers (works with local DB, daemon, and `--server`).
 
 use clap::ArgMatches;
 use serde::Serialize;
 use vaelsguard::error::CliError;
+use vaelsguard_client::save_config;
 use vaelsguard_core::api::{CreateVaultRequestDto, VaultDto};
 use vaelsguard_core::{
-    Id, Timestamp, Vault, VaultKind, VaultStore as _, floor_micros, format_rfc3339_micros,
+    Id, Timestamp, Vault, VaultKind, VaultSlug, VaultStore as _, floor_micros,
+    format_rfc3339_micros,
 };
+use vaelsguard_daemon::{DaemonRequest, DaemonResponse};
 
-use crate::commands::{TargetClient, open_target, resolve_remote_vault};
+use crate::commands::{
+    TargetClient, TargetMode, load_config_strict, open_target, resolve_local_db_context,
+    resolve_remote_vault, resolve_target_mode, try_connect_unlocked_daemon,
+};
 use crate::factors::UnlockPasswordOverride;
 use crate::output::emit;
 
@@ -18,8 +24,33 @@ struct DeleteVaultOut {
     deleted: bool,
 }
 
+#[derive(Serialize)]
+struct UseVaultOut {
+    active_vault: String,
+}
+
 /// Handle `vaelsguard vault <subcommand>`.
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
+    if let Some(("use", args)) = sub.subcommand() {
+        return handle_use_vault(args, json);
+    }
+
+    if let Some(("list", _)) = sub.subcommand()
+        && resolve_target_mode(root)? == TargetMode::Local
+        && let Ok((db_path, _, _)) = resolve_local_db_context(root)
+        && let Some((mut d_client, canon)) = try_connect_unlocked_daemon(root, &db_path).await
+    {
+        let DaemonResponse::Vaults(vaults) = d_client
+            .request(&DaemonRequest::ListVaults { db_path: canon })
+            .await?
+        else {
+            return Err(CliError::Io(
+                "unexpected daemon ListVaults response".to_owned(),
+            ));
+        };
+        return emit_vault_list(json, &vaults);
+    }
+
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
         Some(("list", _)) => handle_list(&target, json).await,
@@ -27,6 +58,28 @@ pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(
         Some(("delete", args)) => handle_delete(&target, args, json).await,
         _ => Err(CliError::InvalidArgs("unknown vault subcommand".to_owned())),
     }
+}
+
+fn handle_use_vault(args: &ArgMatches, json: bool) -> Result<(), CliError> {
+    let slug = args
+        .get_one::<String>("slug")
+        .ok_or_else(|| CliError::InvalidArgs("vault slug is required".to_owned()))?;
+    VaultSlug::parse(slug)?;
+    let (cfg_path, mut cfg) = load_config_strict()?;
+    cfg.active_vault = Some(slug.clone());
+    if let Some(ref active_db) = cfg.active_db
+        && let Some(profile) = cfg.databases.get_mut(active_db)
+    {
+        profile.default_vault = Some(slug.clone());
+    }
+    save_config(&cfg_path, &cfg)?;
+    emit(
+        json,
+        &UseVaultOut {
+            active_vault: slug.clone(),
+        },
+        |v| println!("Active vault: {}", v.active_vault),
+    )
 }
 
 async fn handle_list(target: &TargetClient, json: bool) -> Result<(), CliError> {
@@ -39,8 +92,12 @@ async fn handle_list(target: &TargetClient, json: bool) -> Result<(), CliError> 
             .collect::<Result<Vec<_>, _>>()?,
         TargetClient::Remote(remote) => remote.list_vaults().await?,
     };
+    emit_vault_list(json, &vaults)
+}
+
+fn emit_vault_list(json: bool, vaults: &[VaultDto]) -> Result<(), CliError> {
     emit(json, &vaults, |list| {
-        for v in list {
+        for v in *list {
             println!(
                 "{}\t{}\t{}\t{:?}\tv{}",
                 v.id, v.slug, v.name, v.vault_kind, v.row_version
@@ -59,7 +116,7 @@ async fn handle_create(
         .ok_or_else(|| CliError::InvalidArgs("slug is required".to_owned()))?;
     let name = args
         .get_one::<String>("name")
-        .ok_or_else(|| CliError::InvalidArgs("--name is required".to_owned()))?;
+        .map_or(slug.as_str(), String::as_str);
     let description = args.get_one::<String>("description").map(String::as_str);
     let kind = args
         .get_one::<String>("kind")
@@ -77,7 +134,7 @@ async fn handle_create(
                 .create_vault(&CreateVaultRequestDto {
                     id: None,
                     slug: slug.clone(),
-                    name: name.clone(),
+                    name: name.to_owned(),
                     description: description.map(str::to_owned),
                     vault_kind: kind,
                     owner_kind: None,
