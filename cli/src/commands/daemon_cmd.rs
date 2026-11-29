@@ -330,12 +330,46 @@ async fn collect_provider_wire_factors(
         Vec::new()
     };
 
+    let require_fido2 = use_fido2
+        || cli_factors
+            .iter()
+            .any(|cf| matches!(cf, OwnedFactor::Fido2Prf(_)));
+    let require_keyfile = cli_factors
+        .iter()
+        .any(|cf| matches!(cf, OwnedFactor::KeyFilePath(_)));
+    let require_recovery = cli_factors
+        .iter()
+        .any(|cf| matches!(cf, OwnedFactor::Recovery(_)));
+    let require_keyring_factor = cli_factors
+        .iter()
+        .any(|cf| matches!(cf, OwnedFactor::OsKeyring(_)));
+
     let kr = SystemKeyringProvider::new();
     for slot in &slots {
         if let Some(target_id) = slot_id_opt
             && slot.slot_id != target_id
         {
             continue;
+        }
+        if slot_id_opt.is_none() {
+            if let Some(want_yk) = yk_slot_opt
+                && !slot.factors.iter().any(|f| {
+                    f.kind == LocalFactorKind::YubiKeyChallenge && f.yubikey_slot == Some(want_yk)
+                })
+            {
+                continue;
+            }
+            if (require_fido2
+                && !slot
+                    .factor_kinds
+                    .contains(&LocalFactorKind::Fido2HmacSecret))
+                || (require_keyfile && !slot.factor_kinds.contains(&LocalFactorKind::KeyFile))
+                || (require_recovery && !slot.factor_kinds.contains(&LocalFactorKind::Recovery))
+                || (require_keyring_factor
+                    && !slot.factor_kinds.contains(&LocalFactorKind::OsKeyring))
+            {
+                continue;
+            }
         }
         let mut db_id = [0u8; 16];
         let Ok(decoded_db) = hex::decode(&slot.db_id_hex) else {

@@ -1,8 +1,9 @@
 //! Local single-user 1-file SQLite vault client with composite multi-factor unlock,
 //! `VACUUM INTO` backups, and Litestream YAML generation.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -19,11 +20,11 @@ use vaelsguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AgentTokenConsumeResult,
     AttachmentMetaBody, AuditOutcome, CreateItemRequest, CustomField, EncryptionMode,
     FolderLabelBody, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes,
-    KeyStatus, MAX_ATTACHMENT_BYTES, PasskeyBody, Payload, PayloadCodec, PrincipalKind,
-    PutItemVersionRequest, SecretBytes, SecretText, SlotLayer, StoreError, StoreKind, Timestamp,
-    Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAudit, VaultAuditInput,
-    VaultCertMeta, VaultFolder, VaultIcon, VaultItem, VaultItemKind, VaultItemLink,
-    VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultKind,
+    KeyStatus, KeyVisibility, MAX_ATTACHMENT_BYTES, PasskeyBody, Payload, PayloadCodec,
+    PrincipalKind, PutItemVersionRequest, SecretBytes, SecretText, SlotLayer, StoreError,
+    StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAudit,
+    VaultAuditInput, VaultCertMeta, VaultFolder, VaultIcon, VaultItem, VaultItemKind,
+    VaultItemLink, VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultKind,
     VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecretTag, VaultSlug,
     VaultStore, VgUri, WrappedDekBody, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
     validate_and_normalize_icon, validate_icon_id, validate_rp_id,
@@ -31,7 +32,8 @@ use vaelsguard_core::{
 use vaelsguard_seal::{
     BreachResult, CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial,
     LocalFactorInput, LocalPasswordParams, OpenLimits, SealConfig, TotpCode, VgEnvelope,
-    combine_factors_and_seal_local_mk, compute_hotp, compute_totp, unlock_local_mk,
+    YubiKeyResponse, combine_factors_and_seal_local_mk, compute_hotp, compute_totp,
+    unlock_local_mk,
 };
 use vaelsguard_store_sqlite::{OpenOptions, SqliteVaultStore, open_with_options};
 use zeroize::Zeroizing;
@@ -72,6 +74,69 @@ impl fmt::Debug for AttachmentMetaSummary {
     }
 }
 
+pub(crate) enum OwnedLocalFactor {
+    Password(SecretBytes),
+    KeyFilePath(PathBuf),
+    KeyFileBytes(SecretBytes),
+    Fido2(KeyBytes),
+    OsKeyring(KeyBytes),
+    Recovery(KeyBytes),
+    YubiKey(YubiKeyResponse),
+}
+
+impl OwnedLocalFactor {
+    pub(crate) fn from_input(factor: &LocalFactorInput<'_>) -> Self {
+        match factor {
+            LocalFactorInput::Password(s) => Self::Password(SecretBytes::from_slice(s.expose())),
+            LocalFactorInput::KeyFilePath(p) => Self::KeyFilePath(p.to_path_buf()),
+            LocalFactorInput::KeyFileBytes(b) => {
+                Self::KeyFileBytes(SecretBytes::from_slice(b.expose()))
+            }
+            LocalFactorInput::Fido2HmacSecret(k) => Self::Fido2(KeyBytes::new(*k.expose())),
+            LocalFactorInput::OsKeyring(k) => Self::OsKeyring(KeyBytes::new(*k.expose())),
+            LocalFactorInput::Recovery(k) => Self::Recovery(KeyBytes::new(*k.expose())),
+            LocalFactorInput::YubiKeyResponse(r) => {
+                Self::YubiKey(YubiKeyResponse::new(*r.expose()))
+            }
+        }
+    }
+
+    pub(crate) fn as_input(&self) -> LocalFactorInput<'_> {
+        match self {
+            Self::Password(s) => LocalFactorInput::Password(s),
+            Self::KeyFilePath(p) => LocalFactorInput::KeyFilePath(p),
+            Self::KeyFileBytes(b) => LocalFactorInput::KeyFileBytes(b),
+            Self::Fido2(k) => LocalFactorInput::Fido2HmacSecret(k),
+            Self::OsKeyring(k) => LocalFactorInput::OsKeyring(k),
+            Self::Recovery(k) => LocalFactorInput::Recovery(k),
+            Self::YubiKey(r) => LocalFactorInput::YubiKeyResponse(r),
+        }
+    }
+}
+
+pub(crate) fn to_owned_factors(factors: &[LocalFactorInput<'_>]) -> Vec<OwnedLocalFactor> {
+    factors.iter().map(OwnedLocalFactor::from_input).collect()
+}
+
+pub(crate) fn ensure_existing_regular_vgdb(path: &Path) -> Result<(), ClientError> {
+    if path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            ClientError::NotFound
+        } else {
+            ClientError::Io("failed inspecting vault database path")
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ClientError::InvalidInput(
+            "vault database path must be a regular non-symlink file",
+        ));
+    }
+    Ok(())
+}
+
 /// Local single-user 1-file SQLite vault client (`StoreKind::LocalSingleUser`).
 pub struct LocalVaultClient {
     store: SqliteVaultStore,
@@ -105,20 +170,7 @@ impl LocalVaultClient {
         password_params: LocalPasswordParams,
         litestream_managed: bool,
     ) -> Result<Self, ClientError> {
-        let store = open_with_options(
-            path.as_ref(),
-            OpenOptions {
-                store_kind: StoreKind::LocalSingleUser,
-                litestream_managed,
-                ..OpenOptions::default()
-            },
-        )
-        .await?;
-
-        if !store.list_local_unlock_slots().await?.is_empty() {
-            return Err(ClientError::Conflict);
-        }
-
+        let path_ref = path.as_ref();
         let slot_label = slot_label.trim();
         if slot_label.is_empty() || slot_label.len() > 128 {
             return Err(ClientError::InvalidInput("invalid unlock slot label"));
@@ -132,48 +184,89 @@ impl LocalVaultClient {
         let db_id = *slot_id.as_bytes();
         let now = floor_micros(Timestamp::now_utc())?;
 
-        let (factor_manifest, wrapped_local_mk) = combine_factors_and_seal_local_mk(
-            &db_id,
-            slot_id,
-            1,
-            &local_mk,
-            factors,
-            password_params,
-            CipherId::XChaCha20Poly1305,
-        )?;
+        // Seal local_mk BEFORE creating/opening the SQLite file so invalid factors/params
+        // never leave an orphan .vgdb file on disk.
+        let owned_factors = to_owned_factors(factors);
+        let mk_for_seal = KeyBytes::new(*local_mk.expose());
+        let (factor_manifest, wrapped_local_mk) = tokio::task::spawn_blocking(move || {
+            let borrowed: Vec<LocalFactorInput<'_>> = owned_factors
+                .iter()
+                .map(OwnedLocalFactor::as_input)
+                .collect();
+            combine_factors_and_seal_local_mk(
+                &db_id,
+                slot_id,
+                1,
+                &mk_for_seal,
+                &borrowed,
+                password_params,
+                CipherId::XChaCha20Poly1305,
+            )
+        })
+        .await
+        .map_err(|_| ClientError::Io("local mk seal task failed"))??;
 
-        store
-            .create_local_unlock_slot(&VaultLocalUnlockSlot {
-                id: slot_id,
-                slot_label: slot_label.to_owned(),
-                factor_manifest,
-                wrapped_local_mk,
-                status: KeyStatus::Active,
-                created_at: now,
-                updated_at: now,
-                revoked_at: None,
-                row_version: 1,
-            })
-            .await?;
+        let existed_before =
+            path_ref != Path::new(":memory:") && std::fs::symlink_metadata(path_ref).is_ok();
 
-        store
-            .append_audit(VaultAuditInput {
-                id: Id::now_v7(),
-                tenant_id: Some(slot_id),
-                vault_id: None,
-                actor_kind: ActorKind::User,
-                actor_id: Some(slot_id),
-                token_id: None,
-                action: "local.init".to_owned(),
-                subject_kind: Some("local_unlock_slot".to_owned()),
-                subject_id: Some(slot_id),
-                outcome: AuditOutcome::Ok,
-                ip: None,
-                user_agent: None,
-                detail_code: None,
-                created_at: now,
-            })
-            .await?;
+        let store = open_with_options(
+            path_ref,
+            OpenOptions {
+                store_kind: StoreKind::LocalSingleUser,
+                litestream_managed,
+                ..OpenOptions::default()
+            },
+        )
+        .await?;
+
+        let init_res = async {
+            if !store.list_local_unlock_slots().await?.is_empty() {
+                return Err(ClientError::Conflict);
+            }
+
+            store
+                .create_local_unlock_slot(&VaultLocalUnlockSlot {
+                    id: slot_id,
+                    slot_label: slot_label.to_owned(),
+                    factor_manifest,
+                    wrapped_local_mk,
+                    status: KeyStatus::Active,
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                    row_version: 1,
+                })
+                .await?;
+
+            store
+                .append_audit(VaultAuditInput {
+                    id: Id::now_v7(),
+                    tenant_id: Some(slot_id),
+                    vault_id: None,
+                    actor_kind: ActorKind::User,
+                    actor_id: Some(slot_id),
+                    token_id: None,
+                    action: "local.init".to_owned(),
+                    subject_kind: Some("local_unlock_slot".to_owned()),
+                    subject_id: Some(slot_id),
+                    outcome: AuditOutcome::Ok,
+                    ip: None,
+                    user_agent: None,
+                    detail_code: None,
+                    created_at: now,
+                })
+                .await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = init_res {
+            drop(store);
+            if !existed_before && path_ref != Path::new(":memory:") {
+                let _ = std::fs::remove_file(path_ref);
+            }
+            return Err(err);
+        }
 
         Ok(Self {
             store,
@@ -196,17 +289,27 @@ impl LocalVaultClient {
         password_params: LocalPasswordParams,
         litestream_managed: bool,
     ) -> Result<Self, ClientError> {
+        let path_ref = path.as_ref();
+        let existed_before =
+            path_ref != Path::new(":memory:") && std::fs::symlink_metadata(path_ref).is_ok();
         let client = Self::init(
-            path,
+            path_ref,
             slot_label,
             factors,
             password_params,
             litestream_managed,
         )
         .await?;
-        let _ = client
+        if let Err(err) = client
             .create_vault("default", "Default", None, VaultKind::Personal)
-            .await?;
+            .await
+        {
+            drop(client);
+            if !existed_before && path_ref != Path::new(":memory:") {
+                let _ = std::fs::remove_file(path_ref);
+            }
+            return Err(err);
+        }
         Ok(client)
     }
 
@@ -222,8 +325,10 @@ impl LocalVaultClient {
         factors: &[LocalFactorInput<'_>],
         litestream_managed: bool,
     ) -> Result<Self, ClientError> {
+        let path_ref = path.as_ref();
+        ensure_existing_regular_vgdb(path_ref)?;
         let store = open_with_options(
-            path.as_ref(),
+            path_ref,
             OpenOptions {
                 store_kind: StoreKind::LocalSingleUser,
                 litestream_managed,
@@ -246,16 +351,7 @@ impl LocalVaultClient {
                 .iter()
                 .find(|s| s.id == target_id && s.status == KeyStatus::Active)
                 .ok_or(ClientError::NotFound)?;
-            let mk = unlock_local_mk(
-                &db_id,
-                slot.id,
-                1,
-                &slot.factor_manifest,
-                &slot.wrapped_local_mk,
-                factors,
-                &limits,
-            )
-            .map_err(|_| ClientError::AuthFailed)?;
+            let mk = unlock_slot_blocking(db_id, slot, factors, limits).await?;
             return Ok(Self {
                 store,
                 db_id,
@@ -281,15 +377,7 @@ impl LocalVaultClient {
             {
                 continue;
             }
-            if let Ok(mk) = unlock_local_mk(
-                &db_id,
-                slot.id,
-                1,
-                &slot.factor_manifest,
-                &slot.wrapped_local_mk,
-                factors,
-                &limits,
-            ) {
+            if let Ok(mk) = unlock_slot_blocking(db_id, slot, factors, limits).await {
                 return Ok(Self {
                     store,
                     db_id,
@@ -382,15 +470,26 @@ impl LocalVaultClient {
             now = floor_micros(max_ts + Duration::microseconds(1))?;
         }
         let slot_id = Id::now_v7();
-        let (factor_manifest, wrapped_local_mk) = combine_factors_and_seal_local_mk(
-            &self.db_id,
-            slot_id,
-            1,
-            mk,
-            factors,
-            password_params,
-            CipherId::XChaCha20Poly1305,
-        )?;
+        let db_id = self.db_id;
+        let owned_factors = to_owned_factors(factors);
+        let mk_for_seal = KeyBytes::new(*mk.expose());
+        let (factor_manifest, wrapped_local_mk) = tokio::task::spawn_blocking(move || {
+            let borrowed: Vec<LocalFactorInput<'_>> = owned_factors
+                .iter()
+                .map(OwnedLocalFactor::as_input)
+                .collect();
+            combine_factors_and_seal_local_mk(
+                &db_id,
+                slot_id,
+                1,
+                &mk_for_seal,
+                &borrowed,
+                password_params,
+                CipherId::XChaCha20Poly1305,
+            )
+        })
+        .await
+        .map_err(|_| ClientError::Io("local mk seal task failed"))??;
         let slot = VaultLocalUnlockSlot {
             id: slot_id,
             slot_label: label.to_owned(),
@@ -581,13 +680,22 @@ impl LocalVaultClient {
         vault_id: Id,
         epoch: u32,
     ) -> Result<KeyBytes, ClientError> {
-        let mk = self.require_mk()?;
+        let _ = self.require_mk()?;
         let slots = self
             .store
             .list_key_slots(self.local_tenant_id, vault_id)
             .await?;
+        self.unwrap_vault_dek_from_slots(&slots, epoch)
+    }
+
+    pub(crate) fn unwrap_vault_dek_from_slots(
+        &self,
+        slots: &[VaultKeySlot],
+        epoch: u32,
+    ) -> Result<KeyBytes, ClientError> {
+        let mk = self.require_mk()?;
         let slot = slots
-            .into_iter()
+            .iter()
             .find(|s| {
                 s.slot_layer == SlotLayer::VaultDek
                     && s.principal_kind == PrincipalKind::LocalMk
@@ -616,6 +724,21 @@ impl LocalVaultClient {
         match PayloadCodec::decode(pt.expose())? {
             Payload::WrappedDek(w) => Ok(w.dek),
             _ => Err(ClientError::Store(StoreError::Corrupt)),
+        }
+    }
+
+    pub(crate) fn unwrap_vault_dek_cached<'c>(
+        &self,
+        slots: &[VaultKeySlot],
+        cache: &'c mut HashMap<u32, KeyBytes>,
+        epoch: u32,
+    ) -> Result<&'c KeyBytes, ClientError> {
+        match cache.entry(epoch) {
+            std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let dek = self.unwrap_vault_dek_from_slots(slots, epoch)?;
+                Ok(entry.insert(dek))
+            }
         }
     }
 
@@ -697,10 +820,18 @@ impl LocalVaultClient {
             .store
             .list_folders(self.local_tenant_id, vault_id, include_deleted)
             .await?;
+        if folders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slots = self
+            .store
+            .list_key_slots(self.local_tenant_id, vault_id)
+            .await?;
+        let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
         let mut out = Vec::with_capacity(folders.len());
         for f in folders {
-            let dek = self.unwrap_vault_dek(vault_id, f.dek_epoch).await?;
-            out.push(Self::folder_to_dto(&f, &dek)?);
+            let dek = self.unwrap_vault_dek_cached(&slots, &mut dek_cache, f.dek_epoch)?;
+            out.push(Self::folder_to_dto(&f, dek)?);
         }
         Ok(out)
     }
@@ -779,6 +910,7 @@ impl LocalVaultClient {
             req.key_meta.as_ref(),
             req.cert_meta.as_ref(),
             now,
+            false,
         )?;
 
         let ver_aad = ContextAad::item_version(
@@ -943,6 +1075,7 @@ impl LocalVaultClient {
             req.key_meta.as_ref(),
             req.cert_meta.as_ref(),
             now,
+            false,
         )?;
 
         let ver_aad = ContextAad::item_version(
@@ -1060,6 +1193,11 @@ impl LocalVaultClient {
             .store
             .list_items(self.local_tenant_id, vault_id, include_deleted)
             .await?;
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut slots: Option<Vec<VaultKeySlot>> = None;
+        let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
         let q_lower = query.map(str::to_ascii_lowercase);
         let mut out = Vec::new();
         for item in items {
@@ -1068,8 +1206,17 @@ impl LocalVaultClient {
             {
                 continue;
             }
-            let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-            let dto = Self::item_to_summary(&item, &dek)?;
+            let slots_ref = if let Some(s) = slots.as_deref() {
+                s
+            } else {
+                let loaded = self
+                    .store
+                    .list_key_slots(self.local_tenant_id, vault_id)
+                    .await?;
+                slots.insert(loaded).as_slice()
+            };
+            let dek = self.unwrap_vault_dek_cached(slots_ref, &mut dek_cache, item.dek_epoch)?;
+            let dto = Self::item_to_summary(&item, dek)?;
             if let Some(q) = &q_lower {
                 let path_match = dto.path.to_ascii_lowercase().contains(q);
                 let title_match = dto
@@ -2246,12 +2393,13 @@ impl LocalVaultClient {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
     ) -> Result<VaultItem, ClientError> {
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
         self.create_item_payload_with_revoked_at(
             vault_id,
             folder_id,
             path,
             title,
-            tags,
+            &tag_refs,
             summary,
             icon_id,
             disabled,
@@ -2272,7 +2420,7 @@ impl LocalVaultClient {
         folder_id: Option<Id>,
         path: &str,
         title: Option<&str>,
-        tags: Vec<String>,
+        tags: &[&str],
         summary: Option<&str>,
         icon_id: Option<&str>,
         disabled: bool,
@@ -2305,6 +2453,7 @@ impl LocalVaultClient {
             key_meta_in,
             cert_meta_in,
             now,
+            key_revoked_at.is_some(),
         )?;
         if let (Some(rev), Some(km)) = (key_revoked_at, &mut key_meta) {
             km.revoked_at = Some(rev);
@@ -2336,7 +2485,7 @@ impl LocalVaultClient {
             path: parsed_path.clone(),
             folder_id,
             title: SecretText::new(title.unwrap_or("")),
-            tags: tags.into_iter().map(SecretText::new).collect(),
+            tags: tags.iter().copied().map(SecretText::new).collect(),
             summary: SecretText::new(summary.unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
@@ -2438,7 +2587,6 @@ impl LocalVaultClient {
     /// # Errors
     /// Returns [`ClientError`] on lock, optimistic conflict, codec error, or DB failure.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     pub async fn update_item_payload(
         &self,
         vault_id: Id,
@@ -2447,6 +2595,39 @@ impl LocalVaultClient {
         path: &str,
         title: Option<&str>,
         tags: Vec<String>,
+        summary: Option<&str>,
+        payload: Payload,
+        key_meta_in: Option<&KeyMetaInputDto>,
+        cert_meta_in: Option<&CertMetaInputDto>,
+        expected_row_version: u64,
+    ) -> Result<VaultItem, ClientError> {
+        let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+        self.update_item_payload_with_tags(
+            vault_id,
+            item_id,
+            folder_id,
+            path,
+            title,
+            &tag_refs,
+            summary,
+            payload,
+            key_meta_in,
+            cert_meta_in,
+            expected_row_version,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn update_item_payload_with_tags(
+        &self,
+        vault_id: Id,
+        item_id: Id,
+        folder_id: Option<Id>,
+        path: &str,
+        title: Option<&str>,
+        tags: &[&str],
         summary: Option<&str>,
         payload: Payload,
         key_meta_in: Option<&KeyMetaInputDto>,
@@ -2489,6 +2670,7 @@ impl LocalVaultClient {
             key_meta_in,
             cert_meta_in,
             now,
+            false,
         )?;
 
         let ver_aad = ContextAad::item_version(
@@ -2517,7 +2699,7 @@ impl LocalVaultClient {
             path: new_path.clone(),
             folder_id,
             title: SecretText::new(title.unwrap_or("")),
-            tags: tags.into_iter().map(SecretText::new).collect(),
+            tags: tags.iter().copied().map(SecretText::new).collect(),
             summary: SecretText::new(summary.unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
@@ -3599,6 +3781,36 @@ fn unwrap_extended_inner(payload: &Payload) -> &Payload {
     }
 }
 
+async fn unlock_slot_blocking(
+    db_id: [u8; 16],
+    slot: &VaultLocalUnlockSlot,
+    factors: &[LocalFactorInput<'_>],
+    limits: OpenLimits,
+) -> Result<KeyBytes, ClientError> {
+    let target_slot_id = slot.id;
+    let manifest_bytes = slot.factor_manifest.clone();
+    let wrapped_mk = slot.wrapped_local_mk.clone();
+    let owned_factors = to_owned_factors(factors);
+    tokio::task::spawn_blocking(move || {
+        let borrowed: Vec<LocalFactorInput<'_>> = owned_factors
+            .iter()
+            .map(OwnedLocalFactor::as_input)
+            .collect();
+        unlock_local_mk(
+            &db_id,
+            target_slot_id,
+            1,
+            &manifest_bytes,
+            &wrapped_mk,
+            &borrowed,
+            &limits,
+        )
+    })
+    .await
+    .map_err(|_| ClientError::Io("local mk unlock task failed"))?
+    .map_err(|_| ClientError::AuthFailed)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_local_aux_meta(
     tenant_id: Id,
@@ -3609,92 +3821,161 @@ pub(crate) fn build_local_aux_meta(
     key_meta_in: Option<&KeyMetaInputDto>,
     cert_meta_in: Option<&CertMetaInputDto>,
     now: Timestamp,
+    allow_revoked_public_placeholder: bool,
 ) -> Result<(Option<VaultKeyMeta>, Option<VaultCertMeta>), ClientError> {
     let inner_payload = unwrap_extended_inner(payload);
     let key_meta = if item_kind == VaultItemKind::Key {
-        if let Some(km) = key_meta_in {
-            Some(VaultKeyMeta {
-                item_id,
-                tenant_id,
-                vault_id,
-                key_usage: km.key_usage,
-                visibility: km.visibility,
-                algorithm: km.algorithm.clone(),
-                fingerprint: km.fingerprint.clone(),
-                public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
-                comment: km.comment.clone(),
-                revoked_at: None,
-                updated_at: now,
-                row_version: 1,
-            })
-        } else if let Payload::Key(KeyBody {
-            key_usage,
-            visibility,
-            algorithm,
-            format,
-        }) = inner_payload
-        {
-            let (fingerprint, public_blob, comment) = match format {
-                KeyBodyFormat::SshParsed {
-                    pub_blob, comment, ..
-                } => (
-                    sha256_hex_lower(pub_blob),
-                    Some(pub_blob.clone()),
-                    (!comment.is_empty()).then(|| comment.clone()),
-                ),
-                KeyBodyFormat::GenericRaw(raw) => (sha256_hex_lower(raw.expose()), None, None),
-            };
-            Some(VaultKeyMeta {
-                item_id,
-                tenant_id,
-                vault_id,
-                key_usage: *key_usage,
-                visibility: *visibility,
-                algorithm: algorithm.clone(),
-                fingerprint,
-                public_blob,
-                comment,
-                revoked_at: None,
-                updated_at: now,
-                row_version: 1,
-            })
-        } else {
-            return Err(ClientError::InvalidInput("missing key metadata"));
-        }
+        Some(build_local_key_meta(
+            tenant_id,
+            vault_id,
+            item_id,
+            inner_payload,
+            key_meta_in,
+            now,
+            allow_revoked_public_placeholder,
+        )?)
     } else {
         None
     };
 
     let cert_meta = if item_kind == VaultItemKind::Certificate {
-        let cm = cert_meta_in.ok_or(ClientError::InvalidInput("missing cert_meta"))?;
-        let Payload::Certificate(cb) = inner_payload else {
-            return Err(ClientError::InvalidInput("payload must be certificate"));
-        };
-        let encoding = cm.encoding.unwrap_or(cb.encoding);
-        let fingerprint = cm
-            .fingerprint
-            .clone()
-            .unwrap_or_else(|| sha256_hex_lower(&cb.leaf));
-        let not_before = parse_rfc3339_micros(&cm.not_before)?;
-        let not_after = parse_rfc3339_micros(&cm.not_after)?;
-        Some(VaultCertMeta {
-            item_id,
+        Some(build_local_cert_meta(
             tenant_id,
             vault_id,
-            encoding,
-            fingerprint,
-            subject: cm.subject.clone(),
-            issuer: cm.issuer.clone(),
-            serial: cm.serial.clone(),
-            not_before,
-            not_after,
-            updated_at: now,
-        })
+            item_id,
+            inner_payload,
+            cert_meta_in,
+            now,
+        )?)
     } else {
         None
     };
 
     Ok((key_meta, cert_meta))
+}
+
+fn build_local_key_meta(
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    inner_payload: &Payload,
+    key_meta_in: Option<&KeyMetaInputDto>,
+    now: Timestamp,
+    allow_revoked_public_placeholder: bool,
+) -> Result<VaultKeyMeta, ClientError> {
+    let Payload::Key(KeyBody {
+        key_usage,
+        visibility,
+        algorithm,
+        format,
+    }) = inner_payload
+    else {
+        return Err(ClientError::InvalidInput("payload must be key"));
+    };
+    if let Some(km) = key_meta_in {
+        let has_private_material = *visibility == KeyVisibility::Private
+            || matches!(
+                format,
+                KeyBodyFormat::SshParsed {
+                    private: Some(_),
+                    ..
+                }
+            );
+        if has_private_material && km.visibility != KeyVisibility::Private {
+            return Err(ClientError::InvalidInput(
+                "private key payload cannot have public visibility",
+            ));
+        }
+        if !allow_revoked_public_placeholder && km.visibility != *visibility {
+            return Err(ClientError::InvalidInput(
+                "key_meta visibility disagrees with key payload",
+            ));
+        }
+        if km.fingerprint.len() != 64
+            || !km
+                .fingerprint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ClientError::InvalidInput("invalid key_meta fingerprint"));
+        }
+        return Ok(VaultKeyMeta {
+            item_id,
+            tenant_id,
+            vault_id,
+            key_usage: km.key_usage,
+            visibility: km.visibility,
+            algorithm: km.algorithm.clone(),
+            fingerprint: km.fingerprint.clone(),
+            public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
+            comment: km.comment.clone(),
+            revoked_at: None,
+            updated_at: now,
+            row_version: 1,
+        });
+    }
+    let (fingerprint, public_blob, comment) = match format {
+        KeyBodyFormat::SshParsed {
+            pub_blob, comment, ..
+        } => (
+            sha256_hex_lower(pub_blob),
+            Some(pub_blob.clone()),
+            (!comment.is_empty()).then(|| comment.clone()),
+        ),
+        // Never hash raw private/symmetric key bytes into plaintext vault_key_meta.fingerprint.
+        KeyBodyFormat::GenericRaw(raw) if *visibility == KeyVisibility::Public => {
+            (sha256_hex_lower(raw.expose()), None, None)
+        }
+        KeyBodyFormat::GenericRaw(_) => ("0".repeat(64), None, None),
+    };
+    Ok(VaultKeyMeta {
+        item_id,
+        tenant_id,
+        vault_id,
+        key_usage: *key_usage,
+        visibility: *visibility,
+        algorithm: algorithm.clone(),
+        fingerprint,
+        public_blob,
+        comment,
+        revoked_at: None,
+        updated_at: now,
+        row_version: 1,
+    })
+}
+
+fn build_local_cert_meta(
+    tenant_id: Id,
+    vault_id: Id,
+    item_id: Id,
+    inner_payload: &Payload,
+    cert_meta_in: Option<&CertMetaInputDto>,
+    now: Timestamp,
+) -> Result<VaultCertMeta, ClientError> {
+    let cm = cert_meta_in.ok_or(ClientError::InvalidInput("missing cert_meta"))?;
+    let Payload::Certificate(cb) = inner_payload else {
+        return Err(ClientError::InvalidInput("payload must be certificate"));
+    };
+    let encoding = cm.encoding.unwrap_or(cb.encoding);
+    let fingerprint = cm
+        .fingerprint
+        .clone()
+        .unwrap_or_else(|| sha256_hex_lower(&cb.leaf));
+    let not_before = parse_rfc3339_micros(&cm.not_before)?;
+    let not_after = parse_rfc3339_micros(&cm.not_after)?;
+    Ok(VaultCertMeta {
+        item_id,
+        tenant_id,
+        vault_id,
+        encoding,
+        fingerprint,
+        subject: cm.subject.clone(),
+        issuer: cm.issuer.clone(),
+        serial: cm.serial.clone(),
+        not_before,
+        not_after,
+        updated_at: now,
+    })
 }
 
 fn is_unsafe_yaml_scalar_char(c: char) -> bool {

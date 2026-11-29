@@ -23,8 +23,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use vaelsguard_client::{LocalVaultClient, extract_vg_field_from_payload};
 use vaelsguard_core::api::ItemDetailDto;
 use vaelsguard_core::{
-    AgentCapability, AgentPolicyMatcher, Id, KeyVisibility, SecretBytes, SecretText, Timestamp,
-    VaultItemKind, VaultStore, VgUri, floor_micros,
+    AgentCapability, AgentPolicyMatcher, Id, KeyBodyFormat, KeyVisibility, Payload, SecretBytes,
+    SecretText, Timestamp, VaultItemKind, VaultStore, VgUri, floor_micros,
 };
 use zeroize::Zeroizing;
 
@@ -92,6 +92,7 @@ const BLOCKED_ENV_EXACT: &[&str] = &[
     "SSH_ASKPASS",
     "CARGO_HOME",
     "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
     "DENO_DIR",
     "BUN_INSTALL",
     "GOPATH",
@@ -346,10 +347,16 @@ pub async fn prepare_agent_exec(
     // 6. Decrypt secret values into zeroizing buffers only AFTER policy check + audit commit.
     let mut secret_envs: Vec<(String, Zeroizing<String>)> =
         Vec::with_capacity(parsed_bindings.len());
-    for (env_var, item_id, extract_field, _) in &parsed_bindings {
+    for (env_var, item_id, extract_field, policy_field) in &parsed_bindings {
         let payload = client
             .reveal_item_payload_for_agent(vault.id, *item_id)
             .await?;
+        if payload_contains_private_key(&payload)
+            && extract_field.as_deref() != Some("public_key")
+            && policy_field.as_deref() != Some("private_key")
+        {
+            return Err(DaemonError::Forbidden("access denied"));
+        }
         let raw_bytes = extract_vg_field_from_payload(payload, extract_field.as_deref())?;
         let text = std::str::from_utf8(raw_bytes.expose()).map_err(|_| {
             DaemonError::InvalidInput("secret field is not UTF-8 for env injection")
@@ -495,12 +502,14 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
     mut stream: R,
     remaining_budget: Arc<AtomicUsize>,
 ) -> Result<(Zeroizing<Vec<u8>>, bool), DaemonError> {
-    let mut out = Zeroizing::new(Vec::new());
+    const CHUNK_CAP: usize = 8192;
+    let mut chunks: Vec<Zeroizing<Box<[u8]>>> = Vec::new();
+    let mut total_len: usize = 0;
     let mut truncated = false;
-    let mut buf = Zeroizing::new([0u8; 8192]);
+    let mut scratch = Zeroizing::new(vec![0u8; CHUNK_CAP].into_boxed_slice());
     loop {
         let n = stream
-            .read(&mut *buf)
+            .read(&mut scratch)
             .await
             .map_err(|_| DaemonError::Io("failed reading child output"))?;
         if n == 0 {
@@ -513,13 +522,40 @@ async fn read_bounded_stream<R: AsyncRead + Unpin>(
             Some(avail - grant)
         });
         if take > 0 {
-            out.extend_from_slice(&buf[..take]);
+            let mut chunk = Zeroizing::new(vec![0u8; take].into_boxed_slice());
+            chunk.copy_from_slice(&scratch[..take]);
+            chunks.push(chunk);
+            total_len = total_len.saturating_add(take);
         }
         if take < n {
             truncated = true;
         }
     }
+    let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+    for chunk in chunks {
+        out.extend_from_slice(&chunk);
+    }
     Ok((out, truncated))
+}
+
+fn payload_contains_private_key(payload: &Payload) -> bool {
+    let inner = match payload {
+        Payload::Extended { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    match inner {
+        Payload::Key(k) => {
+            k.visibility == KeyVisibility::Private
+                || matches!(
+                    k.format,
+                    KeyBodyFormat::SshParsed {
+                        private: Some(_),
+                        ..
+                    }
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Evaluate `vgc_*` token for `AgentCapability::ReadMeta` and return non-secret item detail.
@@ -637,8 +673,67 @@ pub async fn execute_agent_reveal(
     let payload = client
         .reveal_item_payload_for_agent(vault.id, item.id)
         .await?;
+    if payload_contains_private_key(&payload)
+        && uri.field.as_deref() != Some("public_key")
+        && policy_field.as_deref() != Some("private_key")
+    {
+        return Err(DaemonError::Forbidden("access denied"));
+    }
     Ok(extract_vg_field_from_payload(
         payload,
         uri.field.as_deref(),
     )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vaelsguard_core::{KeyBody, KeyBytes, KeyUsage, SshKeyAlg, SshPrivateKey};
+
+    #[test]
+    fn payload_contains_private_key_checks_decrypted_payload() {
+        let priv_raw = Payload::Key(KeyBody {
+            key_usage: KeyUsage::Signing,
+            visibility: KeyVisibility::Private,
+            algorithm: "ed25519".to_owned(),
+            format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"secret")),
+        });
+        assert!(payload_contains_private_key(&priv_raw));
+
+        let priv_ext = Payload::Extended {
+            inner: Box::new(Payload::Key(KeyBody {
+                key_usage: KeyUsage::Ssh,
+                visibility: KeyVisibility::Private,
+                algorithm: "ssh-ed25519".to_owned(),
+                format: KeyBodyFormat::SshParsed {
+                    alg: SshKeyAlg::Ed25519,
+                    pub_blob: vec![1, 2, 3],
+                    comment: String::new(),
+                    private: Some(SshPrivateKey::Ed25519 {
+                        seed: KeyBytes::new([0x11; 32]),
+                    }),
+                },
+            })),
+            custom_fields: vec![],
+            hotp: None,
+        };
+        assert!(payload_contains_private_key(&priv_ext));
+
+        let pub_only = Payload::Key(KeyBody {
+            key_usage: KeyUsage::Ssh,
+            visibility: KeyVisibility::Public,
+            algorithm: "ssh-ed25519".to_owned(),
+            format: KeyBodyFormat::SshParsed {
+                alg: SshKeyAlg::Ed25519,
+                pub_blob: vec![1, 2, 3],
+                comment: String::new(),
+                private: None,
+            },
+        });
+        assert!(!payload_contains_private_key(&pub_only));
+        assert!(matches!(
+            validate_target_env_var("RUSTC_WORKSPACE_WRAPPER"),
+            Err(DaemonError::Forbidden(_))
+        ));
+    }
 }

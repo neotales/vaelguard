@@ -22,7 +22,7 @@ use vaelsguard_client::{
     check_password_offline, decode_vga1_archive, decrypt_age_bytes, encode_vga1_archive,
     export_vault_age, import_vault_age, list_unlock_slot_hints, load_config, merge_vgdb,
     parse_config_json, save_config, store_unlock_password_in_keyring, unlock_with_providers,
-    upsert_slot_factor_hint,
+    unlock_with_required_providers, upsert_slot_factor_hint,
 };
 use vaelsguard_core::api::KeyMetaInputDto;
 use vaelsguard_core::{
@@ -1626,4 +1626,302 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
     .await
     .expect("must fall back to pw-only slot when fido2 unavailable");
     assert!(!unlocked.is_locked());
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn milestone_l4_5a_client_hardening_regressions() {
+    use vaelsguard_client::{ClientError, build_vga1_archive_from_vault};
+
+    let dir = TempDir::new().expect("tempdir");
+    let pass = SecretBytes::from_slice(b"l4-5a-strong-passphrase-2026");
+
+    // 1. Pre-create validation: invalid slot_label or short password must NOT leave orphan .vgdb!
+    let orphan_label = dir.path().join("orphan-label.vgdb");
+    let err_label = LocalVaultClient::init_vgdb(
+        &orphan_label,
+        "   ",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect_err("blank slot label must fail");
+    assert!(matches!(err_label, ClientError::InvalidInput(_)));
+    assert!(
+        !orphan_label.exists(),
+        "invalid slot_label must not create orphan .vgdb"
+    );
+
+    let orphan_pw = dir.path().join("orphan-pw.vgdb");
+    let short_pw = SecretBytes::from_slice(b"short");
+    let err_pw = LocalVaultClient::init_vgdb(
+        &orphan_pw,
+        "primary",
+        &[LocalFactorInput::Password(&short_pw)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect_err("short password must fail");
+    assert!(matches!(err_pw, ClientError::Seal(_)));
+    assert!(
+        !orphan_pw.exists(),
+        "invalid factor must not create orphan .vgdb"
+    );
+
+    // 2. Non-existent or symlinked .vgdb must fail discovery/unlock without creating empty SQLite files.
+    let missing_db = dir.path().join("does-not-exist.vgdb");
+    assert!(matches!(
+        list_unlock_slot_hints(&missing_db, false).await,
+        Err(ClientError::NotFound)
+    ));
+    assert!(
+        !missing_db.exists(),
+        "list_unlock_slot_hints must not create missing .vgdb"
+    );
+    assert!(matches!(
+        unlock_with_providers(
+            &missing_db,
+            None,
+            &ProviderUnlockInputs {
+                password: Some(&pass),
+                ..ProviderUnlockInputs::default()
+            },
+            false,
+        )
+        .await,
+        Err(ClientError::NotFound)
+    ));
+    assert!(
+        !missing_db.exists(),
+        "unlock_with_providers must not create missing .vgdb"
+    );
+
+    // 3. GenericRaw private key must NOT store unsalted SHA-256 of raw key bytes in fingerprint,
+    //    and KeyMetaInputDto.visibility mismatch must be rejected.
+    let db_path = dir.path().join("hardening.vgdb");
+    let client = LocalVaultClient::init_vgdb(
+        &db_path,
+        "pw-only",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init_vgdb");
+    let vault = client
+        .get_vault_by_slug("default")
+        .await
+        .expect("default vault");
+
+    let raw_priv = b"ultra-secret-raw-private-key-material";
+    let priv_digest = Sha256::digest(raw_priv);
+    let mut priv_hex = String::with_capacity(64);
+    for b in priv_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut priv_hex, "{b:02x}");
+    }
+    let priv_item = client
+        .create_item_payload(
+            vault.id,
+            None,
+            "keys/raw-priv",
+            Some("Raw Priv"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Private,
+                algorithm: "ed25519".to_owned(),
+                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(raw_priv)),
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("create GenericRaw private key");
+    let priv_detail = client
+        .get_item(vault.id, priv_item.id)
+        .await
+        .expect("get raw priv detail");
+    let priv_km = priv_detail.key_meta.expect("key_meta");
+    assert_ne!(
+        priv_km.fingerprint, priv_hex,
+        "GenericRaw private key must NEVER store unsalted SHA-256 of raw secret bytes"
+    );
+    assert_eq!(priv_km.fingerprint, "0".repeat(64));
+
+    let raw_pub = b"public-key-material-ok";
+    let pub_digest = Sha256::digest(raw_pub);
+    let mut pub_hex = String::with_capacity(64);
+    for b in pub_digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut pub_hex, "{b:02x}");
+    }
+    let pub_item = client
+        .create_item_payload(
+            vault.id,
+            None,
+            "keys/raw-pub",
+            Some("Raw Pub"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Public,
+                algorithm: "ed25519".to_owned(),
+                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(raw_pub)),
+            }),
+            None,
+            None,
+        )
+        .await
+        .expect("create GenericRaw public key");
+    let pub_detail = client
+        .get_item(vault.id, pub_item.id)
+        .await
+        .expect("get raw pub detail");
+    assert_eq!(pub_detail.key_meta.expect("pub km").fingerprint, pub_hex);
+
+    // Mismatched KeyMetaInputDto.visibility (`Public` on `Private` key) must fail!
+    let mismatch_err = client
+        .create_item_payload(
+            vault.id,
+            None,
+            "keys/mismatch",
+            None,
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Private,
+                algorithm: "ed25519".to_owned(),
+                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"secret-key")),
+            }),
+            Some(&KeyMetaInputDto {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Public,
+                algorithm: "ed25519".to_owned(),
+                fingerprint: "0".repeat(64),
+                public_blob: None,
+                comment: None,
+            }),
+            None,
+        )
+        .await
+        .expect_err("visibility mismatch must fail");
+    assert!(matches!(mismatch_err, ClientError::InvalidInput(_)));
+
+    // Verify list_folders, list_items, and build_vga1_archive_from_vault work with DEK cache.
+    let _f = client
+        .create_folder(vault.id, None, "work", None, None)
+        .await
+        .expect("create folder");
+    assert_eq!(
+        client
+            .list_folders(vault.id, false)
+            .await
+            .expect("list folders")
+            .len(),
+        1
+    );
+    assert_eq!(
+        client
+            .list_items(vault.id, None, false, None)
+            .await
+            .expect("list items")
+            .len(),
+        2
+    );
+    let archive = build_vga1_archive_from_vault(&client, vault.id)
+        .await
+        .expect("build archive");
+    assert_eq!(archive.folders.len(), 1);
+    assert_eq!(archive.items.len(), 2);
+
+    // 4. Required hardware / keyfile factor must NEVER fall back to 1FA password-only slot.
+    let kf_path = dir.path().join("unlock.key");
+    std::fs::write(&kf_path, [0x99u8; 64]).expect("write keyfile");
+    let no_kf_fallback = unlock_with_providers(
+        &db_path,
+        None,
+        &ProviderUnlockInputs {
+            password: Some(&pass),
+            keyfile_path: Some(&kf_path),
+            ..ProviderUnlockInputs::default()
+        },
+        false,
+    )
+    .await;
+    assert!(
+        matches!(no_kf_fallback, Err(ClientError::AuthFailed)),
+        "explicit keyfile must not silently fall back to 1FA password-only slot"
+    );
+
+    let yk = SoftwareYubiKeyProvider::new(KeyBytes::new([0x44; 32]));
+    let no_yk_fallback = unlock_with_required_providers(
+        &db_path,
+        None,
+        &ProviderUnlockInputs {
+            password: Some(&pass),
+            yubikey: Some(&yk),
+            ..ProviderUnlockInputs::default()
+        },
+        &[LocalFactorKind::YubiKeyChallenge],
+        false,
+    )
+    .await;
+    assert!(
+        matches!(no_yk_fallback, Err(ClientError::AuthFailed)),
+        "required YubiKey factor must not silently fall back to 1FA password-only slot"
+    );
+
+    // 5. Export refuses symlinked ancestor directories and writes 0600 regular file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let real_dir = dir.path().join("real-exports");
+        std::fs::create_dir(&real_dir).expect("create real_dir");
+        let link_dir = dir.path().join("link-exports");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+        let sym_out = link_dir.join("out.age");
+        let age_pass = SecretText::new("export-passphrase-2026");
+        let sym_err = export_vault_age(
+            &client,
+            vault.id,
+            &sym_out,
+            &AgeExportTarget::Passphrase(age_pass.clone()),
+            false,
+        )
+        .await
+        .expect_err("symlinked export ancestor must be rejected");
+        assert!(matches!(sym_err, ClientError::InvalidInput(_)));
+
+        let good_out = real_dir.join("out.age");
+        export_vault_age(
+            &client,
+            vault.id,
+            &good_out,
+            &AgeExportTarget::Passphrase(age_pass),
+            false,
+        )
+        .await
+        .expect("export to real dir");
+        let mode = std::fs::metadata(&good_out)
+            .expect("stat export")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }
