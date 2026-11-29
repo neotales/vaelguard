@@ -2398,3 +2398,1000 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
         daemon.shutdown().await;
     });
 }
+
+#[test]
+fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("search-perf.vgdb");
+    let pw = SecretBytes::from_slice(b"search-perf-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    let (vault_id, folder_id) = rt_tokio.block_on(async {
+        backend
+            .init_vgdb(
+                None,
+                &db_path,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+            )
+            .await
+            .unwrap();
+        let vid = backend.selected_vault_id().unwrap();
+        let grp = backend
+            .create_group(vid, None, "Backend", None, None)
+            .await
+            .unwrap();
+
+        let s1 = backend
+            .create_item_payload(
+                vid,
+                Some(grp.id),
+                "prod/api-token",
+                Some("Stripe API Key"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"sec-1"))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .set_item_tags(vid, s1.id, &[("env", Some("prod")), ("team", Some("core"))])
+            .await
+            .unwrap();
+
+        let s2 = backend
+            .create_item_payload(
+                vid,
+                None,
+                "staging/db-login",
+                Some("Postgres Staging"),
+                vec![],
+                None,
+                None,
+                Payload::Login(LoginBody {
+                    username: SecretBytes::from_slice(b"pguser"),
+                    password: SecretBytes::from_slice(b"pgpass-123"),
+                    totp: None,
+                    urls: vec![],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: SecretBytes::new(vec![]),
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .set_item_tags(vid, s2.id, &[("env", Some("staging"))])
+            .await
+            .unwrap();
+
+        let _s3 = backend
+            .create_item_payload(
+                vid,
+                Some(grp.id),
+                "notes/runbook",
+                Some("Incident Runbook"),
+                vec![],
+                None,
+                None,
+                Payload::Note(vaelsguard_core::NoteBody {
+                    body: SecretBytes::from_slice(b"step 1"),
+                    tags: vec![],
+                    custom_fields: vec![],
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        backend.select_vault(vid).await.unwrap();
+        (vid, grp.id)
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    let baseline_refreshes = rt.state.backend.vault_refresh_count();
+    assert_eq!(rt.state.backend.items().len(), 3);
+    assert_eq!(rt.state.backend.vault_tags().len(), 3);
+
+    // Simulate repeated search keystrokes via `refresh_items_from_search` (the `on_change` handler)
+    // and verify ZERO DB queries / decryptions occur while filtering in memory.
+    for (typed, expected_count) in [
+        ("s", 3usize),      // Stripe API Key + staging/db-login + notes/runbook
+        ("st", 2),          // Stripe API Key + staging/db-login
+        ("stripe", 1),      // Stripe API Key (title match)
+        ("POSTGRES", 1),    // Postgres Staging (case-insensitive title match)
+        ("prod/api", 1),    // path match
+        ("nonexistent", 0), // empty match
+        ("", 3),            // cleared
+    ] {
+        rt.update(|s, _tx| {
+            s.search_edit.replace_text(typed);
+            s.refresh_items_from_search();
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.backend.items().len(),
+            expected_count,
+            "search '{typed}' mismatch"
+        );
+        assert_eq!(
+            rt.state.backend.vault_refresh_count(),
+            baseline_refreshes,
+            "search keystroke '{typed}' must NOT re-query or re-decrypt vault items"
+        );
+    }
+
+    // Kind, folder, and KV tag filters must also run purely in memory.
+    rt.update(|s, _| s.backend.set_kind_filter(Some(VaultItemKind::Login)));
+    assert_eq!(rt.state.backend.items().len(), 1);
+    assert_eq!(rt.state.backend.items()[0].path, "staging/db-login");
+    assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
+
+    rt.update(|s, _| {
+        s.backend.set_kind_filter(None);
+        s.backend.set_folder_filter(Some(folder_id));
+    });
+    assert_eq!(rt.state.backend.items().len(), 2);
+    assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
+
+    rt.update(|s, _| {
+        s.backend.set_folder_filter(None);
+        s.backend
+            .set_tag_filter(Some(("env".to_owned(), Some("prod".to_owned()))));
+    });
+    assert_eq!(rt.state.backend.items().len(), 1);
+    assert_eq!(rt.state.backend.items()[0].path, "prod/api-token");
+    assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
+
+    // Key-only tag filter (`value == None`) matches any value for key `env`.
+    rt.update(|s, _| s.backend.set_tag_filter(Some(("env".to_owned(), None))));
+    assert_eq!(rt.state.backend.items().len(), 2);
+    assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
+
+    // Locking clears cached items, tags, and vault state completely.
+    let _ = vault_id;
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    assert!(rt.state.backend.items().is_empty());
+    assert!(rt.state.backend.vault_tags().is_empty());
+    assert!(rt.state.backend.vaults().is_empty());
+}
+
+#[test]
+fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade() {
+    use vaelsguard_client::list_unlock_slot_hints;
+    use vaelsguard_core::LocalFactorKind;
+    use vaelsguard_seal::LocalFactorInput;
+
+    let dir = tempdir().unwrap();
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x44; 32])));
+    let fido = Arc::new(SoftwareFido2Provider::new(KeyBytes::new([0x88; 32])));
+
+    // 1. Pre-validation & missing hardware provider MUST fail closed BEFORE creating any .vgdb on disk.
+    let orphan_no_yk = dir.path().join("orphan-no-yk.vgdb");
+    let orphan_bad_alias = dir.path().join("orphan-bad-alias.vgdb");
+    let orphan_short_pw = dir.path().join("orphan-short-pw.vgdb");
+    let orphan_missing_fido_cid = dir.path().join("orphan-missing-fido.vgdb");
+    let strong_pw = SecretBytes::from_slice(b"hardware-enforced-pass-2026");
+    let short_pw = SecretBytes::from_slice(b"short");
+
+    rt_tokio.block_on(async {
+        let mut no_hw_backend = DesktopBackend::new();
+        // Override providers to none; hardware create without valid provider/device must fail closed.
+        let bad_alias_err = no_hw_backend
+            .init_vgdb_with_factors(
+                Some("bad alias!"),
+                &orphan_bad_alias,
+                "primary",
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+            )
+            .await;
+        assert!(bad_alias_err.is_err());
+        assert!(!orphan_bad_alias.exists());
+
+        let short_pw_err = no_hw_backend
+            .init_vgdb_with_factors(
+                Some("ok-alias"),
+                &orphan_short_pw,
+                "primary",
+                Some(&short_pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+            )
+            .await;
+        assert!(short_pw_err.is_err());
+        assert!(!orphan_short_pw.exists());
+
+        let missing_fido_err = no_hw_backend
+            .init_vgdb_with_factors(
+                Some("fido"),
+                &orphan_missing_fido_cid,
+                "primary",
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                true,
+                None,
+            )
+            .await;
+        assert!(missing_fido_err.is_err());
+        assert!(!orphan_missing_fido_cid.exists());
+
+        let mut no_yk_backend = DesktopBackend::new();
+        let no_yk_err = no_yk_backend
+            .init_vgdb_with_factors(
+                Some("yk"),
+                &orphan_no_yk,
+                "primary",
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                true,
+                2,
+                false,
+                None,
+            )
+            .await;
+        // On systems without `ykman` installed this returns Unavailable; even if `ykman` exists,
+        // without a physical key it fails before writing `.vgdb` (never creating a 1FA DB).
+        if no_yk_err.is_err() {
+            assert!(
+                !orphan_no_yk.exists(),
+                "failed YubiKey create must leave zero orphan .vgdb files"
+            );
+        }
+    });
+
+    // 2. Create .vgdb via UI with YubiKey Slot 2 + FIDO2 PRF selected -> both enrolled + hints persisted!
+    let hw_db = dir.path().join("hw-ui-created.vgdb");
+    let mut backend = DesktopBackend::new();
+    backend.set_providers(Some(yk.clone()), Some(fido.clone()), None);
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Invalid FIDO2 hex in UI fails cleanly before touching disk.
+    let invalid_hex_db = dir.path().join("invalid-hex.vgdb");
+    rt.update(|s, _| {
+        s.local_db_path_edit
+            .replace_text(invalid_hex_db.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("hardware-enforced-pass-2026");
+        s.local_use_fido2 = true;
+        s.local_fido2_cred_hex_edit.replace_text("not-hex!");
+    });
+    assert!(rt.accessibility_action("init-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!invalid_hex_db.exists());
+    assert!(!rt.state.backend.is_local_unlocked());
+
+    // Valid YubiKey Slot 2 + FIDO2 PRF create via UI.
+    rt.update(|s, _| {
+        s.local_db_path_edit.replace_text(hw_db.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("hardware-enforced-pass-2026");
+        s.local_use_yubikey = true;
+        s.local_yubikey_slot = 2;
+        s.local_use_fido2 = true;
+        s.local_fido2_cred_hex_edit.replace_text("deadbeefcafebabe");
+    });
+    assert!(rt.accessibility_action("init-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state.backend.is_local_unlocked(),
+        "hardware-enrolled .vgdb create via UI must succeed"
+    );
+
+    // Verify hints & manifest: slot 2 YubiKey + FIDO2 hint persisted (NO silent 1FA downgrade!).
+    rt_tokio.block_on(async {
+        let hints = list_unlock_slot_hints(&hw_db, false).await.unwrap();
+        assert_eq!(hints.len(), 1);
+        assert!(
+            hints[0].factors.iter().any(|f| {
+                f.kind == LocalFactorKind::YubiKeyChallenge && f.yubikey_slot == Some(2)
+            })
+        );
+        assert!(hints[0].factors.iter().any(|f| {
+            f.kind == LocalFactorKind::Fido2HmacSecret
+                && f.fido2_credential_id.as_deref() == Some(b"\xde\xad\xbe\xef\xca\xfe\xba\xbe")
+        }));
+    });
+
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+
+    // Add a password-only 1FA fallback slot to prove unlock with hardware flags NEVER falls back to 1FA!
+    rt_tokio.block_on(async {
+        let mut unlock_b = DesktopBackend::new();
+        unlock_b.set_providers(Some(yk.clone()), Some(fido.clone()), None);
+        unlock_b
+            .unlock_with_factors(
+                &hw_db,
+                None,
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                true,
+                2,
+                true,
+                None,
+                false,
+            )
+            .await
+            .expect("unlock with YubiKey slot 2 + FIDO2");
+        unlock_b.lock();
+
+        // Add a second 1FA password-only slot directly via LocalVaultClient + SoftwareYubiKey/Fido2
+        let client = vaelsguard_client::unlock_with_providers(
+            &hw_db,
+            None,
+            &vaelsguard_client::ProviderUnlockInputs {
+                password: Some(&strong_pw),
+                yubikey: Some(yk.as_ref()),
+                fido2: Some(fido.as_ref()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let _ = client
+            .add_unlock_slot(
+                "fallback-1fa",
+                &[LocalFactorInput::Password(&strong_pw)],
+                TEST_PASS_PARAMS,
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        // Requesting YubiKey slot 1 (wrong slot!) MUST fail closed, NOT unlock slot 2 or 1FA slot.
+        let wrong_yk_slot = unlock_b
+            .unlock_with_factors(
+                &hw_db,
+                None,
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                true,
+                1,
+                false,
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            wrong_yk_slot.is_err(),
+            "unlocking with wrong YubiKey slot 1 must fail closed"
+        );
+        assert!(!unlock_b.is_local_unlocked());
+
+        // Requesting YubiKey slot 2 with a wrong hardware key MUST fail closed, NOT fall back to 1FA slot!
+        let wrong_yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x99; 32])));
+        unlock_b.set_providers(Some(wrong_yk), Some(fido.clone()), None);
+        let wrong_yk_err = unlock_b
+            .unlock_with_factors(
+                &hw_db,
+                None,
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                true,
+                2,
+                true,
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            wrong_yk_err.is_err(),
+            "wrong YubiKey must fail closed and never silently fall back to 1FA password-only slot"
+        );
+        assert!(!unlock_b.is_local_unlocked());
+
+        // Requesting FIDO2 only with wrong FIDO2 key MUST fail closed, NOT fall back to 1FA slot!
+        let wrong_fido = Arc::new(SoftwareFido2Provider::new(KeyBytes::new([0xAA; 32])));
+        unlock_b.set_providers(Some(yk.clone()), Some(wrong_fido), None);
+        let wrong_fido_err = unlock_b
+            .unlock_with_factors(
+                &hw_db,
+                None,
+                Some(&strong_pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                true,
+                None,
+                false,
+            )
+            .await;
+        assert!(
+            wrong_fido_err.is_err(),
+            "wrong FIDO2 token must fail closed and never fall back to 1FA password-only slot"
+        );
+        assert!(!unlock_b.is_local_unlocked());
+    });
+}
+
+#[test]
+fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("app").join("cfg").join("config.json");
+    let db1 = dir.path().join("wipe-one.vgdb");
+    let db2 = dir.path().join("wipe-two.vgdb");
+    let pw = SecretBytes::from_slice(b"unified-wipe-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let (base_url, _kek, server_handle) = rt_tokio.block_on(spawn_live_server(dir.path()));
+    let daemon_dir = dir.path().join("wipe-daemon");
+    let clipboard = Arc::new(InMemoryClipboard::new());
+    let daemon = rt_tokio.block_on(async {
+        DaemonServer::start_with_clipboard(
+            DaemonConfig {
+                runtime_dir: daemon_dir.clone(),
+                default_idle_lock_secs: 600,
+                default_clipboard_ttl_secs: 30,
+            },
+            clipboard,
+        )
+        .unwrap()
+    });
+
+    let mut backend = DesktopBackend::new();
+    let (v1_id, login_id) = rt_tokio.block_on(async {
+        backend.load_config_from(&cfg_path).unwrap();
+        backend
+            .init_vgdb(
+                Some("one"),
+                &db1,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+            )
+            .await
+            .unwrap();
+        let vid = backend.selected_vault_id().unwrap();
+        let png = make_test_png_4x4();
+        let _ = backend
+            .import_custom_icon_bytes(vid, Some("custom-icon"), &png)
+            .await
+            .unwrap();
+        let item = backend
+            .create_item_payload(
+                vid,
+                None,
+                "corp/login-1",
+                Some("Corp Login"),
+                vec![],
+                None,
+                None,
+                Payload::Login(LoginBody {
+                    username: SecretBytes::from_slice(b"alice@corp"),
+                    password: SecretBytes::from_slice(b"CorpSecret#2026"),
+                    totp: None,
+                    urls: vec![],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: SecretBytes::new(vec![]),
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .init_vgdb(
+                Some("two"),
+                &db2,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+            )
+            .await
+            .unwrap();
+        backend.switch_vgdb_profile("one").await.unwrap();
+        backend
+            .unlock_with_factors(
+                &db1,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        (vid, item.id)
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. entry_username_edit is .secure() (never leaked to accessibility tree) and cleared on submit!
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.entry_kind = VaultItemKind::Login;
+        s.entry_path_edit.replace_text("corp/ui-created-login");
+        s.entry_title_edit.replace_text("UI Created Login");
+        s.entry_username_edit.replace_text("HiddenUiUser#99");
+        s.entry_secret_edit.replace_text("HiddenUiPass#99");
+    });
+    rt.frame(0.0);
+    let tree_json = rt.accessibility_json().to_string();
+    assert!(
+        !tree_json.contains("HiddenUiUser#99"),
+        "entry_username_edit must use .secure() and never leak into accessibility tree"
+    );
+    assert!(rt.accessibility_action("save-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state.entry_username_edit.text.is_empty(),
+        "entry_username_edit must clear on submit"
+    );
+    assert!(rt.state.entry_secret_edit.text.is_empty());
+
+    // 2. Litestream replica URL inline credential rejection (generate, cache, and UI render).
+    rt.update(|s, _| {
+        assert!(
+            s.backend
+                .generate_litestream_config("s3://access:secret@bucket/path")
+                .is_err()
+        );
+        assert!(s.backend.last_litestream_yaml().is_none());
+        assert!(
+            s.backend
+                .generate_litestream_config("sftp://user@host/backups")
+                .is_err()
+        );
+        assert!(s.backend.last_litestream_yaml().is_none());
+        assert!(
+            s.backend
+                .generate_litestream_config("s3://valid-bucket/path@v1")
+                .is_ok()
+        );
+        s.litestream_url_edit
+            .replace_text("s3://akid:secretkey@evil-bucket/db");
+    });
+    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("gen-litestream-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.last_litestream_yaml().is_none());
+    let tree_litestream = rt.accessibility_json();
+    assert!(
+        find_a11y_node(&tree_litestream, "litestream-yaml-preview").is_none(),
+        "Litestream YAML preview must NOT render when replica URL has inline credentials"
+    );
+    assert!(
+        rt.state
+            .status_banner
+            .as_ref()
+            .is_some_and(|(is_err, _)| *is_err)
+    );
+
+    // 3. Disconnect daemon via UI button clears backend caches, icon_pixel_cache, entry_username_edit, and clipboards.
+    rt_tokio.block_on(async {
+        let _ = rt
+            .state
+            .backend
+            .connect_daemon(Some(&daemon_dir))
+            .await
+            .unwrap();
+        rt.state
+            .backend
+            .reveal_item(v1_id, login_id, None)
+            .await
+            .unwrap();
+        rt.state
+            .backend
+            .daemon_clipboard_set(&SecretText::new("daemon-clip-secret"), Some(30))
+            .await
+            .unwrap();
+    });
+    rt.update(|s, tx| {
+        s.entry_username_edit.replace_text("stale-user");
+        let copy = tx.copy_secret("local-clip-secret", std::time::Duration::from_secs(30));
+        s.active_copy = Some(copy);
+    });
+    assert!(rt.state.cached_icon_pixel_count() > 0);
+    assert!(rt.accessibility_action("local-slots-btn", Ak::Click, None));
+    rt.frame(0.0);
+    // Note: switch_pane clears entry_username_edit & active_copy; repopulate right before clicking Disconnect!
+    rt.update(|s, tx| {
+        s.entry_username_edit.replace_text("stale-user-before-dc");
+        let copy = tx.copy_secret("local-clip-secret-2", std::time::Duration::from_secs(30));
+        s.active_copy = Some(copy);
+        rt_tokio.block_on(async {
+            s.backend
+                .daemon_clipboard_set(&SecretText::new("daemon-clip-2"), Some(30))
+                .await
+                .unwrap();
+        });
+    });
+    assert!(rt.accessibility_action("disconnect-daemon-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.backend.is_daemon_connected());
+    assert!(!rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.revealed().is_none());
+    assert!(rt.state.backend.items().is_empty());
+    assert!(rt.state.backend.vaults().is_empty());
+    assert!(rt.state.active_copy.is_none());
+    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert_eq!(rt.state.cached_icon_pixel_count(), 0);
+    assert_eq!(rt.state.cached_icon_sha_count(), 0);
+
+    // 4. Remote mode: observing remote lock from status refresh AND lock/disconnect remote triggers unified wipe!
+    rt_tokio.block_on(async {
+        rt.state.backend.set_mode(BackendMode::Remote);
+        rt.state
+            .backend
+            .connect_remote_password(
+                &base_url,
+                "owner@example.com",
+                &SecretText::new("OwnerPassword#2026!"),
+            )
+            .await
+            .unwrap();
+        let rv = rt
+            .state
+            .backend
+            .create_vault("remote-v", "Remote V", None, VaultKind::Personal)
+            .await
+            .unwrap();
+        let ri = rt
+            .state
+            .backend
+            .create_item(
+                rv.id,
+                CreateItemRequestDto {
+                    id: None,
+                    version_id: None,
+                    item_kind: VaultItemKind::Secret,
+                    path: "remote/sec".to_owned(),
+                    folder_id: None,
+                    title: Some("Remote Secret".to_owned()),
+                    tags: vec![],
+                    summary: None,
+                    disabled: false,
+                    expires_at: None,
+                    payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-secret-val")),
+                    })),
+                    inner_ciphertext: None,
+                    inner_metadata_cipher: None,
+                    dek_id: None,
+                    dek_epoch: None,
+                    key_meta: None,
+                    cert_meta: None,
+                    login_index: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        rt.state
+            .backend
+            .reveal_item(rv.id, ri.id, None)
+            .await
+            .unwrap();
+    });
+    rt.update(|s, tx| {
+        s.entry_username_edit.replace_text("remote-user-secret");
+        let copy = tx.copy_secret("remote-clip-secret", std::time::Duration::from_secs(30));
+        s.active_copy = Some(copy);
+    });
+    assert!(rt.state.backend.revealed().is_some());
+    assert!(!rt.state.backend.items().is_empty());
+
+    // Lock the remote server out-of-band, then refresh status in DesktopApp!
+    rt_tokio.block_on(async {
+        let external = vaelsguard_client::RemoteClient::new(&base_url).unwrap();
+        external
+            .sign_in("owner@example.com", &SecretText::new("OwnerPassword#2026!"))
+            .await
+            .unwrap();
+        let _ = external.lock_server().await.unwrap();
+    });
+    rt.update(|s, tx| s.refresh_remote_status(Some(tx)));
+    rt.frame(0.0);
+    assert!(rt.state.backend.remote_status().unwrap().locked);
+    assert!(rt.state.backend.revealed().is_none());
+    assert!(rt.state.backend.items().is_empty());
+    assert!(rt.state.backend.vaults().is_empty());
+    assert!(rt.state.backend.api_keys().is_empty());
+    assert!(rt.state.backend.remote_audit().is_empty());
+    assert!(rt.state.active_copy.is_none());
+    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert_eq!(rt.state.cached_icon_pixel_count(), 0);
+
+    // Disconnect remote via UI button also runs unified wipe.
+    assert!(rt.accessibility_action("remote-admin-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.entry_username_edit.replace_text("remote-dc-user");
+        let copy = tx.copy_secret("remote-dc-clip", std::time::Duration::from_secs(30));
+        s.active_copy = Some(copy);
+    });
+    assert!(rt.accessibility_action("disconnect-remote-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.backend.is_remote_connected());
+    assert!(rt.state.active_copy.is_none());
+    assert!(rt.state.entry_username_edit.text.is_empty());
+
+    rt_tokio.block_on(async {
+        daemon.shutdown().await;
+    });
+    server_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("io-hardening.vgdb");
+    let pw = SecretBytes::from_slice(b"io-hardening-passphrase-2026");
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .init_vgdb(
+            None,
+            &db_path,
+            "primary",
+            Some(&pw),
+            None,
+            None,
+            false,
+            false,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+        )
+        .await
+        .unwrap();
+    let vid = backend.selected_vault_id().unwrap();
+    let item = backend
+        .create_item_payload(
+            vid,
+            None,
+            "files/blob",
+            Some("Blob"),
+            vec![],
+            None,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"x"))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Multi-chunk (> 8192 bytes) attach + export roundtrip & explicit 0600 mode.
+    let real_dir = dir.path().join("real").join("nested");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let payload_20k: Vec<u8> = (0..20_000).map(|i| (i % 251) as u8).collect();
+    let big_src = real_dir.join("big-secret.bin");
+    std::fs::write(&big_src, &payload_20k).unwrap();
+
+    let att = backend
+        .attach_file(vid, item.id, &big_src, "application/octet-stream")
+        .await
+        .unwrap();
+    let big_dest = real_dir.join("exported.bin");
+    backend
+        .export_attachment(vid, att.id, &big_dest)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&big_dest).unwrap(), payload_20k);
+    let mode = std::fs::symlink_metadata(&big_dest)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // 2. Multi-level symlink ancestor checks on read, write, icon import, and merge_vgdb_file.
+    let sym_root = dir.path().join("sym-ancestor");
+    symlink(dir.path().join("real"), &sym_root).unwrap();
+    let sym_nested_src = sym_root.join("nested").join("big-secret.bin");
+    let sym_nested_dest = sym_root.join("nested").join("out.bin");
+
+    let attach_sym_err = backend
+        .attach_file(vid, item.id, &sym_nested_src, "application/octet-stream")
+        .await;
+    assert!(
+        matches!(attach_sym_err, Err(ClientError::InvalidInput(_))),
+        "attach_file must reject symlinked multi-level ancestor"
+    );
+
+    let export_sym_err = backend
+        .export_attachment(vid, att.id, &sym_nested_dest)
+        .await;
+    assert!(
+        matches!(export_sym_err, Err(ClientError::InvalidInput(_))),
+        "export_attachment must reject symlinked multi-level ancestor"
+    );
+
+    let icon_file = real_dir.join("icon.png");
+    std::fs::write(&icon_file, make_test_png_4x4()).unwrap();
+    let icon_sym_err = backend
+        .import_custom_icon_file(vid, Some("sym"), sym_root.join("nested").join("icon.png"))
+        .await;
+    assert!(
+        matches!(icon_sym_err, Err(ClientError::InvalidInput(_))),
+        "import_custom_icon_file must reject symlinked multi-level ancestor"
+    );
+
+    // 3. merge_vgdb_file: symlink ancestor checks on src_path & src_keyfile_path + 256 MiB cap.
+    let other_db = real_dir.join("other.vgdb");
+    let mut other_b = DesktopBackend::new();
+    other_b
+        .init_vgdb(
+            None,
+            &other_db,
+            "p",
+            Some(&pw),
+            None,
+            None,
+            false,
+            false,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+        )
+        .await
+        .unwrap();
+    other_b.lock();
+
+    let merge_sym_src_err = backend
+        .merge_vgdb_file(
+            &sym_root.join("nested").join("other.vgdb"),
+            Some(&pw),
+            None,
+            None,
+            "default",
+            MergeStrategy::KeepBoth,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        merge_sym_src_err,
+        Err(ClientError::InvalidInput(_))
+    ));
+
+    let keyfile = real_dir.join("src.key");
+    std::fs::write(&keyfile, [0x77u8; 64]).unwrap();
+    let merge_sym_kf_err = backend
+        .merge_vgdb_file(
+            &other_db,
+            Some(&pw),
+            Some(&sym_root.join("nested").join("src.key")),
+            None,
+            "default",
+            MergeStrategy::KeepBoth,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        merge_sym_kf_err,
+        Err(ClientError::InvalidInput(_))
+    ));
+
+    // Oversized (> 256 MiB) source .vgdb file rejected before opening SQLite.
+    let oversized_db = real_dir.join("oversized.vgdb");
+    let f = std::fs::File::create(&oversized_db).unwrap();
+    f.set_len(256 * 1024 * 1024 + 1).unwrap();
+    drop(f);
+    let oversized_err = backend
+        .merge_vgdb_file(
+            &oversized_db,
+            Some(&pw),
+            None,
+            None,
+            "default",
+            MergeStrategy::KeepBoth,
+            false,
+        )
+        .await;
+    assert!(
+        matches!(
+            oversized_err,
+            Err(ClientError::InvalidInput("file exceeds size bound"))
+        ),
+        "merge_vgdb_file must enforce 256 MiB size cap, got {oversized_err:?}"
+    );
+}
