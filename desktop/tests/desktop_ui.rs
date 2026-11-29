@@ -5,28 +5,38 @@
 
 use std::sync::Arc;
 
+use age::secrecy::ExposeSecret as _;
 use rune::accesskit::Action as Ak;
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Env, Runtime};
 use serde_json::Value;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
-use vaelsguard_client::ClientError;
+use vaelsguard_client::{
+    AgeExportTarget, AgeImportIdentity, ClientError, Fido2PrfProvider as _, InMemoryClipboard,
+    InMemoryKeyringProvider, MergeStrategy, SoftwareFido2Provider, SoftwareYubiKeyProvider,
+    YubiKeyProvider as _,
+};
 use vaelsguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateItemRequestDto, ItemPayloadDto,
     KeyFormatDto, KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretFieldDto, SecretPayloadDto,
     UpdateItemRequestDto, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
-    CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, VaultItemKind,
-    VaultKind,
+    BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, KeyBytes,
+    KeyUsage, KeyVisibility, LoginBody, PasskeyAlg, Payload, SecretBody, SecretBytes, SecretText,
+    TotpAlg, TotpConfig, VaultItemKind, VaultKind,
 };
+use vaelsguard_daemon::{DaemonConfig, DaemonServer};
 use vaelsguard_desktop::{
     BackendMode, DesktopApp, DesktopBackend, ExpiryState, MAX_THEME_JSON_BYTES, RevealedPayload,
-    ThemeLoadError, ThemePreset, ThemeState, app_spec, classify_expiry, load_theme_json,
-    preset_theme_json, view,
+    ThemeLoadError, ThemePreset, ThemeState, app_spec, classify_expiry, generate_passkey_body,
+    load_theme_json, preset_theme_json, view,
 };
-use vaelsguard_seal::LocalPasswordParams;
+use vaelsguard_seal::{
+    LocalPasswordParams, PassphraseGenConfig, PasswordGenConfig, compute_hotp,
+    sha1_prefix_and_suffix,
+};
 use vaelsguard_server::{KEY_LEN, Settings, app_with};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
@@ -971,4 +981,1420 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     let spec = app_spec();
     assert_eq!(spec.title, "Vaelsguard");
     assert_eq!(spec.size, (1280.0, 820.0));
+}
+
+fn make_test_png_4x4() -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        let pixels = [0x38u8, 0xBD, 0xF8, 0xFF].repeat(16);
+        writer.write_image_data(&pixels).unwrap();
+    }
+    out
+}
+
+#[tokio::test]
+async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("app").join("cfg").join("config.json");
+    let db1 = dir.path().join("work.vgdb");
+    let db2 = dir.path().join("personal.vgdb");
+
+    let pw1 = SecretBytes::from_slice(b"work-vgdb-passphrase-2026");
+    let pw2 = SecretBytes::from_slice(b"personal-vgdb-passphrase-2026");
+
+    let yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x33; 32])));
+    let fido = Arc::new(SoftwareFido2Provider::new(KeyBytes::new([0x77; 32])));
+    let keyring = Arc::new(InMemoryKeyringProvider::new());
+
+    // Sanity-check deterministic software YubiKey & FIDO2 providers.
+    let yk_resp = yk.challenge_response(1, &[0x11; 32]).await.unwrap();
+    assert_eq!(yk_resp.expose().len(), 20);
+    let fido_prf = fido.evaluate_prf(b"cred-1", &[0x22; 32]).await.unwrap();
+    assert_eq!(fido_prf.expose().len(), 32);
+
+    let mut backend = DesktopBackend::new();
+    backend.set_providers(Some(yk), Some(fido), Some(keyring.clone()));
+    backend.load_config_from(&cfg_path).unwrap();
+
+    // 1. Pre-check anti-collapse invariant: rejecting before writing prevents orphan .vgdb files!
+    let orphan_db = dir.path().join("orphan-anti-collapse.vgdb");
+    let precheck_err = backend
+        .init_vgdb(
+            Some("orphan"),
+            &orphan_db,
+            "bad-combo",
+            Some(&pw1),
+            None,
+            None,
+            true,
+            true,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+        )
+        .await;
+    assert!(matches!(precheck_err, Err(ClientError::Forbidden)));
+    assert!(
+        !orphan_db.exists(),
+        "anti-collapse pre-check must prevent creating orphan .vgdb on disk"
+    );
+
+    // Multi-.vgdb init (work + personal) with OS Keyring anti-collapse guard & password caching.
+    backend
+        .init_vgdb(
+            Some("work"),
+            &db1,
+            "pw-keyring",
+            Some(&pw1),
+            None,
+            None,
+            true,
+            false,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.vaults().len(), 1);
+    assert_eq!(backend.vaults()[0].slug, "default");
+    // Anti-collapse invariant: caching unlock password in keyring MUST be refused when slot includes OsKeyring.
+    let slot_id = backend.unlock_slots()[0].id;
+    let anti_collapse = backend
+        .cache_unlock_password_in_keyring(slot_id, &pw1)
+        .await;
+    assert!(matches!(anti_collapse, Err(ClientError::Forbidden)));
+
+    // Second .vgdb (personal) with password-only + cached password in OS Keyring.
+    backend
+        .init_vgdb(
+            Some("personal"),
+            &db2,
+            "pw-cached",
+            Some(&pw2),
+            None,
+            None,
+            false,
+            true,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.db_profiles().len(), 2);
+    assert_eq!(backend.active_db_alias(), Some("personal"));
+    assert!(cfg_path.exists());
+
+    // Switch back to "work" and unlock via Password + OsKeyring provider!
+    let switched_path = backend.switch_vgdb_profile("work").await.unwrap();
+    assert_eq!(switched_path, db1);
+    assert!(!backend.is_local_unlocked());
+    backend
+        .unlock_with_factors(
+            &db1,
+            None,
+            Some(&pw1),
+            None,
+            None,
+            true,
+            false,
+            1,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(backend.is_local_unlocked());
+    let default_vault_id = backend.selected_vault_id().unwrap();
+
+    // 2. Nested groups (create, rename, move, trash) + custom PNG icon import.
+    assert_eq!(BUILTIN_ICONS.len(), 16);
+    let g_root = backend
+        .create_group(default_vault_id, None, "Infra", Some("server"), None)
+        .await
+        .unwrap();
+    let g_child = backend
+        .create_group(
+            default_vault_id,
+            Some(g_root.id),
+            "Databases",
+            Some("db"),
+            None,
+        )
+        .await
+        .unwrap();
+    let g_tmp = backend
+        .create_group(default_vault_id, Some(g_child.id), "OldName", None, None)
+        .await
+        .unwrap();
+    let g_renamed = backend
+        .rename_group(default_vault_id, g_tmp.id, "Staging", g_tmp.row_version)
+        .await
+        .unwrap();
+    assert_eq!(g_renamed.name.as_deref(), Some("Staging"));
+    backend
+        .move_group(default_vault_id, g_renamed.id, None, g_renamed.row_version)
+        .await
+        .unwrap();
+    let g_trash = backend
+        .create_group(default_vault_id, None, "Ephemeral", None, None)
+        .await
+        .unwrap();
+    backend
+        .trash_group(default_vault_id, g_trash.id, g_trash.row_version)
+        .await
+        .unwrap();
+
+    // Verify rename_group safely moves Certificate items (preserving cert_meta) and cleanly rejects
+    // groups containing a revoked Key without leaving an orphan renamed folder behind.
+    let g_cert = backend
+        .create_group(default_vault_id, None, "CertsOld", Some("cert"), None)
+        .await
+        .unwrap();
+    let _cert_in_group = backend
+        .create_item_payload(
+            default_vault_id,
+            Some(g_cert.id),
+            "certs/service-leaf",
+            Some("Service Cert"),
+            vec![],
+            None,
+            None,
+            Payload::Certificate(vaelsguard_core::CertificateBody {
+                encoding: vaelsguard_core::CertEncoding::Der,
+                leaf: vec![
+                    0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01, 0x00,
+                ],
+                chain: Vec::new(),
+            }),
+            None,
+            Some(&vaelsguard_core::api::CertMetaInputDto {
+                encoding: Some(vaelsguard_core::CertEncoding::Der),
+                fingerprint: None,
+                subject: "CN=leaf.internal".to_owned(),
+                issuer: "CN=ca.internal".to_owned(),
+                serial: "42".to_owned(),
+                not_before: "2026-01-01T00:00:00.000000Z".to_owned(),
+                not_after: "2027-01-01T00:00:00.000000Z".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+    let g_cert_renamed = backend
+        .rename_group(default_vault_id, g_cert.id, "CertsNew", g_cert.row_version)
+        .await
+        .unwrap();
+    assert_eq!(g_cert_renamed.name.as_deref(), Some("CertsNew"));
+
+    let g_revoked = backend
+        .create_group(default_vault_id, None, "RevokedKeyGroup", None, None)
+        .await
+        .unwrap();
+    let rev_key = backend
+        .create_item_payload(
+            default_vault_id,
+            Some(g_revoked.id),
+            "keys/revoked-in-group",
+            Some("Revoked Key"),
+            vec![],
+            None,
+            None,
+            Payload::Key(vaelsguard_core::KeyBody {
+                key_usage: vaelsguard_core::KeyUsage::Symmetric,
+                visibility: vaelsguard_core::KeyVisibility::Private,
+                algorithm: "aes-256-gcm".to_owned(),
+                format: vaelsguard_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
+                    b"0123456789abcdef0123456789abcdef",
+                )),
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    backend
+        .revoke_key(default_vault_id, rev_key.id, rev_key.row_version)
+        .await
+        .unwrap();
+    let folder_count_before = backend.folders().len();
+    let rev_rename = backend
+        .rename_group(
+            default_vault_id,
+            g_revoked.id,
+            "ShouldFailRename",
+            g_revoked.row_version,
+        )
+        .await;
+    assert!(matches!(rev_rename, Err(ClientError::KeyRevoked)));
+    assert_eq!(backend.folders().len(), folder_count_before);
+
+    let png_bytes = make_test_png_4x4();
+    let custom_icon = backend
+        .import_custom_icon_bytes(default_vault_id, Some("corp-logo"), &png_bytes)
+        .await
+        .unwrap();
+    backend
+        .set_group_icon(
+            default_vault_id,
+            g_root.id,
+            Some(&custom_icon.id),
+            g_root.row_version,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.folder_icon_id(g_root.id),
+        Some(custom_icon.id.as_str())
+    );
+
+    // 3. Passkey creation & reveal + KV tags + group/tag filtering + custom fields + attachments.
+    let pk_body = generate_passkey_body(
+        "vault.example.com",
+        "Example Vault",
+        "alice@example.com",
+        PasskeyAlg::Ed25519,
+    )
+    .unwrap();
+    let pk_item = backend
+        .create_passkey_item(
+            default_vault_id,
+            Some(g_child.id),
+            "passkeys/alice",
+            Some("Alice Passkey"),
+            vec!["fido".to_owned()],
+            Some(&custom_icon.id),
+            pk_body,
+        )
+        .await
+        .unwrap();
+    backend
+        .set_item_tags(
+            default_vault_id,
+            pk_item.id,
+            &[("env", Some("prod")), ("team", Some("sec"))],
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.selected_item_tags().len(), 2);
+
+    // Group + KV tag filter check.
+    backend.set_folder_filter(Some(g_child.id));
+    backend.set_tag_filter(Some(("env".to_owned(), Some("prod".to_owned()))));
+    backend.refresh_items().await.unwrap();
+    assert_eq!(backend.items().len(), 1);
+    assert_eq!(backend.items()[0].id, pk_item.id);
+    backend.set_folder_filter(None);
+    backend.set_tag_filter(None);
+    backend.refresh_items().await.unwrap();
+
+    // Reveal Passkey & verify Debug + display redaction of private_key hex.
+    let pk_revealed = backend
+        .reveal_item(default_vault_id, pk_item.id, None)
+        .await
+        .unwrap();
+    let pk_priv_hex: String = match &pk_revealed.payload {
+        RevealedPayload::Passkey {
+            rp_id,
+            alg,
+            sign_count,
+            private_key,
+            ..
+        } => {
+            assert_eq!(rp_id.as_str(), "vault.example.com");
+            assert_eq!(*alg, PasskeyAlg::Ed25519);
+            assert_eq!(*sign_count, 0);
+            private_key
+                .expose()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+        other => panic!("expected passkey revealed payload, got {other:?}"),
+    };
+    assert!(
+        !pk_revealed.as_display_text().contains(&pk_priv_hex),
+        "RevealedSecret::as_display_text() must redact Passkey private_key hex"
+    );
+    assert!(!format!("{pk_revealed:?}").contains(&pk_priv_hex));
+    assert!(!format!("{backend:?}").contains(&pk_priv_hex));
+
+    // Encrypted custom fields on a Secret entry.
+    let sec_item = backend
+        .create_item_payload(
+            default_vault_id,
+            Some(g_root.id),
+            "app/service-secret",
+            Some("Service Secret"),
+            vec![],
+            Some("shield"),
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                b"service-opaque-token",
+            ))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    backend
+        .set_item_custom_fields(
+            default_vault_id,
+            sec_item.id,
+            vec![CustomField {
+                name: "region".to_owned(),
+                kind: CustomFieldKind::Hidden,
+                value: SecretBytes::from_slice(b"us-east-1"),
+            }],
+        )
+        .await
+        .unwrap();
+    let sec_rev = backend
+        .reveal_item(default_vault_id, sec_item.id, None)
+        .await
+        .unwrap();
+    assert_eq!(sec_rev.custom_fields.len(), 1);
+    assert_eq!(sec_rev.custom_fields[0].as_display_text(), "us-east-1");
+    assert!(!format!("{backend:?}").contains("us-east-1"));
+
+    // Encrypted attachment round-trip (metadata list + export decrypted + delete).
+    let att_payload = SecretBytes::from_slice(b"encrypted-attachment-roundtrip-bytes");
+    let att_meta = backend
+        .put_attachment_bytes(
+            default_vault_id,
+            pk_item.id,
+            "backup-codes.txt",
+            "text/plain",
+            &att_payload,
+        )
+        .await
+        .unwrap();
+    backend
+        .select_item(default_vault_id, pk_item.id)
+        .await
+        .unwrap();
+    assert_eq!(backend.selected_attachments().len(), 1);
+    let att_dest = dir.path().join("exported-attachment.txt");
+    backend
+        .export_attachment(default_vault_id, att_meta.id, &att_dest)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&att_dest).unwrap(),
+        b"encrypted-attachment-roundtrip-bytes"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&att_dest)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let sym_dest = dir.path().join("sym-export.txt");
+        std::os::unix::fs::symlink(&att_dest, &sym_dest).unwrap();
+        let sym_export_res = backend
+            .export_attachment(default_vault_id, att_meta.id, &sym_dest)
+            .await;
+        assert!(
+            sym_export_res.is_err(),
+            "must reject symlinked export target"
+        );
+
+        let sym_att_res = backend
+            .attach_file(default_vault_id, pk_item.id, &sym_dest, "text/plain")
+            .await;
+        assert!(sym_att_res.is_err(), "must reject symlinked attach source");
+
+        let icon_src = dir.path().join("real-icon.png");
+        std::fs::write(&icon_src, &png_bytes).unwrap();
+        let sym_icon = dir.path().join("sym-icon.png");
+        std::os::unix::fs::symlink(&icon_src, &sym_icon).unwrap();
+        let sym_icon_res = backend
+            .import_custom_icon_file(default_vault_id, Some("sym-bad"), &sym_icon)
+            .await;
+        assert!(sym_icon_res.is_err(), "must reject symlinked icon source");
+    }
+    backend
+        .delete_attachment(default_vault_id, att_meta.id, pk_item.id)
+        .await
+        .unwrap();
+    assert!(backend.selected_attachments().is_empty());
+
+    // 4. Live TOTP & atomic HOTP increment on a Login item.
+    let otp_secret = SecretBytes::from_slice(b"12345678901234567890");
+    let login_payload = Payload::Extended {
+        inner: Box::new(Payload::Login(LoginBody {
+            username: SecretBytes::from_slice(b"alice"),
+            password: SecretBytes::from_slice(b"login-pass-2026"),
+            totp: Some(TotpConfig {
+                alg: TotpAlg::Sha1,
+                digits: 6,
+                period_secs: 30,
+                secret: SecretBytes::from_slice(otp_secret.expose()),
+            }),
+            urls: vec![SecretText::new("https://vault.example.com")],
+            recovery_codes: vec![],
+            custom_fields: vec![],
+            notes: SecretBytes::new(Vec::new()),
+        })),
+        custom_fields: vec![],
+        hotp: Some(HotpConfig {
+            alg: TotpAlg::Sha1,
+            digits: 6,
+            counter: 0,
+            secret: SecretBytes::from_slice(otp_secret.expose()),
+        }),
+    };
+    let login_item = backend
+        .create_item_payload(
+            default_vault_id,
+            None,
+            "web/example",
+            Some("Example Login"),
+            vec![],
+            Some("globe"),
+            None,
+            login_payload,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let totp = backend
+        .compute_totp(default_vault_id, login_item.id)
+        .await
+        .unwrap();
+    assert_eq!(totp.code.as_str().len(), 6);
+    let totp_exp = backend.totp_expires_at().unwrap();
+    assert!(!backend.expire_stale_totp_at(totp_exp - 1));
+    assert!(backend.totp_code().is_some());
+    assert!(backend.expire_stale_totp_at(totp_exp));
+    assert!(backend.totp_code().is_none());
+    // Recompute before HOTP increment check.
+    let _ = backend
+        .compute_totp(default_vault_id, login_item.id)
+        .await
+        .unwrap();
+
+    let expected_h0 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_secret, 0, 6).unwrap();
+    let expected_h1 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_secret, 1, 6).unwrap();
+    let actual_h0 = backend
+        .advance_hotp(default_vault_id, login_item.id)
+        .await
+        .unwrap()
+        .clone();
+    assert_eq!(actual_h0.as_str(), expected_h0.as_str());
+    let actual_h1 = backend
+        .advance_hotp(default_vault_id, login_item.id)
+        .await
+        .unwrap()
+        .clone();
+    assert_eq!(actual_h1.as_str(), expected_h1.as_str());
+
+    // 5. CSPRNG Password & Diceware Generator + Offline Breach Check.
+    let gen_pw = backend
+        .generate_password(&PasswordGenConfig::default())
+        .unwrap()
+        .value
+        .clone();
+    assert_eq!(gen_pw.as_str().len(), 24);
+    let gen_phrase = backend
+        .generate_passphrase(&PassphraseGenConfig::default())
+        .unwrap()
+        .value
+        .clone();
+    assert_eq!(gen_phrase.as_str().split('-').count(), 6);
+
+    let bad_pw = SecretBytes::from_slice(b"compromised-test-pw-99");
+    let split = sha1_prefix_and_suffix(&bad_pw);
+    let hashlist_path = dir.path().join("hibp-sorted.txt");
+    std::fs::write(
+        &hashlist_path,
+        format!(
+            "0000000000000000000000000000000000000000:1\n{}{}:42\nFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:1\n",
+            split.prefix(),
+            split.suffix_str()
+        ),
+    )
+    .unwrap();
+    let bad_res = backend
+        .check_password_breach_offline(&bad_pw, &hashlist_path)
+        .unwrap();
+    assert!(bad_res.compromised);
+    assert_eq!(bad_res.count, 42);
+    let safe_res = backend
+        .check_password_breach_offline(&SecretBytes::from_slice(gen_pw.as_bytes()), &hashlist_path)
+        .unwrap();
+    assert!(!safe_res.compromised);
+
+    // 6. Agent Policy CRUD + show-once vgc_* token mint.
+    backend
+        .create_or_update_agent_policy(
+            default_vault_id,
+            "ci-read",
+            Some("CI runner"),
+            GrantEffect::Allow,
+            None,
+            true,
+            None,
+            Some("**".to_owned()),
+            None,
+            None,
+            vec!["password".to_owned()],
+            true,
+            true,
+            false,
+            false,
+            vec!["/usr/bin/curl".to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(backend.agent_policies().len(), 1);
+    let pol_id = backend.agent_policies()[0].id;
+    let pol_rv = backend.agent_policies()[0].row_version;
+
+    let issued = backend
+        .issue_agent_token(default_vault_id, "ci-bot", &[pol_id], None, Some(5))
+        .await
+        .unwrap();
+    let tok_id = issued.token_id;
+    let raw_tok_copy = issued.raw_token.as_str().to_owned();
+    assert!(raw_tok_copy.starts_with("vgc_"));
+    assert!(!format!("{backend:?}").contains(&raw_tok_copy));
+    let tok_rv = backend.agent_tokens()[0].row_version;
+    backend
+        .revoke_agent_token(default_vault_id, tok_id, tok_rv)
+        .await
+        .unwrap();
+    assert!(backend.agent_tokens()[0].revoked_at.is_some());
+    backend
+        .revoke_agent_policy(default_vault_id, pol_id, pol_rv)
+        .await
+        .unwrap();
+    assert!(backend.agent_policies()[0].revoked_at.is_some());
+
+    // 7. age Export / Import + .vgdb Merge into personal.vgdb.
+    let age_id = age::x25519::Identity::generate();
+    let age_recip = age_id.to_public().to_string();
+    let age_sec = SecretText::new(age_id.to_string().expose_secret());
+    let age_path = dir.path().join("work-default.vga1.age");
+    backend
+        .export_vault_age(
+            default_vault_id,
+            &age_path,
+            &AgeExportTarget::X25519Recipients(vec![age_recip]),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(age_path.exists());
+
+    // Switch to "personal" and unlock purely via cached password in OS Keyring!
+    backend.switch_vgdb_profile("personal").await.unwrap();
+    backend
+        .unlock_with_factors(
+            &db2, None, None, None, None, true, false, 1, false, None, false,
+        )
+        .await
+        .unwrap();
+    let imp_report = backend
+        .import_vault_age(
+            "default",
+            &age_path,
+            &AgeImportIdentity::X25519Identity(age_sec),
+            MergeStrategy::KeepBoth,
+        )
+        .await
+        .unwrap();
+    assert!(imp_report.created >= 3);
+
+    // Add a unique entry in personal.vgdb, then switch to work.vgdb and merge_vgdb_file!
+    let p_vault_id = backend.selected_vault_id().unwrap();
+    backend
+        .create_item_payload(
+            p_vault_id,
+            None,
+            "personal/only-in-personal",
+            Some("Personal Only"),
+            vec![],
+            None,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"personal-val"))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    backend.switch_vgdb_profile("work").await.unwrap();
+    backend
+        .unlock_with_factors(
+            &db1,
+            None,
+            Some(&pw1),
+            None,
+            None,
+            true,
+            false,
+            1,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    // Reject self-merge & symlinked source .vgdb.
+    let self_merge = backend
+        .merge_vgdb_file(
+            &db1,
+            Some(&pw1),
+            None,
+            None,
+            "default",
+            MergeStrategy::KeepBoth,
+            false,
+        )
+        .await;
+    assert!(matches!(self_merge, Err(ClientError::InvalidInput(_))));
+    #[cfg(unix)]
+    {
+        let sym_vgdb = dir.path().join("sym-merge.vgdb");
+        std::os::unix::fs::symlink(&db2, &sym_vgdb).unwrap();
+        let sym_merge = backend
+            .merge_vgdb_file(
+                &sym_vgdb,
+                Some(&pw2),
+                None,
+                None,
+                "default",
+                MergeStrategy::KeepBoth,
+                false,
+            )
+            .await;
+        assert!(sym_merge.is_err());
+    }
+
+    let merge_report = backend
+        .merge_vgdb_file(
+            &db2,
+            Some(&pw2),
+            None,
+            None,
+            "default",
+            MergeStrategy::PreferNewer,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(merge_report.created >= 1);
+    assert!(
+        backend
+            .items()
+            .iter()
+            .any(|it| it.path == "personal/only-in-personal")
+    );
+
+    // 8. Shared DaemonServer unlock, list, reveal, and lock.
+    let daemon_dir = dir.path().join("daemon-run");
+    let daemon = DaemonServer::start_with_clipboard(
+        DaemonConfig {
+            runtime_dir: daemon_dir.clone(),
+            default_idle_lock_secs: 600,
+            default_clipboard_ttl_secs: 30,
+        },
+        Arc::new(InMemoryClipboard::new()),
+    )
+    .unwrap();
+
+    backend.lock();
+    let ping = backend.connect_daemon(Some(&daemon_dir)).await.unwrap();
+    assert!(ping.unlocked_dbs.is_empty());
+    backend
+        .unlock_with_factors(
+            &db2,
+            None,
+            Some(&pw2),
+            None,
+            None,
+            false,
+            false,
+            1,
+            false,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(backend.is_local_unlocked());
+    assert!(backend.is_daemon_unlocked());
+    assert!(!backend.vaults().is_empty());
+    assert!(!backend.items().is_empty());
+    assert_eq!(daemon.unlocked_db_paths().await.len(), 1);
+
+    // Reject merge_vgdb_file while in daemon-only mode without direct local unlock.
+    let daemon_merge_err = backend
+        .merge_vgdb_file(
+            &db1,
+            Some(&pw1),
+            None,
+            None,
+            "default",
+            MergeStrategy::KeepBoth,
+            false,
+        )
+        .await;
+    assert!(matches!(
+        daemon_merge_err,
+        Err(ClientError::InvalidInput(_))
+    ));
+
+    // Verify disconnect_daemon clears all stale cached state (vaults/items/policies/icons/tags/audit).
+    backend.disconnect_daemon();
+    assert!(!backend.is_daemon_connected());
+    assert!(!backend.is_daemon_unlocked());
+    assert!(backend.vaults().is_empty());
+    assert!(backend.items().is_empty());
+    assert!(backend.agent_policies().is_empty());
+    assert!(backend.icons().is_empty());
+    assert!(backend.vault_tags().is_empty());
+    assert!(backend.audit().is_empty());
+
+    // Reconnect and exercise lock_daemon_and_local cleanly.
+    let _ = backend.connect_daemon(Some(&daemon_dir)).await.unwrap();
+    assert!(backend.is_daemon_unlocked());
+    backend.lock_daemon_and_local().await.unwrap();
+    assert!(!backend.is_local_unlocked());
+    assert!(daemon.unlocked_db_paths().await.is_empty());
+    daemon.shutdown().await;
+}
+
+#[test]
+fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("ui-v2.vgdb");
+    let pw = SecretBytes::from_slice(b"ui-v2-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    let (vault_id, login_id, pk_id, pk_priv_hex, otp_secret) = rt_tokio.block_on(async {
+        backend
+            .init_vgdb(
+                None,
+                &db_path,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+            )
+            .await
+            .unwrap();
+        let vid = backend.selected_vault_id().unwrap();
+        let png_bytes = make_test_png_4x4();
+        let icon = backend
+            .import_custom_icon_bytes(vid, Some("ui-logo"), &png_bytes)
+            .await
+            .unwrap();
+
+        let otp_sec = SecretBytes::from_slice(b"12345678901234567890");
+        let login = backend
+            .create_item_payload(
+                vid,
+                None,
+                "corp/sso",
+                Some("Corp SSO"),
+                vec!["env=prod".to_owned()],
+                Some(&icon.id),
+                None,
+                Payload::Login(LoginBody {
+                    username: SecretBytes::from_slice(b"sso-alice"),
+                    password: SecretBytes::from_slice(b"RevealedLoginSecret#77"),
+                    totp: Some(TotpConfig {
+                        alg: TotpAlg::Sha1,
+                        digits: 6,
+                        period_secs: 30,
+                        secret: SecretBytes::from_slice(otp_sec.expose()),
+                    }),
+                    urls: vec![SecretText::new("https://sso.example.com")],
+                    recovery_codes: vec![],
+                    custom_fields: vec![CustomField {
+                        name: "backup_pin".to_owned(),
+                        kind: CustomFieldKind::Hidden,
+                        value: SecretBytes::from_slice(b"PIN-9944"),
+                    }],
+                    notes: SecretBytes::new(Vec::new()),
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let pk =
+            generate_passkey_body("sso.example.com", "Corp", "alice", PasskeyAlg::Es256).unwrap();
+        let pk_priv_hex: String = pk
+            .private_key
+            .expose()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let pk_item = backend
+            .create_passkey_item(
+                vid,
+                None,
+                "passkeys/sso",
+                Some("Corp Passkey"),
+                vec![],
+                Some("passkey"),
+                pk,
+            )
+            .await
+            .unwrap();
+        (vid, login.id, pk_item.id, pk_priv_hex, otp_sec)
+    });
+    let _ = otp_secret;
+    let rt_tokio_handle = Arc::clone(&rt_tokio);
+
+    let app = DesktopApp::with_runtime(rt_tokio, backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // 1. Verify cached icon Pixels count, Passkeys tab & reveal -> assert ZERO Passkey private_key hex or Login secret/TOTP in AccessKit!
+    assert_eq!(rt.state.cached_icon_pixel_count(), 1);
+    assert_eq!(rt.state.cached_icon_sha_count(), 1);
+    let pk_key = format!("entry-{pk_id}");
+    assert!(rt.accessibility_action(&pk_key, Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let pk_rev = rt.state.backend.revealed().unwrap();
+    assert!(!pk_rev.as_display_text().contains(&pk_priv_hex));
+    assert!(
+        !rt.accessibility_json().to_string().contains(&pk_priv_hex),
+        "AccessKit must NEVER expose Passkey private_key hex"
+    );
+
+    let tree = rt.accessibility_json();
+    assert!(find_a11y_node(&tree, "kind-passkey").is_some());
+    let login_key = format!("entry-{login_id}");
+    assert!(rt.accessibility_action(&login_key, Ak::Click, None));
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("compute-totp-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let totp_plain = rt
+        .state
+        .backend
+        .totp_code()
+        .unwrap()
+        .code
+        .as_str()
+        .to_owned();
+    assert_eq!(totp_plain.len(), 6);
+
+    let tree_detail = rt.accessibility_json();
+    assert!(find_a11y_node(&tree_detail, "revealed-payload-box").is_some());
+    assert!(find_a11y_node(&tree_detail, "totp-code-box").is_some());
+    let dump_detail = tree_detail.to_string();
+    assert!(!dump_detail.contains("RevealedLoginSecret#77"));
+    assert!(!dump_detail.contains("PIN-9944"));
+    assert!(
+        !dump_detail.contains(&totp_plain),
+        "AccessKit must NEVER expose cached TOTP code"
+    );
+
+    // 2. Generator panel -> generate CSPRNG password -> assert ZERO plaintext in AccessKit!
+    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("generate-secret-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let gen_plain = rt
+        .state
+        .backend
+        .generated_secret()
+        .unwrap()
+        .value
+        .as_str()
+        .to_owned();
+    let tree_gen = rt.accessibility_json();
+    assert!(find_a11y_node(&tree_gen, "generated-secret-box").is_some());
+    assert!(
+        !tree_gen.to_string().contains(&gen_plain),
+        "AccessKit must NEVER expose generated password"
+    );
+
+    // 3. Agent Policies panel -> create policy + mint show-once vgc_* token -> assert ZERO plaintext in AccessKit!
+    assert!(rt.accessibility_action("agent-policies-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("create-policy-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("mint-agent-token-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let vgc_plain = rt
+        .state
+        .backend
+        .last_issued_agent_token()
+        .unwrap()
+        .raw_token
+        .as_str()
+        .to_owned();
+    assert!(vgc_plain.starts_with("vgc_"));
+    let tree_agent = rt.accessibility_json();
+    assert!(find_a11y_node(&tree_agent, "issued-agent-token-box").is_some());
+    assert!(
+        !tree_agent.to_string().contains(&vgc_plain),
+        "AccessKit must NEVER expose show-once vgc_* token"
+    );
+
+    // 4. Full headless GPU render of the v2 UI.
+    rt.settle_all();
+    rt.frame(0.0);
+    let gpu = Gpu::headless();
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 1280, 820);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (1280, 820),
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    let pixels = target.read(&gpu.device);
+    assert_eq!(pixels.len(), 1280 * 820 * 4);
+
+    // 5. Populate revealed secret + TOTP + active_copy + generated password + vgc_* token together,
+    // then call on_lock() and assert EVERY SINGLE ONE is wiped!
+    assert!(rt.accessibility_action(&login_key, Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("compute-totp-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("copy-secret-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let policy_id = rt.state.backend.agent_policies()[0].id;
+    rt_tokio_handle.block_on(async {
+        rt.state
+            .backend
+            .issue_agent_token(vault_id, "lock-wipe-check", &[policy_id], None, None)
+            .await
+            .unwrap();
+    });
+    rt.update(|s, _tx| {
+        s.backend
+            .generate_password(&PasswordGenConfig::default())
+            .unwrap();
+        s.local_passphrase_edit.replace_text("pw-sensitive");
+        s.local_recovery_hex_edit.replace_text("deadbeef");
+        s.local_fido2_cred_hex_edit.replace_text("abcd1234");
+        s.entry_secret_edit.replace_text("entry-secret-tmp");
+        s.entry_username_edit.replace_text("user-tmp");
+        s.entry_url_edit.replace_text("https://secret.example");
+        s.entry_totp_uri_edit
+            .replace_text("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP");
+        s.custom_field_value_edit.replace_text("cf-secret-tmp");
+        s.age_export_passphrase_edit.replace_text("age-exp-pass");
+        s.age_import_secret_edit
+            .replace_text("AGE-SECRET-KEY-1QQQQQQQQQQQQ");
+        s.age_import_ssh_path_edit
+            .replace_text("/tmp/id_ed25519_tmp");
+        s.merge_vgdb_passphrase_edit.replace_text("merge-vgdb-pass");
+        s.remote_auth_secret_edit.replace_text("remote-auth-pass");
+        s.remote_unlock_secret_edit
+            .replace_text("remote-unlock-key");
+    });
+    assert!(rt.state.backend.revealed().is_some());
+    assert!(rt.state.backend.totp_code().is_some());
+    assert!(rt.state.backend.generated_secret().is_some());
+    assert!(rt.state.backend.last_issued_agent_token().is_some());
+    assert!(rt.state.active_copy.is_some());
+
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    assert!(!rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.revealed().is_none());
+    assert!(rt.state.backend.totp_code().is_none());
+    assert!(rt.state.backend.hotp_code().is_none());
+    assert!(rt.state.backend.generated_secret().is_none());
+    assert!(rt.state.backend.last_issued_agent_token().is_none());
+    assert!(rt.state.active_copy.is_none());
+    assert_eq!(rt.state.cached_icon_pixel_count(), 0);
+    assert_eq!(rt.state.cached_icon_sha_count(), 0);
+    assert!(rt.state.local_passphrase_edit.text.is_empty());
+    assert!(rt.state.local_recovery_hex_edit.text.is_empty());
+    assert!(rt.state.local_fido2_cred_hex_edit.text.is_empty());
+    assert!(rt.state.entry_secret_edit.text.is_empty());
+    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert!(rt.state.entry_url_edit.text.is_empty());
+    assert!(rt.state.entry_totp_uri_edit.text.is_empty());
+    assert!(rt.state.custom_field_value_edit.text.is_empty());
+    assert!(rt.state.age_export_passphrase_edit.text.is_empty());
+    assert!(rt.state.age_import_secret_edit.text.is_empty());
+    assert!(rt.state.age_import_ssh_path_edit.text.is_empty());
+    assert!(rt.state.merge_vgdb_passphrase_edit.text.is_empty());
+    assert!(rt.state.remote_auth_secret_edit.text.is_empty());
+    assert!(rt.state.remote_unlock_secret_edit.text.is_empty());
+}
+
+#[test]
+fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
+    let dir = tempdir().unwrap();
+    let db_main = dir.path().join("main-ui.vgdb");
+    let db_other = dir.path().join("other-ui.vgdb");
+    let pw = SecretBytes::from_slice(b"ui-v2-extra-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    // Prepare secondary .vgdb for merge UI testing.
+    let mut other_backend = DesktopBackend::new();
+    rt_tokio.block_on(async {
+        other_backend
+            .init_vgdb(
+                None,
+                &db_other,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+            )
+            .await
+            .unwrap();
+        let ovid = other_backend.selected_vault_id().unwrap();
+        other_backend
+            .create_item_payload(
+                ovid,
+                None,
+                "incoming/merged-from-ui",
+                Some("Merged From UI"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                    b"merged-secret-payload",
+                ))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        other_backend.lock();
+    });
+
+    // Initialize main .vgdb with two vaults, a Login (TOTP + HOTP), and a Secret entry.
+    let mut backend = DesktopBackend::new();
+    let otp_sec = SecretBytes::from_slice(b"12345678901234567890");
+    let (v1_id, v2_id, login_id, secret_id) = rt_tokio.block_on(async {
+        backend
+            .init_vgdb(
+                None,
+                &db_main,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+            )
+            .await
+            .unwrap();
+        let v1 = backend.selected_vault_id().unwrap();
+        let v2 = backend
+            .create_vault("second", "Second Vault", None, VaultKind::Personal)
+            .await
+            .unwrap()
+            .id;
+        backend.select_vault(v1).await.unwrap();
+
+        let login = backend
+            .create_item_payload(
+                v1,
+                None,
+                "corp/hotp-login",
+                Some("HOTP Login"),
+                vec!["env=prod".to_owned()],
+                None,
+                None,
+                Payload::Extended {
+                    inner: Box::new(Payload::Login(LoginBody {
+                        username: SecretBytes::from_slice(b"bob"),
+                        password: SecretBytes::from_slice(b"SwitchWipeSecret#1"),
+                        totp: Some(TotpConfig {
+                            alg: TotpAlg::Sha1,
+                            digits: 6,
+                            period_secs: 30,
+                            secret: SecretBytes::from_slice(otp_sec.expose()),
+                        }),
+                        urls: vec![],
+                        recovery_codes: vec![],
+                        custom_fields: vec![],
+                        notes: SecretBytes::new(Vec::new()),
+                    })),
+                    custom_fields: vec![],
+                    hotp: Some(HotpConfig {
+                        alg: TotpAlg::Sha1,
+                        digits: 6,
+                        counter: 0,
+                        secret: SecretBytes::from_slice(otp_sec.expose()),
+                    }),
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let sec = backend
+            .create_item_payload(
+                v1,
+                None,
+                "corp/other-secret",
+                Some("Other Secret"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                    b"other-secret-val",
+                ))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        (v1, v2, login.id, sec.id)
+    });
+
+    let rt_tokio_handle = Arc::clone(&rt_tokio);
+    let app = DesktopApp::with_runtime(rt_tokio, backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // A. HOTP increment via UI + AccessKit redaction.
+    let login_key = format!("entry-{login_id}");
+    let secret_key = format!("entry-{secret_id}");
+    assert!(rt.accessibility_action(&login_key, Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("advance-hotp-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let h0 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_sec, 0, 6).unwrap();
+    let h0_actual = rt.state.backend.hotp_code().unwrap().as_str().to_owned();
+    assert_eq!(h0_actual, h0.as_str());
+    let hotp_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&hotp_tree, "hotp-code-box").is_some());
+    assert!(!hotp_tree.to_string().contains(&h0_actual));
+
+    assert!(rt.accessibility_action("advance-hotp-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let h1 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_sec, 1, 6).unwrap();
+    assert_eq!(rt.state.backend.hotp_code().unwrap().as_str(), h1.as_str());
+
+    // B. Wipe-on-switch checks (entry switch, kind filter change, pane switch, vault switch).
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("compute-totp-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.revealed().is_some());
+    assert!(rt.state.backend.totp_code().is_some());
+    // 1. Entry switch wipes revealed & TOTP/HOTP.
+    assert!(rt.accessibility_action(&secret_key, Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.revealed().is_none());
+    assert!(rt.state.backend.totp_code().is_none());
+    assert!(rt.state.backend.hotp_code().is_none());
+
+    // 2. Kind filter change wipes revealed & TOTP.
+    assert!(rt.accessibility_action(&login_key, Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("kind-login", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.revealed().is_none());
+    assert!(rt.accessibility_action("kind-all", Ak::Click, None));
+    rt.frame(0.0);
+
+    // 3. Pane switch wipes generated password / revealed state.
+    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("generate-secret-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.generated_secret().is_some());
+    assert!(rt.accessibility_action("import-export-merge-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.generated_secret().is_none());
+
+    // 4. Vault switch wipes transient secrets cleanly.
+    rt_tokio_handle.block_on(async {
+        rt.state
+            .backend
+            .reveal_item(v1_id, login_id, None)
+            .await
+            .unwrap();
+    });
+    assert!(rt.state.backend.revealed().is_some());
+    let _ = v2_id;
+    assert!(rt.accessibility_action("vault-second", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.revealed().is_none());
+    assert!(rt.accessibility_action("vault-default", Ak::Click, None));
+    rt.frame(0.0);
+
+    // C. .age export/import + .vgdb merge via UI.
+    let age_out = dir.path().join("ui-export.vga1.age");
+    assert!(rt.accessibility_action("import-export-merge-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _tx| {
+        s.age_export_mode_idx = 2;
+        s.age_export_path_edit
+            .replace_text(age_out.to_str().unwrap());
+        s.age_export_passphrase_edit
+            .replace_text("age-ui-passphrase");
+        s.age_import_mode_idx = 2;
+        s.age_import_path_edit
+            .replace_text(age_out.to_str().unwrap());
+        s.age_import_vault_slug_edit.replace_text("second");
+        s.age_import_secret_edit.replace_text("age-ui-passphrase");
+        s.merge_vgdb_path_edit
+            .replace_text(db_other.to_str().unwrap());
+        s.merge_vgdb_passphrase_edit
+            .replace_text("ui-v2-extra-passphrase-2026");
+        s.merge_vault_slug_edit.replace_text("default");
+    });
+    assert!(rt.accessibility_action("export-age-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(age_out.exists());
+    assert!(rt.state.age_export_passphrase_edit.text.is_empty());
+
+    assert!(rt.accessibility_action("import-age-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.age_import_secret_edit.text.is_empty());
+    assert!(rt.state.backend.last_merge_report().is_some());
+
+    assert!(rt.accessibility_action("merge-vgdb-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.merge_vgdb_passphrase_edit.text.is_empty());
+    assert!(
+        rt.state
+            .backend
+            .items()
+            .iter()
+            .any(|it| it.path == "incoming/merged-from-ui")
+    );
+    assert!(find_a11y_node(&rt.accessibility_json(), "merge-report-card").is_some());
+
+    // D. Shared DaemonServer mode: "Daemon Unlocked" header badge + PutItem create via UI.
+    let daemon_dir = dir.path().join("ui-daemon");
+    let daemon = rt_tokio_handle.block_on(async {
+        DaemonServer::start_with_clipboard(
+            DaemonConfig {
+                runtime_dir: daemon_dir.clone(),
+                default_idle_lock_secs: 600,
+                default_clipboard_ttl_secs: 30,
+            },
+            Arc::new(InMemoryClipboard::new()),
+        )
+        .unwrap()
+    });
+
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    rt_tokio_handle.block_on(async {
+        let _ = rt
+            .state
+            .backend
+            .connect_daemon(Some(&daemon_dir))
+            .await
+            .unwrap();
+        rt.state
+            .backend
+            .unlock_with_factors(
+                &db_main,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    });
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+    assert!(rt.state.backend.is_daemon_unlocked());
+    assert!(
+        rt.accessibility_json()
+            .to_string()
+            .contains("Daemon Unlocked"),
+        "header must show 'Daemon Unlocked' badge when daemon holds session"
+    );
+
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _tx| {
+        s.entry_kind = VaultItemKind::Secret;
+        s.entry_path_edit.replace_text("daemon/created-via-ui");
+        s.entry_title_edit.replace_text("Daemon UI Entry");
+        s.entry_secret_edit.replace_text("daemon-secret-999");
+    });
+    assert!(rt.accessibility_action("save-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .items()
+            .iter()
+            .any(|it| it.path == "daemon/created-via-ui"),
+        "daemon PutItem via submit_entry must create item"
+    );
+    assert!(rt.state.entry_secret_edit.text.is_empty());
+
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    rt_tokio_handle.block_on(async {
+        daemon.shutdown().await;
+    });
 }

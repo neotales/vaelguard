@@ -6152,10 +6152,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelsguard-daemon"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "base64 0.22.1",
+ "directories",
+ "getrandom 0.3.4",
+ "libc",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tokio",
+ "uuid",
+ "vaelsguard-client",
+ "vaelsguard-core",
+ "vaelsguard-seal",
+ "zeroize",
+]
+
+[[package]]
 name = "vaelsguard-desktop"
 version = "0.0.0-alpha.0"
 dependencies = [
+ "age",
  "axum",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "libc",
+ "p256 0.14.0",
+ "png 0.18.1",
  "rune",
  "rune-kit",
  "serde",
@@ -6166,6 +6191,7 @@ dependencies = [
  "uuid",
  "vaelsguard-client",
  "vaelsguard-core",
+ "vaelsguard-daemon",
  "vaelsguard-seal",
  "vaelsguard-server",
  "vaelsguard-store-sqlite",
