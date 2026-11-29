@@ -33,12 +33,25 @@ fn build_probe_binary(dir: &std::path::Path) -> PathBuf {
         &src_path,
         r#"
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--sleep-ms") {
+        let ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    if args.get(1).map(String::as_str) == Some("--emit-bytes") {
+        let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        use std::io::Write;
+        let chunk = vec![b'A'; n];
+        std::io::stdout().write_all(&chunk).expect("write stdout");
+        return;
+    }
     let pass = std::env::var("DB_PASS").unwrap_or_default();
     let custom = std::env::var("TZ").unwrap_or_default();
     let ld = std::env::var("LD_PRELOAD").is_ok();
     let vg = std::env::var("VAELSGUARD_DATA_DIR").is_ok();
     let leaked_tok = std::env::var("VGC_TOKEN").is_ok();
-    println!("DB_PASS={pass}|TZ={custom}|LD={ld}|VG={vg}|TOK={leaked_tok}");
+    let has_home = std::env::var("HOME").is_ok();
+    println!("DB_PASS={pass}|TZ={custom}|LD={ld}|VG={vg}|TOK={leaked_tok}|HOME={has_home}");
 }
 "#,
     )
@@ -512,4 +525,454 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     assert!(!human_socket_path(&runtime_dir).exists());
     assert!(!agent_socket_path(&runtime_dir).exists());
     assert!(!daemon_token_path(&runtime_dir).exists());
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildcard_guard() {
+    use vaelsguard_core::api::KeyMetaInputDto;
+    use vaelsguard_core::{KeyBody, KeyBodyFormat, KeyUsage, KeyVisibility};
+
+    let dir = TempDir::new().expect("tempdir");
+    let runtime_dir = dir.path().join("run");
+    let db_path = dir.path().join("vault.vgdb");
+    let probe_bin = build_probe_binary(dir.path());
+    let probe_bin_str = probe_bin.to_str().expect("utf8 bin").to_owned();
+    let pw = SecretBytes::from_slice(b"daemon-l25-regress");
+
+    let c = LocalVaultClient::init_vgdb(
+        &db_path,
+        "slot1",
+        &[LocalFactorInput::Password(&pw)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init db");
+    drop(c);
+
+    let clipboard_backend = Arc::new(InMemoryClipboard::new());
+    let server = DaemonServer::start_with_clipboard(
+        DaemonConfig {
+            runtime_dir: runtime_dir.clone(),
+            default_idle_lock_secs: 900,
+            default_clipboard_ttl_secs: 30,
+        },
+        clipboard_backend.clone(),
+    )
+    .expect("start daemon");
+
+    let mut human = DaemonClient::connect_human(&runtime_dir)
+        .await
+        .expect("connect human");
+    let mut human2 = DaemonClient::connect_human(&runtime_dir)
+        .await
+        .expect("connect human2");
+
+    // 1. DiscoverUnlockSlots populates `factors` hints.
+    match human
+        .request(&DaemonRequest::DiscoverUnlockSlots {
+            db_path: db_path.clone(),
+            litestream: false,
+        })
+        .await
+        .expect("discover")
+    {
+        DaemonResponse::Slots(slots) => {
+            assert_eq!(slots.len(), 1);
+            assert_eq!(slots[0].factors.len(), 1);
+            assert_eq!(slots[0].factors[0].factor_idx, 0);
+        }
+        other => panic!("unexpected discover: {other:?}"),
+    }
+
+    human
+        .request(&DaemonRequest::UnlockDb {
+            db_path: db_path.clone(),
+            slot_id: None,
+            idle_ttl_secs: None,
+            litestream: false,
+            factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
+                pw.expose(),
+            ))],
+        })
+        .await
+        .expect("unlock");
+
+    // 2. Undefined frame flags bits MUST be rejected on both sockets.
+    let bad_flag_frame = human
+        .send_raw_frame(
+            Opcode::Ping as u16,
+            FLAG_DAEMON_TOKEN | 0x0002,
+            Some(server.daemon_token()),
+            &[],
+        )
+        .await
+        .expect("send bad flags");
+    assert!(matches!(
+        DaemonClient::decode_raw_response(&bad_flag_frame).expect_err("undefined flags rejected"),
+        DaemonError::Protocol(_)
+    ));
+
+    // 3. Create Secret + Private Key items, and test PutItem update propagating disabled/expires_at/icon_id.
+    let secret_payload = PayloadCodec::encode(&Payload::Secret(SecretBody::Opaque(
+        SecretBytes::from_slice(b"exec-secret-val"),
+    )))
+    .expect("encode secret");
+    let created_sec = match human
+        .request(&DaemonRequest::PutItem {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            item_id: None,
+            folder_id: None,
+            path: "app/db_pass".to_owned(),
+            title: Some("DB Pass".to_owned()),
+            tags: vec![],
+            summary: None,
+            icon_id: None,
+            disabled: false,
+            expires_at: None,
+            payload_bytes: SecretBytes::from_slice(secret_payload.expose()),
+            expected_row_version: None,
+            key_meta: None,
+            cert_meta: None,
+        })
+        .await
+        .expect("PutItem secret")
+    {
+        DaemonResponse::PutItemResult(it) => it,
+        other => panic!("unexpected PutItem: {other:?}"),
+    };
+
+    let exp_ts = vaelsguard_core::floor_micros(
+        vaelsguard_core::Timestamp::now_utc() + Duration::from_hours(24),
+    )
+    .expect("exp_ts");
+    let put_toggle = match human
+        .request(&DaemonRequest::PutItem {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            item_id: Some(created_sec.id),
+            folder_id: None,
+            path: "app/db_pass".to_owned(),
+            title: Some("DB Pass".to_owned()),
+            tags: vec![],
+            summary: None,
+            icon_id: Some("key".to_owned()),
+            disabled: true,
+            expires_at: Some(exp_ts),
+            payload_bytes: SecretBytes::from_slice(secret_payload.expose()),
+            expected_row_version: Some(created_sec.row_version),
+            key_meta: None,
+            cert_meta: None,
+        })
+        .await
+        .expect("PutItem update disabled+icon")
+    {
+        DaemonResponse::PutItemResult(it) => it,
+        other => panic!("unexpected PutItem update: {other:?}"),
+    };
+    assert!(put_toggle.disabled);
+    assert!(put_toggle.expires_at.is_some());
+    {
+        use vaelsguard_core::VaultStore as _;
+        let checker =
+            LocalVaultClient::unlock(&db_path, None, &[LocalFactorInput::Password(&pw)], false)
+                .await
+                .expect("checker unlock");
+        let v = checker.get_vault_by_slug("default").await.expect("v");
+        let raw_it = checker
+            .store()
+            .get_item(checker.tenant_id(), v.id, created_sec.id)
+            .await
+            .expect("raw get_item");
+        assert_eq!(raw_it.icon_id.as_deref(), Some("key"));
+        assert!(raw_it.disabled);
+        assert_eq!(raw_it.expires_at, Some(exp_ts));
+    }
+
+    // Re-enable for AgentExec tests.
+    human
+        .request(&DaemonRequest::PutItem {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            item_id: Some(created_sec.id),
+            folder_id: None,
+            path: "app/db_pass".to_owned(),
+            title: Some("DB Pass".to_owned()),
+            tags: vec![],
+            summary: None,
+            icon_id: None,
+            disabled: false,
+            expires_at: None,
+            payload_bytes: secret_payload,
+            expected_row_version: Some(put_toggle.row_version),
+            key_meta: None,
+            cert_meta: None,
+        })
+        .await
+        .expect("re-enable secret");
+
+    // Create a private Key item.
+    let key_payload = PayloadCodec::encode(&Payload::Key(KeyBody {
+        key_usage: KeyUsage::Signing,
+        visibility: KeyVisibility::Private,
+        algorithm: "ed25519".to_owned(),
+        format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"super-private-key-material")),
+    }))
+    .expect("encode key");
+    human
+        .request(&DaemonRequest::PutItem {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            item_id: None,
+            folder_id: None,
+            path: "app/priv_key".to_owned(),
+            title: Some("Priv Key".to_owned()),
+            tags: vec![],
+            summary: None,
+            icon_id: None,
+            disabled: false,
+            expires_at: None,
+            payload_bytes: key_payload,
+            expected_row_version: None,
+            key_meta: Some(KeyMetaInputDto {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Private,
+                algorithm: "ed25519".to_owned(),
+                fingerprint: "c".repeat(64),
+                public_blob: None,
+                comment: None,
+            }),
+            cert_meta: None,
+        })
+        .await
+        .expect("PutItem private key");
+
+    // Wildcard `"*"` policy MUST NOT allow extracting private Key material!
+    human
+        .request(&DaemonRequest::PolicyUpsert {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            policy: PolicyUpsertInput {
+                id: None,
+                name: "wildcard-policy".to_owned(),
+                description: None,
+                effect: GrantEffect::Allow,
+                folder_id: None,
+                include_subfolders: true,
+                item_id: None,
+                path_pattern: Some("app/**".to_owned()),
+                tag_key: None,
+                tag_value: None,
+                allowed_fields: vec!["*".to_owned()],
+                can_use: true,
+                can_read_meta: true,
+                can_reveal: true,
+                can_write: false,
+                allowed_commands: vec![probe_bin_str.clone()],
+                priority: 10,
+                disabled: false,
+            },
+        })
+        .await
+        .expect("PolicyUpsert wildcard");
+
+    let policies = match human
+        .request(&DaemonRequest::PolicyList {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            include_revoked: false,
+        })
+        .await
+        .expect("PolicyList")
+    {
+        DaemonResponse::Policies(p) => p,
+        other => panic!("unexpected PolicyList: {other:?}"),
+    };
+    let wildcard_pid = policies[0].id;
+
+    let wildcard_tok = match human
+        .request(&DaemonRequest::IssueAgentToken {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            label: "wildcard-runner".to_owned(),
+            policy_ids: vec![wildcard_pid],
+            expires_at: None,
+            max_uses: Some(20),
+        })
+        .await
+        .expect("IssueAgentToken")
+    {
+        DaemonResponse::IssuedToken { raw_token, .. } => raw_token,
+        other => panic!("unexpected IssueAgentToken: {other:?}"),
+    };
+
+    let mut agent = DaemonClient::connect_agent(&runtime_dir)
+        .await
+        .expect("connect agent");
+
+    // 4. Wildcard `"*"` denies private key extraction via BOTH AgentReveal AND AgentExec!
+    let rev_key_err = agent
+        .request(&DaemonRequest::AgentReveal {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            token: wildcard_tok.clone(),
+            vg_uri: "vg://default/keys/app/priv_key".to_owned(),
+        })
+        .await
+        .expect_err("wildcard '*' must deny private key AgentReveal");
+    assert!(matches!(rev_key_err, DaemonError::Forbidden(_)));
+
+    let exec_key_err = agent
+        .request(&DaemonRequest::AgentExec {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            token: wildcard_tok.clone(),
+            bindings: vec![AgentEnvBinding {
+                env_var: "PRIV_KEY".to_owned(),
+                vg_uri: "vg://default/keys/app/priv_key".to_owned(),
+            }],
+            program: probe_bin_str.clone(),
+            args: vec![],
+            extra_env: vec![],
+            cwd: None,
+            timeout_secs: 10,
+        })
+        .await
+        .expect_err("wildcard '*' must deny private key AgentExec");
+    assert!(matches!(exec_key_err, DaemonError::Forbidden(_)));
+
+    // 5. Reject HOME and VGC_* in bindings and extra_env, and reject binding colliding with TZ.
+    for (bad_env, extra) in [
+        ("HOME", vec![]),
+        ("VGC_TOKEN", vec![]),
+        ("TZ", vec![]),
+        ("DB_PASS", vec![("HOME".to_owned(), "/tmp".to_owned())]),
+        ("DB_PASS", vec![("VGC_FOO".to_owned(), "bar".to_owned())]),
+    ] {
+        let err = agent
+            .request(&DaemonRequest::AgentExec {
+                db_path: db_path.clone(),
+                vault_slug: "default".to_owned(),
+                token: wildcard_tok.clone(),
+                bindings: vec![AgentEnvBinding {
+                    env_var: bad_env.to_owned(),
+                    vg_uri: "vg://default/secrets/app/db_pass".to_owned(),
+                }],
+                program: probe_bin_str.clone(),
+                args: vec![],
+                extra_env: extra,
+                cwd: None,
+                timeout_secs: 10,
+            })
+            .await
+            .expect_err("HOME/VGC_/TZ collision must be rejected");
+        assert!(matches!(
+            err,
+            DaemonError::Forbidden(_) | DaemonError::InvalidInput(_)
+        ));
+    }
+
+    // 6. Concurrent daemon.sock request succeeds quickly while AgentExec child sleeps 500ms!
+    let db_path_c = db_path.clone();
+    let tok_c = wildcard_tok.clone();
+    let prog_c = probe_bin_str.clone();
+    let rt_dir_c = runtime_dir.clone();
+    let exec_fut = tokio::spawn(async move {
+        let mut ag = DaemonClient::connect_agent(&rt_dir_c)
+            .await
+            .expect("agent2");
+        ag.request(&DaemonRequest::AgentExec {
+            db_path: db_path_c,
+            vault_slug: "default".to_owned(),
+            token: tok_c,
+            bindings: vec![AgentEnvBinding {
+                env_var: "DB_PASS".to_owned(),
+                vg_uri: "vg://default/secrets/app/db_pass".to_owned(),
+            }],
+            program: prog_c,
+            args: vec!["--sleep-ms".to_owned(), "450".to_owned()],
+            extra_env: vec![],
+            cwd: None,
+            timeout_secs: 10,
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let start = tokio::time::Instant::now();
+    let list_res = human2
+        .request(&DaemonRequest::ListVaults {
+            db_path: db_path.clone(),
+        })
+        .await
+        .expect("concurrent ListVaults while AgentExec sleeps must succeed");
+    assert!(matches!(list_res, DaemonResponse::Vaults(_)));
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "state.unlocked lock was held across child sleep: {:?}",
+        start.elapsed()
+    );
+    let exec_sleep_res = exec_fut.await.expect("join").expect("exec sleep ok");
+    assert!(matches!(exec_sleep_res, DaemonResponse::ExecOutput(_)));
+
+    // 7. >64 KiB (90 KiB) binary AgentExecOutput framing roundtrip!
+    let big_out = match agent
+        .request(&DaemonRequest::AgentExec {
+            db_path: db_path.clone(),
+            vault_slug: "default".to_owned(),
+            token: wildcard_tok.clone(),
+            bindings: vec![AgentEnvBinding {
+                env_var: "DB_PASS".to_owned(),
+                vg_uri: "vg://default/secrets/app/db_pass".to_owned(),
+            }],
+            program: probe_bin_str.clone(),
+            args: vec!["--emit-bytes".to_owned(), "90000".to_owned()],
+            extra_env: vec![],
+            cwd: None,
+            timeout_secs: 10,
+        })
+        .await
+        .expect(">64 KiB AgentExecOutput must frame cleanly")
+    {
+        DaemonResponse::ExecOutput(out) => out,
+        other => panic!("unexpected big_out: {other:?}"),
+    };
+    assert_eq!(big_out.exit_code, Some(0));
+    assert_eq!(big_out.stdout.len(), 90_000);
+    assert!(!big_out.truncated);
+    assert!(format!("{big_out:?}").contains("[redacted]"));
+
+    // 8. Unauthenticated agent.sock call must NOT refresh idle time, and idle expiry is checked on access.
+    server
+        .set_unlocked_idle_ttl_for_test(&db_path, Duration::from_millis(80))
+        .await
+        .expect("set short ttl");
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let bad = agent
+            .request(&DaemonRequest::AgentReadMeta {
+                db_path: db_path.clone(),
+                vault_slug: "default".to_owned(),
+                token: SecretText::new("vgc_InvalidPrefx_badsecret"),
+                vg_uri: "vg://default/secrets/app/db_pass".to_owned(),
+            })
+            .await
+            .expect_err("unauth agent call must fail");
+        assert!(matches!(bad, DaemonError::Forbidden(_)));
+    }
+    let locked_err = human
+        .request(&DaemonRequest::ListVaults {
+            db_path: db_path.clone(),
+        })
+        .await
+        .expect_err("idle expired DB must lock on access despite unauth agent calls");
+    assert!(matches!(
+        locked_err,
+        DaemonError::Locked(_)
+            | DaemonError::NotFound(_)
+            | DaemonError::Client(vaelsguard_client::ClientError::Locked)
+    ));
+
+    server.shutdown().await;
 }

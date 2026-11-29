@@ -958,10 +958,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     let archive = vaelsguard_client::archive::build_vga1_archive_from_vault(&src, vault.id)
         .await
         .expect("build archive");
-    let mut encoded = encode_vga1_archive(&archive)
-        .expect("encode")
-        .expose()
-        .to_vec();
+    let mut encoded = encode_vga1_archive(&archive).expect("encode").to_vec();
     assert!(decode_vga1_archive(&encoded).is_ok());
     encoded.push(0);
     assert!(decode_vga1_archive(&encoded).is_err());
@@ -1302,4 +1299,331 @@ async fn hibp_offline_breach_check_returns_count() {
         .expect("offline miss");
     assert!(!miss.compromised);
     assert_eq!(miss.count, 0);
+}
+
+struct FailingFido2;
+
+#[async_trait::async_trait]
+impl Fido2PrfProvider for FailingFido2 {
+    async fn evaluate_prf(
+        &self,
+        _credential_id: &[u8],
+        _salt: &[u8; 32],
+    ) -> Result<KeyBytes, vaelsguard_client::ClientError> {
+        Err(vaelsguard_client::ClientError::Unavailable(
+            "no fido2 token plugged in",
+        ))
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_folder_cycle() {
+    use vaelsguard_client::{Vga1Archive, Vga1FolderRecord, Vga1VaultHeader, merge_vga1_archive};
+    use vaelsguard_core::{VaultKind, VaultSlug};
+
+    let dir = TempDir::new().expect("tempdir");
+    let pass = SecretBytes::from_slice(b"l25-regress-pass");
+
+    // 1. export_vault_age into a non-0700 directory (0755) must NOT chmod 0700 the parent dir.
+    let export_dir = dir.path().join("public_exports");
+    std::fs::create_dir(&export_dir).expect("create export_dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&export_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+    }
+
+    let src_db = dir.path().join("src.vgdb");
+    let src = LocalVaultClient::init_vgdb(
+        &src_db,
+        "pw",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init src");
+    let sv = src.get_vault_by_slug("default").await.expect("sv");
+
+    let rev_key = src
+        .create_item_payload(
+            sv.id,
+            None,
+            "keys/new-revoked",
+            Some("Revoked Key"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Private,
+                algorithm: "ed25519".to_owned(),
+                format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"revoked-seed-bytes")),
+            }),
+            Some(&KeyMetaInputDto {
+                key_usage: KeyUsage::Signing,
+                visibility: KeyVisibility::Private,
+                algorithm: "ed25519".to_owned(),
+                fingerprint: "b".repeat(64),
+                public_blob: None,
+                comment: None,
+            }),
+            None,
+        )
+        .await
+        .expect("create src key");
+    src.revoke_key_item(sv.id, rev_key.id, rev_key.row_version)
+        .await
+        .expect("revoke src key");
+
+    let hotp_secret = b"hotp-snap-secret-123";
+    src.create_item_payload(
+        sv.id,
+        None,
+        "otp/shared",
+        Some("Incoming HOTP"),
+        vec![],
+        None,
+        None,
+        false,
+        None,
+        Payload::Extended {
+            inner: Box::new(Payload::Login(LoginBody {
+                username: SecretBytes::from_slice(b"alice"),
+                password: SecretBytes::from_slice(b"new-pw"),
+                urls: vec![],
+                totp: None,
+                recovery_codes: vec![],
+                custom_fields: vec![],
+                notes: SecretBytes::from_slice(b""),
+            })),
+            custom_fields: vec![],
+            hotp: Some(HotpConfig {
+                alg: TotpAlg::Sha1,
+                secret: SecretBytes::from_slice(hotp_secret),
+                digits: 6,
+                counter: 20,
+            }),
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("create incoming hotp");
+
+    let export_file = export_dir.join("vault.vga.age");
+    let age_pass = SecretText::new("export-pass-123");
+    export_vault_age(
+        &src,
+        sv.id,
+        &export_file,
+        &AgeExportTarget::Passphrase(age_pass.clone()),
+        true,
+    )
+    .await
+    .expect("export into 0755 dir");
+    assert!(export_file.exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(&export_dir)
+            .expect("export_dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o755,
+            "export_vault_age must not chmod parent dir"
+        );
+        let file_mode = std::fs::metadata(&export_file)
+            .expect("export_file meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+    }
+
+    // 2. Atomic revoked-key merge & max_hotp propagated to displaced conflict snapshot under PreferIncoming.
+    let dst_db = dir.path().join("dst.vgdb");
+    let dst = LocalVaultClient::init_vgdb(
+        &dst_db,
+        "pw",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init dst");
+    let dv = dst.get_vault_by_slug("default").await.expect("dv");
+    dst.create_item_payload(
+        dv.id,
+        None,
+        "otp/shared",
+        Some("Local HOTP"),
+        vec![],
+        None,
+        None,
+        false,
+        None,
+        Payload::Extended {
+            inner: Box::new(Payload::Login(LoginBody {
+                username: SecretBytes::from_slice(b"alice"),
+                password: SecretBytes::from_slice(b"old-pw"),
+                urls: vec![],
+                totp: None,
+                recovery_codes: vec![],
+                custom_fields: vec![],
+                notes: SecretBytes::from_slice(b""),
+            })),
+            custom_fields: vec![],
+            hotp: Some(HotpConfig {
+                alg: TotpAlg::Sha1,
+                secret: SecretBytes::from_slice(hotp_secret),
+                digits: 6,
+                counter: 5,
+            }),
+        },
+        None,
+        None,
+    )
+    .await
+    .expect("create local hotp");
+
+    let report = import_vault_age(
+        &dst,
+        "default",
+        &export_file,
+        &AgeImportIdentity::Passphrase(age_pass),
+        MergeStrategy::PreferIncoming,
+    )
+    .await
+    .expect("import_vault_age");
+    assert_eq!(report.created, 1);
+    assert_eq!(report.conflicts.len(), 1);
+
+    let dst_items = dst
+        .list_items(dv.id, None, false, None)
+        .await
+        .expect("list dst items");
+    let merged_rev_key = dst_items
+        .iter()
+        .find(|i| i.path.as_str() == "keys/new-revoked")
+        .expect("merged revoked key");
+    let key_detail = dst
+        .get_item(dv.id, merged_rev_key.id)
+        .await
+        .expect("key detail");
+    assert!(
+        key_detail
+            .key_meta
+            .as_ref()
+            .and_then(|k| k.revoked_at.as_ref())
+            .is_some()
+    );
+    assert!(matches!(
+        dst.reveal_item_payload(dv.id, merged_rev_key.id, None)
+            .await,
+        Err(vaelsguard_client::ClientError::KeyRevoked)
+    ));
+
+    let conflict_item = dst_items
+        .iter()
+        .find(|i| i.path.as_str() == report.conflicts[0].conflict_path)
+        .expect("conflict snapshot item");
+    let conflict_payload = dst
+        .reveal_item_payload(dv.id, conflict_item.id, None)
+        .await
+        .expect("reveal conflict snapshot");
+    match conflict_payload {
+        Payload::Extended { hotp: Some(h), .. } => {
+            assert_eq!(h.counter, 20, "max_hotp must apply to conflict snapshot");
+        }
+        other => panic!("unexpected conflict snapshot payload: {other:?}"),
+    }
+
+    // 3. Folder cycles in Vga1Archive must be rejected instead of flattened to root.
+    let f_a = Id::now_v7();
+    let f_b = Id::now_v7();
+    let cyclic_archive = Vga1Archive {
+        exported_at: Timestamp::now_utc(),
+        vault: Vga1VaultHeader {
+            slug: VaultSlug::parse("default").expect("slug"),
+            name: "Default".to_owned(),
+            kind: VaultKind::Personal,
+            description: None,
+        },
+        icons: vec![],
+        folders: vec![
+            Vga1FolderRecord {
+                id: f_a,
+                parent_id: Some(f_b),
+                icon_id: None,
+                name: SecretText::new("A"),
+                icon: SecretText::new(""),
+                notes: SecretText::new(""),
+            },
+            Vga1FolderRecord {
+                id: f_b,
+                parent_id: Some(f_a),
+                icon_id: None,
+                name: SecretText::new("B"),
+                icon: SecretText::new(""),
+                notes: SecretText::new(""),
+            },
+        ],
+        items: vec![],
+        attachments: vec![],
+        links: vec![],
+    };
+    assert!(
+        merge_vga1_archive(&dst, &cyclic_archive, "default", MergeStrategy::KeepBoth)
+            .await
+            .is_err()
+    );
+
+    // 4. unlock_with_providers skips failing hardware slot when slot_id is None and falls back to Password slot.
+    let fb_db = dir.path().join("fallback.vgdb");
+    let fb_fido_prf = KeyBytes::new([0x55; 32]);
+    let fb_client = LocalVaultClient::init_vgdb(
+        &fb_db,
+        "fido-slot",
+        &[
+            LocalFactorInput::Password(&pass),
+            LocalFactorInput::Fido2HmacSecret(&fb_fido_prf),
+        ],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init fido slot");
+    let _ = fb_client
+        .add_unlock_slot(
+            "pw-fallback",
+            &[LocalFactorInput::Password(&pass)],
+            TEST_PASS_PARAMS,
+        )
+        .await
+        .expect("add pw fallback slot");
+    drop(fb_client);
+
+    let failing_fido = FailingFido2;
+    let unlocked = unlock_with_providers(
+        &fb_db,
+        None,
+        &ProviderUnlockInputs {
+            password: Some(&pass),
+            fido2: Some(&failing_fido),
+            fido2_credential_id_override: Some(b"dummy-cred"),
+            ..ProviderUnlockInputs::default()
+        },
+        false,
+    )
+    .await
+    .expect("must fall back to pw-only slot when fido2 unavailable");
+    assert!(!unlocked.is_locked());
 }

@@ -28,11 +28,13 @@ use vaelsguard_seal::LocalFactorInput;
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
-use crate::exec::{execute_agent_exec, execute_agent_read_meta, execute_agent_reveal};
+use crate::exec::{
+    execute_agent_read_meta, execute_agent_reveal, prepare_agent_exec, spawn_and_wait_agent_exec,
+};
 use crate::protocol::{
     AgentPolicyDto, DaemonRequest, DaemonResponse, DiscoverSlotDto, ErrorBody, FLAG_DAEMON_TOKEN,
-    Opcode, PingStatus, WireFactorInput, decode_request, encode_frame, policy_from_upsert_input,
-    read_frame, write_frame,
+    FactorHintDto, Opcode, PingStatus, WireFactorInput, decode_request, encode_frame,
+    policy_from_upsert_input, read_frame, write_frame,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -131,6 +133,7 @@ struct DaemonState {
     clipboard: TimedClipboard,
     reaper_wake: Notify,
     shutdown_tx: watch::Sender<bool>,
+    conn_tasks: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl DaemonState {
@@ -219,19 +222,23 @@ impl DaemonServer {
             clipboard,
             reaper_wake: Notify::new(),
             shutdown_tx,
+            conn_tasks: Mutex::new(tokio::task::JoinSet::new()),
         });
 
+        let expected_uid = current_unix_uid()?;
         let tasks = vec![
             spawn_accept_loop(
                 human_listener,
                 Arc::clone(&state),
                 SocketRole::Human,
+                expected_uid,
                 shutdown_rx.clone(),
             ),
             spawn_accept_loop(
                 agent_listener,
                 Arc::clone(&state),
                 SocketRole::Agent,
+                expected_uid,
                 shutdown_rx.clone(),
             ),
             spawn_idle_reaper(Arc::clone(&state), shutdown_rx),
@@ -288,15 +295,15 @@ impl DaemonServer {
         entry.idle_ttl = idle_ttl;
         entry.last_activity = Instant::now();
         drop(map);
-        self.state.reaper_wake.notify_waiters();
+        self.state.reaper_wake.notify_one();
         Ok(())
     }
 
-    /// Gracefully shut down listeners, lock/zeroize all unlocked DBs, clear clipboard, and unlink
-    /// sockets and `daemon.token`.
+    /// Gracefully shut down listeners, cancel/join all active connection tasks, lock/zeroize all
+    /// unlocked DBs, clear clipboard, and unlink sockets and `daemon.token`.
     pub async fn shutdown(&self) {
         let _ = self.state.shutdown_tx.send(true);
-        self.state.reaper_wake.notify_waiters();
+        self.state.reaper_wake.notify_one();
         let handles = {
             let mut guard = self.tasks.lock().await;
             std::mem::take(&mut *guard)
@@ -304,6 +311,10 @@ impl DaemonServer {
         for h in handles {
             h.abort();
             let _ = h.await;
+        }
+        {
+            let mut conns = self.state.conn_tasks.lock().await;
+            conns.shutdown().await;
         }
         self.state.lock_all_and_clear_clipboard().await;
         cleanup_runtime_artifacts(&self.runtime_dir);
@@ -313,11 +324,14 @@ impl DaemonServer {
 impl Drop for DaemonServer {
     fn drop(&mut self) {
         let _ = self.state.shutdown_tx.send(true);
-        self.state.reaper_wake.notify_waiters();
+        self.state.reaper_wake.notify_one();
         if let Ok(mut guard) = self.tasks.try_lock() {
             for h in guard.drain(..) {
                 h.abort();
             }
+        }
+        if let Ok(mut conns) = self.state.conn_tasks.try_lock() {
+            conns.abort_all();
         }
         if let Ok(mut map) = self.state.unlocked.try_lock() {
             let entries = std::mem::take(&mut *map);
@@ -325,6 +339,7 @@ impl Drop for DaemonServer {
                 entry.client.lock();
             }
         }
+        self.state.clipboard.clear_now_blocking();
         cleanup_runtime_artifacts(&self.runtime_dir);
     }
 }
@@ -345,10 +360,10 @@ fn spawn_accept_loop(
     listener: UnixListener,
     state: Arc<DaemonState>,
     role: SocketRole,
+    expected_uid: u32,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
-    let expected_uid = current_unix_uid();
 
     tokio::spawn(async move {
         loop {
@@ -375,9 +390,12 @@ fn spawn_accept_loop(
                         continue;
                     };
                     let state_c = Arc::clone(&state);
-                    tokio::spawn(async move {
+                    let conn_shutdown = shutdown_rx.clone();
+                    let mut conns = state.conn_tasks.lock().await;
+                    while conns.try_join_next().is_some() {}
+                    conns.spawn(async move {
                         let _permit = permit;
-                        Box::pin(handle_connection(stream, state_c, role)).await;
+                        Box::pin(handle_connection(stream, state_c, role, conn_shutdown)).await;
                     });
                 }
             }
@@ -385,33 +403,71 @@ fn spawn_accept_loop(
     })
 }
 
-async fn handle_connection(mut stream: UnixStream, state: Arc<DaemonState>, role: SocketRole) {
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     loop {
-        let Ok(Ok(frame)) = tokio::time::timeout(IPC_IO_TIMEOUT, read_frame(&mut stream)).await
-        else {
-            break;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn encode_error_frame(req_id: u64, err: &DaemonError) -> Option<Zeroizing<Vec<u8>>> {
+    let err_body = ErrorBody {
+        code: err.code(),
+        message: err.to_string(),
+    };
+    let json = serde_json::to_vec(&err_body).ok()?;
+    encode_frame(Opcode::ResponseErr as u16, 0, req_id, None, &json).ok()
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    state: Arc<DaemonState>,
+    role: SocketRole,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        let frame = tokio::select! {
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = tokio::time::timeout(IPC_IO_TIMEOUT, read_frame(&mut stream)) => {
+                let Ok(Ok(frame)) = res else {
+                    break;
+                };
+                frame
+            }
         };
         let req_id = frame.req_id();
         let raw_op = frame.opcode();
         let flags = frame.flags();
 
-        let resp_frame = match Box::pin(process_frame(
-            &state,
-            role,
-            raw_op,
-            flags,
-            req_id,
-            frame.body(),
-        ))
-        .await
-        {
+        let proc_res = tokio::select! {
+            () = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = Box::pin(process_frame(
+                &state,
+                role,
+                raw_op,
+                flags,
+                req_id,
+                frame.body(),
+            )) => res,
+        };
+
+        let resp_frame = match proc_res {
             Ok((resp, trigger_shutdown)) => {
-                let Ok(body) = resp.encode_body() else {
-                    break;
-                };
-                let Ok(encoded) = encode_frame(Opcode::ResponseOk as u16, 0, req_id, None, &body)
-                else {
-                    break;
+                let encoded_res = resp.encode_body().and_then(|body| {
+                    encode_frame(Opcode::ResponseOk as u16, 0, req_id, None, &body)
+                });
+                let encoded = match encoded_res {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        let Some(err_frame) = encode_error_frame(req_id, &err) else {
+                            break;
+                        };
+                        err_frame
+                    }
                 };
                 let write_ok =
                     tokio::time::timeout(IPC_IO_TIMEOUT, write_frame(&mut stream, &encoded))
@@ -419,7 +475,7 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<DaemonState>, role
                         .is_ok_and(|r| r.is_ok());
                 if trigger_shutdown {
                     let _ = state.shutdown_tx.send(true);
-                    state.reaper_wake.notify_waiters();
+                    state.reaper_wake.notify_one();
                 }
                 if !write_ok || trigger_shutdown {
                     break;
@@ -427,15 +483,7 @@ async fn handle_connection(mut stream: UnixStream, state: Arc<DaemonState>, role
                 continue;
             }
             Err(err) => {
-                let err_body = ErrorBody {
-                    code: err.code(),
-                    message: err.to_string(),
-                };
-                let Ok(json) = serde_json::to_vec(&err_body) else {
-                    break;
-                };
-                let Ok(encoded) = encode_frame(Opcode::ResponseErr as u16, 0, req_id, None, &json)
-                else {
+                let Some(encoded) = encode_error_frame(req_id, &err) else {
                     break;
                 };
                 encoded
@@ -463,7 +511,10 @@ async fn process_frame(
 
     let req_slice = match role {
         SocketRole::Human => {
-            if (flags & FLAG_DAEMON_TOKEN) == 0 || body.len() < 32 {
+            if (flags & !FLAG_DAEMON_TOKEN) != 0 {
+                return Err(DaemonError::Protocol("undefined frame flags"));
+            }
+            if flags != FLAG_DAEMON_TOKEN || body.len() < 32 {
                 return Err(DaemonError::Unauthorized("missing daemon.token"));
             }
             if !bool::from(body[..32].ct_eq(state.daemon_token.expose())) {
@@ -482,12 +533,32 @@ async fn process_frame(
                     "daemon.token not accepted on agent.sock",
                 ));
             }
+            if flags != 0 {
+                return Err(DaemonError::Protocol("undefined frame flags"));
+            }
             body
         }
     };
 
     let req = decode_request(raw_op, req_slice)?;
-    Box::pin(dispatch_request(state, req)).await
+    let res = Box::pin(dispatch_request(state, req)).await;
+    if role == SocketRole::Agent {
+        return res.map_err(collapse_agent_error);
+    }
+    res
+}
+
+fn collapse_agent_error(err: DaemonError) -> DaemonError {
+    match err {
+        DaemonError::InvalidInput(_)
+        | DaemonError::Protocol(_)
+        | DaemonError::Timeout(_)
+        | DaemonError::Client(
+            vaelsguard_client::ClientError::InvalidInput(_)
+            | vaelsguard_client::ClientError::Uri(_),
+        ) => err,
+        _ => DaemonError::Forbidden("access denied"),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -523,11 +594,27 @@ async fn dispatch_request(
                         use std::fmt::Write as _;
                         let _ = write!(&mut db_id_hex, "{b:02x}");
                     }
+                    let factor_kinds = h.factors.iter().map(|f| f.kind).collect();
+                    let factors = h
+                        .factors
+                        .into_iter()
+                        .map(|f| FactorHintDto {
+                            factor_idx: f.factor_idx,
+                            kind: f.kind,
+                            yubikey_slot: f.yubikey_slot,
+                            yubikey_domain_challenge: f.yubikey_domain_challenge,
+                            yubikey_serial: f.yubikey_serial,
+                            fido2_salt: f.fido2_salt,
+                            fido2_rp_id: f.fido2_rp_id,
+                            fido2_credential_id: f.fido2_credential_id,
+                        })
+                        .collect();
                     DiscoverSlotDto {
                         db_id_hex,
                         slot_id: h.slot_id,
                         slot_label: h.slot_label,
-                        factor_kinds: h.factors.into_iter().map(|f| f.kind).collect(),
+                        factor_kinds,
+                        factors,
                     }
                 })
                 .collect();
@@ -567,7 +654,7 @@ async fn dispatch_request(
                     },
                 );
             }
-            state.reaper_wake.notify_waiters();
+            state.reaper_wake.notify_one();
             Ok((DaemonResponse::Unlocked { db_id_hex }, false))
         }
         DaemonRequest::LockDb { db_path } => {
@@ -580,12 +667,12 @@ async fn dispatch_request(
                 entry.client.lock();
             }
             let _ = state.clipboard.clear_now().await;
-            state.reaper_wake.notify_waiters();
+            state.reaper_wake.notify_one();
             Ok((DaemonResponse::Ack, false))
         }
         DaemonRequest::LockAll => {
             state.lock_all_and_clear_clipboard().await;
-            state.reaper_wake.notify_waiters();
+            state.reaper_wake.notify_one();
             Ok((DaemonResponse::Ack, false))
         }
         DaemonRequest::Shutdown => {
@@ -594,10 +681,14 @@ async fn dispatch_request(
         }
         DaemonRequest::ListVaults { db_path } => {
             let key_path = normalize_db_path(&db_path)?;
-            let map = state.unlocked.lock().await;
-            let mut entry_guard = map;
-            let entry = get_active_entry(&mut entry_guard, &key_path)?;
-            let vaults = entry.client.list_vaults().await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let vaults = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                entry.client.list_vaults().await?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             let mut dtos = Vec::with_capacity(vaults.len());
             for v in vaults {
                 dtos.push(VaultDto {
@@ -632,13 +723,18 @@ async fn dispatch_request(
             query,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let items = entry
-                .client
-                .list_items(vault.id, kind, include_deleted, query.as_deref())
-                .await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let items = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                entry
+                    .client
+                    .list_items(vault.id, kind, include_deleted, query.as_deref())
+                    .await?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::Items(items), false))
         }
         DaemonRequest::GetItem {
@@ -647,10 +743,15 @@ async fn dispatch_request(
             item_id,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let detail = entry.client.get_item(vault.id, item_id).await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let detail = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                entry.client.get_item(vault.id, item_id).await?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::ItemDetail(detail), false))
         }
         DaemonRequest::RevealItem {
@@ -660,22 +761,28 @@ async fn dispatch_request(
             version_num,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let item = entry
-                .client
-                .store()
-                .get_item(entry.client.tenant_id(), vault.id, item_id)
-                .await?;
-            let payload = entry
-                .client
-                .reveal_item_payload(vault.id, item_id, version_num)
-                .await?;
-            let encoded = PayloadCodec::encode(&payload)?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let (item_kind, encoded) = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                let item = entry
+                    .client
+                    .store()
+                    .get_item(entry.client.tenant_id(), vault.id, item_id)
+                    .await?;
+                let payload = entry
+                    .client
+                    .reveal_item_payload(vault.id, item_id, version_num)
+                    .await?;
+                let encoded = PayloadCodec::encode(&payload)?;
+                (item.item_kind, encoded)
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((
                 DaemonResponse::RevealedPayload {
-                    item_kind: item.item_kind,
+                    item_kind,
                     payload_bytes: encoded,
                 },
                 false,
@@ -699,57 +806,70 @@ async fn dispatch_request(
             cert_meta,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let payload = PayloadCodec::decode(payload_bytes.expose())?;
-            let summary_dto = if let Some(id) = item_id {
-                let exp_ver = expected_row_version.ok_or(DaemonError::InvalidInput(
-                    "expected_row_version required for update",
-                ))?;
-                let updated = entry
-                    .client
-                    .update_item_payload(
-                        vault.id,
-                        id,
-                        folder_id,
-                        &path,
-                        title.as_deref(),
-                        tags,
-                        summary.as_deref(),
-                        payload,
-                        key_meta.as_ref(),
-                        cert_meta.as_ref(),
-                        exp_ver,
-                    )
-                    .await?;
-                if let Some(ref ic) = icon_id {
-                    let _ = entry
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let summary_dto = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                let payload = PayloadCodec::decode(payload_bytes.expose())?;
+                if let Some(id) = item_id {
+                    let exp_ver = expected_row_version.ok_or(DaemonError::InvalidInput(
+                        "expected_row_version required for update",
+                    ))?;
+                    let updated = entry
                         .client
-                        .set_item_icon(vault.id, id, Some(ic), updated.row_version)
+                        .update_item_payload(
+                            vault.id,
+                            id,
+                            folder_id,
+                            &path,
+                            title.as_deref(),
+                            tags,
+                            summary.as_deref(),
+                            payload,
+                            key_meta.as_ref(),
+                            cert_meta.as_ref(),
+                            exp_ver,
+                        )
                         .await?;
+                    let mut cur_ver = updated.row_version;
+                    if updated.icon_id.as_deref() != icon_id.as_deref() {
+                        let _ = entry
+                            .client
+                            .set_item_icon(vault.id, id, icon_id.as_deref(), cur_ver)
+                            .await?;
+                        cur_ver = cur_ver.saturating_add(1);
+                    }
+                    if updated.disabled != disabled || updated.expires_at != expires_at {
+                        let _ = entry
+                            .client
+                            .set_item_status(vault.id, id, disabled, expires_at, cur_ver)
+                            .await?;
+                    }
+                    entry.client.get_item(vault.id, updated.id).await?.item
+                } else {
+                    let created = entry
+                        .client
+                        .create_item_payload(
+                            vault.id,
+                            folder_id,
+                            &path,
+                            title.as_deref(),
+                            tags,
+                            summary.as_deref(),
+                            icon_id.as_deref(),
+                            disabled,
+                            expires_at,
+                            payload,
+                            key_meta.as_ref(),
+                            cert_meta.as_ref(),
+                        )
+                        .await?;
+                    entry.client.get_item(vault.id, created.id).await?.item
                 }
-                entry.client.get_item(vault.id, updated.id).await?.item
-            } else {
-                let created = entry
-                    .client
-                    .create_item_payload(
-                        vault.id,
-                        folder_id,
-                        &path,
-                        title.as_deref(),
-                        tags,
-                        summary.as_deref(),
-                        icon_id.as_deref(),
-                        disabled,
-                        expires_at,
-                        payload,
-                        key_meta.as_ref(),
-                        cert_meta.as_ref(),
-                    )
-                    .await?;
-                entry.client.get_item(vault.id, created.id).await?.item
             };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::PutItemResult(summary_dto), false))
         }
         DaemonRequest::DeleteItem {
@@ -760,20 +880,25 @@ async fn dispatch_request(
             purge,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            if purge {
-                let _ = entry
-                    .client
-                    .purge_item(vault.id, item_id, expected_row_version)
-                    .await?;
-            } else {
-                let _ = entry
-                    .client
-                    .trash_item(vault.id, item_id, expected_row_version)
-                    .await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                if purge {
+                    let _ = entry
+                        .client
+                        .purge_item(vault.id, item_id, expected_row_version)
+                        .await?;
+                } else {
+                    let _ = entry
+                        .client
+                        .trash_item(vault.id, item_id, expected_row_version)
+                        .await?;
+                }
             }
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::Ack, false))
         }
         DaemonRequest::ComputeOtp {
@@ -784,36 +909,36 @@ async fn dispatch_request(
             unix_secs,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            if is_hotp {
-                let code = entry
-                    .client
-                    .compute_and_advance_item_hotp(vault.id, item_id)
-                    .await?;
-                Ok((
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let resp = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                if is_hotp {
+                    let code = entry
+                        .client
+                        .compute_and_advance_item_hotp(vault.id, item_id)
+                        .await?;
                     DaemonResponse::Otp {
                         code,
                         remaining_secs: None,
                         period_secs: None,
-                    },
-                    false,
-                ))
-            } else {
-                let totp = entry
-                    .client
-                    .compute_item_totp(vault.id, item_id, unix_secs)
-                    .await?;
-                Ok((
+                    }
+                } else {
+                    let totp = entry
+                        .client
+                        .compute_item_totp(vault.id, item_id, unix_secs)
+                        .await?;
                     DaemonResponse::Otp {
                         code: totp.code,
                         remaining_secs: Some(totp.remaining_secs),
                         period_secs: Some(totp.period_secs),
-                    },
-                    false,
-                ))
-            }
+                    }
+                }
+            };
+            touch_active_entry(&mut map, &key_path, state);
+            Ok((resp, false))
         }
         DaemonRequest::ClipboardSet { secret, ttl_secs } => {
             let ttl = ttl_secs
@@ -835,17 +960,21 @@ async fn dispatch_request(
             include_revoked,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let pols = entry
-                .client
-                .list_agent_policies(vault.id, include_revoked)
-                .await?;
-            let dtos = pols
-                .iter()
-                .map(AgentPolicyDto::from_policy)
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let dtos = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                let pols = entry
+                    .client
+                    .list_agent_policies(vault.id, include_revoked)
+                    .await?;
+                pols.iter()
+                    .map(AgentPolicyDto::from_policy)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::Policies(dtos), false))
         }
         DaemonRequest::PolicyUpsert {
@@ -854,11 +983,16 @@ async fn dispatch_request(
             policy,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let domain = policy_from_upsert_input(entry.client.tenant_id(), vault.id, policy)?;
-            let _ = entry.client.upsert_agent_policy(&domain).await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                let domain = policy_from_upsert_input(entry.client.tenant_id(), vault.id, policy)?;
+                let _ = entry.client.upsert_agent_policy(&domain).await?;
+            }
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::Ack, false))
         }
         DaemonRequest::PolicyRevoke {
@@ -868,13 +1002,18 @@ async fn dispatch_request(
             expected_row_version,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let _ = entry
-                .client
-                .revoke_agent_policy(vault.id, policy_id, expected_row_version)
-                .await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                let _ = entry
+                    .client
+                    .revoke_agent_policy(vault.id, policy_id, expected_row_version)
+                    .await?;
+            }
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::Ack, false))
         }
         DaemonRequest::IssueAgentToken {
@@ -886,13 +1025,18 @@ async fn dispatch_request(
             max_uses,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-            let (tok, raw_token) = entry
-                .client
-                .issue_agent_token(vault.id, &label, &policy_ids, expires_at, max_uses)
-                .await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let (tok, raw_token) = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
+                entry
+                    .client
+                    .issue_agent_token(vault.id, &label, &policy_ids, expires_at, max_uses)
+                    .await?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((
                 DaemonResponse::IssuedToken {
                     token_id: tok.id,
@@ -914,30 +1058,32 @@ async fn dispatch_request(
             timeout_secs,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let map = state.unlocked.lock().await;
-            let mut guard = map;
-            let entry = get_active_entry(&mut guard, &key_path)?;
-            // Execute with map guard held? Note: spawn + wait could take up to 300s!
-            // Instead, run policy check + decryption while holding lock? Better yet, `LocalVaultClient` is not Clone,
-            // so hold lock during policy check + decrypt? Or hold lock? Wait: `SqliteVaultStore` is Clone/pool-backed,
-            // only `LocalVaultClient` is behind Mutex. If we want concurrent requests while child runs, we could
-            // release lock before waiting on child if we split spawn from wait, OR execute_agent_exec awaits child!
-            // Let's check: holding map lock during a 1s child in tests works, and to avoid blocking other DBs during a 60s child,
-            // we can drop the map lock right after spawning? Wait: `execute_agent_exec` already takes `&LocalVaultClient`!
-            // Even better: `tokio::time::timeout(AGENT_EXEC_IO_TIMEOUT, ...)` keeps it bounded.
+            let prepared = {
+                let mut map = get_active_client_checked(state, &key_path).await?;
+                let prepared = {
+                    let entry = map
+                        .get(&key_path)
+                        .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                    prepare_agent_exec(
+                        &entry.client,
+                        &vault_slug,
+                        &token,
+                        &bindings,
+                        &program,
+                        &args,
+                        &extra_env,
+                        cwd.as_ref(),
+                        timeout_secs,
+                    )
+                    .await?
+                };
+                touch_active_entry(&mut map, &key_path, state);
+                prepared
+            };
+            // `state.unlocked` mutex is released BEFORE spawning/waiting on child process!
             let output = Box::pin(tokio::time::timeout(
                 AGENT_EXEC_IO_TIMEOUT,
-                execute_agent_exec(
-                    &entry.client,
-                    &vault_slug,
-                    &token,
-                    &bindings,
-                    &program,
-                    &args,
-                    &extra_env,
-                    cwd.as_ref(),
-                    timeout_secs,
-                ),
+                spawn_and_wait_agent_exec(prepared),
             ))
             .await
             .map_err(|_| DaemonError::Timeout("agent exec timed out"))??;
@@ -950,10 +1096,14 @@ async fn dispatch_request(
             vg_uri,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let detail =
-                execute_agent_read_meta(&entry.client, &vault_slug, &token, &vg_uri).await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let detail = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                execute_agent_read_meta(&entry.client, &vault_slug, &token, &vg_uri).await?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::ItemDetail(detail), false))
         }
         DaemonRequest::AgentReveal {
@@ -963,26 +1113,85 @@ async fn dispatch_request(
             vg_uri,
         } => {
             let key_path = normalize_db_path(&db_path)?;
-            let mut map = state.unlocked.lock().await;
-            let entry = get_active_entry(&mut map, &key_path)?;
-            let secret = execute_agent_reveal(&entry.client, &vault_slug, &token, &vg_uri).await?;
+            let mut map = get_active_client_checked(state, &key_path).await?;
+            let secret = {
+                let entry = map
+                    .get(&key_path)
+                    .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                execute_agent_reveal(&entry.client, &vault_slug, &token, &vg_uri).await?
+            };
+            touch_active_entry(&mut map, &key_path, state);
             Ok((DaemonResponse::AgentSecret(secret), false))
         }
     }
 }
 
-fn get_active_entry<'a>(
-    map: &'a mut BTreeMap<PathBuf, UnlockedDbEntry>,
+async fn get_active_client_checked<'a>(
+    state: &'a Arc<DaemonState>,
     key_path: &Path,
-) -> Result<&'a mut UnlockedDbEntry, DaemonError> {
-    let entry = map
-        .get_mut(key_path)
-        .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
-    if entry.client.is_locked() {
+) -> Result<tokio::sync::MutexGuard<'a, BTreeMap<PathBuf, UnlockedDbEntry>>, DaemonError> {
+    let mut map = state.unlocked.lock().await;
+    let status = match map.get(key_path) {
+        None => return Err(DaemonError::NotFound("database is not unlocked in daemon")),
+        Some(entry) if entry.client.is_locked() => Some(false),
+        Some(entry) if Instant::now().duration_since(entry.last_activity) >= entry.idle_ttl => {
+            Some(true)
+        }
+        Some(_) => None,
+    };
+    if let Some(expired_by_idle) = status {
+        let removed = map.remove(key_path);
+        drop(map);
+        if let Some(mut entry) = removed {
+            if expired_by_idle {
+                let ts = floor_micros(Timestamp::now_utc()).ok();
+                audit_and_lock_expired_entry(entry, ts).await;
+                let _ = state.clipboard.clear_now().await;
+            } else {
+                entry.client.lock();
+            }
+        }
         return Err(DaemonError::Client(vaelsguard_client::ClientError::Locked));
     }
-    entry.last_activity = Instant::now();
-    Ok(entry)
+    Ok(map)
+}
+
+fn touch_active_entry(
+    map: &mut BTreeMap<PathBuf, UnlockedDbEntry>,
+    key_path: &Path,
+    state: &Arc<DaemonState>,
+) {
+    if let Some(entry) = map.get_mut(key_path) {
+        entry.last_activity = Instant::now();
+        state.reaper_wake.notify_one();
+    }
+}
+
+async fn audit_and_lock_expired_entry(mut entry: UnlockedDbEntry, ts: Option<Timestamp>) {
+    if let Some(now_ts) = ts {
+        let tenant_id = entry.client.tenant_id();
+        let _ = entry
+            .client
+            .store()
+            .append_audit(VaultAuditInput {
+                id: Id::now_v7(),
+                tenant_id: Some(tenant_id),
+                vault_id: None,
+                actor_kind: ActorKind::System,
+                actor_id: None,
+                token_id: None,
+                action: "local.idle_lock".to_owned(),
+                subject_kind: Some("local_unlock_slot".to_owned()),
+                subject_id: Some(entry.client.active_slot_id()),
+                outcome: AuditOutcome::Ok,
+                ip: None,
+                user_agent: None,
+                detail_code: None,
+                created_at: now_ts,
+            })
+            .await;
+    }
+    entry.client.lock();
 }
 
 fn spawn_idle_reaper(
@@ -1047,31 +1256,8 @@ async fn expire_idle_dbs(state: &Arc<DaemonState>) {
     };
     if !expired.is_empty() {
         let ts = floor_micros(Timestamp::now_utc()).ok();
-        for mut entry in expired {
-            if let Some(now_ts) = ts {
-                let tenant_id = entry.client.tenant_id();
-                let _ = entry
-                    .client
-                    .store()
-                    .append_audit(VaultAuditInput {
-                        id: Id::now_v7(),
-                        tenant_id: Some(tenant_id),
-                        vault_id: None,
-                        actor_kind: ActorKind::System,
-                        actor_id: None,
-                        token_id: None,
-                        action: "local.idle_lock".to_owned(),
-                        subject_kind: Some("local_unlock_slot".to_owned()),
-                        subject_id: Some(entry.client.active_slot_id()),
-                        outcome: AuditOutcome::Ok,
-                        ip: None,
-                        user_agent: None,
-                        detail_code: None,
-                        created_at: now_ts,
-                    })
-                    .await;
-            }
-            entry.client.lock();
+        for entry in expired {
+            audit_and_lock_expired_entry(entry, ts).await;
         }
         let _ = state.clipboard.clear_now().await;
     }
@@ -1182,22 +1368,30 @@ fn bind_secure_unix_socket(sock_path: &Path) -> Result<UnixListener, DaemonError
 }
 
 #[cfg(unix)]
-pub(crate) fn current_unix_uid() -> u32 {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+pub(crate) fn current_unix_uid() -> Result<u32, DaemonError> {
+    use std::os::unix::fs::MetadataExt;
     if let Ok(meta) = std::fs::metadata("/proc/self") {
-        return meta.uid();
+        return Ok(meta.uid());
     }
-    let probe = std::env::temp_dir().join(format!(".vaelsguard-daemon-uid-{}", Id::now_v7()));
-    if let Ok(file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&probe)
-    {
-        let uid = file.metadata().map_or(u32::MAX, |m| m.uid());
-        drop(file);
-        let _ = std::fs::remove_file(&probe);
-        return uid;
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let _guard = handle.enter();
+        let (a, _b) = UnixStream::pair()
+            .map_err(|_| DaemonError::Io("failed creating unix socket pair for uid check"))?;
+        let cred = a
+            .peer_cred()
+            .map_err(|_| DaemonError::Io("failed reading peer_cred for uid check"))?;
+        return Ok(cred.uid());
     }
-    u32::MAX
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(|_| DaemonError::Io("failed creating runtime for uid check"))?;
+    rt.block_on(async {
+        let (a, _b) = UnixStream::pair()
+            .map_err(|_| DaemonError::Io("failed creating unix socket pair for uid check"))?;
+        let cred = a
+            .peer_cred()
+            .map_err(|_| DaemonError::Io("failed reading peer_cred for uid check"))?;
+        Ok(cred.uid())
+    })
 }

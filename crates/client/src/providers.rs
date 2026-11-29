@@ -32,6 +32,8 @@ use crate::local::LocalVaultClient;
 
 const HARDWARE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLI_STDOUT_BYTES: usize = 256;
+#[cfg(unix)]
+const PINNED_CLI_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 #[cfg(unix)]
 const TRUSTED_YKMAN_PATHS: &[&str] = &[
@@ -177,6 +179,9 @@ impl YubiKeyProvider for YkmanCliProvider {
         let slot_arg = if slot == 1 { "1" } else { "2" };
 
         let mut cmd = tokio::process::Command::new(bin);
+        cmd.env_clear();
+        #[cfg(unix)]
+        cmd.env("PATH", PINNED_CLI_PATH);
         cmd.args(["otp", "calculate", slot_arg, &hex_chal])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -186,6 +191,7 @@ impl YubiKeyProvider for YkmanCliProvider {
         let mut child = cmd
             .spawn()
             .map_err(|_| ClientError::Unavailable("failed spawning ykman"))?;
+        drop(cmd);
         let out_res = tokio::time::timeout(HARDWARE_TIMEOUT, async {
             let mut stdout = child
                 .stdout
@@ -222,6 +228,7 @@ impl YubiKeyProvider for YkmanCliProvider {
             Ok(Err(e)) => return Err(e),
             Err(_) => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Err(ClientError::Timeout("ykman touch timed out"));
             }
         };
@@ -230,7 +237,12 @@ impl YubiKeyProvider for YkmanCliProvider {
     }
 }
 
-fn parse_hex_20_response(raw: &[u8]) -> Result<YubiKeyResponse, ClientError> {
+/// Parse a 40-hex-character `YubiKey` HMAC-SHA1 response into [`YubiKeyResponse`].
+///
+/// # Errors
+/// Returns [`ClientError::Decode`] if the input is not 40 valid ASCII hex digits.
+#[doc(hidden)]
+pub fn parse_hex_20_response(raw: &[u8]) -> Result<YubiKeyResponse, ClientError> {
     let trimmed = std::str::from_utf8(raw)
         .map_err(|_| ClientError::Decode)?
         .trim();
@@ -339,6 +351,24 @@ impl Fido2TokenCliProvider {
         })
     }
 
+    /// Override the `fido2-token` binary with an explicit absolute path (must exist and pass safety checks).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::InvalidInput`] if `path` is relative.
+    pub fn with_fixed_path(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ClientError> {
+        let p = path.into();
+        if !p.is_absolute() {
+            return Err(ClientError::InvalidInput(
+                "fido2-token path must be absolute",
+            ));
+        }
+        self.binary_override = Some(p);
+        Ok(self)
+    }
+
     fn resolve_binary(&self) -> Result<&Path, ClientError> {
         if let Some(ref p) = self.binary_override {
             if is_safe_executable(p) {
@@ -402,6 +432,9 @@ impl Fido2PrfProvider for Fido2TokenCliProvider {
         ));
 
         let mut cmd = tokio::process::Command::new(bin);
+        cmd.env_clear();
+        #[cfg(unix)]
+        cmd.env("PATH", PINNED_CLI_PATH);
         cmd.args(["-G", "-h", &self.device_path])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -411,14 +444,16 @@ impl Fido2PrfProvider for Fido2TokenCliProvider {
         let mut child = cmd
             .spawn()
             .map_err(|_| ClientError::Unavailable("failed spawning fido2-token"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_payload.as_bytes())
-                .await
-                .map_err(|_| ClientError::Io("failed writing fido2-token stdin"))?;
-        }
+        drop(cmd);
 
         let res = tokio::time::timeout(HARDWARE_TIMEOUT, async {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin
+                    .write_all(stdin_payload.as_bytes())
+                    .await
+                    .map_err(|_| ClientError::Io("failed writing fido2-token stdin"))?;
+                let _ = stdin.flush().await;
+            }
             let mut stdout = child
                 .stdout
                 .take()
@@ -454,6 +489,7 @@ impl Fido2PrfProvider for Fido2TokenCliProvider {
             Ok(Err(e)) => return Err(e),
             Err(_) => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Err(ClientError::Timeout("fido2-token touch timed out"));
             }
         };
@@ -479,8 +515,12 @@ fn is_safe_executable(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let Ok(uid) = crate::config::current_uid() else {
+            return false;
+        };
+        let mode = meta.permissions().mode();
+        (meta.uid() == 0 || meta.uid() == uid) && (mode & 0o022) == 0 && (mode & 0o111) != 0
     }
     #[cfg(not(unix))]
     {
@@ -643,9 +683,36 @@ impl SystemKeyringProvider {
     }
 }
 
+/// Validate a Linux `DBUS_SESSION_BUS_ADDRESS` string, rejecting multi-address lists (`;`),
+/// network transports (`tcp:`, `nonce-tcp:`), abstract sockets (`abstract=`), and control chars,
+/// requiring a single `unix:path=`, `unix:dir=`, or `unix:runtime=` address.
+#[doc(hidden)]
+#[must_use]
+pub fn is_safe_dbus_unix_address(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.len() > 4096
+        || addr.contains(';')
+        || addr.contains("tcp:")
+        || addr.contains("nonce-tcp:")
+        || addr.contains("abstract=")
+        || addr.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || addr.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Some(rest) = addr
+        .strip_prefix("unix:path=")
+        .or_else(|| addr.strip_prefix("unix:dir="))
+        .or_else(|| addr.strip_prefix("unix:runtime="))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with(',')
+}
+
 #[cfg(target_os = "linux")]
 fn linux_dbus_unix_available() -> bool {
-    std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|addr| addr.starts_with("unix:"))
+    std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|addr| is_safe_dbus_unix_address(&addr))
 }
 
 #[async_trait]
@@ -803,6 +870,24 @@ async fn open_dbus_secret_session(
 }
 
 #[cfg(target_os = "linux")]
+async fn close_dbus_secret_session(
+    conn: &zbus::Connection,
+    session_path: &zbus::zvariant::OwnedObjectPath,
+) {
+    let _ = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        conn.call_method(
+            Some("org.freedesktop.secrets"),
+            session_path.as_ref(),
+            Some("org.freedesktop.Secret.Session"),
+            "Close",
+            &(),
+        ),
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
 async fn linux_secret_service_store(
     db_id: [u8; 16],
     slot_id: Id,
@@ -838,10 +923,7 @@ async fn linux_secret_service_store(
         "application/octet-stream",
     );
 
-    let _reply: (
-        zbus::zvariant::OwnedObjectPath,
-        zbus::zvariant::OwnedObjectPath,
-    ) = tokio::time::timeout(
+    let call_res = tokio::time::timeout(
         DBUS_TIMEOUT,
         conn.call_method(
             Some("org.freedesktop.secrets"),
@@ -851,12 +933,24 @@ async fn linux_secret_service_store(
             &(props, secret_struct, true),
         ),
     )
-    .await
-    .map_err(|_| ClientError::Timeout("D-Bus CreateItem timed out"))?
-    .map_err(|_| ClientError::Unavailable("D-Bus CreateItem failed"))?
-    .body()
-    .deserialize()
-    .map_err(|_| ClientError::Decode)?;
+    .await;
+
+    close_dbus_secret_session(&conn, &session_path).await;
+
+    let (_item_path, prompt_path): (
+        zbus::zvariant::OwnedObjectPath,
+        zbus::zvariant::OwnedObjectPath,
+    ) = call_res
+        .map_err(|_| ClientError::Timeout("D-Bus CreateItem timed out"))?
+        .map_err(|_| ClientError::Unavailable("D-Bus CreateItem failed"))?
+        .body()
+        .deserialize()
+        .map_err(|_| ClientError::Decode)?;
+    if prompt_path.as_str() != "/" {
+        return Err(ClientError::Unavailable(
+            "D-Bus Secret Service requires interactive prompt",
+        ));
+    }
     Ok(())
 }
 
@@ -909,23 +1003,27 @@ async fn linux_secret_service_load(
         return Ok(None);
     };
     let session_path = open_dbus_secret_session(&conn).await?;
+    let call_res = tokio::time::timeout(
+        DBUS_TIMEOUT,
+        conn.call_method(
+            Some("org.freedesktop.secrets"),
+            item_path.as_ref(),
+            Some("org.freedesktop.Secret.Item"),
+            "GetSecret",
+            &(session_path.as_ref(),),
+        ),
+    )
+    .await;
+
+    close_dbus_secret_session(&conn, &session_path).await;
+
     let (_session, _params, val, _ct): (zbus::zvariant::OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
-        tokio::time::timeout(
-            DBUS_TIMEOUT,
-            conn.call_method(
-                Some("org.freedesktop.secrets"),
-                item_path.as_ref(),
-                Some("org.freedesktop.Secret.Item"),
-                "GetSecret",
-                &(session_path.as_ref(),),
-            ),
-        )
-        .await
-        .map_err(|_| ClientError::Timeout("D-Bus GetSecret timed out"))?
-        .map_err(|_| ClientError::Unavailable("D-Bus GetSecret failed"))?
-        .body()
-        .deserialize()
-        .map_err(|_| ClientError::Decode)?;
+        call_res
+            .map_err(|_| ClientError::Timeout("D-Bus GetSecret timed out"))?
+            .map_err(|_| ClientError::Unavailable("D-Bus GetSecret failed"))?
+            .body()
+            .deserialize()
+            .map_err(|_| ClientError::Decode)?;
     Ok(Some(SecretBytes::from_zeroizing(Zeroizing::new(val))))
 }
 
@@ -942,7 +1040,7 @@ async fn linux_secret_service_delete(
     let Some(item_path) = linux_secret_service_search(&conn, db_id, slot_id, purpose).await? else {
         return Ok(());
     };
-    let _prompt: zbus::zvariant::OwnedObjectPath = tokio::time::timeout(
+    let prompt_path: zbus::zvariant::OwnedObjectPath = tokio::time::timeout(
         DBUS_TIMEOUT,
         conn.call_method(
             Some("org.freedesktop.secrets"),
@@ -958,6 +1056,11 @@ async fn linux_secret_service_delete(
     .body()
     .deserialize()
     .map_err(|_| ClientError::Decode)?;
+    if prompt_path.as_str() != "/" {
+        return Err(ClientError::Unavailable(
+            "D-Bus Secret Service requires interactive prompt",
+        ));
+    }
     Ok(())
 }
 
@@ -1046,6 +1149,13 @@ pub async fn list_unlock_slot_hints(
     )
     .await?;
     let slots = store.list_local_unlock_slots().await?;
+    list_unlock_slot_hints_from_store(&store, &slots).await
+}
+
+async fn list_unlock_slot_hints_from_store(
+    store: &vaelsguard_store_sqlite::SqliteVaultStore,
+    slots: &[vaelsguard_core::VaultLocalUnlockSlot],
+) -> Result<Vec<UnlockSlotHint>, ClientError> {
     let root_slot = slots
         .iter()
         .min_by_key(|s| (s.created_at, s.id))
@@ -1054,7 +1164,7 @@ pub async fn list_unlock_slot_hints(
     let limits = OpenLimits::default();
 
     let mut out = Vec::new();
-    for slot in &slots {
+    for slot in slots {
         if slot.status != KeyStatus::Active {
             continue;
         }
@@ -1128,7 +1238,10 @@ pub async fn list_unlock_slot_hints(
     Ok(out)
 }
 
-fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+/// Decode an even-length ASCII hex string into raw bytes.
+#[doc(hidden)]
+#[must_use]
+pub fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     if !hex.len().is_multiple_of(2) {
         return None;
     }
@@ -1200,7 +1313,6 @@ pub async fn unlock_with_providers(
     inputs: &ProviderUnlockInputs<'_>,
     litestream_managed: bool,
 ) -> Result<LocalVaultClient, ClientError> {
-    let hints = list_unlock_slot_hints(path.as_ref(), litestream_managed).await?;
     let store = open_with_options(
         path.as_ref(),
         OpenOptions {
@@ -1211,6 +1323,7 @@ pub async fn unlock_with_providers(
     )
     .await?;
     let slots = store.list_local_unlock_slots().await?;
+    let hints = list_unlock_slot_hints_from_store(&store, &slots).await?;
     let limits = OpenLimits::default();
 
     for slot_hint in &hints {
@@ -1295,8 +1408,14 @@ pub async fn unlock_with_providers(
                         build_ok = false;
                         break;
                     };
-                    let resp = yk.challenge_response(yk_slot, &chal).await?;
-                    OwnedFactorMaterial::YubiKey(resp)
+                    match yk.challenge_response(yk_slot, &chal).await {
+                        Ok(resp) => OwnedFactorMaterial::YubiKey(resp),
+                        Err(e) if slot_id.is_some() => return Err(e),
+                        Err(_) => {
+                            build_ok = false;
+                            break;
+                        }
+                    }
                 }
                 LocalFactorKind::Fido2HmacSecret => {
                     let (Some(fido), Some(salt)) = (inputs.fido2, f.fido2_salt) else {
@@ -1311,8 +1430,14 @@ pub async fn unlock_with_providers(
                         build_ok = false;
                         break;
                     };
-                    let prf = fido.evaluate_prf(cid, &salt).await?;
-                    OwnedFactorMaterial::Fido2(prf)
+                    match fido.evaluate_prf(cid, &salt).await {
+                        Ok(prf) => OwnedFactorMaterial::Fido2(prf),
+                        Err(e) if slot_id.is_some() => return Err(e),
+                        Err(_) => {
+                            build_ok = false;
+                            break;
+                        }
+                    }
                 }
             };
             owned.push(mat);

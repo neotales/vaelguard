@@ -24,13 +24,17 @@ pub const MAX_AGENT_COMMAND_BYTES: usize = 1024;
 const BANNED_SHELLS_AND_INTERPRETERS: &[&str] = &[
     "sh",
     "bash",
+    "rbash",
     "dash",
     "zsh",
     "fish",
     "ash",
     "ksh",
+    "mksh",
     "csh",
     "tcsh",
+    "nu",
+    "elvish",
     "busybox",
     "cmd",
     "powershell",
@@ -62,7 +66,8 @@ const BANNED_SHELLS_AND_INTERPRETERS: &[&str] = &[
 ];
 
 const VERSIONED_INTERPRETER_PREFIXES: &[&str] = &[
-    "python", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit", "bash", "zsh", "pwsh",
+    "python", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit", "bash", "rbash", "zsh",
+    "ksh", "mksh", "pwsh",
 ];
 
 fn is_versioned_interpreter(stem: &str, base: &str) -> bool {
@@ -73,7 +78,7 @@ fn is_versioned_interpreter(stem: &str, base: &str) -> bool {
     rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
         && rest
             .bytes()
-            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 /// Requested capability evaluated against [`VaultAgentPolicy`] rules.

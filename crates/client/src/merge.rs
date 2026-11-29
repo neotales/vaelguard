@@ -200,9 +200,6 @@ pub async fn merge_vga1_archive(
                 src_payload,
             )
             .await?;
-            if src_revoked {
-                let _ = dst.revoke_key_item(dst_vault.id, created.id, 1).await?;
-            }
             existing_paths.insert(created.path.as_str().to_owned());
             by_kind_path.insert(key, created.clone());
             item_id_map.insert(src_item.id, created.id);
@@ -271,10 +268,26 @@ pub async fn merge_vga1_archive(
             None => effectively_revoked && dst_item.item_kind == VaultItemKind::Key,
         };
 
+        let dst_cert_meta = if dst_item.item_kind == VaultItemKind::Certificate {
+            match dst
+                .store()
+                .read_cert_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
+                .await
+            {
+                Ok(cm) => Some(cm),
+                Err(StoreError::NotFound) => None,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+
         let same_meta = items_metadata_equal(
             &dst_item,
             &dst_summary,
             &dst_tags,
+            dst_key_meta.as_ref(),
+            dst_cert_meta.as_ref(),
             src_item,
             mapped_folder_id,
             mapped_icon_id.as_deref(),
@@ -338,6 +351,7 @@ pub async fn merge_vga1_archive(
                     });
                 }
                 let _ = dst_key_in.as_mut();
+                let snap_payload = apply_hotp_counter(dp, max_hotp);
                 let snap = dst
                     .create_item_payload(
                         dst_vault.id,
@@ -349,7 +363,7 @@ pub async fn merge_vga1_archive(
                         dst_item.icon_id.as_deref(),
                         dst_item.disabled,
                         dst_item.expires_at,
-                        dp,
+                        snap_payload,
                         dst_key_in.as_ref(),
                         dst_cert_in.as_ref(),
                     )
@@ -464,11 +478,6 @@ pub async fn merge_vga1_archive(
                 incoming_payload,
             )
             .await?;
-            if src_revoked {
-                let _ = dst
-                    .revoke_key_item(dst_vault.id, created_conflict.id, 1)
-                    .await?;
-            }
             existing_paths.insert(conflict_path.clone());
             item_id_map.insert(src_item.id, created_conflict.id);
             report.conflicts.push(SyncConflict {
@@ -480,15 +489,25 @@ pub async fn merge_vga1_archive(
     }
 
     // 4. Attachments (re-seal with fresh IDs and ContextAad::attachment; deduplicate by filename+sha256).
+    let mut att_cache: HashMap<Id, Vec<(String, [u8; 32], u64)>> = HashMap::new();
     for att in &archive.attachments {
         let Some(&dst_item_id) = item_id_map.get(&att.item_id) else {
             continue;
         };
-        let existing_att = dst.list_attachment_meta(dst_vault.id, dst_item_id).await?;
-        let already_exists = existing_att.iter().any(|ea| {
-            ea.sha256 == att.sha256
-                && ea.byte_len == att.data.len() as u64
-                && ea.filename.as_str() == att.filename.as_str()
+        let cached = match att_cache.entry(dst_item_id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let metas = dst.list_attachment_meta(dst_vault.id, dst_item_id).await?;
+                let list = metas
+                    .into_iter()
+                    .map(|ea| (ea.filename.as_str().to_owned(), ea.sha256, ea.byte_len))
+                    .collect();
+                e.insert(list)
+            }
+        };
+        let att_len = att.data.len() as u64;
+        let already_exists = cached.iter().any(|(fname, sha, len)| {
+            *sha == att.sha256 && *len == att_len && fname == att.filename.as_str()
         });
         if already_exists {
             continue;
@@ -502,6 +521,7 @@ pub async fn merge_vga1_archive(
                 &att.data,
             )
             .await?;
+        cached.push((att.filename.as_str().to_owned(), att.sha256, att_len));
         report.attachments_imported += 1;
     }
 
@@ -615,11 +635,10 @@ async fn merge_folders(
     for &fid in dst_by_id.keys() {
         let mut segs = Vec::new();
         let mut cur = Some(fid);
-        let mut depth = 0usize;
+        let mut visited = HashSet::new();
         while let Some(id) = cur {
-            depth += 1;
-            if depth > 64 {
-                break;
+            if visited.len() >= 64 || !visited.insert(id) {
+                return Err(ClientError::Store(StoreError::Corrupt));
             }
             if let Some((parent, name)) = dst_by_id.get(&id) {
                 segs.push(name.clone());
@@ -645,6 +664,9 @@ async fn merge_folders(
         let mut next_remaining = Vec::new();
         let mut progressed = false;
         for f in remaining {
+            if f.parent_id == Some(f.id) {
+                return Err(ClientError::InvalidInput("folder cycle in archive"));
+            }
             let parent_ready = match f.parent_id {
                 None => true,
                 Some(pid) => folder_map.contains_key(&pid) || !src_by_id.contains_key(&pid),
@@ -654,7 +676,7 @@ async fn merge_folders(
                 continue;
             }
             progressed = true;
-            let segs = folder_segments_src(f.id, &src_by_id);
+            let segs = folder_segments_src(f.id, &src_by_id)?;
             if let Some(&existing_id) = dst_by_segments.get(&segs) {
                 folder_map.insert(f.id, existing_id);
                 continue;
@@ -686,25 +708,39 @@ async fn merge_folders(
             report.folders_created += 1;
         }
         if !progressed {
-            break;
+            return Err(ClientError::InvalidInput("folder cycle in archive"));
         }
         remaining = next_remaining;
+    }
+
+    if !remaining.is_empty() {
+        return Err(ClientError::InvalidInput(
+            "folder nesting exceeds max depth or contains cycle",
+        ));
     }
 
     Ok(folder_map)
 }
 
-fn folder_segments_src(id: Id, map: &HashMap<Id, &Vga1FolderRecord>) -> Vec<String> {
+fn folder_segments_src(
+    id: Id,
+    map: &HashMap<Id, &Vga1FolderRecord>,
+) -> Result<Vec<String>, ClientError> {
     let mut segs = Vec::new();
     let mut cur = Some(id);
-    for _ in 0..64 {
-        let Some(fid) = cur else { break };
+    let mut visited = HashSet::new();
+    while let Some(fid) = cur {
+        if visited.len() >= 64 || !visited.insert(fid) {
+            return Err(ClientError::InvalidInput(
+                "folder cycle or max depth exceeded in archive",
+            ));
+        }
         let Some(rec) = map.get(&fid) else { break };
         segs.push(rec.name.as_str().to_owned());
         cur = rec.parent_id;
     }
     segs.reverse();
-    segs
+    Ok(segs)
 }
 
 async fn create_merged_item(
@@ -723,8 +759,9 @@ async fn create_merged_item(
         .collect();
     let key_meta_in = src_item.key_meta_input();
     let cert_meta_in = src_item.cert_meta_input()?;
+    let key_revoked_at = src_item.key_meta.as_ref().and_then(|km| km.revoked_at);
     let created = dst
-        .create_item_payload(
+        .create_item_payload_with_revoked_at(
             dst_vault_id,
             folder_id,
             path,
@@ -737,6 +774,7 @@ async fn create_merged_item(
             payload,
             key_meta_in.as_ref(),
             cert_meta_in.as_ref(),
+            key_revoked_at,
         )
         .await?;
     if !src_item.tags.is_empty() {
@@ -752,10 +790,13 @@ async fn create_merged_item(
     Ok(created)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn items_metadata_equal(
     dst_item: &VaultItem,
     dst_summary: &vaelsguard_core::api::ItemSummaryDto,
     dst_tags: &[vaelsguard_core::VaultSecretTag],
+    dst_key_meta: Option<&vaelsguard_core::VaultKeyMeta>,
+    dst_cert_meta: Option<&vaelsguard_core::VaultCertMeta>,
     src_item: &Vga1ItemRecord,
     mapped_folder_id: Option<Id>,
     mapped_icon_id: Option<&str>,
@@ -771,6 +812,53 @@ fn items_metadata_equal(
     {
         return false;
     }
+
+    let mut dst_meta_tags: Vec<&str> = dst_summary.tags.iter().map(String::as_str).collect();
+    let mut src_meta_tags: Vec<&str> = src_item
+        .meta_tags
+        .iter()
+        .map(vaelsguard_core::SecretText::as_str)
+        .collect();
+    dst_meta_tags.sort_unstable();
+    src_meta_tags.sort_unstable();
+    if dst_meta_tags != src_meta_tags {
+        return false;
+    }
+
+    let key_meta_eq = match (dst_key_meta, src_item.key_meta.as_ref()) {
+        (None, None) => true,
+        (Some(d), Some(s)) => {
+            d.key_usage == s.key_usage
+                && d.visibility == s.visibility
+                && d.algorithm == s.algorithm
+                && d.fingerprint == s.fingerprint
+                && d.public_blob == s.public_blob
+                && d.comment == s.comment
+                && d.revoked_at == s.revoked_at
+        }
+        _ => false,
+    };
+    if !key_meta_eq {
+        return false;
+    }
+
+    let cert_meta_eq = match (dst_cert_meta, src_item.cert_meta.as_ref()) {
+        (None, None) => true,
+        (Some(d), Some(s)) => {
+            d.encoding == s.encoding
+                && d.fingerprint == s.fingerprint
+                && d.subject == s.subject
+                && d.issuer == s.issuer
+                && d.serial == s.serial
+                && d.not_before == s.not_before
+                && d.not_after == s.not_after
+        }
+        _ => false,
+    };
+    if !cert_meta_eq {
+        return false;
+    }
+
     let mut dst_tag_set: Vec<(&str, Option<&str>)> = dst_tags
         .iter()
         .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
