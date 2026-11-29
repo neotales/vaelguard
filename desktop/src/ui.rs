@@ -44,6 +44,7 @@ use vaelsguard_seal::{
 
 use crate::backend::{
     BackendMode, DesktopBackend, ExpiryState, classify_expiry, generate_passkey_body,
+    validate_litestream_replica_url,
 };
 use crate::theme::{ThemePreset, ThemeState};
 
@@ -448,7 +449,7 @@ impl DesktopApp {
             entry_folder_id: None,
             entry_icon_id: None,
             entry_secret_edit: TextEdit::new("").secure(),
-            entry_username_edit: TextEdit::new(""),
+            entry_username_edit: TextEdit::new("").secure(),
             entry_url_edit: TextEdit::new(""),
             entry_totp_uri_edit: TextEdit::new("").secure(),
             cert_subject_edit: TextEdit::new("CN=service.internal"),
@@ -629,6 +630,19 @@ impl DesktopApp {
         }
     }
 
+    fn wipe_session_and_caches(&mut self, tx: Option<&mut Tx>) {
+        self.custom_icon_pixels.clear();
+        self.custom_icon_pixels_by_sha.clear();
+        self.custom_icon_shas.clear();
+        self.selected_policy_ids.clear();
+        self.selected_sync_remote_vault_id = None;
+        self.wipe_transient_and_clipboard(tx);
+        if self.backend.is_daemon_connected() {
+            let rt = Arc::clone(&self.tokio_rt);
+            let _ = rt.block_on(self.backend.daemon_clipboard_clear());
+        }
+    }
+
     /// Alias for [`Self::lock_all`]: lock vault, wipe secret inputs, and clear secret clipboard.
     pub fn on_lock(&mut self, tx: &mut Tx) {
         self.lock_all(tx);
@@ -642,11 +656,7 @@ impl DesktopApp {
         } else {
             self.backend.lock();
         }
-        self.custom_icon_pixels.clear();
-        self.custom_icon_pixels_by_sha.clear();
-        self.custom_icon_shas.clear();
-        self.selected_policy_ids.clear();
-        self.wipe_transient_and_clipboard(Some(tx));
+        self.wipe_session_and_caches(Some(tx));
         self.pane = if self.backend.mode() == BackendMode::Local {
             RightPaneView::LocalUnlock
         } else {
@@ -656,6 +666,48 @@ impl DesktopApp {
             false,
             "Vault locked and decrypted buffers wiped.".to_owned(),
         ));
+    }
+
+    /// Disconnect from the shared `vaelsguard-daemon` via the unified session wipe.
+    pub fn disconnect_daemon(&mut self, tx: Option<&mut Tx>) {
+        self.wipe_session_and_caches(tx);
+        self.backend.disconnect_daemon();
+        self.pane = if self.backend.mode() == BackendMode::Local {
+            RightPaneView::LocalUnlock
+        } else {
+            RightPaneView::RemoteAdmin
+        };
+        self.set_info("Disconnected from shared daemon.");
+    }
+
+    /// Disconnect from the remote `vaelsguard-server` via the unified session wipe.
+    pub fn disconnect_remote(&mut self, tx: Option<&mut Tx>) {
+        self.wipe_session_and_caches(tx);
+        self.backend.disconnect_remote();
+        if self.backend.mode() == BackendMode::Remote {
+            self.pane = RightPaneView::RemoteAdmin;
+        }
+        self.set_info("Disconnected from remote server.");
+    }
+
+    /// Refresh remote server lock status/metadata, wiping all cached secrets and UI state if a
+    /// remote lock is observed.
+    pub fn refresh_remote_status(&mut self, tx: Option<&mut Tx>) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.refresh_remote_metadata()) {
+            Ok(()) => {
+                if self.backend.remote_status().is_some_and(|st| st.locked) {
+                    self.wipe_session_and_caches(tx);
+                    if self.backend.mode() == BackendMode::Remote {
+                        self.pane = RightPaneView::RemoteAdmin;
+                    }
+                    self.set_info("Remote server is locked; decrypted buffers wiped.");
+                } else {
+                    self.set_info("Remote server status refreshed.");
+                }
+            }
+            Err(e) => self.set_error(e),
+        }
     }
 
     fn set_error(&mut self, err: impl std::fmt::Display) {
@@ -674,10 +726,7 @@ impl DesktopApp {
     }
 
     fn switch_mode(&mut self, mode: BackendMode) {
-        self.wipe_transient_and_clipboard(None);
-        self.custom_icon_pixels.clear();
-        self.custom_icon_pixels_by_sha.clear();
-        self.custom_icon_shas.clear();
+        self.wipe_session_and_caches(None);
         self.backend.set_mode(mode);
         self.pane = match mode {
             BackendMode::Local => {
@@ -698,7 +747,12 @@ impl DesktopApp {
                     if let Err(e) = rt.block_on(self.backend.refresh_active()) {
                         self.set_error(e);
                     }
-                    RightPaneView::Detail
+                    if self.backend.remote_status().is_some_and(|st| st.locked) {
+                        self.wipe_session_and_caches(None);
+                        RightPaneView::RemoteAdmin
+                    } else {
+                        RightPaneView::Detail
+                    }
                 } else {
                     RightPaneView::RemoteAdmin
                 }
@@ -706,46 +760,25 @@ impl DesktopApp {
         };
     }
 
-    fn refresh_items_from_search(&mut self) {
+    /// Apply `search_edit` to the cached item list purely in memory and wipe transient secrets.
+    pub fn refresh_items_from_search(&mut self) {
         self.wipe_transient_and_clipboard(None);
         self.backend.set_search_query(self.search_edit.text.clone());
-        let rt = Arc::clone(&self.tokio_rt);
-        if let Err(e) = rt.block_on(self.backend.refresh_items()) {
-            self.set_error(e);
-        }
     }
 
     fn select_kind_filter(&mut self, kind: Option<VaultItemKind>) {
         self.wipe_transient_and_clipboard(None);
         self.backend.set_kind_filter(kind);
-        let rt = Arc::clone(&self.tokio_rt);
-        if self.backend.is_active_ready()
-            && let Err(e) = rt.block_on(self.backend.refresh_items())
-        {
-            self.set_error(e);
-        }
     }
 
     fn select_group_filter(&mut self, folder_id: Option<Id>) {
         self.wipe_transient_and_clipboard(None);
         self.backend.set_folder_filter(folder_id);
-        let rt = Arc::clone(&self.tokio_rt);
-        if self.backend.is_active_ready()
-            && let Err(e) = rt.block_on(self.backend.refresh_items())
-        {
-            self.set_error(e);
-        }
     }
 
     fn select_tag_filter(&mut self, tag: Option<(String, Option<String>)>) {
         self.wipe_transient_and_clipboard(None);
         self.backend.set_tag_filter(tag);
-        let rt = Arc::clone(&self.tokio_rt);
-        if self.backend.is_active_ready()
-            && let Err(e) = rt.block_on(self.backend.refresh_items())
-        {
-            self.set_error(e);
-        }
     }
 
     fn select_vault(&mut self, vault_id: Id) {
@@ -845,8 +878,7 @@ impl DesktopApp {
     }
 
     fn switch_db_profile(&mut self, alias: &str) {
-        self.wipe_transient_and_clipboard(None);
-        self.custom_icon_pixels.clear();
+        self.wipe_session_and_caches(None);
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.switch_vgdb_profile(alias)) {
             Ok(path) => {
@@ -908,13 +940,17 @@ impl DesktopApp {
         let use_yubikey = self.local_use_yubikey;
         let yubikey_slot = self.local_yubikey_slot;
         let use_fido2 = self.local_use_fido2;
-        let fido2_cred_id = (!self.local_fido2_cred_hex_edit.text.trim().is_empty())
-            .then(|| {
-                vaelsguard_client::providers::decode_hex_bytes(
-                    self.local_fido2_cred_hex_edit.text.trim(),
-                )
-            })
-            .flatten();
+        let fido2_cred_trimmed = self.local_fido2_cred_hex_edit.text.trim().to_owned();
+        let fido2_cred_id = if fido2_cred_trimmed.is_empty() {
+            None
+        } else {
+            let Some(bytes) = vaelsguard_client::providers::decode_hex_bytes(&fido2_cred_trimmed)
+            else {
+                self.set_error("FIDO2 credential ID must be valid even-length hex.");
+                return;
+            };
+            Some(bytes)
+        };
         let litestream = self.local_litestream_managed;
         self.clear_secret_inputs();
 
@@ -922,7 +958,7 @@ impl DesktopApp {
         let res = rt.block_on(async {
             if create_new {
                 self.backend
-                    .init_vgdb(
+                    .init_vgdb_with_factors(
                         (!alias.is_empty()).then_some(alias.as_str()),
                         &db_path,
                         &slot_label,
@@ -934,6 +970,10 @@ impl DesktopApp {
                         None,
                         LocalPasswordParams::default(),
                         litestream,
+                        use_yubikey,
+                        yubikey_slot,
+                        use_fido2,
+                        fido2_cred_id.as_deref(),
                     )
                     .await
             } else {
@@ -1509,16 +1549,19 @@ impl DesktopApp {
                         }
                     }
                 }
+                let username =
+                    SecretBytes::from_slice(self.entry_username_edit.text.trim().as_bytes());
+                self.entry_username_edit.replace_text("");
+                let url_trimmed = self.entry_url_edit.text.trim().to_owned();
+                self.entry_url_edit.replace_text("");
                 let login = Payload::Login(vaelsguard_core::LoginBody {
-                    username: SecretBytes::from_slice(
-                        self.entry_username_edit.text.trim().as_bytes(),
-                    ),
+                    username,
                     password: SecretBytes::from_slice(secret_text.as_bytes()),
                     totp: totp_cfg,
-                    urls: if self.entry_url_edit.text.trim().is_empty() {
+                    urls: if url_trimmed.is_empty() {
                         Vec::new()
                     } else {
-                        vec![SecretText::new(self.entry_url_edit.text.trim())]
+                        vec![SecretText::new(url_trimmed)]
                     },
                     recovery_codes: Vec::new(),
                     custom_fields: Vec::new(),
@@ -1623,26 +1666,29 @@ impl DesktopApp {
                 }),
                 None,
             )),
-            VaultItemKind::Login => Ok((
-                ItemPayloadDto::Login(LoginPayloadDto {
-                    username: WireSecretText::new(SecretText::new(
-                        self.entry_username_edit.text.trim(),
-                    )),
-                    password: WireSecretText::new(secret_text),
-                    totp: None,
-                    urls: if self.entry_url_edit.text.trim().is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![WireSecretText::new(SecretText::new(
-                            self.entry_url_edit.text.trim(),
-                        ))]
-                    },
-                    recovery_codes: Vec::new(),
-                    custom_fields: Vec::new(),
-                    notes: WireSecretText::new(SecretText::new("")),
-                }),
-                None,
-            )),
+            VaultItemKind::Login => {
+                let username =
+                    WireSecretText::new(SecretText::new(self.entry_username_edit.text.trim()));
+                self.entry_username_edit.replace_text("");
+                let url_trimmed = self.entry_url_edit.text.trim().to_owned();
+                self.entry_url_edit.replace_text("");
+                Ok((
+                    ItemPayloadDto::Login(LoginPayloadDto {
+                        username,
+                        password: WireSecretText::new(secret_text),
+                        totp: None,
+                        urls: if url_trimmed.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![WireSecretText::new(SecretText::new(url_trimmed))]
+                        },
+                        recovery_codes: Vec::new(),
+                        custom_fields: Vec::new(),
+                        notes: WireSecretText::new(SecretText::new("")),
+                    }),
+                    None,
+                ))
+            }
             VaultItemKind::Certificate => {
                 if secret_bytes.is_empty() {
                     return Err("Certificate material is required.".to_owned());
@@ -2253,11 +2299,15 @@ impl DesktopApp {
         }
     }
 
-    fn lock_remote(&mut self) {
+    fn lock_remote(&mut self, tx: Option<&mut Tx>) {
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.lock_remote()) {
+        let res = rt.block_on(self.backend.lock_remote());
+        self.wipe_session_and_caches(tx);
+        match res {
             Ok(_) => {
-                self.clear_secret_inputs();
+                if self.backend.mode() == BackendMode::Remote {
+                    self.pane = RightPaneView::RemoteAdmin;
+                }
                 self.set_info("Remote server locked.");
             }
             Err(e) => self.set_error(e),
@@ -2356,6 +2406,21 @@ fn parse_hex_32(raw: &str) -> Option<KeyBytes> {
         *dst = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(key)
+}
+
+fn litestream_yaml_is_safe(yaml: &str) -> bool {
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("- url:") {
+            let val = rest.trim();
+            let decoded = serde_json::from_str::<String>(val)
+                .unwrap_or_else(|_| val.trim_matches(|c| c == '"' || c == '\'').to_owned());
+            if validate_litestream_replica_url(&decoded).is_err() {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Build the Rune [`AppSpec`] for `vaelsguard-desktop`.
@@ -4164,11 +4229,11 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Small)
                                 .disabled(!s.backend.is_daemon_connected())
-                                .on_press(|s: &mut DesktopApp| {
-                                    s.backend.disconnect_daemon();
-                                    s.set_info("Disconnected from shared daemon.");
+                                .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
+                                    s.disconnect_daemon(Some(tx));
                                 })
-                                .build(k),
+                                .build(k)
+                                .key("disconnect-daemon-btn"),
                         ),
                 ),
         )
@@ -4835,6 +4900,7 @@ fn build_entry_editor_panel(
                         .control(
                             TextInput::new(&s.entry_username_edit)
                                 .label("Username")
+                                .secure()
                                 .width(None)
                                 .on_edit(|s: &mut DesktopApp| &mut s.entry_username_edit)
                                 .build(k),
@@ -5934,9 +6000,14 @@ fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 .key("gen-litestream-btn"),
         );
 
-    if let Some(yaml) = s.backend.last_litestream_yaml() {
+    if let Some(yaml) = s
+        .backend
+        .last_litestream_yaml()
+        .filter(|y| litestream_yaml_is_safe(y))
+    {
         panel = panel.child(
             col()
+                .key("litestream-yaml-preview")
                 .w_full()
                 .padding(10.0)
                 .radius(k.radius.sm)
@@ -6113,11 +6184,11 @@ fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Disconnect")
                         .variant(ButtonVariant::GhostMuted)
                         .disabled(!s.backend.is_remote_connected())
-                        .on_press(|s: &mut DesktopApp| {
-                            s.backend.disconnect_remote();
-                            s.set_info("Disconnected from remote server.");
+                        .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| {
+                            s.disconnect_remote(Some(tx));
                         })
-                        .build(k),
+                        .build(k)
+                        .key("disconnect-remote-btn"),
                 ),
         );
 
@@ -6189,7 +6260,7 @@ fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                     .child(
                         Button::new("Lock")
                             .variant(ButtonVariant::Danger)
-                            .on_press(|s: &mut DesktopApp| s.lock_remote())
+                            .on_press_tx(|s: &mut DesktopApp, tx: &mut Tx| s.lock_remote(Some(tx)))
                             .build(k)
                             .key("lock-remote-btn"),
                     ),
