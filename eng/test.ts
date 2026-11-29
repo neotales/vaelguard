@@ -15,8 +15,9 @@ const WORKSPACE_CRATES: readonly string[] = [
 	'vaelsguard-core',
 	'vaelsguard-seal',
 	'vaelsguard-store-sqlite',
-	'vaelsguard-server',
 	'vaelsguard-client',
+	'vaelsguard-daemon',
+	'vaelsguard-server',
 	'vaelsguard',
 	'neotales-x-auth-core',
 	'neotales-x-auth',
@@ -28,7 +29,10 @@ const RUSTDOC_CRATES: readonly string[] = [
 	'vaelsguard-core',
 	'vaelsguard-seal',
 	'vaelsguard-store-sqlite',
-	'vaelsguard-client'
+	'vaelsguard-client',
+	'vaelsguard-daemon',
+	'vaelsguard-server',
+	'vaelsguard'
 ];
 
 function printHelp(): void {
@@ -113,6 +117,16 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			{ env: { RUSTDOCFLAGS: '-D warnings' } }
 		)
 	);
+	if (!skipDesktop) {
+		results.push(
+			await runStep(
+				'Rustdoc (desktop --no-deps)',
+				'cargo',
+				['doc', '--no-deps', '--manifest-path', 'desktop/Cargo.toml', '--locked', ...offlineArgs],
+				{ env: { RUSTDOCFLAGS: '-D warnings' } }
+			)
+		);
+	}
 
 	// 5. Workspace tests
 	if (withDocker) {
