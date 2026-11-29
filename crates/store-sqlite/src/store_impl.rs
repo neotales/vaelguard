@@ -10,20 +10,21 @@ use neotales_dbapi::{
 #[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use vaelsguard_core::{
-    ActorKind, AgentPolicyEvalContext, AgentTokenConsumeRequest, AgentTokenConsumeResult,
-    AuditOutcome, ChangeEntityKind, ChangeOp, CreateItemRequest, EncryptionMode, EvalGrantRequest,
-    GrantEffect, Id, ItemLinkKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LoginMatchKind,
-    ModePolicy, PolicyScopeKind, PrincipalKind, PutItemVersionRequest, RotateVaultDekRequest,
-    SlotLayer, StoreError, StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken,
-    VaultAttachment, VaultAttachmentMeta, VaultAudit, VaultAuditInput, VaultCapability,
-    VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon,
-    VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta,
-    VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa,
-    VaultOrgCaCrl, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultPrincipalKey, VaultSecretTag,
-    VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote, encode_agent_allowed_commands,
-    encode_agent_allowed_fields, encode_agent_policy_ids, encode_canonical_permissions,
-    encode_field_manifest, evaluate_agent_policies, resolve_mode, validate_agent_policy,
-    validate_icon_id, validate_tag_key, validate_tag_value, validate_token_prefix,
+    ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
+    AgentTokenConsumeResult, AuditOutcome, ChangeEntityKind, ChangeOp, CreateItemRequest,
+    EncryptionMode, EvalGrantRequest, GrantEffect, Id, ItemLinkKind, KeyBytes, KeyStatus, KeyUsage,
+    KeyVisibility, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind,
+    PutItemVersionRequest, RotateVaultDekRequest, SlotLayer, StoreError, StoreKind, Timestamp,
+    Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta, VaultAudit,
+    VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy,
+    VaultFolder, VaultGrant, VaultIcon, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
+    VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot,
+    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPasskeyIndex, VaultPath,
+    VaultPrincipalKey, VaultSecretTag, VaultSlug, VaultStore, VaultSyncCursor, VaultSyncRemote,
+    encode_agent_allowed_commands, encode_agent_allowed_fields, encode_agent_policy_ids,
+    encode_canonical_permissions, encode_field_manifest, evaluate_agent_policies, resolve_mode,
+    validate_agent_policy, validate_icon_id, validate_tag_key, validate_tag_value,
+    validate_token_prefix,
 };
 use vaelsguard_seal::{KeyKind, OpenLimits, VgEnvelope};
 
@@ -2641,9 +2642,265 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .begin_immediate_async()
             .await
             .map_err(map_db_error)?;
-        let res = verify_and_consume_agent_token_tx(&mut *tx, req).await?;
+        let res =
+            verify_and_consume_agent_token_batch_tx(&mut *tx, std::slice::from_ref(req)).await?;
         tx.commit_async().await.map_err(map_db_error)?;
         Ok(res)
+    }
+
+    async fn verify_and_consume_agent_token_batch(
+        &self,
+        reqs: &[AgentTokenConsumeRequest],
+    ) -> Result<AgentTokenConsumeResult, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let consume_result = verify_and_consume_agent_token_batch_tx(&mut *tx, reqs).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(consume_result)
+    }
+
+    async fn set_item_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        icon_id: Option<&str>,
+        new_metadata_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        if let Some(id_str) = icon_id {
+            validate_icon_id(id_str)?;
+        }
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        check_write_policy_guards_tx(&mut *tx, tenant_id, vault_id).await?;
+        let lookup = [id(tenant_id), id(vault_id), id(item_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_secrets \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&lookup)
+                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        if read_opt_ts(&existing, "deleted_at")?.is_some()
+            || read_u64(&existing, "row_version")? != expected_row_version
+        {
+            return Err(StoreError::Conflict);
+        }
+        let folder_id = crate::params::read_opt_id(&existing, "folder_id")?;
+        let item_kind =
+            VaultItemKind::parse(&existing.read::<String>("item_kind").map_err(map_db_error)?)?;
+        let params = [
+            opt_text(icon_id),
+            bytes(new_metadata_cipher),
+            ts_p(now)?,
+            id(tenant_id),
+            id(vault_id),
+            id(item_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault_secrets \
+                 SET icon_id = ?, metadata_cipher = ?, updated_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
+        let sync_seq = bump_sync_seq(&mut *tx, tenant_id, vault_id, now).await?;
+        insert_change_log(
+            &mut *tx,
+            vault_id,
+            sync_seq,
+            tenant_id,
+            folder_id,
+            ChangeEntityKind::Item,
+            item_id,
+            Some(item_kind),
+            ChangeOp::Upsert,
+            now,
+        )
+        .await?;
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn set_folder_icon(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        folder_id: Id,
+        icon_id: Option<&str>,
+        new_label_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        if let Some(id_str) = icon_id {
+            validate_icon_id(id_str)?;
+        }
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        check_write_policy_guards_tx(&mut *tx, tenant_id, vault_id).await?;
+        let lookup = [id(tenant_id), id(vault_id), id(folder_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&lookup)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        if read_opt_ts(&existing, "deleted_at")?.is_some()
+            || read_u64(&existing, "row_version")? != expected_row_version
+        {
+            return Err(StoreError::Conflict);
+        }
+        let params = [
+            opt_text(icon_id),
+            bytes(new_label_cipher),
+            ts_p(now)?,
+            id(tenant_id),
+            id(vault_id),
+            id(folder_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault_folder \
+                 SET icon_id = ?, label_cipher = ?, updated_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
+        let sync_seq = bump_sync_seq(&mut *tx, tenant_id, vault_id, now).await?;
+        insert_change_log(
+            &mut *tx,
+            vault_id,
+            sync_seq,
+            tenant_id,
+            Some(folder_id),
+            ChangeEntityKind::Folder,
+            folder_id,
+            None,
+            ChangeOp::Upsert,
+            now,
+        )
+        .await?;
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn set_item_status(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+        item_id: Id,
+        disabled: bool,
+        expires_at: Option<Timestamp>,
+        new_metadata_cipher: &[u8],
+        expected_row_version: u64,
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        check_write_policy_guards_tx(&mut *tx, tenant_id, vault_id).await?;
+        let lookup = [id(tenant_id), id(vault_id), id(item_id)];
+        let existing = tx
+            .fetch_first_async(
+                "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_secrets \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                QueryOptions::new()
+                    .bind_all(&lookup)
+                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        if read_opt_ts(&existing, "deleted_at")?.is_some()
+            || read_u64(&existing, "row_version")? != expected_row_version
+        {
+            return Err(StoreError::Conflict);
+        }
+        let folder_id = crate::params::read_opt_id(&existing, "folder_id")?;
+        let item_kind =
+            VaultItemKind::parse(&existing.read::<String>("item_kind").map_err(map_db_error)?)?;
+        let params = [
+            bool_p(disabled),
+            opt_ts_p(expires_at)?,
+            bytes(new_metadata_cipher),
+            ts_p(now)?,
+            id(tenant_id),
+            id(vault_id),
+            id(item_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault_secrets \
+                 SET disabled = ?, expires_at = ?, metadata_cipher = ?, updated_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
+        let sync_seq = bump_sync_seq(&mut *tx, tenant_id, vault_id, now).await?;
+        insert_change_log(
+            &mut *tx,
+            vault_id,
+            sync_seq,
+            tenant_id,
+            folder_id,
+            ChangeEntityKind::Item,
+            item_id,
+            Some(item_kind),
+            ChangeOp::Upsert,
+            now,
+        )
+        .await?;
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut *tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
     }
 
     async fn upsert_local_factor_hint(
@@ -4279,14 +4536,14 @@ async fn load_tags_and_policies_tx(
     Ok((tags, policies))
 }
 
-async fn verify_and_consume_agent_token_tx(
+async fn verify_agent_token_row_tx(
     tx: &mut (dyn Transaction<'_> + '_),
-    req: &AgentTokenConsumeRequest,
-) -> Result<AgentTokenConsumeResult, StoreError> {
-    if validate_token_prefix(&req.token_prefix).is_err() {
+    first: &AgentTokenConsumeRequest,
+) -> Result<VaultAgentToken, StoreError> {
+    if validate_token_prefix(&first.token_prefix).is_err() {
         return Err(StoreError::Denied);
     }
-    let tok_params = [text(&req.token_prefix)];
+    let tok_params = [text(&first.token_prefix)];
     let tok_row = tx
         .fetch_first_async(
             "SELECT * FROM vault_agent_token WHERE token_prefix = ?",
@@ -4301,42 +4558,67 @@ async fn verify_and_consume_agent_token_tx(
     // Verify full 256-bit SHA-256 token hash in constant time BEFORE decoding policy_ids or status checks.
     let stored_hash =
         KeyBytes::new(read_bytes32(&tok_row, "token_hash").map_err(|_| StoreError::Denied)?);
-    if stored_hash != req.presented_token_hash {
+    if stored_hash != first.presented_token_hash {
         return Err(StoreError::Denied);
     }
-    let mut token = row_to_agent_token(&tok_row)?;
-    if token.tenant_id != req.tenant_id
-        || token.vault_id != req.vault_id
+    let token = row_to_agent_token(&tok_row)?;
+    if token.tenant_id != first.tenant_id
+        || token.vault_id != first.vault_id
         || token.revoked_at.is_some()
-        || token.expires_at.is_some_and(|exp| exp <= req.now)
+        || token.expires_at.is_some_and(|exp| exp <= first.now)
         || token.max_uses.is_some_and(|max| token.used_count >= max)
     {
         return Err(StoreError::Denied);
     }
+    Ok(token)
+}
 
-    let (folder_id, item_path) = load_active_item_for_agent_tx(tx, req).await?;
-    let folder_ancestors =
-        collect_ordered_ancestor_folders(tx, req.tenant_id, req.vault_id, folder_id).await?;
-    let (tags, policies) =
-        load_tags_and_policies_tx(tx, req.tenant_id, req.vault_id, req.item_id).await?;
+async fn verify_and_consume_agent_token_batch_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    reqs: &[AgentTokenConsumeRequest],
+) -> Result<AgentTokenConsumeResult, StoreError> {
+    let first = reqs.first().ok_or(StoreError::Invalid)?;
+    for req in reqs.iter().skip(1) {
+        if req.tenant_id != first.tenant_id
+            || req.vault_id != first.vault_id
+            || req.token_prefix != first.token_prefix
+            || req.presented_token_hash != first.presented_token_hash
+            || req.now != first.now
+        {
+            return Err(StoreError::Denied);
+        }
+    }
+    let mut token = verify_agent_token_row_tx(tx, first).await?;
 
-    let ctx = AgentPolicyEvalContext {
-        tenant_id: req.tenant_id,
-        vault_id: req.vault_id,
-        item_id: Some(req.item_id),
-        item_path: Some(&item_path),
-        folder_ancestors: &folder_ancestors,
-        tags: &tags,
-        capability: req.capability,
-        field_name: req.field_name.as_deref(),
-        command: req.command.as_deref(),
-    };
-    let decision = evaluate_agent_policies(&token, &policies, &ctx);
-    if decision.effect != GrantEffect::Allow {
-        return Err(StoreError::Denied);
+    let mut last_decision: Option<AgentPolicyDecision> = None;
+    for req in reqs {
+        let (folder_id, item_path) = load_active_item_for_agent_tx(tx, req).await?;
+        let folder_ancestors =
+            collect_ordered_ancestor_folders(tx, req.tenant_id, req.vault_id, folder_id).await?;
+        let (tags, policies) =
+            load_tags_and_policies_tx(tx, req.tenant_id, req.vault_id, req.item_id).await?;
+
+        let ctx = AgentPolicyEvalContext {
+            tenant_id: req.tenant_id,
+            vault_id: req.vault_id,
+            item_id: Some(req.item_id),
+            item_path: Some(&item_path),
+            folder_ancestors: &folder_ancestors,
+            tags: &tags,
+            capability: req.capability,
+            field_name: req.field_name.as_deref(),
+            command: req.command.as_deref(),
+        };
+        let decision = evaluate_agent_policies(&token, &policies, &ctx);
+        if decision.effect != GrantEffect::Allow {
+            return Err(StoreError::Denied);
+        }
+        last_decision = Some(decision);
     }
 
-    let now_p = ts_p(req.now)?;
+    let decision = last_decision.ok_or(StoreError::Denied)?;
+
+    let now_p = ts_p(first.now)?;
     let inc_params = [now_p.clone(), id(token.id), u64_p(token.used_count)?, now_p];
     let affected = tx
         .execute_async(
@@ -4353,29 +4635,31 @@ async fn verify_and_consume_agent_token_tx(
     }
 
     token.used_count = token.used_count.saturating_add(1);
-    token.last_used_at = Some(req.now);
+    token.last_used_at = Some(first.now);
     token.row_version = token.row_version.saturating_add(1);
 
-    insert_audit_in_tx(
-        tx,
-        VaultAuditInput {
-            id: Id::now_v7(),
-            tenant_id: Some(req.tenant_id),
-            vault_id: Some(req.vault_id),
-            actor_kind: ActorKind::ServiceAccount,
-            actor_id: None,
-            token_id: Some(token.id),
-            action: format!("agent.{}", req.capability.as_str()),
-            subject_kind: Some("item".to_owned()),
-            subject_id: Some(req.item_id),
-            outcome: AuditOutcome::Ok,
-            ip: None,
-            user_agent: None,
-            detail_code: None,
-            created_at: req.now,
-        },
-    )
-    .await?;
+    for req in reqs {
+        insert_audit_in_tx(
+            tx,
+            VaultAuditInput {
+                id: Id::now_v7(),
+                tenant_id: Some(req.tenant_id),
+                vault_id: Some(req.vault_id),
+                actor_kind: ActorKind::ServiceAccount,
+                actor_id: None,
+                token_id: Some(token.id),
+                action: format!("agent.{}", req.capability.as_str()),
+                subject_kind: Some("item".to_owned()),
+                subject_id: Some(req.item_id),
+                outcome: AuditOutcome::Ok,
+                ip: None,
+                user_agent: None,
+                detail_code: None,
+                created_at: req.now,
+            },
+        )
+        .await?;
+    }
 
     Ok(AgentTokenConsumeResult { token, decision })
 }

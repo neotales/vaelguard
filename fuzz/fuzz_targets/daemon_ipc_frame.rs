@@ -1,0 +1,21 @@
+//! Fuzz `VGDA1` IPC framing, opcode parsing, binary factor decoding, and redacted `Debug` invariants.
+
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use vaelsguard_daemon::{decode_frame, decode_request};
+
+fuzz_target!(|data: &[u8]| {
+    if let Ok(frame) = decode_frame(data) {
+        let frame_dbg = format!("{frame:?}");
+        assert!(frame_dbg.contains("[redacted]"));
+        if let Ok(req) = decode_request(frame.opcode, frame.body) {
+            assert_eq!(req.opcode() as u16, frame.opcode);
+        }
+    }
+
+    if data.len() >= 2 {
+        let opcode = u16::from_le_bytes([data[0], data[1]]);
+        let _ = decode_request(opcode, &data[2..]);
+    }
+});

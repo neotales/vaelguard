@@ -1,0 +1,1907 @@
+//! `VGDA1` bounded binary IPC framing and secret-safe request/response codecs (`12..=262_144` bytes).
+//!
+//! Frame layout:
+//! `b"VGDA1"` (5B) || `payload_len: u32_le` (`12..=262_144`) || `opcode: u16_le` || `flags: u16_le` || `req_id: u64_le` || `body`
+//!
+//! Every frame is allocated in a single exact-size [`Zeroizing<Vec<u8>>`] buffer (never resized or
+//! cleared via `.clear()`). All secret-bearing fields (`Password`, `KeyFileBytes`, `Recovery`,
+//! `YubiKeyResponse`, `Fido2HmacSecret`, `OsKeyring`, `vgc_*` tokens, `daemon.token`, OTP codes,
+//! clipboard secrets, revealed payloads) are encoded/decoded in binary directly into [`SecretBytes`],
+//! [`SecretText`], [`KeyBytes`], and [`YubiKeyResponse`] with zero intermediate bare `String`s.
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use vaelsguard_core::api::{
+    CertMetaInputDto, ItemDetailDto, ItemSummaryDto, KeyMetaInputDto, VaultDto,
+};
+use vaelsguard_core::{
+    GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, SecretText, Timestamp,
+    VaultAgentPolicy, VaultItemKind, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
+    timestamp_to_unix_micros,
+};
+use vaelsguard_seal::YubiKeyResponse;
+use zeroize::Zeroizing;
+
+use crate::error::DaemonError;
+
+/// 5-byte `VGDA1` IPC protocol magic header.
+pub const VGDA1_MAGIC: [u8; 5] = *b"VGDA1";
+/// Fixed prefix size before payload (`magic(5) + payload_len(4)`).
+pub const FRAME_PREFIX_LEN: usize = 9;
+/// Minimum valid `payload_len` (`opcode(2) + flags(2) + req_id(8)`).
+pub const MIN_FRAME_PAYLOAD_BYTES: usize = 12;
+/// Maximum valid `payload_len` (`256 KiB`).
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 262_144;
+/// Flag indicating a 32-byte `daemon.token` authentication prefix precedes the request body on `daemon.sock`.
+pub const FLAG_DAEMON_TOKEN: u16 = 0x0001;
+
+/// Closed `VGDA1` IPC opcode registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum Opcode {
+    /// Health / unlocked DB summary.
+    Ping = 0x0001,
+    /// Discover active unlock slots and hardware/keyring hints for a `.vgdb`.
+    DiscoverUnlockSlots = 0x0002,
+    /// Unlock a `.vgdb` in daemon memory.
+    UnlockDb = 0x0003,
+    /// Lock a single `.vgdb` and clear its clipboard lease.
+    LockDb = 0x0004,
+    /// Lock all `.vgdb` databases and clear clipboard.
+    LockAll = 0x0005,
+    /// Gracefully shut down the daemon, wiping all keys and sockets.
+    Shutdown = 0x0006,
+    /// List vaults in an unlocked `.vgdb`.
+    ListVaults = 0x0010,
+    /// List item metadata in a vault.
+    ListItems = 0x0011,
+    /// Fetch item detail metadata.
+    GetItem = 0x0012,
+    /// Decrypt and return an item payload (`SecretBytes` canonical codec bytes).
+    RevealItem = 0x0013,
+    /// Create or update an item (`SecretBytes` canonical codec bytes).
+    PutItem = 0x0014,
+    /// Trash or hard-purge an item.
+    DeleteItem = 0x0015,
+    /// Compute TOTP or atomically advance + compute HOTP.
+    ComputeOtp = 0x0016,
+    /// Copy a secret to the timed clipboard with keyed-BLAKE3 verification.
+    ClipboardSet = 0x0020,
+    /// Immediately clear the timed clipboard if owned.
+    ClipboardClear = 0x0021,
+    /// List `vault_agent_policy` rows.
+    PolicyList = 0x0030,
+    /// Create or update a `vault_agent_policy`.
+    PolicyUpsert = 0x0031,
+    /// Revoke a `vault_agent_policy`.
+    PolicyRevoke = 0x0032,
+    /// Issue a new `vgc_*` agent token (returns raw token once in `SecretText`).
+    IssueAgentToken = 0x0033,
+    /// Execute an allowlisted command with injected `vg://` secrets via `vgc_*` token (`agent.sock`).
+    AgentExec = 0x0040,
+    /// Read item metadata via `vgc_*` token (`can_read_meta`, `agent.sock`).
+    AgentReadMeta = 0x0041,
+    /// Reveal a secret field via `vgc_*` token (`can_reveal`, `agent.sock`).
+    AgentReveal = 0x0042,
+    /// Success response frame.
+    ResponseOk = 0x8000,
+    /// Error response frame.
+    ResponseErr = 0x8001,
+}
+
+impl Opcode {
+    /// Convert a raw `u16` opcode byte pair into [`Opcode`].
+    #[must_use]
+    pub const fn from_u16(raw: u16) -> Option<Self> {
+        match raw {
+            0x0001 => Some(Self::Ping),
+            0x0002 => Some(Self::DiscoverUnlockSlots),
+            0x0003 => Some(Self::UnlockDb),
+            0x0004 => Some(Self::LockDb),
+            0x0005 => Some(Self::LockAll),
+            0x0006 => Some(Self::Shutdown),
+            0x0010 => Some(Self::ListVaults),
+            0x0011 => Some(Self::ListItems),
+            0x0012 => Some(Self::GetItem),
+            0x0013 => Some(Self::RevealItem),
+            0x0014 => Some(Self::PutItem),
+            0x0015 => Some(Self::DeleteItem),
+            0x0016 => Some(Self::ComputeOtp),
+            0x0020 => Some(Self::ClipboardSet),
+            0x0021 => Some(Self::ClipboardClear),
+            0x0030 => Some(Self::PolicyList),
+            0x0031 => Some(Self::PolicyUpsert),
+            0x0032 => Some(Self::PolicyRevoke),
+            0x0033 => Some(Self::IssueAgentToken),
+            0x0040 => Some(Self::AgentExec),
+            0x0041 => Some(Self::AgentReadMeta),
+            0x0042 => Some(Self::AgentReveal),
+            0x8000 => Some(Self::ResponseOk),
+            0x8001 => Some(Self::ResponseErr),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this opcode is permitted on `agent.sock` (restricted to `vgc_*` tokens).
+    #[must_use]
+    pub const fn is_agent_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::AgentExec | Self::AgentReadMeta | Self::AgentReveal
+        )
+    }
+}
+
+/// Zero-copy view of a validated `VGDA1` frame returned by [`decode_frame`].
+#[derive(PartialEq, Eq)]
+pub struct BorrowedFrame<'a> {
+    /// Raw wire opcode.
+    pub opcode: u16,
+    /// Wire flags (`FLAG_DAEMON_TOKEN`, etc.).
+    pub flags: u16,
+    /// Client request correlation ID.
+    pub req_id: u64,
+    /// Borrowed frame body (`0..=262_132` bytes).
+    pub body: &'a [u8],
+}
+
+impl fmt::Debug for BorrowedFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BorrowedFrame")
+            .field("opcode", &self.opcode)
+            .field("flags", &self.flags)
+            .field("req_id", &self.req_id)
+            .field("body", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Owned zeroizing `VGDA1` frame read from an async stream.
+pub struct OwnedFrame {
+    payload: Zeroizing<Vec<u8>>,
+}
+
+impl OwnedFrame {
+    /// Raw wire opcode (`u16`).
+    #[must_use]
+    pub fn opcode(&self) -> u16 {
+        u16::from_le_bytes([self.payload[0], self.payload[1]])
+    }
+
+    /// Wire flags (`u16`).
+    #[must_use]
+    pub fn flags(&self) -> u16 {
+        u16::from_le_bytes([self.payload[2], self.payload[3]])
+    }
+
+    /// Request correlation ID (`u64`).
+    #[must_use]
+    pub fn req_id(&self) -> u64 {
+        u64::from_le_bytes([
+            self.payload[4],
+            self.payload[5],
+            self.payload[6],
+            self.payload[7],
+            self.payload[8],
+            self.payload[9],
+            self.payload[10],
+            self.payload[11],
+        ])
+    }
+
+    /// Frame body slice after the 12-byte `(opcode, flags, req_id)` header.
+    #[must_use]
+    pub fn body(&self) -> &[u8] {
+        &self.payload[MIN_FRAME_PAYLOAD_BYTES..]
+    }
+}
+
+impl fmt::Debug for OwnedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedFrame")
+            .field("opcode", &self.opcode())
+            .field("flags", &self.flags())
+            .field("req_id", &self.req_id())
+            .field("body", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Pure, pre-allocation-gated `VGDA1` frame decoder (fuzzed in `daemon_ipc_frame`).
+///
+/// Rejects wrong magic, `payload_len < 12`, `payload_len > 262_144`, truncated frames, and trailing bytes.
+///
+/// # Errors
+/// Returns [`DaemonError::Protocol`] if the frame header or length is invalid.
+pub fn decode_frame(bytes: &[u8]) -> Result<BorrowedFrame<'_>, DaemonError> {
+    if bytes.len() < FRAME_PREFIX_LEN + MIN_FRAME_PAYLOAD_BYTES {
+        return Err(DaemonError::Protocol("frame shorter than minimum 21 bytes"));
+    }
+    if bytes[..5] != VGDA1_MAGIC {
+        return Err(DaemonError::Protocol("invalid VGDA1 magic"));
+    }
+    let payload_len = usize::try_from(u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]))
+        .map_err(|_| DaemonError::Protocol("frame length overflow"))?;
+    if !(MIN_FRAME_PAYLOAD_BYTES..=MAX_FRAME_PAYLOAD_BYTES).contains(&payload_len) {
+        return Err(DaemonError::Protocol(
+            "frame payload_len out of 12..=262144 bounds",
+        ));
+    }
+    if bytes.len() != FRAME_PREFIX_LEN + payload_len {
+        return Err(DaemonError::Protocol(
+            "frame length mismatch or trailing bytes",
+        ));
+    }
+    let p = &bytes[FRAME_PREFIX_LEN..];
+    let opcode = u16::from_le_bytes([p[0], p[1]]);
+    let flags = u16::from_le_bytes([p[2], p[3]]);
+    let req_id = u64::from_le_bytes([p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11]]);
+    Ok(BorrowedFrame {
+        opcode,
+        flags,
+        req_id,
+        body: &p[MIN_FRAME_PAYLOAD_BYTES..],
+    })
+}
+
+/// Encode a `VGDA1` frame into a single exact-sized [`Zeroizing<Vec<u8>>`] buffer (never resized).
+///
+/// # Errors
+/// Returns [`DaemonError::Protocol`] if the total payload exceeds `262_144` bytes.
+pub fn encode_frame(
+    opcode: u16,
+    flags: u16,
+    req_id: u64,
+    daemon_token: Option<&KeyBytes>,
+    body: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, DaemonError> {
+    let token_len = daemon_token.map_or(0usize, |_| 32usize);
+    let payload_len = MIN_FRAME_PAYLOAD_BYTES
+        .checked_add(token_len)
+        .and_then(|n| n.checked_add(body.len()))
+        .ok_or(DaemonError::Protocol("frame size overflow"))?;
+    if payload_len > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(DaemonError::Protocol("frame exceeds 256 KiB limit"));
+    }
+    let payload_len_u32 = u32::try_from(payload_len)
+        .map_err(|_| DaemonError::Protocol("frame payload_len overflow"))?;
+
+    let mut frame = Zeroizing::new(vec![0u8; FRAME_PREFIX_LEN + payload_len]);
+    frame[..5].copy_from_slice(&VGDA1_MAGIC);
+    frame[5..9].copy_from_slice(&payload_len_u32.to_le_bytes());
+    frame[9..11].copy_from_slice(&opcode.to_le_bytes());
+    frame[11..13].copy_from_slice(&flags.to_le_bytes());
+    frame[13..21].copy_from_slice(&req_id.to_le_bytes());
+    let mut pos = 21usize;
+    if let Some(tok) = daemon_token {
+        frame[pos..pos + 32].copy_from_slice(tok.expose());
+        pos += 32;
+    }
+    frame[pos..pos + body.len()].copy_from_slice(body);
+    Ok(frame)
+}
+
+/// Read one `VGDA1` frame from an async stream using an exact per-frame [`Zeroizing<Vec<u8>>`] allocation.
+///
+/// # Errors
+/// Returns [`DaemonError::Protocol`] on invalid magic/bounds or [`DaemonError::Io`] on EOF/stream failure.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<OwnedFrame, DaemonError> {
+    let mut prefix = Zeroizing::new([0u8; FRAME_PREFIX_LEN]);
+    reader
+        .read_exact(&mut *prefix)
+        .await
+        .map_err(|_| DaemonError::Io("failed reading frame prefix"))?;
+    if prefix[..5] != VGDA1_MAGIC {
+        return Err(DaemonError::Protocol("invalid VGDA1 magic"));
+    }
+    let payload_len = usize::try_from(u32::from_le_bytes([
+        prefix[5], prefix[6], prefix[7], prefix[8],
+    ]))
+    .map_err(|_| DaemonError::Protocol("frame length overflow"))?;
+    if !(MIN_FRAME_PAYLOAD_BYTES..=MAX_FRAME_PAYLOAD_BYTES).contains(&payload_len) {
+        return Err(DaemonError::Protocol("frame payload_len out of bounds"));
+    }
+    let mut payload = Zeroizing::new(vec![0u8; payload_len]);
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|_| DaemonError::Io("failed reading frame payload"))?;
+    Ok(OwnedFrame { payload })
+}
+
+/// Write a pre-encoded frame to an async stream and flush.
+///
+/// # Errors
+/// Returns [`DaemonError::Io`] on stream write/flush failure.
+pub async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &[u8],
+) -> Result<(), DaemonError> {
+    writer
+        .write_all(frame)
+        .await
+        .map_err(|_| DaemonError::Io("failed writing frame"))?;
+    writer
+        .flush()
+        .await
+        .map_err(|_| DaemonError::Io("failed flushing frame"))?;
+    Ok(())
+}
+
+/// Owned factor input decoded directly from binary `UnlockDb` frames without bare `String`s.
+pub enum WireFactorInput {
+    /// User passphrase (`SecretBytes`).
+    Password(SecretBytes),
+    /// Filesystem keyfile path (`PathBuf`).
+    KeyFilePath(PathBuf),
+    /// In-memory keyfile bytes (`SecretBytes`).
+    KeyFileBytes(SecretBytes),
+    /// 32-byte FIDO2 `hmac-secret` PRF output (`KeyBytes`).
+    Fido2HmacSecret(KeyBytes),
+    /// 32-byte OS keyring factor (`KeyBytes`).
+    OsKeyring(KeyBytes),
+    /// 32-byte offline recovery key (`KeyBytes`).
+    Recovery(KeyBytes),
+    /// 20-byte `YubiKey` HMAC-SHA1 response (`YubiKeyResponse`).
+    YubiKeyResponse(YubiKeyResponse),
+}
+
+impl fmt::Debug for WireFactorInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("WireFactorInput::Password([redacted])"),
+            Self::KeyFilePath(_) => f.write_str("WireFactorInput::KeyFilePath([redacted])"),
+            Self::KeyFileBytes(_) => f.write_str("WireFactorInput::KeyFileBytes([redacted])"),
+            Self::Fido2HmacSecret(_) => f.write_str("WireFactorInput::Fido2HmacSecret([redacted])"),
+            Self::OsKeyring(_) => f.write_str("WireFactorInput::OsKeyring([redacted])"),
+            Self::Recovery(_) => f.write_str("WireFactorInput::Recovery([redacted])"),
+            Self::YubiKeyResponse(_) => f.write_str("WireFactorInput::YubiKeyResponse([redacted])"),
+        }
+    }
+}
+
+/// Secret environment variable binding for `AgentExec` (`vg x`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEnvBinding {
+    /// Target environment variable name in child process.
+    pub env_var: String,
+    /// Canonical `vg://<vault>/<kind>/<path>[#<field>]` URI.
+    pub vg_uri: String,
+}
+
+/// Wire DTO for `PolicyUpsert` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PolicyUpsertInput {
+    /// Policy UUID (`None` creates a new `UUIDv7`).
+    pub id: Option<Id>,
+    /// Policy name (`1..=128` bytes).
+    pub name: String,
+    /// Optional policy description (`<= 512` bytes).
+    pub description: Option<String>,
+    /// `allow` or `deny`.
+    pub effect: GrantEffect,
+    /// Optional folder scope.
+    pub folder_id: Option<Id>,
+    /// Include descendant folders.
+    pub include_subfolders: bool,
+    /// Optional specific item scope.
+    pub item_id: Option<Id>,
+    /// Optional non-regex path pattern.
+    pub path_pattern: Option<String>,
+    /// Optional tag key scope.
+    pub tag_key: Option<String>,
+    /// Optional tag value scope.
+    pub tag_value: Option<String>,
+    /// Allowed field names (`"*"` excludes `"private_key"`).
+    pub allowed_fields: Vec<String>,
+    /// Allow `vg x` injection without revealing secret.
+    pub can_use: bool,
+    /// Allow reading non-secret metadata.
+    pub can_read_meta: bool,
+    /// Allow revealing secret plaintext.
+    pub can_reveal: bool,
+    /// Allow creating/updating items.
+    pub can_write: bool,
+    /// Allowed canonical absolute executable paths.
+    pub allowed_commands: Vec<String>,
+    /// Priority hint.
+    pub priority: i32,
+    /// Administrative disable flag.
+    pub disabled: bool,
+}
+
+/// Decoded `VGDA1` request union across `daemon.sock` and `agent.sock`.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum DaemonRequest {
+    /// `0x0001 Ping`.
+    Ping,
+    /// `0x0002 DiscoverUnlockSlots`.
+    DiscoverUnlockSlots {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Litestream journal mode.
+        litestream: bool,
+    },
+    /// `0x0003 UnlockDb`.
+    UnlockDb {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Optional explicit slot ID.
+        slot_id: Option<Id>,
+        /// Optional idle lock override in seconds.
+        idle_ttl_secs: Option<u64>,
+        /// Litestream journal mode.
+        litestream: bool,
+        /// `1..=8` unlock factors (zeroized).
+        factors: Vec<WireFactorInput>,
+    },
+    /// `0x0004 LockDb`.
+    LockDb {
+        /// `.vgdb` path to lock.
+        db_path: PathBuf,
+    },
+    /// `0x0005 LockAll`.
+    LockAll,
+    /// `0x0006 Shutdown`.
+    Shutdown,
+    /// `0x0010 ListVaults`.
+    ListVaults {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+    },
+    /// `0x0011 ListItems`.
+    ListItems {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Optional kind filter.
+        kind: Option<VaultItemKind>,
+        /// Include trashed items.
+        include_deleted: bool,
+        /// Optional substring query.
+        query: Option<String>,
+    },
+    /// `0x0012 GetItem`.
+    GetItem {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Target item ID.
+        item_id: Id,
+    },
+    /// `0x0013 RevealItem`.
+    RevealItem {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Target item ID.
+        item_id: Id,
+        /// Optional specific version number.
+        version_num: Option<u64>,
+    },
+    /// `0x0014 PutItem` (create when `item_id == None`, update when `Some`).
+    PutItem {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Existing item ID for updates, or `None` for create.
+        item_id: Option<Id>,
+        /// Optional folder ID.
+        folder_id: Option<Id>,
+        /// Item path.
+        path: String,
+        /// Optional item title.
+        title: Option<String>,
+        /// Item metadata tags.
+        tags: Vec<String>,
+        /// Optional item summary.
+        summary: Option<String>,
+        /// Optional icon ID.
+        icon_id: Option<String>,
+        /// Disabled flag.
+        disabled: bool,
+        /// Optional expiry timestamp (RFC3339 microseconds or unix micros).
+        expires_at: Option<Timestamp>,
+        /// Canonical `PayloadCodec::encode` bytes (`SecretBytes`).
+        payload_bytes: SecretBytes,
+        /// Expected row version for updates.
+        expected_row_version: Option<u64>,
+        /// Optional key metadata.
+        key_meta: Option<KeyMetaInputDto>,
+        /// Optional cert metadata.
+        cert_meta: Option<CertMetaInputDto>,
+    },
+    /// `0x0015 DeleteItem`.
+    DeleteItem {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Target item ID.
+        item_id: Id,
+        /// Expected optimistic row version.
+        expected_row_version: u64,
+        /// Hard-purge if `true`, soft-trash if `false`.
+        purge: bool,
+    },
+    /// `0x0016 ComputeOtp`.
+    ComputeOtp {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Target `Login` item ID.
+        item_id: Id,
+        /// `true` for HOTP (advances counter before returning), `false` for TOTP.
+        is_hotp: bool,
+        /// Unix timestamp seconds for TOTP.
+        unix_secs: u64,
+    },
+    /// `0x0020 ClipboardSet`.
+    ClipboardSet {
+        /// Secret text to place on clipboard (`SecretText`).
+        secret: SecretText,
+        /// Optional TTL override in seconds (`5..=300`).
+        ttl_secs: Option<u64>,
+    },
+    /// `0x0021 ClipboardClear`.
+    ClipboardClear,
+    /// `0x0030 PolicyList`.
+    PolicyList {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Include revoked policies.
+        include_revoked: bool,
+    },
+    /// `0x0031 PolicyUpsert`.
+    PolicyUpsert {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Policy definition.
+        policy: PolicyUpsertInput,
+    },
+    /// `0x0032 PolicyRevoke`.
+    PolicyRevoke {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Policy ID to revoke.
+        policy_id: Id,
+        /// Expected optimistic row version.
+        expected_row_version: u64,
+    },
+    /// `0x0033 IssueAgentToken`.
+    IssueAgentToken {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// Token label.
+        label: String,
+        /// Bound policy UUIDs (`1..=32`).
+        policy_ids: Vec<Id>,
+        /// Optional expiry timestamp.
+        expires_at: Option<Timestamp>,
+        /// Optional maximum uses.
+        max_uses: Option<u64>,
+    },
+    /// `0x0040 AgentExec` (`agent.sock` & `daemon.sock`).
+    AgentExec {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// `vgc_*` agent bearer token (`SecretText`).
+        token: SecretText,
+        /// Env var -> `vg://` secret bindings.
+        bindings: Vec<AgentEnvBinding>,
+        /// Canonical absolute executable path.
+        program: String,
+        /// Command arguments.
+        args: Vec<String>,
+        /// Caller-supplied allowlisted safe env overrides.
+        extra_env: Vec<(String, String)>,
+        /// Optional working directory.
+        cwd: Option<PathBuf>,
+        /// Bounded timeout in seconds (`1..=300`).
+        timeout_secs: u64,
+    },
+    /// `0x0041 AgentReadMeta` (`agent.sock` & `daemon.sock`).
+    AgentReadMeta {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// `vgc_*` agent bearer token (`SecretText`).
+        token: SecretText,
+        /// `vg://` URI (without revealing secret payload).
+        vg_uri: String,
+    },
+    /// `0x0042 AgentReveal` (`agent.sock` & `daemon.sock`, requires `can_reveal = true`).
+    AgentReveal {
+        /// `.vgdb` path.
+        db_path: PathBuf,
+        /// Target vault slug.
+        vault_slug: String,
+        /// `vgc_*` agent bearer token (`SecretText`).
+        token: SecretText,
+        /// `vg://` URI specifying item and optional `#field`.
+        vg_uri: String,
+    },
+}
+
+/// Non-secret status summary returned by `Ping`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PingStatus {
+    /// Currently unlocked `.vgdb` paths.
+    pub unlocked_dbs: Vec<PathBuf>,
+    /// Whether an active clipboard clear lease is armed.
+    pub clipboard_armed: bool,
+}
+
+/// Non-secret discovery response for `DiscoverUnlockSlots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverSlotDto {
+    /// Database ID hex.
+    pub db_id_hex: String,
+    /// Slot UUID.
+    pub slot_id: Id,
+    /// Slot label.
+    pub slot_label: String,
+    /// Ordered factor kinds required by this slot.
+    pub factor_kinds: Vec<LocalFactorKind>,
+}
+
+/// Non-secret `VaultAgentPolicy` wire projection for `PolicyList`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AgentPolicyDto {
+    /// Policy ID.
+    pub id: Id,
+    /// Policy name.
+    pub name: String,
+    /// Effect (`allow` / `deny`).
+    pub effect: GrantEffect,
+    /// Optional path pattern.
+    pub path_pattern: Option<String>,
+    /// Capabilities.
+    pub can_use: bool,
+    /// Metadata read capability.
+    pub can_read_meta: bool,
+    /// Reveal capability.
+    pub can_reveal: bool,
+    /// Write capability.
+    pub can_write: bool,
+    /// Allowed commands.
+    pub allowed_commands: Vec<String>,
+    /// Allowed fields.
+    pub allowed_fields: Vec<String>,
+    /// Optimistic row version.
+    pub row_version: u64,
+    /// Revoked timestamp if revoked.
+    pub revoked_at: Option<String>,
+}
+
+impl AgentPolicyDto {
+    /// Convert from [`VaultAgentPolicy`].
+    ///
+    /// # Errors
+    /// Returns [`DaemonError`] on timestamp formatting failure.
+    pub fn from_policy(p: &VaultAgentPolicy) -> Result<Self, DaemonError> {
+        Ok(Self {
+            id: p.id,
+            name: p.name.clone(),
+            effect: p.effect,
+            path_pattern: p.path_pattern.clone(),
+            can_use: p.can_use,
+            can_read_meta: p.can_read_meta,
+            can_reveal: p.can_reveal,
+            can_write: p.can_write,
+            allowed_commands: p.allowed_commands.clone(),
+            allowed_fields: p.allowed_fields.clone(),
+            row_version: p.row_version,
+            revoked_at: p.revoked_at.map(format_rfc3339_micros).transpose()?,
+        })
+    }
+}
+
+/// Output captured from a hardened `AgentExec` child process (`<= 256 KiB` stdout/stderr each).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExecOutput {
+    /// Process exit code (`None` if terminated by signal).
+    pub exit_code: Option<i32>,
+    /// Captured stdout bytes (bounded `<= 256 KiB`).
+    pub stdout: Vec<u8>,
+    /// Captured stderr bytes (bounded `<= 256 KiB`).
+    pub stderr: Vec<u8>,
+    /// Whether stdout or stderr was truncated at the 256 KiB cap.
+    pub truncated: bool,
+}
+
+/// Error payload returned in `Opcode::ResponseErr` frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    /// Sanitized HTTP-style status code.
+    pub code: u16,
+    /// Sanitized static message (never echoes secrets or paths).
+    pub message: String,
+}
+
+/// Typed response returned by `DaemonClient` calls and `DaemonServer` handlers.
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum DaemonResponse {
+    /// Empty acknowledgment (`LockDb`, `LockAll`, `Shutdown`, `DeleteItem`, `ClipboardSet`, `ClipboardClear`, `PolicyRevoke`, `PolicyUpsert`).
+    Ack,
+    /// `Ping` status.
+    Ping(PingStatus),
+    /// `DiscoverUnlockSlots` result.
+    Slots(Vec<DiscoverSlotDto>),
+    /// `UnlockDb` result (`db_id_hex`).
+    Unlocked {
+        /// Stable 16-byte database ID hex.
+        db_id_hex: String,
+    },
+    /// `ListVaults` result.
+    Vaults(Vec<VaultDto>),
+    /// `ListItems` result.
+    Items(Vec<ItemSummaryDto>),
+    /// `GetItem` / `AgentReadMeta` result.
+    ItemDetail(ItemDetailDto),
+    /// `RevealItem` result (`SecretBytes` canonical payload).
+    RevealedPayload {
+        /// Item kind.
+        item_kind: VaultItemKind,
+        /// Canonical `PayloadCodec::encode` bytes (`SecretBytes`).
+        payload_bytes: SecretBytes,
+    },
+    /// `PutItem` result.
+    PutItemResult(ItemSummaryDto),
+    /// `ComputeOtp` result (`SecretText`).
+    Otp {
+        /// 6- or 8-digit OTP code (`SecretText`).
+        code: SecretText,
+        /// Remaining seconds for TOTP (`None` for HOTP).
+        remaining_secs: Option<u16>,
+        /// Period seconds for TOTP (`None` for HOTP).
+        period_secs: Option<u16>,
+    },
+    /// `PolicyList` result.
+    Policies(Vec<AgentPolicyDto>),
+    /// `IssueAgentToken` result (raw `vgc_*` token returned ONCE in `SecretText`).
+    IssuedToken {
+        /// Token UUID.
+        token_id: Id,
+        /// Public 16-char `vgc_*` lookup prefix.
+        token_prefix: String,
+        /// Raw `vgc_*` secret token (`SecretText`).
+        raw_token: SecretText,
+    },
+    /// `AgentExec` child process output.
+    ExecOutput(AgentExecOutput),
+    /// `AgentReveal` extracted secret field bytes (`SecretBytes`).
+    AgentSecret(SecretBytes),
+}
+
+// ============================================================================
+// Request Encoding / Decoding (Zero bare Strings for secrets!)
+// ============================================================================
+
+impl DaemonRequest {
+    /// Wire [`Opcode`] for this request.
+    #[must_use]
+    pub const fn opcode(&self) -> Opcode {
+        match self {
+            Self::Ping => Opcode::Ping,
+            Self::DiscoverUnlockSlots { .. } => Opcode::DiscoverUnlockSlots,
+            Self::UnlockDb { .. } => Opcode::UnlockDb,
+            Self::LockDb { .. } => Opcode::LockDb,
+            Self::LockAll => Opcode::LockAll,
+            Self::Shutdown => Opcode::Shutdown,
+            Self::ListVaults { .. } => Opcode::ListVaults,
+            Self::ListItems { .. } => Opcode::ListItems,
+            Self::GetItem { .. } => Opcode::GetItem,
+            Self::RevealItem { .. } => Opcode::RevealItem,
+            Self::PutItem { .. } => Opcode::PutItem,
+            Self::DeleteItem { .. } => Opcode::DeleteItem,
+            Self::ComputeOtp { .. } => Opcode::ComputeOtp,
+            Self::ClipboardSet { .. } => Opcode::ClipboardSet,
+            Self::ClipboardClear => Opcode::ClipboardClear,
+            Self::PolicyList { .. } => Opcode::PolicyList,
+            Self::PolicyUpsert { .. } => Opcode::PolicyUpsert,
+            Self::PolicyRevoke { .. } => Opcode::PolicyRevoke,
+            Self::IssueAgentToken { .. } => Opcode::IssueAgentToken,
+            Self::AgentExec { .. } => Opcode::AgentExec,
+            Self::AgentReadMeta { .. } => Opcode::AgentReadMeta,
+            Self::AgentReveal { .. } => Opcode::AgentReveal,
+        }
+    }
+
+    /// Encode request body into a zeroizing buffer (no bare `String` for any secret!).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError::Protocol`] if fields exceed frame bounds or encoding fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, DaemonError> {
+        let mut out = Zeroizing::new(Vec::new());
+        match self {
+            Self::Ping | Self::LockAll | Self::Shutdown | Self::ClipboardClear => {}
+            Self::DiscoverUnlockSlots {
+                db_path,
+                litestream,
+            } => {
+                let json = serde_json::to_vec(&(db_path, litestream))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::UnlockDb {
+                db_path,
+                slot_id,
+                idle_ttl_secs,
+                litestream,
+                factors,
+            } => {
+                let p_str = db_path
+                    .to_str()
+                    .ok_or(DaemonError::InvalidInput("db_path must be UTF-8"))?;
+                push_u16_bytes(&mut out, p_str.as_bytes())?;
+                push_opt_id(&mut out, *slot_id);
+                push_opt_u64(&mut out, *idle_ttl_secs);
+                out.push(u8::from(*litestream));
+                let cnt = u8::try_from(factors.len())
+                    .map_err(|_| DaemonError::InvalidInput("too many factors"))?;
+                out.push(cnt);
+                for f in factors {
+                    match f {
+                        WireFactorInput::Password(s) => {
+                            out.push(LocalFactorKind::Password.to_byte());
+                            push_u32_bytes(&mut out, s.expose())?;
+                        }
+                        WireFactorInput::KeyFilePath(p) => {
+                            out.push(LocalFactorKind::KeyFile.to_byte());
+                            out.push(0); // path variant
+                            let s = p
+                                .to_str()
+                                .ok_or(DaemonError::InvalidInput("keyfile path must be UTF-8"))?;
+                            push_u32_bytes(&mut out, s.as_bytes())?;
+                        }
+                        WireFactorInput::KeyFileBytes(b) => {
+                            out.push(LocalFactorKind::KeyFile.to_byte());
+                            out.push(1); // bytes variant
+                            push_u32_bytes(&mut out, b.expose())?;
+                        }
+                        WireFactorInput::Fido2HmacSecret(k) => {
+                            out.push(LocalFactorKind::Fido2HmacSecret.to_byte());
+                            out.extend_from_slice(k.expose());
+                        }
+                        WireFactorInput::OsKeyring(k) => {
+                            out.push(LocalFactorKind::OsKeyring.to_byte());
+                            out.extend_from_slice(k.expose());
+                        }
+                        WireFactorInput::Recovery(k) => {
+                            out.push(LocalFactorKind::Recovery.to_byte());
+                            out.extend_from_slice(k.expose());
+                        }
+                        WireFactorInput::YubiKeyResponse(r) => {
+                            out.push(LocalFactorKind::YubiKeyChallenge.to_byte());
+                            out.extend_from_slice(r.expose());
+                        }
+                    }
+                }
+            }
+            Self::LockDb { db_path } | Self::ListVaults { db_path } => {
+                let json = serde_json::to_vec(&db_path)
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::ListItems {
+                db_path,
+                vault_slug,
+                kind,
+                include_deleted,
+                query,
+            } => {
+                let json = serde_json::to_vec(&(db_path, vault_slug, kind, include_deleted, query))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::GetItem {
+                db_path,
+                vault_slug,
+                item_id,
+            } => {
+                let json = serde_json::to_vec(&(db_path, vault_slug, item_id))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::RevealItem {
+                db_path,
+                vault_slug,
+                item_id,
+                version_num,
+            } => {
+                let json = serde_json::to_vec(&(db_path, vault_slug, item_id, version_num))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::PutItem {
+                db_path,
+                vault_slug,
+                item_id,
+                folder_id,
+                path,
+                title,
+                tags,
+                summary,
+                icon_id,
+                disabled,
+                expires_at,
+                payload_bytes,
+                expected_row_version,
+                key_meta,
+                cert_meta,
+            } => {
+                let meta_json = serde_json::to_vec(&(
+                    db_path,
+                    vault_slug,
+                    item_id,
+                    folder_id,
+                    path,
+                    title,
+                    tags,
+                    summary,
+                    icon_id,
+                    disabled,
+                    expires_at.map(format_rfc3339_micros).transpose()?,
+                    expected_row_version,
+                    key_meta,
+                    cert_meta,
+                ))
+                .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                push_u32_bytes(&mut out, &meta_json)?;
+                push_u32_bytes(&mut out, payload_bytes.expose())?;
+            }
+            Self::DeleteItem {
+                db_path,
+                vault_slug,
+                item_id,
+                expected_row_version,
+                purge,
+            } => {
+                let json = serde_json::to_vec(&(
+                    db_path,
+                    vault_slug,
+                    item_id,
+                    expected_row_version,
+                    purge,
+                ))
+                .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::ComputeOtp {
+                db_path,
+                vault_slug,
+                item_id,
+                is_hotp,
+                unix_secs,
+            } => {
+                let json = serde_json::to_vec(&(db_path, vault_slug, item_id, is_hotp, unix_secs))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::ClipboardSet { secret, ttl_secs } => {
+                push_opt_u64(&mut out, *ttl_secs);
+                push_u32_bytes(&mut out, secret.as_bytes())?;
+            }
+            Self::PolicyList {
+                db_path,
+                vault_slug,
+                include_revoked,
+            } => {
+                let json = serde_json::to_vec(&(db_path, vault_slug, include_revoked))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::PolicyUpsert {
+                db_path,
+                vault_slug,
+                policy,
+            } => {
+                let json = serde_json::to_vec(&(db_path, vault_slug, policy))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::PolicyRevoke {
+                db_path,
+                vault_slug,
+                policy_id,
+                expected_row_version,
+            } => {
+                let json =
+                    serde_json::to_vec(&(db_path, vault_slug, policy_id, expected_row_version))
+                        .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::IssueAgentToken {
+                db_path,
+                vault_slug,
+                label,
+                policy_ids,
+                expires_at,
+                max_uses,
+            } => {
+                let exp = expires_at.map(format_rfc3339_micros).transpose()?;
+                let json =
+                    serde_json::to_vec(&(db_path, vault_slug, label, policy_ids, exp, max_uses))
+                        .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::AgentExec {
+                db_path,
+                vault_slug,
+                token,
+                bindings,
+                program,
+                args,
+                extra_env,
+                cwd,
+                timeout_secs,
+            } => {
+                push_u16_bytes(&mut out, token.as_bytes())?;
+                let meta: Vec<(&str, &str)> = bindings
+                    .iter()
+                    .map(|b| (b.env_var.as_str(), b.vg_uri.as_str()))
+                    .collect();
+                let json = serde_json::to_vec(&(
+                    db_path,
+                    vault_slug,
+                    meta,
+                    program,
+                    args,
+                    extra_env,
+                    cwd,
+                    timeout_secs,
+                ))
+                .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                push_u32_bytes(&mut out, &json)?;
+            }
+            Self::AgentReadMeta {
+                db_path,
+                vault_slug,
+                token,
+                vg_uri,
+            }
+            | Self::AgentReveal {
+                db_path,
+                vault_slug,
+                token,
+                vg_uri,
+            } => {
+                push_u16_bytes(&mut out, token.as_bytes())?;
+                let json = serde_json::to_vec(&(db_path, vault_slug, vg_uri))
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                push_u32_bytes(&mut out, &json)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Pure, bounded request body decoder exposed for `daemon_ipc_frame` fuzzing and server dispatch.
+///
+/// # Errors
+/// Returns [`DaemonError::Protocol`] if `opcode` is unknown/response-only or `body` is malformed.
+#[allow(clippy::too_many_lines)]
+pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonError> {
+    if body.len() > MAX_FRAME_PAYLOAD_BYTES {
+        return Err(DaemonError::Protocol("body exceeds 256 KiB"));
+    }
+    let op = Opcode::from_u16(opcode).ok_or(DaemonError::Protocol("unknown opcode"))?;
+    match op {
+        Opcode::Ping => {
+            if !body.is_empty() {
+                return Err(DaemonError::Protocol("trailing bytes in Ping"));
+            }
+            Ok(DaemonRequest::Ping)
+        }
+        Opcode::LockAll => {
+            if !body.is_empty() {
+                return Err(DaemonError::Protocol("trailing bytes in LockAll"));
+            }
+            Ok(DaemonRequest::LockAll)
+        }
+        Opcode::Shutdown => {
+            if !body.is_empty() {
+                return Err(DaemonError::Protocol("trailing bytes in Shutdown"));
+            }
+            Ok(DaemonRequest::Shutdown)
+        }
+        Opcode::ClipboardClear => {
+            if !body.is_empty() {
+                return Err(DaemonError::Protocol("trailing bytes in ClipboardClear"));
+            }
+            Ok(DaemonRequest::ClipboardClear)
+        }
+        Opcode::DiscoverUnlockSlots => {
+            let (db_path, litestream): (PathBuf, bool) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::DiscoverUnlockSlots {
+                db_path,
+                litestream,
+            })
+        }
+        Opcode::UnlockDb => {
+            let mut r = BinReader::new(body);
+            let db_path_str = r.read_u16_str(1, 4096)?;
+            let slot_id = r.read_opt_id()?;
+            let idle_ttl_secs = r.read_opt_u64()?;
+            let litestream = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(DaemonError::Protocol("invalid bool")),
+            };
+            let count = usize::from(r.read_u8()?);
+            if !(1..=8).contains(&count) {
+                return Err(DaemonError::Protocol("factor count outside 1..=8"));
+            }
+            let mut factors = Vec::with_capacity(count);
+            for _ in 0..count {
+                let kind = LocalFactorKind::from_byte(r.read_u8()?)
+                    .ok_or(DaemonError::Protocol("unknown factor kind"))?;
+                let f = match kind {
+                    LocalFactorKind::Password => {
+                        WireFactorInput::Password(r.read_u32_secret_bytes(4096)?)
+                    }
+                    LocalFactorKind::KeyFile => match r.read_u8()? {
+                        0 => {
+                            let len = usize::try_from(r.read_u32()?)
+                                .map_err(|_| DaemonError::Protocol("bad length"))?;
+                            if len == 0 || len > 4096 {
+                                return Err(DaemonError::Protocol("invalid keyfile path len"));
+                            }
+                            let s = std::str::from_utf8(r.take(len)?)
+                                .map_err(|_| DaemonError::Protocol("invalid utf8"))?;
+                            WireFactorInput::KeyFilePath(PathBuf::from(s))
+                        }
+                        1 => WireFactorInput::KeyFileBytes(
+                            r.read_u32_secret_bytes(MAX_FRAME_PAYLOAD_BYTES)?,
+                        ),
+                        _ => return Err(DaemonError::Protocol("invalid keyfile variant")),
+                    },
+                    LocalFactorKind::Fido2HmacSecret => {
+                        WireFactorInput::Fido2HmacSecret(r.read_key_bytes()?)
+                    }
+                    LocalFactorKind::OsKeyring => WireFactorInput::OsKeyring(r.read_key_bytes()?),
+                    LocalFactorKind::Recovery => WireFactorInput::Recovery(r.read_key_bytes()?),
+                    LocalFactorKind::YubiKeyChallenge => {
+                        let resp = YubiKeyResponse::from_slice(r.take(20)?)
+                            .ok_or(DaemonError::Protocol("invalid yubikey len"))?;
+                        WireFactorInput::YubiKeyResponse(resp)
+                    }
+                };
+                factors.push(f);
+            }
+            r.finish()?;
+            Ok(DaemonRequest::UnlockDb {
+                db_path: PathBuf::from(db_path_str),
+                slot_id,
+                idle_ttl_secs,
+                litestream,
+                factors,
+            })
+        }
+        Opcode::LockDb => {
+            let db_path: PathBuf =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::LockDb { db_path })
+        }
+        Opcode::ListVaults => {
+            let db_path: PathBuf =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::ListVaults { db_path })
+        }
+        Opcode::ListItems => {
+            let (db_path, vault_slug, kind, include_deleted, query): (
+                PathBuf,
+                String,
+                Option<VaultItemKind>,
+                bool,
+                Option<String>,
+            ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::ListItems {
+                db_path,
+                vault_slug,
+                kind,
+                include_deleted,
+                query,
+            })
+        }
+        Opcode::GetItem => {
+            let (db_path, vault_slug, item_id): (PathBuf, String, Id) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::GetItem {
+                db_path,
+                vault_slug,
+                item_id,
+            })
+        }
+        Opcode::RevealItem => {
+            let (db_path, vault_slug, item_id, version_num): (PathBuf, String, Id, Option<u64>) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::RevealItem {
+                db_path,
+                vault_slug,
+                item_id,
+                version_num,
+            })
+        }
+        Opcode::PutItem => {
+            let mut r = BinReader::new(body);
+            let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
+            let payload_bytes = r.read_u32_secret_bytes(65_536)?;
+            r.finish()?;
+            #[allow(clippy::type_complexity)]
+            let (
+                db_path,
+                vault_slug,
+                item_id,
+                folder_id,
+                path,
+                title,
+                tags,
+                summary,
+                icon_id,
+                disabled,
+                expires_str,
+                expected_row_version,
+                key_meta,
+                cert_meta,
+            ): (
+                PathBuf,
+                String,
+                Option<Id>,
+                Option<Id>,
+                String,
+                Option<String>,
+                Vec<String>,
+                Option<String>,
+                Option<String>,
+                bool,
+                Option<String>,
+                Option<u64>,
+                Option<KeyMetaInputDto>,
+                Option<CertMetaInputDto>,
+            ) = serde_json::from_slice(meta_bytes)
+                .map_err(|_| DaemonError::Protocol("invalid PutItem JSON"))?;
+            let expires_at = expires_str
+                .as_deref()
+                .map(parse_rfc3339_micros)
+                .transpose()
+                .map_err(|_| DaemonError::Protocol("invalid expires_at"))?;
+            Ok(DaemonRequest::PutItem {
+                db_path,
+                vault_slug,
+                item_id,
+                folder_id,
+                path,
+                title,
+                tags,
+                summary,
+                icon_id,
+                disabled,
+                expires_at,
+                payload_bytes,
+                expected_row_version,
+                key_meta,
+                cert_meta,
+            })
+        }
+        Opcode::DeleteItem => {
+            let (db_path, vault_slug, item_id, expected_row_version, purge): (
+                PathBuf,
+                String,
+                Id,
+                u64,
+                bool,
+            ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::DeleteItem {
+                db_path,
+                vault_slug,
+                item_id,
+                expected_row_version,
+                purge,
+            })
+        }
+        Opcode::ComputeOtp => {
+            let (db_path, vault_slug, item_id, is_hotp, unix_secs): (
+                PathBuf,
+                String,
+                Id,
+                bool,
+                u64,
+            ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::ComputeOtp {
+                db_path,
+                vault_slug,
+                item_id,
+                is_hotp,
+                unix_secs,
+            })
+        }
+        Opcode::ClipboardSet => {
+            let mut r = BinReader::new(body);
+            let ttl_secs = r.read_opt_u64()?;
+            let secret = r.read_u32_secret_text(MAX_FRAME_PAYLOAD_BYTES)?;
+            r.finish()?;
+            Ok(DaemonRequest::ClipboardSet { secret, ttl_secs })
+        }
+        Opcode::PolicyList => {
+            let (db_path, vault_slug, include_revoked): (PathBuf, String, bool) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::PolicyList {
+                db_path,
+                vault_slug,
+                include_revoked,
+            })
+        }
+        Opcode::PolicyUpsert => {
+            let (db_path, vault_slug, policy): (PathBuf, String, PolicyUpsertInput) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::PolicyUpsert {
+                db_path,
+                vault_slug,
+                policy,
+            })
+        }
+        Opcode::PolicyRevoke => {
+            let (db_path, vault_slug, policy_id, expected_row_version): (PathBuf, String, Id, u64) =
+                serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            Ok(DaemonRequest::PolicyRevoke {
+                db_path,
+                vault_slug,
+                policy_id,
+                expected_row_version,
+            })
+        }
+        Opcode::IssueAgentToken => {
+            let (db_path, vault_slug, label, policy_ids, exp_str, max_uses): (
+                PathBuf,
+                String,
+                String,
+                Vec<Id>,
+                Option<String>,
+                Option<u64>,
+            ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
+            let expires_at = exp_str
+                .as_deref()
+                .map(parse_rfc3339_micros)
+                .transpose()
+                .map_err(|_| DaemonError::Protocol("invalid expires_at"))?;
+            Ok(DaemonRequest::IssueAgentToken {
+                db_path,
+                vault_slug,
+                label,
+                policy_ids,
+                expires_at,
+                max_uses,
+            })
+        }
+        Opcode::AgentExec => {
+            let mut r = BinReader::new(body);
+            let token = r.read_u16_secret_text(1, 256)?;
+            let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
+            r.finish()?;
+            #[allow(clippy::type_complexity)]
+            let (
+                db_path,
+                vault_slug,
+                raw_bindings,
+                program,
+                args,
+                extra_env,
+                cwd,
+                timeout_secs,
+            ): (
+                PathBuf,
+                String,
+                Vec<(String, String)>,
+                String,
+                Vec<String>,
+                Vec<(String, String)>,
+                Option<PathBuf>,
+                u64,
+            ) = serde_json::from_slice(meta_bytes)
+                .map_err(|_| DaemonError::Protocol("invalid AgentExec JSON"))?;
+            if raw_bindings.len() > 32 || args.len() > 128 || extra_env.len() > 64 {
+                return Err(DaemonError::Protocol("AgentExec collection limit exceeded"));
+            }
+            let bindings = raw_bindings
+                .into_iter()
+                .map(|(env_var, vg_uri)| AgentEnvBinding { env_var, vg_uri })
+                .collect();
+            Ok(DaemonRequest::AgentExec {
+                db_path,
+                vault_slug,
+                token,
+                bindings,
+                program,
+                args,
+                extra_env,
+                cwd,
+                timeout_secs,
+            })
+        }
+        Opcode::AgentReadMeta => {
+            let mut r = BinReader::new(body);
+            let token = r.read_u16_secret_text(1, 256)?;
+            let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
+            r.finish()?;
+            let (db_path, vault_slug, vg_uri): (PathBuf, String, String) =
+                serde_json::from_slice(meta_bytes)
+                    .map_err(|_| DaemonError::Protocol("invalid AgentReadMeta JSON"))?;
+            Ok(DaemonRequest::AgentReadMeta {
+                db_path,
+                vault_slug,
+                token,
+                vg_uri,
+            })
+        }
+        Opcode::AgentReveal => {
+            let mut r = BinReader::new(body);
+            let token = r.read_u16_secret_text(1, 256)?;
+            let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
+            r.finish()?;
+            let (db_path, vault_slug, vg_uri): (PathBuf, String, String) =
+                serde_json::from_slice(meta_bytes)
+                    .map_err(|_| DaemonError::Protocol("invalid AgentReveal JSON"))?;
+            Ok(DaemonRequest::AgentReveal {
+                db_path,
+                vault_slug,
+                token,
+                vg_uri,
+            })
+        }
+        Opcode::ResponseOk | Opcode::ResponseErr => Err(DaemonError::Protocol(
+            "response opcode cannot be decoded as request",
+        )),
+    }
+}
+
+// ============================================================================
+// Response Encoding / Decoding (Zero bare Strings for secrets!)
+// ============================================================================
+
+const RESP_ACK: u8 = 0x01;
+const RESP_PING: u8 = 0x02;
+const RESP_SLOTS: u8 = 0x03;
+const RESP_UNLOCKED: u8 = 0x04;
+const RESP_VAULTS: u8 = 0x05;
+const RESP_ITEMS: u8 = 0x06;
+const RESP_ITEM_DETAIL: u8 = 0x07;
+const RESP_REVEALED_PAYLOAD: u8 = 0x08;
+const RESP_PUT_ITEM: u8 = 0x09;
+const RESP_OTP: u8 = 0x0A;
+const RESP_POLICIES: u8 = 0x0B;
+const RESP_ISSUED_TOKEN: u8 = 0x0C;
+const RESP_EXEC_OUTPUT: u8 = 0x0D;
+const RESP_AGENT_SECRET: u8 = 0x0E;
+
+impl DaemonResponse {
+    /// Encode response body into a zeroizing buffer.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError::Protocol`] on encoding failure.
+    pub fn encode_body(&self) -> Result<Zeroizing<Vec<u8>>, DaemonError> {
+        let mut out = Zeroizing::new(Vec::new());
+        match self {
+            Self::Ack => out.push(RESP_ACK),
+            Self::Ping(st) => {
+                out.push(RESP_PING);
+                let json =
+                    serde_json::to_vec(st).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::Slots(s) => {
+                out.push(RESP_SLOTS);
+                let json =
+                    serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::Unlocked { db_id_hex } => {
+                out.push(RESP_UNLOCKED);
+                let json = serde_json::to_vec(db_id_hex)
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::Vaults(v) => {
+                out.push(RESP_VAULTS);
+                let json =
+                    serde_json::to_vec(v).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::Items(items) => {
+                out.push(RESP_ITEMS);
+                let json = serde_json::to_vec(items)
+                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::ItemDetail(d) => {
+                out.push(RESP_ITEM_DETAIL);
+                let json =
+                    serde_json::to_vec(d).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::RevealedPayload {
+                item_kind,
+                payload_bytes,
+            } => {
+                out.push(RESP_REVEALED_PAYLOAD);
+                out.push(item_kind.profile_tag());
+                push_u32_bytes(&mut out, payload_bytes.expose())?;
+            }
+            Self::PutItemResult(s) => {
+                out.push(RESP_PUT_ITEM);
+                let json =
+                    serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::Otp {
+                code,
+                remaining_secs,
+                period_secs,
+            } => {
+                out.push(RESP_OTP);
+                push_u16_bytes(&mut out, code.as_bytes())?;
+                push_opt_u64(&mut out, remaining_secs.map(u64::from));
+                push_opt_u64(&mut out, period_secs.map(u64::from));
+            }
+            Self::Policies(p) => {
+                out.push(RESP_POLICIES);
+                let json =
+                    serde_json::to_vec(p).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::IssuedToken {
+                token_id,
+                token_prefix,
+                raw_token,
+            } => {
+                out.push(RESP_ISSUED_TOKEN);
+                out.extend_from_slice(token_id.as_bytes());
+                push_u16_bytes(&mut out, token_prefix.as_bytes())?;
+                push_u16_bytes(&mut out, raw_token.as_bytes())?;
+            }
+            Self::ExecOutput(eo) => {
+                out.push(RESP_EXEC_OUTPUT);
+                let json =
+                    serde_json::to_vec(eo).map_err(|_| DaemonError::Protocol("encode failed"))?;
+                out.extend_from_slice(&json);
+            }
+            Self::AgentSecret(sec) => {
+                out.push(RESP_AGENT_SECRET);
+                push_u32_bytes(&mut out, sec.expose())?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode a `ResponseOk` body.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError::Protocol`] if malformed.
+    pub fn decode_body(body: &[u8]) -> Result<Self, DaemonError> {
+        let (&tag, rest) = body
+            .split_first()
+            .ok_or(DaemonError::Protocol("empty response body"))?;
+        match tag {
+            RESP_ACK => {
+                if !rest.is_empty() {
+                    return Err(DaemonError::Protocol("trailing bytes in Ack"));
+                }
+                Ok(Self::Ack)
+            }
+            RESP_PING => Ok(Self::Ping(
+                serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Ping"))?,
+            )),
+            RESP_SLOTS => Ok(Self::Slots(
+                serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Slots"))?,
+            )),
+            RESP_UNLOCKED => Ok(Self::Unlocked {
+                db_id_hex: serde_json::from_slice(rest)
+                    .map_err(|_| DaemonError::Protocol("bad Unlocked"))?,
+            }),
+            RESP_VAULTS => Ok(Self::Vaults(
+                serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Vaults"))?,
+            )),
+            RESP_ITEMS => Ok(Self::Items(
+                serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Items"))?,
+            )),
+            RESP_ITEM_DETAIL => Ok(Self::ItemDetail(
+                serde_json::from_slice(rest)
+                    .map_err(|_| DaemonError::Protocol("bad ItemDetail"))?,
+            )),
+            RESP_REVEALED_PAYLOAD => {
+                let mut r = BinReader::new(rest);
+                let kind = item_kind_from_tag(r.read_u8()?)?;
+                let payload_bytes = r.read_u32_secret_bytes(65_536)?;
+                r.finish()?;
+                Ok(Self::RevealedPayload {
+                    item_kind: kind,
+                    payload_bytes,
+                })
+            }
+            RESP_PUT_ITEM => Ok(Self::PutItemResult(
+                serde_json::from_slice(rest)
+                    .map_err(|_| DaemonError::Protocol("bad PutItemResult"))?,
+            )),
+            RESP_OTP => {
+                let mut r = BinReader::new(rest);
+                let code = r.read_u16_secret_text(6, 16)?;
+                let remaining_secs = r
+                    .read_opt_u64()?
+                    .map(|v| u16::try_from(v).map_err(|_| DaemonError::Protocol("bad ttl")))
+                    .transpose()?;
+                let period_secs = r
+                    .read_opt_u64()?
+                    .map(|v| u16::try_from(v).map_err(|_| DaemonError::Protocol("bad period")))
+                    .transpose()?;
+                r.finish()?;
+                Ok(Self::Otp {
+                    code,
+                    remaining_secs,
+                    period_secs,
+                })
+            }
+            RESP_POLICIES => Ok(Self::Policies(
+                serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Policies"))?,
+            )),
+            RESP_ISSUED_TOKEN => {
+                let mut r = BinReader::new(rest);
+                let token_id = r.read_id()?;
+                let token_prefix = r.read_u16_str(16, 16)?;
+                let raw_token = r.read_u16_secret_text(18, 256)?;
+                r.finish()?;
+                Ok(Self::IssuedToken {
+                    token_id,
+                    token_prefix,
+                    raw_token,
+                })
+            }
+            RESP_EXEC_OUTPUT => Ok(Self::ExecOutput(
+                serde_json::from_slice(rest)
+                    .map_err(|_| DaemonError::Protocol("bad ExecOutput"))?,
+            )),
+            RESP_AGENT_SECRET => {
+                let mut r = BinReader::new(rest);
+                let sec = r.read_u32_secret_bytes(MAX_FRAME_PAYLOAD_BYTES)?;
+                r.finish()?;
+                Ok(Self::AgentSecret(sec))
+            }
+            _ => Err(DaemonError::Protocol("unknown response tag")),
+        }
+    }
+}
+
+/// Helper to build a [`VaultAgentPolicy`] from [`PolicyUpsertInput`].
+///
+/// # Errors
+/// Returns [`DaemonError`] on timestamp failure.
+pub fn policy_from_upsert_input(
+    tenant_id: Id,
+    vault_id: Id,
+    input: PolicyUpsertInput,
+) -> Result<VaultAgentPolicy, DaemonError> {
+    let now = floor_micros(Timestamp::now_utc())?;
+    Ok(VaultAgentPolicy {
+        id: input.id.unwrap_or_else(Id::now_v7),
+        tenant_id,
+        vault_id,
+        name: input.name,
+        description: input.description,
+        effect: input.effect,
+        folder_id: input.folder_id,
+        include_subfolders: input.include_subfolders,
+        item_id: input.item_id,
+        path_pattern: input.path_pattern,
+        tag_key: input.tag_key,
+        tag_value: input.tag_value,
+        allowed_fields: input.allowed_fields,
+        can_use: input.can_use,
+        can_read_meta: input.can_read_meta,
+        can_reveal: input.can_reveal,
+        can_write: input.can_write,
+        allowed_commands: input.allowed_commands,
+        priority: input.priority,
+        disabled: input.disabled,
+        created_at: now,
+        updated_at: now,
+        revoked_at: None,
+        row_version: 1,
+    })
+}
+
+/// Helper converting [`Timestamp`] to unix microseconds safely.
+#[allow(dead_code)]
+fn _ts_helper(ts: Timestamp) -> Result<i64, DaemonError> {
+    Ok(timestamp_to_unix_micros(ts)?)
+}
+
+fn item_kind_from_tag(tag: u8) -> Result<VaultItemKind, DaemonError> {
+    match tag {
+        0x01 => Ok(VaultItemKind::Secret),
+        0x02 => Ok(VaultItemKind::Login),
+        0x03 => Ok(VaultItemKind::Certificate),
+        0x04 => Ok(VaultItemKind::Key),
+        0x05 => Ok(VaultItemKind::Note),
+        0x06 => Ok(VaultItemKind::Passkey),
+        _ => Err(DaemonError::Protocol("unknown item_kind tag")),
+    }
+}
+
+fn push_u16_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), DaemonError> {
+    let len = u16::try_from(b.len()).map_err(|_| DaemonError::Protocol("field exceeds u16"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn push_u32_bytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), DaemonError> {
+    let len = u32::try_from(b.len()).map_err(|_| DaemonError::Protocol("field exceeds u32"))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(b);
+    Ok(())
+}
+
+fn push_opt_id(out: &mut Vec<u8>, id: Option<Id>) {
+    match id {
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(v.as_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn push_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            out.push(1);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+struct BinReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinReader<'a> {
+    const fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DaemonError> {
+        if self.buf.len().saturating_sub(self.pos) < n {
+            return Err(DaemonError::Protocol("truncated frame body"));
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, DaemonError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, DaemonError> {
+        let b: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| DaemonError::Protocol("truncated u16"))?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, DaemonError> {
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| DaemonError::Protocol("truncated u32"))?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, DaemonError> {
+        let b: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| DaemonError::Protocol("truncated u64"))?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_id(&mut self) -> Result<Id, DaemonError> {
+        let b: [u8; 16] = self
+            .take(16)?
+            .try_into()
+            .map_err(|_| DaemonError::Protocol("truncated UUID"))?;
+        Ok(Id::from_bytes(b))
+    }
+
+    fn read_opt_id(&mut self) -> Result<Option<Id>, DaemonError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_id()?)),
+            _ => Err(DaemonError::Protocol("invalid opt UUID flag")),
+        }
+    }
+
+    fn read_opt_u64(&mut self) -> Result<Option<u64>, DaemonError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.read_u64()?)),
+            _ => Err(DaemonError::Protocol("invalid opt u64 flag")),
+        }
+    }
+
+    fn read_key_bytes(&mut self) -> Result<KeyBytes, DaemonError> {
+        KeyBytes::from_slice(self.take(32)?).ok_or(DaemonError::Protocol("bad key bytes"))
+    }
+
+    fn read_u16_str(&mut self, min: usize, max: usize) -> Result<String, DaemonError> {
+        let len = usize::from(self.read_u16()?);
+        if len < min || len > max {
+            return Err(DaemonError::Protocol("string length out of bounds"));
+        }
+        let s = std::str::from_utf8(self.take(len)?)
+            .map_err(|_| DaemonError::Protocol("invalid utf8"))?;
+        Ok(s.to_owned())
+    }
+
+    fn read_u16_secret_text(&mut self, min: usize, max: usize) -> Result<SecretText, DaemonError> {
+        let len = usize::from(self.read_u16()?);
+        if len < min || len > max {
+            return Err(DaemonError::Protocol("secret text length out of bounds"));
+        }
+        SecretText::from_utf8(self.take(len)?).map_err(|_| DaemonError::Protocol("invalid utf8"))
+    }
+
+    fn read_u32_slice(&mut self, max: usize) -> Result<&'a [u8], DaemonError> {
+        let len = usize::try_from(self.read_u32()?)
+            .map_err(|_| DaemonError::Protocol("slice len overflow"))?;
+        if len > max {
+            return Err(DaemonError::Protocol("slice exceeds bound"));
+        }
+        self.take(len)
+    }
+
+    fn read_u32_secret_bytes(&mut self, max: usize) -> Result<SecretBytes, DaemonError> {
+        let slice = self.read_u32_slice(max)?;
+        Ok(SecretBytes::from_slice(slice))
+    }
+
+    fn read_u32_secret_text(&mut self, max: usize) -> Result<SecretText, DaemonError> {
+        let slice = self.read_u32_slice(max)?;
+        SecretText::from_utf8(slice).map_err(|_| DaemonError::Protocol("invalid utf8"))
+    }
+
+    fn finish(self) -> Result<(), DaemonError> {
+        if self.pos != self.buf.len() {
+            return Err(DaemonError::Protocol("trailing bytes in frame body"));
+        }
+        Ok(())
+    }
+}

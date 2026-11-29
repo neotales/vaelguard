@@ -41,6 +41,14 @@ pub enum ClientError {
     Open(OpenError),
     /// `vg://` URI or path validation error.
     Uri(UriError),
+    /// Sanitized local filesystem or IPC I/O failure.
+    Io(&'static str),
+    /// Requested hardware/OS provider is unavailable in this environment.
+    Unavailable(&'static str),
+    /// Provider or network operation timed out.
+    Timeout(&'static str),
+    /// `age` archive encryption or decryption failure.
+    Age(&'static str),
 }
 
 impl fmt::Display for ClientError {
@@ -62,6 +70,10 @@ impl fmt::Display for ClientError {
             Self::Store(e) => write!(f, "store error: {e}"),
             Self::Open(e) => write!(f, "database open error: {e}"),
             Self::Uri(e) => write!(f, "URI error: {e}"),
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
+            Self::Unavailable(msg) => write!(f, "provider unavailable: {msg}"),
+            Self::Timeout(msg) => write!(f, "operation timed out: {msg}"),
+            Self::Age(msg) => write!(f, "age archive error: {msg}"),
         }
     }
 }
