@@ -1,18 +1,24 @@
-//! `vaelsguard sync` and `vaelsguard run` command handlers.
+//! `vaelsguard sync` and `vaelsguard exec` (`x` / `run`) command handlers.
 
 use std::ffi::OsStr;
+use std::io::Write as _;
 use std::process::{Command, ExitStatus};
 
 use clap::ArgMatches;
+use clap::parser::ValueSource;
 use serde::Serialize;
 use vaelsguard::error::CliError;
-use vaelsguard_client::sync_vault;
-use vaelsguard_core::{Id, SecretBytes, VgUri};
+use vaelsguard_client::{extract_vg_field_from_payload, sync_vault};
+use vaelsguard_core::{Id, PayloadCodec, SecretBytes, VgUri};
+use vaelsguard_daemon::protocol::AgentEnvBinding;
+use vaelsguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse};
 
 use crate::commands::{
-    SlotOverride, TargetClient, connect_remote, open_local, open_target, resolve_remote_vault,
+    LocalOrDaemon, SlotOverride, TargetClient, TargetMode, connect_remote, open_local,
+    open_local_or_daemon, open_target, resolve_local_db_context, resolve_remote_vault,
+    resolve_target_mode,
 };
-use crate::factors::UnlockPasswordOverride;
+use crate::factors::{UnlockPasswordOverride, read_env_secret_text};
 use crate::output::emit;
 
 #[derive(Serialize)]
@@ -95,37 +101,41 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
     })
 }
 
-/// Handle `vaelsguard run --env NAME=vg://... -- <cmd> [args...]`.
+/// Handle `vaelsguard exec|x|run (-B|--env) NAME=vg://... [--token-env VAR] -- <cmd> [args...]`.
+#[allow(clippy::too_many_lines)]
 pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliError> {
-    let env_specs: Vec<&String> = sub
-        .get_many::<String>("env")
+    let mut env_specs: Vec<&String> = sub
+        .get_many::<String>("bind")
         .map_or_default(Iterator::collect);
+    if let Some(legacy) = sub.get_many::<String>("env") {
+        env_specs.extend(legacy);
+    }
     if env_specs.is_empty() {
         return Err(CliError::InvalidArgs(
-            "at least one --env NAME=vg://... mapping is required".to_owned(),
+            "at least one -B/--bind or --env NAME=vg://... mapping is required".to_owned(),
         ));
     }
 
-    let factor_env_vars = collect_factor_env_var_names(root);
-    let mut parsed_mappings: Vec<(String, VgUri)> = Vec::with_capacity(env_specs.len());
+    let factor_env_vars = collect_factor_env_var_names(root, sub);
+    let mut parsed_mappings: Vec<(String, VgUri, String)> = Vec::with_capacity(env_specs.len());
     for spec in env_specs {
         let (name, raw_uri) = spec.split_once('=').ok_or_else(|| {
             CliError::InvalidArgs(
-                "--env must be in NAME=vg://vault/kind/path[#field] format".to_owned(),
+                "--bind/--env must be in NAME=vg://vault/kind/path[#field] format".to_owned(),
             )
         })?;
         if name.is_empty() || name.contains('\0') || name.contains('=') {
             return Err(CliError::InvalidArgs(
-                "invalid environment variable name in --env".to_owned(),
+                "invalid environment variable name in --bind/--env".to_owned(),
             ));
         }
         if is_scrubbed_env_dest(name, &factor_env_vars) {
             return Err(CliError::InvalidArgs(format!(
-                "refusing --env destination '{name}' because VAELSGUARD_* and factor env vars are scrubbed"
+                "refusing destination '{name}' because VAELSGUARD_*, VG_*, VGC_*, and factor/token env vars are scrubbed"
             )));
         }
         let uri = VgUri::parse(raw_uri)?;
-        parsed_mappings.push((name.to_owned(), uri));
+        parsed_mappings.push((name.to_owned(), uri, raw_uri.to_owned()));
     }
 
     let mut cmd_parts: Vec<&String> = sub
@@ -137,14 +147,132 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     let program = cmd_parts.remove(0).clone();
     let args: Vec<String> = cmd_parts.into_iter().cloned().collect();
 
+    // Agent-delegated execution over agent.sock (`can_use` without `can_reveal`).
+    if let Some(tok_var) = sub.get_one::<String>("token-env") {
+        let token = read_env_secret_text(tok_var)?;
+        let (db_path, _, _) = resolve_local_db_context(root)?;
+        let vault_slug = if root.value_source("vault") == Some(ValueSource::CommandLine)
+            || std::env::var_os("VAELSGUARD_VAULT").is_some_and(|v| !v.is_empty())
+        {
+            root.get_one::<String>("vault")
+                .cloned()
+                .ok_or_else(|| CliError::InvalidArgs("--vault required".to_owned()))?
+        } else {
+            parsed_mappings[0].1.vault_slug.as_str().to_owned()
+        };
+        let timeout_secs = *sub.get_one::<u64>("timeout").unwrap_or(&60);
+        let bindings: Vec<AgentEnvBinding> = parsed_mappings
+            .into_iter()
+            .map(|(env_var, _, vg_uri)| AgentEnvBinding { env_var, vg_uri })
+            .collect();
+
+        let runtime_dir = crate::commands::resolve_runtime_dir(root)?;
+        let mut agent = DaemonClient::connect_agent(&runtime_dir).await?;
+        let DaemonResponse::ExecOutput(out) = agent
+            .request(&DaemonRequest::AgentExec {
+                db_path,
+                vault_slug,
+                token,
+                bindings,
+                program,
+                args,
+                extra_env: Vec::new(),
+                cwd: None,
+                timeout_secs,
+            })
+            .await?
+        else {
+            return Err(CliError::Io(
+                "unexpected daemon AgentExec response".to_owned(),
+            ));
+        };
+
+        if !out.stdout.is_empty() {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(&out.stdout)
+                .and_then(|()| stdout.flush())
+                .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+        }
+        if !out.stderr.is_empty() {
+            let mut stderr = std::io::stderr().lock();
+            stderr
+                .write_all(&out.stderr)
+                .and_then(|()| stderr.flush())
+                .map_err(|e| CliError::Io(format!("failed writing stderr: {}", e.kind())))?;
+        }
+
+        return match out.exit_code {
+            Some(0) => Ok(()),
+            Some(code) => Err(CliError::ChildExit(code)),
+            None => Err(CliError::ChildExit(1)),
+        };
+    }
+
+    // Direct local (or daemon-unlocked) / remote injection with full VAELSGUARD_* scrubbing.
     let mut resolved: Vec<(String, SecretBytes)> = Vec::with_capacity(parsed_mappings.len());
-    {
-        let mut target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-        for (name, uri) in &parsed_mappings {
-            let secret = match &target {
-                TargetClient::Local(local) => local.resolve_vg_uri(uri).await?,
-                TargetClient::Remote(remote) => remote.resolve_vg_uri(uri).await?,
-            };
+    if resolve_target_mode(root)? == TargetMode::Local {
+        match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
+            LocalOrDaemon::Daemon {
+                mut client,
+                db_path,
+            } => {
+                for (name, uri, _) in &parsed_mappings {
+                    let vault_slug = uri.vault_slug.as_str().to_owned();
+                    let detail = crate::commands::resolve_any_daemon_item(
+                        &mut client,
+                        &db_path,
+                        &vault_slug,
+                        uri.path.as_str(),
+                        Some(uri.kind),
+                    )
+                    .await?;
+                    if detail.item.disabled {
+                        return Err(CliError::Client(vaelsguard_client::ClientError::Forbidden));
+                    }
+                    let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
+                        .request(&DaemonRequest::RevealItem {
+                            db_path: db_path.clone(),
+                            vault_slug,
+                            item_id: detail.item.id,
+                            version_num: None,
+                        })
+                        .await?
+                    else {
+                        return Err(CliError::Io(
+                            "unexpected daemon RevealItem response".to_owned(),
+                        ));
+                    };
+                    let payload = PayloadCodec::decode(payload_bytes.expose())?;
+                    let secret = extract_vg_field_from_payload(payload, uri.field.as_deref())?;
+                    if secret.expose().contains(&0) {
+                        return Err(CliError::InvalidArgs(format!(
+                            "resolved secret for env var {name} contains NUL byte"
+                        )));
+                    }
+                    resolved.push((name.clone(), secret));
+                }
+            }
+            LocalOrDaemon::Local(mut local) => {
+                for (name, uri, _) in &parsed_mappings {
+                    let secret = local.resolve_vg_uri(uri).await?;
+                    if secret.expose().contains(&0) {
+                        return Err(CliError::InvalidArgs(format!(
+                            "resolved secret for env var {name} contains NUL byte"
+                        )));
+                    }
+                    resolved.push((name.clone(), secret));
+                }
+                local.lock();
+            }
+        }
+    } else {
+        let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+        let TargetClient::Remote(remote) = target else {
+            unreachable!();
+        };
+        for (name, uri, _) in &parsed_mappings {
+            let secret = remote.resolve_vg_uri(uri).await?;
             if secret.expose().contains(&0) {
                 return Err(CliError::InvalidArgs(format!(
                     "resolved secret for env var {name} contains NUL byte"
@@ -152,26 +280,20 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
             }
             resolved.push((name.clone(), secret));
         }
-        if let TargetClient::Local(ref mut local) = target {
-            local.lock();
-        }
     }
 
     let mut child = Command::new(&program);
     child.args(&args);
 
-    // Scrub ALL VAELSGUARD_* variables so the child never inherits API keys, passwords, or KEKs.
+    // Scrub ALL VAELSGUARD_*, VG_*, and VGC_* variables (case-insensitive) so the child never inherits credentials or tokens.
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("VAELSGUARD_")
-        {
+        let key_str = key.to_string_lossy();
+        if has_scrubbed_prefix(&key_str) {
             child.env_remove(key);
         }
     }
 
-    // Scrub any custom-named factor env vars passed on the CLI before applying --env injections.
+    // Scrub any custom-named factor or token env vars passed on the CLI before applying --env/--bind injections.
     for var_name in factor_env_vars {
         child.env_remove(var_name);
     }
@@ -194,14 +316,21 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     }
 }
 
-fn is_scrubbed_env_dest(name: &str, factor_env_vars: &[&str]) -> bool {
-    name.as_bytes()
-        .get(..11)
+fn has_scrubbed_prefix(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.get(..11)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VAELSGUARD_"))
-        || factor_env_vars.contains(&name)
+        || b.get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VG_"))
+        || b.get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"VGC_"))
 }
 
-fn collect_factor_env_var_names(root: &ArgMatches) -> Vec<&str> {
+fn is_scrubbed_env_dest(name: &str, factor_env_vars: &[&str]) -> bool {
+    has_scrubbed_prefix(name) || factor_env_vars.contains(&name)
+}
+
+fn collect_factor_env_var_names<'a>(root: &'a ArgMatches, sub: &'a ArgMatches) -> Vec<&'a str> {
     let mut vars = Vec::new();
     for flag in [
         "password-env",
@@ -214,6 +343,9 @@ fn collect_factor_env_var_names(root: &ArgMatches) -> Vec<&str> {
         }
     }
     if let Some(val) = root.get_one::<String>("unlock-password-env") {
+        vars.push(val.as_str());
+    }
+    if let Some(val) = sub.get_one::<String>("token-env") {
         vars.push(val.as_str());
     }
     vars

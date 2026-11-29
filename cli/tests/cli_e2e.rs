@@ -696,7 +696,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://my-vault-bucket/replica"));
 
-    // 12. vaelsguard run --env ... -- sh -c ... (proves injection + VAELSGUARD_* & factor env scrubbing!)
+    // 12. vaelsguard run --env ... -- sh -c ... (proves injection + VAELSGUARD_*/VG_*/VGC_* & factor env scrubbing!)
     let out = run_cli(
         &[
             "--local-db",
@@ -713,20 +713,24 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELSGUARD_API_KEY:-SCRUBBED}\" \"${VAELSGUARD_TEST_PASS:-SCRUBBED}\" \"${CUSTOM_UNLOCK_PASS:-SCRUBBED}\"",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELSGUARD_API_KEY:-SCRUBBED}\" \"${VAELSGUARD_TEST_PASS:-SCRUBBED}\" \"${CUSTOM_UNLOCK_PASS:-SCRUBBED}\" \"${VG_SECRET:-SCRUBBED}\" \"${vg_lower:-SCRUBBED}\" \"${VGC_TOKEN:-SCRUBBED}\" \"${vgc_lower:-SCRUBBED}\"",
         ],
         &[
             ("CUSTOM_UNLOCK_PASS", pw),
             ("VAELSGUARD_TEST_PASS", pw),
             ("VAELSGUARD_API_KEY", "leak-check-api-key"),
             ("VAELSGUARD_LOCAL_DB", db_str),
+            ("VG_SECRET", "leak-vg-upper"),
+            ("vg_lower", "leak-vg-lower"),
+            ("VGC_TOKEN", "vgc_leak_upper"),
+            ("vgc_lower", "vgc_leak_lower"),
         ],
         None,
     );
     assert_ok(&out, "vaelsguard run");
     assert_eq!(
         out.stdout,
-        b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED|SCRUBBED"
+        b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
     );
 
     // Verify child non-zero exit code is forwarded cleanly
@@ -751,12 +755,17 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_eq!(exit_out.status.code(), Some(42));
 
-    // Reject --env destinations that start with VAELSGUARD_* (case-insensitive) or match factor env vars.
+    // Reject --env destinations that start with VAELSGUARD_*/VG_*/VGC_* (case-insensitive) or match factor/token env vars.
     for bad_dest in [
         "VAELSGUARD_API_KEY=vg://personal/secrets/db/prod#password",
         "vaelsguard_secret=vg://personal/secrets/db/prod#password",
+        "VG_SECRET=vg://personal/secrets/db/prod#password",
+        "vg_secret=vg://personal/secrets/db/prod#password",
+        "VGC_TOKEN=vg://personal/secrets/db/prod#password",
+        "vgc_token=vg://personal/secrets/db/prod#password",
         "CUSTOM_UNLOCK_PASS=vg://personal/secrets/db/prod#password",
         "CUSTOM_REKEY_PASS=vg://personal/secrets/db/prod#password",
+        "CUSTOM_AGENT_TOK=vg://personal/secrets/db/prod#password",
     ] {
         let rejected = run_cli(
             &[
@@ -769,6 +778,8 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 "--keyfile",
                 kf_str,
                 "run",
+                "--token-env",
+                "CUSTOM_AGENT_TOK",
                 "--env",
                 bad_dest,
                 "--",
@@ -776,7 +787,11 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 "-c",
                 "true",
             ],
-            &[("CUSTOM_UNLOCK_PASS", pw), ("CUSTOM_REKEY_PASS", pw)],
+            &[
+                ("CUSTOM_UNLOCK_PASS", pw),
+                ("CUSTOM_REKEY_PASS", pw),
+                ("CUSTOM_AGENT_TOK", "vgc_dummy"),
+            ],
             None,
         );
         assert!(
