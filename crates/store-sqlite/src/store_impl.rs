@@ -2237,11 +2237,10 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             let params = [id(tenant_id), id(vault_id), text(tag_key), text(val)];
             session
                 .fetch_all_async(
-                    "SELECT t.item_id FROM vault_secret_tags t \
+                    "SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
                      JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
                      WHERE t.tenant_id = ? AND t.vault_id = ? AND t.tag_key = ? AND t.has_value = 1 AND t.tag_value = ? \
-                       AND i.deleted_at IS NULL \
-                     ORDER BY t.item_id ASC",
+                       AND i.deleted_at IS NULL",
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
@@ -2252,11 +2251,10 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             let params = [id(tenant_id), id(vault_id), text(tag_key)];
             session
                 .fetch_all_async(
-                    "SELECT t.item_id FROM vault_secret_tags t \
+                    "SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
                      JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
                      WHERE t.tenant_id = ? AND t.vault_id = ? AND t.tag_key = ? \
-                       AND i.deleted_at IS NULL \
-                     ORDER BY t.item_id ASC",
+                       AND i.deleted_at IS NULL",
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
@@ -2264,7 +2262,12 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
                 .await
                 .map_err(map_db_error)?
         };
-        rows.iter().map(|r| read_id(r, "item_id")).collect()
+        let mut ids: Vec<Id> = rows
+            .iter()
+            .map(|r| read_id(r, "item_id"))
+            .collect::<Result<_, _>>()?;
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn put_attachment(

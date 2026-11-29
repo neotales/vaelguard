@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use clap::ArgMatches;
 use serde::Serialize;
 use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::{ensure_existing_local_db_file, read_bounded_regular_file};
+use vaelsguard::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
 use vaelsguard_client::{
     AgeExportTarget, AgeImportIdentity, LocalVaultClient, MAX_ARCHIVE_BYTES, MergeReport,
     MergeStrategy, decode_vga1_archive, decrypt_age_bytes, export_vault_age, merge_vga1_archive,
-    merge_vgdb,
+    merge_vgdb, validate_config_path,
 };
 use vaelsguard_core::SecretText;
 use vaelsguard_seal::MAX_LOCAL_FACTORS;
@@ -25,6 +25,8 @@ use crate::output::emit;
 
 const MAX_IDENTITY_FILE_BYTES: usize = 64 * 1024;
 const MAX_AGE_ARCHIVE_READ_BYTES: usize = MAX_ARCHIVE_BYTES + 24 * 1024 * 1024;
+const MAX_MERGE_VGDB_BYTES: u64 = (MAX_ARCHIVE_BYTES as u64) + 64 * 1024 * 1024;
+const MAX_KEYFILE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct ExportOut {
@@ -247,7 +249,8 @@ pub async fn handle_merge(
     let other_path = args
         .get_one::<PathBuf>("other")
         .ok_or_else(|| CliError::InvalidArgs("other .vgdb path is required".to_owned()))?;
-    ensure_existing_local_db_file(other_path)?;
+    validate_config_path(other_path)?;
+    ensure_bounded_regular_file(other_path, MAX_MERGE_VGDB_BYTES, "merge source .vgdb")?;
     let strategy = parse_merge_strategy(
         args.get_one::<String>("strategy")
             .map_or("keep-both", String::as_str),
@@ -278,6 +281,7 @@ fn collect_other_vgdb_factors(args: &ArgMatches) -> Result<Vec<OwnedFactor>, Cli
     }
     if let Some(kfs) = args.get_many::<PathBuf>("other-keyfile") {
         for p in kfs {
+            ensure_bounded_regular_file(p, MAX_KEYFILE_BYTES, "other keyfile")?;
             factors.push(OwnedFactor::KeyFilePath(p.clone()));
         }
     }

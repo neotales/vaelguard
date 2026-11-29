@@ -9,13 +9,14 @@
 //! - UTF-8-safe conflict path truncation (`<= 1024` bytes)
 //! - Clean `"vault.merge"` audit entry in destination DB (never copies foreign `vault_audit` rows)
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
 use vaelsguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
 use vaelsguard_core::{
-    Id, MAX_VAULT_PATH_BYTES, Payload, PayloadCodec, StoreError, Timestamp, VaultIconKind,
-    VaultItem, VaultItemKind, VaultPath, VaultSlug, VaultStore, floor_micros,
+    Id, KeyBytes, MAX_VAULT_PATH_BYTES, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
+    VaultIconKind, VaultItem, VaultItemKind, VaultPath, VaultSlug, VaultStore, floor_micros,
     format_rfc3339_micros, is_builtin_icon,
 };
 
@@ -25,6 +26,8 @@ use crate::archive::{
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
 use crate::sync::SyncConflict;
+
+type AttCache<'a> = HashMap<Id, Vec<(Cow<'a, str>, [u8; 32], u64)>>;
 
 /// Conflict resolution strategy for [`merge_vgdb`] and [`merge_vga1_archive`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -195,7 +198,7 @@ pub async fn merge_vga1_archive(
                 dst_vault.id,
                 mapped_folder_id,
                 src_item.path.as_str(),
-                mapped_icon_id.as_deref(),
+                mapped_icon_id,
                 src_item,
                 src_payload,
             )
@@ -290,7 +293,7 @@ pub async fn merge_vga1_archive(
             dst_cert_meta.as_ref(),
             src_item,
             mapped_folder_id,
-            mapped_icon_id.as_deref(),
+            mapped_icon_id,
         );
 
         if same_payload && same_meta {
@@ -384,21 +387,17 @@ pub async fn merge_vga1_archive(
             }
 
             let winning_payload = apply_hotp_counter(src_payload, max_hotp);
-            let meta_tags: Vec<String> = src_item
-                .meta_tags
-                .iter()
-                .map(|t| t.as_str().to_owned())
-                .collect();
+            let meta_tags: Vec<&str> = src_item.meta_tags.iter().map(SecretText::as_str).collect();
             let key_meta_in = src_item.key_meta_input();
             let cert_meta_in = src_item.cert_meta_input()?;
             let mut updated_item = dst
-                .update_item_payload(
+                .update_item_payload_with_tags(
                     dst_vault.id,
                     dst_item.id,
                     mapped_folder_id,
                     src_item.path.as_str(),
                     (!src_item.title.is_empty()).then_some(src_item.title.as_str()),
-                    meta_tags,
+                    &meta_tags,
                     (!src_item.summary.is_empty()).then_some(src_item.summary.as_str()),
                     winning_payload,
                     key_meta_in.as_ref(),
@@ -406,12 +405,12 @@ pub async fn merge_vga1_archive(
                     dst_item.row_version,
                 )
                 .await?;
-            if updated_item.icon_id.as_deref() != mapped_icon_id.as_deref() {
+            if updated_item.icon_id.as_deref() != mapped_icon_id {
                 let _ = dst
                     .set_item_icon(
                         dst_vault.id,
                         updated_item.id,
-                        mapped_icon_id.as_deref(),
+                        mapped_icon_id,
                         updated_item.row_version,
                     )
                     .await?;
@@ -473,7 +472,7 @@ pub async fn merge_vga1_archive(
                 dst_vault.id,
                 mapped_folder_id,
                 &conflict_path,
-                mapped_icon_id.as_deref(),
+                mapped_icon_id,
                 src_item,
                 incoming_payload,
             )
@@ -489,7 +488,7 @@ pub async fn merge_vga1_archive(
     }
 
     // 4. Attachments (re-seal with fresh IDs and ContextAad::attachment; deduplicate by filename+sha256).
-    let mut att_cache: HashMap<Id, Vec<(String, [u8; 32], u64)>> = HashMap::new();
+    let mut att_cache: AttCache<'_> = HashMap::new();
     for att in &archive.attachments {
         let Some(&dst_item_id) = item_id_map.get(&att.item_id) else {
             continue;
@@ -500,14 +499,20 @@ pub async fn merge_vga1_archive(
                 let metas = dst.list_attachment_meta(dst_vault.id, dst_item_id).await?;
                 let list = metas
                     .into_iter()
-                    .map(|ea| (ea.filename.as_str().to_owned(), ea.sha256, ea.byte_len))
+                    .map(|ea| {
+                        (
+                            Cow::Owned(ea.filename.as_str().to_owned()),
+                            ea.sha256,
+                            ea.byte_len,
+                        )
+                    })
                     .collect();
                 e.insert(list)
             }
         };
         let att_len = att.data.len() as u64;
         let already_exists = cached.iter().any(|(fname, sha, len)| {
-            *sha == att.sha256 && *len == att_len && fname == att.filename.as_str()
+            *sha == att.sha256 && *len == att_len && fname.as_ref() == att.filename.as_str()
         });
         if already_exists {
             continue;
@@ -521,7 +526,7 @@ pub async fn merge_vga1_archive(
                 &att.data,
             )
             .await?;
-        cached.push((att.filename.as_str().to_owned(), att.sha256, att_len));
+        cached.push((Cow::Borrowed(att.filename.as_str()), att.sha256, att_len));
         report.attachments_imported += 1;
     }
 
@@ -603,13 +608,42 @@ async fn merge_icons(
     Ok(map)
 }
 
-fn map_icon_ref(src_icon_id: Option<&str>, icon_map: &HashMap<String, String>) -> Option<String> {
+fn map_icon_ref<'a>(
+    src_icon_id: Option<&'a str>,
+    icon_map: &'a HashMap<String, String>,
+) -> Option<&'a str> {
     let ic = src_icon_id?;
     if is_builtin_icon(ic) {
-        Some(ic.to_owned())
+        Some(ic)
     } else {
-        icon_map.get(ic).cloned()
+        icon_map.get(ic).map(String::as_str)
     }
+}
+
+async fn load_dst_folders_by_id(
+    dst: &LocalVaultClient,
+    dst_vault_id: Id,
+) -> Result<HashMap<Id, (Option<Id>, String)>, ClientError> {
+    let dst_folders = dst
+        .store()
+        .list_folders(dst.tenant_id(), dst_vault_id, false)
+        .await?;
+    let mut dst_by_id: HashMap<Id, (Option<Id>, String)> = HashMap::new();
+    if !dst_folders.is_empty() {
+        let key_slots = dst
+            .store()
+            .list_key_slots(dst.tenant_id(), dst_vault_id)
+            .await?;
+        let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
+        for f in &dst_folders {
+            let dek = dst.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, f.dek_epoch)?;
+            let dto = LocalVaultClient::folder_to_dto(f, dek)?;
+            if let Some(name) = dto.name {
+                dst_by_id.insert(f.id, (f.parent_id, name));
+            }
+        }
+    }
+    Ok(dst_by_id)
 }
 
 async fn merge_folders(
@@ -619,21 +653,10 @@ async fn merge_folders(
     icon_map: &HashMap<String, String>,
     report: &mut MergeReport,
 ) -> Result<HashMap<Id, Id>, ClientError> {
-    let dst_folders = dst
-        .store()
-        .list_folders(dst.tenant_id(), dst_vault_id, false)
-        .await?;
-    let mut dst_by_id: HashMap<Id, (Option<Id>, String)> = HashMap::new();
-    for f in &dst_folders {
-        let dek = dst.unwrap_vault_dek(dst_vault_id, f.dek_epoch).await?;
-        let dto = LocalVaultClient::folder_to_dto(f, &dek)?;
-        if let Some(name) = dto.name {
-            dst_by_id.insert(f.id, (f.parent_id, name));
-        }
-    }
-    let mut dst_by_segments: HashMap<Vec<String>, Id> = HashMap::new();
+    let dst_by_id = load_dst_folders_by_id(dst, dst_vault_id).await?;
+    let mut dst_by_segments: HashMap<Vec<Cow<'_, str>>, Id> = HashMap::new();
     for &fid in dst_by_id.keys() {
-        let mut segs = Vec::new();
+        let mut segs: Vec<Cow<'_, str>> = Vec::new();
         let mut cur = Some(fid);
         let mut visited = HashSet::new();
         while let Some(id) = cur {
@@ -641,7 +664,7 @@ async fn merge_folders(
                 return Err(ClientError::Store(StoreError::Corrupt));
             }
             if let Some((parent, name)) = dst_by_id.get(&id) {
-                segs.push(name.clone());
+                segs.push(Cow::Borrowed(name.as_str()));
                 cur = *parent;
             } else {
                 break;
@@ -698,7 +721,7 @@ async fn merge_folders(
                     .set_group_icon(
                         dst_vault_id,
                         created.id,
-                        Some(&mapped_icon),
+                        Some(mapped_icon),
                         created.row_version,
                     )
                     .await?;
@@ -722,10 +745,10 @@ async fn merge_folders(
     Ok(folder_map)
 }
 
-fn folder_segments_src(
+fn folder_segments_src<'a>(
     id: Id,
-    map: &HashMap<Id, &Vga1FolderRecord>,
-) -> Result<Vec<String>, ClientError> {
+    map: &HashMap<Id, &'a Vga1FolderRecord>,
+) -> Result<Vec<Cow<'a, str>>, ClientError> {
     let mut segs = Vec::new();
     let mut cur = Some(id);
     let mut visited = HashSet::new();
@@ -736,7 +759,7 @@ fn folder_segments_src(
             ));
         }
         let Some(rec) = map.get(&fid) else { break };
-        segs.push(rec.name.as_str().to_owned());
+        segs.push(Cow::Borrowed(rec.name.as_str()));
         cur = rec.parent_id;
     }
     segs.reverse();
@@ -752,11 +775,7 @@ async fn create_merged_item(
     src_item: &Vga1ItemRecord,
     payload: Payload,
 ) -> Result<VaultItem, ClientError> {
-    let meta_tags: Vec<String> = src_item
-        .meta_tags
-        .iter()
-        .map(|t| t.as_str().to_owned())
-        .collect();
+    let meta_tags: Vec<&str> = src_item.meta_tags.iter().map(SecretText::as_str).collect();
     let key_meta_in = src_item.key_meta_input();
     let cert_meta_in = src_item.cert_meta_input()?;
     let key_revoked_at = src_item.key_meta.as_ref().and_then(|km| km.revoked_at);
@@ -766,7 +785,7 @@ async fn create_merged_item(
             folder_id,
             path,
             (!src_item.title.is_empty()).then_some(src_item.title.as_str()),
-            meta_tags,
+            &meta_tags,
             (!src_item.summary.is_empty()).then_some(src_item.summary.as_str()),
             icon_id,
             src_item.disabled,
