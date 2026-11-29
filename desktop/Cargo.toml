@@ -13,6 +13,11 @@ vaelsguard-core = { path = "../crates/core" }
 vaelsguard-seal = { path = "../crates/seal" }
 vaelsguard-store-sqlite = { path = "../crates/store-sqlite" }
 vaelsguard-client = { path = "../crates/client" }
+vaelsguard-daemon = { path = "../crates/daemon" }
+ed25519-dalek = "3.0.0"
+getrandom = "0.3"
+p256 = "0.14.0"
+png = "0.18.1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -22,7 +27,11 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 zeroize = { version = "=1.9.0", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
+age = { version = "0.12.1", default-features = false, features = ["armor", "ssh"] }
 axum = "0.8.9"
 tempfile = "3.24"
 vaelsguard-server = { path = "../server" }
