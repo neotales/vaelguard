@@ -49,9 +49,11 @@ pub mod pwgen;
 pub mod unlock;
 
 pub use aad::{ContextAad, build_full_aad};
+#[cfg(any(test, feature = "fuzzing"))]
+pub use breach::parse_hex40_count_line;
 pub use breach::{
-    BreachResult, MAX_HIBP_RANGE_BODY_BYTES, check_password_offline, parse_hibp_range_response,
-    sha1_prefix_and_suffix,
+    BreachHashSplit, BreachResult, MAX_HIBP_RANGE_BODY_BYTES, check_password_offline,
+    parse_hibp_range_response, sha1_prefix_and_suffix,
 };
 pub use envelope::{KeyMaterial, SealConfig, VgEnvelope, WriteKdfConfig};
 pub use error::SealError;

@@ -265,6 +265,46 @@ impl LocalFactorDescriptor {
         }
     }
 
+    fn validate_for_limits(&self, limits: &OpenLimits) -> Result<(), SealError> {
+        match self {
+            Self::Password {
+                mem_kib,
+                time,
+                parallelism,
+                salt,
+            } => {
+                let Some(min_mem_for_p) = parallelism.checked_mul(8) else {
+                    return Err(SealError::InvalidInput);
+                };
+                if *parallelism < 1
+                    || *parallelism > limits.max_argon2_parallelism()
+                    || *mem_kib < limits.min_argon2_mem_kib()
+                    || *mem_kib > limits.max_argon2_mem_kib()
+                    || *mem_kib < min_mem_for_p
+                    || *time < limits.min_argon2_time()
+                    || *time > limits.max_argon2_time()
+                    || bool::from(salt.ct_eq(&[0u8; 32]))
+                {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            Self::KeyFile { salt }
+            | Self::Fido2HmacSecret { salt }
+            | Self::OsKeyring { salt }
+            | Self::Recovery { salt } => {
+                if bool::from(salt.ct_eq(&[0u8; 32])) {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            Self::YubiKeyChallenge { slot, challenge } => {
+                if !matches!(slot, 1 | 2) || bool::from(challenge.ct_eq(&[0u8; 32])) {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_to(&self, out: &mut Vec<u8>) -> Result<(), SealError> {
         out.push(self.kind().to_byte());
         match self {
@@ -311,10 +351,23 @@ impl FactorManifest {
     /// Serialize into canonical binary encoding (`ver=1 || count(1..=8) || descriptors...`).
     ///
     /// # Errors
-    /// Returns [`SealError::InvalidInput`] if factor count is outside `1..=8` or a descriptor is invalid.
+    /// Returns [`SealError::InvalidInput`] if factor count is outside `1..=8`, multiple
+    /// `Password` factors exist, Argon2id bounds fail [`OpenLimits::standard()`], or any
+    /// 32-byte salt/challenge is all-zero.
     pub fn encode(&self) -> Result<Vec<u8>, SealError> {
         if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&self.descriptors.len()) {
             return Err(SealError::InvalidInput);
+        }
+        let standard = OpenLimits::standard();
+        let mut password_count = 0usize;
+        for d in &self.descriptors {
+            if matches!(d, LocalFactorDescriptor::Password { .. }) {
+                password_count += 1;
+                if password_count > 1 {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            d.validate_for_limits(&standard)?;
         }
         let mut out = Vec::with_capacity(2 + self.descriptors.len() * 46);
         out.push(1); // manifest_ver = 1
@@ -362,66 +415,7 @@ impl FactorManifest {
             let slice = &bytes[pos..end];
             pos = end;
 
-            let desc = match kind {
-                LocalFactorKind::Password => {
-                    password_count += 1;
-                    if password_count > 1 || slice.len() != 44 {
-                        return Err(SealError::Corrupt);
-                    }
-                    let mem_kib = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-                    let time = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
-                    let parallelism =
-                        u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
-                    let Some(min_mem_for_p) = parallelism.checked_mul(8) else {
-                        return Err(SealError::Corrupt);
-                    };
-                    if parallelism < 1
-                        || parallelism > limits.max_argon2_parallelism()
-                        || mem_kib < limits.min_argon2_mem_kib()
-                        || mem_kib > limits.max_argon2_mem_kib()
-                        || mem_kib < min_mem_for_p
-                        || time < limits.min_argon2_time()
-                        || time > limits.max_argon2_time()
-                    {
-                        return Err(SealError::Corrupt);
-                    }
-                    let salt: [u8; 32] =
-                        slice[12..44].try_into().map_err(|_| SealError::Corrupt)?;
-                    LocalFactorDescriptor::Password {
-                        mem_kib,
-                        time,
-                        parallelism,
-                        salt,
-                    }
-                }
-                LocalFactorKind::KeyFile => LocalFactorDescriptor::KeyFile {
-                    salt: slice.try_into().map_err(|_| SealError::Corrupt)?,
-                },
-                LocalFactorKind::Fido2HmacSecret => LocalFactorDescriptor::Fido2HmacSecret {
-                    salt: slice.try_into().map_err(|_| SealError::Corrupt)?,
-                },
-                LocalFactorKind::OsKeyring => LocalFactorDescriptor::OsKeyring {
-                    salt: slice.try_into().map_err(|_| SealError::Corrupt)?,
-                },
-                LocalFactorKind::Recovery => LocalFactorDescriptor::Recovery {
-                    salt: slice.try_into().map_err(|_| SealError::Corrupt)?,
-                },
-                LocalFactorKind::YubiKeyChallenge => {
-                    if slice.len() != 33 {
-                        return Err(SealError::Corrupt);
-                    }
-                    let slot = slice[0];
-                    if !matches!(slot, 1 | 2) {
-                        return Err(SealError::Corrupt);
-                    }
-                    let challenge: [u8; 32] =
-                        slice[1..33].try_into().map_err(|_| SealError::Corrupt)?;
-                    if bool::from(challenge.ct_eq(&[0u8; 32])) {
-                        return Err(SealError::Corrupt);
-                    }
-                    LocalFactorDescriptor::YubiKeyChallenge { slot, challenge }
-                }
-            };
+            let desc = decode_descriptor(kind, slice, limits, &mut password_count)?;
             descriptors.push(desc);
         }
         if pos != bytes.len() {
@@ -429,6 +423,64 @@ impl FactorManifest {
         }
         Ok(Self { descriptors })
     }
+}
+
+fn decode_non_zero_32(slice: &[u8]) -> Result<[u8; 32], SealError> {
+    let bytes: [u8; 32] = slice.try_into().map_err(|_| SealError::Corrupt)?;
+    if bool::from(bytes.ct_eq(&[0u8; 32])) {
+        return Err(SealError::Corrupt);
+    }
+    Ok(bytes)
+}
+
+fn decode_descriptor(
+    kind: LocalFactorKind,
+    slice: &[u8],
+    limits: &OpenLimits,
+    password_count: &mut usize,
+) -> Result<LocalFactorDescriptor, SealError> {
+    let desc = match kind {
+        LocalFactorKind::Password => {
+            *password_count += 1;
+            if *password_count > 1 || slice.len() != 44 {
+                return Err(SealError::Corrupt);
+            }
+            let mem_kib = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            let time = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+            let parallelism = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+            let salt = decode_non_zero_32(&slice[12..44])?;
+            LocalFactorDescriptor::Password {
+                mem_kib,
+                time,
+                parallelism,
+                salt,
+            }
+        }
+        LocalFactorKind::KeyFile => LocalFactorDescriptor::KeyFile {
+            salt: decode_non_zero_32(slice)?,
+        },
+        LocalFactorKind::Fido2HmacSecret => LocalFactorDescriptor::Fido2HmacSecret {
+            salt: decode_non_zero_32(slice)?,
+        },
+        LocalFactorKind::OsKeyring => LocalFactorDescriptor::OsKeyring {
+            salt: decode_non_zero_32(slice)?,
+        },
+        LocalFactorKind::Recovery => LocalFactorDescriptor::Recovery {
+            salt: decode_non_zero_32(slice)?,
+        },
+        LocalFactorKind::YubiKeyChallenge => {
+            if slice.len() != 33 {
+                return Err(SealError::Corrupt);
+            }
+            LocalFactorDescriptor::YubiKeyChallenge {
+                slot: slice[0],
+                challenge: decode_non_zero_32(&slice[1..33])?,
+            }
+        }
+    };
+    desc.validate_for_limits(limits)
+        .map_err(|_| SealError::Corrupt)?;
+    Ok(desc)
 }
 
 /// Combine `1..=8` [`LocalFactorInput`]s with fresh per-factor CSPRNG salts and wrap

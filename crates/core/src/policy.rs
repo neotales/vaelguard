@@ -48,7 +48,33 @@ const BANNED_SHELLS_AND_INTERPRETERS: &[&str] = &[
     "gawk",
     "mawk",
     "nawk",
+    "php",
+    "lua",
+    "luajit",
+    "deno",
+    "bun",
+    "expect",
+    "tclsh",
+    "xargs",
+    "timeout",
+    "stdbuf",
+    "nohup",
 ];
+
+const VERSIONED_INTERPRETER_PREFIXES: &[&str] = &[
+    "python", "perl", "ruby", "node", "nodejs", "php", "lua", "luajit", "bash", "zsh", "pwsh",
+];
+
+fn is_versioned_interpreter(stem: &str, base: &str) -> bool {
+    let Some(rest) = stem.strip_prefix(base) else {
+        return false;
+    };
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.' || b == b'-')
+}
 
 /// Requested capability evaluated against [`VaultAgentPolicy`] rules.
 ///
@@ -192,8 +218,10 @@ impl AgentPolicyMatcher {
     /// Validate a canonical absolute executable path for `allowed_commands` or `AgentExec`.
     ///
     /// Bans wildcards (`*`, `?`), relative paths, shell metacharacters, traversal segments,
-    /// whitespace, and default shells/interpreters (`sh`, `bash`, `dash`, `zsh`, `fish`, `cmd`,
-    /// `powershell`, `pwsh`, `env`, `printenv`, `python*`, `node`, `perl`, `ruby`, `awk`).
+    /// whitespace, and default shells/interpreters/wrappers (`sh`, `bash*`, `dash`, `zsh*`,
+    /// `fish`, `cmd`, `powershell`, `pwsh*`, `env`, `printenv`, `python*`, `node*`, `perl*`,
+    /// `ruby*`, `php*`, `lua*`, `luajit*`, `deno`, `bun`, `expect`, `tclsh`, `xargs`, `timeout`,
+    /// `stdbuf`, `nohup`, `awk`, with optional `.exe`/`.bat`/`.cmd`/`.ps1` suffixes).
     ///
     /// # Errors
     /// Returns [`StoreError::Invalid`] if validation fails.
@@ -219,10 +247,16 @@ impl AgentPolicyMatcher {
         }
         let basename = cmd.rsplit('/').next().unwrap_or("");
         let lower = basename.to_ascii_lowercase();
-        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        let stem = lower
+            .strip_suffix(".exe")
+            .or_else(|| lower.strip_suffix(".bat"))
+            .or_else(|| lower.strip_suffix(".cmd"))
+            .or_else(|| lower.strip_suffix(".ps1"))
+            .unwrap_or(&lower);
         if BANNED_SHELLS_AND_INTERPRETERS.contains(&stem)
-            || stem.starts_with("python2.")
-            || stem.starts_with("python3.")
+            || VERSIONED_INTERPRETER_PREFIXES
+                .iter()
+                .any(|base| is_versioned_interpreter(stem, base))
         {
             return Err(StoreError::Invalid);
         }
@@ -243,7 +277,8 @@ impl AgentPolicyMatcher {
 
     /// Match whether `field_name` is covered by a `Deny` rule's `allowed_fields`.
     ///
-    /// An empty `allowed_fields` on a `Deny` rule denies **all** fields / item access.
+    /// An empty `allowed_fields` on a `Deny` rule OR `field_name: None` (whole-item access)
+    /// denies **all** fields / item access.
     #[must_use]
     pub fn denies_field(denied_fields: &[String], field_name: Option<&str>) -> bool {
         if denied_fields.is_empty() {
@@ -251,7 +286,7 @@ impl AgentPolicyMatcher {
         }
         match field_name {
             Some(name) => denied_fields.iter().any(|f| f == name || f == "*"),
-            None => denied_fields.iter().any(|f| f == "*"),
+            None => true,
         }
     }
 
@@ -444,6 +479,24 @@ pub fn evaluate_agent_policies(
         };
     }
 
+    if matches!(
+        ctx.capability,
+        AgentCapability::UseSecret | AgentCapability::ReadSecret
+    ) && (ctx.item_id.is_none() || ctx.item_path.is_none())
+    {
+        return AgentPolicyDecision {
+            effect: GrantEffect::Deny,
+            matched_policy_id: None,
+        };
+    }
+
+    if ctx.capability != AgentCapability::UseSecret && ctx.command.is_some() {
+        return AgentPolicyDecision {
+            effect: GrantEffect::Deny,
+            matched_policy_id: None,
+        };
+    }
+
     if let Some(cmd) = ctx.command
         && AgentPolicyMatcher::validate_command_path(cmd).is_err()
     {
@@ -527,27 +580,43 @@ fn find_matching_deny(
             && pol.vault_id == ctx.vault_id
             && pol.effect == GrantEffect::Deny
             && pol.revoked_at.is_none()
-            && !pol.disabled
-            && AgentPolicyMatcher::matches_scope(pol, ctx)
-            && ctx.capability.granted_by(pol)
         {
-            let field_denied = match ctx.capability {
-                AgentCapability::UseSecret | AgentCapability::ReadSecret => {
-                    AgentPolicyMatcher::denies_field(&pol.allowed_fields, ctx.field_name)
-                }
-                AgentCapability::ReadMeta | AgentCapability::Write => true,
-            };
-            let cmd_denied = match ctx.command {
-                Some(cmd) => {
-                    pol.allowed_commands.is_empty() || pol.allowed_commands.iter().any(|c| c == cmd)
-                }
-                None => true,
-            };
-            if field_denied && cmd_denied {
+            if validate_agent_policy(pol).is_err() {
                 return Some(AgentPolicyDecision {
                     effect: GrantEffect::Deny,
                     matched_policy_id: Some(pol.id),
                 });
+            }
+            if !pol.disabled
+                && ((ctx.item_path.is_none() && pol.path_pattern.is_some())
+                    || (AgentPolicyMatcher::matches_scope(pol, ctx)
+                        && ctx.capability.granted_by(pol)))
+            {
+                if ctx.item_path.is_none() && pol.path_pattern.is_some() {
+                    return Some(AgentPolicyDecision {
+                        effect: GrantEffect::Deny,
+                        matched_policy_id: Some(pol.id),
+                    });
+                }
+                let field_denied = match ctx.capability {
+                    AgentCapability::UseSecret | AgentCapability::ReadSecret => {
+                        AgentPolicyMatcher::denies_field(&pol.allowed_fields, ctx.field_name)
+                    }
+                    AgentCapability::ReadMeta | AgentCapability::Write => true,
+                };
+                let cmd_denied = match ctx.command {
+                    Some(cmd) => {
+                        pol.allowed_commands.is_empty()
+                            || pol.allowed_commands.iter().any(|c| c == cmd)
+                    }
+                    None => true,
+                };
+                if field_denied && cmd_denied {
+                    return Some(AgentPolicyDecision {
+                        effect: GrantEffect::Deny,
+                        matched_policy_id: Some(pol.id),
+                    });
+                }
             }
         }
     }

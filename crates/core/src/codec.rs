@@ -512,15 +512,15 @@ impl PasskeyAlg {
 /// WebAuthn / FIDO2 passkey credential payload (`profile_tag = 0x06`).
 pub struct PasskeyBody {
     /// Canonical Relying Party domain (`1..=253` ASCII bytes).
-    pub rp_id: String,
+    pub rp_id: SecretText,
     /// Relying Party display name (`0..=128` UTF-8 bytes, no NUL/control).
-    pub rp_name: String,
+    pub rp_name: SecretText,
     /// Account user name (`0..=256` UTF-8 bytes, no NUL).
     pub user_name: SecretText,
     /// Opaque user handle (`1..=64` bytes).
     pub user_handle: SecretBytes,
     /// Credential identifier (`1..=1024` bytes).
-    pub credential_id: Vec<u8>,
+    pub credential_id: SecretBytes,
     /// Signing algorithm (`Es256` or `Ed25519`).
     pub alg: PasskeyAlg,
     /// 32-byte non-zero private scalar (`Es256`) or seed (`Ed25519`).
@@ -541,8 +541,8 @@ pub struct PasskeyBody {
 impl fmt::Debug for PasskeyBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PasskeyBody")
-            .field("rp_id", &self.rp_id)
-            .field("rp_name", &self.rp_name)
+            .field("rp_id", &"[redacted]")
+            .field("rp_name", &"[redacted]")
             .field("user_name", &"[redacted]")
             .field("user_handle", &"[redacted]")
             .field("credential_id_len", &self.credential_id.len())
@@ -2038,10 +2038,14 @@ fn validate_passkey_keypair(
 }
 
 fn validate_passkey_body(body: &PasskeyBody) -> Result<(), CodecError> {
-    validate_rp_id(&body.rp_id).map_err(|_| CodecError::Refused)?;
+    validate_rp_id(body.rp_id.as_str()).map_err(|_| CodecError::Refused)?;
     if body.rp_name.len() > 128
-        || body.rp_name.bytes().any(|b| b < 0x20 || b == 0x7F)
-        || body.rp_name.chars().any(char::is_control)
+        || body
+            .rp_name
+            .as_bytes()
+            .iter()
+            .any(|&b| b < 0x20 || b == 0x7F)
+        || body.rp_name.as_str().chars().any(char::is_control)
         || body.user_name.len() > 256
         || body.user_name.as_bytes().contains(&0)
         || body.user_handle.is_empty()
@@ -2084,7 +2088,7 @@ fn write_passkey(body: &PasskeyBody, buf: &mut [u8], pos: &mut usize) -> Result<
     write_u16_bytes(buf, pos, body.rp_name.as_bytes())?;
     write_u16_bytes(buf, pos, body.user_name.as_bytes())?;
     write_u8_bytes(buf, pos, body.user_handle.expose())?;
-    write_u16_bytes(buf, pos, &body.credential_id)?;
+    write_u16_bytes(buf, pos, body.credential_id.expose())?;
     write_u8(buf, pos, body.alg as u8)?;
     write_u16_bytes(buf, pos, body.private_key.expose())?;
     write_u16_bytes(buf, pos, &body.public_key)?;
@@ -2095,8 +2099,8 @@ fn write_passkey(body: &PasskeyBody, buf: &mut [u8], pos: &mut usize) -> Result<
 }
 
 fn decode_passkey(r: &mut Reader<'_>) -> Result<PasskeyBody, CodecError> {
-    let rp_id = r.read_u16_str(1, 253)?;
-    let rp_name = r.read_u16_str(0, 128)?;
+    let rp_id = r.read_u16_secret_text(1, 253)?;
+    let rp_name = r.read_u16_secret_text(0, 128)?;
     let user_name = r.read_u16_secret_text(0, 256)?;
     let uh_len = usize::from(r.read_u8()?);
     if uh_len == 0 || uh_len > 64 {
@@ -2107,7 +2111,7 @@ fn decode_passkey(r: &mut Reader<'_>) -> Result<PasskeyBody, CodecError> {
     if cred_len == 0 || cred_len > 1024 {
         return Err(CodecError::Refused);
     }
-    let credential_id = r.take(cred_len)?.to_vec();
+    let credential_id = SecretBytes::from_slice(r.take(cred_len)?);
     let alg = PasskeyAlg::from_byte(r.read_u8()?).ok_or(CodecError::Refused)?;
     let priv_len = usize::from(r.read_u16()?);
     if priv_len != 32 {

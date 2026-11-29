@@ -2,12 +2,14 @@
 
 #![no_main]
 
+use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{
-    AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, Id, ItemMetadataBody,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES,
-    NoteBody, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody, SecretBytes, SecretField,
-    SecretText, SshKeyAlg, SshPrivateKey, VaultItemKind, VaultPath,
+    AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, HotpConfig, Id,
+    ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody,
+    MAX_PAYLOAD_BYTES, NoteBody, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody,
+    SecretBytes, SecretField, SecretText, SshKeyAlg, SshPrivateKey, TotpAlg, VaultItemKind,
+    VaultPath,
 };
 
 const FUZZ_SENTINEL: &str = "VAELSGUARD_FUZZ_SENTINEL_NEVER_LEAK";
@@ -124,19 +126,51 @@ fuzz_target!(|data: &[u8]| {
                 sha256: [0x11; 32],
             }),
             Payload::Passkey(PasskeyBody {
-                rp_id: "example.com".to_owned(),
-                rp_name: FUZZ_SENTINEL.to_owned(),
+                rp_id: SecretText::new("example.com"),
+                rp_name: SecretText::new(FUZZ_SENTINEL),
                 user_name: SecretText::new(FUZZ_SENTINEL),
                 user_handle: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
-                credential_id: vec![0xAA; 16],
+                credential_id: SecretBytes::from_slice(&[0xAA; 16]),
                 alg: PasskeyAlg::Ed25519,
                 private_key: KeyBytes::new([0x33u8; 32]),
-                public_key: vec![0xBB; 32],
+                public_key: SigningKey::from_bytes(&[0x33u8; 32])
+                    .verifying_key()
+                    .as_bytes()
+                    .to_vec(),
                 sign_count: 1,
                 backup_eligible: true,
                 backup_state: false,
                 custom_fields: vec![],
             }),
+            Payload::Extended {
+                inner: Box::new(Payload::Login(LoginBody {
+                    username: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                    password: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                    totp: None,
+                    urls: vec![],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: SecretBytes::from_slice(b""),
+                })),
+                custom_fields: vec![],
+                hotp: Some(HotpConfig {
+                    alg: TotpAlg::Sha256,
+                    digits: 8,
+                    counter: 7,
+                    secret: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                }),
+            },
+            Payload::Extended {
+                inner: Box::new(Payload::Secret(SecretBody::Opaque(
+                    SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                ))),
+                custom_fields: vec![CustomField {
+                    name: FUZZ_SENTINEL.to_owned(),
+                    kind: CustomFieldKind::Hidden,
+                    value: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
+                }],
+                hotp: None,
+            },
         ];
         for p in &payloads {
             let direct_dbg = format!("{p:?}");
@@ -144,6 +178,9 @@ fuzz_target!(|data: &[u8]| {
                 assert!(direct_dbg.contains("[redacted]"));
             }
             assert!(!direct_dbg.contains(FUZZ_SENTINEL));
+            if matches!(p, Payload::Passkey(_)) {
+                assert!(!direct_dbg.contains("example.com"));
+            }
             if let Ok(enc) = PayloadCodec::encode(p) {
                 let dec = PayloadCodec::decode(enc.expose()).expect("synthetic payload decodes");
                 let dbg = format!("{dec:?}");
@@ -151,6 +188,9 @@ fuzz_target!(|data: &[u8]| {
                     assert!(dbg.contains("[redacted]"));
                 }
                 assert!(!dbg.contains(FUZZ_SENTINEL));
+                if matches!(dec, Payload::Passkey(_)) {
+                    assert!(!dbg.contains("example.com"));
+                }
             }
         }
     }

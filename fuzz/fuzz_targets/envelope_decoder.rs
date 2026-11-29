@@ -13,6 +13,8 @@ use x25519_dalek::{PublicKey, StaticSecret};
 fuzz_target!(|data: &[u8]| {
     let limits = OpenLimits::standard();
     let backup_limits = OpenLimits::for_key_backup();
+    let att_limits = OpenLimits::for_attachment();
+    let outer_att_limits = OpenLimits::for_outer_attachment();
     for kind in [KeyKind::SymmetricKey, KeyKind::Passphrase, KeyKind::X25519] {
         if let Ok(hdr) = parse_header(data, kind, &limits) {
             assert!(kind.allows(hdr.kdf_id));
@@ -27,6 +29,8 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         let _ = parse_header(data, kind, &backup_limits);
+        let _ = parse_header(data, kind, &att_limits);
+        let _ = parse_header(data, kind, &outer_att_limits);
     }
 
     let key = KeyBytes::new([0x5Au8; 32]);
@@ -41,6 +45,20 @@ fuzz_target!(|data: &[u8]| {
         KeyMaterial::Symmetric(&key),
         KeyKind::SymmetricKey,
         &limits,
+        &aad,
+        data,
+    );
+    let _ = VgEnvelope::open(
+        KeyMaterial::Symmetric(&key),
+        KeyKind::SymmetricKey,
+        &att_limits,
+        &aad,
+        data,
+    );
+    let _ = VgEnvelope::open(
+        KeyMaterial::Symmetric(&key),
+        KeyKind::SymmetricKey,
+        &outer_att_limits,
         &aad,
         data,
     );
@@ -144,6 +162,24 @@ fuzz_target!(|data: &[u8]| {
             )
             .expect("outer opens cleanly");
             assert_eq!(unwrapped_inner.expose(), sealed.as_slice());
+
+            let outer_att = VgEnvelope::seal_outer_envelope(
+                &SealConfig::outer_attachment_default(),
+                &outer_key,
+                &HeaderExt::default(),
+                &outer_aad,
+                &sealed,
+            )
+            .expect("outer_attachment seals valid inner");
+            let (_, unwrapped_att) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&outer_key),
+                KeyKind::SymmetricKey,
+                &outer_att_limits,
+                &outer_aad,
+                &outer_att,
+            )
+            .expect("outer_attachment opens cleanly");
+            assert_eq!(unwrapped_att.expose(), sealed.as_slice());
             assert!(
                 VgEnvelope::open(
                     KeyMaterial::Symmetric(&outer_key),

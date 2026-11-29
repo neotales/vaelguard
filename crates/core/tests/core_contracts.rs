@@ -585,11 +585,11 @@ fn passkey_codec_cose_and_rp_id_validation() {
 
     for pub_key in [verifying_key.as_bytes().to_vec(), ed_cose] {
         let pk = Payload::Passkey(PasskeyBody {
-            rp_id: "github.com".to_owned(),
-            rp_name: "GitHub".to_owned(),
+            rp_id: SecretText::new("github.com"),
+            rp_name: SecretText::new(SENTINEL),
             user_name: SecretText::new(SENTINEL),
             user_handle: SecretBytes::from_slice(b"uid-42"),
-            credential_id: vec![0xCA, 0xFE, 0xBA, 0xBE],
+            credential_id: SecretBytes::from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]),
             alg: PasskeyAlg::Ed25519,
             private_key: KeyBytes::new([0x33u8; 32]),
             public_key: pub_key,
@@ -605,6 +605,7 @@ fn passkey_codec_cose_and_rp_id_validation() {
         let dbg = format!("{pk:?}");
         assert!(dbg.contains("[redacted]"));
         assert!(!dbg.contains(SENTINEL));
+        assert!(!dbg.contains("github.com"));
 
         let enc = PayloadCodec::encode(&pk).expect("encode ed25519 passkey");
         assert_eq!(enc.expose()[0], CODEC_VERSION);
@@ -628,11 +629,11 @@ fn passkey_codec_cose_and_rp_id_validation() {
 
     for pub_key in [sec1.to_vec(), p256_cose] {
         let pk = Payload::Passkey(PasskeyBody {
-            rp_id: "auth.example.com".to_owned(),
-            rp_name: "Example".to_owned(),
+            rp_id: SecretText::new("auth.example.com"),
+            rp_name: SecretText::new("Example"),
             user_name: SecretText::new("alice"),
             user_handle: SecretBytes::from_slice(&[1, 2, 3, 4]),
-            credential_id: vec![0x10; 24],
+            credential_id: SecretBytes::from_slice(&[0x10; 24]),
             alg: PasskeyAlg::Es256,
             private_key: KeyBytes::new([0x44u8; 32]),
             public_key: pub_key,
@@ -657,11 +658,11 @@ fn passkey_validation_guards_and_vg_uri() {
     let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
     let verifying_key = signing_key.verifying_key();
     let bad_pk = Payload::Passkey(PasskeyBody {
-        rp_id: "github.com".to_owned(),
-        rp_name: "GitHub".to_owned(),
+        rp_id: SecretText::new("github.com"),
+        rp_name: SecretText::new("GitHub"),
         user_name: SecretText::new("alice"),
         user_handle: SecretBytes::from_slice(b"uid"),
-        credential_id: vec![1, 2, 3],
+        credential_id: SecretBytes::from_slice(&[1, 2, 3]),
         alg: PasskeyAlg::Ed25519,
         private_key: KeyBytes::zeroed(),
         public_key: verifying_key.as_bytes().to_vec(),
@@ -673,11 +674,11 @@ fn passkey_validation_guards_and_vg_uri() {
     assert!(PayloadCodec::encode(&bad_pk).is_err());
 
     let mismatch_pk = Payload::Passkey(PasskeyBody {
-        rp_id: "github.com".to_owned(),
-        rp_name: "GitHub".to_owned(),
+        rp_id: SecretText::new("github.com"),
+        rp_name: SecretText::new("GitHub"),
         user_name: SecretText::new("alice"),
         user_handle: SecretBytes::from_slice(b"uid"),
-        credential_id: vec![1, 2, 3],
+        credential_id: SecretBytes::from_slice(&[1, 2, 3]),
         alg: PasskeyAlg::Ed25519,
         private_key: KeyBytes::new([0x33u8; 32]),
         public_key: vec![0xAA; 32],
@@ -986,7 +987,7 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
         vault_id: vid,
         label: "ci".to_owned(),
         token_prefix: "vgc_AbCdEfGh1234".to_owned(),
-        token_hash: [0x11; 32],
+        token_hash: KeyBytes::new([0x11; 32]),
         policy_ids: vec![p_allow_id],
         expires_at: None,
         max_uses: Some(5),
@@ -1058,10 +1059,188 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     );
 
     // Missing bound policy fails closed.
-    let mut missing_token = token;
+    let mut missing_token = VaultAgentToken {
+        id: token.id,
+        tenant_id: token.tenant_id,
+        vault_id: token.vault_id,
+        label: token.label.clone(),
+        token_prefix: token.token_prefix.clone(),
+        token_hash: KeyBytes::new(*token.token_hash.expose()),
+        policy_ids: token.policy_ids.clone(),
+        expires_at: token.expires_at,
+        max_uses: token.max_uses,
+        used_count: token.used_count,
+        last_used_at: token.last_used_at,
+        created_at: token.created_at,
+        revoked_at: token.revoked_at,
+        row_version: token.row_version,
+    };
     missing_token.policy_ids.push(Id::now_v7());
     assert_eq!(
-        evaluate_agent_policies(&missing_token, &[allow], &ctx_ok).effect,
+        evaluate_agent_policies(&missing_token, std::slice::from_ref(&allow), &ctx_ok).effect,
+        GrantEffect::Deny
+    );
+
+    // Hardening regressions:
+    // 1. VaultIconKind as_str/parse == "built_in", redacted Debug on VaultIcon/VaultPasskeyIndex, sha256 check
+    assert_eq!(VaultIconKind::BuiltIn.as_str(), "built_in");
+    assert_eq!(VaultIconKind::parse("built_in"), Ok(VaultIconKind::BuiltIn));
+    assert!(VaultIconKind::parse("builtin").is_err());
+
+    let norm_png = validate_and_normalize_icon(&make_png(4, 4)).expect("png");
+    let mut bad_sha_icon = VaultIcon::custom_png(
+        Id::now_v7(),
+        tid,
+        vid,
+        None,
+        norm_png,
+        OffsetDateTime::UNIX_EPOCH,
+    );
+    let icon_dbg = format!("{bad_sha_icon:?}");
+    assert!(icon_dbg.contains("bytes_len"));
+    bad_sha_icon.sha256 = Some([0xFF; 32]);
+    assert_eq!(bad_sha_icon.validate(), Err(StoreError::Invalid));
+
+    let pk_idx = vaelsguard_core::VaultPasskeyIndex {
+        item_id: iid,
+        tenant_id: tid,
+        vault_id: vid,
+        dek_epoch: 1,
+        rp_id_hmac: [0xAB; 32],
+        cred_id_hmac: [0xCD; 32],
+    };
+    let idx_dbg = format!("{pk_idx:?}");
+    assert!(idx_dbg.contains("[redacted]"));
+    assert!(!idx_dbg.contains("171"));
+
+    // 2. Strict PNG CRC + JPEG EOI checks
+    let mut bad_crc_png = make_png(4, 4);
+    let last = bad_crc_png.len() - 1;
+    bad_crc_png[last] ^= 0x01;
+    assert_eq!(
+        validate_and_normalize_icon(&bad_crc_png),
+        Err(IconError::DecodeFailed)
+    );
+
+    let mut jpeg = Vec::with_capacity(JPEG_2X2_HEX.len() / 2);
+    for i in (0..JPEG_2X2_HEX.len()).step_by(2) {
+        jpeg.push(u8::from_str_radix(&JPEG_2X2_HEX[i..i + 2], 16).expect("hex"));
+    }
+    let mut jpeg_trailing = jpeg.clone();
+    jpeg_trailing.extend_from_slice(b"trailing");
+    assert_eq!(
+        validate_and_normalize_icon(&jpeg_trailing),
+        Err(IconError::DecodeFailed)
+    );
+    let jpeg_no_eoi = &jpeg[..jpeg.len() - 2];
+    assert_eq!(
+        validate_and_normalize_icon(jpeg_no_eoi),
+        Err(IconError::DecodeFailed)
+    );
+
+    // 3. Policy matcher hardening: command wrappers/suffixes/versioned interpreters, non-exec command,
+    //    item_id/item_path requirement, field_name: None deny, corrupt Deny fail-closed.
+    for banned in [
+        "/usr/bin/perl5.38",
+        "/usr/bin/ruby3.3",
+        "/usr/bin/node20",
+        "/usr/bin/php8.3",
+        "/usr/bin/lua5.4",
+        "/usr/bin/bash5",
+        "/usr/bin/zsh5.9",
+        "/usr/bin/pwsh7",
+        "/usr/bin/bash.bat",
+        "/usr/bin/cmd.cmd",
+        "/usr/bin/pwsh.ps1",
+        "/usr/bin/perl.exe",
+        "/usr/bin/luajit",
+        "/usr/bin/deno",
+        "/usr/bin/bun",
+        "/usr/bin/expect",
+        "/usr/bin/tclsh",
+        "/usr/bin/xargs",
+        "/usr/bin/timeout",
+        "/usr/bin/stdbuf",
+        "/usr/bin/nohup",
+    ] {
+        assert!(
+            AgentPolicyMatcher::validate_command_path(banned).is_err(),
+            "failed to reject {banned}"
+        );
+    }
+
+    let mut allow_read = allow.clone();
+    allow_read.can_reveal = true;
+    let mut ctx_read_with_cmd = ctx_ok.clone();
+    ctx_read_with_cmd.capability = AgentCapability::ReadSecret;
+    ctx_read_with_cmd.command = Some("/usr/bin/psql");
+    assert_eq!(
+        evaluate_agent_policies(
+            &token,
+            std::slice::from_ref(&allow_read),
+            &ctx_read_with_cmd
+        )
+        .effect,
+        GrantEffect::Deny
+    );
+
+    let mut ctx_missing_path = ctx_ok.clone();
+    ctx_missing_path.capability = AgentCapability::ReadSecret;
+    ctx_missing_path.item_path = None;
+    ctx_missing_path.command = None;
+    assert_eq!(
+        evaluate_agent_policies(&token, std::slice::from_ref(&allow_read), &ctx_missing_path)
+            .effect,
+        GrantEffect::Deny
+    );
+
+    // Deny with specific field still denies field_name: None
+    let mut field_deny = allow_read.clone();
+    field_deny.id = p_deny_id;
+    field_deny.effect = GrantEffect::Deny;
+    field_deny.allowed_fields = vec!["password".to_owned()];
+    field_deny.allowed_commands = Vec::new();
+    let mut ctx_none_field = ctx_ok.clone();
+    ctx_none_field.capability = AgentCapability::ReadSecret;
+    ctx_none_field.field_name = None;
+    ctx_none_field.command = None;
+    let mut allow_star = allow_read.clone();
+    allow_star.allowed_fields = vec!["*".to_owned()];
+    assert_eq!(
+        evaluate_agent_policies(&token, &[allow_star.clone(), field_deny], &ctx_none_field).effect,
+        GrantEffect::Deny
+    );
+
+    // ReadMeta with item_path == None fails closed when any active Deny carries path_pattern
+    let mut path_deny = allow_read.clone();
+    path_deny.id = Id::now_v7();
+    path_deny.effect = GrantEffect::Deny;
+    path_deny.path_pattern = Some("prod/**".to_owned());
+    let mut allow_meta = allow_read;
+    allow_meta.path_pattern = None;
+    let ctx_meta_no_path = AgentPolicyEvalContext {
+        tenant_id: tid,
+        vault_id: vid,
+        item_id: None,
+        item_path: None,
+        folder_ancestors: &[f_leaf, f_root],
+        tags: &tags,
+        capability: AgentCapability::ReadMeta,
+        field_name: None,
+        command: None,
+    };
+    assert_eq!(
+        evaluate_agent_policies(&token, &[allow_meta, path_deny], &ctx_meta_no_path).effect,
+        GrantEffect::Deny
+    );
+
+    // Unbound corrupt Deny policy fails closed in find_matching_deny
+    let mut corrupt_deny = allow.clone();
+    corrupt_deny.id = Id::now_v7();
+    corrupt_deny.effect = GrantEffect::Deny;
+    corrupt_deny.allowed_commands = vec!["/bin/sh".to_owned()];
+    assert_eq!(
+        evaluate_agent_policies(&token, &[allow, corrupt_deny], &ctx_ok).effect,
         GrantEffect::Deny
     );
 }

@@ -1,5 +1,6 @@
 //! Offline SHA-1 breach checking (`HEX40:COUNT` binary search) and bounded HIBP range parser.
 
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -33,29 +34,66 @@ pub struct BreachResult {
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Compute the 5-char uppercase SHA-1 prefix and 35-char uppercase suffix inside zeroizing
-/// buffers, wiping the raw 20-byte SHA-1 digest immediately before returning.
-#[must_use]
-pub fn sha1_prefix_and_suffix(password: &SecretBytes) -> (String, Zeroizing<[u8; 35]>) {
+/// 5-character SHA-1 k-anonymity prefix paired with a zeroizing, redacted 35-character suffix.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BreachHashSplit {
+    prefix: Zeroizing<[u8; 5]>,
+    suffix: Zeroizing<[u8; 35]>,
+}
+
+impl BreachHashSplit {
+    /// 5-character uppercase ASCII hex SHA-1 prefix for HIBP k-anonymity range lookup.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        std::str::from_utf8(&*self.prefix).unwrap_or("")
+    }
+
+    /// 35-character uppercase ASCII hex SHA-1 suffix bytes inside a zeroizing buffer.
+    #[must_use]
+    pub fn suffix_bytes(&self) -> &[u8; 35] {
+        &self.suffix
+    }
+
+    /// 35-character uppercase ASCII hex SHA-1 suffix as `&str`.
+    #[must_use]
+    pub fn suffix_str(&self) -> &str {
+        std::str::from_utf8(&*self.suffix).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for BreachHashSplit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BreachHashSplit")
+            .field("prefix", &"[redacted]")
+            .field("suffix", &"[redacted]")
+            .finish()
+    }
+}
+
+fn sha1_hex40_zeroizing(password: &SecretBytes) -> Zeroizing<[u8; 40]> {
     let mut digest = Zeroizing::new([0u8; 20]);
-    let hash = Sha1::digest(password.expose());
-    digest.copy_from_slice(&hash);
+    let mut hasher = Sha1::new();
+    hasher.update(password.expose());
+    Digest::finalize_into(hasher, (&mut *digest).into());
 
     let mut hex40 = Zeroizing::new([0u8; 40]);
     for (i, &b) in digest.iter().enumerate() {
         hex40[i * 2] = HEX_UPPER[usize::from(b >> 4)];
         hex40[i * 2 + 1] = HEX_UPPER[usize::from(b & 0x0F)];
     }
-    // `digest` is explicitly dropped & zeroized at end of scope.
-    drop(digest);
+    hex40
+}
 
-    let mut prefix = String::with_capacity(5);
-    for &b in &hex40[..5] {
-        prefix.push(char::from(b));
-    }
+/// Compute the 5-char uppercase SHA-1 prefix and 35-char uppercase suffix inside a zeroizing,
+/// redacted [`BreachHashSplit`] wrapper, finalizing SHA-1 directly into `Zeroizing<[u8; 20]>`.
+#[must_use]
+pub fn sha1_prefix_and_suffix(password: &SecretBytes) -> BreachHashSplit {
+    let hex40 = sha1_hex40_zeroizing(password);
+    let mut prefix = Zeroizing::new([0u8; 5]);
+    prefix.copy_from_slice(&hex40[..5]);
     let mut suffix = Zeroizing::new([0u8; 35]);
     suffix.copy_from_slice(&hex40[5..40]);
-    (prefix, suffix)
+    BreachHashSplit { prefix, suffix }
 }
 
 /// Check `password` against a sorted `HEX40:COUNT\n` offline SHA-1 hashlist file using bounded
@@ -77,16 +115,7 @@ pub fn check_password_offline(
         });
     }
 
-    let mut target_hex = Zeroizing::new([0u8; 40]);
-    {
-        let mut digest = Zeroizing::new([0u8; 20]);
-        let hash = Sha1::digest(password.expose());
-        digest.copy_from_slice(&hash);
-        for (i, &b) in digest.iter().enumerate() {
-            target_hex[i * 2] = HEX_UPPER[usize::from(b >> 4)];
-            target_hex[i * 2 + 1] = HEX_UPPER[usize::from(b & 0x0F)];
-        }
-    }
+    let target_hex = sha1_hex40_zeroizing(password);
 
     let mut low: u64 = 0;
     let mut high: u64 = file_len;
@@ -98,8 +127,9 @@ pub fn check_password_offline(
         }
         let mid = low + (high - low) / 2;
         let line_start = find_line_start(&mut file, mid, low, &mut buf)?;
+        let non_blank = skip_blank_lines(&mut file, line_start, high, &mut buf)?;
         let Some((line_hex, line_count, next_line_offset)) =
-            read_record_at(&mut file, line_start, file_len, &mut buf)?
+            read_record_at(&mut file, non_blank, high, &mut buf)?
         else {
             high = line_start;
             continue;
@@ -272,13 +302,35 @@ fn find_line_start(
     }
 }
 
+fn skip_blank_lines(
+    file: &mut std::fs::File,
+    mut offset: u64,
+    limit: u64,
+    buf: &mut Zeroizing<[u8; 4096]>,
+) -> Result<u64, SealError> {
+    while offset < limit {
+        let to_read = usize::try_from((limit - offset).min(buf.len() as u64)).unwrap_or(buf.len());
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|_| SealError::InvalidInput)?;
+        let n = read_exact_or_eof(file, &mut buf[..to_read])?;
+        if n == 0 {
+            return Ok(limit);
+        }
+        if let Some(rel) = buf[..n].iter().position(|&b| b != b'\n' && b != b'\r') {
+            return Ok(offset + rel as u64);
+        }
+        offset += n as u64;
+    }
+    Ok(limit)
+}
+
 fn read_record_at(
     file: &mut std::fs::File,
     offset: u64,
-    file_len: u64,
+    limit: u64,
     buf: &mut Zeroizing<[u8; 4096]>,
 ) -> Result<Option<([u8; 40], u64, u64)>, SealError> {
-    if offset >= file_len {
+    if offset >= limit {
         return Ok(None);
     }
     file.seek(SeekFrom::Start(offset))
@@ -302,7 +354,21 @@ fn read_record_at(
     Ok(Some((hex, count, offset + consumed as u64)))
 }
 
+/// Parse a single `HEX40:COUNT` offline hashlist line (exposed for tests and fuzzing).
+///
+/// # Errors
+/// Returns [`SealError::Corrupt`] if `line` is not a valid 40-char ASCII hex digest, `:`, and `u64` count.
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn parse_hex40_count_line(line: &[u8]) -> Result<Option<([u8; 40], u64)>, SealError> {
+    parse_hex40_count_line_inner(line)
+}
+
+#[cfg(not(any(test, feature = "fuzzing")))]
 fn parse_hex40_count_line(line: &[u8]) -> Result<Option<([u8; 40], u64)>, SealError> {
+    parse_hex40_count_line_inner(line)
+}
+
+fn parse_hex40_count_line_inner(line: &[u8]) -> Result<Option<([u8; 40], u64)>, SealError> {
     let colon = line
         .iter()
         .position(|&b| b == b':')

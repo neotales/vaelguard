@@ -32,7 +32,18 @@ CREATE TABLE vault_icons (
     created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     PRIMARY KEY (tenant_id, vault_id, id),
     CHECK (
-        (kind = 'built_in' AND slug IS NOT NULL AND id = slug AND png_bytes IS NULL AND width IS NULL AND height IS NULL AND sha256 IS NULL)
+        (
+            kind = 'built_in'
+            AND slug IN (
+                'dragon', 'shield', 'key', 'lock', 'ssh', 'cert', 'passkey', 'server',
+                'db', 'cloud', 'globe', 'terminal', 'folder', 'note', 'card', 'tag'
+            )
+            AND id = slug
+            AND png_bytes IS NULL
+            AND width IS NULL
+            AND height IS NULL
+            AND sha256 IS NULL
+        )
         OR (kind = 'custom_png' AND png_bytes IS NOT NULL AND width IS NOT NULL AND height IS NOT NULL AND sha256 IS NOT NULL)
     ),
     FOREIGN KEY (tenant_id, vault_id) REFERENCES vault(tenant_id, id) ON DELETE RESTRICT
@@ -140,7 +151,7 @@ CREATE TABLE vault_secret_versions_new (
     created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
     UNIQUE (item_id, version_num),
     UNIQUE (tenant_id, item_id, id),
-    CHECK ((outer_dek_id IS NULL AND outer_dek_epoch IS NULL) OR (outer_dek_id IS NOT NULL AND outer_dek_epoch >= 1)),
+    CHECK ((outer_dek_id IS NULL AND outer_dek_epoch IS NULL) OR (outer_dek_id IS NOT NULL AND outer_dek_epoch IS NOT NULL AND outer_dek_epoch >= 1)),
     FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_secrets_new(tenant_id, vault_id, id) ON DELETE RESTRICT,
     FOREIGN KEY (tenant_id, item_id, item_kind) REFERENCES vault_secrets_new(tenant_id, id, item_kind) ON DELETE RESTRICT
 );
@@ -635,7 +646,7 @@ CREATE TABLE vault_secret_files (
     created_by_kind TEXT NOT NULL CHECK (created_by_kind IN ('user', 'service_account', 'system')),
     created_by_id BLOB CHECK (created_by_id IS NULL OR length(created_by_id) = 16),
     created_at TEXT NOT NULL CHECK (created_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'),
-    CHECK ((outer_dek_id IS NULL AND outer_dek_epoch IS NULL) OR (outer_dek_id IS NOT NULL AND outer_dek_epoch >= 1)),
+    CHECK ((outer_dek_id IS NULL AND outer_dek_epoch IS NULL) OR (outer_dek_id IS NOT NULL AND outer_dek_epoch IS NOT NULL AND outer_dek_epoch >= 1)),
     FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT
 );
 
@@ -698,7 +709,7 @@ CREATE TABLE vault_passkey_index (
     dek_epoch INTEGER NOT NULL DEFAULT 1 CHECK (dek_epoch >= 1),
     rp_id_hmac BLOB NOT NULL CHECK (length(rp_id_hmac) = 32),
     cred_id_hmac BLOB NOT NULL CHECK (length(cred_id_hmac) = 32),
-    PRIMARY KEY (item_id, cred_id_hmac),
+    PRIMARY KEY (tenant_id, vault_id, item_id, cred_id_hmac),
     FOREIGN KEY (tenant_id, item_id, item_kind) REFERENCES vault_secrets(tenant_id, id, item_kind) ON DELETE RESTRICT,
     FOREIGN KEY (tenant_id, vault_id, item_id) REFERENCES vault_secrets(tenant_id, vault_id, id) ON DELETE RESTRICT
 );
@@ -762,6 +773,10 @@ CREATE INDEX vault_agent_policy_folder
     ON vault_agent_policy(tenant_id, vault_id, folder_id)
     WHERE folder_id IS NOT NULL;
 
+CREATE INDEX vault_agent_policy_active_lookup
+    ON vault_agent_policy(tenant_id, vault_id, effect)
+    WHERE revoked_at IS NULL;
+
 CREATE TRIGGER vault_agent_policy_immutable
 BEFORE UPDATE ON vault_agent_policy
 WHEN NEW.id <> OLD.id
@@ -776,7 +791,7 @@ BEGIN
 END;
 
 CREATE TRIGGER vault_agent_policy_no_unrevoke
-BEFORE UPDATE OF revoked_at ON vault_agent_policy
+BEFORE UPDATE ON vault_agent_policy
 WHEN OLD.revoked_at IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'cannot clear or alter revoked vault_agent_policy');
@@ -829,6 +844,8 @@ WHEN NEW.id <> OLD.id
   OR NEW.token_prefix <> OLD.token_prefix
   OR NEW.token_hash <> OLD.token_hash
   OR NEW.policy_ids <> OLD.policy_ids
+  OR NEW.expires_at IS NOT OLD.expires_at
+  OR NEW.max_uses IS NOT OLD.max_uses
   OR NEW.created_at <> OLD.created_at
   OR NEW.used_count < OLD.used_count
 BEGIN
@@ -836,7 +853,7 @@ BEGIN
 END;
 
 CREATE TRIGGER vault_agent_token_no_unrevoke
-BEFORE UPDATE OF revoked_at ON vault_agent_token
+BEFORE UPDATE ON vault_agent_token
 WHEN OLD.revoked_at IS NOT NULL
 BEGIN
     SELECT RAISE(ABORT, 'cannot clear or alter revoked vault_agent_token');

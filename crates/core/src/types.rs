@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::secret::KeyBytes;
 use crate::store::StoreError;
 use crate::uri::{VaultPath, VaultSlug};
 
@@ -2257,7 +2258,7 @@ impl VaultIconKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::BuiltIn => "builtin",
+            Self::BuiltIn => "built_in",
             Self::CustomPng => "custom_png",
         }
     }
@@ -2268,7 +2269,7 @@ impl VaultIconKind {
     /// Returns [`StoreError::Corrupt`] for unknown values.
     pub fn parse(raw: &str) -> Result<Self, StoreError> {
         match raw {
-            "builtin" => Ok(Self::BuiltIn),
+            "built_in" => Ok(Self::BuiltIn),
             "custom_png" => Ok(Self::CustomPng),
             _ => Err(StoreError::Corrupt),
         }
@@ -2276,7 +2277,7 @@ impl VaultIconKind {
 }
 
 /// Persisted icon entry (`vault_icons`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VaultIcon {
     /// Built-in slug (e.g. `"dragon"`) or canonical lowercase `UUIDv7` string.
     pub id: String,
@@ -2298,6 +2299,23 @@ pub struct VaultIcon {
     pub bytes: Option<Vec<u8>>,
     /// Creation timestamp.
     pub created_at: Timestamp,
+}
+
+impl fmt::Debug for VaultIcon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultIcon")
+            .field("id", &self.id)
+            .field("tenant_id", &self.tenant_id)
+            .field("vault_id", &self.vault_id)
+            .field("kind", &self.kind)
+            .field("slug", &self.slug)
+            .field("sha256", &self.sha256)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("bytes_len", &self.bytes.as_ref().map(Vec::len))
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }
 
 impl VaultIcon {
@@ -2378,12 +2396,18 @@ impl VaultIcon {
                 let Some(bytes) = &self.bytes else {
                     return Err(StoreError::Invalid);
                 };
-                if self.sha256.is_none()
-                    || !self.width.is_some_and(|w| (1..=256).contains(&w))
+                let Some(expected_sha256) = self.sha256 else {
+                    return Err(StoreError::Invalid);
+                };
+                if !self.width.is_some_and(|w| (1..=256).contains(&w))
                     || !self.height.is_some_and(|h| (1..=256).contains(&h))
                     || bytes.is_empty()
                     || bytes.len() > crate::icon::MAX_ICON_BYTES
                 {
+                    return Err(StoreError::Invalid);
+                }
+                let actual_sha256: [u8; 32] = Sha256::digest(bytes).into();
+                if actual_sha256 != expected_sha256 {
                     return Err(StoreError::Invalid);
                 }
             }
@@ -2505,7 +2529,7 @@ pub struct VaultAttachment {
 }
 
 /// Keyed blind passkey RP / credential index row (`vault_passkey_index`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct VaultPasskeyIndex {
     /// Linked `vault_secrets.id` (`item_kind = 'passkey'`).
     pub item_id: Id,
@@ -2519,6 +2543,19 @@ pub struct VaultPasskeyIndex {
     pub rp_id_hmac: [u8; 32],
     /// 32-byte keyed HMAC-SHA256 of `credential_id`.
     pub cred_id_hmac: [u8; 32],
+}
+
+impl fmt::Debug for VaultPasskeyIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultPasskeyIndex")
+            .field("item_id", &self.item_id)
+            .field("tenant_id", &self.tenant_id)
+            .field("vault_id", &self.vault_id)
+            .field("dek_epoch", &self.dek_epoch)
+            .field("rp_id_hmac", &"[redacted]")
+            .field("cred_id_hmac", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Scoped agent authorization policy row (`vault_agent_policy`).
@@ -2577,8 +2614,9 @@ pub struct VaultAgentPolicy {
 
 /// Persisted agent bearer token metadata (`vault_agent_token`).
 ///
-/// `token_hash` is redacted in [`fmt::Debug`]; plaintext `vgc_*` tokens are never persisted.
-#[derive(Clone, PartialEq, Eq)]
+/// `token_hash` is stored in a zeroizing [`KeyBytes`] wrapper and redacted in [`fmt::Debug`];
+/// plaintext `vgc_*` tokens are never persisted.
+#[derive(PartialEq, Eq)]
 pub struct VaultAgentToken {
     /// `UUIDv7` token identifier.
     pub id: Id,
@@ -2591,7 +2629,7 @@ pub struct VaultAgentToken {
     /// Public 16-character token lookup prefix (`"vgc_"` + 12 base64url chars).
     pub token_prefix: String,
     /// SHA-256 digest of the full `vgc_*` token.
-    pub token_hash: [u8; 32],
+    pub token_hash: KeyBytes,
     /// Bound `vault_agent_policy.id` list (`1..=32` policies).
     pub policy_ids: Vec<Id>,
     /// Optional expiry timestamp (`expires_at > created_at`).
