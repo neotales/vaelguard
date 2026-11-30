@@ -36,8 +36,8 @@ use vaelsguard_core::api::{
     ApiKeyMetaDto, AuditEntryDto, CertMetaInputDto, CreateApiKeyRequestDto, CreateItemRequestDto,
     CreateVaultRequestDto, CustomFieldKindDto, FolderDto, ItemDetailDto, ItemPayloadDto,
     ItemSummaryDto, ItemVersionMetaDto, KeyFormatDto, KeyMetaInputDto, MeResponseDto, MemberDto,
-    RevealItemResponseDto, RoleDto, SshPrivateKeyDto, SystemStatusDto, UpdateItemRequestDto,
-    VaultDto,
+    RevealItemResponseDto, RoleDto, SshKeyAlgDto, SshPrivateKeyDto, SystemStatusDto, TotpAlgDto,
+    UpdateItemRequestDto, VaultDto,
 };
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, CustomField, CustomFieldKind, EncryptionMode,
@@ -1135,6 +1135,61 @@ pub fn generate_ssh_key_body(alg: SshKeyAlg, comment: &str) -> Result<KeyBody, C
     })
 }
 
+fn validate_key_algorithm_fips(key_usage: KeyUsage, algorithm: &str) -> Result<(), ClientError> {
+    if key_usage == KeyUsage::Age {
+        return Err(ClientError::FipsDisallowed(
+            "age keys are disallowed in FIPS mode",
+        ));
+    }
+    let alg_lower = algorithm.to_ascii_lowercase();
+    if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
+        return Err(ClientError::FipsDisallowed(
+            "Ed25519/X25519/age keys are disallowed in FIPS mode",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_desktop_item_request_fips(
+    payload: Option<&ItemPayloadDto>,
+    key_meta_in: Option<&KeyMetaInputDto>,
+) -> Result<(), ClientError> {
+    if let Some(p) = payload {
+        match p {
+            ItemPayloadDto::Login(login) => {
+                if let Some(ref totp) = login.totp
+                    && totp.alg == TotpAlgDto::Sha1
+                {
+                    return Err(ClientError::FipsDisallowed(
+                        "SHA-1 TOTP is disallowed in FIPS mode",
+                    ));
+                }
+            }
+            ItemPayloadDto::Key(k) => {
+                if matches!(
+                    k.body,
+                    KeyFormatDto::SshParsed {
+                        alg: SshKeyAlgDto::Ed25519,
+                        ..
+                    }
+                ) {
+                    return Err(ClientError::FipsDisallowed(
+                        "Ed25519 SSH keys are disallowed in FIPS mode",
+                    ));
+                }
+                validate_key_algorithm_fips(k.key_usage, &k.algorithm)?;
+            }
+            ItemPayloadDto::Secret(_)
+            | ItemPayloadDto::Certificate(_)
+            | ItemPayloadDto::Note(_) => {}
+        }
+    }
+    if let Some(km) = key_meta_in {
+        validate_key_algorithm_fips(km.key_usage, &km.algorithm)?;
+    }
+    Ok(())
+}
+
 fn validate_desktop_payload_fips(
     payload: &Payload,
     key_meta_in: Option<&KeyMetaInputDto>,
@@ -1157,11 +1212,6 @@ fn validate_desktop_payload_fips(
             }
         }
         Payload::Key(kb) => {
-            if kb.key_usage == KeyUsage::Age {
-                return Err(ClientError::FipsDisallowed(
-                    "age keys are disallowed in FIPS mode",
-                ));
-            }
             if matches!(
                 kb.format,
                 KeyBodyFormat::SshParsed {
@@ -1173,12 +1223,7 @@ fn validate_desktop_payload_fips(
                     "Ed25519 SSH keys are disallowed in FIPS mode",
                 ));
             }
-            let alg_lower = kb.algorithm.to_ascii_lowercase();
-            if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
-                return Err(ClientError::FipsDisallowed(
-                    "Ed25519/X25519/age keys are disallowed in FIPS mode",
-                ));
-            }
+            validate_key_algorithm_fips(kb.key_usage, &kb.algorithm)?;
         }
         Payload::Extended { inner, hotp, .. } => {
             if let Some(h) = hotp
@@ -1201,16 +1246,7 @@ fn validate_desktop_payload_fips(
         | Payload::WrappedLocalMk(_) => {}
     }
     if let Some(km) = key_meta_in {
-        let alg_lower = km.algorithm.to_ascii_lowercase();
-        if km.key_usage == KeyUsage::Age
-            || alg_lower.contains("ed25519")
-            || alg_lower.contains("x25519")
-            || alg_lower == "age"
-        {
-            return Err(ClientError::FipsDisallowed(
-                "Ed25519/X25519/age keys are disallowed in FIPS mode",
-            ));
-        }
+        validate_key_algorithm_fips(km.key_usage, &km.algorithm)?;
     }
     Ok(())
 }
@@ -1848,7 +1884,7 @@ impl DesktopBackend {
     }
 
     /// Replace the backing [`ClipboardBackend`] used by Desktop's local [`TimedClipboard`],
-    /// preserving strict `HMAC-SHA256` mode whenever [`Self::has_active_fips_session`] is `true`.
+    /// always using `HMAC-SHA256` lease verification.
     ///
     /// # Errors
     /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
@@ -1856,24 +1892,16 @@ impl DesktopBackend {
         &mut self,
         backend: Arc<dyn ClipboardBackend>,
     ) -> Result<(), ClientError> {
-        let mode = if self.has_active_fips_session() {
-            ClipboardDigestMode::HmacSha256
-        } else {
-            ClipboardDigestMode::Blake3
-        };
-        self.local_clipboard = TimedClipboard::new_with_mode(backend, mode)?;
+        self.local_clipboard =
+            TimedClipboard::new_with_mode(backend, ClipboardDigestMode::HmacSha256)?;
         Ok(())
     }
 
-    /// Synchronize Desktop's local [`TimedClipboard`] digest mode with
-    /// [`Self::has_active_fips_session`].
+    /// Synchronize Desktop's local [`TimedClipboard`] digest mode (`HMAC-SHA256`).
     pub async fn sync_local_clipboard_digest_mode(&self) {
-        let mode = if self.has_active_fips_session() {
-            ClipboardDigestMode::HmacSha256
-        } else {
-            ClipboardDigestMode::Blake3
-        };
-        self.local_clipboard.set_digest_mode(mode).await;
+        self.local_clipboard
+            .set_digest_mode(ClipboardDigestMode::HmacSha256)
+            .await;
     }
 
     /// Return the current [`ClipboardDigestMode`] of Desktop's local [`TimedClipboard`].
@@ -5232,6 +5260,11 @@ impl DesktopBackend {
         passphrase: SecretText,
         kek_id: Option<String>,
     ) -> Result<SystemStatusDto, ClientError> {
+        if self.has_active_fips_session() {
+            return Err(ClientError::FipsDisallowed(
+                "Argon2id passphrase remote server unlock is disallowed in FIPS mode; use KEK hex",
+            ));
+        }
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         let status = remote.unlock_with_passphrase(passphrase, kek_id).await?;
         self.remote_status = Some(status.clone());
@@ -5725,6 +5758,9 @@ impl DesktopBackend {
         vault_id: Id,
         req: CreateItemRequestDto,
     ) -> Result<ItemSummaryDto, ClientError> {
+        if self.has_active_fips_session() {
+            validate_desktop_item_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
+        }
         let summary = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -5840,6 +5876,9 @@ impl DesktopBackend {
         item_id: Id,
         req: UpdateItemRequestDto,
     ) -> Result<ItemSummaryDto, ClientError> {
+        if self.has_active_fips_session() {
+            validate_desktop_item_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
+        }
         self.hide_revealed();
         let summary = match self.mode {
             BackendMode::Local => {

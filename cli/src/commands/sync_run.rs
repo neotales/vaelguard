@@ -227,6 +227,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
                 extra_env,
                 cwd: None,
                 timeout_secs,
+                require_fips: root.get_flag("fips"),
             })
             .await?
         else {
@@ -404,6 +405,20 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
                 .any(|f| f.eq_ignore_ascii_case(&key_str))
         {
             child.env_remove(key);
+        }
+    }
+
+    match std::env::var("__VAELSGUARD_EXPORTED") {
+        Ok(raw) => {
+            for tracked in vaelsguard_client::parse_exported_env_names(&raw)? {
+                child.env_remove(&tracked);
+            }
+        }
+        Err(std::env::VarError::NotPresent) => {}
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(CliError::InvalidArgs(
+                "__VAELSGUARD_EXPORTED is not valid UTF-8".to_owned(),
+            ));
         }
     }
 
@@ -661,6 +676,7 @@ const SCRUBBED_INHERITED_EXACT: &[&str] = &[
     "PWD",
     "OLDPWD",
     "SHLVL",
+    "PSMODULEPATH",
 ];
 
 const SCRUBBED_INHERITED_PREFIXES: &[&str] = &[
@@ -805,6 +821,8 @@ mod tests {
         assert!(is_scrubbed_env_dest("__VAELSGUARD_EXPORTED", &factors));
         assert!(is_scrubbed_env_dest("BASH_FUNC_foo", &factors));
         assert!(is_scrubbed_env_dest("DOTNET_STARTUP_HOOKS", &factors));
+        assert!(is_scrubbed_inherited_env("PSModulePath"));
+        assert!(is_scrubbed_inherited_env("PSMODULEPATH"));
         assert!(!is_scrubbed_env_dest("APP_API_KEY", &factors));
     }
 }

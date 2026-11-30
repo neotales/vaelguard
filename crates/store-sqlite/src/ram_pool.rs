@@ -248,6 +248,7 @@ impl BatchPersistGuard {
             return Err(StoreError::Store);
         }
         if prev == 1 {
+            let mut cancel_guard = CancelTaintGuard(&self.pool, false);
             let _gate = Arc::clone(&self.pool.shared.tx_gate).lock_owned().await;
             if self.pool.is_tainted() {
                 return Err(StoreError::Conflict);
@@ -258,13 +259,12 @@ impl BatchPersistGuard {
             if let Some(persister) = self.pool.persister()
                 && self.pool.shared.dirty.load(Ordering::Acquire)
             {
-                let mut cancel_guard = CancelTaintGuard(&self.pool, false);
                 let snapshot = self.pool.snapshot_full_locked().await?;
                 persister.validate_pre_commit(&snapshot.slots, &snapshot.hints)?;
                 persister.persist_snapshot(snapshot).await?;
                 self.pool.shared.dirty.store(false, Ordering::Release);
-                cancel_guard.1 = true;
             }
+            cancel_guard.1 = true;
         }
         Ok(())
     }
@@ -888,6 +888,7 @@ impl Session for RamSession {
         Box::pin(async move {
             prepare_script(&mut options)?;
             check_sql(sql)?;
+            check_post_init_ram_sql(sql)?;
             let res = self.dispatch_script(sql.to_owned(), false).await;
             if res.is_err() {
                 self.invalidated = true;
@@ -991,6 +992,7 @@ impl<'session> Transaction<'session> for RamTransaction<'session> {
         Box::pin(async move {
             prepare_script(&mut options)?;
             check_sql(sql)?;
+            check_post_init_ram_sql(sql)?;
             let res = self.session.dispatch_script(sql.to_owned(), true).await;
             if res.is_err() {
                 self.session.invalidated = true;
@@ -1033,6 +1035,7 @@ struct WorkerState {
     conn: Option<Connection>,
     last_total_changes: u64,
     tx_wrote_ddl: bool,
+    initialized: bool,
 }
 
 fn init_fresh_connection() -> Result<Connection, OpenError> {
@@ -1098,6 +1101,7 @@ fn ram_worker_loop(
         conn: Some(conn),
         last_total_changes: last_changes,
         tx_wrote_ddl: false,
+        initialized: true,
     };
 
     while let Ok(cmd) = cmd_rx.recv() {
@@ -1219,6 +1223,9 @@ fn handle_worker_execute(
     defer_persist: bool,
     persister: Option<&dyn Vgdb1Persister>,
 ) -> Result<(u64, bool, Option<RamSnapshot>), DbError> {
+    if state.initialized {
+        check_post_init_ram_sql(sql)?;
+    }
     let conn = state
         .conn
         .as_ref()
@@ -1260,6 +1267,9 @@ fn handle_worker_fetch(
     parameters: &[Value],
     limit: RowLimit,
 ) -> Result<Vec<Row>, DbError> {
+    if state.initialized {
+        check_post_init_ram_sql(sql)?;
+    }
     let conn = state
         .conn
         .as_ref()
@@ -1302,6 +1312,9 @@ fn handle_worker_script(
     defer_persist: bool,
     persister: Option<&dyn Vgdb1Persister>,
 ) -> Result<(bool, Option<RamSnapshot>), DbError> {
+    if state.initialized {
+        check_post_init_ram_sql(sql)?;
+    }
     let conn = state
         .conn
         .as_ref()
@@ -1564,6 +1577,7 @@ fn prepare_statement(
 ) -> Result<(String, Vec<Value>), DbError> {
     check_sql(sql)?;
     check_one_statement(sql)?;
+    check_post_init_ram_sql(sql)?;
     if !transaction_statement {
         check_not_transaction_control(sql)?;
     }
@@ -1728,6 +1742,246 @@ fn check_not_transaction_control(sql: &str) -> Result<(), DbError> {
         Err(DbError::new(ErrorKind::InvalidArgument))
     } else {
         Ok(())
+    }
+}
+
+const PROTECTED_RAM_PRAGMAS: &[&str] = &[
+    "temp_store",
+    "journal_mode",
+    "mmap_size",
+    "secure_delete",
+    "page_size",
+    "max_page_count",
+    "foreign_keys",
+    "recursive_triggers",
+];
+
+fn check_post_init_ram_sql(sql: &str) -> Result<(), DbError> {
+    for stmt in split_top_level_statements(sql) {
+        let Some((token, rest)) = leading_command_and_rest(stmt) else {
+            continue;
+        };
+        if token.eq_ignore_ascii_case(b"ATTACH") || token.eq_ignore_ascii_case(b"DETACH") {
+            return Err(DbError::new(ErrorKind::Unsupported));
+        }
+        if token.eq_ignore_ascii_case(b"PRAGMA") {
+            check_protected_pragma_mutation(rest)?;
+        }
+    }
+    Ok(())
+}
+
+fn split_top_level_statements(sql: &str) -> Vec<&str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        Backtick,
+        Bracket,
+        LineComment,
+        BlockComment,
+    }
+
+    let bytes = sql.as_bytes();
+    let mut state = State::Normal;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut out = Vec::new();
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match state {
+            State::Normal => match byte {
+                b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                    state = State::LineComment;
+                    index += 1;
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    state = State::BlockComment;
+                    index += 1;
+                }
+                b'\'' => state = State::Single,
+                b'"' => state = State::Double,
+                b'`' => state = State::Backtick,
+                b'[' => state = State::Bracket,
+                b';' => {
+                    out.push(&sql[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            },
+            State::Single if byte == b'\'' => {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::Double if byte == b'"' => {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::Backtick if byte == b'`' => {
+                if bytes.get(index + 1) == Some(&b'`') {
+                    index += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::Bracket if byte == b']' => state = State::Normal,
+            State::LineComment if byte == b'\n' => state = State::Normal,
+            State::BlockComment if byte == b'*' && bytes.get(index + 1) == Some(&b'/') => {
+                state = State::Normal;
+                index += 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if start < sql.len() {
+        out.push(&sql[start..]);
+    }
+    out
+}
+
+fn skip_ws_and_comments(bytes: &[u8], index: &mut usize) -> bool {
+    loop {
+        while bytes
+            .get(*index)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'))
+        {
+            *index += 1;
+        }
+        if bytes.get(*index..*index + 2) == Some(b"--") {
+            *index += 2;
+            while bytes.get(*index).is_some_and(|b| *b != b'\n') {
+                *index += 1;
+            }
+            continue;
+        }
+        if bytes.get(*index..*index + 2) == Some(b"/*") {
+            *index += 2;
+            while *index + 1 < bytes.len() && bytes.get(*index..*index + 2) != Some(b"*/") {
+                *index += 1;
+            }
+            if *index + 1 >= bytes.len() {
+                return false;
+            }
+            *index += 2;
+            continue;
+        }
+        return true;
+    }
+}
+
+fn read_sql_ident(rest: &str, index: &mut usize) -> Option<String> {
+    let bytes = rest.as_bytes();
+    let first = *bytes.get(*index)?;
+    match first {
+        b'"' | b'`' => {
+            let quote = first;
+            *index += 1;
+            let mut out = String::new();
+            while *index < bytes.len() {
+                let b = bytes[*index];
+                if b == quote {
+                    if bytes.get(*index + 1) == Some(&quote) {
+                        out.push(quote as char);
+                        *index += 2;
+                        continue;
+                    }
+                    *index += 1;
+                    return Some(out);
+                }
+                let ch = rest[*index..].chars().next()?;
+                out.push(ch);
+                *index += ch.len_utf8();
+            }
+            None
+        }
+        b'[' => {
+            *index += 1;
+            let start = *index;
+            while *index < bytes.len() && bytes[*index] != b']' {
+                *index += 1;
+            }
+            if *index >= bytes.len() {
+                return None;
+            }
+            let name = rest[start..*index].to_owned();
+            *index += 1;
+            Some(name)
+        }
+        b if b.is_ascii_alphabetic() || b == b'_' => {
+            let start = *index;
+            while bytes
+                .get(*index)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                *index += 1;
+            }
+            Some(rest[start..*index].to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn check_protected_pragma_mutation(rest: &str) -> Result<(), DbError> {
+    let bytes = rest.as_bytes();
+    let mut index = 0usize;
+    if !skip_ws_and_comments(bytes, &mut index) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    let Some(mut pragma_name) = read_sql_ident(rest, &mut index) else {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    };
+    if !skip_ws_and_comments(bytes, &mut index) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        if !skip_ws_and_comments(bytes, &mut index) {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+        let Some(name) = read_sql_ident(rest, &mut index) else {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        };
+        pragma_name = name;
+        if !skip_ws_and_comments(bytes, &mut index) {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+    }
+
+    let lower = pragma_name.to_ascii_lowercase();
+    if !PROTECTED_RAM_PRAGMAS.contains(&lower.as_str()) {
+        return Ok(());
+    }
+
+    match bytes.get(index) {
+        None | Some(&b';') => Ok(()),
+        Some(&b'=') => Err(DbError::new(ErrorKind::Unsupported)),
+        Some(&b'(') => {
+            index += 1;
+            if !skip_ws_and_comments(bytes, &mut index) {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+            if bytes.get(index) != Some(&b')') {
+                return Err(DbError::new(ErrorKind::Unsupported));
+            }
+            index += 1;
+            if !skip_ws_and_comments(bytes, &mut index) {
+                return Err(DbError::new(ErrorKind::InvalidArgument));
+            }
+            if matches!(bytes.get(index), None | Some(&b';')) {
+                Ok(())
+            } else {
+                Err(DbError::new(ErrorKind::InvalidArgument))
+            }
+        }
+        Some(_) => Err(DbError::new(ErrorKind::InvalidArgument)),
     }
 }
 

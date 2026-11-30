@@ -728,6 +728,14 @@ fn persist_snapshot_blocking(
 /// # Errors
 /// Returns [`ClientError`] on path validation, symlink detection, RNG failure, or I/O failure.
 pub fn write_bytes_atomic_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
+    write_bytes_atomic_0600_inner(dest_path, bytes, true)
+}
+
+fn write_bytes_atomic_0600_inner(
+    dest_path: &Path,
+    bytes: &[u8],
+    allow_overwrite: bool,
+) -> Result<(), ClientError> {
     validate_vgdb_file_path(dest_path)?;
     ensure_vgdb_parent_dir(dest_path)?;
     let parent = parent_dir_of(dest_path)?;
@@ -774,9 +782,47 @@ pub fn write_bytes_atomic_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), Cli
         return Err(e);
     }
 
-    if std::fs::rename(&tmp_path, dest_path).is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(ClientError::Io("failed renaming temp VGDB1 file"));
+    if allow_overwrite {
+        if std::fs::rename(&tmp_path, dest_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io("failed renaming temp VGDB1 file"));
+        }
+    } else {
+        match std::fs::hard_link(&tmp_path, dest_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ClientError::InvalidInput(
+                    "backup destination already exists",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                match std::fs::symlink_metadata(dest_path) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(ClientError::InvalidInput(
+                            "backup destination already exists",
+                        ));
+                    }
+                    Err(me) if me.kind() == std::io::ErrorKind::NotFound => {
+                        if std::fs::rename(&tmp_path, dest_path).is_err() {
+                            let _ = std::fs::remove_file(&tmp_path);
+                            return Err(ClientError::Io("failed renaming temp VGDB1 file"));
+                        }
+                    }
+                    Err(_) => {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(ClientError::Io("failed checking backup destination"));
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(ClientError::Io("failed linking temp VGDB1 file"));
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -824,6 +870,7 @@ pub fn write_sealed_vgdb1_locked(
     local_mk: &KeyBytes,
     sqlite_bytes: &[u8],
     cleanup_wal_shm: bool,
+    allow_overwrite: bool,
 ) -> Result<(), ClientError> {
     validate_vgdb_file_path(dest_path)?;
     ensure_vgdb_parent_dir(dest_path)?;
@@ -833,8 +880,22 @@ pub fn write_sealed_vgdb1_locked(
         .lock()
         .map_err(|_| ClientError::Io("failed acquiring exclusive sidecar lock"))?;
 
+    if !allow_overwrite {
+        match std::fs::symlink_metadata(dest_path) {
+            Ok(_) => {
+                return Err(ClientError::InvalidInput(
+                    "backup destination already exists",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(ClientError::Io("failed checking backup destination"));
+            }
+        }
+    }
+
     let sealed = Zeroizing::new(seal_vgdb1_container(params, local_mk, sqlite_bytes)?);
-    write_bytes_atomic_0600(dest_path, &sealed)?;
+    write_bytes_atomic_0600_inner(dest_path, &sealed, allow_overwrite)?;
     if cleanup_wal_shm {
         remove_sqlite_wal_shm_sidecars(dest_path);
     }

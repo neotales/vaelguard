@@ -11,10 +11,10 @@ use serde::Serialize;
 use vaelsguard::cli::build_cli;
 use vaelsguard::error::CliError;
 use vaelsguard_client::{
-    SHELL_CONFIG_FILENAME, ShellTrustStatus, default_shell_trust_path, discover_shell_config,
-    extract_vg_field_from_payload, load_shell_trust_store, parse_exported_env_names,
-    parse_shell_config_toml, read_bounded_shell_config_bytes, save_shell_trust_store,
-    validate_shell_env_var,
+    MAX_EXPORTED_VARS_BYTES, SHELL_CONFIG_FILENAME, ShellTrustStatus, default_shell_trust_path,
+    discover_shell_config, extract_vg_field_from_payload, load_shell_trust_store,
+    parse_exported_env_names, parse_shell_config_toml, read_bounded_shell_config_bytes,
+    save_shell_trust_store, validate_shell_env_var,
 };
 use vaelsguard_core::api::ItemSummaryDto;
 use vaelsguard_core::{
@@ -123,7 +123,12 @@ pub async fn handle_shell(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
     match sub.subcommand() {
         Some(("hook", args)) => {
             let shell = ShellKind::parse(required_shell_arg(args)?)?;
-            write_stdout_bytes(render_hook_script(shell).as_bytes())
+            let script = if root.get_flag("fips") {
+                render_hook_script_with_fips(shell, true)
+            } else {
+                render_hook_script(shell)
+            };
+            write_stdout_bytes(script.as_bytes())
         }
         Some(("export", args)) => {
             let shell = ShellKind::parse(required_shell_arg(args)?)?;
@@ -158,12 +163,20 @@ fn write_stdout_bytes(bytes: &[u8]) -> Result<(), CliError> {
 /// Emit directory-change hook script for all 7 supported shells.
 #[must_use]
 pub fn render_hook_script(shell: ShellKind) -> String {
+    render_hook_script_with_fips(shell, false)
+}
+
+/// Emit directory-change hook script for all 7 supported shells, propagating `--fips` when `fips`
+/// is `true`.
+#[must_use]
+pub fn render_hook_script_with_fips(shell: ShellKind, fips: bool) -> String {
+    let fips_flag = if fips { " --fips" } else { "" };
     match shell {
         ShellKind::Bash => [
             "_vaelsguard_hook() {",
             "  local _vg_rc=$?",
             "  local _vg_out",
-            "  _vg_out=\"$(command vaelsguard shell export bash || true)\"",
+            &format!("  _vg_out=\"$(command vaelsguard{fips_flag} shell export bash || true)\""),
             "  if [ -n \"$_vg_out\" ]; then",
             "    eval \"$_vg_out\" || true",
             "  fi",
@@ -179,7 +192,7 @@ pub fn render_hook_script(shell: ShellKind) -> String {
         ShellKind::Sh => [
             "_vaelsguard_hook() {",
             "  _vg_rc=$?",
-            "  _vg_out=\"$(command vaelsguard shell export sh || true)\"",
+            &format!("  _vg_out=\"$(command vaelsguard{fips_flag} shell export sh || true)\""),
             "  if [ -n \"$_vg_out\" ]; then",
             "    eval \"$_vg_out\" || true",
             "  fi",
@@ -197,7 +210,7 @@ pub fn render_hook_script(shell: ShellKind) -> String {
             "_vaelsguard_hook() {",
             "  local _vg_rc=$?",
             "  local _vg_out",
-            "  _vg_out=\"$(command vaelsguard shell export zsh || true)\"",
+            &format!("  _vg_out=\"$(command vaelsguard{fips_flag} shell export zsh || true)\""),
             "  if [[ -n \"$_vg_out\" ]]; then",
             "    eval \"$_vg_out\" || true",
             "  fi",
@@ -212,7 +225,9 @@ pub fn render_hook_script(shell: ShellKind) -> String {
         ShellKind::Fish => [
             "function _vaelsguard_hook --on-variable PWD --on-event fish_prompt",
             "  set -l _vg_rc $status",
-            "  set -l _vg_out (command vaelsguard shell export fish | string collect)",
+            &format!(
+                "  set -l _vg_out (command vaelsguard{fips_flag} shell export fish | string collect)"
+            ),
             "  if test -n \"$_vg_out\"",
             "    eval $_vg_out",
             "  end",
@@ -226,7 +241,7 @@ pub fn render_hook_script(shell: ShellKind) -> String {
             "$env.config = ($env.config | upsert hooks.env_change.PWD {|config|",
             "  let existing = ($config | get -o hooks.env_change.PWD | default [])",
             "  $existing | append {|before, after|",
-            "    let raw = (^vaelsguard shell export nushell | str trim)",
+            &format!("    let raw = (^vaelsguard{fips_flag} shell export nushell | str trim)"),
             "    if ($raw | is-empty) { return }",
             "    let diff = ($raw | from json)",
             "    for k in ($diff.unset | default []) {",
@@ -241,17 +256,17 @@ pub fn render_hook_script(shell: ShellKind) -> String {
             "",
         ]
         .join("\n"),
-        ShellKind::Pwsh | ShellKind::Powershell => render_pwsh_hook(shell.cli_name()),
+        ShellKind::Pwsh | ShellKind::Powershell => render_pwsh_hook(shell.cli_name(), fips_flag),
     }
 }
 
-fn render_pwsh_hook(shell_arg: &str) -> String {
+fn render_pwsh_hook(shell_arg: &str, fips_flag: &str) -> String {
     [
         "function global:_VaelsguardUpdateEnv {",
         "  $prevExit = $LASTEXITCODE",
         "  $prevOk = $?",
         "  try {",
-        &format!("    $raw = (& vaelsguard shell export {shell_arg} | Out-String)"),
+        &format!("    $raw = (& vaelsguard{fips_flag} shell export {shell_arg} | Out-String)"),
         "    if ([string]::IsNullOrWhiteSpace($raw)) { return }",
         "    $diff = $raw | ConvertFrom-Json",
         "    if ($null -ne $diff.unset) {",
@@ -578,6 +593,11 @@ fn emit_shell_diff(
         .collect();
 
     let exported_csv: String = set_map.keys().cloned().collect::<Vec<_>>().join(",");
+    if exported_csv.len() > MAX_EXPORTED_VARS_BYTES {
+        return Err(CliError::InvalidArgs(
+            "exported variable list exceeds 16 KiB __VAELSGUARD_EXPORTED limit".to_owned(),
+        ));
+    }
     let had_prev_exported = !prev_exported.is_empty();
     let has_new_exported = !set_map.is_empty();
 
@@ -1379,6 +1399,38 @@ mod tests {
         assert!(nu_hook.contains("from json"));
         assert!(nu_hook.contains("load-env"));
         assert!(nu_hook.contains("hide-env"));
+
+        // M6: --fips propagates into all 7 shell hook scripts.
+        for shell in [
+            ShellKind::Bash,
+            ShellKind::Sh,
+            ShellKind::Zsh,
+            ShellKind::Fish,
+            ShellKind::Nushell,
+            ShellKind::Pwsh,
+            ShellKind::Powershell,
+        ] {
+            let fips_hook = render_hook_script_with_fips(shell, true);
+            assert!(
+                fips_hook.contains(&format!(
+                    "vaelsguard --fips shell export {}",
+                    shell.cli_name()
+                )),
+                "missing --fips in hook for {shell:?}: {fips_hook}"
+            );
+        }
+    }
+
+    #[test]
+    fn emit_shell_diff_rejects_oversized_exported_csv_before_output() {
+        let mut set_map = BTreeMap::new();
+        for i in 0..160 {
+            let name = format!("VERY_LONG_EXPORTED_KEY_{i:03}_{}", "A".repeat(90));
+            set_map.insert(name, SecretBytes::from_slice(b"val"));
+        }
+        let err = emit_shell_diff(ShellKind::Bash, &[], &set_map)
+            .expect_err("oversized exported CSV must fail before emitting");
+        assert!(matches!(err, CliError::InvalidArgs(_)));
     }
 
     #[test]

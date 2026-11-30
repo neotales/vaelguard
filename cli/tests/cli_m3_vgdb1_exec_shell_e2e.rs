@@ -1521,4 +1521,125 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
         !ls_vgdb1_rej.status.success(),
         "local litestream-config must reject default VGDB1 container"
     );
+
+    // 8. M6 hardening checks:
+    // (a) `vg --fips shell hook bash` propagates `--fips`.
+    let fips_hook_out = run_vg(&env, &["--fips", "shell", "hook", "bash"], &[], None);
+    assert_ok(&fips_hook_out, "vg --fips shell hook bash");
+    assert!(
+        String::from_utf8_lossy(&fips_hook_out.stdout)
+            .contains("vaelsguard --fips shell export bash")
+    );
+
+    // (b) `shell trust` rejects non-absolute `VAELSGUARD_CONFIG_DIR`.
+    let rel_cfg_out = Command::new(env!("CARGO_BIN_EXE_vaelsguard"))
+        .args(["shell", "trust", dir.path().to_str().unwrap()])
+        .env("VAELSGUARD_CONFIG_DIR", "relative-config-dir")
+        .output()
+        .expect("run shell trust with relative VAELSGUARD_CONFIG_DIR");
+    assert!(
+        !rel_cfg_out.status.success(),
+        "relative VAELSGUARD_CONFIG_DIR must be rejected"
+    );
+
+    // (c) `vaelsguard --fips server unlock --passphrase-env` rejects Argon2id remote unlock.
+    let fips_srv_unlock = run_vg(
+        &env,
+        &[
+            "--fips",
+            "--server",
+            "https://127.0.0.1:9",
+            "server",
+            "unlock",
+            "--passphrase-env",
+            "PW",
+        ],
+        &[("VAELSGUARD_API_KEY", "vgk_test_key"), ("PW", pw)],
+        None,
+    );
+    assert!(
+        !fips_srv_unlock.status.success(),
+        "--fips server unlock --passphrase-env must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&fips_srv_unlock.stderr).contains("FIPS"),
+        "expected FIPS refusal message, got: {}",
+        String::from_utf8_lossy(&fips_srv_unlock.stderr)
+    );
+
+    // (d) `vg x` scrubs variables listed in inherited `__VAELSGUARD_EXPORTED` and `PSModulePath`.
+    let probe_src = dir.path().join("probe_m6.rs");
+    let probe_bin = dir.path().join("probe_m6");
+    std::fs::write(
+        &probe_src,
+        r#"
+fn main() {
+    for k in std::env::args().skip(1) {
+        println!("{k}={:?}", std::env::var(&k).ok());
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rustc = option_env!("RUSTC").unwrap_or("rustc");
+    let rc = Command::new(rustc)
+        .arg("--edition=2024")
+        .arg(&probe_src)
+        .arg("-o")
+        .arg(&probe_bin)
+        .status()
+        .unwrap();
+    assert!(rc.success());
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "secret",
+                "set",
+                "--local-db",
+                std_str,
+                "--vault",
+                "default",
+                "app/k",
+                "--value-env",
+                "VAL",
+                "--password-env",
+                "PW",
+            ],
+            &[("VAL", "v1"), ("PW", pw)],
+            None,
+        ),
+        "set secret for exec scrub test",
+    );
+    let exec_scrub_out = run_vg(
+        &env,
+        &[
+            "x",
+            "--local-db",
+            std_str,
+            "--password-env",
+            "PW",
+            "-eINJECTED=vg://default/secrets/app/k",
+            "--",
+            probe_bin.to_str().unwrap(),
+            "INJECTED",
+            "LEAKED_SHELL_VAR",
+            "PSModulePath",
+        ],
+        &[
+            ("PW", pw),
+            ("__VAELSGUARD_EXPORTED", "LEAKED_SHELL_VAR"),
+            ("LEAKED_SHELL_VAR", "must-be-scrubbed"),
+            ("PSModulePath", "/tmp/bad-ps-module"),
+        ],
+        None,
+    );
+    assert_ok(
+        &exec_scrub_out,
+        "vg x scrubs __VAELSGUARD_EXPORTED and PSModulePath",
+    );
+    let scrub_stdout = String::from_utf8_lossy(&exec_scrub_out.stdout);
+    assert!(scrub_stdout.contains("INJECTED=Some(\"v1\")"));
+    assert!(scrub_stdout.contains("LEAKED_SHELL_VAR=None"));
+    assert!(scrub_stdout.contains("PSModulePath=None"));
 }

@@ -2170,6 +2170,16 @@ fn preprocess_exec_argv(cmd: &Command, mut argv: Vec<OsString>) -> Vec<OsString>
             return argv;
         }
         if tok.starts_with('-') && tok != "-" {
+            if is_attached_short(tok, &specs.val_shorts) {
+                let short_end = 1 + tok[1..].chars().next().map_or(0, char::len_utf8);
+                let short_opt = OsString::from(&tok[..short_end]);
+                let rest = &tok[short_end..];
+                let val = OsString::from(rest.strip_prefix('=').unwrap_or(rest));
+                argv[j] = short_opt;
+                argv.insert(j + 1, val);
+                j += 2;
+                continue;
+            }
             if let Some((flag_part, _)) = tok.split_once('=') {
                 if matches_long(flag_part, &specs.val_longs)
                     || matches_long(flag_part, &specs.bool_longs)
@@ -2178,10 +2188,6 @@ fn preprocess_exec_argv(cmd: &Command, mut argv: Vec<OsString>) -> Vec<OsString>
                     continue;
                 }
                 return argv;
-            }
-            if is_attached_short(tok, &specs.val_shorts) {
-                j += 1;
-                continue;
             }
             if matches_flag(tok, &specs.val_longs, &specs.val_shorts) {
                 j += 2;
@@ -2254,13 +2260,19 @@ mod tests {
         let ("exec", sub) = m.subcommand().expect("exec") else {
             panic!("expected exec");
         };
-        assert!(sub.get_flag("explicit-terminator"));
         let cmd: Vec<&str> = sub
             .get_many::<String>("cmd")
             .expect("cmd")
             .map(String::as_str)
             .collect();
+        assert!(sub.get_flag("explicit-terminator"));
         assert_eq!(cmd, vec!["app.env", "--arg"]);
+        let env_vals: Vec<&str> = sub
+            .get_many::<String>("env")
+            .expect("env")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(env_vals, vec!["API=vg://default/secrets/app#key"]);
     }
 
     #[test]
@@ -2304,5 +2316,35 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(cmd, vec!["../.env", "FOO=bar", "--", "mycmd", "--flag"]);
+    }
+
+    #[test]
+    fn parse_cli_from_preserves_explicit_terminator_after_attached_short_eq_flag() {
+        let m = try_parse_cli_from([
+            "vg",
+            "x",
+            "-eFOO=vg://default/secrets/app#key",
+            "-EBAR=baz",
+            "--",
+            "app.env",
+            "--arg",
+        ])
+        .expect("parse");
+        let ("exec", sub) = m.subcommand().expect("exec") else {
+            panic!("expected exec");
+        };
+        let cmd: Vec<&str> = sub
+            .get_many::<String>("cmd")
+            .expect("cmd")
+            .map(String::as_str)
+            .collect();
+        assert!(sub.get_flag("explicit-terminator"));
+        assert_eq!(cmd, vec!["app.env", "--arg"]);
+        let env_vals: Vec<&str> = sub
+            .get_many::<String>("env")
+            .expect("env")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(env_vals, vec!["FOO=vg://default/secrets/app#key"]);
     }
 }
