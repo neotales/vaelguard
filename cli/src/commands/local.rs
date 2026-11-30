@@ -7,7 +7,9 @@ use serde::Serialize;
 use vaelsguard::error::CliError;
 use vaelsguard::fs_safe::ensure_existing_local_db_file;
 use vaelsguard_client::{
-    ClientError, LocalVaultClient, generate_litestream_config, list_unlock_slot_hints,
+    ClientError, DetectedContainer, InitVgdbOptions, LocalVaultClient, VgdbContainerMode,
+    generate_litestream_config, list_unlock_slot_hints_with_options, read_vgdb1_header_unverified,
+    sniff_container_format,
 };
 use vaelsguard_core::{Id, format_rfc3339_micros};
 use vaelsguard_seal::{FactorManifest, LocalPasswordParams, OpenLimits};
@@ -74,15 +76,32 @@ async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result
     let label = args
         .get_one::<String>("label")
         .map_or("primary", String::as_str);
+    let fips = root.get_flag("fips");
     let litestream = root.get_flag("litestream");
+    if fips && litestream {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "litestream is disallowed in FIPS mode",
+        )));
+    }
     let owned = collect_unlock_factors(root, true, true, &UnlockPasswordOverride::UseGlobalFlags)?;
     let inputs: Vec<_> = owned.iter().map(|f| f.as_input()).collect();
-    let client = LocalVaultClient::init(
+    let container = if fips {
+        VgdbContainerMode::Vgdb1Fips
+    } else if litestream {
+        VgdbContainerMode::PlainSqlite
+    } else {
+        VgdbContainerMode::Vgdb1Default
+    };
+    let client = LocalVaultClient::init_with_options(
         &db_path,
         label,
         &inputs,
         LocalPasswordParams::default(),
-        litestream,
+        InitVgdbOptions {
+            container,
+            litestream_managed: litestream,
+            ..InitVgdbOptions::default()
+        },
     )
     .await?;
     let out = LocalInitOut {
@@ -117,7 +136,7 @@ async fn handle_add_slot(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     let slot = client
         .add_unlock_slot(label, &new_inputs, LocalPasswordParams::default())
         .await?;
-    let out = slot_to_out(&slot)?;
+    let out = slot_to_out(&slot, client.is_fips_mode())?;
     emit(json, &out, |v| {
         println!(
             "Added unlock slot {} (label={}, factors={})",
@@ -136,6 +155,7 @@ async fn handle_list_slots(
     let db_path = resolve_local_db_path(root, args)?;
     ensure_existing_local_db_file(&db_path)?;
     let litestream = root.get_flag("litestream");
+    let require_fips = root.get_flag("fips");
     let out: Vec<UnlockSlotOut> = if has_any_unlock_factor_flags(root) {
         let client = open_local(
             root,
@@ -145,12 +165,13 @@ async fn handle_list_slots(
         )
         .await?;
         let slots = client.list_unlock_slots().await?;
+        let is_fips = client.is_fips_mode();
         slots
             .iter()
-            .map(slot_to_out)
+            .map(|s| slot_to_out(s, is_fips))
             .collect::<Result<Vec<_>, _>>()?
     } else {
-        let hints = list_unlock_slot_hints(&db_path, litestream).await?;
+        let hints = list_unlock_slot_hints_with_options(&db_path, litestream, require_fips).await?;
         hints
             .into_iter()
             .map(|h| UnlockSlotOut {
@@ -267,7 +288,24 @@ async fn handle_backup(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
 }
 
 fn handle_litestream(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
+    if root.get_flag("fips") {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "litestream replication is disallowed in FIPS mode",
+        )));
+    }
     let db_path = resolve_local_db_path(root, args)?;
+    if db_path.exists() && sniff_container_format(&db_path)? == DetectedContainer::Vgdb1 {
+        let hdr = read_vgdb1_header_unverified(&db_path)?;
+        if hdr.fips_mode() {
+            return Err(CliError::Client(ClientError::FipsDisallowed(
+                "litestream replication is disallowed on FIPS VGDB1 containers",
+            )));
+        }
+        return Err(CliError::InvalidArgs(
+            "litestream is incompatible with VGDB1 encrypted containers; use --plain-sqlite"
+                .to_owned(),
+        ));
+    }
     let replica = args
         .get_one::<String>("replica")
         .ok_or_else(|| CliError::InvalidArgs("--replica is required".to_owned()))?;
@@ -280,17 +318,24 @@ fn handle_litestream(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result
     }
 }
 
-fn slot_to_out(slot: &vaelsguard_core::VaultLocalUnlockSlot) -> Result<UnlockSlotOut, CliError> {
-    let factors = FactorManifest::decode(&slot.factor_manifest, &OpenLimits::default())
-        .map_or_else(
-            |_| vec!["unknown".to_owned()],
-            |m| {
-                m.descriptors
-                    .iter()
-                    .map(|d| d.kind().as_str().to_owned())
-                    .collect()
-            },
-        );
+fn slot_to_out(
+    slot: &vaelsguard_core::VaultLocalUnlockSlot,
+    fips_mode: bool,
+) -> Result<UnlockSlotOut, CliError> {
+    let limits = if fips_mode {
+        OpenLimits::fips()
+    } else {
+        OpenLimits::default()
+    };
+    let factors = FactorManifest::decode(&slot.factor_manifest, &limits).map_or_else(
+        |_| vec!["unknown".to_owned()],
+        |m| {
+            m.descriptors
+                .iter()
+                .map(|d| d.kind().as_str().to_owned())
+                .collect()
+        },
+    );
     Ok(UnlockSlotOut {
         id: slot.id,
         slot_label: slot.slot_label.clone(),

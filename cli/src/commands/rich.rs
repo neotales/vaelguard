@@ -1166,6 +1166,11 @@ async fn handle_passkey_add(
             )));
         }
     };
+    if local.is_fips_mode() && alg == PasskeyAlg::Ed25519 {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "Ed25519 passkeys are disallowed in FIPS mode",
+        )));
+    }
     let folder_id = if let Some(g) = args.get_one::<String>("group") {
         Some(resolve_local_group(local, vault.id, g).await?.id)
     } else {

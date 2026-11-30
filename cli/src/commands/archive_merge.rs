@@ -8,9 +8,9 @@ use serde::Serialize;
 use vaelsguard::error::CliError;
 use vaelsguard::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
 use vaelsguard_client::{
-    AgeExportTarget, AgeImportIdentity, LocalVaultClient, MAX_ARCHIVE_BYTES, MergeReport,
-    MergeStrategy, decode_vga1_archive, decrypt_age_bytes, export_vault_age, merge_vga1_archive,
-    merge_vgdb, validate_config_path,
+    AgeExportTarget, AgeImportIdentity, ClientError, LocalVaultClient, MAX_ARCHIVE_BYTES,
+    MergeReport, MergeStrategy, decode_vga1_archive, decrypt_age_bytes, export_vault_age,
+    merge_vga1_archive, merge_vgdb_with_options, validate_config_path,
 };
 use vaelsguard_core::SecretText;
 use vaelsguard_seal::MAX_LOCAL_FACTORS;
@@ -84,6 +84,11 @@ pub async fn handle_export(
     json: bool,
 ) -> Result<(), CliError> {
     ensure_local_only(root, "export")?;
+    if root.get_flag("fips") {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "age archive export is disallowed in FIPS mode",
+        )));
+    }
     let out_path = args
         .get_one::<PathBuf>("out")
         .ok_or_else(|| CliError::InvalidArgs("output .age path is required".to_owned()))?;
@@ -163,6 +168,11 @@ pub async fn handle_import(
     json: bool,
 ) -> Result<(), CliError> {
     ensure_local_only(root, "import")?;
+    if root.get_flag("fips") {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "age archive import is disallowed in FIPS mode",
+        )));
+    }
     let in_path = args
         .get_one::<PathBuf>("in")
         .ok_or_else(|| CliError::InvalidArgs("input .age path is required".to_owned()))?;
@@ -268,9 +278,18 @@ pub async fn handle_merge(
     let other_factors = collect_other_vgdb_factors(args)?;
     let other_inputs: Vec<_> = other_factors.iter().map(OwnedFactor::as_input).collect();
     let litestream = root.get_flag("litestream");
-    let src = LocalVaultClient::unlock(other_path, None, &other_inputs, litestream).await?;
+    let require_fips = root.get_flag("fips") || dst.is_fips_mode();
+    let src = LocalVaultClient::unlock_with_options(
+        other_path,
+        None,
+        &other_inputs,
+        litestream,
+        require_fips,
+    )
+    .await?;
 
-    let report = merge_vgdb(&dst, &src, vault.slug.as_str(), strategy).await?;
+    let report =
+        merge_vgdb_with_options(&dst, &src, vault.slug.as_str(), strategy, require_fips).await?;
     emit_merge_report(json, report)
 }
 

@@ -21,7 +21,7 @@ use vaelsguard_core::api::{
     WireSecretText,
 };
 use vaelsguard_core::{
-    CertEncoding, Id, ItemLinkKind, SecretText, StoreError, VaultItemKind, VaultPath,
+    CertEncoding, Id, ItemLinkKind, KeyUsage, SecretText, StoreError, VaultItemKind, VaultPath,
     VaultStore as _, VgUri, format_rfc3339_micros,
 };
 use zeroize::Zeroizing;
@@ -507,7 +507,36 @@ async fn handle_key_import(
     let comment = args.get_one::<String>("comment").map(String::as_str);
     let title = args.get_one::<String>("title").cloned();
 
+    let fips_active =
+        root.get_flag("fips") || matches!(target, TargetClient::Local(l) if l.is_fips_mode());
+    if fips_active {
+        if usage == KeyUsage::Age {
+            return Err(CliError::Client(ClientError::FipsDisallowed(
+                "age keys are disallowed in FIPS mode",
+            )));
+        }
+        let alg_lower = algorithm.to_ascii_lowercase();
+        if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
+            return Err(CliError::Client(ClientError::FipsDisallowed(
+                "Ed25519/X25519/age keys are disallowed in FIPS mode",
+            )));
+        }
+    }
+
     let key_payload = load_key_payload(file, public_file, usage, visibility, algorithm, comment)?;
+    if fips_active
+        && matches!(
+            key_payload.body,
+            vaelsguard_core::api::KeyFormatDto::SshParsed {
+                alg: vaelsguard_core::api::SshKeyAlgDto::Ed25519,
+                ..
+            }
+        )
+    {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "Ed25519 SSH keys are disallowed in FIPS mode",
+        )));
+    }
     let summary = upsert_item(
         target,
         root,

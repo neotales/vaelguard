@@ -678,13 +678,31 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         "revoked slot must not unlock"
     );
 
-    // 11. local litestream-config
+    // 11. local litestream-config (requires plain SQLite --litestream DB; VGDB1 is refused)
+    let ls_db_path = dir.path().join("litestream-vault.sqlite");
+    let ls_db_str = ls_db_path.to_str().unwrap();
+    assert_ok(
+        &run_cli(
+            &[
+                "--local-db",
+                ls_db_str,
+                "--litestream",
+                "--password-env",
+                "VAELSGUARD_TEST_PASS",
+                "local",
+                "init",
+            ],
+            &auth_envs,
+            None,
+        ),
+        "local init --litestream for litestream-config",
+    );
     let out = run_cli(
         &[
             "local",
             "litestream-config",
             "--db",
-            db_str,
+            ls_db_str,
             "--replica",
             "s3://my-vault-bucket/replica",
         ],
