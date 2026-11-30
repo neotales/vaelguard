@@ -386,3 +386,147 @@ async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
 
     pool.close_and_zeroize();
 }
+
+#[tokio::test]
+async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init() {
+    use neotales_dbapi::{ErrorKind, Pool as _};
+
+    let pool = RamSqlitePool::open_ram_new().await.expect("open_ram_new");
+    let _store = open_with_pool(
+        VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            litestream_managed: false,
+            ..OpenOptions::default()
+        },
+        false,
+    )
+    .await
+    .expect("open_with_pool");
+
+    let forbidden_sqls = [
+        "ATTACH DATABASE ':memory:' AS aux",
+        "/* comment */ ATTACH 'evil.db' AS evil",
+        "DETACH DATABASE main",
+        "PRAGMA temp_store = FILE",
+        "PRAGMA journal_mode = WAL",
+        "PRAGMA mmap_size = 1048576",
+        "PRAGMA secure_delete = OFF",
+        "PRAGMA page_size = 8192",
+        "PRAGMA max_page_count = 100000",
+        "PRAGMA foreign_keys = OFF",
+        "PRAGMA recursive_triggers = OFF",
+        "PRAGMA main.temp_store = 0",
+        "PRAGMA \"journal_mode\"(DELETE)",
+        "PRAGMA foreign_keys = ON",
+    ];
+
+    for sql in forbidden_sqls {
+        {
+            let mut session = pool.acquire_async().await.expect("acquire");
+            let err = session
+                .execute_async(sql, QueryOptions::new())
+                .await
+                .expect_err("forbidden SQL must fail on RamSqlitePool");
+            assert!(
+                matches!(
+                    err.kind(),
+                    ErrorKind::Unsupported | ErrorKind::InvalidArgument
+                ),
+                "unexpected error kind {:?} for SQL: {sql}",
+                err.kind()
+            );
+        }
+
+        {
+            let mut session2 = pool.acquire_async().await.expect("acquire2");
+            let script_err = session2
+                .execute_trusted_script_async(&format!("SELECT 1; {sql};"), QueryOptions::new())
+                .await
+                .expect_err("forbidden SQL in script must fail on RamSqlitePool");
+            assert!(matches!(
+                script_err.kind(),
+                ErrorKind::Unsupported | ErrorKind::InvalidArgument
+            ));
+        }
+    }
+
+    // Read-only PRAGMA queries and string literals mentioning ATTACH/PRAGMA remain allowed.
+    let mut session = pool.acquire_async().await.expect("acquire3");
+    assert_eq!(
+        session
+            .fetch_scalar_async("PRAGMA temp_store", QueryOptions::new())
+            .await
+            .expect("read temp_store"),
+        Value::I64(2)
+    );
+    assert_eq!(
+        session
+            .fetch_scalar_async("SELECT 'ATTACH PRAGMA temp_store = 0'", QueryOptions::new())
+            .await
+            .expect("string literal"),
+        Value::Text("ATTACH PRAGMA temp_store = 0".to_owned())
+    );
+    drop(session);
+
+    pool.close_and_zeroize();
+}
+
+#[tokio::test]
+async fn batch_persist_guard_finish_cancelled_while_awaiting_tx_gate_taints_dirty_pool() {
+    let pool = RamSqlitePool::open_ram_new().await.expect("open_ram_new");
+    let store = open_with_pool(
+        VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            litestream_managed: false,
+            ..OpenOptions::default()
+        },
+        false,
+    )
+    .await
+    .expect("open_with_pool");
+    pool.roundtrip_for_nocopy().await.expect("roundtrip");
+
+    let persister = Arc::new(CountingPersister::default());
+    pool.set_persister(Some(persister.clone()));
+
+    let ctx = shared::TestCtx::new(1_780_000_100);
+    let slot = shared::seal_vault_dek_slot(
+        &ctx,
+        Id::now_v7(),
+        PrincipalKind::ServerKek,
+        ctx.owner_id,
+        CipherId::XChaCha20Poly1305,
+    );
+    let vault = shared::make_vault(&ctx, "cancel-tx-gate", EncryptionMode::ServerSealed);
+    let guard = pool.begin_batch().expect("begin_batch");
+    store
+        .create_vault(&vault, &[slot], None)
+        .await
+        .expect("create_vault in batch");
+    assert!(pool.is_dirty());
+
+    // Hold `tx_gate` via an active SQLite session, start `guard.finish()`, and cancel it before `tx_gate` is released.
+    let gate_holder = pool
+        .acquire_sqlite_async()
+        .await
+        .expect("hold tx_gate via acquire_sqlite_async");
+    {
+        let mut finish_fut = std::pin::pin!(guard.finish());
+        let timed_out =
+            tokio::time::timeout(std::time::Duration::from_millis(25), &mut finish_fut).await;
+        assert!(
+            timed_out.is_err(),
+            "finish() must block waiting for tx_gate"
+        );
+    }
+    drop(gate_holder);
+
+    assert!(
+        pool.is_tainted(),
+        "cancelling finish() while awaiting tx_gate must taint dirty pool"
+    );
+    assert_eq!(persister.calls.load(Ordering::Acquire), 0);
+    pool.close_and_zeroize();
+}

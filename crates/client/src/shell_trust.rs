@@ -482,10 +482,23 @@ pub fn validate_shell_trust_store(store: &ShellTrustStore) -> Result<(), ClientE
 /// # Errors
 /// Returns [`ClientError`] if the config directory cannot be resolved or fails safety checks.
 pub fn default_shell_trust_path() -> Result<PathBuf, ClientError> {
+    if let Some(override_dir) = std::env::var_os("VAELSGUARD_CONFIG_DIR")
+        && !override_dir.is_empty()
+        && !Path::new(&override_dir).is_absolute()
+    {
+        return Err(ClientError::InvalidInput(
+            "VAELSGUARD_CONFIG_DIR must be an absolute path",
+        ));
+    }
     let cfg_path = default_config_path()?;
     let dir = cfg_path
         .parent()
         .ok_or(ClientError::Unavailable("cannot resolve config directory"))?;
+    if !dir.is_absolute() {
+        return Err(ClientError::InvalidInput(
+            "shell trust config directory must be an absolute path",
+        ));
+    }
     let path = dir.join(SHELL_TRUST_FILENAME);
     validate_config_path(&path)?;
     Ok(path)
@@ -494,14 +507,47 @@ pub fn default_shell_trust_path() -> Result<PathBuf, ClientError> {
 /// Load `shell_trust.json` from `path` (returning empty [`ShellTrustStore`] if missing).
 ///
 /// # Errors
-/// Returns [`ClientError`] on symlink, ownership mismatch, size > `64 KiB`, or malformed JSON.
+/// Returns [`ClientError`] on symlink, ownership/permission mismatch (`mode & 0o022 != 0`), size
+/// `> 64 KiB`, or malformed JSON.
 pub fn load_shell_trust_store(path: &Path) -> Result<ShellTrustStore, ClientError> {
     validate_config_path(path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(parent) {
+            Ok(pmeta) => {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if pmeta.file_type().is_symlink()
+                    || !pmeta.file_type().is_dir()
+                    || pmeta.uid() != crate::config::current_uid()?
+                    || (pmeta.permissions().mode() & 0o022) != 0
+                {
+                    return Err(ClientError::InvalidInput(
+                        "shell_trust.json parent directory has unsafe type, owner, or permissions",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(ClientError::Io(
+                    "failed inspecting shell_trust.json directory",
+                ));
+            }
+        }
+    }
     match crate::config::open_regular_nofollow_readonly(path) {
         Ok(mut file) => {
             let meta = file
                 .metadata()
                 .map_err(|_| ClientError::Io("failed stating shell_trust.json"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if (meta.permissions().mode() & 0o022) != 0 {
+                    return Err(ClientError::InvalidInput(
+                        "shell_trust.json must not be group- or world-writable",
+                    ));
+                }
+            }
             if meta.len() > MAX_SHELL_TRUST_BYTES as u64 {
                 return Err(ClientError::InvalidInput("shell_trust.json exceeds 64 KiB"));
             }

@@ -3,6 +3,7 @@
 use clap::ArgMatches;
 use serde::Serialize;
 use vaelsguard::error::CliError;
+use vaelsguard_client::ClientError;
 use vaelsguard_core::Id;
 use vaelsguard_core::api::{CreateApiKeyRequestDto, CreateApiKeyResponseDto, MeResponseDto};
 
@@ -81,9 +82,19 @@ pub async fn handle_server(
                 let kek_hex = read_env_hex_32_text(var)?;
                 client.unlock_with_kek_hex(kek_hex, kek_id).await?
             } else if let Some(var) = pass_env {
+                if root.get_flag("fips") {
+                    return Err(CliError::Client(ClientError::FipsDisallowed(
+                        "Argon2id passphrase remote server unlock is disallowed in FIPS mode; use --kek-hex-env",
+                    )));
+                }
                 let passphrase = read_env_secret_text(var)?;
                 client.unlock_with_passphrase(passphrase, kek_id).await?
             } else {
+                if root.get_flag("fips") {
+                    return Err(CliError::Client(ClientError::FipsDisallowed(
+                        "Argon2id passphrase remote server unlock is disallowed in FIPS mode; use --kek-hex-env",
+                    )));
+                }
                 let passphrase = prompt_secret_text("Server unlock passphrase: ")?;
                 client.unlock_with_passphrase(passphrase, kek_id).await?
             };

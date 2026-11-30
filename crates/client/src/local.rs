@@ -1121,6 +1121,7 @@ impl LocalVaultClient {
                 &mk_for_write,
                 &snapshot.sqlite_bytes,
                 true,
+                true,
             )?;
             remove_sqlite_wal_shm_sidecars(&owned_dest);
             Ok::<(), ClientError>(())
@@ -2983,6 +2984,7 @@ impl LocalVaultClient {
                     &params,
                     &mk_copy,
                     &snapshot.sqlite_bytes,
+                    false,
                     false,
                 )
             })
@@ -5442,14 +5444,15 @@ pub fn generate_litestream_config(
     db_path: &Path,
     replica_url: &str,
 ) -> Result<String, ClientError> {
-    if db_path.exists()
-        && let Ok(DetectedContainer::Vgdb1) = sniff_container_format(db_path)
-        && let Ok(hdr) = read_vgdb1_header_unverified(db_path)
-        && hdr.fips_mode()
+    if (db_path.exists() || std::fs::symlink_metadata(db_path).is_ok())
+        && sniff_container_format(db_path)? == DetectedContainer::Vgdb1
     {
-        return Err(ClientError::FipsDisallowed(
-            "litestream replication is disallowed on FIPS VGDB1 containers",
-        ));
+        let hdr = read_vgdb1_header_unverified(db_path)?;
+        if hdr.fips_mode() {
+            return Err(ClientError::FipsDisallowed(
+                "litestream replication is disallowed on FIPS VGDB1 containers",
+            ));
+        }
     }
     let db_str = db_path
         .to_str()

@@ -622,6 +622,8 @@ pub enum DaemonRequest {
         cwd: Option<PathBuf>,
         /// Bounded timeout in seconds (`1..=300`).
         timeout_secs: u64,
+        /// Require the unlocked target database to be running in strict `FIPS_MODE`.
+        require_fips: bool,
     },
     /// `0x0041 AgentReadMeta` (`agent.sock` & `daemon.sock`).
     AgentReadMeta {
@@ -818,6 +820,7 @@ impl fmt::Debug for DaemonRequest {
                 bindings,
                 program,
                 timeout_secs,
+                require_fips,
                 ..
             } => f
                 .debug_struct("DaemonRequest::AgentExec")
@@ -827,6 +830,7 @@ impl fmt::Debug for DaemonRequest {
                 .field("bindings_len", &bindings.len())
                 .field("program", program)
                 .field("timeout_secs", timeout_secs)
+                .field("require_fips", require_fips)
                 .finish(),
             Self::AgentReadMeta {
                 db_path,
@@ -1486,6 +1490,7 @@ impl DaemonRequest {
                 extra_env,
                 cwd,
                 timeout_secs,
+                require_fips,
             } => {
                 let meta: Vec<(&str, &str)> = bindings
                     .iter()
@@ -1500,6 +1505,7 @@ impl DaemonRequest {
                     extra_env,
                     cwd,
                     timeout_secs,
+                    require_fips,
                 ))
                 .map_err(|_| DaemonError::Protocol("encode failed"))?;
                 let tok_len = check_u16(token.as_bytes().len())?;
@@ -1856,11 +1862,36 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             })
         }
         Opcode::AgentExec => {
+            #[allow(clippy::type_complexity)]
+            #[derive(Deserialize)]
+            #[serde(untagged)]
+            enum AgentExecMetaWire {
+                WithFips(
+                    PathBuf,
+                    String,
+                    Vec<(String, String)>,
+                    String,
+                    Vec<String>,
+                    Vec<(String, String)>,
+                    Option<PathBuf>,
+                    u64,
+                    bool,
+                ),
+                Legacy(
+                    PathBuf,
+                    String,
+                    Vec<(String, String)>,
+                    String,
+                    Vec<String>,
+                    Vec<(String, String)>,
+                    Option<PathBuf>,
+                    u64,
+                ),
+            }
             let mut r = BinReader::new(body);
             let token = r.read_u16_secret_text(1, 256)?;
             let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
             r.finish()?;
-            #[allow(clippy::type_complexity)]
             let (
                 db_path,
                 vault_slug,
@@ -1870,17 +1901,52 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 extra_env,
                 cwd,
                 timeout_secs,
-            ): (
-                PathBuf,
-                String,
-                Vec<(String, String)>,
-                String,
-                Vec<String>,
-                Vec<(String, String)>,
-                Option<PathBuf>,
-                u64,
-            ) = serde_json::from_slice(meta_bytes)
-                .map_err(|_| DaemonError::Protocol("invalid AgentExec JSON"))?;
+                require_fips,
+            ) = match serde_json::from_slice::<AgentExecMetaWire>(meta_bytes)
+                .map_err(|_| DaemonError::Protocol("invalid AgentExec JSON"))?
+            {
+                AgentExecMetaWire::WithFips(
+                    db_path,
+                    vault_slug,
+                    raw_bindings,
+                    program,
+                    args,
+                    extra_env,
+                    cwd,
+                    timeout_secs,
+                    require_fips,
+                ) => (
+                    db_path,
+                    vault_slug,
+                    raw_bindings,
+                    program,
+                    args,
+                    extra_env,
+                    cwd,
+                    timeout_secs,
+                    require_fips,
+                ),
+                AgentExecMetaWire::Legacy(
+                    db_path,
+                    vault_slug,
+                    raw_bindings,
+                    program,
+                    args,
+                    extra_env,
+                    cwd,
+                    timeout_secs,
+                ) => (
+                    db_path,
+                    vault_slug,
+                    raw_bindings,
+                    program,
+                    args,
+                    extra_env,
+                    cwd,
+                    timeout_secs,
+                    false,
+                ),
+            };
             if raw_bindings.len() > 32 || args.len() > 128 || extra_env.len() > 64 {
                 return Err(DaemonError::Protocol("AgentExec collection limit exceeded"));
             }
@@ -1898,6 +1964,7 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 extra_env,
                 cwd,
                 timeout_secs,
+                require_fips,
             })
         }
         Opcode::AgentReadMeta => {

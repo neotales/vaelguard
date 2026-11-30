@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 use vaelsguard_core::{
     Id, KeyBytes, LocalFactorKind, validate_local_factor_hint_json, validate_uuid_v7,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SealError;
 use crate::header::{AEAD_TAG_LEN, KeyKind, OpenLimits, parse_header};
@@ -792,6 +792,8 @@ pub fn open_vgdb1_container(
     let header_hash: [u8; 32] = Sha256::digest(&container_bytes[..header_len]).into();
     let pt_cap = usize::try_from(header.plaintext_len).map_err(|_| SealError::Oversized)?;
     let mut plaintext = Zeroizing::new(Vec::with_capacity(pt_cap));
+    let chunk_cap = usize::try_from(header.chunk_size).map_err(|_| SealError::Oversized)?;
+    let mut chunk_scratch = Zeroizing::new(Vec::with_capacity(chunk_cap));
     let mut pos = header_len;
     let mut total_pt_len = 0u64;
     let mut aad_buf =
@@ -807,6 +809,7 @@ pub fn open_vgdb1_container(
             &keys,
             &header_hash,
             &mut aad_buf,
+            &mut chunk_scratch,
             &mut plaintext,
         )?;
         total_pt_len = total_pt_len
@@ -835,6 +838,7 @@ fn decrypt_single_chunk_frame(
     keys: &ContainerKeys,
     header_hash: &[u8; 32],
     aad_buf: &mut Vec<u8>,
+    scratch: &mut Zeroizing<Vec<u8>>,
     plaintext: &mut Zeroizing<Vec<u8>>,
 ) -> Result<(usize, u32), SealError> {
     let frame_prefix_end = pos
@@ -900,6 +904,7 @@ fn decrypt_single_chunk_frame(
         aad_buf,
         &container_bytes[nonce_end..ct_end],
         &container_bytes[ct_end..tag_end],
+        scratch,
         plaintext,
     )?;
 
@@ -1039,6 +1044,7 @@ fn encrypt_chunk_in_place(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decrypt_chunk_into(
     suite: Vgdb1CipherSuite,
     keys: &ContainerKeys,
@@ -1046,6 +1052,7 @@ fn decrypt_chunk_into(
     aad: &[u8],
     ct_slice: &[u8],
     tag_slice: &[u8],
+    scratch: &mut Zeroizing<Vec<u8>>,
     plaintext: &mut Zeroizing<Vec<u8>>,
 ) -> Result<(), SealError> {
     let key_arr: &[u8; 32] = &keys.enc_key;
@@ -1054,17 +1061,23 @@ fn decrypt_chunk_into(
             let nonce_arr: &[u8; 24] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let tag_arr: &[u8; AEAD_TAG_LEN] =
                 tag_slice.try_into().map_err(|_| SealError::Corrupt)?;
-            let out_start = plaintext.len();
-            plaintext.extend_from_slice(ct_slice);
+            scratch.zeroize();
+            scratch.extend_from_slice(ct_slice);
             let instance = XChaCha20Poly1305::new(key_arr.into());
-            instance
+            if instance
                 .decrypt_inout_detached(
                     nonce_arr.into(),
                     aad,
-                    (&mut plaintext[out_start..]).into(),
+                    scratch.as_mut_slice().into(),
                     tag_arr.into(),
                 )
-                .map_err(|_| SealError::AuthenticationFailed)?;
+                .is_err()
+            {
+                scratch.zeroize();
+                return Err(SealError::AuthenticationFailed);
+            }
+            plaintext.extend_from_slice(scratch);
+            scratch.zeroize();
         }
         Vgdb1CipherSuite::Aes256CtrHmacSha256 => {
             let iv_arr: &[u8; 16] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
@@ -1084,17 +1097,23 @@ fn decrypt_chunk_into(
             let nonce_arr: &[u8; 12] = nonce.try_into().map_err(|_| SealError::Corrupt)?;
             let tag_arr: &[u8; AEAD_TAG_LEN] =
                 tag_slice.try_into().map_err(|_| SealError::Corrupt)?;
-            let out_start = plaintext.len();
-            plaintext.extend_from_slice(ct_slice);
+            scratch.zeroize();
+            scratch.extend_from_slice(ct_slice);
             let instance = Aes256Gcm::new(key_arr.into());
-            instance
+            if instance
                 .decrypt_inout_detached(
                     nonce_arr.into(),
                     aad,
-                    (&mut plaintext[out_start..]).into(),
+                    scratch.as_mut_slice().into(),
                     tag_arr.into(),
                 )
-                .map_err(|_| SealError::AuthenticationFailed)?;
+                .is_err()
+            {
+                scratch.zeroize();
+                return Err(SealError::AuthenticationFailed);
+            }
+            plaintext.extend_from_slice(scratch);
+            scratch.zeroize();
         }
     }
     Ok(())
@@ -1371,4 +1390,52 @@ fn read_exact_slice<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'
 fn read_u16_be(buf: &[u8], pos: &mut usize) -> Result<u16, SealError> {
     let s = read_exact_slice(buf, pos, 2)?;
     Ok(u16::from_be_bytes([s[0], s[1]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aead_suites_do_not_touch_plaintext_buffer_when_tag_fails() {
+        let keys = ContainerKeys {
+            header_mac_key: Zeroizing::new([0x11; 32]),
+            enc_key: Zeroizing::new([0x22; 32]),
+            mac_key: Zeroizing::new([0x33; 32]),
+            nonce_prefix: Zeroizing::new([0x44; 16]),
+        };
+        let aad = b"vgdb1-test-aad";
+        for suite in [
+            Vgdb1CipherSuite::XChaCha20Poly1305,
+            Vgdb1CipherSuite::Aes256Gcm,
+        ] {
+            let nonce = derive_chunk_nonce(suite, &keys.nonce_prefix, 0);
+            let nonce_slice = &nonce[..suite.nonce_len()];
+            let mut ct = b"sensitive-chunk-payload".to_vec();
+            let (mut tag, tag_len) =
+                encrypt_chunk_in_place(suite, &keys, nonce_slice, aad, &mut ct).expect("encrypt");
+            tag[0] ^= 0xff; // Tamper tag
+
+            let mut scratch = Zeroizing::new(Vec::with_capacity(64));
+            let mut plaintext = Zeroizing::new(Vec::with_capacity(64));
+            plaintext.extend_from_slice(b"verified-prefix:");
+            let prefix_len = plaintext.len();
+
+            let err = decrypt_chunk_into(
+                suite,
+                &keys,
+                nonce_slice,
+                aad,
+                &ct,
+                &tag[..tag_len],
+                &mut scratch,
+                &mut plaintext,
+            )
+            .expect_err("tampered tag must fail");
+            assert!(matches!(err, SealError::AuthenticationFailed));
+            assert_eq!(plaintext.as_slice(), b"verified-prefix:");
+            assert_eq!(plaintext.len(), prefix_len);
+            assert!(scratch.is_empty());
+        }
+    }
 }
