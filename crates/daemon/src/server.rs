@@ -149,25 +149,15 @@ impl DaemonState {
             entry.client.lock();
         }
         let _ = self.clipboard.clear_now().await;
-        if !self.config.require_fips {
-            self.clipboard
-                .set_digest_mode(ClipboardDigestMode::Blake3)
-                .await;
-        }
+        self.clipboard
+            .set_digest_mode(ClipboardDigestMode::HmacSha256)
+            .await;
     }
 
     async fn sync_clipboard_digest_mode(&self) {
-        let mode = if self.config.require_fips {
-            ClipboardDigestMode::HmacSha256
-        } else {
-            let map = self.unlocked.lock().await;
-            if map.values().any(|e| e.client.is_fips_mode()) {
-                ClipboardDigestMode::HmacSha256
-            } else {
-                ClipboardDigestMode::Blake3
-            }
-        };
-        self.clipboard.set_digest_mode(mode).await;
+        self.clipboard
+            .set_digest_mode(ClipboardDigestMode::HmacSha256)
+            .await;
     }
 }
 
@@ -234,11 +224,7 @@ impl DaemonServer {
         let human_listener = bind_secure_unix_socket(&human_sock)?;
         let agent_listener = bind_secure_unix_socket(&agent_sock)?;
 
-        let clipboard = if config.require_fips {
-            TimedClipboard::new_fips(clipboard_backend)?
-        } else {
-            TimedClipboard::new(clipboard_backend)?
-        };
+        let clipboard = TimedClipboard::new_fips(clipboard_backend)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let state = Arc::new(DaemonState {
@@ -1109,6 +1095,7 @@ async fn dispatch_request(
             extra_env,
             cwd,
             timeout_secs,
+            require_fips,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let prepared = {
@@ -1117,6 +1104,11 @@ async fn dispatch_request(
                     let entry = map
                         .get(&key_path)
                         .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
+                    if require_fips && !entry.client.is_fips_mode() {
+                        return Err(DaemonError::FipsDisallowed(
+                            "target database is not unlocked in strict FIPS mode",
+                        ));
+                    }
                     prepare_agent_exec(
                         &entry.client,
                         &vault_slug,

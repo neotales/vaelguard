@@ -80,13 +80,26 @@ impl DaemonClient {
         runtime_dir: &Path,
         timeout: Duration,
     ) -> Result<Self, DaemonError> {
-        let token = read_daemon_token_file(&daemon_token_path(runtime_dir))?;
-        Self::connect_human_with_token_timeout(
-            &human_socket_path(runtime_dir),
-            Some(token),
-            timeout,
+        let deadline = tokio::time::Instant::now() + timeout;
+        let tok_path = daemon_token_path(runtime_dir);
+        let token = tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || read_daemon_token_file(&tok_path)),
         )
         .await
+        .map_err(|_| DaemonError::Timeout("daemon token read timed out"))?
+        .map_err(|_| DaemonError::Io("daemon token read task failed"))??;
+
+        let sock_path = human_socket_path(runtime_dir);
+        let stream = tokio::time::timeout_at(deadline, connect_and_verify_peer(&sock_path))
+            .await
+            .map_err(|_| DaemonError::Timeout("daemon IPC connect timed out"))??;
+        Ok(Self {
+            stream,
+            role: ClientRole::Human,
+            daemon_token: Some(token),
+            next_req_id: AtomicU64::new(1),
+        })
     }
 
     /// Connect to a `daemon.sock` path with an explicit optional `daemon.token` (useful for tests).
