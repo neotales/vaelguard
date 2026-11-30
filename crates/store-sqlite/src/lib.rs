@@ -20,16 +20,23 @@
 //! assert_eq!(opts.store_kind, StoreKind::LocalSingleUser);
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod open;
 mod params;
+mod ram_pool;
 mod rows;
 mod store_impl;
 mod tx_helpers;
 
 pub use open::{
-    OpenError, OpenOptions, SCHEMA, SUPPORTED_SCHEMA_VERSION, migrate_with_pool, open_with_pool,
-    validate_sqlite_open_path,
+    FipsResealBatch, OpenError, OpenOptions, SCHEMA, SUPPORTED_SCHEMA_VERSION,
+    apply_fips_reseal_batch, list_raw_item_versions_for_reseal, migrate_with_pool, open_with_pool,
+    validate_sqlite_open_path, verify_store_integrity_and_audit,
 };
 #[cfg(feature = "sqlx-compat")]
 pub use open::{migrate, open, open_with_options};
+pub use ram_pool::{
+    BatchPersistGuard, RamSnapshot, RamSqlitePool, VaultSqlitePool, Vgdb1Persister,
+};
 pub use store_impl::SqliteVaultStore;

@@ -14,10 +14,10 @@ use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use vaelsguard_client::{
-    ClipboardBackend, DEFAULT_CLIPBOARD_TTL_SECS, DEFAULT_IDLE_LOCK_SECS, LocalVaultClient,
-    MAX_CLIPBOARD_TTL_SECS, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS, MIN_IDLE_LOCK_SECS,
-    SystemClipboard, TimedClipboard, ensure_secure_dir_0700, list_unlock_slot_hints,
-    validate_config_path,
+    ClipboardBackend, ClipboardDigestMode, DEFAULT_CLIPBOARD_TTL_SECS, DEFAULT_IDLE_LOCK_SECS,
+    LocalVaultClient, MAX_CLIPBOARD_TTL_SECS, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS,
+    MIN_IDLE_LOCK_SECS, SystemClipboard, TimedClipboard, ensure_secure_dir_0700,
+    list_unlock_slot_hints_with_options, validate_config_path,
 };
 use vaelsguard_core::api::VaultDto;
 use vaelsguard_core::{
@@ -33,8 +33,8 @@ use crate::exec::{
 };
 use crate::protocol::{
     AgentPolicyDto, DaemonRequest, DaemonResponse, DiscoverSlotDto, ErrorBody, FLAG_DAEMON_TOKEN,
-    FactorHintDto, Opcode, PingStatus, WireFactorInput, decode_request, encode_frame,
-    policy_from_upsert_input, read_frame, write_frame,
+    FactorHintDto, Opcode, PingStatus, UnlockedDbDto, WireFactorInput, decode_request,
+    encode_frame, policy_from_upsert_input, read_frame, write_frame,
 };
 
 const MAX_CONCURRENT_CONNS: usize = 64;
@@ -50,6 +50,8 @@ pub struct DaemonConfig {
     pub default_idle_lock_secs: u64,
     /// Default clipboard auto-clear TTL in seconds (`5..=300`, default `30`).
     pub default_clipboard_ttl_secs: u64,
+    /// Enforce strict `FIPS_MODE` for every unlock, discovery, and clipboard lease.
+    pub require_fips: bool,
 }
 
 impl DaemonConfig {
@@ -62,6 +64,7 @@ impl DaemonConfig {
             runtime_dir: default_runtime_dir()?,
             default_idle_lock_secs: DEFAULT_IDLE_LOCK_SECS,
             default_clipboard_ttl_secs: DEFAULT_CLIPBOARD_TTL_SECS,
+            require_fips: false,
         })
     }
 }
@@ -146,6 +149,25 @@ impl DaemonState {
             entry.client.lock();
         }
         let _ = self.clipboard.clear_now().await;
+        if !self.config.require_fips {
+            self.clipboard
+                .set_digest_mode(ClipboardDigestMode::Blake3)
+                .await;
+        }
+    }
+
+    async fn sync_clipboard_digest_mode(&self) {
+        let mode = if self.config.require_fips {
+            ClipboardDigestMode::HmacSha256
+        } else {
+            let map = self.unlocked.lock().await;
+            if map.values().any(|e| e.client.is_fips_mode()) {
+                ClipboardDigestMode::HmacSha256
+            } else {
+                ClipboardDigestMode::Blake3
+            }
+        };
+        self.clipboard.set_digest_mode(mode).await;
     }
 }
 
@@ -212,7 +234,11 @@ impl DaemonServer {
         let human_listener = bind_secure_unix_socket(&human_sock)?;
         let agent_listener = bind_secure_unix_socket(&agent_sock)?;
 
-        let clipboard = TimedClipboard::new(clipboard_backend)?;
+        let clipboard = if config.require_fips {
+            TimedClipboard::new_fips(clipboard_backend)?
+        } else {
+            TimedClipboard::new(clipboard_backend)?
+        };
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let state = Arc::new(DaemonState {
@@ -568,15 +594,27 @@ async fn dispatch_request(
 ) -> Result<(DaemonResponse, bool), DaemonError> {
     match req {
         DaemonRequest::Ping => {
-            let unlocked_dbs = {
+            let (unlocked_dbs, dbs) = {
                 let map = state.unlocked.lock().await;
-                map.keys().cloned().collect()
+                let mut paths = Vec::with_capacity(map.len());
+                let mut dtos = Vec::with_capacity(map.len());
+                for (path, entry) in &*map {
+                    paths.push(path.clone());
+                    dtos.push(UnlockedDbDto {
+                        path: path.clone(),
+                        fips_mode: entry.client.is_fips_mode(),
+                        is_vgdb1: entry.client.is_vgdb1_container(),
+                    });
+                }
+                (paths, dtos)
             };
             let clipboard_armed = state.clipboard.has_active_lease().await;
             Ok((
                 DaemonResponse::Ping(PingStatus {
                     unlocked_dbs,
                     clipboard_armed,
+                    dbs,
+                    fips_only: state.config.require_fips,
                 }),
                 false,
             ))
@@ -585,7 +623,12 @@ async fn dispatch_request(
             db_path,
             litestream,
         } => {
-            let hints = list_unlock_slot_hints(&db_path, litestream).await?;
+            let hints = list_unlock_slot_hints_with_options(
+                &db_path,
+                litestream,
+                state.config.require_fips,
+            )
+            .await?;
             let dtos = hints
                 .into_iter()
                 .map(|h| {
@@ -625,13 +668,21 @@ async fn dispatch_request(
             slot_id,
             idle_ttl_secs,
             litestream,
+            require_fips,
             factors,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let borrowed: Vec<LocalFactorInput<'_>> =
                 factors.iter().map(wire_factor_as_local).collect();
-            let client =
-                LocalVaultClient::unlock(&key_path, slot_id, &borrowed, litestream).await?;
+            let effective_require_fips = require_fips || state.config.require_fips;
+            let client = LocalVaultClient::unlock_with_options(
+                &key_path,
+                slot_id,
+                &borrowed,
+                litestream,
+                effective_require_fips,
+            )
+            .await?;
             drop(factors);
 
             let mut db_id_hex = String::with_capacity(32);
@@ -654,6 +705,7 @@ async fn dispatch_request(
                     },
                 );
             }
+            state.sync_clipboard_digest_mode().await;
             state.reaper_wake.notify_one();
             Ok((DaemonResponse::Unlocked { db_id_hex }, false))
         }
@@ -667,6 +719,7 @@ async fn dispatch_request(
                 entry.client.lock();
             }
             let _ = state.clipboard.clear_now().await;
+            state.sync_clipboard_digest_mode().await;
             state.reaper_wake.notify_one();
             Ok((DaemonResponse::Ack, false))
         }
@@ -1255,11 +1308,12 @@ async fn expire_idle_dbs(state: &Arc<DaemonState>) {
         out
     };
     if !expired.is_empty() {
+        let _ = state.clipboard.clear_now().await;
         let ts = floor_micros(Timestamp::now_utc()).ok();
         for entry in expired {
             audit_and_lock_expired_entry(entry, ts).await;
         }
-        let _ = state.clipboard.clear_now().await;
+        state.sync_clipboard_digest_mode().await;
     }
 }
 

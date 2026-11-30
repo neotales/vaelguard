@@ -71,6 +71,24 @@ impl DaemonClient {
         Self::connect_human_with_token(&human_socket_path(runtime_dir), Some(token)).await
     }
 
+    /// Connect to `daemon.sock` inside `runtime_dir` bounded by `timeout` (so interactive helpers
+    /// such as `shell export` can fall back promptly when the daemon is unavailable).
+    ///
+    /// # Errors
+    /// Returns [`DaemonError::Timeout`] if connecting exceeds `timeout`, or [`DaemonError`] on I/O/auth errors.
+    pub async fn connect_human_with_timeout(
+        runtime_dir: &Path,
+        timeout: Duration,
+    ) -> Result<Self, DaemonError> {
+        let token = read_daemon_token_file(&daemon_token_path(runtime_dir))?;
+        Self::connect_human_with_token_timeout(
+            &human_socket_path(runtime_dir),
+            Some(token),
+            timeout,
+        )
+        .await
+    }
+
     /// Connect to a `daemon.sock` path with an explicit optional `daemon.token` (useful for tests).
     ///
     /// # Errors
@@ -80,6 +98,26 @@ impl DaemonClient {
         daemon_token: Option<KeyBytes>,
     ) -> Result<Self, DaemonError> {
         let stream = connect_and_verify_peer(socket_path).await?;
+        Ok(Self {
+            stream,
+            role: ClientRole::Human,
+            daemon_token,
+            next_req_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Connect to a `daemon.sock` path with an explicit optional `daemon.token` bounded by `timeout`.
+    ///
+    /// # Errors
+    /// Returns [`DaemonError::Timeout`] if establishing the socket connection exceeds `timeout`.
+    pub async fn connect_human_with_token_timeout(
+        socket_path: &Path,
+        daemon_token: Option<KeyBytes>,
+        timeout: Duration,
+    ) -> Result<Self, DaemonError> {
+        let stream = tokio::time::timeout(timeout, connect_and_verify_peer(socket_path))
+            .await
+            .map_err(|_| DaemonError::Timeout("daemon IPC connect timed out"))??;
         Ok(Self {
             stream,
             role: ClientRole::Human,
@@ -116,6 +154,19 @@ impl DaemonClient {
     /// # Errors
     /// Returns [`DaemonError`] on framing/IO error or server-side error response.
     pub async fn request(&mut self, req: &DaemonRequest) -> Result<DaemonResponse, DaemonError> {
+        self.request_with_timeout(req, CLIENT_IO_TIMEOUT).await
+    }
+
+    /// Send a typed [`DaemonRequest`] with an explicit per-request I/O timeout and decode its
+    /// [`DaemonResponse`].
+    ///
+    /// # Errors
+    /// Returns [`DaemonError::Timeout`] if write or read exceeds `timeout`, or [`DaemonError`] on error.
+    pub async fn request_with_timeout(
+        &mut self,
+        req: &DaemonRequest,
+        timeout: Duration,
+    ) -> Result<DaemonResponse, DaemonError> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let body = req.encode_body()?;
         let (flags, tok_ref) = match self.role {
@@ -129,7 +180,7 @@ impl DaemonClient {
             ClientRole::Agent => (0, None),
         };
         let frame = encode_frame(req.opcode() as u16, flags, req_id, tok_ref, &body)?;
-        let resp_frame = self.exchange_frame(&frame).await?;
+        let resp_frame = self.exchange_frame_with_timeout(&frame, timeout).await?;
         if resp_frame.req_id() != req_id {
             return Err(DaemonError::Protocol("response req_id mismatch"));
         }
@@ -162,10 +213,20 @@ impl DaemonClient {
     }
 
     async fn exchange_frame(&mut self, encoded: &[u8]) -> Result<OwnedFrame, DaemonError> {
-        tokio::time::timeout(CLIENT_IO_TIMEOUT, write_frame(&mut self.stream, encoded))
+        self.exchange_frame_with_timeout(encoded, CLIENT_IO_TIMEOUT)
+            .await
+    }
+
+    async fn exchange_frame_with_timeout(
+        &mut self,
+        encoded: &[u8],
+        timeout: Duration,
+    ) -> Result<OwnedFrame, DaemonError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        tokio::time::timeout_at(deadline, write_frame(&mut self.stream, encoded))
             .await
             .map_err(|_| DaemonError::Timeout("daemon IPC write timed out"))??;
-        tokio::time::timeout(CLIENT_IO_TIMEOUT, read_frame(&mut self.stream))
+        tokio::time::timeout_at(deadline, read_frame(&mut self.stream))
             .await
             .map_err(|_| DaemonError::Timeout("daemon IPC read timed out"))?
     }
@@ -200,6 +261,7 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
         409 => "conflict",
         410 => "key revoked",
         423 => "locked",
+        451 => "disallowed in FIPS mode",
         502 => "bad ipc frame",
         503 => "unavailable",
         _ => "daemon request failed",
@@ -213,6 +275,7 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
         409 => DaemonError::Conflict,
         410 => DaemonError::KeyRevoked,
         423 => DaemonError::Locked(static_msg),
+        451 => DaemonError::FipsDisallowed(static_msg),
         502 => DaemonError::Protocol(static_msg),
         503 => DaemonError::Unavailable(static_msg),
         _ => DaemonError::Io(static_msg),

@@ -21,14 +21,18 @@ use vaelsguard_core::{
     VaultStore, validate_local_factor_hint_json,
 };
 use vaelsguard_seal::{
-    FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, YubiKeyResponse,
-    unlock_local_mk, yubikey_domain_challenge,
+    FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vgdb1Header,
+    Vgdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
 };
-use vaelsguard_store_sqlite::{OpenOptions, open_with_options};
+use vaelsguard_store_sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
-use crate::local::{LocalVaultClient, ensure_existing_regular_vgdb};
+use crate::local::{LocalVaultClient, MAX_UNPINNED_KDF_TRIALS, ensure_existing_regular_vgdb};
+use crate::vgdb1_io::{
+    DetectedContainer, read_vgdb1_bytes_locked, read_vgdb1_header_unverified,
+    sniff_container_format,
+};
 
 const HARDWARE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLI_STDOUT_BYTES: usize = 256;
@@ -1078,7 +1082,7 @@ pub async fn store_unlock_password_in_keyring(
     password: &SecretBytes,
 ) -> Result<(), ClientError> {
     let slot = client.store().get_local_unlock_slot(slot_id).await?;
-    let manifest = FactorManifest::decode(&slot.factor_manifest, &OpenLimits::standard())?;
+    let manifest = FactorManifest::decode(&slot.factor_manifest, &client.open_limits())?;
     if manifest
         .descriptors
         .iter()
@@ -1131,7 +1135,7 @@ pub struct UnlockSlotHint {
 }
 
 /// Phase-1 discovery: inspect active unlock slots and hardware/keyring hints in `path` without
-/// deriving `local_mk`.
+/// deriving `local_mk` (supports both `VGDB1` headers and legacy plaintext SQLite databases).
 ///
 /// # Errors
 /// Returns [`ClientError`] on database open/read errors or corrupt slot manifests.
@@ -1139,9 +1143,58 @@ pub async fn list_unlock_slot_hints(
     path: impl AsRef<Path>,
     litestream_managed: bool,
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
+    list_unlock_slot_hints_with_options(path, litestream_managed, false).await
+}
+
+/// Phase-1 discovery with optional strict `require_fips` policy enforcement.
+///
+/// # Errors
+/// Returns [`ClientError::FipsDisallowed`] when `require_fips == true` on a plaintext SQLite or
+/// non-FIPS `VGDB1` container, or [`ClientError`] on read/decode errors.
+pub async fn list_unlock_slot_hints_with_options(
+    path: impl AsRef<Path>,
+    litestream_managed: bool,
+    require_fips: bool,
+) -> Result<Vec<UnlockSlotHint>, ClientError> {
     let path_ref = path.as_ref();
+    if path_ref == Path::new(":memory:") {
+        if require_fips {
+            return Err(ClientError::FipsDisallowed(
+                "in-memory plaintext SQLite is disallowed in FIPS mode",
+            ));
+        }
+        return list_unlock_slot_hints_plain(path_ref, litestream_managed).await;
+    }
     ensure_existing_regular_vgdb(path_ref)?;
-    let store = open_with_options(
+    match sniff_container_format(path_ref)? {
+        DetectedContainer::PlainSqlite => {
+            if require_fips {
+                return Err(ClientError::FipsDisallowed(
+                    "plaintext SQLite vault is disallowed in FIPS mode",
+                ));
+            }
+            list_unlock_slot_hints_plain(path_ref, litestream_managed).await
+        }
+        DetectedContainer::Vgdb1 => {
+            let owned = path_ref.to_path_buf();
+            let header = tokio::task::spawn_blocking(move || read_vgdb1_header_unverified(&owned))
+                .await
+                .map_err(|_| ClientError::Io("VGDB1 header read task failed"))??;
+            if require_fips && !header.fips_mode() {
+                return Err(ClientError::FipsDisallowed(
+                    "non-FIPS VGDB1 container refused under --fips",
+                ));
+            }
+            list_unlock_slot_hints_from_vgdb1_header(&header)
+        }
+    }
+}
+
+async fn list_unlock_slot_hints_plain(
+    path_ref: &Path,
+    litestream_managed: bool,
+) -> Result<Vec<UnlockSlotHint>, ClientError> {
+    let file_store = open_with_options(
         path_ref,
         OpenOptions {
             store_kind: StoreKind::LocalSingleUser,
@@ -1150,12 +1203,108 @@ pub async fn list_unlock_slot_hints(
         },
     )
     .await?;
+    let store = SqliteVaultStore::with_options(
+        VaultSqlitePool::File(file_store.provider().clone()),
+        StoreKind::LocalSingleUser,
+        path_ref != Path::new(":memory:"),
+        litestream_managed,
+    );
     let slots = store.list_local_unlock_slots().await?;
     list_unlock_slot_hints_from_store(&store, &slots).await
 }
 
+fn list_unlock_slot_hints_from_vgdb1_header(
+    header: &Vgdb1Header,
+) -> Result<Vec<UnlockSlotHint>, ClientError> {
+    let limits = if header.fips_mode() || header.kdf_policy == Vgdb1KdfPolicy::Fips {
+        OpenLimits::fips()
+    } else {
+        OpenLimits::standard()
+    };
+    let mut out = Vec::with_capacity(header.unlock_slots.len());
+    for slot in &header.unlock_slots {
+        let manifest = FactorManifest::decode(&slot.factor_manifest, &limits)?;
+        let mut factors = Vec::with_capacity(manifest.descriptors.len());
+        for (idx, desc) in manifest.descriptors.iter().enumerate() {
+            let idx_u8 = u8::try_from(idx).map_err(|_| ClientError::Decode)?;
+            let hint_json = slot
+                .factor_hints
+                .iter()
+                .find(|h| h.factor_idx == idx_u8)
+                .map(|h| h.hint_json.as_str());
+            factors.push(build_factor_hint_info(
+                &header.db_id,
+                slot.slot_id,
+                idx,
+                idx_u8,
+                desc,
+                hint_json,
+            )?);
+        }
+        out.push(UnlockSlotHint {
+            db_id: header.db_id,
+            slot_id: slot.slot_id,
+            slot_label: slot.slot_label.clone(),
+            factors,
+        });
+    }
+    Ok(out)
+}
+
+fn build_factor_hint_info(
+    db_id: &[u8; 16],
+    slot_id: Id,
+    idx: usize,
+    idx_u8: u8,
+    desc: &LocalFactorDescriptor,
+    hint_json: Option<&str>,
+) -> Result<FactorHintInfo, ClientError> {
+    let mut info = FactorHintInfo {
+        factor_idx: idx_u8,
+        kind: desc.kind(),
+        yubikey_slot: None,
+        yubikey_domain_challenge: None,
+        yubikey_serial: None,
+        fido2_salt: None,
+        fido2_rp_id: None,
+        fido2_credential_id: None,
+    };
+    match desc {
+        LocalFactorDescriptor::YubiKeyChallenge {
+            slot: yk_slot,
+            challenge,
+        } => {
+            info.yubikey_slot = Some(*yk_slot);
+            info.yubikey_domain_challenge =
+                Some(yubikey_domain_challenge(db_id, slot_id, idx, challenge)?);
+            if let Some(hj) = hint_json {
+                validate_local_factor_hint_json(LocalFactorKind::YubiKeyChallenge, hj)?;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(hj)
+                    && let Some(serial) = v.get("serial").and_then(serde_json::Value::as_u64)
+                {
+                    info.yubikey_serial = u32::try_from(serial).ok();
+                }
+            }
+        }
+        LocalFactorDescriptor::Fido2HmacSecret { salt } => {
+            info.fido2_salt = Some(*salt);
+            if let Some(hj) = hint_json {
+                validate_local_factor_hint_json(LocalFactorKind::Fido2HmacSecret, hj)?;
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(hj) {
+                    info.fido2_rp_id = v.get("rp_id").and_then(|s| s.as_str()).map(str::to_owned);
+                    if let Some(cred_hex) = v.get("credential_id").and_then(|s| s.as_str()) {
+                        info.fido2_credential_id = decode_hex_bytes(cred_hex);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(info)
+}
+
 async fn list_unlock_slot_hints_from_store(
-    store: &vaelsguard_store_sqlite::SqliteVaultStore,
+    store: &SqliteVaultStore<VaultSqlitePool>,
     slots: &[vaelsguard_core::VaultLocalUnlockSlot],
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
     let root_slot = slots
@@ -1176,58 +1325,13 @@ async fn list_unlock_slot_hints_from_store(
 
         for (idx, desc) in manifest.descriptors.iter().enumerate() {
             let idx_u8 = u8::try_from(idx).map_err(|_| ClientError::Decode)?;
-            let hint_row = hints.iter().find(|h| h.factor_idx == idx_u8);
-            let mut info = FactorHintInfo {
-                factor_idx: idx_u8,
-                kind: desc.kind(),
-                yubikey_slot: None,
-                yubikey_domain_challenge: None,
-                yubikey_serial: None,
-                fido2_salt: None,
-                fido2_rp_id: None,
-                fido2_credential_id: None,
-            };
-            match desc {
-                LocalFactorDescriptor::YubiKeyChallenge {
-                    slot: yk_slot,
-                    challenge,
-                } => {
-                    info.yubikey_slot = Some(*yk_slot);
-                    info.yubikey_domain_challenge =
-                        Some(yubikey_domain_challenge(&db_id, slot.id, idx, challenge)?);
-                    if let Some(h) = hint_row {
-                        validate_local_factor_hint_json(
-                            LocalFactorKind::YubiKeyChallenge,
-                            &h.hint_json,
-                        )?;
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&h.hint_json)
-                            && let Some(serial) =
-                                v.get("serial").and_then(serde_json::Value::as_u64)
-                        {
-                            info.yubikey_serial = u32::try_from(serial).ok();
-                        }
-                    }
-                }
-                LocalFactorDescriptor::Fido2HmacSecret { salt } => {
-                    info.fido2_salt = Some(*salt);
-                    if let Some(h) = hint_row {
-                        validate_local_factor_hint_json(
-                            LocalFactorKind::Fido2HmacSecret,
-                            &h.hint_json,
-                        )?;
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&h.hint_json) {
-                            info.fido2_rp_id =
-                                v.get("rp_id").and_then(|s| s.as_str()).map(str::to_owned);
-                            if let Some(cred_hex) = v.get("credential_id").and_then(|s| s.as_str())
-                            {
-                                info.fido2_credential_id = decode_hex_bytes(cred_hex);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            factors.push(info);
+            let hint_json = hints
+                .iter()
+                .find(|h| h.factor_idx == idx_u8)
+                .map(|h| h.hint_json.as_str());
+            factors.push(build_factor_hint_info(
+                &db_id, slot.id, idx, idx_u8, desc, hint_json,
+            )?);
         }
 
         out.push(UnlockSlotHint {
@@ -1318,7 +1422,15 @@ pub async fn unlock_with_providers(
     inputs: &ProviderUnlockInputs<'_>,
     litestream_managed: bool,
 ) -> Result<LocalVaultClient, ClientError> {
-    unlock_with_required_providers(path, slot_id, inputs, &[], litestream_managed).await
+    unlock_with_required_providers_with_options(
+        path,
+        slot_id,
+        inputs,
+        &[],
+        litestream_managed,
+        false,
+    )
+    .await
 }
 
 /// Phase-2 unlock enforcing that candidate slots include every factor kind in `required_factors`
@@ -1328,7 +1440,6 @@ pub async fn unlock_with_providers(
 /// # Errors
 /// Returns [`ClientError::AuthFailed`] if no matching slot unlocks, or [`ClientError`] on
 /// missing file / provider / DB error.
-#[allow(clippy::too_many_lines)]
 pub async fn unlock_with_required_providers(
     path: impl AsRef<Path>,
     slot_id: Option<Id>,
@@ -1336,9 +1447,146 @@ pub async fn unlock_with_required_providers(
     required_factors: &[LocalFactorKind],
     litestream_managed: bool,
 ) -> Result<LocalVaultClient, ClientError> {
+    unlock_with_required_providers_with_options(
+        path,
+        slot_id,
+        inputs,
+        required_factors,
+        litestream_managed,
+        false,
+    )
+    .await
+}
+
+/// Phase-2 unlock supporting both `VGDB1` and legacy plaintext SQLite with optional strict
+/// `require_fips` policy enforcement, unpinned multi-hardware prompt protection, and an `8`-trial
+/// unpinned KDF cap.
+///
+/// # Errors
+/// Returns [`ClientError::FipsDisallowed`], [`ClientError::InvalidInput`],
+/// [`ClientError::AuthFailed`], or [`ClientError`] on missing file / provider / DB error.
+#[allow(clippy::too_many_lines)]
+pub async fn unlock_with_required_providers_with_options(
+    path: impl AsRef<Path>,
+    slot_id: Option<Id>,
+    inputs: &ProviderUnlockInputs<'_>,
+    required_factors: &[LocalFactorKind],
+    litestream_managed: bool,
+    require_fips: bool,
+) -> Result<LocalVaultClient, ClientError> {
+    if require_fips && required_factors.contains(&LocalFactorKind::YubiKeyChallenge) {
+        return Err(ClientError::FipsDisallowed(
+            "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+        ));
+    }
     let path_ref = path.as_ref();
+    if path_ref == Path::new(":memory:") {
+        if require_fips {
+            return Err(ClientError::FipsDisallowed(
+                "in-memory plaintext SQLite is disallowed in FIPS mode",
+            ));
+        }
+        return unlock_plain_with_providers(
+            path_ref,
+            slot_id,
+            inputs,
+            required_factors,
+            litestream_managed,
+        )
+        .await;
+    }
+
     ensure_existing_regular_vgdb(path_ref)?;
-    let store = open_with_options(
+    match sniff_container_format(path_ref)? {
+        DetectedContainer::PlainSqlite => {
+            if require_fips {
+                return Err(ClientError::FipsDisallowed(
+                    "plaintext SQLite vault is disallowed in FIPS mode",
+                ));
+            }
+            unlock_plain_with_providers(
+                path_ref,
+                slot_id,
+                inputs,
+                required_factors,
+                litestream_managed,
+            )
+            .await
+        }
+        DetectedContainer::Vgdb1 => {
+            if litestream_managed {
+                return Err(ClientError::InvalidInput(
+                    "litestream is incompatible with VGDB1 encrypted containers",
+                ));
+            }
+            let owned_path = path_ref.to_path_buf();
+            let (header, container_bytes) =
+                tokio::task::spawn_blocking(move || read_vgdb1_bytes_locked(&owned_path))
+                    .await
+                    .map_err(|_| ClientError::Io("VGDB1 read task failed"))??;
+
+            if require_fips && !header.fips_mode() {
+                return Err(ClientError::FipsDisallowed(
+                    "non-FIPS VGDB1 container refused under --fips",
+                ));
+            }
+
+            let hints = list_unlock_slot_hints_from_vgdb1_header(&header)?;
+            let limits = if header.fips_mode() || header.kdf_policy == Vgdb1KdfPolicy::Fips {
+                OpenLimits::fips()
+            } else {
+                OpenLimits::standard()
+            };
+
+            let candidates: Vec<SlotCandidate<'_>> = header
+                .unlock_slots
+                .iter()
+                .map(|s| SlotCandidate {
+                    slot_id: s.slot_id,
+                    mk_epoch: s.mk_epoch,
+                    factor_manifest: &s.factor_manifest,
+                    wrapped_local_mk: &s.wrapped_local_mk,
+                })
+                .collect();
+
+            let (matched_slot_id, mk) = resolve_matching_slot_mk(
+                &hints,
+                &candidates,
+                slot_id,
+                inputs,
+                required_factors,
+                limits,
+            )
+            .await?;
+
+            LocalVaultClient::open_unlocked_vgdb1(
+                path_ref,
+                header,
+                container_bytes,
+                matched_slot_id,
+                mk,
+                require_fips,
+            )
+            .await
+        }
+    }
+}
+
+struct SlotCandidate<'a> {
+    slot_id: Id,
+    mk_epoch: u32,
+    factor_manifest: &'a [u8],
+    wrapped_local_mk: &'a [u8],
+}
+
+async fn unlock_plain_with_providers(
+    path_ref: &Path,
+    slot_id: Option<Id>,
+    inputs: &ProviderUnlockInputs<'_>,
+    required_factors: &[LocalFactorKind],
+    litestream_managed: bool,
+) -> Result<LocalVaultClient, ClientError> {
+    let file_store = open_with_options(
         path_ref,
         OpenOptions {
             store_kind: StoreKind::LocalSingleUser,
@@ -1347,10 +1595,61 @@ pub async fn unlock_with_required_providers(
         },
     )
     .await?;
+    let is_disk = path_ref != Path::new(":memory:");
+    let store = SqliteVaultStore::with_options(
+        VaultSqlitePool::File(file_store.provider().clone()),
+        StoreKind::LocalSingleUser,
+        is_disk,
+        litestream_managed,
+    );
     let slots = store.list_local_unlock_slots().await?;
     let hints = list_unlock_slot_hints_from_store(&store, &slots).await?;
-    let limits = OpenLimits::default();
+    let candidates: Vec<SlotCandidate<'_>> = slots
+        .iter()
+        .filter(|s| s.status == KeyStatus::Active)
+        .map(|s| SlotCandidate {
+            slot_id: s.id,
+            mk_epoch: 1,
+            factor_manifest: &s.factor_manifest,
+            wrapped_local_mk: &s.wrapped_local_mk,
+        })
+        .collect();
 
+    let (matched_slot_id, mk) = resolve_matching_slot_mk(
+        &hints,
+        &candidates,
+        slot_id,
+        inputs,
+        required_factors,
+        OpenLimits::default(),
+    )
+    .await?;
+
+    let db_id = hints
+        .iter()
+        .find(|h| h.slot_id == matched_slot_id)
+        .ok_or(ClientError::NotFound)?
+        .db_id;
+
+    Ok(LocalVaultClient::from_parts(
+        store,
+        db_id,
+        matched_slot_id,
+        Id::from_bytes(db_id),
+        mk,
+        is_disk.then(|| path_ref.to_path_buf()),
+    ))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn resolve_matching_slot_mk(
+    hints: &[UnlockSlotHint],
+    candidates: &[SlotCandidate<'_>],
+    slot_id: Option<Id>,
+    inputs: &ProviderUnlockInputs<'_>,
+    required_factors: &[LocalFactorKind],
+    limits: OpenLimits,
+) -> Result<(Id, KeyBytes), ClientError> {
     let require_keyfile = inputs.keyfile_path.is_some()
         || inputs.keyfile_bytes.is_some()
         || required_factors.contains(&LocalFactorKind::KeyFile);
@@ -1360,25 +1659,45 @@ pub async fn unlock_with_required_providers(
     let require_fido2 = required_factors.contains(&LocalFactorKind::Fido2HmacSecret);
     let require_keyring = required_factors.contains(&LocalFactorKind::OsKeyring);
 
-    for slot_hint in &hints {
+    let matches_filters = |slot_hint: &UnlockSlotHint| -> bool {
+        let has_kind = |k: LocalFactorKind| slot_hint.factors.iter().any(|f| f.kind == k);
+        (!require_keyfile || has_kind(LocalFactorKind::KeyFile))
+            && (!require_recovery || has_kind(LocalFactorKind::Recovery))
+            && (!require_yubikey || has_kind(LocalFactorKind::YubiKeyChallenge))
+            && (!require_fido2 || has_kind(LocalFactorKind::Fido2HmacSecret))
+            && (!require_keyring || has_kind(LocalFactorKind::OsKeyring))
+            && required_factors.iter().all(|&req| has_kind(req))
+    };
+
+    if slot_id.is_none() {
+        let promptable_hw_slots = hints
+            .iter()
+            .filter(|h| matches_filters(h))
+            .filter(|h| {
+                h.factors.iter().any(|f| {
+                    (f.kind == LocalFactorKind::YubiKeyChallenge && inputs.yubikey.is_some())
+                        || (f.kind == LocalFactorKind::Fido2HmacSecret && inputs.fido2.is_some())
+                })
+            })
+            .count();
+        if promptable_hw_slots > 1 {
+            return Err(ClientError::InvalidInput(
+                "multiple hardware unlock slots present; pass --slot-id",
+            ));
+        }
+    }
+
+    let mut kdf_trials = 0usize;
+    for slot_hint in hints {
         if let Some(target) = slot_id
             && slot_hint.slot_id != target
         {
             continue;
         }
-        if slot_id.is_none() {
-            let has_kind = |k: LocalFactorKind| slot_hint.factors.iter().any(|f| f.kind == k);
-            if (require_keyfile && !has_kind(LocalFactorKind::KeyFile))
-                || (require_recovery && !has_kind(LocalFactorKind::Recovery))
-                || (require_yubikey && !has_kind(LocalFactorKind::YubiKeyChallenge))
-                || (require_fido2 && !has_kind(LocalFactorKind::Fido2HmacSecret))
-                || (require_keyring && !has_kind(LocalFactorKind::OsKeyring))
-                || !required_factors.iter().all(|&req| has_kind(req))
-            {
-                continue;
-            }
+        if slot_id.is_none() && !matches_filters(slot_hint) {
+            continue;
         }
-        let Some(slot) = slots.iter().find(|s| s.id == slot_hint.slot_id) else {
+        let Some(slot) = candidates.iter().find(|s| s.slot_id == slot_hint.slot_id) else {
             continue;
         };
         let slot_has_os_keyring = slot_hint
@@ -1496,17 +1815,25 @@ pub async fn unlock_with_required_providers(
             continue;
         }
 
+        if slot_id.is_none() {
+            kdf_trials += 1;
+            if kdf_trials > MAX_UNPINNED_KDF_TRIALS {
+                break;
+            }
+        }
+
         let db_id = slot_hint.db_id;
-        let target_slot_id = slot.id;
-        let manifest_bytes = slot.factor_manifest.clone();
-        let wrapped_mk = slot.wrapped_local_mk.clone();
+        let target_slot_id = slot.slot_id;
+        let mk_epoch = slot.mk_epoch;
+        let manifest_bytes = slot.factor_manifest.to_vec();
+        let wrapped_mk = slot.wrapped_local_mk.to_vec();
         let unlock_res = tokio::task::spawn_blocking(move || {
             let borrowed: Vec<LocalFactorInput<'_>> =
                 owned.iter().map(OwnedFactorMaterial::as_input).collect();
             unlock_local_mk(
                 &db_id,
                 target_slot_id,
-                1,
+                mk_epoch,
                 &manifest_bytes,
                 &wrapped_mk,
                 &borrowed,
@@ -1517,14 +1844,9 @@ pub async fn unlock_with_required_providers(
         .map_err(|_| ClientError::Io("local mk unlock task failed"))?;
 
         match unlock_res {
-            Ok(mk) => {
-                return Ok(LocalVaultClient::from_parts(
-                    store,
-                    slot_hint.db_id,
-                    slot.id,
-                    Id::from_bytes(slot_hint.db_id),
-                    mk,
-                ));
+            Ok(mk) => return Ok((target_slot_id, mk)),
+            Err(vaelsguard_seal::SealError::FipsDisallowed(msg)) => {
+                return Err(ClientError::FipsDisallowed(msg));
             }
             Err(_) if slot_id.is_some() => return Err(ClientError::AuthFailed),
             Err(_) => {}

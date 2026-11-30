@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use hmac::{Hmac, KeyInit, Mac as _};
+use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
@@ -275,8 +277,19 @@ impl ClipboardBackend for SystemClipboard {
     }
 }
 
+/// Digest algorithm used by [`TimedClipboard`] to verify clipboard ownership before auto-clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipboardDigestMode {
+    /// Keyed BLAKE3 (`blake3::keyed_hash`, default).
+    #[default]
+    Blake3,
+    /// `HMAC-SHA256` (strict FIPS-approved mode).
+    HmacSha256,
+}
+
 struct ClipboardLease {
     lease_id: u64,
+    digest_mode: ClipboardDigestMode,
     expected_mac: Zeroizing<[u8; 32]>,
     timer_task: Option<JoinHandle<()>>,
 }
@@ -284,6 +297,7 @@ struct ClipboardLease {
 struct TimedClipboardInner {
     backend: Arc<dyn ClipboardBackend>,
     mac_key: KeyBytes,
+    digest_mode: ClipboardDigestMode,
     next_lease_id: u64,
     active: Option<ClipboardLease>,
 }
@@ -309,24 +323,69 @@ impl TimedClipboard {
     /// # Errors
     /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
     pub fn new(backend: Arc<dyn ClipboardBackend>) -> Result<Self, ClientError> {
+        Self::new_with_mode(backend, ClipboardDigestMode::Blake3)
+    }
+
+    /// Construct a new [`TimedClipboard`] using an explicit [`ClipboardDigestMode`] (`Blake3` or
+    /// `HmacSha256`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
+    pub fn new_with_mode(
+        backend: Arc<dyn ClipboardBackend>,
+        digest_mode: ClipboardDigestMode,
+    ) -> Result<Self, ClientError> {
         let mut raw = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *raw).map_err(|_| ClientError::Io("rng failure"))?;
         Ok(Self {
             state: Arc::new(AsyncMutex::new(TimedClipboardInner {
                 backend,
                 mac_key: KeyBytes::from_zeroizing(raw),
+                digest_mode,
                 next_lease_id: 1,
                 active: None,
             })),
         })
     }
 
-    fn keyed_hash(key: &KeyBytes, bytes: &[u8]) -> Zeroizing<[u8; 32]> {
-        let digest = blake3::keyed_hash(key.expose(), bytes);
-        Zeroizing::new(*digest.as_bytes())
+    /// Construct a FIPS-compliant [`TimedClipboard`] using `HMAC-SHA256` lease verification.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
+    pub fn new_fips(backend: Arc<dyn ClipboardBackend>) -> Result<Self, ClientError> {
+        Self::new_with_mode(backend, ClipboardDigestMode::HmacSha256)
     }
 
-    /// Copy `secret` to the clipboard and schedule automatic keyed-BLAKE3-verified clearing after `ttl`.
+    /// Return the currently configured [`ClipboardDigestMode`].
+    pub async fn digest_mode(&self) -> ClipboardDigestMode {
+        let inner = self.state.lock().await;
+        inner.digest_mode
+    }
+
+    /// Update the [`ClipboardDigestMode`] for subsequent clipboard leases (existing active leases
+    /// retain their original digest mode until cleared).
+    pub async fn set_digest_mode(&self, mode: ClipboardDigestMode) {
+        let mut inner = self.state.lock().await;
+        inner.digest_mode = mode;
+    }
+
+    fn keyed_hash(mode: ClipboardDigestMode, key: &KeyBytes, bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+        match mode {
+            ClipboardDigestMode::Blake3 => {
+                let digest = blake3::keyed_hash(key.expose(), bytes);
+                Zeroizing::new(*digest.as_bytes())
+            }
+            ClipboardDigestMode::HmacSha256 => {
+                let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.expose())
+                    .expect("32-byte key always valid for HMAC-SHA256");
+                mac.update(bytes);
+                let bytes: [u8; 32] = mac.finalize().into_bytes().into();
+                Zeroizing::new(bytes)
+            }
+        }
+    }
+
+    /// Copy `secret` to the clipboard and schedule automatic MAC-verified clearing after `ttl`.
     ///
     /// Never retains `secret` in daemon/manager memory after writing to the backend.
     ///
@@ -340,7 +399,8 @@ impl TimedClipboard {
             task.abort();
         }
         inner.backend.set_secret_text(secret).await?;
-        let expected_mac = Self::keyed_hash(&inner.mac_key, secret.as_bytes());
+        let mode = inner.digest_mode;
+        let expected_mac = Self::keyed_hash(mode, &inner.mac_key, secret.as_bytes());
         let lease_id = inner.next_lease_id;
         inner.next_lease_id = inner.next_lease_id.saturating_add(1);
 
@@ -352,6 +412,7 @@ impl TimedClipboard {
 
         inner.active = Some(ClipboardLease {
             lease_id,
+            digest_mode: mode,
             expected_mac,
             timer_task: Some(timer_task),
         });
@@ -391,7 +452,9 @@ impl TimedClipboard {
                 .enable_all()
                 .build()
             {
-                let _ = rt.block_on(tokio::time::timeout(Duration::from_secs(2), cb.clear_now()));
+                let _ = rt.block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(2), cb.clear_now()).await
+                });
             }
         })
         .join();
@@ -425,7 +488,8 @@ async fn clear_if_lease_matches(
     }
 
     if let Some(current) = inner.backend.get_text().await? {
-        let actual_mac = TimedClipboard::keyed_hash(&inner.mac_key, current.as_bytes());
+        let actual_mac =
+            TimedClipboard::keyed_hash(lease.digest_mode, &inner.mac_key, current.as_bytes());
         if bool::from(actual_mac.as_slice().ct_eq(lease.expected_mac.as_slice())) {
             inner.backend.clear().await?;
         }

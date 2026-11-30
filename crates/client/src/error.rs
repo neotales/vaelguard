@@ -49,6 +49,8 @@ pub enum ClientError {
     Timeout(&'static str),
     /// `age` archive encryption or decryption failure.
     Age(&'static str),
+    /// Operation, cipher, KDF, key algorithm, or container policy is disallowed under `FIPS_MODE`.
+    FipsDisallowed(&'static str),
 }
 
 impl fmt::Display for ClientError {
@@ -74,6 +76,7 @@ impl fmt::Display for ClientError {
             Self::Unavailable(msg) => write!(f, "provider unavailable: {msg}"),
             Self::Timeout(msg) => write!(f, "operation timed out: {msg}"),
             Self::Age(msg) => write!(f, "age archive error: {msg}"),
+            Self::FipsDisallowed(msg) => write!(f, "disallowed in FIPS mode: {msg}"),
         }
     }
 }
@@ -88,7 +91,10 @@ impl From<CodecError> for ClientError {
 
 impl From<SealError> for ClientError {
     fn from(err: SealError) -> Self {
-        Self::Seal(err)
+        match err {
+            SealError::FipsDisallowed(msg) => Self::FipsDisallowed(msg),
+            other => Self::Seal(other),
+        }
     }
 }
 
