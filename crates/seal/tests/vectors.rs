@@ -115,6 +115,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
         max_envelope_bytes: vaelsguard_seal::MAX_ENVELOPE_BYTES,
+        fips_only: false,
     };
     let blob_argon = VgEnvelope::seal(
         &cfg_argon,
@@ -134,6 +135,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
         max_envelope_bytes: vaelsguard_seal::MAX_ENVELOPE_BYTES,
+        fips_only: false,
     };
     let blob_pbkdf2 = VgEnvelope::seal(
         &cfg_pbkdf2,
@@ -548,6 +550,7 @@ fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
         Some(32),
         Some(64),
         Some(false),
+        None,
     );
     assert_eq!(tightened.max_total_len(), base.max_total_len());
     assert_eq!(tightened.max_decoded_len(), 1024);
