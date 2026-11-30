@@ -130,6 +130,7 @@ pub async fn handle_daemon(
                 runtime_dir: runtime_dir.clone(),
                 default_idle_lock_secs: idle_secs,
                 default_clipboard_ttl_secs: clip_ttl,
+                require_fips: false,
             };
             let server = DaemonServer::start(d_cfg)?;
             let mut shutdown_rx = server.subscribe_shutdown();
@@ -164,6 +165,7 @@ pub async fn handle_daemon(
             let DaemonResponse::Ping(PingStatus {
                 unlocked_dbs,
                 clipboard_armed,
+                ..
             }) = client.request(&DaemonRequest::Ping).await?
             else {
                 return Err(CliError::Io("unexpected daemon Ping response".to_owned()));
@@ -283,6 +285,7 @@ pub async fn handle_unlock(
             slot_id: slot_id_opt,
             idle_ttl_secs,
             litestream,
+            require_fips: false,
             factors,
         })
         .await?

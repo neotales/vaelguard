@@ -16,6 +16,8 @@ pub enum DaemonError {
     Unauthorized(&'static str),
     /// Operation forbidden on this socket or by agent policy.
     Forbidden(&'static str),
+    /// Operation or cryptographic primitive disallowed in strict `FIPS_MODE`.
+    FipsDisallowed(&'static str),
     /// Requested database, vault, or item was not found or is locked.
     NotFound(&'static str),
     /// Another daemon instance already holds `daemon.lock`.
@@ -56,6 +58,7 @@ impl DaemonError {
                 ClientError::Forbidden
                 | ClientError::Store(StoreError::Denied | StoreError::Revoked),
             ) => 403,
+            Self::FipsDisallowed(_) | Self::Client(ClientError::FipsDisallowed(_)) => 451,
             Self::NotFound(_)
             | Self::Client(ClientError::NotFound | ClientError::Store(StoreError::NotFound)) => 404,
             Self::Timeout(_) => 408,
@@ -77,6 +80,7 @@ impl fmt::Display for DaemonError {
             Self::Protocol(m) => write!(f, "protocol error: {m}"),
             Self::Unauthorized(m) => write!(f, "unauthorized: {m}"),
             Self::Forbidden(m) => write!(f, "forbidden: {m}"),
+            Self::FipsDisallowed(m) => write!(f, "disallowed in FIPS mode: {m}"),
             Self::NotFound(m) => write!(f, "not found: {m}"),
             Self::AlreadyRunning => f.write_str("daemon already running"),
             Self::Locked(m) => write!(f, "locked: {m}"),

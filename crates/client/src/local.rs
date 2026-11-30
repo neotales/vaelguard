@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -20,27 +22,44 @@ use vaelsguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AgentTokenConsumeResult,
     AttachmentMetaBody, AuditOutcome, CreateItemRequest, CustomField, EncryptionMode,
     FolderLabelBody, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes,
-    KeyStatus, KeyVisibility, MAX_ATTACHMENT_BYTES, PasskeyBody, Payload, PayloadCodec,
-    PrincipalKind, PutItemVersionRequest, SecretBytes, SecretText, SlotLayer, StoreError,
-    StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAudit,
-    VaultAuditInput, VaultCertMeta, VaultFolder, VaultIcon, VaultItem, VaultItemKind,
-    VaultItemLink, VaultItemVersion, VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecretTag, VaultSlug,
-    VaultStore, VgUri, WrappedDekBody, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
-    validate_and_normalize_icon, validate_icon_id, validate_rp_id,
+    KeyStatus, KeyUsage, KeyVisibility, LocalFactorKind, MAX_ATTACHMENT_BYTES, PasskeyAlg,
+    PasskeyBody, Payload, PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBytes,
+    SecretText, SlotLayer, SshKeyAlg, StoreError, StoreKind, Timestamp, Vault, VaultAgentPolicy,
+    VaultAgentToken, VaultAttachment, VaultAudit, VaultAuditInput, VaultCertMeta, VaultFolder,
+    VaultIcon, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta,
+    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex,
+    VaultPath, VaultSecretTag, VaultSlug, VaultStore, VgUri, WrappedDekBody, floor_micros,
+    format_rfc3339_micros, parse_rfc3339_micros, validate_and_normalize_icon, validate_icon_id,
+    validate_rp_id,
 };
 use vaelsguard_seal::{
-    BreachResult, CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial,
-    LocalFactorInput, LocalPasswordParams, OpenLimits, SealConfig, TotpCode, VgEnvelope,
-    YubiKeyResponse, combine_factors_and_seal_local_mk, compute_hotp, compute_totp,
-    unlock_local_mk,
+    BreachResult, CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE,
+    FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor, LocalFactorInput,
+    LocalPasswordParams, MAX_VGDB1_SLOTS, OpenLimits, SealConfig, TotpCode, VGDB1_FLAG_FIPS_MODE,
+    VgEnvelope, Vgdb1CipherSuite, Vgdb1KdfPolicy, Vgdb1SealParams, YubiKeyResponse,
+    combine_factors_and_seal_local_mk, combine_factors_and_seal_local_mk_fips, compute_hotp_fips,
+    compute_totp_fips, open_vgdb1_container, seal_local_mk_with_manifest_fips, unlock_local_mk,
+    validate_slot_label, validate_totp_alg_fips,
 };
-use vaelsguard_store_sqlite::{OpenOptions, SqliteVaultStore, open_with_options};
+use vaelsguard_store_sqlite::{
+    BatchPersistGuard, FipsResealBatch, OpenOptions, RamSqlitePool, SqliteVaultStore,
+    VaultSqlitePool, Vgdb1Persister, apply_fips_reseal_batch, list_raw_item_versions_for_reseal,
+    open_with_options, open_with_pool, verify_store_integrity_and_audit,
+};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
 use crate::hibp;
 use crate::uri_extract::extract_vg_field_from_payload;
+use crate::vgdb1_io::{
+    DetectedContainer, Vgdb1DiskPersister, build_vgdb1_slots_from_rows,
+    ensure_no_symlinks_on_vgdb_path, read_vgdb1_bytes_locked, read_vgdb1_header_unverified,
+    remove_sqlite_wal_shm_sidecars, sniff_container_format, validate_vgdb_file_path,
+    write_sealed_vgdb1_locked,
+};
+
+/// Maximum KDF unlock evaluations attempted during an unpinned (`slot_id = None`) unlock.
+pub(crate) const MAX_UNPINNED_KDF_TRIALS: usize = 8;
 
 /// Decrypted non-blob summary of an encrypted attachment (`vault_secret_files`).
 #[derive(Clone, PartialEq, Eq)]
@@ -137,13 +156,63 @@ pub(crate) fn ensure_existing_regular_vgdb(path: &Path) -> Result<(), ClientErro
     Ok(())
 }
 
+/// Container format selected when initializing a new `.vgdb` database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VgdbContainerMode {
+    /// Whole-file `VGDB1` encrypted container with RAM-only SQLite (default).
+    #[default]
+    Vgdb1Default,
+    /// Strict `FIPS_MODE` `VGDB1` encrypted container (`FLAG_FIPS_MODE`, `PBKDF2 >= 600_000`, `SHA-256` keyfiles).
+    Vgdb1Fips,
+    /// Legacy plaintext SQLite database file (required for `--litestream`).
+    PlainSqlite,
+}
+
+/// Options controlling [`LocalVaultClient::init_with_options`] and [`LocalVaultClient::init_vgdb_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitVgdbOptions {
+    /// Container encryption mode (`Vgdb1Default`, `Vgdb1Fips`, or `PlainSqlite`).
+    pub container: VgdbContainerMode,
+    /// `VGDB1` chunk cipher suite (defaults to `XChaCha20Poly1305` for standard,
+    /// `Aes256CtrHmacSha256` for FIPS; ignored for `PlainSqlite`).
+    pub cipher_suite: Option<Vgdb1CipherSuite>,
+    /// `VGDB1` chunk plaintext size (`4096..=1_048_576`, `% 16 == 0`, default `65_536`).
+    pub chunk_size: u32,
+    /// Enable `PRAGMA wal_autocheckpoint = 0` for Litestream (`PlainSqlite` only).
+    pub litestream_managed: bool,
+    /// `PBKDF2-HMAC-SHA256` iteration count for FIPS password factors (`>= 600_000`).
+    pub fips_pbkdf2_iterations: u32,
+}
+
+impl Default for InitVgdbOptions {
+    fn default() -> Self {
+        Self {
+            container: VgdbContainerMode::Vgdb1Default,
+            cipher_suite: None,
+            chunk_size: DEFAULT_VGDB1_CHUNK_SIZE,
+            litestream_managed: false,
+            fips_pbkdf2_iterations: DEFAULT_FIPS_PBKDF2_ITERATIONS,
+        }
+    }
+}
+
 /// Local single-user 1-file SQLite vault client (`StoreKind::LocalSingleUser`).
 pub struct LocalVaultClient {
-    store: SqliteVaultStore,
+    store: SqliteVaultStore<VaultSqlitePool>,
     db_id: [u8; 16],
     slot_id: Id,
     local_tenant_id: Id,
     local_mk: Option<KeyBytes>,
+    fips_mode: bool,
+    is_vgdb1: bool,
+    persister: Option<Arc<Vgdb1DiskPersister>>,
+    db_path: Option<PathBuf>,
+}
+
+impl Drop for LocalVaultClient {
+    fn drop(&mut self) {
+        self.lock();
+    }
 }
 
 impl fmt::Debug for LocalVaultClient {
@@ -151,17 +220,22 @@ impl fmt::Debug for LocalVaultClient {
         f.debug_struct("LocalVaultClient")
             .field("slot_id", &self.slot_id)
             .field("local_tenant_id", &self.local_tenant_id)
+            .field("fips_mode", &self.fips_mode)
+            .field("is_vgdb1", &self.is_vgdb1)
             .field("is_locked", &self.local_mk.is_none())
             .finish_non_exhaustive()
     }
 }
 
 impl LocalVaultClient {
-    /// Initialize a brand-new `local_single_user` SQLite vault database at `path` with an initial
+    /// Initialize a brand-new `local_single_user` vault database at `path` with an initial
     /// composite unlock slot (`1..=8` AND-combined factors).
     ///
+    /// Defaults to whole-file `VGDB1` encryption for disk paths (or [`VgdbContainerMode::PlainSqlite`]
+    /// when `litestream_managed == true` or `path == ":memory:"`).
+    ///
     /// # Errors
-    /// Returns [`ClientError::Conflict`] if the database already has unlock slots,
+    /// Returns [`ClientError::Conflict`] if the database already exists/has unlock slots,
     /// [`ClientError::Seal`] if factor validation/sealing fails, or [`ClientError`] on DB failure.
     pub async fn init(
         path: impl AsRef<Path>,
@@ -171,10 +245,157 @@ impl LocalVaultClient {
         litestream_managed: bool,
     ) -> Result<Self, ClientError> {
         let path_ref = path.as_ref();
+        let container = if litestream_managed || path_ref == Path::new(":memory:") {
+            VgdbContainerMode::PlainSqlite
+        } else {
+            VgdbContainerMode::Vgdb1Default
+        };
+        Self::init_with_options(
+            path_ref,
+            slot_label,
+            factors,
+            password_params,
+            InitVgdbOptions {
+                container,
+                litestream_managed,
+                ..InitVgdbOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Initialize a brand-new `.vgdb` database at `path` with explicit [`InitVgdbOptions`]
+    /// (`VGDB1` standard, `VGDB1` FIPS, or legacy `PlainSqlite`) and an initial composite unlock slot.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid options, `FIPS_MODE` violations, conflict, sealing failure,
+    /// or database failure.
+    pub async fn init_with_options(
+        path: impl AsRef<Path>,
+        slot_label: &str,
+        factors: &[LocalFactorInput<'_>],
+        password_params: LocalPasswordParams,
+        options: InitVgdbOptions,
+    ) -> Result<Self, ClientError> {
+        Self::init_internal(
+            path.as_ref(),
+            slot_label,
+            factors,
+            password_params,
+            options,
+            false,
+        )
+        .await
+    }
+
+    /// Initialize a brand-new `.vgdb` database at `path` with an initial composite unlock slot
+    /// AND automatically create the `"default"` personal vault so entries can be stored immediately.
+    ///
+    /// Defaults to whole-file `VGDB1` encryption for disk paths (or [`VgdbContainerMode::PlainSqlite`]
+    /// when `litestream_managed == true` or `path == ":memory:"`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the database already exists/has unlock slots, sealing fails, or DB fails.
+    pub async fn init_vgdb(
+        path: impl AsRef<Path>,
+        slot_label: &str,
+        factors: &[LocalFactorInput<'_>],
+        password_params: LocalPasswordParams,
+        litestream_managed: bool,
+    ) -> Result<Self, ClientError> {
+        let path_ref = path.as_ref();
+        let container = if litestream_managed || path_ref == Path::new(":memory:") {
+            VgdbContainerMode::PlainSqlite
+        } else {
+            VgdbContainerMode::Vgdb1Default
+        };
+        Self::init_vgdb_with_options(
+            path_ref,
+            slot_label,
+            factors,
+            password_params,
+            InitVgdbOptions {
+                container,
+                litestream_managed,
+                ..InitVgdbOptions::default()
+            },
+        )
+        .await
+    }
+
+    /// Initialize a brand-new `.vgdb` database with explicit [`InitVgdbOptions`] AND automatically
+    /// create the `"default"` personal vault.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid options, `FIPS_MODE` violations, conflict, sealing failure,
+    /// or database failure.
+    pub async fn init_vgdb_with_options(
+        path: impl AsRef<Path>,
+        slot_label: &str,
+        factors: &[LocalFactorInput<'_>],
+        password_params: LocalPasswordParams,
+        options: InitVgdbOptions,
+    ) -> Result<Self, ClientError> {
+        Self::init_internal(
+            path.as_ref(),
+            slot_label,
+            factors,
+            password_params,
+            options,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn init_internal(
+        path_ref: &Path,
+        slot_label: &str,
+        factors: &[LocalFactorInput<'_>],
+        password_params: LocalPasswordParams,
+        options: InitVgdbOptions,
+        create_default_vault: bool,
+    ) -> Result<Self, ClientError> {
         let slot_label = slot_label.trim();
-        if slot_label.is_empty() || slot_label.len() > 128 {
+        if let Err(_e) = validate_slot_label(slot_label) {
             return Err(ClientError::InvalidInput("invalid unlock slot label"));
         }
+
+        let is_fips = options.container == VgdbContainerMode::Vgdb1Fips;
+        if options.litestream_managed && options.container != VgdbContainerMode::PlainSqlite {
+            if is_fips {
+                return Err(ClientError::FipsDisallowed(
+                    "litestream is disallowed in FIPS mode",
+                ));
+            }
+            return Err(ClientError::InvalidInput(
+                "litestream requires --plain-sqlite container mode",
+            ));
+        }
+        if path_ref == Path::new(":memory:") && options.container != VgdbContainerMode::PlainSqlite
+        {
+            return Err(ClientError::InvalidInput(
+                "VGDB1 encrypted container requires a filesystem path",
+            ));
+        }
+
+        let cipher_suite = match options.container {
+            VgdbContainerMode::Vgdb1Default => options
+                .cipher_suite
+                .unwrap_or(Vgdb1CipherSuite::XChaCha20Poly1305),
+            VgdbContainerMode::Vgdb1Fips => {
+                let suite = options
+                    .cipher_suite
+                    .unwrap_or(Vgdb1CipherSuite::Aes256CtrHmacSha256);
+                if !suite.is_fips_approved() {
+                    return Err(ClientError::FipsDisallowed(
+                        "XChaCha20-Poly1305 is disallowed in FIPS mode",
+                    ));
+                }
+                suite
+            }
+            VgdbContainerMode::PlainSqlite => Vgdb1CipherSuite::XChaCha20Poly1305,
+        };
 
         let mut mk_raw = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *mk_raw).map_err(|_| ClientError::InvalidInput("rng failure"))?;
@@ -184,138 +405,237 @@ impl LocalVaultClient {
         let db_id = *slot_id.as_bytes();
         let now = floor_micros(Timestamp::now_utc())?;
 
-        // Seal local_mk BEFORE creating/opening the SQLite file so invalid factors/params
+        // Seal local_mk BEFORE creating/opening any SQLite state so invalid factors/params
         // never leave an orphan .vgdb file on disk.
         let owned_factors = to_owned_factors(factors);
         let mk_for_seal = KeyBytes::new(*local_mk.expose());
+        let fips_iters = options.fips_pbkdf2_iterations;
         let (factor_manifest, wrapped_local_mk) = tokio::task::spawn_blocking(move || {
             let borrowed: Vec<LocalFactorInput<'_>> = owned_factors
                 .iter()
                 .map(OwnedLocalFactor::as_input)
                 .collect();
-            combine_factors_and_seal_local_mk(
-                &db_id,
-                slot_id,
-                1,
-                &mk_for_seal,
-                &borrowed,
-                password_params,
-                CipherId::XChaCha20Poly1305,
-            )
+            if is_fips {
+                combine_factors_and_seal_local_mk_fips(
+                    &db_id,
+                    slot_id,
+                    1,
+                    &mk_for_seal,
+                    &borrowed,
+                    fips_iters,
+                )
+            } else {
+                combine_factors_and_seal_local_mk(
+                    &db_id,
+                    slot_id,
+                    1,
+                    &mk_for_seal,
+                    &borrowed,
+                    password_params,
+                    CipherId::XChaCha20Poly1305,
+                )
+            }
         })
         .await
         .map_err(|_| ClientError::Io("local mk seal task failed"))??;
 
-        let existed_before =
-            path_ref != Path::new(":memory:") && std::fs::symlink_metadata(path_ref).is_ok();
+        if options.container == VgdbContainerMode::PlainSqlite {
+            let existed_before =
+                path_ref != Path::new(":memory:") && std::fs::symlink_metadata(path_ref).is_ok();
 
-        let store = open_with_options(
-            path_ref,
+            let file_store = open_with_options(
+                path_ref,
+                OpenOptions {
+                    store_kind: StoreKind::LocalSingleUser,
+                    litestream_managed: options.litestream_managed,
+                    ..OpenOptions::default()
+                },
+            )
+            .await?;
+            let is_disk = path_ref != Path::new(":memory:");
+            let pool = VaultSqlitePool::File(file_store.provider().clone());
+            let store = SqliteVaultStore::with_options(
+                pool,
+                StoreKind::LocalSingleUser,
+                is_disk,
+                options.litestream_managed,
+            );
+
+            let init_res = async {
+                if !store.list_local_unlock_slots().await?.is_empty() {
+                    return Err(ClientError::Conflict);
+                }
+
+                store
+                    .create_local_unlock_slot(&VaultLocalUnlockSlot {
+                        id: slot_id,
+                        slot_label: slot_label.to_owned(),
+                        factor_manifest,
+                        wrapped_local_mk,
+                        status: KeyStatus::Active,
+                        created_at: now,
+                        updated_at: now,
+                        revoked_at: None,
+                        row_version: 1,
+                    })
+                    .await?;
+
+                store
+                    .append_audit(VaultAuditInput {
+                        id: Id::now_v7(),
+                        tenant_id: Some(slot_id),
+                        vault_id: None,
+                        actor_kind: ActorKind::User,
+                        actor_id: Some(slot_id),
+                        token_id: None,
+                        action: "local.init".to_owned(),
+                        subject_kind: Some("local_unlock_slot".to_owned()),
+                        subject_id: Some(slot_id),
+                        outcome: AuditOutcome::Ok,
+                        ip: None,
+                        user_agent: None,
+                        detail_code: None,
+                        created_at: now,
+                    })
+                    .await?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = init_res {
+                drop(store);
+                if !existed_before && path_ref != Path::new(":memory:") {
+                    let _ = std::fs::remove_file(path_ref);
+                }
+                return Err(err);
+            }
+
+            let client = Self {
+                store,
+                db_id,
+                slot_id,
+                local_tenant_id: slot_id,
+                local_mk: Some(local_mk),
+                fips_mode: false,
+                is_vgdb1: false,
+                persister: None,
+                db_path: is_disk.then(|| path_ref.to_path_buf()),
+            };
+            if create_default_vault
+                && let Err(err) = client
+                    .create_vault("default", "Default", None, VaultKind::Personal)
+                    .await
+            {
+                drop(client);
+                if !existed_before && path_ref != Path::new(":memory:") {
+                    let _ = std::fs::remove_file(path_ref);
+                }
+                return Err(err);
+            }
+            return Ok(client);
+        }
+
+        // VGDB1 whole-file encrypted container + RAM-only SQLite runtime.
+        validate_vgdb_file_path(path_ref)?;
+        ensure_no_symlinks_on_vgdb_path(path_ref)?;
+        if std::fs::symlink_metadata(path_ref).is_ok() {
+            return Err(ClientError::Conflict);
+        }
+
+        let ram_pool = RamSqlitePool::open_ram_new().await?;
+        let store = open_with_pool(
+            VaultSqlitePool::RamEncrypted(Arc::clone(&ram_pool)),
             OpenOptions {
                 store_kind: StoreKind::LocalSingleUser,
-                litestream_managed,
+                litestream_managed: false,
                 ..OpenOptions::default()
             },
+            false,
         )
         .await?;
+        ram_pool.roundtrip_for_nocopy().await?;
 
-        let init_res = async {
-            if !store.list_local_unlock_slots().await?.is_empty() {
-                return Err(ClientError::Conflict);
-            }
+        let flags = if is_fips { VGDB1_FLAG_FIPS_MODE } else { 0 };
+        let kdf_policy = if is_fips {
+            Vgdb1KdfPolicy::Fips
+        } else {
+            Vgdb1KdfPolicy::Standard
+        };
+        let persister = Arc::new(Vgdb1DiskPersister::new(
+            path_ref.to_path_buf(),
+            db_id,
+            flags,
+            cipher_suite,
+            kdf_policy,
+            options.chunk_size,
+            KeyBytes::new(*local_mk.expose()),
+            0,
+        )?);
 
-            store
-                .create_local_unlock_slot(&VaultLocalUnlockSlot {
-                    id: slot_id,
-                    slot_label: slot_label.to_owned(),
-                    factor_manifest,
-                    wrapped_local_mk,
-                    status: KeyStatus::Active,
-                    created_at: now,
-                    updated_at: now,
-                    revoked_at: None,
-                    row_version: 1,
-                })
-                .await?;
-
-            store
-                .append_audit(VaultAuditInput {
-                    id: Id::now_v7(),
-                    tenant_id: Some(slot_id),
-                    vault_id: None,
-                    actor_kind: ActorKind::User,
-                    actor_id: Some(slot_id),
-                    token_id: None,
-                    action: "local.init".to_owned(),
-                    subject_kind: Some("local_unlock_slot".to_owned()),
-                    subject_id: Some(slot_id),
-                    outcome: AuditOutcome::Ok,
-                    ip: None,
-                    user_agent: None,
-                    detail_code: None,
-                    created_at: now,
-                })
-                .await?;
-            Ok(())
-        }
-        .await;
-
-        if let Err(err) = init_res {
-            drop(store);
-            if !existed_before && path_ref != Path::new(":memory:") {
-                let _ = std::fs::remove_file(path_ref);
-            }
-            return Err(err);
-        }
-
-        Ok(Self {
+        let batch = ram_pool.begin_batch()?;
+        let client = Self {
             store,
             db_id,
             slot_id,
             local_tenant_id: slot_id,
             local_mk: Some(local_mk),
-        })
-    }
+            fips_mode: is_fips,
+            is_vgdb1: true,
+            persister: Some(Arc::clone(&persister)),
+            db_path: Some(path_ref.to_path_buf()),
+        };
 
-    /// Initialize a brand-new `.vgdb` database at `path` with an initial composite unlock slot
-    /// AND automatically create the `"default"` personal vault so entries can be stored immediately.
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] if the database already has unlock slots, sealing fails, or DB fails.
-    pub async fn init_vgdb(
-        path: impl AsRef<Path>,
-        slot_label: &str,
-        factors: &[LocalFactorInput<'_>],
-        password_params: LocalPasswordParams,
-        litestream_managed: bool,
-    ) -> Result<Self, ClientError> {
-        let path_ref = path.as_ref();
-        let existed_before =
-            path_ref != Path::new(":memory:") && std::fs::symlink_metadata(path_ref).is_ok();
-        let client = Self::init(
-            path_ref,
-            slot_label,
-            factors,
-            password_params,
-            litestream_managed,
-        )
-        .await?;
-        if let Err(err) = client
-            .create_vault("default", "Default", None, VaultKind::Personal)
-            .await
-        {
-            drop(client);
-            if !existed_before && path_ref != Path::new(":memory:") {
-                let _ = std::fs::remove_file(path_ref);
-            }
-            return Err(err);
+        client
+            .store
+            .create_local_unlock_slot(&VaultLocalUnlockSlot {
+                id: slot_id,
+                slot_label: slot_label.to_owned(),
+                factor_manifest,
+                wrapped_local_mk,
+                status: KeyStatus::Active,
+                created_at: now,
+                updated_at: now,
+                revoked_at: None,
+                row_version: 1,
+            })
+            .await?;
+
+        client
+            .store
+            .append_audit(VaultAuditInput {
+                id: Id::now_v7(),
+                tenant_id: Some(slot_id),
+                vault_id: None,
+                actor_kind: ActorKind::User,
+                actor_id: Some(slot_id),
+                token_id: None,
+                action: "local.init".to_owned(),
+                subject_kind: Some("local_unlock_slot".to_owned()),
+                subject_id: Some(slot_id),
+                outcome: AuditOutcome::Ok,
+                ip: None,
+                user_agent: None,
+                detail_code: None,
+                created_at: now,
+            })
+            .await?;
+
+        if create_default_vault {
+            client
+                .create_vault("default", "Default", None, VaultKind::Personal)
+                .await?;
         }
+
+        ram_pool.set_persister(Some(persister));
+        batch.finish().await?;
         Ok(client)
     }
 
-    /// Open and unlock an existing `local_single_user` SQLite database using `factors`.
+    /// Open and unlock an existing `local_single_user` database (`VGDB1` or legacy plaintext SQLite)
+    /// using `factors`.
     ///
-    /// If `slot_id` is `None`, tries active slots whose manifest factor kinds match `factors`.
+    /// If `slot_id` is `None`, tries active slots whose manifest factor kinds match `factors`
+    /// (capped at `8` KDF trials).
     ///
     /// # Errors
     /// Returns [`ClientError::AuthFailed`] if no matching slot unlocks, or [`ClientError`] on DB error.
@@ -325,9 +645,135 @@ impl LocalVaultClient {
         factors: &[LocalFactorInput<'_>],
         litestream_managed: bool,
     ) -> Result<Self, ClientError> {
+        Self::unlock_with_options(path, slot_id, factors, litestream_managed, false).await
+    }
+
+    /// Open and unlock an existing `.vgdb` database with optional strict `require_fips` policy
+    /// enforcement (rejecting plaintext SQLite and non-FIPS `VGDB1` containers with
+    /// [`ClientError::FipsDisallowed`]).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`], [`ClientError::AuthFailed`], or [`ClientError`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn unlock_with_options(
+        path: impl AsRef<Path>,
+        slot_id: Option<Id>,
+        factors: &[LocalFactorInput<'_>],
+        litestream_managed: bool,
+        require_fips: bool,
+    ) -> Result<Self, ClientError> {
+        if require_fips
+            && factors
+                .iter()
+                .any(|f| f.kind() == LocalFactorKind::YubiKeyChallenge)
+        {
+            return Err(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
+        }
         let path_ref = path.as_ref();
+        if path_ref == Path::new(":memory:") {
+            if require_fips {
+                return Err(ClientError::FipsDisallowed(
+                    "in-memory plaintext SQLite is disallowed in FIPS mode",
+                ));
+            }
+            return Self::unlock_plain_sqlite(path_ref, slot_id, factors, litestream_managed).await;
+        }
         ensure_existing_regular_vgdb(path_ref)?;
-        let store = open_with_options(
+
+        match sniff_container_format(path_ref)? {
+            DetectedContainer::PlainSqlite => {
+                if require_fips {
+                    return Err(ClientError::FipsDisallowed(
+                        "plaintext SQLite vault is disallowed in FIPS mode",
+                    ));
+                }
+                Self::unlock_plain_sqlite(path_ref, slot_id, factors, litestream_managed).await
+            }
+            DetectedContainer::Vgdb1 => {
+                if litestream_managed {
+                    return Err(ClientError::InvalidInput(
+                        "litestream is incompatible with VGDB1 encrypted containers",
+                    ));
+                }
+                let owned_path = path_ref.to_path_buf();
+                let (header, container_bytes) =
+                    tokio::task::spawn_blocking(move || read_vgdb1_bytes_locked(&owned_path))
+                        .await
+                        .map_err(|_| ClientError::Io("VGDB1 read task failed"))??;
+
+                if require_fips && !header.fips_mode() {
+                    return Err(ClientError::FipsDisallowed(
+                        "non-FIPS VGDB1 container refused under --fips",
+                    ));
+                }
+                let limits = if header.fips_mode() || header.kdf_policy == Vgdb1KdfPolicy::Fips {
+                    OpenLimits::fips()
+                } else {
+                    OpenLimits::standard()
+                };
+
+                let (matched_slot_id, mk) = if let Some(target_id) = slot_id {
+                    let slot = header
+                        .unlock_slots
+                        .iter()
+                        .find(|s| s.slot_id == target_id)
+                        .ok_or(ClientError::NotFound)?;
+                    let mk =
+                        unlock_vgdb1_slot_blocking(header.db_id, slot, factors, limits).await?;
+                    (slot.slot_id, mk)
+                } else {
+                    let mut kdf_trials = 0usize;
+                    let mut unlocked: Option<(Id, KeyBytes)> = None;
+                    for slot in &header.unlock_slots {
+                        let Ok(manifest) = FactorManifest::decode(&slot.factor_manifest, &limits)
+                        else {
+                            continue;
+                        };
+                        if manifest.descriptors.len() != factors.len()
+                            || !manifest
+                                .descriptors
+                                .iter()
+                                .zip(factors.iter())
+                                .all(|(d, f)| d.kind() == f.kind())
+                        {
+                            continue;
+                        }
+                        kdf_trials += 1;
+                        if kdf_trials > MAX_UNPINNED_KDF_TRIALS {
+                            break;
+                        }
+                        if let Ok(mk) =
+                            unlock_vgdb1_slot_blocking(header.db_id, slot, factors, limits).await
+                        {
+                            unlocked = Some((slot.slot_id, mk));
+                            break;
+                        }
+                    }
+                    unlocked.ok_or(ClientError::AuthFailed)?
+                };
+
+                Self::open_unlocked_vgdb1(
+                    path_ref,
+                    header,
+                    container_bytes,
+                    matched_slot_id,
+                    mk,
+                    require_fips,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn unlock_plain_sqlite(
+        path_ref: &Path,
+        slot_id: Option<Id>,
+        factors: &[LocalFactorInput<'_>],
+        litestream_managed: bool,
+    ) -> Result<Self, ClientError> {
+        let file_store = open_with_options(
             path_ref,
             OpenOptions {
                 store_kind: StoreKind::LocalSingleUser,
@@ -336,6 +782,13 @@ impl LocalVaultClient {
             },
         )
         .await?;
+        let is_disk = path_ref != Path::new(":memory:");
+        let store = SqliteVaultStore::with_options(
+            VaultSqlitePool::File(file_store.provider().clone()),
+            StoreKind::LocalSingleUser,
+            is_disk,
+            litestream_managed,
+        );
 
         let slots = store.list_local_unlock_slots().await?;
         let root_slot = slots
@@ -358,9 +811,14 @@ impl LocalVaultClient {
                 slot_id: slot.id,
                 local_tenant_id,
                 local_mk: Some(mk),
+                fips_mode: false,
+                is_vgdb1: false,
+                persister: None,
+                db_path: is_disk.then(|| path_ref.to_path_buf()),
             });
         }
 
+        let mut kdf_trials = 0usize;
         for slot in &slots {
             if slot.status != KeyStatus::Active {
                 continue;
@@ -377,6 +835,10 @@ impl LocalVaultClient {
             {
                 continue;
             }
+            kdf_trials += 1;
+            if kdf_trials > MAX_UNPINNED_KDF_TRIALS {
+                break;
+            }
             if let Ok(mk) = unlock_slot_blocking(db_id, slot, factors, limits).await {
                 return Ok(Self {
                     store,
@@ -384,6 +846,10 @@ impl LocalVaultClient {
                     slot_id: slot.id,
                     local_tenant_id,
                     local_mk: Some(mk),
+                    fips_mode: false,
+                    is_vgdb1: false,
+                    persister: None,
+                    db_path: is_disk.then(|| path_ref.to_path_buf()),
                 });
             }
         }
@@ -391,9 +857,669 @@ impl LocalVaultClient {
         Err(ClientError::AuthFailed)
     }
 
-    /// Zeroize `local_mk` in memory; subsequent operations return [`ClientError::Locked`].
+    pub(crate) async fn open_unlocked_vgdb1(
+        path_ref: &Path,
+        header: vaelsguard_seal::Vgdb1Header,
+        container_bytes: Zeroizing<Vec<u8>>,
+        matched_slot_id: Id,
+        local_mk: KeyBytes,
+        require_fips: bool,
+    ) -> Result<Self, ClientError> {
+        let mk_for_open = KeyBytes::new(*local_mk.expose());
+        let (_opened_header, sqlite_bytes) = tokio::task::spawn_blocking(move || {
+            open_vgdb1_container(&container_bytes, &mk_for_open, require_fips)
+        })
+        .await
+        .map_err(|_| ClientError::Io("VGDB1 decrypt task failed"))??;
+
+        let ram_pool = RamSqlitePool::open_ram_from_bytes(sqlite_bytes).await?;
+        let store = open_with_pool(
+            VaultSqlitePool::RamEncrypted(Arc::clone(&ram_pool)),
+            OpenOptions {
+                store_kind: StoreKind::LocalSingleUser,
+                litestream_managed: false,
+                ..OpenOptions::default()
+            },
+            false,
+        )
+        .await?;
+
+        // Verify PRAGMA integrity_check, foreign_key_check, vault_meta, db_id, and exact slot parity.
+        verify_store_integrity_and_audit(store.provider(), false, false).await?;
+
+        let db_slots = store.list_local_unlock_slots().await?;
+        let mut db_hints = Vec::new();
+        for s in &db_slots {
+            if s.status == KeyStatus::Active {
+                db_hints.extend(store.list_local_factor_hints(s.id).await?);
+            }
+        }
+        let (_, canonical_slots) = build_vgdb1_slots_from_rows(
+            &db_slots,
+            &db_hints,
+            Some(header.db_id),
+            header.fips_mode(),
+            header.kdf_policy,
+        )?;
+        if canonical_slots != header.unlock_slots {
+            ram_pool.close_and_zeroize();
+            return Err(ClientError::Store(StoreError::Corrupt));
+        }
+
+        let persister = Arc::new(Vgdb1DiskPersister::new(
+            path_ref.to_path_buf(),
+            header.db_id,
+            header.flags,
+            header.cipher_suite,
+            header.kdf_policy,
+            header.chunk_size,
+            KeyBytes::new(*local_mk.expose()),
+            header.generation,
+        )?);
+        let persister_trait: Arc<dyn Vgdb1Persister> = persister.clone();
+        ram_pool.set_persister(Some(persister_trait));
+
+        Ok(Self {
+            store,
+            db_id: header.db_id,
+            slot_id: matched_slot_id,
+            local_tenant_id: Id::from_bytes(header.db_id),
+            local_mk: Some(local_mk),
+            fips_mode: header.fips_mode(),
+            is_vgdb1: true,
+            persister: Some(persister),
+            db_path: Some(path_ref.to_path_buf()),
+        })
+    }
+
+    /// Upgrade a legacy plaintext SQLite `.vgdb` at `path` into a whole-file encrypted `VGDB1`
+    /// container atomically (`0600` temp file + `fsync` + `rename` + `-wal`/`-shm` cleanup).
+    ///
+    /// When `fips_mode == true`, refuses if the vault contains any `Ed25519`/`X25519`/`age` key,
+    /// `Ed25519` passkey, `Sha1` TOTP/HOTP entry, or `YubiKey`/non-FIPS unlock slot; otherwise
+    /// re-seals all inner `VG01` envelopes to `AES-256-GCM` and wraps the database in `VGDB1`
+    /// Suite 2 (`AES-256-CTR + HMAC-SHA256`) with `FLAG_FIPS_MODE`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Conflict`] if already `VGDB1`, [`ClientError::FipsDisallowed`] if
+    /// disallowed algorithms are present under `fips_mode`, or [`ClientError`] on auth/DB/I/O error.
+    pub async fn seal_plaintext_vgdb(
+        path: impl AsRef<Path>,
+        factors: &[LocalFactorInput<'_>],
+        fips_mode: bool,
+    ) -> Result<Self, ClientError> {
+        Self::seal_plaintext_vgdb_with_options(
+            path,
+            None,
+            factors,
+            fips_mode,
+            None,
+            LocalPasswordParams::default(),
+        )
+        .await
+    }
+
+    /// Upgrade a legacy plaintext SQLite `.vgdb` at `path` into `VGDB1` with explicit `slot_id` and
+    /// optional [`Vgdb1CipherSuite`] override.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on already-sealed DB, `FIPS_MODE` violations, auth failure, or DB/I/O error.
+    #[allow(clippy::too_many_lines)]
+    pub async fn seal_plaintext_vgdb_with_options(
+        path: impl AsRef<Path>,
+        slot_id: Option<Id>,
+        factors: &[LocalFactorInput<'_>],
+        fips_mode: bool,
+        cipher_suite: Option<Vgdb1CipherSuite>,
+        _password_params: LocalPasswordParams,
+    ) -> Result<Self, ClientError> {
+        let path_ref = path.as_ref();
+        validate_vgdb_file_path(path_ref)?;
+        ensure_existing_regular_vgdb(path_ref)?;
+
+        match sniff_container_format(path_ref)? {
+            DetectedContainer::Vgdb1 => return Err(ClientError::Conflict),
+            DetectedContainer::PlainSqlite => {}
+        }
+
+        let target_suite = if fips_mode {
+            let s = cipher_suite.unwrap_or(Vgdb1CipherSuite::Aes256CtrHmacSha256);
+            if !s.is_fips_approved() {
+                return Err(ClientError::FipsDisallowed(
+                    "XChaCha20-Poly1305 is disallowed in FIPS mode",
+                ));
+            }
+            if factors
+                .iter()
+                .any(|f| f.kind() == LocalFactorKind::YubiKeyChallenge)
+            {
+                return Err(ClientError::FipsDisallowed(
+                    "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+                ));
+            }
+            s
+        } else {
+            cipher_suite.unwrap_or(Vgdb1CipherSuite::XChaCha20Poly1305)
+        };
+
+        let mut plain_client = Self::unlock_plain_sqlite(path_ref, slot_id, factors, false).await?;
+        verify_store_integrity_and_audit(plain_client.store().provider(), true, false).await?;
+        plain_client.store().checkpoint_truncate().await?;
+
+        let db_id = plain_client.db_id;
+        let unlocked_slot_id = plain_client.slot_id;
+        let local_mk = KeyBytes::new(*plain_client.require_mk()?.expose());
+        plain_client.lock();
+        drop(plain_client);
+
+        let owned_path = path_ref.to_path_buf();
+        let sqlite_bytes =
+            tokio::task::spawn_blocking(move || -> Result<Zeroizing<Vec<u8>>, ClientError> {
+                let mut f = crate::config::open_regular_nofollow_readonly(&owned_path)?;
+                let meta = f
+                    .metadata()
+                    .map_err(|_| ClientError::Io("failed stating plaintext .vgdb"))?;
+                if meta.len() < 100 || meta.len() > vaelsguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
+                    return Err(ClientError::InvalidInput(
+                        "plaintext .vgdb size out of bounds",
+                    ));
+                }
+                let len_usize = usize::try_from(meta.len())
+                    .map_err(|_| ClientError::InvalidInput("plaintext .vgdb size overflow"))?;
+                let mut buf = Zeroizing::new(Vec::with_capacity(len_usize + 1));
+                std::io::Read::by_ref(&mut f)
+                    .take(vaelsguard_seal::MAX_VGDB1_PLAINTEXT_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|_| ClientError::Io("failed reading plaintext .vgdb"))?;
+                if buf.len() as u64 > vaelsguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
+                    return Err(ClientError::InvalidInput(
+                        "plaintext .vgdb exceeds 256 MiB limit",
+                    ));
+                }
+                // Checkpointed legacy `.vgdb` files may still carry WAL header format markers
+                // `[18..20] = [2, 2]`. Normalize them to `[1, 1]` in RAM so `sqlite3_deserialize`
+                // loads into the non-WAL in-memory pager cleanly after `checkpoint_truncate()`.
+                if buf.len() >= 100 && (buf[18] == 2 || buf[19] == 2) {
+                    buf[18] = 1;
+                    buf[19] = 1;
+                }
+                Ok(buf)
+            })
+            .await
+            .map_err(|_| ClientError::Io("plaintext read task failed"))??;
+
+        let ram_pool = RamSqlitePool::open_ram_from_bytes(sqlite_bytes).await?;
+        let store = open_with_pool(
+            VaultSqlitePool::RamEncrypted(Arc::clone(&ram_pool)),
+            OpenOptions {
+                store_kind: StoreKind::LocalSingleUser,
+                litestream_managed: false,
+                ..OpenOptions::default()
+            },
+            false,
+        )
+        .await?;
+
+        let ram_client = Self {
+            store,
+            db_id,
+            slot_id: unlocked_slot_id,
+            local_tenant_id: Id::from_bytes(db_id),
+            local_mk: Some(KeyBytes::new(*local_mk.expose())),
+            fips_mode: false,
+            is_vgdb1: true,
+            persister: None,
+            db_path: Some(path_ref.to_path_buf()),
+        };
+
+        if fips_mode {
+            ram_client
+                .upgrade_ram_envelopes_to_fips(unlocked_slot_id, factors, &local_mk)
+                .await?;
+        }
+
+        let now = floor_micros(Timestamp::now_utc())?;
+        let audit = ram_client.make_audit(
+            None,
+            "local.seal",
+            Some("local_unlock_slot"),
+            Some(unlocked_slot_id),
+            now,
+        );
+        ram_client.store.append_audit(audit).await?;
+
+        let snapshot = ram_pool.snapshot_full().await?;
+        let flags = if fips_mode { VGDB1_FLAG_FIPS_MODE } else { 0 };
+        let kdf_policy = if fips_mode {
+            Vgdb1KdfPolicy::Fips
+        } else {
+            Vgdb1KdfPolicy::Standard
+        };
+        let (_, unlock_slots) = build_vgdb1_slots_from_rows(
+            &snapshot.slots,
+            &snapshot.hints,
+            Some(db_id),
+            fips_mode,
+            kdf_policy,
+        )?;
+
+        let seal_params = Vgdb1SealParams {
+            flags,
+            cipher_suite: target_suite,
+            kdf_policy,
+            chunk_size: DEFAULT_VGDB1_CHUNK_SIZE,
+            db_id,
+            generation: 1,
+            unlock_slots,
+        };
+        let owned_dest = path_ref.to_path_buf();
+        let mk_for_write = KeyBytes::new(*local_mk.expose());
+        tokio::task::spawn_blocking(move || {
+            write_sealed_vgdb1_locked(
+                &owned_dest,
+                &seal_params,
+                &mk_for_write,
+                &snapshot.sqlite_bytes,
+                true,
+            )?;
+            remove_sqlite_wal_shm_sidecars(&owned_dest);
+            Ok::<(), ClientError>(())
+        })
+        .await
+        .map_err(|_| ClientError::Io("VGDB1 seal write task failed"))??;
+
+        let persister = Arc::new(Vgdb1DiskPersister::new(
+            path_ref.to_path_buf(),
+            db_id,
+            flags,
+            target_suite,
+            kdf_policy,
+            DEFAULT_VGDB1_CHUNK_SIZE,
+            KeyBytes::new(*local_mk.expose()),
+            1,
+        )?);
+        let persister_trait: Arc<dyn Vgdb1Persister> = persister.clone();
+        ram_pool.set_persister(Some(persister_trait));
+
+        let mut final_client = ram_client;
+        final_client.fips_mode = fips_mode;
+        final_client.persister = Some(persister);
+        Ok(final_client)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn upgrade_ram_envelopes_to_fips(
+        &self,
+        unlocked_slot_id: Id,
+        factors: &[LocalFactorInput<'_>],
+        local_mk: &KeyBytes,
+    ) -> Result<(), ClientError> {
+        let slots = self.store.list_local_unlock_slots().await?;
+        let fips_limits = OpenLimits::fips();
+        let std_limits = OpenLimits::standard();
+        let mut new_active_slot_seal: Option<(Id, Vec<u8>, Vec<u8>)> = None;
+
+        for slot in &slots {
+            if slot.status != KeyStatus::Active {
+                continue;
+            }
+            let manifest = FactorManifest::decode(&slot.factor_manifest, &std_limits)?;
+            if manifest
+                .descriptors
+                .iter()
+                .any(|d| d.kind() == LocalFactorKind::YubiKeyChallenge)
+            {
+                return Err(ClientError::FipsDisallowed(
+                    "YubiKey HMAC-SHA1 unlock slot must be revoked before sealing as FIPS",
+                ));
+            }
+            if slot.id == unlocked_slot_id {
+                let db_id = self.db_id;
+                let mk_copy = KeyBytes::new(*local_mk.expose());
+                let owned_factors = to_owned_factors(factors);
+                let mut fips_descriptors = Vec::with_capacity(manifest.descriptors.len());
+                for desc in &manifest.descriptors {
+                    let upgraded = match desc {
+                        LocalFactorDescriptor::Password { .. } => {
+                            let mut fresh_salt = [0u8; 32];
+                            getrandom::fill(&mut fresh_salt)
+                                .map_err(|_| ClientError::Io("rng failure"))?;
+                            LocalFactorDescriptor::PasswordPbkdf2 {
+                                iterations: DEFAULT_FIPS_PBKDF2_ITERATIONS,
+                                salt: fresh_salt,
+                            }
+                        }
+                        LocalFactorDescriptor::PasswordPbkdf2 { iterations, salt } => {
+                            LocalFactorDescriptor::PasswordPbkdf2 {
+                                iterations: (*iterations).max(DEFAULT_FIPS_PBKDF2_ITERATIONS),
+                                salt: *salt,
+                            }
+                        }
+                        LocalFactorDescriptor::KeyFile { salt }
+                        | LocalFactorDescriptor::KeyFileSha256 { salt } => {
+                            LocalFactorDescriptor::KeyFileSha256 { salt: *salt }
+                        }
+                        LocalFactorDescriptor::Fido2HmacSecret { salt } => {
+                            LocalFactorDescriptor::Fido2HmacSecret { salt: *salt }
+                        }
+                        LocalFactorDescriptor::OsKeyring { salt } => {
+                            LocalFactorDescriptor::OsKeyring { salt: *salt }
+                        }
+                        LocalFactorDescriptor::Recovery { salt } => {
+                            LocalFactorDescriptor::Recovery { salt: *salt }
+                        }
+                        LocalFactorDescriptor::YubiKeyChallenge { .. } => {
+                            return Err(ClientError::FipsDisallowed(
+                                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+                            ));
+                        }
+                    };
+                    fips_descriptors.push(upgraded);
+                }
+                let fips_manifest = FactorManifest {
+                    descriptors: fips_descriptors,
+                };
+                let (new_manifest, new_wrapped) = tokio::task::spawn_blocking(move || {
+                    let borrowed: Vec<LocalFactorInput<'_>> = owned_factors
+                        .iter()
+                        .map(OwnedLocalFactor::as_input)
+                        .collect();
+                    seal_local_mk_with_manifest_fips(
+                        &db_id,
+                        unlocked_slot_id,
+                        1,
+                        &mk_copy,
+                        &fips_manifest,
+                        &borrowed,
+                    )
+                })
+                .await
+                .map_err(|_| ClientError::Io("FIPS slot re-seal task failed"))??;
+                new_active_slot_seal = Some((slot.id, new_manifest, new_wrapped));
+            } else {
+                // Other active slots must already satisfy FIPS limits (e.g. Recovery/Fido2/PBKDF2>=600k + Aes256Gcm).
+                FactorManifest::decode(&slot.factor_manifest, &fips_limits)?;
+                VgEnvelope::parse_header(
+                    &slot.wrapped_local_mk,
+                    KeyKind::SymmetricKey,
+                    &fips_limits,
+                )?;
+            }
+        }
+
+        // Scan and re-seal all vaults, key_slots, folders, items, versions, and attachments.
+        let vaults = self.list_vaults().await?;
+        let mut key_slot_updates: Vec<(Id, Vec<u8>)> = Vec::new();
+        let mut folder_updates: Vec<(Id, Vec<u8>)> = Vec::new();
+        let mut item_meta_updates: Vec<(Id, Vec<u8>)> = Vec::new();
+        let mut version_updates: Vec<(Id, Vec<u8>)> = Vec::new();
+        let mut attachment_updates: Vec<(Id, Vec<u8>, Vec<u8>)> = Vec::new();
+
+        for vault in &vaults {
+            let key_slots = self
+                .store
+                .list_key_slots(self.local_tenant_id, vault.id)
+                .await?;
+            let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
+            for ks in &key_slots {
+                if ks.slot_layer == SlotLayer::VaultDek
+                    && ks.principal_kind == PrincipalKind::LocalMk
+                    && ks.status != KeyStatus::Revoked
+                {
+                    let aad = ContextAad::key_slot(
+                        ks.tenant_id,
+                        ks.vault_id,
+                        ks.slot_layer,
+                        ks.id,
+                        ks.dek_id,
+                        ks.dek_epoch,
+                        ks.principal_kind,
+                        ks.principal_id,
+                        ks.recipient_key_id,
+                    )?;
+                    let (_hdr, pt) = VgEnvelope::open(
+                        KeyMaterial::Symmetric(local_mk),
+                        KeyKind::SymmetricKey,
+                        &std_limits,
+                        &aad,
+                        &ks.wrapped_dek,
+                    )?;
+                    let re_sealed = VgEnvelope::seal(
+                        &SealConfig::symmetric_fips(),
+                        KeyMaterial::Symmetric(local_mk),
+                        &HeaderExt {
+                            kek_id: Some("local-mk-v1".to_owned()),
+                            dek_id: Some(ks.dek_id),
+                            dek_epoch: Some(ks.dek_epoch),
+                            slot_id: Some(ks.id),
+                            ..HeaderExt::default()
+                        },
+                        &aad,
+                        pt.expose(),
+                    )?;
+                    key_slot_updates.push((ks.id, re_sealed));
+                }
+            }
+
+            let folders = self
+                .store
+                .list_folders(self.local_tenant_id, vault.id, true)
+                .await?;
+            for f in folders {
+                let dek = self.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, f.dek_epoch)?;
+                let aad = ContextAad::folder_label(
+                    f.tenant_id,
+                    f.vault_id,
+                    f.id,
+                    f.dek_epoch,
+                    f.row_version,
+                )?;
+                let (_hdr, pt) = VgEnvelope::open(
+                    KeyMaterial::Symmetric(dek),
+                    KeyKind::SymmetricKey,
+                    &std_limits,
+                    &aad,
+                    &f.label_cipher,
+                )?;
+                let re_sealed = VgEnvelope::seal(
+                    &SealConfig::symmetric_fips(),
+                    KeyMaterial::Symmetric(dek),
+                    &HeaderExt::default(),
+                    &aad,
+                    pt.expose(),
+                )?;
+                folder_updates.push((f.id, re_sealed));
+            }
+
+            let items = self
+                .store
+                .list_items(self.local_tenant_id, vault.id, true)
+                .await?;
+            for item in items {
+                if item.item_kind == VaultItemKind::Key
+                    && let Ok(km) = self
+                        .store
+                        .read_key_meta(self.local_tenant_id, vault.id, item.id)
+                        .await
+                {
+                    let alg_lower = km.algorithm.to_ascii_lowercase();
+                    if km.key_usage == KeyUsage::Age
+                        || alg_lower.contains("ed25519")
+                        || alg_lower.contains("x25519")
+                        || alg_lower == "age"
+                    {
+                        return Err(ClientError::FipsDisallowed(
+                            "Ed25519/X25519/age key present in vault",
+                        ));
+                    }
+                }
+
+                let meta_dek =
+                    self.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, item.dek_epoch)?;
+                let meta_aad = ContextAad::item_metadata(
+                    item.tenant_id,
+                    item.vault_id,
+                    item.folder_id,
+                    item.item_kind,
+                    item.id,
+                    item.dek_epoch,
+                    item.row_version,
+                )?;
+                let (_hdr, meta_pt) = VgEnvelope::open(
+                    KeyMaterial::Symmetric(meta_dek),
+                    KeyKind::SymmetricKey,
+                    &std_limits,
+                    &meta_aad,
+                    &item.metadata_cipher,
+                )?;
+                let re_sealed_meta = VgEnvelope::seal(
+                    &SealConfig::symmetric_fips(),
+                    KeyMaterial::Symmetric(meta_dek),
+                    &HeaderExt::default(),
+                    &meta_aad,
+                    meta_pt.expose(),
+                )?;
+                item_meta_updates.push((item.id, re_sealed_meta));
+
+                let raw_versions = list_raw_item_versions_for_reseal(
+                    self.store.provider(),
+                    self.local_tenant_id,
+                    vault.id,
+                    item.id,
+                )
+                .await?;
+                for ver in raw_versions {
+                    let ver_dek =
+                        self.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, ver.dek_epoch)?;
+                    let ver_aad = ContextAad::item_version(
+                        ver.tenant_id,
+                        ver.vault_id,
+                        ver.item_kind,
+                        ver.item_id,
+                        ver.id,
+                        ver.version_num,
+                        ver.dek_id,
+                        ver.dek_epoch,
+                    )?;
+                    let (_hdr, ver_pt) = VgEnvelope::open(
+                        KeyMaterial::Symmetric(ver_dek),
+                        KeyKind::SymmetricKey,
+                        &std_limits,
+                        &ver_aad,
+                        &ver.ciphertext,
+                    )?;
+                    let decoded_payload =
+                        PayloadCodec::decode_for_item_kind(ver_pt.expose(), ver.item_kind)?;
+                    validate_payload_fips_flag(&decoded_payload, true)?;
+
+                    let re_sealed_ver = VgEnvelope::seal(
+                        &SealConfig::symmetric_fips(),
+                        KeyMaterial::Symmetric(ver_dek),
+                        &HeaderExt {
+                            dek_id: Some(ver.dek_id),
+                            dek_epoch: Some(ver.dek_epoch),
+                            ..HeaderExt::default()
+                        },
+                        &ver_aad,
+                        ver_pt.expose(),
+                    )?;
+                    version_updates.push((ver.id, re_sealed_ver));
+                }
+
+                let att_metas = self
+                    .store
+                    .list_attachment_meta(self.local_tenant_id, vault.id, item.id)
+                    .await?;
+                for am in att_metas {
+                    let att = self
+                        .store
+                        .get_attachment(self.local_tenant_id, vault.id, am.id)
+                        .await?;
+                    let att_dek = self.unwrap_vault_dek_cached(
+                        &key_slots,
+                        &mut dek_cache,
+                        att.meta.dek_epoch,
+                    )?;
+                    let m_aad = ContextAad::attachment_meta(
+                        att.meta.tenant_id,
+                        att.meta.vault_id,
+                        att.meta.item_id,
+                        att.meta.id,
+                        att.meta.dek_id,
+                        att.meta.dek_epoch,
+                    )?;
+                    let (_hdr, m_pt) = VgEnvelope::open(
+                        KeyMaterial::Symmetric(att_dek),
+                        KeyKind::SymmetricKey,
+                        &std_limits,
+                        &m_aad,
+                        &att.meta.meta_cipher,
+                    )?;
+                    let re_sealed_m = VgEnvelope::seal(
+                        &SealConfig::symmetric_fips(),
+                        KeyMaterial::Symmetric(att_dek),
+                        &HeaderExt::default(),
+                        &m_aad,
+                        m_pt.expose(),
+                    )?;
+
+                    let d_aad = ContextAad::attachment(
+                        att.meta.tenant_id,
+                        att.meta.vault_id,
+                        att.meta.item_id,
+                        att.meta.id,
+                        att.meta.dek_id,
+                        att.meta.dek_epoch,
+                    )?;
+                    let (_hdr, d_pt) = VgEnvelope::open(
+                        KeyMaterial::Symmetric(att_dek),
+                        KeyKind::SymmetricKey,
+                        &OpenLimits::for_attachment(),
+                        &d_aad,
+                        &att.ciphertext,
+                    )?;
+                    let re_sealed_d = VgEnvelope::seal(
+                        &SealConfig::attachment_fips(),
+                        KeyMaterial::Symmetric(att_dek),
+                        &HeaderExt {
+                            dek_id: Some(att.meta.dek_id),
+                            dek_epoch: Some(att.meta.dek_epoch),
+                            ..HeaderExt::default()
+                        },
+                        &d_aad,
+                        d_pt.expose(),
+                    )?;
+                    attachment_updates.push((att.meta.id, re_sealed_m, re_sealed_d));
+                }
+            }
+        }
+
+        // Apply all re-sealed ciphertexts atomically inside one RAM SQLite transaction.
+        apply_fips_reseal_batch(
+            self.store.provider(),
+            FipsResealBatch {
+                active_slot_seal: new_active_slot_seal,
+                key_slot_updates,
+                folder_updates,
+                item_meta_updates,
+                version_updates,
+                attachment_updates,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Zeroize `local_mk` in memory and destroy any RAM-only SQLite connection; subsequent
+    /// operations return [`ClientError::Locked`].
     pub fn lock(&mut self) {
         self.local_mk = None;
+        if let Some(ref p) = self.persister {
+            p.wipe_mk();
+        }
+        if let Some(ram) = self.store.provider().as_ram() {
+            ram.close_and_zeroize();
+        }
     }
 
     /// Returns `true` if `local_mk` has been zeroized via [`Self::lock`].
@@ -402,9 +1528,21 @@ impl LocalVaultClient {
         self.local_mk.is_none()
     }
 
+    /// Returns `true` if this vault enforces strict `FIPS_MODE`.
+    #[must_use]
+    pub const fn is_fips_mode(&self) -> bool {
+        self.fips_mode
+    }
+
+    /// Returns `true` if this vault is backed by a whole-file `VGDB1` encrypted container.
+    #[must_use]
+    pub const fn is_vgdb1_container(&self) -> bool {
+        self.is_vgdb1
+    }
+
     /// Borrow the underlying [`SqliteVaultStore`].
     #[must_use]
-    pub const fn store(&self) -> &SqliteVaultStore {
+    pub const fn store(&self) -> &SqliteVaultStore<VaultSqlitePool> {
         &self.store
     }
 
@@ -430,13 +1568,62 @@ impl LocalVaultClient {
         self.local_mk.as_ref().ok_or(ClientError::Locked)
     }
 
-    /// Construct a [`LocalVaultClient`] from already-opened parts (used by provider-based unlock).
+    pub(crate) const fn seal_config_symmetric(&self) -> SealConfig {
+        if self.fips_mode {
+            SealConfig::symmetric_fips()
+        } else {
+            SealConfig::symmetric_default()
+        }
+    }
+
+    pub(crate) const fn seal_config_attachment(&self) -> SealConfig {
+        if self.fips_mode {
+            SealConfig::attachment_fips()
+        } else {
+            SealConfig::attachment_default()
+        }
+    }
+
+    pub(crate) const fn open_limits(&self) -> OpenLimits {
+        if self.fips_mode {
+            OpenLimits::fips()
+        } else {
+            OpenLimits::standard()
+        }
+    }
+
+    pub(crate) const fn open_limits_attachment(&self) -> OpenLimits {
+        if self.fips_mode {
+            OpenLimits::for_attachment_fips()
+        } else {
+            OpenLimits::for_attachment()
+        }
+    }
+
+    pub(crate) fn validate_payload_for_fips(&self, payload: &Payload) -> Result<(), ClientError> {
+        validate_payload_fips_flag(payload, self.fips_mode)
+    }
+
+    /// Begin a scoped batch persistence guard for multi-step mutations on `VGDB1` containers
+    /// (returns `Ok(None)` on legacy plaintext SQLite pools).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the RAM pool is tainted or closed.
+    pub fn begin_batch(&self) -> Result<Option<BatchPersistGuard>, ClientError> {
+        match self.store.provider().as_ram() {
+            Some(ram) => Ok(Some(ram.begin_batch()?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Construct a [`LocalVaultClient`] from already-opened plain-SQLite parts (used by provider-based unlock).
     pub(crate) const fn from_parts(
-        store: SqliteVaultStore,
+        store: SqliteVaultStore<VaultSqlitePool>,
         db_id: [u8; 16],
         slot_id: Id,
         local_tenant_id: Id,
         local_mk: KeyBytes,
+        db_path: Option<PathBuf>,
     ) -> Self {
         Self {
             store,
@@ -444,6 +1631,10 @@ impl LocalVaultClient {
             slot_id,
             local_tenant_id,
             local_mk: Some(local_mk),
+            fips_mode: false,
+            is_vgdb1: false,
+            persister: None,
+            db_path,
         }
     }
 
@@ -459,10 +1650,21 @@ impl LocalVaultClient {
     ) -> Result<VaultLocalUnlockSlot, ClientError> {
         let mk = self.require_mk()?;
         let label = slot_label.trim();
-        if label.is_empty() || label.len() > 128 {
+        if validate_slot_label(label).is_err() {
             return Err(ClientError::InvalidInput("invalid unlock slot label"));
         }
         let existing = self.store.list_local_unlock_slots().await?;
+        if self.is_vgdb1
+            && existing
+                .iter()
+                .filter(|s| s.status == KeyStatus::Active)
+                .count()
+                >= MAX_VGDB1_SLOTS
+        {
+            return Err(ClientError::InvalidInput(
+                "maximum 64 active VGDB1 unlock slots reached",
+            ));
+        }
         let mut now = floor_micros(Timestamp::now_utc())?;
         if let Some(max_ts) = existing.iter().map(|s| s.created_at).max()
             && now <= max_ts
@@ -471,6 +1673,7 @@ impl LocalVaultClient {
         }
         let slot_id = Id::now_v7();
         let db_id = self.db_id;
+        let fips_mode = self.fips_mode;
         let owned_factors = to_owned_factors(factors);
         let mk_for_seal = KeyBytes::new(*mk.expose());
         let (factor_manifest, wrapped_local_mk) = tokio::task::spawn_blocking(move || {
@@ -478,15 +1681,26 @@ impl LocalVaultClient {
                 .iter()
                 .map(OwnedLocalFactor::as_input)
                 .collect();
-            combine_factors_and_seal_local_mk(
-                &db_id,
-                slot_id,
-                1,
-                &mk_for_seal,
-                &borrowed,
-                password_params,
-                CipherId::XChaCha20Poly1305,
-            )
+            if fips_mode {
+                combine_factors_and_seal_local_mk_fips(
+                    &db_id,
+                    slot_id,
+                    1,
+                    &mk_for_seal,
+                    &borrowed,
+                    DEFAULT_FIPS_PBKDF2_ITERATIONS,
+                )
+            } else {
+                combine_factors_and_seal_local_mk(
+                    &db_id,
+                    slot_id,
+                    1,
+                    &mk_for_seal,
+                    &borrowed,
+                    password_params,
+                    CipherId::XChaCha20Poly1305,
+                )
+            }
         })
         .await
         .map_err(|_| ClientError::Io("local mk seal task failed"))??;
@@ -574,7 +1788,7 @@ impl LocalVaultClient {
             None,
         )?;
         let wrapped_dek = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(mk),
             &HeaderExt {
                 kek_id: Some("local-mk-v1".to_owned()),
@@ -717,7 +1931,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(mk),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &aad,
             &slot.wrapped_dek,
         )?;
@@ -774,7 +1988,7 @@ impl LocalVaultClient {
             1,
         )?;
         let label_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &aad,
@@ -803,7 +2017,7 @@ impl LocalVaultClient {
             now,
         );
         self.store.create_folder(&folder, Some(audit)).await?;
-        Self::folder_to_dto(&folder, &dek)
+        Self::folder_to_dto_with_limits(&folder, &dek, &self.open_limits())
     }
 
     /// List and decrypt folder labels in a local vault.
@@ -831,7 +2045,11 @@ impl LocalVaultClient {
         let mut out = Vec::with_capacity(folders.len());
         for f in folders {
             let dek = self.unwrap_vault_dek_cached(&slots, &mut dek_cache, f.dek_epoch)?;
-            out.push(Self::folder_to_dto(&f, dek)?);
+            out.push(Self::folder_to_dto_with_limits(
+                &f,
+                dek,
+                &self.open_limits(),
+            )?);
         }
         Ok(out)
     }
@@ -899,9 +2117,10 @@ impl LocalVaultClient {
             return Err(ClientError::InvalidInput("item_kind mismatch"));
         }
         let payload = payload_dto.into_payload()?;
+        self.validate_payload_for_fips(&payload)?;
         let encoded_payload = PayloadCodec::encode(&payload)?;
 
-        let (key_meta, cert_meta) = build_local_aux_meta(
+        let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
             item_id,
@@ -911,6 +2130,7 @@ impl LocalVaultClient {
             req.cert_meta.as_ref(),
             now,
             false,
+            self.fips_mode,
         )?;
 
         let ver_aad = ContextAad::item_version(
@@ -924,7 +2144,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let ciphertext = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt {
                 dek_id: Some(vault.current_dek_id),
@@ -953,7 +2173,7 @@ impl LocalVaultClient {
             1,
         )?;
         let metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &meta_aad,
@@ -1021,7 +2241,7 @@ impl LocalVaultClient {
             })
             .await?;
 
-        Self::item_to_summary(&item, &dek)
+        Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())
     }
 
     /// Update an item in a local vault (appends a new version and re-seals metadata).
@@ -1066,7 +2286,7 @@ impl LocalVaultClient {
         }
         let payload = payload_dto.into_payload()?;
         let encoded_payload = PayloadCodec::encode(&payload)?;
-        let (key_meta, cert_meta) = build_local_aux_meta(
+        let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
             item_id,
@@ -1076,6 +2296,7 @@ impl LocalVaultClient {
             req.cert_meta.as_ref(),
             now,
             false,
+            self.fips_mode,
         )?;
 
         let ver_aad = ContextAad::item_version(
@@ -1089,7 +2310,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let ciphertext = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt {
                 dek_id: Some(vault.current_dek_id),
@@ -1118,7 +2339,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &meta_aad,
@@ -1174,7 +2395,7 @@ impl LocalVaultClient {
             .store
             .get_item(self.local_tenant_id, vault_id, item_id)
             .await?;
-        Self::item_to_summary(&updated, &dek)
+        Self::item_to_summary_with_limits(&updated, &dek, &self.open_limits())
     }
 
     /// List item metadata in a local vault (decrypting `metadata_cipher` only, never secret payload).
@@ -1216,7 +2437,7 @@ impl LocalVaultClient {
                 slots.insert(loaded).as_slice()
             };
             let dek = self.unwrap_vault_dek_cached(slots_ref, &mut dek_cache, item.dek_epoch)?;
-            let dto = Self::item_to_summary(&item, dek)?;
+            let dto = Self::item_to_summary_with_limits(&item, dek, &self.open_limits())?;
             if let Some(q) = &q_lower {
                 let path_match = dto.path.to_ascii_lowercase().contains(q);
                 let title_match = dto
@@ -1243,7 +2464,7 @@ impl LocalVaultClient {
             .get_item(self.local_tenant_id, vault_id, item_id)
             .await?;
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::item_to_summary(&item, &dek)?;
+        let summary = Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())?;
 
         let key_meta = if item.item_kind == VaultItemKind::Key {
             match self
@@ -1429,7 +2650,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &aad,
             &version.ciphertext,
         )?;
@@ -1717,13 +2938,64 @@ impl LocalVaultClient {
         extract_vg_field_from_payload(payload, uri.field.as_deref())
     }
 
-    /// Create a crash-safe single-file SQLite backup via `VACUUM INTO`, integrity check, and atomic rename.
+    /// Create a crash-safe backup at `dest_path` preserving container format (`VGDB1` -> atomic
+    /// `0600` encrypted `VGDB1` via fresh `file_salt`; plaintext SQLite -> `VACUUM INTO`).
     ///
     /// # Errors
-    /// Returns [`ClientError`] if locked, invalid path, or backup fails.
+    /// Returns [`ClientError`] if locked, invalid path, `FIPS_MODE` violated, or backup fails.
     pub async fn backup_to(&self, dest_path: impl AsRef<Path>) -> Result<(), ClientError> {
-        let _ = self.require_mk()?;
-        self.store.backup_to(dest_path.as_ref()).await?;
+        let mk = self.require_mk()?;
+        let dest = dest_path.as_ref();
+        if self.is_vgdb1 {
+            let Some(ram) = self.store.provider().as_ram() else {
+                return Err(ClientError::Store(StoreError::Store));
+            };
+            let Some(ref persister) = self.persister else {
+                return Err(ClientError::Store(StoreError::Store));
+            };
+            verify_store_integrity_and_audit(self.store.provider(), false, false).await?;
+            let snapshot = ram.snapshot_full().await?;
+            let (_, unlock_slots) = build_vgdb1_slots_from_rows(
+                &snapshot.slots,
+                &snapshot.hints,
+                Some(self.db_id),
+                persister.fips_mode(),
+                persister.kdf_policy(),
+            )?;
+            let params = Vgdb1SealParams {
+                flags: if persister.fips_mode() {
+                    VGDB1_FLAG_FIPS_MODE
+                } else {
+                    0
+                },
+                cipher_suite: persister.cipher_suite(),
+                kdf_policy: persister.kdf_policy(),
+                chunk_size: persister.chunk_size(),
+                db_id: self.db_id,
+                generation: 1,
+                unlock_slots,
+            };
+            let dest_owned = dest.to_path_buf();
+            let mk_copy = KeyBytes::new(*mk.expose());
+            tokio::task::spawn_blocking(move || {
+                write_sealed_vgdb1_locked(
+                    &dest_owned,
+                    &params,
+                    &mk_copy,
+                    &snapshot.sqlite_bytes,
+                    false,
+                )
+            })
+            .await
+            .map_err(|_| ClientError::Io("VGDB1 backup task failed"))??;
+            return Ok(());
+        }
+        if self.fips_mode {
+            return Err(ClientError::FipsDisallowed(
+                "plaintext SQLite backup is disallowed in FIPS mode",
+            ));
+        }
+        self.store.backup_to(dest).await?;
         Ok(())
     }
 
@@ -1795,7 +3067,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &old_aad,
             &folder.label_cipher,
         )?;
@@ -1807,7 +3079,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let new_label_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &new_aad,
@@ -1887,7 +3159,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &old_aad,
             &folder.label_cipher,
         )?;
@@ -1899,7 +3171,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let new_label_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &new_aad,
@@ -2093,7 +3365,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &old_aad,
             &item.metadata_cipher,
         )?;
@@ -2107,7 +3379,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let new_metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &new_aad,
@@ -2179,7 +3451,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let meta_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &meta_aad,
@@ -2195,7 +3467,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let ciphertext = VgEnvelope::seal(
-            &SealConfig::attachment_default(),
+            &self.seal_config_attachment(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt {
                 dek_id: Some(vault.current_dek_id),
@@ -2266,7 +3538,11 @@ impl LocalVaultClient {
         let mut out = Vec::with_capacity(metas.len());
         for m in metas {
             let dek = self.unwrap_vault_dek(vault_id, m.dek_epoch).await?;
-            out.push(Self::decrypt_attachment_meta(&m, &dek)?);
+            out.push(Self::decrypt_attachment_meta(
+                &m,
+                &dek,
+                &self.open_limits(),
+            )?);
         }
         Ok(out)
     }
@@ -2286,7 +3562,7 @@ impl LocalVaultClient {
             .get_attachment(self.local_tenant_id, vault_id, attachment_id)
             .await?;
         let dek = self.unwrap_vault_dek(vault_id, att.meta.dek_epoch).await?;
-        let summary = Self::decrypt_attachment_meta(&att.meta, &dek)?;
+        let summary = Self::decrypt_attachment_meta(&att.meta, &dek, &self.open_limits())?;
         let data_aad = ContextAad::attachment(
             att.meta.tenant_id,
             att.meta.vault_id,
@@ -2298,7 +3574,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::for_attachment(),
+            &self.open_limits_attachment(),
             &data_aad,
             &att.ciphertext,
         )?;
@@ -2342,6 +3618,7 @@ impl LocalVaultClient {
     fn decrypt_attachment_meta(
         m: &vaelsguard_core::VaultAttachmentMeta,
         dek: &KeyBytes,
+        limits: &OpenLimits,
     ) -> Result<AttachmentMetaSummary, ClientError> {
         let aad = ContextAad::attachment_meta(
             m.tenant_id,
@@ -2354,7 +3631,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            limits,
             &aad,
             &m.meta_cipher,
         )?;
@@ -2443,8 +3720,9 @@ impl LocalVaultClient {
         let item_id = Id::now_v7();
         let version_id = Id::now_v7();
 
+        self.validate_payload_for_fips(&payload)?;
         let encoded_payload = PayloadCodec::encode(&payload)?;
-        let (mut key_meta, cert_meta) = build_local_aux_meta(
+        let (mut key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
             item_id,
@@ -2454,6 +3732,7 @@ impl LocalVaultClient {
             cert_meta_in,
             now,
             key_revoked_at.is_some(),
+            self.fips_mode,
         )?;
         if let (Some(rev), Some(km)) = (key_revoked_at, &mut key_meta) {
             km.revoked_at = Some(rev);
@@ -2470,7 +3749,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let ciphertext = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt {
                 dek_id: Some(vault.current_dek_id),
@@ -2499,7 +3778,7 @@ impl LocalVaultClient {
             1,
         )?;
         let metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &meta_aad,
@@ -2660,8 +3939,9 @@ impl LocalVaultClient {
         let now = floor_micros(Timestamp::now_utc())?;
         let version_id = Id::now_v7();
 
+        self.validate_payload_for_fips(&payload)?;
         let encoded_payload = PayloadCodec::encode(&payload)?;
-        let (key_meta, cert_meta) = build_local_aux_meta(
+        let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
             item_id,
@@ -2671,6 +3951,7 @@ impl LocalVaultClient {
             cert_meta_in,
             now,
             false,
+            self.fips_mode,
         )?;
 
         let ver_aad = ContextAad::item_version(
@@ -2684,7 +3965,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let ciphertext = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt {
                 dek_id: Some(vault.current_dek_id),
@@ -2713,7 +3994,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &meta_aad,
@@ -2805,7 +4086,7 @@ impl LocalVaultClient {
             return Err(ClientError::Conflict);
         }
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::item_to_summary(&item, &dek)?;
+        let summary = Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())?;
         let current = self
             .reveal_item_payload_raw(vault_id, item_id, None, true)
             .await?;
@@ -2983,7 +4264,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(&dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &self.open_limits(),
             &old_aad,
             &item.metadata_cipher,
         )?;
@@ -2997,7 +4278,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let new_metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&dek),
             &HeaderExt::default(),
             &new_aad,
@@ -3101,12 +4382,13 @@ impl LocalVaultClient {
             _ => return Err(ClientError::InvalidInput("item is not a login")),
         }
         .ok_or(ClientError::NotFound)?;
-        Ok(compute_totp(
+        Ok(compute_totp_fips(
             totp.alg.into(),
             &totp.secret,
             unix_secs,
             totp.period_secs,
             totp.digits,
+            self.fips_mode,
         )?)
     }
 
@@ -3131,7 +4413,7 @@ impl LocalVaultClient {
             return Err(ClientError::InvalidInput("item is not a login"));
         }
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::item_to_summary(&item, &dek)?;
+        let summary = Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())?;
         let payload = self
             .reveal_item_payload_raw(vault_id, item_id, None, true)
             .await?;
@@ -3149,6 +4431,7 @@ impl LocalVaultClient {
         };
 
         let counter_used = hotp.counter;
+        validate_totp_alg_fips(hotp.alg, self.fips_mode)?;
         hotp.counter = counter_used.checked_add(1).ok_or(ClientError::Conflict)?;
 
         let updated_payload = Payload::Extended {
@@ -3188,7 +4471,7 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
         )?;
         let ciphertext = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&cur_dek),
             &HeaderExt {
                 dek_id: Some(vault.current_dek_id),
@@ -3218,7 +4501,7 @@ impl LocalVaultClient {
             next_row_ver,
         )?;
         let metadata_cipher = VgEnvelope::seal(
-            &SealConfig::symmetric_default(),
+            &self.seal_config_symmetric(),
             KeyMaterial::Symmetric(&cur_dek),
             &HeaderExt::default(),
             &meta_aad,
@@ -3264,11 +4547,12 @@ impl LocalVaultClient {
             })
             .await?;
 
-        Ok(compute_hotp(
+        Ok(compute_hotp_fips(
             hotp.alg.into(),
             &hotp.secret,
             counter_used,
             hotp.digits,
+            self.fips_mode,
         )?)
     }
 
@@ -3283,6 +4567,18 @@ impl LocalVaultClient {
         hibp::check_password_offline(password, hashlist_path)
     }
 
+    /// FIPS-aware offline HIBP breach check bound to this client's `fips_mode` policy.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] when `self.is_fips_mode()`, or [`ClientError`].
+    pub fn check_password_offline_in_mode(
+        &self,
+        password: &SecretBytes,
+        hashlist_path: &Path,
+    ) -> Result<BreachResult, ClientError> {
+        hibp::check_password_offline_for_mode(password, hashlist_path, self.fips_mode)
+    }
+
     /// Opt-in online HIBP k-anonymity password check (`Add-Padding: true`, zero redirects, 5s timeout).
     ///
     /// # Errors
@@ -3291,6 +4587,41 @@ impl LocalVaultClient {
         password: &SecretBytes,
     ) -> Result<BreachResult, ClientError> {
         hibp::check_password_online_hibp(password).await
+    }
+
+    /// FIPS-aware online HIBP breach check bound to this client's `fips_mode` policy.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] when `self.is_fips_mode()`, or [`ClientError`].
+    pub async fn check_password_online_hibp_in_mode(
+        &self,
+        password: &SecretBytes,
+    ) -> Result<BreachResult, ClientError> {
+        hibp::check_password_online_hibp_for_mode(password, self.fips_mode).await
+    }
+
+    /// Generate a Litestream replication YAML configuration for this database (refuses `VGDB1` and
+    /// `FIPS_MODE` databases).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] in `FIPS_MODE`, [`ClientError::InvalidInput`] on
+    /// `VGDB1` or invalid URLs/paths, or [`ClientError::NotFound`] if the DB path is missing.
+    pub fn generate_litestream_config(&self, replica_url: &str) -> Result<String, ClientError> {
+        if self.fips_mode {
+            return Err(ClientError::FipsDisallowed(
+                "litestream replication is disallowed in FIPS mode",
+            ));
+        }
+        if self.is_vgdb1 {
+            return Err(ClientError::InvalidInput(
+                "litestream is incompatible with VGDB1 encrypted containers; use --plain-sqlite",
+            ));
+        }
+        let path = self
+            .db_path
+            .as_deref()
+            .ok_or(ClientError::InvalidInput("litestream requires a disk path"))?;
+        generate_litestream_config(path, replica_url)
     }
 
     /// Insert or update an active [`VaultAgentPolicy`] (`vault_agent_policy`).
@@ -3580,9 +4911,10 @@ impl LocalVaultClient {
             })
     }
 
-    pub(crate) fn folder_to_dto(
+    pub(crate) fn folder_to_dto_with_limits(
         folder: &VaultFolder,
         dek: &KeyBytes,
+        limits: &OpenLimits,
     ) -> Result<FolderDto, ClientError> {
         let aad = ContextAad::folder_label(
             folder.tenant_id,
@@ -3594,7 +4926,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            limits,
             &aad,
             &folder.label_cipher,
         )?;
@@ -3617,9 +4949,10 @@ impl LocalVaultClient {
         })
     }
 
-    pub(crate) fn item_to_summary(
+    pub(crate) fn item_to_summary_with_limits(
         item: &VaultItem,
         dek: &KeyBytes,
+        limits: &OpenLimits,
     ) -> Result<ItemSummaryDto, ClientError> {
         let aad = ContextAad::item_metadata(
             item.tenant_id,
@@ -3633,7 +4966,7 @@ impl LocalVaultClient {
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            limits,
             &aad,
             &item.metadata_cipher,
         )?;
@@ -3811,8 +5144,110 @@ async fn unlock_slot_blocking(
     .map_err(|_| ClientError::AuthFailed)
 }
 
+async fn unlock_vgdb1_slot_blocking(
+    db_id: [u8; 16],
+    slot: &vaelsguard_seal::Vgdb1UnlockSlot,
+    factors: &[LocalFactorInput<'_>],
+    limits: OpenLimits,
+) -> Result<KeyBytes, ClientError> {
+    let target_slot_id = slot.slot_id;
+    let mk_epoch = slot.mk_epoch;
+    let manifest_bytes = slot.factor_manifest.clone();
+    let wrapped_mk = slot.wrapped_local_mk.clone();
+    let owned_factors = to_owned_factors(factors);
+    tokio::task::spawn_blocking(move || {
+        let borrowed: Vec<LocalFactorInput<'_>> = owned_factors
+            .iter()
+            .map(OwnedLocalFactor::as_input)
+            .collect();
+        unlock_local_mk(
+            &db_id,
+            target_slot_id,
+            mk_epoch,
+            &manifest_bytes,
+            &wrapped_mk,
+            &borrowed,
+            &limits,
+        )
+    })
+    .await
+    .map_err(|_| ClientError::Io("local mk unlock task failed"))?
+    .map_err(|e| match e {
+        vaelsguard_seal::SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
+        _ => ClientError::AuthFailed,
+    })
+}
+
+pub(crate) fn validate_payload_fips_flag(
+    payload: &Payload,
+    fips_mode: bool,
+) -> Result<(), ClientError> {
+    if !fips_mode {
+        return Ok(());
+    }
+    match payload {
+        Payload::Login(l) => {
+            if let Some(ref t) = l.totp {
+                validate_totp_alg_fips(t.alg, true)?;
+            }
+        }
+        Payload::Passkey(pk) => {
+            if pk.alg == PasskeyAlg::Ed25519 {
+                return Err(ClientError::FipsDisallowed(
+                    "Ed25519 passkeys are disallowed in FIPS mode",
+                ));
+            }
+        }
+        Payload::Key(kb) => {
+            validate_key_body_fips(kb)?;
+        }
+        Payload::Extended { inner, hotp, .. } => {
+            if let Some(h) = hotp {
+                validate_totp_alg_fips(h.alg, true)?;
+            }
+            validate_payload_fips_flag(inner, true)?;
+        }
+        Payload::Secret(_)
+        | Payload::Note(_)
+        | Payload::Certificate(_)
+        | Payload::FolderLabel(_)
+        | Payload::ItemMetadata(_)
+        | Payload::AttachmentMeta(_)
+        | Payload::WrappedDek(_)
+        | Payload::PrincipalKeyBackup(_)
+        | Payload::WrappedLocalMk(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_key_body_fips(kb: &KeyBody) -> Result<(), ClientError> {
+    if kb.key_usage == KeyUsage::Age {
+        return Err(ClientError::FipsDisallowed(
+            "age keys are disallowed in FIPS mode",
+        ));
+    }
+    if matches!(
+        kb.format,
+        KeyBodyFormat::SshParsed {
+            alg: SshKeyAlg::Ed25519,
+            ..
+        }
+    ) {
+        return Err(ClientError::FipsDisallowed(
+            "Ed25519 SSH keys are disallowed in FIPS mode",
+        ));
+    }
+    let alg_lower = kb.algorithm.to_ascii_lowercase();
+    if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
+        return Err(ClientError::FipsDisallowed(
+            "Ed25519/X25519/age keys are disallowed in FIPS mode",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_local_aux_meta(
+pub(crate) fn build_local_aux_meta_for_mode(
     tenant_id: Id,
     vault_id: Id,
     item_id: Id,
@@ -3822,7 +5257,21 @@ pub(crate) fn build_local_aux_meta(
     cert_meta_in: Option<&CertMetaInputDto>,
     now: Timestamp,
     allow_revoked_public_placeholder: bool,
+    fips_mode: bool,
 ) -> Result<(Option<VaultKeyMeta>, Option<VaultCertMeta>), ClientError> {
+    validate_payload_fips_flag(payload, fips_mode)?;
+    if fips_mode && let Some(km) = key_meta_in {
+        let alg_lower = km.algorithm.to_ascii_lowercase();
+        if km.key_usage == KeyUsage::Age
+            || alg_lower.contains("ed25519")
+            || alg_lower.contains("x25519")
+            || alg_lower == "age"
+        {
+            return Err(ClientError::FipsDisallowed(
+                "Ed25519/X25519/age keys are disallowed in FIPS mode",
+            ));
+        }
+    }
     let inner_payload = unwrap_extended_inner(payload);
     let key_meta = if item_kind == VaultItemKind::Key {
         Some(build_local_key_meta(
@@ -3993,6 +5442,15 @@ pub fn generate_litestream_config(
     db_path: &Path,
     replica_url: &str,
 ) -> Result<String, ClientError> {
+    if db_path.exists()
+        && let Ok(DetectedContainer::Vgdb1) = sniff_container_format(db_path)
+        && let Ok(hdr) = read_vgdb1_header_unverified(db_path)
+        && hdr.fips_mode()
+    {
+        return Err(ClientError::FipsDisallowed(
+            "litestream replication is disallowed on FIPS VGDB1 containers",
+        ));
+    }
     let db_str = db_path
         .to_str()
         .ok_or(ClientError::InvalidInput("db_path must be valid UTF-8"))?;

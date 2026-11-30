@@ -117,11 +117,37 @@ pub async fn merge_vgdb(
     vault_slug: &str,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
+    merge_vgdb_with_options(dst, src, vault_slug, strategy, false).await
+}
+
+/// Merge `vault_slug` from unlocked source `src` `.vgdb` into unlocked destination `dst` `.vgdb`
+/// with optional strict `require_fips` policy enforcement.
+///
+/// # Errors
+/// Returns [`ClientError::FipsDisallowed`] when `dst` is FIPS and `src` is non-FIPS (or
+/// `require_fips` is `true` and either DB is non-FIPS), or [`ClientError`] on lock/DB errors.
+pub async fn merge_vgdb_with_options(
+    dst: &LocalVaultClient,
+    src: &LocalVaultClient,
+    vault_slug: &str,
+    strategy: MergeStrategy,
+    require_fips: bool,
+) -> Result<MergeReport, ClientError> {
     let _ = dst.require_mk()?;
     let _ = src.require_mk()?;
+    if require_fips && (!dst.is_fips_mode() || !src.is_fips_mode()) {
+        return Err(ClientError::FipsDisallowed(
+            "FIPS mode requires both source and destination vaults to be FIPS",
+        ));
+    }
+    if dst.is_fips_mode() && !src.is_fips_mode() {
+        return Err(ClientError::FipsDisallowed(
+            "cannot merge non-FIPS vault into a FIPS vault",
+        ));
+    }
     let src_vault = src.get_vault_by_slug(vault_slug).await?;
     let archive = build_vga1_archive_from_vault(src, src_vault.id).await?;
-    merge_vga1_archive(dst, &archive, vault_slug, strategy).await
+    merge_vga1_archive_inner(dst, &archive, vault_slug, strategy).await
 }
 
 /// Merge a decoded [`Vga1Archive`] into `vault_slug` inside `dst`.
@@ -129,15 +155,30 @@ pub async fn merge_vgdb(
 /// Creates the destination vault if `vault_slug` does not yet exist in `dst`.
 ///
 /// # Errors
-/// Returns [`ClientError`] on lock, invalid data, or DB failure.
-#[allow(clippy::too_many_lines)]
+/// Returns [`ClientError`] on lock, `FIPS_MODE` refusal, invalid data, or DB failure.
 pub async fn merge_vga1_archive(
     dst: &LocalVaultClient,
     archive: &Vga1Archive,
     vault_slug: &str,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
+    if dst.is_fips_mode() {
+        return Err(ClientError::FipsDisallowed(
+            "VGA1 archive merge is disallowed in FIPS mode",
+        ));
+    }
+    merge_vga1_archive_inner(dst, archive, vault_slug, strategy).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn merge_vga1_archive_inner(
+    dst: &LocalVaultClient,
+    archive: &Vga1Archive,
+    vault_slug: &str,
+    strategy: MergeStrategy,
+) -> Result<MergeReport, ClientError> {
     let _ = dst.require_mk()?;
+    let batch = dst.begin_batch()?;
     let mut report = MergeReport::default();
 
     let dst_vault = match dst.get_vault_by_slug(vault_slug).await {
@@ -185,6 +226,7 @@ pub async fn merge_vga1_archive(
             src_item.payload_bytes.expose(),
             src_item.item_kind,
         )?;
+        dst.validate_payload_for_fips(&src_payload)?;
         let src_revoked = src_item
             .key_meta
             .as_ref()
@@ -214,7 +256,8 @@ pub async fn merge_vga1_archive(
         let dst_dek = dst
             .unwrap_vault_dek(dst_vault.id, dst_item.dek_epoch)
             .await?;
-        let dst_summary = LocalVaultClient::item_to_summary(&dst_item, &dst_dek)?;
+        let dst_summary =
+            LocalVaultClient::item_to_summary_with_limits(&dst_item, &dst_dek, &dst.open_limits())?;
         let dst_tags = dst.list_item_tags(dst_vault.id, dst_item.id).await?;
 
         let (dst_key_meta, dst_revoked) = if dst_item.item_kind == VaultItemKind::Key {
@@ -564,6 +607,10 @@ pub async fn merge_vga1_archive(
     );
     dst.store().append_audit(audit).await?;
 
+    if let Some(guard) = batch {
+        guard.finish().await?;
+    }
+
     Ok(report)
 }
 
@@ -637,7 +684,7 @@ async fn load_dst_folders_by_id(
         let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
         for f in &dst_folders {
             let dek = dst.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, f.dek_epoch)?;
-            let dto = LocalVaultClient::folder_to_dto(f, dek)?;
+            let dto = LocalVaultClient::folder_to_dto_with_limits(f, dek, &dst.open_limits())?;
             if let Some(name) = dto.name {
                 dst_by_id.insert(f.id, (f.parent_id, name));
             }

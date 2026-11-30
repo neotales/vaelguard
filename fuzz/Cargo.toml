@@ -149,3 +149,17 @@ path = "fuzz_targets/vgdb1_container_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "dotenv_parser"
+path = "fuzz_targets/dotenv_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shell_config_parser"
+path = "fuzz_targets/shell_config_parser.rs"
+test = false
+doc = false
+bench = false

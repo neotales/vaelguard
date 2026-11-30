@@ -24,7 +24,7 @@ use vaelsguard_core::{
     timestamp_to_unix_micros, validate_and_normalize_icon, validate_icon_id, validate_tag_key,
     validate_tag_value,
 };
-use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, VgEnvelope};
 use zeroize::Zeroizing;
 
 use crate::config::{current_uid, validate_config_path};
@@ -421,6 +421,7 @@ pub async fn build_vga1_archive_from_vault(
 
     let key_slots = client.store().list_key_slots(tenant_id, vault_id).await?;
     let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
+    let open_limits = client.open_limits();
 
     let folders_raw = client
         .store()
@@ -434,7 +435,7 @@ pub async fn build_vga1_archive_from_vault(
         let (_hdr, pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &open_limits,
             &aad,
             &f.label_cipher,
         )?;
@@ -479,7 +480,7 @@ pub async fn build_vga1_archive_from_vault(
         let (_hdr, meta_pt) = VgEnvelope::open(
             KeyMaterial::Symmetric(dek),
             KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
+            &open_limits,
             &meta_aad,
             &item.metadata_cipher,
         )?;
@@ -1749,6 +1750,11 @@ pub async fn export_vault_age(
     target: &AgeExportTarget,
     armored: bool,
 ) -> Result<(), ClientError> {
+    if client.is_fips_mode() {
+        return Err(ClientError::FipsDisallowed(
+            "age archive export is disallowed in FIPS mode",
+        ));
+    }
     validate_config_path(out_path)?;
     let archive = build_vga1_archive_from_vault(client, vault_id).await?;
     let out_owned = out_path.to_path_buf();
@@ -1842,6 +1848,11 @@ pub async fn import_vault_age(
     identity: &AgeImportIdentity,
     strategy: MergeStrategy,
 ) -> Result<MergeReport, ClientError> {
+    if client.is_fips_mode() {
+        return Err(ClientError::FipsDisallowed(
+            "age archive import is disallowed in FIPS mode",
+        ));
+    }
     validate_config_path(archive_path)?;
     let path_owned = archive_path.to_path_buf();
     let id_owned = identity.clone();

@@ -413,7 +413,7 @@ pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
     }
 }
 
-fn open_regular_nofollow_readonly(path: &Path) -> Result<File, ClientError> {
+pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, ClientError> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
