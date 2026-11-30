@@ -19,6 +19,8 @@
 15. `daemon_ipc_frame` — `VGDA1` IPC wire frame decoder and request body parser (`decode_frame`, `decode_request`) with `[redacted]` `Debug` checks.
 16. `config_and_hints_parser` — strict XDG `config.json` parser (`parse_config_json`) and local unlock slot factor hint JSON validator (`validate_local_factor_hint_json`).
 17. `vgdb1_container_parser` — `VGDB1` container header parsing (`verify_vgdb1_header_only`, `Vgdb1Header::decode_unverified`), `FIPS_MODE` gating, `FactorManifest` FIPS descriptors (`PasswordPbkdf2` / `KeyFileSha256`, `password_count <= 1`), and Suite 1/2/3 round-trips & tamper rejection.
+18. `dotenv_parser` — pure byte-cursor `.env` parser (`parse_dotenv_bytes`), variable key validation (`validate_dotenv_key`), size/entry/value bounds, and redacted `Debug` sentinel checks.
+19. `shell_config_parser` — `.vaelsguard.toml` parser (`parse_shell_config_toml`), `shell_trust.json` parser (`parse_shell_trust_json`), `__VAELSGUARD_EXPORTED` parser (`parse_exported_env_names`), and unified `validate_shell_env_var` blocklist enforcement.
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

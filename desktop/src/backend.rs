@@ -1318,6 +1318,7 @@ fn map_daemon_err(err: DaemonError) -> ClientError {
             ClientError::AuthFailed
         }
         DaemonError::Forbidden(_) => ClientError::Forbidden,
+        DaemonError::FipsDisallowed(m) => ClientError::FipsDisallowed(m),
         DaemonError::NotFound(_) => ClientError::NotFound,
         DaemonError::Conflict => ClientError::Conflict,
         DaemonError::KeyRevoked => ClientError::KeyRevoked,
@@ -2980,6 +2981,7 @@ impl DesktopBackend {
                         slot_id,
                         idle_ttl_secs: Some(self.config.idle_lock_secs),
                         litestream: litestream_managed,
+                        require_fips: false,
                         factors: wire_factors,
                     })
                     .await

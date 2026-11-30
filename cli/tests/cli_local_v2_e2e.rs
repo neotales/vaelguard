@@ -1209,6 +1209,7 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
                 runtime_dir: rt_dir.clone(),
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
+                require_fips: false,
             },
             Arc::clone(&clipboard) as Arc<dyn vaelsguard_client::ClipboardBackend>,
         )
@@ -1490,7 +1491,7 @@ fn main() {
         "exhausted max-uses token must fail"
     );
 
-    // `pol ls`, `pol token ls`, `pol token revoke`, `pol rm`
+    // `pol ls`, `pol rm`, `pol token ls`, `pol token revoke`
     let pol_ls_out = run_vg(
         &env,
         &["pol", "ls", "--socket-dir", rt_str, "--json"],
@@ -1500,6 +1501,16 @@ fn main() {
     assert_ok(&pol_ls_out, "pol ls");
     let pol_list: Vec<Value> = serde_json::from_slice(&pol_ls_out.stdout).unwrap();
     assert_eq!(pol_list.len(), 1);
+
+    assert_ok(
+        &run_vg(
+            &env,
+            &["pol", "rm", pol_id, "--socket-dir", rt_str],
+            &[],
+            None,
+        ),
+        "pol rm",
+    );
 
     let tok_ls_out = run_vg(
         &env,
@@ -1526,15 +1537,6 @@ fn main() {
             None,
         ),
         "pol token revoke",
-    );
-    assert_ok(
-        &run_vg(
-            &env,
-            &["pol", "rm", pol_id, "--socket-dir", rt_str],
-            &[],
-            None,
-        ),
-        "pol rm",
     );
 
     // 5. `vg l` locks and wipes unlocked session in daemon

@@ -129,6 +129,11 @@ pub async fn sync_vault(
     remote: &RemoteClient,
     remote_vault_id: Id,
 ) -> Result<SyncReport, ClientError> {
+    if local.is_fips_mode() {
+        return Err(ClientError::FipsDisallowed(
+            "remote vault sync is disallowed in FIPS mode",
+        ));
+    }
     let _local_vault = local.get_vault(local_vault_id).await?;
     let remote_vault = remote
         .list_vaults()
