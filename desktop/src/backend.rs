@@ -19,15 +19,18 @@ use p256::SecretKey as P256SecretKey;
 use zeroize::Zeroizing;
 
 use vaelsguard_client::{
-    AgeExportTarget, AgeImportIdentity, AttachmentMetaSummary, ClientError, DbProfile,
-    Fido2PrfProvider, Fido2TokenCliProvider, KeyringPurpose, LocalVaultClient, MergeReport,
+    AgeExportTarget, AgeImportIdentity, AttachmentMetaSummary, ClientError, ClipboardBackend,
+    ClipboardDigestMode, DbProfile, DetectedContainer, Fido2PrfProvider, Fido2TokenCliProvider,
+    InMemoryClipboard, InitVgdbOptions, KeyringPurpose, LocalVaultClient, MergeReport,
     MergeStrategy, OsKeyringProvider, ProviderUnlockInputs, RemoteClient, SyncReport,
-    SystemKeyringProvider, UnlockSlotHint, VaelsguardConfig, YkmanCliProvider, YubiKeyProvider,
-    check_password_offline as client_check_password_offline, default_config_path,
+    SystemKeyringProvider, TimedClipboard, UnlockSlotHint, VaelsguardConfig, VgdbContainerMode,
+    YkmanCliProvider, YubiKeyProvider, check_password_offline_for_mode, default_config_path,
     export_vault_age as client_export_vault_age, generate_litestream_config,
-    import_vault_age as client_import_vault_age, list_unlock_slot_hints, load_config,
-    merge_vgdb as client_merge_vgdb, save_config, store_unlock_password_in_keyring, sync_vault,
-    unlock_with_providers, upsert_slot_factor_hint, validate_config_path,
+    import_vault_age as client_import_vault_age, list_unlock_slot_hints,
+    list_unlock_slot_hints_with_options, load_config, merge_vgdb as client_merge_vgdb,
+    read_vgdb1_header_unverified, save_config, sidecar_lock_path, sniff_container_format,
+    store_unlock_password_in_keyring, sync_vault, unlock_with_required_providers_with_options,
+    upsert_slot_factor_hint, validate_config_path,
 };
 use vaelsguard_core::api::{
     ApiKeyMetaDto, AuditEntryDto, CertMetaInputDto, CreateApiKeyRequestDto, CreateItemRequestDto,
@@ -38,21 +41,22 @@ use vaelsguard_core::api::{
 };
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, CustomField, CustomFieldKind, EncryptionMode,
-    GrantEffect, HotpConfig, Id, KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LocalFactorKind,
-    MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, PasskeyAlg, PasskeyBody, Payload, PayloadCodec,
-    SecretBytes, SecretText, StoreKind, Timestamp, VaultAgentPolicy, VaultAgentToken,
-    VaultAuditInput, VaultIcon, VaultItemKind, VaultKind, VaultLocalUnlockSlot, VaultSecretTag,
-    VaultSlug, VaultStore, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
-    validate_agent_policy,
+    GrantEffect, HotpConfig, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage,
+    KeyVisibility, LocalFactorKind, MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, PasskeyAlg, PasskeyBody,
+    Payload, PayloadCodec, SecretBytes, SecretText, SshKeyAlg, SshPrivateKey, StoreKind, Timestamp,
+    TotpAlg, VaultAgentPolicy, VaultAgentToken, VaultAuditInput, VaultIcon, VaultItemKind,
+    VaultKind, VaultLocalUnlockSlot, VaultSecretTag, VaultSlug, VaultStore, floor_micros,
+    format_rfc3339_micros, parse_rfc3339_micros, validate_agent_policy,
 };
 use vaelsguard_daemon::{
     AgentPolicyDto, DaemonClient, DaemonError, DaemonRequest, DaemonResponse, PingStatus,
-    PolicyUpsertInput, WireFactorInput,
+    PolicyUpsertInput, UnlockedDbDto, WireFactorInput,
 };
 use vaelsguard_seal::{
     BreachResult, CipherId, FactorManifest, GeneratedSecret, LocalFactorDescriptor,
     LocalFactorInput, LocalPasswordParams, PassphraseGenConfig, PasswordGenConfig, TotpCode,
-    generate_passphrase, generate_password, seal_local_mk_with_manifest, yubikey_domain_challenge,
+    Vgdb1CipherSuite, generate_passphrase, generate_password, seal_local_mk_with_manifest,
+    yubikey_domain_challenge,
 };
 use vaelsguard_store_sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
 
@@ -1049,6 +1053,168 @@ pub fn generate_passkey_body(
     })
 }
 
+/// Non-secret container header inspection summary for a `.vgdb` or SQLite database path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContainerProbe {
+    /// `true` when the file carries a valid `VGDB1\0` whole-file encrypted container header.
+    pub is_vgdb1: bool,
+    /// `true` when the `VGDB1` container header has `FLAG_FIPS_MODE` set.
+    pub fips_mode: bool,
+    /// `VGDB1` chunk cipher suite when `is_vgdb1 == true`.
+    pub cipher_suite: Option<Vgdb1CipherSuite>,
+}
+
+fn push_ssh_wire_bytes(buf: &mut Vec<u8>, slice: &[u8]) {
+    let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(slice);
+}
+
+/// Generate a fresh SSH keypair [`KeyBody`] (`SshKeyAlg::EcdsaNistP256` or `SshKeyAlg::Ed25519`).
+///
+/// # Errors
+/// Returns [`ClientError::InvalidInput`] for unsupported generation algorithms (`Rsa`), or
+/// [`ClientError::Io`] if OS CSPRNG fails.
+pub fn generate_ssh_key_body(alg: SshKeyAlg, comment: &str) -> Result<KeyBody, ClientError> {
+    let comment_trimmed = comment.trim().to_owned();
+    let (algorithm, pub_blob, private) = match alg {
+        SshKeyAlg::EcdsaNistP256 => {
+            let mut scalar = Zeroizing::new([0u8; 32]);
+            let sk = loop {
+                getrandom::fill(&mut *scalar).map_err(|_| ClientError::Io("rng failure"))?;
+                if let Ok(sk) = P256SecretKey::from_slice(&*scalar) {
+                    break sk;
+                }
+            };
+            let sec1 = sk.public_key().to_sec1_bytes();
+            let mut blob = Vec::with_capacity(4 + 19 + 4 + 8 + 4 + sec1.len());
+            push_ssh_wire_bytes(&mut blob, b"ecdsa-sha2-nistp256");
+            push_ssh_wire_bytes(&mut blob, b"nistp256");
+            push_ssh_wire_bytes(&mut blob, &sec1);
+            (
+                "ecdsa-sha2-nistp256".to_owned(),
+                blob,
+                SshPrivateKey::EcdsaNistP256 {
+                    scalar: KeyBytes::from_zeroizing(scalar),
+                },
+            )
+        }
+        SshKeyAlg::Ed25519 => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *seed).map_err(|_| ClientError::Io("rng failure"))?;
+            let sk = SigningKey::from_bytes(&seed);
+            let pk = sk.verifying_key().to_bytes();
+            let mut blob = Vec::with_capacity(4 + 11 + 4 + 32);
+            push_ssh_wire_bytes(&mut blob, b"ssh-ed25519");
+            push_ssh_wire_bytes(&mut blob, &pk);
+            (
+                "ssh-ed25519".to_owned(),
+                blob,
+                SshPrivateKey::Ed25519 {
+                    seed: KeyBytes::from_zeroizing(seed),
+                },
+            )
+        }
+        SshKeyAlg::Rsa => {
+            return Err(ClientError::InvalidInput(
+                "RSA SSH key generation is not supported; import existing key material",
+            ));
+        }
+    };
+
+    Ok(KeyBody {
+        key_usage: KeyUsage::Ssh,
+        visibility: KeyVisibility::Private,
+        algorithm,
+        format: KeyBodyFormat::SshParsed {
+            alg,
+            pub_blob,
+            comment: comment_trimmed,
+            private: Some(private),
+        },
+    })
+}
+
+fn validate_desktop_payload_fips(
+    payload: &Payload,
+    key_meta_in: Option<&KeyMetaInputDto>,
+) -> Result<(), ClientError> {
+    match payload {
+        Payload::Login(login) => {
+            if let Some(ref totp) = login.totp
+                && totp.alg == TotpAlg::Sha1
+            {
+                return Err(ClientError::FipsDisallowed(
+                    "SHA-1 TOTP is disallowed in FIPS mode",
+                ));
+            }
+        }
+        Payload::Passkey(pk) => {
+            if pk.alg == PasskeyAlg::Ed25519 {
+                return Err(ClientError::FipsDisallowed(
+                    "Ed25519 passkeys are disallowed in FIPS mode",
+                ));
+            }
+        }
+        Payload::Key(kb) => {
+            if kb.key_usage == KeyUsage::Age {
+                return Err(ClientError::FipsDisallowed(
+                    "age keys are disallowed in FIPS mode",
+                ));
+            }
+            if matches!(
+                kb.format,
+                KeyBodyFormat::SshParsed {
+                    alg: SshKeyAlg::Ed25519,
+                    ..
+                }
+            ) {
+                return Err(ClientError::FipsDisallowed(
+                    "Ed25519 SSH keys are disallowed in FIPS mode",
+                ));
+            }
+            let alg_lower = kb.algorithm.to_ascii_lowercase();
+            if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
+                return Err(ClientError::FipsDisallowed(
+                    "Ed25519/X25519/age keys are disallowed in FIPS mode",
+                ));
+            }
+        }
+        Payload::Extended { inner, hotp, .. } => {
+            if let Some(h) = hotp
+                && h.alg == TotpAlg::Sha1
+            {
+                return Err(ClientError::FipsDisallowed(
+                    "SHA-1 HOTP is disallowed in FIPS mode",
+                ));
+            }
+            validate_desktop_payload_fips(inner, None)?;
+        }
+        Payload::Secret(_)
+        | Payload::Note(_)
+        | Payload::Certificate(_)
+        | Payload::FolderLabel(_)
+        | Payload::ItemMetadata(_)
+        | Payload::AttachmentMeta(_)
+        | Payload::WrappedDek(_)
+        | Payload::PrincipalKeyBackup(_)
+        | Payload::WrappedLocalMk(_) => {}
+    }
+    if let Some(km) = key_meta_in {
+        let alg_lower = km.algorithm.to_ascii_lowercase();
+        if km.key_usage == KeyUsage::Age
+            || alg_lower.contains("ed25519")
+            || alg_lower.contains("x25519")
+            || alg_lower == "age"
+        {
+            return Err(ClientError::FipsDisallowed(
+                "Ed25519/X25519/age keys are disallowed in FIPS mode",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn decimal_len(mut n: usize) -> usize {
     if n == 0 {
         return 1;
@@ -1348,6 +1514,8 @@ pub struct DesktopBackend {
     active_db_alias: Option<String>,
     local: Option<LocalVaultClient>,
     local_db_path: Option<PathBuf>,
+    detected_container: Option<ContainerProbe>,
+    local_clipboard: TimedClipboard,
     use_daemon: bool,
     daemon_runtime_dir: Option<PathBuf>,
     daemon: Option<DaemonClient>,
@@ -1409,6 +1577,8 @@ impl fmt::Debug for DesktopBackend {
             .field("mode", &self.mode)
             .field("active_db_alias", &self.active_db_alias)
             .field("local_unlocked", &self.is_local_unlocked())
+            .field("fips_mode", &self.is_fips_mode())
+            .field("is_vgdb1", &self.is_vgdb1_container())
             .field("daemon_connected", &self.is_daemon_connected())
             .field("remote_connected", &self.is_remote_connected())
             .field("vault_count", &self.vaults.len())
@@ -1451,6 +1621,11 @@ impl DesktopBackend {
             .as_deref()
             .and_then(|a| config.databases.get(a))
             .map(|p| p.path.clone());
+        let detected_container = local_db_path
+            .as_deref()
+            .and_then(|p| Self::probe_container(p).ok());
+        let local_clipboard = TimedClipboard::new(Arc::new(InMemoryClipboard::new()))
+            .expect("OS CSPRNG must succeed for local TimedClipboard");
 
         Self {
             mode: BackendMode::Local,
@@ -1459,6 +1634,8 @@ impl DesktopBackend {
             active_db_alias,
             local: None,
             local_db_path,
+            detected_container,
+            local_clipboard,
             use_daemon: false,
             daemon_runtime_dir: None,
             daemon: None,
@@ -1545,6 +1722,185 @@ impl DesktopBackend {
     #[must_use]
     pub fn local_db_path(&self) -> Option<&Path> {
         self.local_db_path.as_deref()
+    }
+
+    /// Inspect an on-disk `.vgdb` / SQLite container header without deriving `local_mk`.
+    ///
+    /// Uses [`sniff_container_format`] and [`read_vgdb1_header_unverified`]
+    /// (`Vgdb1Header::decode_unverified`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if the file is missing, symlinked, or malformed.
+    pub fn probe_container(path: impl AsRef<Path>) -> Result<ContainerProbe, ClientError> {
+        let path_ref = path.as_ref();
+        if path_ref == Path::new(":memory:") {
+            return Ok(ContainerProbe {
+                is_vgdb1: false,
+                fips_mode: false,
+                cipher_suite: None,
+            });
+        }
+        match sniff_container_format(path_ref)? {
+            DetectedContainer::PlainSqlite => Ok(ContainerProbe {
+                is_vgdb1: false,
+                fips_mode: false,
+                cipher_suite: None,
+            }),
+            DetectedContainer::Vgdb1 => {
+                let header = read_vgdb1_header_unverified(path_ref)?;
+                Ok(ContainerProbe {
+                    is_vgdb1: true,
+                    fips_mode: header.fips_mode(),
+                    cipher_suite: Some(header.cipher_suite),
+                })
+            }
+        }
+    }
+
+    fn refresh_detected_container(&mut self) {
+        self.detected_container = self
+            .local_db_path
+            .as_deref()
+            .and_then(|p| Self::probe_container(p).ok());
+    }
+
+    /// Cached non-secret header inspection for the currently selected `local_db_path`, if any.
+    #[must_use]
+    pub const fn detected_container(&self) -> Option<ContainerProbe> {
+        self.detected_container
+    }
+
+    fn active_daemon_db(&self) -> Option<&UnlockedDbDto> {
+        if !(self.use_daemon && self.daemon.is_some() && self.daemon_unlocked) {
+            return None;
+        }
+        let ping = self.daemon_ping.as_ref()?;
+        let path = self.local_db_path.as_ref()?;
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        ping.dbs.iter().find(|d| d.path == *path || d.path == canon)
+    }
+
+    /// Returns `true` if any active local `.vgdb` or connected daemon session enforces strict
+    /// `FIPS_MODE`, regardless of the currently selected UI `BackendMode` (`Local` or `Remote`).
+    #[must_use]
+    pub fn has_active_fips_session(&self) -> bool {
+        if let Some(ref local) = self.local
+            && !local.is_locked()
+        {
+            return local.is_fips_mode();
+        }
+        if self.use_daemon && self.daemon.is_some() {
+            if self.daemon_ping.as_ref().is_some_and(|p| p.fips_only) {
+                return true;
+            }
+            if let Some(db) = self.active_daemon_db() {
+                return db.fips_mode;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if any active local `.vgdb` or connected daemon session uses the `VGDB1`
+    /// whole-file encrypted container format, regardless of `self.mode`.
+    #[must_use]
+    pub fn has_active_vgdb1_container(&self) -> bool {
+        if let Some(ref local) = self.local
+            && !local.is_locked()
+        {
+            return local.is_vgdb1_container();
+        }
+        if let Some(db) = self.active_daemon_db() {
+            return db.is_vgdb1;
+        }
+        false
+    }
+
+    /// Returns `true` if the active local `.vgdb` or connected daemon DB enforces strict `FIPS_MODE`.
+    #[must_use]
+    pub fn is_fips_mode(&self) -> bool {
+        self.mode == BackendMode::Local && self.has_active_fips_session()
+    }
+
+    /// Returns `true` if the active local `.vgdb` or connected daemon DB uses the `VGDB1`
+    /// whole-file encrypted container format.
+    #[must_use]
+    pub fn is_vgdb1_container(&self) -> bool {
+        self.mode == BackendMode::Local && self.has_active_vgdb1_container()
+    }
+
+    /// Returns `true` when a direct local legacy plaintext SQLite `.vgdb` file is currently open
+    /// and eligible for upgrading to `VGDB1`.
+    #[must_use]
+    pub fn is_legacy_plaintext_open(&self) -> bool {
+        self.mode == BackendMode::Local
+            && self.has_direct_local_client()
+            && !self.is_vgdb1_container()
+            && self
+                .local_db_path
+                .as_deref()
+                .is_some_and(|p| p != Path::new(":memory:"))
+    }
+
+    /// Borrow Desktop's local [`TimedClipboard`] manager.
+    #[must_use]
+    pub const fn local_clipboard(&self) -> &TimedClipboard {
+        &self.local_clipboard
+    }
+
+    /// Replace the backing [`ClipboardBackend`] used by Desktop's local [`TimedClipboard`],
+    /// preserving strict `HMAC-SHA256` mode whenever [`Self::has_active_fips_session`] is `true`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
+    pub fn set_local_clipboard_backend(
+        &mut self,
+        backend: Arc<dyn ClipboardBackend>,
+    ) -> Result<(), ClientError> {
+        let mode = if self.has_active_fips_session() {
+            ClipboardDigestMode::HmacSha256
+        } else {
+            ClipboardDigestMode::Blake3
+        };
+        self.local_clipboard = TimedClipboard::new_with_mode(backend, mode)?;
+        Ok(())
+    }
+
+    /// Synchronize Desktop's local [`TimedClipboard`] digest mode with
+    /// [`Self::has_active_fips_session`].
+    pub async fn sync_local_clipboard_digest_mode(&self) {
+        let mode = if self.has_active_fips_session() {
+            ClipboardDigestMode::HmacSha256
+        } else {
+            ClipboardDigestMode::Blake3
+        };
+        self.local_clipboard.set_digest_mode(mode).await;
+    }
+
+    /// Return the current [`ClipboardDigestMode`] of Desktop's local [`TimedClipboard`].
+    pub async fn local_clipboard_digest_mode(&self) -> ClipboardDigestMode {
+        self.local_clipboard.digest_mode().await
+    }
+
+    /// Place `secret` onto Desktop's local [`TimedClipboard`] with `ttl` auto-clear, enforcing
+    /// `ClipboardDigestMode::HmacSha256` whenever [`Self::has_active_fips_session`] is `true`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if writing to the clipboard backend fails.
+    pub async fn local_clipboard_set(
+        &self,
+        secret: &SecretText,
+        ttl: Duration,
+    ) -> Result<u64, ClientError> {
+        self.sync_local_clipboard_digest_mode().await;
+        self.local_clipboard.set_secret(secret, ttl).await
+    }
+
+    /// Immediately clear Desktop's local [`TimedClipboard`].
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if clearing the clipboard backend fails.
+    pub async fn local_clipboard_clear(&self) -> Result<(), ClientError> {
+        self.local_clipboard.clear_now().await
     }
 
     /// Returns `true` if a local `.vgdb` vault is open and unlocked (directly or via shared daemon).
@@ -1969,6 +2325,7 @@ impl DesktopBackend {
 
     /// Immediately lock local & remote sessions (`local_mk` zeroized) and wipe all decrypted UI/cache state.
     pub fn lock(&mut self) {
+        self.local_clipboard.clear_now_blocking();
         self.wipe_local_session_and_caches();
         self.daemon_ping = None;
         self.disconnect_remote();
@@ -1994,7 +2351,9 @@ impl DesktopBackend {
             }
             let _ = daemon.request(&DaemonRequest::ClipboardClear).await;
         }
+        let _ = self.local_clipboard.clear_now().await;
         self.lock();
+        self.sync_local_clipboard_digest_mode().await;
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -2109,6 +2468,7 @@ impl DesktopBackend {
             self.local_db_path = Some(prof.path.clone());
         }
         self.config = cfg;
+        self.refresh_detected_container();
         Ok(&self.config)
     }
 
@@ -2175,6 +2535,7 @@ impl DesktopBackend {
             self.config.active_db = Some(alias.to_owned());
             self.active_db_alias = Some(alias.to_owned());
             self.local_db_path = Some(p.to_path_buf());
+            self.refresh_detected_container();
         }
         if self.config_path.is_some() {
             self.save_config()?;
@@ -2199,6 +2560,7 @@ impl DesktopBackend {
                 .as_deref()
                 .and_then(|a| self.config.databases.get(a))
                 .map(|p| p.path.clone());
+            self.refresh_detected_container();
         }
         if self.config_path.is_some() {
             self.save_config()?;
@@ -2224,6 +2586,7 @@ impl DesktopBackend {
         self.active_db_alias = Some(alias.to_owned());
         self.config.active_db = Some(alias.to_owned());
         self.local_db_path = Some(profile.path.clone());
+        self.refresh_detected_container();
         if let Some(ref dv) = profile.default_vault {
             self.config.active_vault = Some(dv.clone());
         }
@@ -2237,6 +2600,7 @@ impl DesktopBackend {
                 self.refresh_active().await?;
             }
         }
+        self.sync_local_clipboard_digest_mode().await;
         Ok(profile.path)
     }
 
@@ -2267,6 +2631,7 @@ impl DesktopBackend {
             _ => return Err(ClientError::Io("unexpected daemon ping response")),
         };
 
+        self.wipe_local_session_and_caches();
         self.daemon_runtime_dir = runtime_dir.map(Path::to_path_buf);
         self.daemon = Some(client);
         self.daemon_ping = Some(ping.clone());
@@ -2277,7 +2642,9 @@ impl DesktopBackend {
         {
             self.local_db_path = Some(first_db.clone());
         }
+        self.refresh_detected_container();
         self.update_daemon_unlocked_from_ping(&ping);
+        self.sync_local_clipboard_digest_mode().await;
         if self.daemon_unlocked && self.local.is_none() {
             self.mode = BackendMode::Local;
             self.refresh_active().await?;
@@ -2415,6 +2782,8 @@ impl DesktopBackend {
         self.local_db_path = Some(path_ref.to_path_buf());
         self.local = Some(client);
         self.mode = BackendMode::Local;
+        self.refresh_detected_container();
+        self.sync_local_clipboard_digest_mode().await;
         self.hide_revealed();
         self.refresh_active().await?;
         Ok(())
@@ -2466,9 +2835,12 @@ impl DesktopBackend {
     /// `Fido2HmacSecret`) enrollment, pre-validating alias/path/anti-collapse/factors BEFORE
     /// creating any `.vgdb` file on disk so failed creation never leaves an orphan database.
     ///
+    /// Defaults to [`VgdbContainerMode::Vgdb1Default`] (or [`VgdbContainerMode::PlainSqlite`] when
+    /// `litestream_managed == true`).
+    ///
     /// # Errors
     /// Returns [`ClientError`] on validation, anti-collapse, hardware provider, or DB/config error.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn init_vgdb_with_factors(
         &mut self,
         alias: Option<&str>,
@@ -2487,6 +2859,76 @@ impl DesktopBackend {
         use_fido2_factor: bool,
         fido2_credential_id: Option<&[u8]>,
     ) -> Result<(), ClientError> {
+        let container = if litestream_managed {
+            VgdbContainerMode::PlainSqlite
+        } else {
+            VgdbContainerMode::Vgdb1Default
+        };
+        self.init_vgdb_with_factors_and_options(
+            alias,
+            path,
+            slot_label,
+            passphrase,
+            keyfile_path,
+            recovery_key,
+            use_os_keyring_factor,
+            cache_password_in_keyring,
+            fido2_prf_factor,
+            password_params,
+            litestream_managed,
+            use_yubikey_factor,
+            yubikey_slot,
+            use_fido2_factor,
+            fido2_credential_id,
+            container,
+        )
+        .await
+    }
+
+    /// Initialize a brand-new `.vgdb` database with explicit [`VgdbContainerMode`] (`Vgdb1Default`,
+    /// `Vgdb1Fips`, or `PlainSqlite`) and optional hardware enrollment, rejecting disallowed
+    /// factors (`YubiKeyChallenge`, Litestream) in FIPS mode BEFORE touching disk.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] on disallowed FIPS options/factors, or
+    /// [`ClientError`] on validation, anti-collapse, hardware provider, or DB/config error.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub async fn init_vgdb_with_factors_and_options(
+        &mut self,
+        alias: Option<&str>,
+        path: impl AsRef<Path>,
+        slot_label: &str,
+        passphrase: Option<&SecretBytes>,
+        keyfile_path: Option<&Path>,
+        recovery_key: Option<&KeyBytes>,
+        use_os_keyring_factor: bool,
+        cache_password_in_keyring: bool,
+        fido2_prf_factor: Option<&KeyBytes>,
+        password_params: LocalPasswordParams,
+        litestream_managed: bool,
+        use_yubikey_factor: bool,
+        yubikey_slot: u8,
+        use_fido2_factor: bool,
+        fido2_credential_id: Option<&[u8]>,
+        container: VgdbContainerMode,
+    ) -> Result<(), ClientError> {
+        let is_fips = container == VgdbContainerMode::Vgdb1Fips;
+        if is_fips && use_yubikey_factor {
+            return Err(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
+        }
+        if litestream_managed && container != VgdbContainerMode::PlainSqlite {
+            if is_fips {
+                return Err(ClientError::FipsDisallowed(
+                    "litestream is disallowed in FIPS mode",
+                ));
+            }
+            return Err(ClientError::InvalidInput(
+                "litestream requires PlainSqlite container mode",
+            ));
+        }
+
         let mut kr_secret = Zeroizing::new([0u8; 32]);
         if use_os_keyring_factor && cache_password_in_keyring {
             return Err(ClientError::Forbidden);
@@ -2504,12 +2946,13 @@ impl DesktopBackend {
 
         let path_ref = path.as_ref();
         validate_config_path(path_ref)?;
-        if let Ok(meta) = std::fs::symlink_metadata(path_ref)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-        {
-            return Err(ClientError::InvalidInput(
-                "refusing symlinked or non-regular database path",
-            ));
+        if let Ok(meta) = std::fs::symlink_metadata(path_ref) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(ClientError::InvalidInput(
+                    "refusing symlinked or non-regular database path",
+                ));
+            }
+            return Err(ClientError::Conflict);
         }
 
         if use_yubikey_factor && !matches!(yubikey_slot, 1 | 2) {
@@ -2557,7 +3000,7 @@ impl DesktopBackend {
         getrandom::fill(&mut *mk_raw).map_err(|_| ClientError::Io("rng failure"))?;
         let local_mk = KeyBytes::from_zeroizing(mk_raw);
 
-        // Pre-resolve hardware factors and pre-seal BEFORE creating any `.vgdb` file on disk so
+        // Pre-resolve hardware factors BEFORE creating any `.vgdb` file on disk so
         // invalid factors/passwords/keyfiles/missing tokens fail closed without orphan files.
         let mut yk_response = None;
         let mut enrolled_fido_prf: Option<KeyBytes> = None;
@@ -2573,24 +3016,32 @@ impl DesktopBackend {
         if let Some(pw) = passphrase
             && !pw.is_empty()
         {
-            descriptors.push(LocalFactorDescriptor::Password {
-                mem_kib: password_params.mem_kib,
-                time: password_params.time,
-                parallelism: password_params.parallelism,
-                salt: push_salt()?,
-            });
+            if use_yubikey_factor {
+                descriptors.push(LocalFactorDescriptor::Password {
+                    mem_kib: password_params.mem_kib,
+                    time: password_params.time,
+                    parallelism: password_params.parallelism,
+                    salt: push_salt()?,
+                });
+            }
             factor_count += 1;
         }
         if keyfile_path.is_some() {
-            descriptors.push(LocalFactorDescriptor::KeyFile { salt: push_salt()? });
+            if use_yubikey_factor {
+                descriptors.push(LocalFactorDescriptor::KeyFile { salt: push_salt()? });
+            }
             factor_count += 1;
         }
         if recovery_key.is_some() {
-            descriptors.push(LocalFactorDescriptor::Recovery { salt: push_salt()? });
+            if use_yubikey_factor {
+                descriptors.push(LocalFactorDescriptor::Recovery { salt: push_salt()? });
+            }
             factor_count += 1;
         }
         if kr_key.is_some() {
-            descriptors.push(LocalFactorDescriptor::OsKeyring { salt: push_salt()? });
+            if use_yubikey_factor {
+                descriptors.push(LocalFactorDescriptor::OsKeyring { salt: push_salt()? });
+            }
             factor_count += 1;
         }
 
@@ -2598,7 +3049,9 @@ impl DesktopBackend {
             let idx = u8::try_from(factor_count)
                 .map_err(|_| ClientError::InvalidInput("too many unlock factors"))?;
             let _ = fido;
-            descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt: push_salt()? });
+            if use_yubikey_factor {
+                descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt: push_salt()? });
+            }
             factor_count += 1;
             Some(idx)
         } else if use_fido2_factor {
@@ -2623,7 +3076,9 @@ impl DesktopBackend {
                 .ok_or(ClientError::Unavailable("FIDO2 PRF provider unavailable"))?;
             let prf = fido_provider.evaluate_prf(cred_id, &salt).await?;
             enrolled_fido_prf = Some(prf);
-            descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt });
+            if use_yubikey_factor {
+                descriptors.push(LocalFactorDescriptor::Fido2HmacSecret { salt });
+            }
             factor_count += 1;
             Some(idx)
         } else {
@@ -2683,21 +3138,30 @@ impl DesktopBackend {
             ));
         }
 
-        let manifest = FactorManifest { descriptors };
-        let (factor_manifest, wrapped_local_mk) = seal_local_mk_with_manifest(
-            &db_id,
-            slot_id,
-            1,
-            &local_mk,
-            &manifest,
-            &factors,
-            CipherId::XChaCha20Poly1305,
-        )?;
+        let yk_sealed = if use_yubikey_factor {
+            let manifest = FactorManifest { descriptors };
+            let sealed = seal_local_mk_with_manifest(
+                &db_id,
+                slot_id,
+                1,
+                &local_mk,
+                &manifest,
+                &factors,
+                CipherId::XChaCha20Poly1305,
+            )?;
+            Some(sealed)
+        } else {
+            None
+        };
         drop(local_mk);
 
         let existed_before = std::fs::symlink_metadata(path_ref).is_ok();
+        let lock_path = sidecar_lock_path(path_ref).ok();
+        let lock_existed_before = lock_path
+            .as_ref()
+            .is_some_and(|lp| std::fs::symlink_metadata(lp).is_ok());
         let init_res: Result<LocalVaultClient, ClientError> = async {
-            let client = if use_yubikey_factor || use_fido2_factor {
+            let client = if let Some((factor_manifest, wrapped_local_mk)) = yk_sealed {
                 let store = open_with_options(
                     path_ref,
                     SqliteOpenOptions {
@@ -2744,7 +3208,7 @@ impl DesktopBackend {
                     .await?;
                 drop(store);
 
-                let client =
+                let mut client =
                     LocalVaultClient::unlock(path_ref, Some(slot_id), &factors, litestream_managed)
                         .await?;
                 if let Some(yk_idx) = yk_factor_idx {
@@ -2776,16 +3240,55 @@ impl DesktopBackend {
                 let _ = client
                     .create_vault("default", "Default", None, VaultKind::Personal)
                     .await?;
-                client
+                if container == VgdbContainerMode::Vgdb1Default {
+                    client.lock();
+                    drop(client);
+                    LocalVaultClient::seal_plaintext_vgdb_with_options(
+                        path_ref,
+                        Some(slot_id),
+                        &factors,
+                        false,
+                        None,
+                        password_params,
+                    )
+                    .await?
+                } else {
+                    client
+                }
             } else {
-                LocalVaultClient::init_vgdb(
+                let client = LocalVaultClient::init_vgdb_with_options(
                     path_ref,
                     slot_label_trimmed,
                     &factors,
                     password_params,
-                    litestream_managed,
+                    InitVgdbOptions {
+                        container,
+                        litestream_managed,
+                        ..InitVgdbOptions::default()
+                    },
                 )
-                .await?
+                .await?;
+                if let Some(f_idx) = fido_factor_idx
+                    && let Some(cred_id) = fido2_credential_id
+                {
+                    let mut cred_hex = String::with_capacity(cred_id.len() * 2);
+                    for b in cred_id {
+                        let _ = write!(&mut cred_hex, "{b:02x}");
+                    }
+                    if let Err(err) = upsert_slot_factor_hint(
+                        &client,
+                        client.active_slot_id(),
+                        f_idx,
+                        LocalFactorKind::Fido2HmacSecret,
+                        &format!(r#"{{"rp_id":"vaelsguard.local","credential_id":"{cred_hex}"}}"#),
+                    )
+                    .await
+                    {
+                        drop(client);
+                        return Err(err);
+                    }
+                }
+                client
             };
 
             if let Some(ref kr_val) = kr_key {
@@ -2838,6 +3341,9 @@ impl DesktopBackend {
                     let mut shm = path_ref.as_os_str().to_os_string();
                     shm.push("-shm");
                     let _ = std::fs::remove_file(PathBuf::from(shm));
+                    if !lock_existed_before && let Some(ref lp) = lock_path {
+                        let _ = std::fs::remove_file(lp);
+                    }
                 }
                 return Err(e);
             }
@@ -2847,6 +3353,9 @@ impl DesktopBackend {
         self.local_db_path = Some(path_ref.to_path_buf());
         self.local = Some(client);
         self.mode = BackendMode::Local;
+        self.refresh_detected_container();
+        self.sync_local_clipboard_digest_mode().await;
+        self.refresh_active().await?;
 
         if let Some(al) = clean_alias {
             self.attach_vgdb(al, path_ref, Some("default"), litestream_managed)?;
@@ -2857,7 +3366,6 @@ impl DesktopBackend {
             }
         }
 
-        self.refresh_active().await?;
         Ok(())
     }
 
@@ -2898,6 +3406,37 @@ impl DesktopBackend {
         recovery_key: Option<&KeyBytes>,
         litestream_managed: bool,
     ) -> Result<(), ClientError> {
+        self.unlock_local_with_options(
+            path,
+            slot_id,
+            passphrase,
+            keyfile_path,
+            keyfile_bytes,
+            recovery_key,
+            litestream_managed,
+            false,
+        )
+        .await
+    }
+
+    /// Open and unlock an existing `.vgdb` / SQLite vault file with optional `require_fips`
+    /// enforcement.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] when `require_fips == true` on a non-FIPS or
+    /// plaintext container, [`ClientError::AuthFailed`] if factors do not match, or [`ClientError`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn unlock_local_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        slot_id: Option<Id>,
+        passphrase: Option<&SecretBytes>,
+        keyfile_path: Option<&Path>,
+        keyfile_bytes: Option<&SecretBytes>,
+        recovery_key: Option<&KeyBytes>,
+        litestream_managed: bool,
+        require_fips: bool,
+    ) -> Result<(), ClientError> {
         let mut factors = Vec::new();
         if let Some(pw) = passphrase
             && !pw.is_empty()
@@ -2922,13 +3461,21 @@ impl DesktopBackend {
         }
 
         let path_ref = path.as_ref();
-        let client =
-            LocalVaultClient::unlock(path_ref, slot_id, &factors, litestream_managed).await?;
+        let client = LocalVaultClient::unlock_with_options(
+            path_ref,
+            slot_id,
+            &factors,
+            litestream_managed,
+            require_fips,
+        )
+        .await?;
 
         self.lock();
         self.local_db_path = Some(path_ref.to_path_buf());
         self.local = Some(client);
         self.mode = BackendMode::Local;
+        self.refresh_detected_container();
+        self.sync_local_clipboard_digest_mode().await;
         self.refresh_active().await?;
         Ok(())
     }
@@ -2953,6 +3500,55 @@ impl DesktopBackend {
         fido2_credential_id_override: Option<&[u8]>,
         litestream_managed: bool,
     ) -> Result<(), ClientError> {
+        self.unlock_with_factors_and_options(
+            path,
+            slot_id,
+            passphrase,
+            keyfile_path,
+            recovery_key,
+            use_os_keyring,
+            use_yubikey,
+            yubikey_slot,
+            use_fido2,
+            fido2_credential_id_override,
+            litestream_managed,
+            false,
+        )
+        .await
+    }
+
+    /// Unlock an existing `.vgdb` database using multi-factor providers or `vaelsguard-daemon`
+    /// with optional strict `require_fips` policy enforcement.
+    ///
+    /// Automatically inspects `Vgdb1Header::decode_unverified` (via
+    /// [`list_unlock_slot_hints_with_options`] / [`LocalVaultClient::is_fips_mode`] /
+    /// [`PingStatus::dbs`]) and switches Desktop's [`TimedClipboard`] to `HMAC-SHA256` whenever a
+    /// FIPS container is unlocked.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] on FIPS policy violations, or [`ClientError`] on
+    /// discovery, provider, or authentication failure.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub async fn unlock_with_factors_and_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        slot_id: Option<Id>,
+        passphrase: Option<&SecretBytes>,
+        keyfile_path: Option<&Path>,
+        recovery_key: Option<&KeyBytes>,
+        use_os_keyring: bool,
+        use_yubikey: bool,
+        yubikey_slot: u8,
+        use_fido2: bool,
+        fido2_credential_id_override: Option<&[u8]>,
+        litestream_managed: bool,
+        require_fips: bool,
+    ) -> Result<(), ClientError> {
+        if require_fips && use_yubikey {
+            return Err(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
+        }
         let path_ref = path.as_ref();
 
         if self.use_daemon && self.daemon.is_some() {
@@ -2981,7 +3577,7 @@ impl DesktopBackend {
                         slot_id,
                         idle_ttl_secs: Some(self.config.idle_lock_secs),
                         litestream: litestream_managed,
-                        require_fips: false,
+                        require_fips,
                         factors: wire_factors,
                     })
                     .await
@@ -2990,6 +3586,9 @@ impl DesktopBackend {
                 self.local_db_path = Some(path_ref.to_path_buf());
                 self.daemon_unlocked = true;
                 self.mode = BackendMode::Local;
+                self.refresh_detected_container();
+                self.sync_daemon_unlocked_status().await?;
+                self.sync_local_clipboard_digest_mode().await;
                 self.refresh_active().await?;
                 return Ok(());
             }
@@ -2997,6 +3596,15 @@ impl DesktopBackend {
 
         if use_yubikey && !matches!(yubikey_slot, 1 | 2) {
             return Err(ClientError::InvalidInput("yubikey slot must be 1 or 2"));
+        }
+
+        if use_yubikey
+            && let Ok(probe) = Self::probe_container(path_ref)
+            && probe.fips_mode
+        {
+            return Err(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
         }
 
         let sys_kr = SystemKeyringProvider::new();
@@ -3051,7 +3659,9 @@ impl DesktopBackend {
         let client = if use_yubikey || use_fido2 {
             // Fail closed when hardware factors are requested: never fall back to a password-only
             // slot or a different YubiKey slot than the user-selected `yubikey_slot`.
-            let hints = list_unlock_slot_hints(path_ref, litestream_managed).await?;
+            let hints =
+                list_unlock_slot_hints_with_options(path_ref, litestream_managed, require_fips)
+                    .await?;
             let matching_slots: Vec<UnlockSlotHint> = hints
                 .into_iter()
                 .filter(|h| slot_id.is_none_or(|target| h.slot_id == target))
@@ -3078,11 +3688,13 @@ impl DesktopBackend {
             let mut unlocked = None;
             let mut last_err = ClientError::AuthFailed;
             for cand in matching_slots {
-                match unlock_with_providers(
+                match unlock_with_required_providers_with_options(
                     path_ref,
                     Some(cand.slot_id),
                     &inputs,
+                    &[],
                     litestream_managed,
+                    require_fips,
                 )
                 .await
                 {
@@ -3095,12 +3707,101 @@ impl DesktopBackend {
             }
             unlocked.ok_or(last_err)?
         } else {
-            unlock_with_providers(path_ref, slot_id, &inputs, litestream_managed).await?
+            unlock_with_required_providers_with_options(
+                path_ref,
+                slot_id,
+                &inputs,
+                &[],
+                litestream_managed,
+                require_fips,
+            )
+            .await?
         };
         self.lock();
         self.local_db_path = Some(path_ref.to_path_buf());
         self.local = Some(client);
         self.mode = BackendMode::Local;
+        self.refresh_detected_container();
+        self.sync_local_clipboard_digest_mode().await;
+        self.refresh_active().await?;
+        Ok(())
+    }
+
+    /// Upgrade/seal a legacy plaintext SQLite `.vgdb` at `path` into a whole-file encrypted
+    /// `VGDB1` container via [`LocalVaultClient::seal_plaintext_vgdb_with_options`], optionally
+    /// upgrading to strict `FIPS_MODE` (`fips_mode == true`).
+    ///
+    /// Closes any active direct local handle first so SQLite WAL/SHM checkpoints cleanly before
+    /// atomic container replacement.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Conflict`] if already `VGDB1`, [`ClientError::FipsDisallowed`] if
+    /// disallowed items/factors exist under `fips_mode`, or [`ClientError`] on auth/DB/I/O error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seal_plaintext_vgdb_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        slot_id: Option<Id>,
+        passphrase: Option<&SecretBytes>,
+        keyfile_path: Option<&Path>,
+        recovery_key: Option<&KeyBytes>,
+        fips_mode: bool,
+        cipher_suite: Option<Vgdb1CipherSuite>,
+    ) -> Result<(), ClientError> {
+        let mut factors = Vec::new();
+        if let Some(pw) = passphrase
+            && !pw.is_empty()
+        {
+            factors.push(LocalFactorInput::Password(pw));
+        }
+        if let Some(kp) = keyfile_path {
+            factors.push(LocalFactorInput::KeyFilePath(kp));
+        }
+        if let Some(rk) = recovery_key {
+            factors.push(LocalFactorInput::Recovery(rk));
+        }
+        if factors.is_empty() {
+            return Err(ClientError::InvalidInput(
+                "at least one unlock factor required to seal database",
+            ));
+        }
+
+        let path_ref = path.as_ref();
+        // Release any active daemon or direct SQLite handle on the legacy DB before checkpointing
+        // and replacing it (using wipe_local_session_and_caches so `self.remote` stays connected).
+        if self.daemon_unlocked
+            && let Some(ref mut daemon) = self.daemon
+        {
+            daemon
+                .request(&DaemonRequest::LockDb {
+                    db_path: path_ref.to_path_buf(),
+                })
+                .await
+                .map_err(map_daemon_err)?;
+            self.sync_daemon_unlocked_status().await?;
+            if self.daemon_unlocked {
+                return Err(ClientError::Conflict);
+            }
+        }
+        if self.local.is_some() || self.daemon_unlocked {
+            self.wipe_local_session_and_caches();
+        }
+        let client = LocalVaultClient::seal_plaintext_vgdb_with_options(
+            path_ref,
+            slot_id,
+            &factors,
+            fips_mode,
+            cipher_suite,
+            LocalPasswordParams::default(),
+        )
+        .await?;
+
+        self.wipe_local_session_and_caches();
+        self.local_db_path = Some(path_ref.to_path_buf());
+        self.local = Some(client);
+        self.mode = BackendMode::Local;
+        self.refresh_detected_container();
+        self.sync_local_clipboard_digest_mode().await;
         self.refresh_active().await?;
         Ok(())
     }
@@ -3115,6 +3816,21 @@ impl DesktopBackend {
         litestream_managed: bool,
     ) -> Result<Vec<UnlockSlotHint>, ClientError> {
         list_unlock_slot_hints(path, litestream_managed).await
+    }
+
+    /// Discover non-secret unlock slot hints for `path` with optional `require_fips` policy
+    /// enforcement (inspects `Vgdb1Header::decode_unverified`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] when `require_fips == true` on a non-FIPS or
+    /// plaintext database, or [`ClientError`] on database open/read failure.
+    pub async fn discover_unlock_slots_with_options(
+        &self,
+        path: impl AsRef<Path>,
+        litestream_managed: bool,
+        require_fips: bool,
+    ) -> Result<Vec<UnlockSlotHint>, ClientError> {
+        list_unlock_slot_hints_with_options(path, litestream_managed, require_fips).await
     }
 
     /// Add an offline recovery key unlock slot to the currently unlocked local SQLite vault.
@@ -3167,17 +3883,34 @@ impl DesktopBackend {
 
     /// Generate a Litestream continuous replication YAML configuration for the active local DB.
     ///
-    /// Rejects replica URLs containing inline credentials (`scheme://user:pass@host` / `@` in
-    /// authority) before generating or caching YAML.
+    /// Rejects FIPS-mode databases (`ClientError::FipsDisallowed`), `VGDB1` encrypted containers
+    /// (`ClientError::InvalidInput`, since Litestream requires a plaintext WAL), and replica URLs
+    /// containing inline credentials (`scheme://user:pass@host` / `@` in authority) before
+    /// generating or caching YAML.
     ///
     /// # Errors
-    /// Returns [`ClientError`] if no local DB path is open or `replica_url` is invalid or carries
-    /// inline credentials.
+    /// Returns [`ClientError::FipsDisallowed`] when `has_active_fips_session()`, or
+    /// [`ClientError`] if the database is `VGDB1`, no local DB path is open, or `replica_url` is
+    /// invalid or carries inline credentials.
     pub fn generate_litestream_config(&mut self, replica_url: &str) -> Result<String, ClientError> {
+        if self.has_active_fips_session() {
+            self.last_litestream_yaml = None;
+            return Err(ClientError::FipsDisallowed(
+                "Litestream WAL replication is disallowed in FIPS mode",
+            ));
+        }
         let db_path = self
             .local_db_path
             .as_deref()
             .ok_or(ClientError::InvalidInput("no local vault database open"))?;
+        if self.has_active_vgdb1_container()
+            || Self::probe_container(db_path).is_ok_and(|p| p.is_vgdb1)
+        {
+            self.last_litestream_yaml = None;
+            return Err(ClientError::InvalidInput(
+                "litestream is incompatible with VGDB1 encrypted containers",
+            ));
+        }
         if let Err(e) = validate_litestream_replica_url(replica_url) {
             self.last_litestream_yaml = None;
             return Err(e);
@@ -3752,7 +4485,8 @@ impl DesktopBackend {
     /// Create a WebAuthn/FIDO2 passkey item directly via [`LocalVaultClient::create_item_payload`].
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, validation, or DB failure.
+    /// Returns [`ClientError::FipsDisallowed`] for `Ed25519` passkeys when `is_fips_mode()`, or
+    /// [`ClientError`] on lock, validation, or DB failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn create_passkey_item(
         &mut self,
@@ -3764,6 +4498,11 @@ impl DesktopBackend {
         icon_id: Option<&str>,
         body: PasskeyBody,
     ) -> Result<ItemSummaryDto, ClientError> {
+        if self.has_active_fips_session() && body.alg == PasskeyAlg::Ed25519 {
+            return Err(ClientError::FipsDisallowed(
+                "Ed25519 passkeys are disallowed in FIPS mode",
+            ));
+        }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let created = local
             .create_item_payload(
@@ -3785,6 +4524,45 @@ impl DesktopBackend {
         self.refresh_active().await?;
         let detail = self.select_item(vault_id, created.id).await?;
         Ok(detail.item.clone())
+    }
+
+    /// Generate and store a fresh SSH key item (`SshKeyAlg::EcdsaNistP256` or `SshKeyAlg::Ed25519`)
+    /// in `vault_id`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] for `SshKeyAlg::Ed25519` when `is_fips_mode()`, or
+    /// [`ClientError`] on lock, validation, or DB failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_ssh_key_item(
+        &mut self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        path: &str,
+        title: Option<&str>,
+        tags: Vec<String>,
+        icon_id: Option<&str>,
+        alg: SshKeyAlg,
+        comment: &str,
+    ) -> Result<ItemSummaryDto, ClientError> {
+        if self.has_active_fips_session() && alg == SshKeyAlg::Ed25519 {
+            return Err(ClientError::FipsDisallowed(
+                "Ed25519 SSH keys are disallowed in FIPS mode",
+            ));
+        }
+        let body = generate_ssh_key_body(alg, comment)?;
+        self.create_item_payload(
+            vault_id,
+            folder_id,
+            path,
+            title,
+            tags,
+            icon_id,
+            None,
+            Payload::Key(body),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Compute the live RFC 6238 TOTP code for a `Login` item and store it in [`SecretText`].
@@ -3938,13 +4716,18 @@ impl DesktopBackend {
     /// Check `password` offline against a sorted `40HEX:COUNT` HIBP hashlist file (`<= 8 KiB` RAM).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on invalid/symlinked hashlist path or malformed records.
+    /// Returns [`ClientError::FipsDisallowed`] when `is_fips_mode()`, or [`ClientError`] on
+    /// invalid/symlinked hashlist path or malformed records.
     pub fn check_password_breach_offline(
         &mut self,
         password: &SecretBytes,
         hashlist_path: &Path,
     ) -> Result<BreachResult, ClientError> {
-        let res = client_check_password_offline(password, hashlist_path)?;
+        let res = check_password_offline_for_mode(
+            password,
+            hashlist_path,
+            self.has_active_fips_session(),
+        )?;
         self.breach_result = Some(res);
         Ok(res)
     }
@@ -3956,7 +4739,8 @@ impl DesktopBackend {
     /// Export `vault_id` to an `age`-encrypted `VGA1` archive at `out_path`.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, recipient/passphrase error, or I/O failure.
+    /// Returns [`ClientError::FipsDisallowed`] when `is_fips_mode()`, or [`ClientError`] on lock,
+    /// recipient/passphrase error, or I/O failure.
     pub async fn export_vault_age(
         &self,
         vault_id: Id,
@@ -3964,6 +4748,11 @@ impl DesktopBackend {
         target: &AgeExportTarget,
         armored: bool,
     ) -> Result<(), ClientError> {
+        if self.has_active_fips_session() {
+            return Err(ClientError::FipsDisallowed(
+                "age export is disallowed in FIPS mode",
+            ));
+        }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         client_export_vault_age(local, vault_id, out_path, target, armored).await
     }
@@ -3971,7 +4760,8 @@ impl DesktopBackend {
     /// Decrypt an `age`-encrypted `VGA1` archive and merge it into `vault_slug`.
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, decryption failure, or merge conflict.
+    /// Returns [`ClientError::FipsDisallowed`] when `has_active_fips_session()`, or
+    /// [`ClientError`] on lock, decryption failure, or merge conflict.
     pub async fn import_vault_age(
         &mut self,
         vault_slug: &str,
@@ -3979,6 +4769,11 @@ impl DesktopBackend {
         identity: &AgeImportIdentity,
         strategy: MergeStrategy,
     ) -> Result<MergeReport, ClientError> {
+        if self.has_active_fips_session() {
+            return Err(ClientError::FipsDisallowed(
+                "age import is disallowed in FIPS mode",
+            ));
+        }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let report =
             client_import_vault_age(local, vault_slug, archive_path, identity, strategy).await?;
@@ -4048,7 +4843,14 @@ impl DesktopBackend {
                 "at least one source unlock factor required",
             ));
         }
-        let mut src = LocalVaultClient::unlock(src_path, None, &factors, litestream).await?;
+        let mut src = LocalVaultClient::unlock_with_options(
+            src_path,
+            None,
+            &factors,
+            litestream,
+            dst.is_fips_mode(),
+        )
+        .await?;
         let res = client_merge_vgdb(dst, &src, vault_slug, strategy).await;
         src.lock();
         let report = res?;
@@ -4524,12 +5326,18 @@ impl DesktopBackend {
     /// Link the specified local vault to `remote_vault_id` and run bidirectional [`sync_vault`].
     ///
     /// # Errors
-    /// Returns [`ClientError`] if local is locked, remote is disconnected/sealed, or sync fails.
+    /// Returns [`ClientError::FipsDisallowed`] when `is_fips_mode()`, or [`ClientError`] if local
+    /// is locked, remote is disconnected/sealed, or sync fails.
     pub async fn sync_vault_with_remote(
         &mut self,
         local_vault_id: Id,
         remote_vault_id: Id,
     ) -> Result<SyncReport, ClientError> {
+        if self.has_active_fips_session() {
+            return Err(ClientError::FipsDisallowed(
+                "remote non-FIPS sync is disallowed in FIPS mode",
+            ));
+        }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
         let report = sync_vault(local, local_vault_id, remote, remote_vault_id).await?;
@@ -4958,6 +5766,9 @@ impl DesktopBackend {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
     ) -> Result<ItemSummaryDto, ClientError> {
+        if self.has_active_fips_session() {
+            validate_desktop_payload_fips(&payload, key_meta_in)?;
+        }
         let item_id = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
                 .vaults
@@ -5070,6 +5881,9 @@ impl DesktopBackend {
         cert_meta_in: Option<&CertMetaInputDto>,
         expected_row_version: u64,
     ) -> Result<ItemSummaryDto, ClientError> {
+        if self.has_active_fips_session() {
+            validate_desktop_payload_fips(&payload, key_meta_in)?;
+        }
         self.hide_revealed();
         let updated_id = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
