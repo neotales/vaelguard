@@ -84,6 +84,19 @@ fn sha1_hex40_zeroizing(password: &SecretBytes) -> Zeroizing<[u8; 40]> {
     hex40
 }
 
+/// Ensure unkeyed SHA-1 password breach checking is permitted under `fips_mode`.
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] when `fips_mode` is `true`.
+pub const fn ensure_breach_check_allowed(fips_mode: bool) -> Result<(), SealError> {
+    if fips_mode {
+        return Err(SealError::FipsDisallowed(
+            "unkeyed SHA-1 password breach checks are disallowed in FIPS mode",
+        ));
+    }
+    Ok(())
+}
+
 /// Compute the 5-char uppercase SHA-1 prefix and 35-char uppercase suffix inside a zeroizing,
 /// redacted [`BreachHashSplit`] wrapper, finalizing SHA-1 directly into `Zeroizing<[u8; 20]>`.
 #[must_use]
@@ -94,6 +107,18 @@ pub fn sha1_prefix_and_suffix(password: &SecretBytes) -> BreachHashSplit {
     let mut suffix = Zeroizing::new([0u8; 35]);
     suffix.copy_from_slice(&hex40[5..40]);
     BreachHashSplit { prefix, suffix }
+}
+
+/// FIPS-checked wrapper around [`sha1_prefix_and_suffix`].
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] when `fips_mode` is `true`.
+pub fn sha1_prefix_and_suffix_fips(
+    password: &SecretBytes,
+    fips_mode: bool,
+) -> Result<BreachHashSplit, SealError> {
+    ensure_breach_check_allowed(fips_mode)?;
+    Ok(sha1_prefix_and_suffix(password))
 }
 
 /// Check `password` against a sorted `HEX40:COUNT\n` offline SHA-1 hashlist file using bounded
@@ -192,6 +217,20 @@ pub fn check_password_offline(
         compromised: false,
         count: 0,
     })
+}
+
+/// FIPS-checked wrapper around [`check_password_offline`].
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] when `fips_mode` is `true`, or any [`SealError`] from
+/// [`check_password_offline`].
+pub fn check_password_offline_fips(
+    password: &SecretBytes,
+    hashlist_path: &Path,
+    fips_mode: bool,
+) -> Result<BreachResult, SealError> {
+    ensure_breach_check_allowed(fips_mode)?;
+    check_password_offline(password, hashlist_path)
 }
 
 /// Parse an HIBP k-anonymity range response body (`SUFFIX35:COUNT\r\n`, ignoring `:0` padding rows).

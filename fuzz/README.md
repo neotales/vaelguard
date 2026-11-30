@@ -18,6 +18,7 @@
 14. `age_archive_import` — `VGA1` binary archive decoder/round-tripper and bounded `age` decryptor (`decode_vga1_archive`, `decrypt_age_bytes`) with `[redacted]` `Debug` checks.
 15. `daemon_ipc_frame` — `VGDA1` IPC wire frame decoder and request body parser (`decode_frame`, `decode_request`) with `[redacted]` `Debug` checks.
 16. `config_and_hints_parser` — strict XDG `config.json` parser (`parse_config_json`) and local unlock slot factor hint JSON validator (`validate_local_factor_hint_json`).
+17. `vgdb1_container_parser` — `VGDB1` container header parsing (`verify_vgdb1_header_only`, `Vgdb1Header::decode_unverified`), `FIPS_MODE` gating, `FactorManifest` FIPS descriptors (`PasswordPbkdf2` / `KeyFileSha256`, `password_count <= 1`), and Suite 1/2/3 round-trips & tamper rejection.
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

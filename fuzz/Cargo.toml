@@ -142,3 +142,10 @@ path = "fuzz_targets/config_and_hints_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vgdb1_container_parser"
+path = "fuzz_targets/vgdb1_container_parser.rs"
+test = false
+doc = false
+bench = false

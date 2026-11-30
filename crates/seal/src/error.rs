@@ -31,6 +31,8 @@ pub enum SealError {
     InvalidConfig,
     /// Composite unlock factor count, order, kind, or I/O input is invalid.
     InvalidInput,
+    /// Algorithm, cipher, KDF, or container policy is disallowed under `FIPS_MODE`.
+    FipsDisallowed(&'static str),
 }
 
 impl fmt::Display for SealError {
@@ -50,6 +52,7 @@ impl fmt::Display for SealError {
             Self::RngFailure => f.write_str("system CSPRNG failure"),
             Self::InvalidConfig => f.write_str("invalid VG01 seal configuration or key material"),
             Self::InvalidInput => f.write_str("invalid composite unlock input"),
+            Self::FipsDisallowed(reason) => write!(f, "disallowed in FIPS mode: {reason}"),
         }
     }
 }
