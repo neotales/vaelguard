@@ -27,7 +27,9 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Card, Checkbox, ControlSize, Divider, Field, Kit,
     SegmentedControl, Select, SelectAppearance, TextInput, glyphs, root,
 };
-use vaelsguard_client::{AgeExportTarget, AgeImportIdentity, MergeStrategy};
+use vaelsguard_client::{
+    AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy, VgdbContainerMode,
+};
 use vaelsguard_core::api::{
     Base64Bytes, CertMetaInputDto, FolderDto, ItemPayloadDto, KeyFormatDto, KeyMetaInputDto,
     KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretPayloadDto, WireSecretBytes,
@@ -35,8 +37,8 @@ use vaelsguard_core::api::{
 };
 use vaelsguard_core::{
     BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, Id,
-    KeyBytes, KeyUsage, KeyVisibility, PasskeyAlg, Payload, SecretBytes, SecretText, TotpConfig,
-    VaultIconKind, VaultItemKind, VaultKind,
+    KeyBytes, KeyUsage, KeyVisibility, PasskeyAlg, Payload, SecretBytes, SecretText, SshKeyAlg,
+    TotpConfig, VaultIconKind, VaultItemKind, VaultKind,
 };
 use vaelsguard_seal::{
     LocalPasswordParams, OtpAuthUri, OtpKind, PassphraseGenConfig, PasswordGenConfig,
@@ -44,7 +46,7 @@ use vaelsguard_seal::{
 
 use crate::backend::{
     BackendMode, DesktopBackend, ExpiryState, classify_expiry, generate_passkey_body,
-    validate_litestream_replica_url,
+    generate_ssh_key_body, validate_litestream_replica_url,
 };
 use crate::theme::{ThemePreset, ThemeState};
 
@@ -220,6 +222,9 @@ pub struct DesktopApp {
     pub local_use_fido2: bool,
     pub local_fido2_cred_hex_edit: TextEdit,
     pub local_litestream_managed: bool,
+    pub local_fips_mode: bool,
+    pub local_require_fips_unlock: bool,
+    pub upgrade_to_fips: bool,
 
     // New vault inputs
     pub vault_slug_edit: TextEdit,
@@ -252,7 +257,9 @@ pub struct DesktopApp {
     pub cert_serial_edit: TextEdit,
     pub cert_not_before_edit: TextEdit,
     pub cert_not_after_edit: TextEdit,
+    pub key_usage: KeyUsage,
     pub key_algorithm_edit: TextEdit,
+    pub ssh_key_alg_is_ed25519: bool,
     pub passkey_rp_id_edit: TextEdit,
     pub passkey_rp_name_edit: TextEdit,
     pub passkey_user_name_edit: TextEdit,
@@ -431,6 +438,9 @@ impl DesktopApp {
             local_use_fido2: false,
             local_fido2_cred_hex_edit: TextEdit::new(""),
             local_litestream_managed: false,
+            local_fips_mode: false,
+            local_require_fips_unlock: false,
+            upgrade_to_fips: false,
             vault_slug_edit: TextEdit::new("personal"),
             vault_name_edit: TextEdit::new("Personal"),
             vault_desc_edit: TextEdit::new(""),
@@ -457,7 +467,9 @@ impl DesktopApp {
             cert_serial_edit: TextEdit::new("01"),
             cert_not_before_edit: TextEdit::new("2026-01-01T00:00:00.000000Z"),
             cert_not_after_edit: TextEdit::new("2027-01-01T00:00:00.000000Z"),
+            key_usage: KeyUsage::Symmetric,
             key_algorithm_edit: TextEdit::new("aes-256-gcm"),
+            ssh_key_alg_is_ed25519: false,
             passkey_rp_id_edit: TextEdit::new("example.com"),
             passkey_rp_name_edit: TextEdit::new("Example"),
             passkey_user_name_edit: TextEdit::new("alice@example.com"),
@@ -628,6 +640,20 @@ impl DesktopApp {
         if let Some(tx) = tx {
             tx.clear_secret_clipboard();
         }
+        let rt = Arc::clone(&self.tokio_rt);
+        let _ = rt.block_on(self.backend.local_clipboard_clear());
+    }
+
+    fn enforce_fips_ui_defaults(&mut self) {
+        if self.backend.is_fips_mode() {
+            self.local_use_yubikey = false;
+            self.local_litestream_managed = false;
+            self.passkey_alg_is_ed25519 = false;
+            self.ssh_key_alg_is_ed25519 = false;
+            if self.key_usage == KeyUsage::Age {
+                self.key_usage = KeyUsage::Symmetric;
+            }
+        }
     }
 
     fn wipe_session_and_caches(&mut self, tx: Option<&mut Tx>) {
@@ -735,9 +761,11 @@ impl DesktopApp {
                     if let Err(e) = rt.block_on(self.backend.refresh_active()) {
                         self.set_error(e);
                     }
+                    self.enforce_fips_ui_defaults();
                     self.sync_custom_icon_pixels();
                     RightPaneView::Detail
                 } else {
+                    self.enforce_fips_ui_defaults();
                     RightPaneView::LocalUnlock
                 }
             }
@@ -809,8 +837,12 @@ impl DesktopApp {
     fn copy_secret_with_ttl(&mut self, tx: &mut Tx, secret: &SecretText, msg: &str) {
         let copy = tx.copy_secret(secret.as_str(), DEFAULT_SECRET_CLIPBOARD_TTL);
         self.active_copy = Some(copy);
+        let rt = Arc::clone(&self.tokio_rt);
+        let _ = rt.block_on(
+            self.backend
+                .local_clipboard_set(secret, DEFAULT_SECRET_CLIPBOARD_TTL),
+        );
         if self.backend.is_daemon_connected() {
-            let rt = Arc::clone(&self.tokio_rt);
             let _ = rt.block_on(
                 self.backend
                     .daemon_clipboard_set(secret, Some(DEFAULT_SECRET_CLIPBOARD_TTL.as_secs())),
@@ -884,6 +916,7 @@ impl DesktopApp {
             Ok(path) => {
                 self.local_db_path_edit
                     .replace_text(path.display().to_string());
+                self.enforce_fips_ui_defaults();
                 self.sync_custom_icon_pixels();
                 if self.backend.is_local_unlocked() {
                     self.pane = RightPaneView::Detail;
@@ -905,6 +938,7 @@ impl DesktopApp {
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.connect_daemon(dir.as_deref())) {
             Ok(ping) => {
+                self.enforce_fips_ui_defaults();
                 self.sync_custom_icon_pixels();
                 if self.backend.is_local_unlocked() {
                     self.pane = RightPaneView::Detail;
@@ -952,13 +986,36 @@ impl DesktopApp {
             Some(bytes)
         };
         let litestream = self.local_litestream_managed;
+        let create_fips = self.local_fips_mode;
+        let require_fips_unlock = self.local_require_fips_unlock || self.local_fips_mode;
         self.clear_secret_inputs();
+
+        if create_new && create_fips && use_yubikey {
+            self.set_error(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
+            return;
+        }
+        if !create_new && require_fips_unlock && use_yubikey {
+            self.set_error(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
+            return;
+        }
+
+        let container = if create_fips {
+            VgdbContainerMode::Vgdb1Fips
+        } else if litestream {
+            VgdbContainerMode::PlainSqlite
+        } else {
+            VgdbContainerMode::Vgdb1Default
+        };
 
         let rt = Arc::clone(&self.tokio_rt);
         let res = rt.block_on(async {
             if create_new {
                 self.backend
-                    .init_vgdb_with_factors(
+                    .init_vgdb_with_factors_and_options(
                         (!alias.is_empty()).then_some(alias.as_str()),
                         &db_path,
                         &slot_label,
@@ -974,11 +1031,12 @@ impl DesktopApp {
                         yubikey_slot,
                         use_fido2,
                         fido2_cred_id.as_deref(),
+                        container,
                     )
                     .await
             } else {
                 self.backend
-                    .unlock_with_factors(
+                    .unlock_with_factors_and_options(
                         &db_path,
                         None,
                         passphrase.as_ref(),
@@ -990,18 +1048,92 @@ impl DesktopApp {
                         use_fido2,
                         fido2_cred_id.as_deref(),
                         litestream,
+                        require_fips_unlock,
                     )
                     .await
             }
         });
         match res {
             Ok(()) => {
+                self.enforce_fips_ui_defaults();
                 self.sync_custom_icon_pixels();
                 self.pane = RightPaneView::Detail;
                 self.set_info(if create_new {
-                    "Local .vgdb initialized with 'default' vault and unlocked."
+                    if self.backend.is_fips_mode() {
+                        "FIPS VGDB1 vault initialized with 'default' vault and unlocked."
+                    } else {
+                        "Local .vgdb initialized with 'default' vault and unlocked."
+                    }
+                } else if self.backend.is_fips_mode() {
+                    "FIPS VGDB1 vault unlocked."
                 } else {
                     "Local .vgdb vault unlocked."
+                });
+            }
+            Err(e) => self.set_error(e),
+        }
+    }
+
+    fn seal_legacy_vgdb(&mut self) {
+        let db_path = if !self.local_db_path_edit.text.trim().is_empty() {
+            PathBuf::from(self.local_db_path_edit.text.trim())
+        } else if let Some(p) = self.backend.local_db_path() {
+            p.to_path_buf()
+        } else {
+            self.set_error("SQLite/.vgdb database path is required.");
+            return;
+        };
+        let passphrase = (!self.local_passphrase_edit.text.is_empty())
+            .then(|| SecretBytes::from_slice(self.local_passphrase_edit.text.as_bytes()));
+        let keyfile_trimmed = self.local_keyfile_path_edit.text.trim().to_owned();
+        let keyfile_path = (!keyfile_trimmed.is_empty()).then(|| PathBuf::from(&keyfile_trimmed));
+        let recovery_key = parse_hex_32(self.local_recovery_hex_edit.text.trim());
+        if !self.local_recovery_hex_edit.text.trim().is_empty() && recovery_key.is_none() {
+            self.set_error("Recovery key must be 64 hex characters (32 bytes).");
+            return;
+        }
+        let upgrade_fips = self.upgrade_to_fips;
+        let has_hw_checked =
+            self.local_use_os_keyring || self.local_use_fido2 || self.local_use_yubikey;
+        let use_yubikey = self.local_use_yubikey;
+        self.clear_secret_inputs();
+
+        if upgrade_fips && use_yubikey {
+            self.set_error(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            ));
+            return;
+        }
+        if has_hw_checked
+            && passphrase.is_none()
+            && keyfile_path.is_none()
+            && recovery_key.is_none()
+        {
+            self.set_error(
+                "Legacy DB upgrade requires passphrase, keyfile, or 64-hex recovery key (OS Keyring / FIDO2 / YubiKey are not supported in this action).",
+            );
+            return;
+        }
+
+        let rt = Arc::clone(&self.tokio_rt);
+        let res = rt.block_on(self.backend.seal_plaintext_vgdb_with_options(
+            &db_path,
+            None,
+            passphrase.as_ref(),
+            keyfile_path.as_deref(),
+            recovery_key.as_ref(),
+            upgrade_fips,
+            None,
+        ));
+        match res {
+            Ok(()) => {
+                self.enforce_fips_ui_defaults();
+                self.sync_custom_icon_pixels();
+                self.pane = RightPaneView::Detail;
+                self.set_info(if self.backend.is_fips_mode() {
+                    "Legacy SQLite database sealed into FIPS VGDB1 container."
+                } else {
+                    "Legacy SQLite database sealed into VGDB1 container."
                 });
             }
             Err(e) => self.set_error(e),
@@ -1480,6 +1612,12 @@ impl DesktopApp {
     }
 
     fn check_breach_offline(&mut self) {
+        if self.backend.has_active_fips_session() {
+            self.set_error(ClientError::FipsDisallowed(
+                "SHA-1 breach check is disallowed in FIPS mode",
+            ));
+            return;
+        }
         let path = PathBuf::from(self.breach_hashlist_path_edit.text.trim());
         let pw_bytes = if let Some(g) = self.backend.generated_secret() {
             SecretBytes::from_slice(g.value.as_bytes())
@@ -1528,8 +1666,16 @@ impl DesktopApp {
                 let mut totp_cfg: Option<TotpConfig> = None;
                 let mut hotp_cfg: Option<HotpConfig> = None;
                 if !otp_uri_sec.is_empty() {
-                    let parsed = OtpAuthUri::parse(otp_uri_sec.as_str())
-                        .map_err(|_| "Invalid otpauth:// TOTP/HOTP URI.".to_owned())?;
+                    let parsed = OtpAuthUri::parse_with_fips(
+                        otp_uri_sec.as_str(),
+                        self.backend.is_fips_mode(),
+                    )
+                    .map_err(|e| match e {
+                        vaelsguard_seal::SealError::FipsDisallowed(msg) => {
+                            ClientError::FipsDisallowed(msg).to_string()
+                        }
+                        _ => "Invalid otpauth:// TOTP/HOTP URI.".to_owned(),
+                    })?;
                     match parsed.kind {
                         OtpKind::Totp => {
                             totp_cfg = Some(TotpConfig {
@@ -1611,20 +1757,58 @@ impl DesktopApp {
                     Some(cert_meta),
                 ))
             }
-            VaultItemKind::Key => Ok((
-                Payload::Key(vaelsguard_core::KeyBody {
-                    key_usage: KeyUsage::Symmetric,
-                    visibility: KeyVisibility::Private,
-                    algorithm: if self.key_algorithm_edit.text.trim().is_empty() {
-                        "aes-256-gcm".to_owned()
+            VaultItemKind::Key => {
+                let fips = self.backend.is_fips_mode();
+                if fips && self.key_usage == KeyUsage::Age {
+                    return Err(ClientError::FipsDisallowed(
+                        "age keys are disallowed in FIPS mode",
+                    )
+                    .to_string());
+                }
+                if self.key_usage == KeyUsage::Ssh {
+                    let ssh_alg = if self.ssh_key_alg_is_ed25519 {
+                        SshKeyAlg::Ed25519
                     } else {
-                        self.key_algorithm_edit.text.trim().to_owned()
-                    },
-                    format: vaelsguard_core::KeyBodyFormat::GenericRaw(secret_bytes),
-                }),
-                None,
-                None,
-            )),
+                        SshKeyAlg::EcdsaNistP256
+                    };
+                    if fips && ssh_alg == SshKeyAlg::Ed25519 {
+                        return Err(ClientError::FipsDisallowed(
+                            "Ed25519 SSH keys are disallowed in FIPS mode",
+                        )
+                        .to_string());
+                    }
+                    let comment = self.key_algorithm_edit.text.trim();
+                    let body =
+                        generate_ssh_key_body(ssh_alg, comment).map_err(|e| e.to_string())?;
+                    return Ok((Payload::Key(body), None, None));
+                }
+                let alg = if self.key_algorithm_edit.text.trim().is_empty() {
+                    "aes-256-gcm".to_owned()
+                } else {
+                    self.key_algorithm_edit.text.trim().to_owned()
+                };
+                let alg_lower = alg.to_ascii_lowercase();
+                if fips
+                    && (alg_lower.contains("ed25519")
+                        || alg_lower.contains("x25519")
+                        || alg_lower == "age")
+                {
+                    return Err(ClientError::FipsDisallowed(
+                        "Ed25519/X25519/age keys are disallowed in FIPS mode",
+                    )
+                    .to_string());
+                }
+                Ok((
+                    Payload::Key(vaelsguard_core::KeyBody {
+                        key_usage: self.key_usage,
+                        visibility: KeyVisibility::Private,
+                        algorithm: alg,
+                        format: vaelsguard_core::KeyBodyFormat::GenericRaw(secret_bytes),
+                    }),
+                    None,
+                    None,
+                ))
+            }
             VaultItemKind::Note => Ok((
                 Payload::Note(vaelsguard_core::NoteBody {
                     body: SecretBytes::from_slice(secret_text.as_bytes()),
@@ -1640,6 +1824,12 @@ impl DesktopApp {
                 } else {
                     PasskeyAlg::Es256
                 };
+                if self.backend.is_fips_mode() && alg == PasskeyAlg::Ed25519 {
+                    return Err(ClientError::FipsDisallowed(
+                        "Ed25519 passkeys are disallowed in FIPS mode",
+                    )
+                    .to_string());
+                }
                 let body = generate_passkey_body(
                     &self.passkey_rp_id_edit.text,
                     &self.passkey_rp_name_edit.text,
@@ -1961,14 +2151,20 @@ impl DesktopApp {
     }
 
     fn run_age_export(&mut self) {
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            self.set_error("Select a vault first.");
-            return;
-        };
         let out_path = PathBuf::from(self.age_export_path_edit.text.trim());
         let recipient = self.age_export_recipient_edit.text.trim().to_owned();
         let pw = SecretText::new(self.age_export_passphrase_edit.text.as_str());
         self.age_export_passphrase_edit.replace_text("");
+        if self.backend.has_active_fips_session() {
+            self.set_error(ClientError::FipsDisallowed(
+                "age export is disallowed in FIPS mode",
+            ));
+            return;
+        }
+        let Some(vault_id) = self.backend.selected_vault_id() else {
+            self.set_error("Select a vault first.");
+            return;
+        };
 
         let target = match self.age_export_mode_idx {
             0 => AgeExportTarget::X25519Recipients(vec![recipient]),
@@ -1992,6 +2188,12 @@ impl DesktopApp {
         let secret = SecretText::new(self.age_import_secret_edit.text.as_str());
         let ssh_key_path = PathBuf::from(self.age_import_ssh_path_edit.text.trim());
         self.age_import_secret_edit.replace_text("");
+        if self.backend.has_active_fips_session() {
+            self.set_error(ClientError::FipsDisallowed(
+                "age import is disallowed in FIPS mode",
+            ));
+            return;
+        }
 
         let identity = match self.age_import_mode_idx {
             0 => AgeImportIdentity::X25519Identity(secret),
@@ -2217,12 +2419,28 @@ impl DesktopApp {
         let dest = PathBuf::from(self.backup_dest_edit.text.trim());
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.backup_to(&dest)) {
-            Ok(()) => self.set_info(format!("VACUUM INTO backup written to {}", dest.display())),
+            Ok(()) => self.set_info(if self.backend.has_active_vgdb1_container() {
+                format!("Encrypted VGDB1 backup written to {}", dest.display())
+            } else {
+                format!("VACUUM INTO backup written to {}", dest.display())
+            }),
             Err(e) => self.set_error(e),
         }
     }
 
     fn run_litestream_gen(&mut self) {
+        if self.backend.has_active_fips_session() {
+            self.set_error(ClientError::FipsDisallowed(
+                "Litestream WAL replication is disallowed in FIPS mode",
+            ));
+            return;
+        }
+        if self.backend.has_active_vgdb1_container() {
+            self.set_error(ClientError::InvalidInput(
+                "litestream is incompatible with VGDB1 encrypted containers",
+            ));
+            return;
+        }
         let url = self.litestream_url_edit.text.trim().to_owned();
         match self.backend.generate_litestream_config(&url) {
             Ok(_) => self.set_info("Litestream YAML configuration generated."),
@@ -2231,6 +2449,12 @@ impl DesktopApp {
     }
 
     fn run_cloud_sync(&mut self) {
+        if self.backend.has_active_fips_session() {
+            self.set_error(ClientError::FipsDisallowed(
+                "remote non-FIPS sync is disallowed in FIPS mode",
+            ));
+            return;
+        }
         let Some(local_id) = self.backend.selected_vault_id() else {
             self.set_error("Select a local vault first.");
             return;
@@ -2593,7 +2817,7 @@ fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
             .key("lock-toggle-btn")
     };
 
-    row()
+    let mut bar = row()
         .key("header-bar")
         .role("toolbar")
         .label("Vaelsguard Toolbar")
@@ -2617,8 +2841,33 @@ fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
                 .variant(status_variant)
                 .build(k)
                 .key("status-badge"),
-        )
-        .child(el().grow(1.0).a11y_hidden())
+        );
+
+    if s.backend.is_vgdb1_container() {
+        bar = bar.child(
+            Badge::new("VGDB1")
+                .variant(BadgeVariant::Neutral)
+                .build(k)
+                .key("vgdb1-badge"),
+        );
+    }
+    if s.backend.has_active_fips_session() {
+        bar = bar.child(
+            Badge::new("FIPS")
+                .variant(BadgeVariant::Accent)
+                .build(k)
+                .key("fips-badge"),
+        );
+    } else if s.backend.is_legacy_plaintext_open() {
+        bar = bar.child(
+            Badge::new("Legacy SQLite")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key("legacy-sqlite-badge"),
+        );
+    }
+
+    bar.child(el().grow(1.0).a11y_hidden())
         .child(
             Button::new("Generator")
                 .variant(ButtonVariant::Outline)
@@ -3685,8 +3934,9 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                                 c.clear_now();
                             }
                             tx.clear_secret_clipboard();
+                            let rt = Arc::clone(&s.tokio_rt);
+                            let _ = rt.block_on(s.backend.local_clipboard_clear());
                             if s.backend.is_daemon_connected() {
-                                let rt = Arc::clone(&s.tokio_rt);
                                 let _ = rt.block_on(s.backend.daemon_clipboard_clear());
                             }
                             s.set_info("Clipboard secret cleared.");
@@ -4146,18 +4396,41 @@ fn meta_row(k: &Kit, label: &str, value: &str) -> El {
 fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
     let c = &k.c;
     let yk_slot_idx = usize::from(s.local_yubikey_slot == 2);
+    let fips_strict = s.local_fips_mode || s.local_require_fips_unlock || s.backend.is_fips_mode();
+    let container_label = s.backend.detected_container().map(|probe| {
+        if probe.fips_mode {
+            "Detected Container: VGDB1 (FIPS)"
+        } else if probe.is_vgdb1 {
+            "Detected Container: VGDB1"
+        } else {
+            "Detected Container: Legacy Plaintext SQLite"
+        }
+    });
 
-    let mut panel = col()
-        .key("local-unlock-panel")
-        .w_full()
-        .gap(12.0)
-        .child(
-            text("Local-First Multi-.vgdb & Multi-Factor Unlock")
-                .role("heading")
-                .level(2)
-                .font(heading_style())
-                .color(c.text_base),
-        )
+    let mut panel = col().key("local-unlock-panel").w_full().gap(12.0).child(
+        text("Local-First Multi-.vgdb & Multi-Factor Unlock")
+            .role("heading")
+            .level(2)
+            .font(heading_style())
+            .color(c.text_base),
+    );
+
+    if let Some(lbl) = container_label {
+        panel = panel.child(
+            Badge::new(lbl)
+                .variant(
+                    if s.backend.detected_container().is_some_and(|p| p.fips_mode) {
+                        BadgeVariant::Accent
+                    } else {
+                        BadgeVariant::Neutral
+                    },
+                )
+                .build(k)
+                .key("detected-container-badge"),
+        );
+    }
+
+    panel = panel
         .child(
             col()
                 .w_full()
@@ -4269,6 +4542,37 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                 ),
         )
         .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    Checkbox::new(s.local_fips_mode)
+                        .label("FIPS Mode (AES-256-CTR + HMAC-SHA256 / PBKDF2)")
+                        .on_toggle(|s: &mut DesktopApp| {
+                            s.local_fips_mode = !s.local_fips_mode;
+                            if s.local_fips_mode {
+                                s.local_use_yubikey = false;
+                                s.local_litestream_managed = false;
+                            }
+                        })
+                        .build(k)
+                        .key("fips-mode-checkbox"),
+                )
+                .child(
+                    Checkbox::new(s.local_require_fips_unlock)
+                        .label("Require FIPS-Strict Unlock")
+                        .on_toggle(|s: &mut DesktopApp| {
+                            s.local_require_fips_unlock = !s.local_require_fips_unlock;
+                            if s.local_require_fips_unlock {
+                                s.local_use_yubikey = false;
+                            }
+                        })
+                        .build(k)
+                        .key("require-fips-unlock-checkbox"),
+                ),
+        )
+        .child(
             Field::new()
                 .label("Unlock Slot Label")
                 .control(
@@ -4282,7 +4586,11 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
         )
         .child(
             Field::new()
-                .label("Master Passphrase (Argon2id)")
+                .label(if s.local_fips_mode {
+                    "Master Passphrase (PBKDF2-HMAC-SHA256, >= 600,000)"
+                } else {
+                    "Master Passphrase (Argon2id)"
+                })
                 .control(
                     TextInput::new(&s.local_passphrase_edit)
                         .label("Master Passphrase")
@@ -4297,7 +4605,11 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
         )
         .child(
             Field::new()
-                .label("Optional Keyfile Path (2FA AND-Factor)")
+                .label(if s.local_fips_mode {
+                    "Optional Keyfile Path (SHA-256 in FIPS mode)"
+                } else {
+                    "Optional Keyfile Path (2FA AND-Factor)"
+                })
                 .control(
                     TextInput::new(&s.local_keyfile_path_edit)
                         .label("Optional Keyfile Path")
@@ -4308,8 +4620,8 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                 )
                 .build(k),
         )
-        .child(
-            col()
+        .child({
+            let mut hw_box = col()
                 .w_full()
                 .padding(10.0)
                 .gap(8.0)
@@ -4351,10 +4663,16 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .gap(12.0)
                         .center_y()
                         .child(
-                            Checkbox::new(s.local_use_yubikey)
+                            Checkbox::new(s.local_use_yubikey && !fips_strict)
                                 .label("YubiKey Challenge-Response")
+                                .disabled(fips_strict)
                                 .on_toggle(|s: &mut DesktopApp| {
-                                    s.local_use_yubikey = !s.local_use_yubikey
+                                    if !(s.local_fips_mode
+                                        || s.local_require_fips_unlock
+                                        || s.backend.is_fips_mode())
+                                    {
+                                        s.local_use_yubikey = !s.local_use_yubikey;
+                                    }
                                 })
                                 .build(k)
                                 .key("yubikey-checkbox"),
@@ -4364,37 +4682,49 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                                 .label("YubiKey slot")
                                 .fit()
                                 .on_pick(|s: &mut DesktopApp, idx, _| {
-                                    s.local_yubikey_slot = if idx == 1 { 2 } else { 1 };
+                                    if !(s.local_fips_mode
+                                        || s.local_require_fips_unlock
+                                        || s.backend.is_fips_mode())
+                                    {
+                                        s.local_yubikey_slot = if idx == 1 { 2 } else { 1 };
+                                    }
                                 })
                                 .build(k)
+                                .disabled(fips_strict)
                                 .key("yubikey-slot-select"),
                         ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(10.0)
-                        .center_y()
-                        .child(
-                            Checkbox::new(s.local_use_fido2)
-                                .label("FIDO2 PRF")
-                                .on_toggle(|s: &mut DesktopApp| {
-                                    s.local_use_fido2 = !s.local_use_fido2
-                                })
-                                .build(k)
-                                .key("fido2-prf-checkbox"),
-                        )
-                        .child(
-                            TextInput::new(&s.local_fido2_cred_hex_edit)
-                                .label("FIDO2 Credential ID (optional hex)")
-                                .width(None)
-                                .on_edit(|s: &mut DesktopApp| &mut s.local_fido2_cred_hex_edit)
-                                .build(k)
-                                .grow(1.0)
-                                .shrink(),
-                        ),
-                ),
-        )
+                );
+            if fips_strict {
+                hw_box = hw_box.child(
+                    text("YubiKey (HMAC-SHA1) disabled in FIPS mode")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .key("yubikey-fips-disabled-notice"),
+                );
+            }
+            hw_box.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        Checkbox::new(s.local_use_fido2)
+                            .label("FIDO2 PRF")
+                            .on_toggle(|s: &mut DesktopApp| s.local_use_fido2 = !s.local_use_fido2)
+                            .build(k)
+                            .key("fido2-prf-checkbox"),
+                    )
+                    .child(
+                        TextInput::new(&s.local_fido2_cred_hex_edit)
+                            .label("FIDO2 Credential ID (optional hex)")
+                            .width(None)
+                            .on_edit(|s: &mut DesktopApp| &mut s.local_fido2_cred_hex_edit)
+                            .build(k)
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            )
+        })
         .child(
             Field::new()
                 .label("Optional 32-Byte Recovery Key (64 Hex Chars)")
@@ -4436,6 +4766,60 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .key("add-recovery-btn"),
                 ),
         );
+
+    if s.backend.is_legacy_plaintext_open() {
+        let mut upgrade_card = col()
+            .key("legacy-upgrade-card")
+            .w_full()
+            .padding(12.0)
+            .gap(8.0)
+            .radius(k.radius.md)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(
+                text("Legacy Plaintext SQLite Database Open — Upgrade to VGDB1")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base),
+            )
+            .child(
+                text("Enter your unlock factor(s) above and seal this database into a whole-file encrypted VGDB1 container.")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+        if s.local_use_os_keyring || s.local_use_fido2 || s.local_use_yubikey {
+            let hw_msg = if s.upgrade_to_fips && s.local_use_yubikey {
+                "YubiKey (HMAC-SHA1) cannot be used with Upgrade to FIPS; uncheck YubiKey or upgrade without FIPS."
+            } else {
+                "Note: Legacy DB sealing uses passphrase, keyfile, or 64-hex recovery key factors above (OS Keyring / FIDO2 / YubiKey checkboxes are not forwarded to seal)."
+            };
+            upgrade_card = upgrade_card.child(
+                text(hw_msg)
+                    .font(k.ty.small)
+                    .color(c.text_muted)
+                    .key("legacy-upgrade-hw-notice"),
+            );
+        }
+        upgrade_card = upgrade_card.child(
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    Checkbox::new(s.upgrade_to_fips)
+                        .label("Upgrade to FIPS (AES-256-CTR + HMAC-SHA256 / PBKDF2)")
+                        .on_toggle(|s: &mut DesktopApp| s.upgrade_to_fips = !s.upgrade_to_fips)
+                        .build(k)
+                        .key("upgrade-to-fips-checkbox"),
+                )
+                .child(
+                    Button::new("Seal / Upgrade Legacy DB to VGDB1")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut DesktopApp| s.seal_legacy_vgdb())
+                        .build(k)
+                        .key("seal-legacy-vgdb-btn"),
+                ),
+        );
+        panel = panel.child(upgrade_card);
+    }
 
     if !s.backend.unlock_slots().is_empty() {
         let mut slots_box = col()
@@ -4921,11 +5305,19 @@ fn build_entry_editor_panel(
                 )
                 .child(
                     Field::new()
-                        .label("Optional otpauth:// URI (TOTP or HOTP)")
+                        .label(if s.backend.is_fips_mode() {
+                            "Optional otpauth:// URI (SHA-256 / SHA-512 only; SHA-1 disabled in FIPS mode)"
+                        } else {
+                            "Optional otpauth:// URI (TOTP or HOTP)"
+                        })
                         .control(
                             TextInput::new(&s.entry_totp_uri_edit)
                                 .label("otpauth URI")
-                                .placeholder("otpauth://totp/...?secret=...")
+                                .placeholder(if s.backend.is_fips_mode() {
+                                    "otpauth://totp/...?algorithm=SHA256&secret=..."
+                                } else {
+                                    "otpauth://totp/...?secret=..."
+                                })
                                 .secure()
                                 .width(None)
                                 .on_edit(|s: &mut DesktopApp| &mut s.entry_totp_uri_edit)
@@ -4933,6 +5325,14 @@ fn build_entry_editor_panel(
                         )
                         .build(k),
                 );
+            if s.backend.is_fips_mode() {
+                form = form.child(
+                    text("Disabled in FIPS mode: SHA-1 TOTP/HOTP is disallowed (use SHA-256 or SHA-512)")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("otp-fips-disabled-notice"),
+                );
+            }
         }
         VaultItemKind::Certificate => {
             form = form
@@ -4974,12 +5374,96 @@ fn build_entry_editor_panel(
                 );
         }
         VaultItemKind::Key => {
+            if s.backend.mode() == BackendMode::Local {
+                let fips = s.backend.has_active_fips_session();
+                let usage_idx = if fips {
+                    match s.key_usage {
+                        KeyUsage::Ssh => 1,
+                        KeyUsage::Signing => 2,
+                        _ => 0,
+                    }
+                } else {
+                    match s.key_usage {
+                        KeyUsage::Ssh => 1,
+                        KeyUsage::Age => 2,
+                        KeyUsage::Signing => 3,
+                        _ => 0,
+                    }
+                };
+                form = form.child(if fips {
+                    SegmentedControl::new(&["Symmetric", "SSH (P-256)", "Signing"], Some(usage_idx))
+                        .label("Key Usage")
+                        .fit()
+                        .on_pick(|s: &mut DesktopApp, idx, _| {
+                            s.key_usage = match idx {
+                                1 => KeyUsage::Ssh,
+                                2 => KeyUsage::Signing,
+                                _ => KeyUsage::Symmetric,
+                            };
+                        })
+                        .build(k)
+                        .key("key-usage-select")
+                } else {
+                    SegmentedControl::new(&["Symmetric", "SSH", "Age", "Signing"], Some(usage_idx))
+                        .label("Key Usage")
+                        .fit()
+                        .on_pick(|s: &mut DesktopApp, idx, _| {
+                            s.key_usage = match idx {
+                                1 => KeyUsage::Ssh,
+                                2 => KeyUsage::Age,
+                                3 => KeyUsage::Signing,
+                                _ => KeyUsage::Symmetric,
+                            };
+                        })
+                        .build(k)
+                        .key("key-usage-select")
+                });
+                if fips {
+                    form = form.child(
+                        text("Disabled in FIPS mode: Age & Ed25519 keys are disallowed (SSH P-256 allowed)")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .key("key-fips-disabled-notice"),
+                    );
+                }
+                if s.key_usage == KeyUsage::Ssh {
+                    form = form.child(if fips {
+                        SegmentedControl::new(&["P-256 (ECDSA)"], Some(0))
+                            .label("SSH Key Algorithm")
+                            .fit()
+                            .build(k)
+                            .disabled(true)
+                            .key("ssh-alg-select")
+                    } else {
+                        SegmentedControl::new(
+                            &["P-256 (ECDSA)", "Ed25519"],
+                            Some(usize::from(s.ssh_key_alg_is_ed25519)),
+                        )
+                        .label("SSH Key Algorithm")
+                        .fit()
+                        .on_pick(|s: &mut DesktopApp, idx, _| {
+                            s.ssh_key_alg_is_ed25519 = idx == 1;
+                        })
+                        .build(k)
+                        .key("ssh-alg-select")
+                    });
+                }
+            }
+            let ssh_local = s.backend.mode() == BackendMode::Local && s.key_usage == KeyUsage::Ssh;
             form = form.child(
                 Field::new()
-                    .label("Algorithm")
+                    .label(if ssh_local {
+                        "SSH Key Comment"
+                    } else {
+                        "Algorithm"
+                    })
                     .control(
                         TextInput::new(&s.key_algorithm_edit)
-                            .label("Algorithm")
+                            .label(if ssh_local {
+                                "SSH Comment"
+                            } else {
+                                "Algorithm"
+                            })
                             .width(None)
                             .on_edit(|s: &mut DesktopApp| &mut s.key_algorithm_edit)
                             .build(k),
@@ -4988,6 +5472,7 @@ fn build_entry_editor_panel(
             );
         }
         VaultItemKind::Passkey => {
+            let fips = s.backend.has_active_fips_session();
             form = form
                 .child(
                     Field::new()
@@ -5025,7 +5510,14 @@ fn build_entry_editor_panel(
                         )
                         .build(k),
                 )
-                .child(
+                .child(if fips {
+                    SegmentedControl::new(&["ES256 (P-256)"], Some(0))
+                        .label("Passkey Algorithm")
+                        .fit()
+                        .build(k)
+                        .disabled(true)
+                        .key("passkey-alg-select")
+                } else {
                     SegmentedControl::new(
                         &["ES256 (P-256)", "Ed25519"],
                         Some(usize::from(s.passkey_alg_is_ed25519)),
@@ -5033,13 +5525,28 @@ fn build_entry_editor_panel(
                     .label("Passkey Algorithm")
                     .fit()
                     .on_pick(|s: &mut DesktopApp, idx, _| s.passkey_alg_is_ed25519 = idx == 1)
-                    .build(k),
+                    .build(k)
+                    .key("passkey-alg-select")
+                });
+            if fips {
+                form = form.child(
+                    text(
+                        "Disabled in FIPS mode: Ed25519 passkeys are disallowed (ES256 P-256 only)",
+                    )
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("passkey-fips-disabled-notice"),
                 );
+            }
         }
         VaultItemKind::Secret | VaultItemKind::Note => {}
     }
 
-    if s.entry_kind != VaultItemKind::Passkey {
+    if s.entry_kind != VaultItemKind::Passkey
+        && !(s.backend.mode() == BackendMode::Local
+            && s.entry_kind == VaultItemKind::Key
+            && s.key_usage == KeyUsage::Ssh)
+    {
         form = form.child(
             Field::new()
                 .label("Secret / Passphrase / Key Material")
@@ -5303,36 +5810,45 @@ fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
         );
     }
 
-    panel = panel
-        .child(Divider::horizontal().build(k))
-        .child(
-            text("Offline Breach Check (Sorted 40HEX:COUNT Hashlist)")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    TextInput::new(&s.breach_hashlist_path_edit)
-                        .label("Hashlist Path")
-                        .placeholder("/path/to/pwned-sha1.txt")
-                        .width(None)
-                        .on_edit(|s: &mut DesktopApp| &mut s.breach_hashlist_path_edit)
-                        .build(k)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(
-                    Button::new("Check Offline")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|s: &mut DesktopApp| s.check_breach_offline())
-                        .build(k)
-                        .key("check-breach-btn"),
-                ),
+    let fips = s.backend.has_active_fips_session();
+    panel = panel.child(Divider::horizontal().build(k)).child(
+        text("Offline Breach Check (Sorted 40HEX:COUNT Hashlist)")
+            .font(k.ty.ui_medium)
+            .color(c.text_base),
+    );
+    if fips {
+        panel = panel.child(
+            text("Disabled in FIPS mode (SHA-1 HIBP breach check is disallowed)")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("breach-fips-disabled-notice"),
         );
+    }
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                TextInput::new(&s.breach_hashlist_path_edit)
+                    .label("Hashlist Path")
+                    .placeholder("/path/to/pwned-sha1.txt")
+                    .disabled(fips)
+                    .width(None)
+                    .on_edit(|s: &mut DesktopApp| &mut s.breach_hashlist_path_edit)
+                    .build(k)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(
+                Button::new("Check Offline")
+                    .variant(ButtonVariant::Outline)
+                    .disabled(fips)
+                    .on_press(|s: &mut DesktopApp| s.check_breach_offline())
+                    .build(k)
+                    .key("check-breach-btn"),
+            ),
+    );
 
     if let Some(res) = s.backend.breach_result() {
         panel = panel.child(
@@ -5365,6 +5881,7 @@ fn merge_strategy_label(st: MergeStrategy) -> &'static str {
 
 fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
+    let fips = s.backend.has_active_fips_session();
     let strategies = ["KeepBoth", "PreferNewer", "PreferLocal", "PreferIncoming"];
 
     let mut panel = col()
@@ -5377,7 +5894,16 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
                 .level(2)
                 .font(heading_style())
                 .color(c.text_base),
-        )
+        );
+    if fips {
+        panel = panel.child(
+            text("Disabled in FIPS mode (age export/import uses non-FIPS primitives)")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("age-fips-disabled-notice"),
+        );
+    }
+    panel = panel
         .child(
             text("Export Active Vault to .age")
                 .font(k.ty.ui_medium)
@@ -5390,12 +5916,18 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
             )
             .label("Export encryption target")
             .fit()
-            .on_pick(|s: &mut DesktopApp, idx, _| s.age_export_mode_idx = idx)
-            .build(k),
+            .on_pick(|s: &mut DesktopApp, idx, _| {
+                if !s.backend.is_fips_mode() {
+                    s.age_export_mode_idx = idx;
+                }
+            })
+            .build(k)
+            .disabled(fips),
         )
         .child(
             TextInput::new(&s.age_export_path_edit)
                 .label("Output .age Path")
+                .disabled(fips)
                 .width(None)
                 .on_edit(|s: &mut DesktopApp| &mut s.age_export_path_edit)
                 .build(k),
@@ -5404,12 +5936,14 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
             TextInput::new(&s.age_export_passphrase_edit)
                 .label("Export Passphrase")
                 .secure()
+                .disabled(fips)
                 .width(None)
                 .on_edit(|s: &mut DesktopApp| &mut s.age_export_passphrase_edit)
                 .build(k)
         } else {
             TextInput::new(&s.age_export_recipient_edit)
                 .label("Recipient (age1... or ssh-ed25519 ...)")
+                .disabled(fips)
                 .width(None)
                 .on_edit(|s: &mut DesktopApp| &mut s.age_export_recipient_edit)
                 .build(k)
@@ -5421,6 +5955,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
                 .child(
                     Checkbox::new(s.age_export_armored)
                         .label("ASCII Armored")
+                        .disabled(fips)
                         .on_toggle(|s: &mut DesktopApp| {
                             s.age_export_armored = !s.age_export_armored
                         })
@@ -5429,7 +5964,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
                 .child(
                     Button::new("Export .age")
                         .variant(ButtonVariant::Contrast)
-                        .disabled(!s.backend.has_direct_local_client())
+                        .disabled(fips || !s.backend.has_direct_local_client())
                         .on_press(|s: &mut DesktopApp| s.run_age_export())
                         .build(k)
                         .key("export-age-btn"),
@@ -5474,8 +6009,13 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
             )
             .label("Import decryption identity")
             .fit()
-            .on_pick(|s: &mut DesktopApp, idx, _| s.age_import_mode_idx = idx)
-            .build(k),
+            .on_pick(|s: &mut DesktopApp, idx, _| {
+                if !s.backend.is_fips_mode() {
+                    s.age_import_mode_idx = idx;
+                }
+            })
+            .build(k)
+            .disabled(fips),
         )
         .child(
             row()
@@ -5484,6 +6024,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
                 .child(
                     TextInput::new(&s.age_import_path_edit)
                         .label("Archive Path")
+                        .disabled(fips)
                         .width(None)
                         .on_edit(|s: &mut DesktopApp| &mut s.age_import_path_edit)
                         .build(k)
@@ -5493,6 +6034,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
                 .child(
                     TextInput::new(&s.age_import_vault_slug_edit)
                         .label("Target Vault Slug")
+                        .disabled(fips)
                         .width(Some(140.0))
                         .on_edit(|s: &mut DesktopApp| &mut s.age_import_vault_slug_edit)
                         .build(k),
@@ -5501,6 +6043,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
         .child(if s.age_import_mode_idx == 1 {
             TextInput::new(&s.age_import_ssh_path_edit)
                 .label("SSH Identity Private Key Path")
+                .disabled(fips)
                 .width(None)
                 .on_edit(|s: &mut DesktopApp| &mut s.age_import_ssh_path_edit)
                 .build(k)
@@ -5508,6 +6051,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
             TextInput::new(&s.age_import_secret_edit)
                 .label("Identity Secret / Passphrase")
                 .secure()
+                .disabled(fips)
                 .width(None)
                 .on_edit(|s: &mut DesktopApp| &mut s.age_import_secret_edit)
                 .build(k)
@@ -5515,7 +6059,7 @@ fn build_import_export_merge_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<E
         .child(
             Button::new("Import .age Archive")
                 .variant(ButtonVariant::Outline)
-                .disabled(!s.backend.has_direct_local_client())
+                .disabled(fips || !s.backend.has_direct_local_client())
                 .on_press(|s: &mut DesktopApp| s.run_age_import())
                 .build(k)
                 .key("import-age-btn"),
@@ -5935,6 +6479,10 @@ fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
 
 fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
+    let fips = s.backend.has_active_fips_session();
+    let vgdb1_active = s.backend.has_active_vgdb1_container()
+        || s.backend.detected_container().is_some_and(|p| p.is_vgdb1);
+    let litestream_disabled = fips || vgdb1_active;
     let remote_labels: Vec<String> = s
         .backend
         .remote_vaults()
@@ -5947,20 +6495,49 @@ fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         .or_else(|| s.backend.remote_vaults().first())
         .map(|v| format!("{} ({})", v.name, v.slug));
 
-    let mut panel = col()
-        .key("backup-sync-panel")
-        .w_full()
-        .gap(14.0)
-        .child(
-            text("Local Backup, Litestream & Cloud Sync")
-                .role("heading")
-                .level(2)
-                .font(heading_style())
-                .color(c.text_base),
-        )
+    let mut panel = col().key("backup-sync-panel").w_full().gap(14.0).child(
+        text("Local Backup, Litestream & Cloud Sync")
+            .role("heading")
+            .level(2)
+            .font(heading_style())
+            .color(c.text_base),
+    );
+
+    if s.backend.is_legacy_plaintext_open() {
+        panel = panel.child(
+            row()
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(
+                    text("Legacy Plaintext SQLite open — upgrade to encrypted VGDB1")
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Seal / Upgrade Legacy DB to VGDB1...")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut DesktopApp| s.switch_pane(RightPaneView::LocalUnlock))
+                        .build(k)
+                        .key("goto-seal-legacy-btn"),
+                ),
+        );
+    }
+
+    panel = panel
         .child(
             Field::new()
-                .label("1-File VACUUM INTO Backup Path")
+                .label(if vgdb1_active {
+                    "Encrypted VGDB1 Backup Path"
+                } else {
+                    "1-File VACUUM INTO Backup Path"
+                })
                 .control(
                     TextInput::new(&s.backup_dest_edit)
                         .label("Backup Destination")
@@ -5971,12 +6548,16 @@ fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 .build(k),
         )
         .child(
-            Button::new("Backup (VACUUM INTO)")
-                .variant(ButtonVariant::Contrast)
-                .disabled(!s.backend.has_direct_local_client())
-                .on_press(|s: &mut DesktopApp| s.run_backup())
-                .build(k)
-                .key("run-backup-btn"),
+            Button::new(if vgdb1_active {
+                "Backup (Encrypted VGDB1)"
+            } else {
+                "Backup (VACUUM INTO)"
+            })
+            .variant(ButtonVariant::Contrast)
+            .disabled(!s.backend.has_direct_local_client())
+            .on_press(|s: &mut DesktopApp| s.run_backup())
+            .build(k)
+            .key("run-backup-btn"),
         )
         .child(Divider::horizontal().build(k))
         .child(
@@ -5985,20 +6566,37 @@ fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 .control(
                     TextInput::new(&s.litestream_url_edit)
                         .label("Litestream Replica URL")
+                        .disabled(litestream_disabled)
                         .width(None)
                         .on_edit(|s: &mut DesktopApp| &mut s.litestream_url_edit)
-                        .build(k),
+                        .build(k)
+                        .key("litestream-url-edit"),
                 )
                 .build(k),
-        )
-        .child(
-            Button::new("Generate Litestream YAML")
-                .variant(ButtonVariant::Outline)
-                .disabled(s.backend.local_db_path().is_none())
-                .on_press(|s: &mut DesktopApp| s.run_litestream_gen())
-                .build(k)
-                .key("gen-litestream-btn"),
         );
+    if fips {
+        panel = panel.child(
+            text("Disabled in FIPS mode (Litestream requires plaintext WAL)")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("litestream-fips-disabled-notice"),
+        );
+    } else if vgdb1_active {
+        panel = panel.child(
+            text("Disabled for VGDB1 encrypted containers (Litestream requires plaintext SQLite WAL)")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("litestream-vgdb1-disabled-notice"),
+        );
+    }
+    panel = panel.child(
+        Button::new("Generate Litestream YAML")
+            .variant(ButtonVariant::Outline)
+            .disabled(litestream_disabled || s.backend.local_db_path().is_none())
+            .on_press(|s: &mut DesktopApp| s.run_litestream_gen())
+            .build(k)
+            .key("gen-litestream-btn"),
+    );
 
     if let Some(yaml) = s
         .backend
@@ -6061,11 +6659,22 @@ fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         .child(
             Button::new("Sync Active Local Vault")
                 .variant(ButtonVariant::Contrast)
-                .disabled(!s.backend.has_direct_local_client() || !s.backend.is_remote_connected())
+                .disabled(
+                    fips || !s.backend.has_direct_local_client()
+                        || !s.backend.is_remote_connected(),
+                )
                 .on_press(|s: &mut DesktopApp| s.run_cloud_sync())
                 .build(k)
                 .key("run-sync-btn"),
         );
+    if fips {
+        panel = panel.child(
+            text("Disabled in FIPS mode (remote non-FIPS sync is disallowed)")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("sync-fips-disabled-notice"),
+        );
+    }
 
     if let Some(report) = s.backend.last_sync_report() {
         panel = panel.child(

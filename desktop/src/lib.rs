@@ -15,9 +15,10 @@ pub mod theme;
 pub mod ui;
 
 pub use backend::{
-    AgentPolicySummary, AgentTokenSummary, AuditSummary, BackendMode, CreatedApiKey,
-    DesktopBackend, ExpiryState, IssuedAgentToken, RevealedCustomField, RevealedPayload,
-    RevealedSecret, RevealedSecretField, VaultSummary, classify_expiry, generate_passkey_body,
+    AgentPolicySummary, AgentTokenSummary, AuditSummary, BackendMode, ContainerProbe,
+    CreatedApiKey, DesktopBackend, ExpiryState, IssuedAgentToken, RevealedCustomField,
+    RevealedPayload, RevealedSecret, RevealedSecretField, VaultSummary, classify_expiry,
+    generate_passkey_body, generate_ssh_key_body,
 };
 pub use theme::{
     DesktopTheme, MAX_THEME_JSON_BYTES, OklchSpec, ThemeLoadError, ThemePreset, ThemeState,
