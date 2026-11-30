@@ -784,6 +784,7 @@ dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
  "inout 0.2.6",
+ "zeroize",
 ]
 
 [[package]]
@@ -5438,10 +5439,13 @@ dependencies = [
 name = "vaelsguard-seal"
 version = "0.0.0-alpha.0"
 dependencies = [
+ "aes 0.9.4",
  "aes-gcm 0.11.1",
  "argon2",
  "blake3",
  "chacha20poly1305 0.11.0",
+ "cipher 0.5.2",
+ "ctr 0.10.1",
  "getrandom 0.3.4",
  "hkdf 0.13.0",
  "hmac 0.13.0",
