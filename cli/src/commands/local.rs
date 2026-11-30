@@ -6,10 +6,11 @@ use clap::ArgMatches;
 use serde::Serialize;
 use vaelsguard::error::CliError;
 use vaelsguard::fs_safe::ensure_existing_local_db_file;
-use vaelsguard_client::{ClientError, LocalVaultClient, generate_litestream_config};
-use vaelsguard_core::{Id, StoreKind, VaultStore as _, format_rfc3339_micros};
+use vaelsguard_client::{
+    ClientError, LocalVaultClient, generate_litestream_config, list_unlock_slot_hints,
+};
+use vaelsguard_core::{Id, format_rfc3339_micros};
 use vaelsguard_seal::{FactorManifest, LocalPasswordParams, OpenLimits};
-use vaelsguard_store_sqlite::{OpenOptions, open_with_options};
 
 use crate::commands::{SlotOverride, open_local, resolve_local_db_path};
 use crate::factors::{
@@ -135,7 +136,7 @@ async fn handle_list_slots(
     let db_path = resolve_local_db_path(root, args)?;
     ensure_existing_local_db_file(&db_path)?;
     let litestream = root.get_flag("litestream");
-    let slots = if has_any_unlock_factor_flags(root) {
+    let out: Vec<UnlockSlotOut> = if has_any_unlock_factor_flags(root) {
         let client = open_local(
             root,
             Some(db_path),
@@ -143,23 +144,30 @@ async fn handle_list_slots(
             &UnlockPasswordOverride::UseGlobalFlags,
         )
         .await?;
-        client.list_unlock_slots().await?
+        let slots = client.list_unlock_slots().await?;
+        slots
+            .iter()
+            .map(slot_to_out)
+            .collect::<Result<Vec<_>, _>>()?
     } else {
-        let store = open_with_options(
-            &db_path,
-            OpenOptions {
-                store_kind: StoreKind::LocalSingleUser,
-                litestream_managed: litestream,
-                ..OpenOptions::default()
-            },
-        )
-        .await?;
-        store.list_local_unlock_slots().await?
+        let hints = list_unlock_slot_hints(&db_path, litestream).await?;
+        hints
+            .into_iter()
+            .map(|h| UnlockSlotOut {
+                id: h.slot_id,
+                slot_label: h.slot_label,
+                status: "active".to_owned(),
+                factors: h
+                    .factors
+                    .into_iter()
+                    .map(|f| f.kind.as_str().to_owned())
+                    .collect(),
+                created_at: String::new(),
+                revoked_at: None,
+                row_version: 1,
+            })
+            .collect()
     };
-    let out: Vec<UnlockSlotOut> = slots
-        .iter()
-        .map(slot_to_out)
-        .collect::<Result<Vec<_>, _>>()?;
     emit(json, &out, |list| {
         for s in list {
             println!(

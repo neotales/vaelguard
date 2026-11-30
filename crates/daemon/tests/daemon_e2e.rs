@@ -111,6 +111,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             runtime_dir: runtime_dir.clone(),
             default_idle_lock_secs: 900,
             default_clipboard_ttl_secs: 30,
+            require_fips: false,
         },
         clipboard_backend.clone(),
     )
@@ -159,6 +160,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             runtime_dir: runtime_dir.clone(),
             default_idle_lock_secs: 900,
             default_clipboard_ttl_secs: 30,
+            require_fips: false,
         },
         clipboard_backend.clone(),
     )
@@ -213,6 +215,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             slot_id: None,
             idle_ttl_secs: None,
             litestream: false,
+            require_fips: false,
             factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
                 pw1.expose(),
             ))],
@@ -225,6 +228,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             slot_id: None,
             idle_ttl_secs: None,
             litestream: false,
+            require_fips: false,
             factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
                 pw2.expose(),
             ))],
@@ -557,6 +561,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             runtime_dir: runtime_dir.clone(),
             default_idle_lock_secs: 900,
             default_clipboard_ttl_secs: 30,
+            require_fips: false,
         },
         clipboard_backend.clone(),
     )
@@ -592,6 +597,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             slot_id: None,
             idle_ttl_secs: None,
             litestream: false,
+            require_fips: false,
             factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
                 pw.expose(),
             ))],
@@ -1112,4 +1118,334 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         .await
         .expect_err("wildcard '*' reveal must deny Private key");
     assert!(matches!(rev_err, DaemonError::Forbidden(_)));
+}
+
+#[tokio::test]
+async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
+    use vaelsguard_client::{InitVgdbOptions, VgdbContainerMode};
+    use vaelsguard_core::{Id, VaultAgentPolicy, floor_micros};
+    use vaelsguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let probe_bin = build_probe_binary(tmp.path());
+    let probe_bin_str = probe_bin.to_str().unwrap().to_owned();
+
+    let fips_db = tmp.path().join("fips-daemon.vgdb");
+    let std_db = tmp.path().join("std-daemon.vgdb");
+    let rt_fips = tmp.path().join("rt-fips");
+    let rt_std = tmp.path().join("rt-std");
+
+    let pw = SecretBytes::from_slice(b"daemon-fips-pw-0001");
+    let factors = [LocalFactorInput::Password(&pw)];
+
+    let mut c_fips = LocalVaultClient::init_vgdb_with_options(
+        &fips_db,
+        "slot1",
+        &factors,
+        TEST_PASS_PARAMS,
+        InitVgdbOptions {
+            container: VgdbContainerMode::Vgdb1Fips,
+            ..InitVgdbOptions::default()
+        },
+    )
+    .await
+    .expect("init fips db");
+    let vault = c_fips
+        .get_vault_by_slug("default")
+        .await
+        .expect("get default vault");
+    let _sec_item = c_fips
+        .create_item_payload(
+            vault.id,
+            None,
+            "app/api_key",
+            Some("API Key"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                b"fips-exec-token-xyz",
+            ))),
+            None,
+            None,
+        )
+        .await
+        .expect("create secret");
+    let now = floor_micros(vaelsguard_core::Timestamp::now_utc()).unwrap();
+    let pol_id = Id::now_v7();
+    c_fips
+        .upsert_agent_policy(&VaultAgentPolicy {
+            id: pol_id,
+            tenant_id: c_fips.tenant_id(),
+            vault_id: vault.id,
+            name: "exec-ok".to_owned(),
+            description: None,
+            effect: GrantEffect::Allow,
+            folder_id: None,
+            include_subfolders: true,
+            item_id: None,
+            path_pattern: Some("app/**".to_owned()),
+            tag_key: None,
+            tag_value: None,
+            allowed_fields: vec!["*".to_owned()],
+            can_use: true,
+            can_read_meta: true,
+            can_reveal: false,
+            can_write: false,
+            allowed_commands: vec![probe_bin_str.clone()],
+            priority: 10,
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 1,
+        })
+        .await
+        .expect("upsert policy");
+    let (_tok_rec, agent_tok) = c_fips
+        .issue_agent_token(vault.id, "ci", &[pol_id], None, Some(10))
+        .await
+        .expect("issue agent token");
+    c_fips.lock();
+    drop(c_fips);
+
+    let c_std = LocalVaultClient::init(&std_db, "slot1", &factors, TEST_PASS_PARAMS, false)
+        .await
+        .expect("init std db");
+    drop(c_std);
+
+    // 1. Strict `--fips` (`require_fips: true`) daemon rejects non-FIPS discovery & unlock, allows FIPS VGDB1.
+    let fips_server = DaemonServer::start_with_clipboard(
+        DaemonConfig {
+            runtime_dir: rt_fips.clone(),
+            default_idle_lock_secs: 600,
+            default_clipboard_ttl_secs: 30,
+            require_fips: true,
+        },
+        Arc::new(InMemoryClipboard::new()),
+    )
+    .expect("start fips daemon");
+
+    let mut human = DaemonClient::connect_human_with_timeout(&rt_fips, Duration::from_millis(500))
+        .await
+        .expect("connect_human_with_timeout");
+
+    let disc_err = human
+        .request_with_timeout(
+            &DaemonRequest::DiscoverUnlockSlots {
+                db_path: std_db.clone(),
+                litestream: false,
+            },
+            Duration::from_millis(500),
+        )
+        .await
+        .expect_err("FIPS daemon must reject non-FIPS discovery");
+    assert!(matches!(disc_err, DaemonError::FipsDisallowed(_)));
+
+    let unl_err = human
+        .request(&DaemonRequest::UnlockDb {
+            db_path: std_db.clone(),
+            slot_id: None,
+            idle_ttl_secs: None,
+            litestream: false,
+            require_fips: false,
+            factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
+                pw.expose(),
+            ))],
+        })
+        .await
+        .expect_err("FIPS daemon must reject non-FIPS unlock");
+    assert!(matches!(unl_err, DaemonError::FipsDisallowed(_)));
+
+    human
+        .request(&DaemonRequest::UnlockDb {
+            db_path: fips_db.clone(),
+            slot_id: None,
+            idle_ttl_secs: None,
+            litestream: false,
+            require_fips: true,
+            factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
+                pw.expose(),
+            ))],
+        })
+        .await
+        .expect("FIPS daemon unlocks FIPS VGDB1");
+
+    match human
+        .request_with_timeout(&DaemonRequest::Ping, Duration::from_millis(500))
+        .await
+        .expect("ping")
+    {
+        DaemonResponse::Ping(st) => {
+            assert!(st.fips_only);
+            assert_eq!(st.dbs.len(), 1);
+            assert!(st.dbs[0].fips_mode);
+            assert!(st.dbs[0].is_vgdb1);
+        }
+        other => panic!("unexpected ping: {other:?}"),
+    }
+
+    // AgentExec works against unlocked FIPS VGDB1.
+    let mut agent = DaemonClient::connect_agent(&rt_fips)
+        .await
+        .expect("connect agent");
+    match agent
+        .request(&DaemonRequest::AgentExec {
+            db_path: fips_db.clone(),
+            vault_slug: "default".to_owned(),
+            token: agent_tok,
+            bindings: vec![AgentEnvBinding {
+                env_var: "DB_PASS".to_owned(),
+                vg_uri: "vg://default/secrets/app/api_key".to_owned(),
+            }],
+            program: probe_bin_str,
+            args: vec![],
+            extra_env: vec![("TZ".to_owned(), "UTC".to_owned())],
+            cwd: None,
+            timeout_secs: 10,
+        })
+        .await
+        .expect("agent exec")
+    {
+        DaemonResponse::ExecOutput(out) => {
+            assert_eq!(out.exit_code, Some(0));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("DB_PASS=fips-exec-token-xyz"));
+        }
+        other => panic!("unexpected exec output: {other:?}"),
+    }
+
+    drop(agent);
+    drop(human);
+    fips_server.shutdown().await;
+
+    // 2. Non-FIPS daemon enforces explicit `require_fips: true` on UnlockDb & switches clipboard cleanly.
+    let std_server = DaemonServer::start_with_clipboard(
+        DaemonConfig {
+            runtime_dir: rt_std.clone(),
+            default_idle_lock_secs: 600,
+            default_clipboard_ttl_secs: 30,
+            require_fips: false,
+        },
+        Arc::new(InMemoryClipboard::new()),
+    )
+    .expect("start std daemon");
+    let mut std_human = DaemonClient::connect_human(&rt_std)
+        .await
+        .expect("connect std human");
+    let req_err = std_human
+        .request(&DaemonRequest::UnlockDb {
+            db_path: std_db.clone(),
+            slot_id: None,
+            idle_ttl_secs: None,
+            litestream: false,
+            require_fips: true,
+            factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
+                pw.expose(),
+            ))],
+        })
+        .await
+        .expect_err("UnlockDb(require_fips=true) must reject non-FIPS DB");
+    assert!(matches!(req_err, DaemonError::FipsDisallowed(_)));
+
+    // Unlock FIPS DB on standard daemon & verify clipboard set still succeeds cleanly.
+    std_human
+        .request(&DaemonRequest::UnlockDb {
+            db_path: fips_db,
+            slot_id: None,
+            idle_ttl_secs: None,
+            litestream: false,
+            require_fips: false,
+            factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
+                pw.expose(),
+            ))],
+        })
+        .await
+        .expect("unlock fips db on std daemon");
+    std_human
+        .request(&DaemonRequest::ClipboardSet {
+            secret: SecretText::from_utf8(b"hmac-sha256-clip").unwrap(),
+            ttl_secs: Some(15),
+        })
+        .await
+        .expect("clipboard copy after FIPS unlock");
+    drop(std_human);
+    std_server.shutdown().await;
+
+    // 3. `request_with_timeout` MUST bound hangs cleanly instead of blocking for 320s.
+    let stall_sock = tmp.path().join("stall.sock");
+    let stall_listener = tokio::net::UnixListener::bind(&stall_sock).expect("bind stall sock");
+    let accept_task = tokio::spawn(async move {
+        let (_stream, _) = stall_listener.accept().await.expect("accept");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+    let mut stall_client = DaemonClient::connect_human_with_token_timeout(
+        &stall_sock,
+        None,
+        Duration::from_millis(200),
+    )
+    .await
+    .expect("connect to stall sock");
+    let start = std::time::Instant::now();
+    let timeout_err = stall_client
+        .request_with_timeout(&DaemonRequest::Ping, Duration::from_millis(80))
+        .await
+        .expect_err("stalled server must hit request_with_timeout");
+    assert!(matches!(timeout_err, DaemonError::Timeout(_)));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    accept_task.abort();
+
+    // 4. Hardened exec.rs env rejections.
+    for blocked in [
+        "__VAELSGUARD_EXPORTED",
+        "__VAELSGUARD_CUSTOM",
+        "BASH_FUNC_myfn",
+        "FPATH",
+        "DOTNET_STARTUP_HOOKS",
+        "COR_PROFILER",
+        "CORECLR_PROFILER",
+        "SHELL",
+        "PWD",
+        "OLDPWD",
+        "SHLVL",
+    ] {
+        assert!(
+            matches!(
+                validate_target_env_var(blocked),
+                Err(DaemonError::Forbidden(_))
+            ),
+            "expected Forbidden for {blocked}"
+        );
+    }
+    assert!(matches!(
+        validate_extra_env_pair("TZ", ":/etc/passwd"),
+        Err(DaemonError::Forbidden(_))
+    ));
+    assert!(matches!(
+        validate_extra_env_pair("TZ", "/etc/localtime"),
+        Err(DaemonError::Forbidden(_))
+    ));
+    assert!(matches!(
+        validate_extra_env_pair("TZ", "../etc/localtime"),
+        Err(DaemonError::Forbidden(_))
+    ));
+    assert!(matches!(
+        validate_extra_env_pair("TZ", "America\\Chicago"),
+        Err(DaemonError::Forbidden(_))
+    ));
+    assert!(matches!(
+        validate_extra_env_pair("LANG", "C.UTF-8\nEVIL=1"),
+        Err(DaemonError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        validate_extra_env_pair("LANG", "C\x7F"),
+        Err(DaemonError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        validate_extra_env_pair("LANG", "C\u{0085}"),
+        Err(DaemonError::InvalidInput(_))
+    ));
+    assert!(validate_extra_env_pair("TZ", "America/Chicago").is_ok());
 }

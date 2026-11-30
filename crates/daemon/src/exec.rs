@@ -97,6 +97,14 @@ const BLOCKED_ENV_EXACT: &[&str] = &[
     "BUN_INSTALL",
     "GOPATH",
     "GOENV",
+    "FPATH",
+    "DOTNET_STARTUP_HOOKS",
+    "COR_PROFILER",
+    "CORECLR_PROFILER",
+    "SHELL",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
 ];
 
 const BLOCKED_ENV_PREFIXES: &[&str] = &[
@@ -110,6 +118,8 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &[
     "LUA_",
     "GIT_",
     "VAELSGUARD_",
+    "__VAELSGUARD_",
+    "BASH_FUNC_",
     "VG_",
     "VGC_",
     "AWS_",
@@ -156,8 +166,21 @@ pub fn validate_extra_env_pair(name: &str, value: &str) -> Result<(), DaemonErro
             "caller env var not in safe allowlist",
         ));
     }
-    if value.len() > 4096 || value.bytes().any(|b| b == 0) {
+    if value.len() > 4096
+        || value.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || value.chars().any(char::is_control)
+    {
         return Err(DaemonError::InvalidInput("invalid env var value"));
+    }
+    if name == "TZ"
+        && (value.starts_with(':')
+            || value.starts_with('/')
+            || value.contains("..")
+            || value.contains('\\'))
+    {
+        return Err(DaemonError::Forbidden(
+            "TZ filesystem path override is disallowed",
+        ));
     }
     Ok(())
 }

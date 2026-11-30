@@ -6,7 +6,7 @@ use std::time::Duration;
 use vaelsguard_core::SecretBytes;
 use vaelsguard_seal::{
     BreachResult, MAX_HIBP_RANGE_BODY_BYTES, check_password_offline as seal_check_offline,
-    parse_hibp_range_response, sha1_prefix_and_suffix,
+    ensure_breach_check_allowed, parse_hibp_range_response, sha1_prefix_and_suffix,
 };
 use zeroize::Zeroizing;
 
@@ -24,6 +24,21 @@ pub fn check_password_offline(
     password: &SecretBytes,
     hashlist_path: &Path,
 ) -> Result<BreachResult, ClientError> {
+    check_password_offline_for_mode(password, hashlist_path, false)
+}
+
+/// FIPS-aware offline SHA-1 breach check (`fips_mode = true` fails closed with
+/// [`ClientError::FipsDisallowed`]).
+///
+/// # Errors
+/// Returns [`ClientError::FipsDisallowed`] when `fips_mode == true`, or [`ClientError`] on
+/// invalid/symlinked hashlist path or malformed records.
+pub fn check_password_offline_for_mode(
+    password: &SecretBytes,
+    hashlist_path: &Path,
+    fips_mode: bool,
+) -> Result<BreachResult, ClientError> {
+    ensure_breach_check_allowed(fips_mode)?;
     Ok(seal_check_offline(password, hashlist_path)?)
 }
 
@@ -39,6 +54,20 @@ pub fn check_password_offline(
 pub async fn check_password_online_hibp(
     password: &SecretBytes,
 ) -> Result<BreachResult, ClientError> {
+    check_password_online_hibp_for_mode(password, false).await
+}
+
+/// FIPS-aware online HIBP k-anonymity range check (`fips_mode = true` fails closed with
+/// [`ClientError::FipsDisallowed`]).
+///
+/// # Errors
+/// Returns [`ClientError::FipsDisallowed`] when `fips_mode == true`, or [`ClientError`] on
+/// network/HTTP/response bound errors.
+pub async fn check_password_online_hibp_for_mode(
+    password: &SecretBytes,
+    fips_mode: bool,
+) -> Result<BreachResult, ClientError> {
+    ensure_breach_check_allowed(fips_mode)?;
     let split = sha1_prefix_and_suffix(password);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())

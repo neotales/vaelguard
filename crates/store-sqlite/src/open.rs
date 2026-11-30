@@ -16,14 +16,11 @@ use neotales_dbapi::{
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
-use vaelsguard_core::StoreKind;
 #[cfg(feature = "sqlx-compat")]
-use vaelsguard_core::{Id, StoreError};
+use vaelsguard_core::Id;
+use vaelsguard_core::{StoreError, StoreKind};
 
-#[cfg(feature = "sqlx-compat")]
-use crate::params::map_db_error;
-use crate::params::text;
-#[cfg(feature = "sqlx-compat")]
+use crate::params::{map_db_error, text};
 use crate::rows::row_to_audit;
 use crate::store_impl::SqliteVaultStore;
 
@@ -503,6 +500,49 @@ pub(crate) async fn configure_session(
     Ok(())
 }
 
+/// Verify all hardened RAM-only PRAGMA invariants directly on a `rusqlite::Connection`.
+pub(crate) fn verify_ram_pragmas_on_conn(conn: &rusqlite::Connection) -> Result<(), DbError> {
+    let fk: i64 = conn
+        .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let rt: i64 = conn
+        .query_row("PRAGMA recursive_triggers", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let sd: i64 = conn
+        .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let ts: i64 = conn
+        .query_row("PRAGMA temp_store", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let jm: String = conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let mmap: i64 = match conn.query_row("PRAGMA mmap_size", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+        Err(_) => return Err(DbError::new(ErrorKind::InvalidArgument)),
+    };
+    let ps: i64 = conn
+        .query_row("PRAGMA page_size", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+    let max_pc: i64 = conn
+        .query_row("PRAGMA max_page_count", [], |r| r.get(0))
+        .map_err(|_| DbError::new(ErrorKind::InvalidArgument))?;
+
+    if fk != 1
+        || rt != 1
+        || sd != 1
+        || ts != 2
+        || (!jm.eq_ignore_ascii_case("memory") && !jm.eq_ignore_ascii_case("off"))
+        || mmap != 0
+        || ps != 4096
+        || max_pc != 65_536
+    {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    Ok(())
+}
+
 async fn vault_meta_table_exists(session: &mut dyn DbSession) -> Result<bool, OpenError> {
     let row = session
         .fetch_first_async(
@@ -528,11 +568,8 @@ pub(crate) async fn verify_and_init_vault_meta(
     configure_session(&mut *session, is_disk, litestream_managed)
         .await
         .map_err(OpenError::Database)?;
-    let mut tx = session
-        .begin_immediate_async()
-        .await
-        .map_err(OpenError::Database)?;
-    let row = tx
+    // Read-only check first so pure unlock / read opens never execute a write transaction.
+    let row = session
         .fetch_first_async(
             "SELECT schema_version, min_reader_version, store_kind FROM vault_meta WHERE singleton = 1",
             QueryOptions::new().limit(RowLimit::new(1, 512).map_err(OpenError::Database)?),
@@ -564,6 +601,10 @@ pub(crate) async fn verify_and_init_vault_meta(
         if !allow_initial_mode_set {
             return Err(OpenError::StoreModeMismatch);
         }
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(OpenError::Database)?;
         let count_row = tx
             .fetch_first_async(
                 "SELECT count(*) AS cnt FROM vault",
@@ -585,9 +626,9 @@ pub(crate) async fn verify_and_init_vault_meta(
         )
         .await
         .map_err(OpenError::Database)?;
+        tx.commit_async().await.map_err(OpenError::Database)?;
     }
 
-    tx.commit_async().await.map_err(OpenError::Database)?;
     Ok(())
 }
 
@@ -780,35 +821,7 @@ async fn run_staged_backup(
             .acquire_async()
             .await
             .map_err(map_db_error)?;
-        let integrity = check_sess
-            .fetch_scalar_async("PRAGMA integrity_check", QueryOptions::new())
-            .await
-            .map_err(map_db_error)?;
-        match integrity {
-            Value::Text(s) if s.eq_ignore_ascii_case("ok") => {}
-            _ => return Err(StoreError::Corrupt),
-        }
-        let fk_rows = check_sess
-            .fetch_all_async(
-                "PRAGMA foreign_key_check",
-                QueryOptions::new().limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
-            )
-            .await
-            .map_err(map_db_error)?;
-        if !fk_rows.is_empty() {
-            return Err(StoreError::Corrupt);
-        }
-        let meta = check_sess
-            .fetch_scalar_async(
-                "SELECT count(*) FROM vault_meta WHERE singleton = 1",
-                QueryOptions::new(),
-            )
-            .await
-            .map_err(map_db_error)?;
-        if meta != Value::I64(1) {
-            return Err(StoreError::CorruptSchema);
-        }
-        verify_backup_audit_chains(&mut *check_sess).await?;
+        verify_session_integrity_and_audit(&mut *check_sess).await?;
     }
     drop(verify_provider);
 
@@ -830,7 +843,57 @@ async fn run_staged_backup(
     Ok(())
 }
 
-#[cfg(feature = "sqlx-compat")]
+/// Verify `PRAGMA integrity_check == "ok"`, `PRAGMA foreign_key_check` empty, `vault_meta`
+/// singleton presence, and every `vault_audit` hash chain on `pool`.
+///
+/// # Errors
+/// Returns [`StoreError::Corrupt`], [`StoreError::CorruptSchema`], or [`StoreError::Store`].
+pub async fn verify_store_integrity_and_audit(
+    pool: &dyn SqlitePool,
+    is_disk: bool,
+    litestream_managed: bool,
+) -> Result<(), StoreError> {
+    let mut check_sess = pool.acquire_sqlite_async().await.map_err(map_db_error)?;
+    configure_session(&mut *check_sess, is_disk, litestream_managed)
+        .await
+        .map_err(map_db_error)?;
+    verify_session_integrity_and_audit(&mut *check_sess).await
+}
+
+async fn verify_session_integrity_and_audit(
+    check_sess: &mut dyn DbSession,
+) -> Result<(), StoreError> {
+    let integrity = check_sess
+        .fetch_scalar_async("PRAGMA integrity_check", QueryOptions::new())
+        .await
+        .map_err(map_db_error)?;
+    match integrity {
+        Value::Text(s) if s.eq_ignore_ascii_case("ok") => {}
+        _ => return Err(StoreError::Corrupt),
+    }
+    let fk_rows = check_sess
+        .fetch_all_async(
+            "PRAGMA foreign_key_check",
+            QueryOptions::new().limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if !fk_rows.is_empty() {
+        return Err(StoreError::Corrupt);
+    }
+    let meta = check_sess
+        .fetch_scalar_async(
+            "SELECT count(*) FROM vault_meta WHERE singleton = 1",
+            QueryOptions::new(),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if meta != Value::I64(1) {
+        return Err(StoreError::CorruptSchema);
+    }
+    verify_backup_audit_chains(check_sess).await
+}
+
 async fn verify_backup_audit_chains(session: &mut dyn DbSession) -> Result<(), StoreError> {
     let mut last_scope: Option<Vec<u8>> = None;
     let mut prev_hash = [0u8; 32];
@@ -888,6 +951,144 @@ async fn verify_backup_audit_chains(session: &mut dyn DbSession) -> Result<(), S
             break;
         }
     }
+    Ok(())
+}
+
+/// Batch of re-sealed FIPS `VG01` envelopes applied atomically inside a single SQLite transaction
+/// when upgrading a legacy plaintext `.vgdb` to `VGDB1` `FIPS_MODE`.
+#[derive(Debug, Default)]
+pub struct FipsResealBatch {
+    /// Optional updated `(slot_id, factor_manifest, wrapped_local_mk)` for the active unlock slot.
+    pub active_slot_seal: Option<(vaelsguard_core::Id, Vec<u8>, Vec<u8>)>,
+    /// Updated `(key_slot_id, wrapped_dek)` pairs.
+    pub key_slot_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    /// Updated `(folder_id, label_cipher)` pairs.
+    pub folder_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    /// Updated `(item_id, metadata_cipher)` pairs.
+    pub item_meta_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    /// Updated `(version_id, ciphertext)` pairs.
+    pub version_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    /// Updated `(attachment_id, meta_cipher, blob_cipher)` triples.
+    pub attachment_updates: Vec<(vaelsguard_core::Id, Vec<u8>, Vec<u8>)>,
+}
+
+/// Read all raw `vault_secret_versions` rows for `item_id` (including revoked keys) strictly for
+/// in-place `VG01` envelope re-sealing during `seal_plaintext_vgdb`.
+///
+/// # Errors
+/// Returns [`StoreError::Store`] or [`StoreError::Corrupt`] on DB or row decode errors.
+pub async fn list_raw_item_versions_for_reseal(
+    pool: &crate::ram_pool::VaultSqlitePool,
+    tenant_id: vaelsguard_core::Id,
+    vault_id: vaelsguard_core::Id,
+    item_id: vaelsguard_core::Id,
+) -> Result<Vec<vaelsguard_core::VaultItemVersion>, StoreError> {
+    let mut session = pool
+        .acquire_sqlite_async()
+        .await
+        .map_err(|_| StoreError::Store)?;
+    let params = [
+        crate::params::id(tenant_id),
+        crate::params::id(vault_id),
+        crate::params::id(item_id),
+    ];
+    let rows = session
+        .fetch_all_async(
+            "SELECT * FROM vault_secret_versions WHERE tenant_id = ? AND vault_id = ? AND item_id = ? ORDER BY version_num ASC",
+            QueryOptions::new()
+                .bind_all(&params)
+                .limit(RowLimit::new(4096, 64 * 1024 * 1024).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(crate::rows::row_to_item_version(row)?);
+    }
+    Ok(out)
+}
+
+/// Apply a [`FipsResealBatch`] atomically in a single `BEGIN IMMEDIATE` transaction.
+///
+/// # Errors
+/// Returns [`StoreError::Store`] if acquiring a session, executing any update, or committing fails.
+pub async fn apply_fips_reseal_batch(
+    pool: &crate::ram_pool::VaultSqlitePool,
+    batch: FipsResealBatch,
+) -> Result<(), StoreError> {
+    let mut session = pool
+        .acquire_sqlite_async()
+        .await
+        .map_err(|_| StoreError::Store)?;
+    let mut tx = session
+        .begin_immediate_async()
+        .await
+        .map_err(|_| StoreError::Store)?;
+
+    if let Some((sid, new_manifest, new_wrapped)) = batch.active_slot_seal {
+        let params = [
+            crate::params::bytes(&new_manifest),
+            crate::params::bytes(&new_wrapped),
+            crate::params::id(sid),
+        ];
+        tx.execute_async(
+            "UPDATE vault_local_unlock_slot SET factor_manifest = ?, wrapped_local_mk = ? WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(|_| StoreError::Store)?;
+    }
+    for (ks_id, wrapped) in batch.key_slot_updates {
+        let params = [crate::params::bytes(&wrapped), crate::params::id(ks_id)];
+        tx.execute_async(
+            "UPDATE vault_key_slot SET wrapped_dek = ? WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(|_| StoreError::Store)?;
+    }
+    for (fid, label_cipher) in batch.folder_updates {
+        let params = [crate::params::bytes(&label_cipher), crate::params::id(fid)];
+        tx.execute_async(
+            "UPDATE vault_folder SET label_cipher = ? WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(|_| StoreError::Store)?;
+    }
+    for (iid, meta_cipher) in batch.item_meta_updates {
+        let params = [crate::params::bytes(&meta_cipher), crate::params::id(iid)];
+        tx.execute_async(
+            "UPDATE vault_secrets SET metadata_cipher = ? WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(|_| StoreError::Store)?;
+    }
+    for (vid, ct) in batch.version_updates {
+        let params = [crate::params::bytes(&ct), crate::params::id(vid)];
+        tx.execute_async(
+            "UPDATE vault_secret_versions SET ciphertext = ? WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(|_| StoreError::Store)?;
+    }
+    for (aid, meta_c, blob_c) in batch.attachment_updates {
+        let params = [
+            crate::params::bytes(&meta_c),
+            crate::params::bytes(&blob_c),
+            crate::params::id(aid),
+        ];
+        tx.execute_async(
+            "UPDATE vault_secret_files SET meta_cipher = ?, blob_cipher = ? WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(|_| StoreError::Store)?;
+    }
+
+    tx.commit_async().await.map_err(|_| StoreError::Store)?;
     Ok(())
 }
 

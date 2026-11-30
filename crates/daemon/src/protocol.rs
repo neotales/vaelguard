@@ -438,6 +438,8 @@ pub enum DaemonRequest {
         idle_ttl_secs: Option<u64>,
         /// Litestream journal mode.
         litestream: bool,
+        /// Require strict `FIPS_MODE` on the unlocked `.vgdb`.
+        require_fips: bool,
         /// `1..=8` unlock factors (zeroized).
         factors: Vec<WireFactorInput>,
     },
@@ -663,6 +665,7 @@ impl fmt::Debug for DaemonRequest {
                 slot_id,
                 idle_ttl_secs,
                 litestream,
+                require_fips,
                 factors,
             } => f
                 .debug_struct("DaemonRequest::UnlockDb")
@@ -670,6 +673,7 @@ impl fmt::Debug for DaemonRequest {
                 .field("slot_id", slot_id)
                 .field("idle_ttl_secs", idle_ttl_secs)
                 .field("litestream", litestream)
+                .field("require_fips", require_fips)
                 .field("factors_len", &factors.len())
                 .field("factors", &"[redacted]")
                 .finish(),
@@ -852,6 +856,17 @@ impl fmt::Debug for DaemonRequest {
     }
 }
 
+/// Non-secret metadata describing an unlocked `.vgdb` held by `vaelsguard-daemon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnlockedDbDto {
+    /// Canonical `.vgdb` path.
+    pub path: PathBuf,
+    /// Whether this database enforces strict `FIPS_MODE`.
+    pub fips_mode: bool,
+    /// Whether this database uses the `VGDB1` whole-file encrypted container.
+    pub is_vgdb1: bool,
+}
+
 /// Non-secret status summary returned by `Ping`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingStatus {
@@ -859,6 +874,12 @@ pub struct PingStatus {
     pub unlocked_dbs: Vec<PathBuf>,
     /// Whether an active clipboard clear lease is armed.
     pub clipboard_armed: bool,
+    /// Per-DB container/FIPS metadata for unlocked `.vgdb` sessions.
+    #[serde(default)]
+    pub dbs: Vec<UnlockedDbDto>,
+    /// Whether the daemon itself is running in strict `--fips` (`require_fips`) mode.
+    #[serde(default)]
+    pub fips_only: bool,
 }
 
 /// Non-secret hardware/keyring discovery metadata for a single factor in an unlock slot.
@@ -1191,6 +1212,7 @@ impl DaemonRequest {
                 slot_id,
                 idle_ttl_secs,
                 litestream,
+                require_fips,
                 factors,
             } => {
                 let p_str = db_path
@@ -1202,6 +1224,7 @@ impl DaemonRequest {
                     + check_u16(p_str.len())?
                     + if slot_id.is_some() { 17 } else { 1 }
                     + if idle_ttl_secs.is_some() { 9 } else { 1 }
+                    + 1
                     + 1
                     + 1;
                 for f in factors {
@@ -1232,6 +1255,7 @@ impl DaemonRequest {
                 push_opt_id(&mut out, *slot_id);
                 push_opt_u64(&mut out, *idle_ttl_secs);
                 out.push(u8::from(*litestream));
+                out.push(u8::from(*require_fips));
                 out.push(cnt);
                 for f in factors {
                     match f {
@@ -1579,6 +1603,11 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 1 => true,
                 _ => return Err(DaemonError::Protocol("invalid bool")),
             };
+            let require_fips = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(DaemonError::Protocol("invalid bool")),
+            };
             let count = usize::from(r.read_u8()?);
             if !(1..=8).contains(&count) {
                 return Err(DaemonError::Protocol("factor count outside 1..=8"));
@@ -1626,6 +1655,7 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 slot_id,
                 idle_ttl_secs,
                 litestream,
+                require_fips,
                 factors,
             })
         }

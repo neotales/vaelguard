@@ -1708,6 +1708,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
             runtime_dir: daemon_dir.clone(),
             default_idle_lock_secs: 600,
             default_clipboard_ttl_secs: 30,
+            require_fips: false,
         },
         Arc::new(InMemoryClipboard::new()),
     )
@@ -2329,6 +2330,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
                 runtime_dir: daemon_dir.clone(),
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
+                require_fips: false,
             },
             Arc::new(InMemoryClipboard::new()),
         )
@@ -2906,6 +2908,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
                 runtime_dir: daemon_dir.clone(),
                 default_idle_lock_secs: 600,
                 default_clipboard_ttl_secs: 30,
+                require_fips: false,
             },
             clipboard,
         )
