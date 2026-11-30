@@ -1,8 +1,9 @@
 //! `clap` command-line definition for `vaelsguard`.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Arg, ArgAction, Command};
+use clap::{Arg, ArgAction, ArgMatches, Command};
 
 /// Build the full `vaelsguard` CLI [`Command`].
 #[allow(clippy::too_many_lines)]
@@ -147,6 +148,14 @@ pub fn build_cli() -> Command {
                 .global(true)
                 .help("Emit machine-readable JSON output"),
         )
+        .arg(
+            Arg::new("fips")
+                .long("fips")
+                .env("VAELSGUARD_FIPS")
+                .action(ArgAction::SetTrue)
+                .global(true)
+                .help("Enforce strict FIPS-approved cryptography (VGDB1 Suite 2/3, PBKDF2, SHA-256, AES-256-GCM, ES256)"),
+        )
         // Succinct Local-First & Context Commands
         .subcommand(init_cmd())
         .subcommand(use_cmd())
@@ -171,6 +180,7 @@ pub fn build_cli() -> Command {
         .subcommand(merge_cmd())
         .subcommand(policy_cmd())
         .subcommand(exec_cmd())
+        .subcommand(shell_cmd())
         .subcommand(daemon_cmd())
         .subcommand(unlock_cmd())
         .subcommand(lock_cmd())
@@ -267,6 +277,19 @@ fn init_cmd() -> Command {
                     "Cache unlock password in OS keyring (refused if slot uses OsKeyring factor)",
                 ),
         )
+        .arg(
+            Arg::new("plain-sqlite")
+                .long("plain-sqlite")
+                .action(ArgAction::SetTrue)
+                .help("Initialize legacy plaintext SQLite database instead of VGDB1 (required for --litestream)"),
+        )
+        .arg(
+            Arg::new("suite")
+                .long("suite")
+                .value_name("1|2|3")
+                .value_parser(clap::value_parser!(u8))
+                .help("VGDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
+        )
 }
 
 fn use_cmd() -> Command {
@@ -337,6 +360,22 @@ fn db_cmd() -> Command {
         .subcommand(merge_args(
             Command::new("merge").about("Merge another .vgdb file into the active .vgdb vault"),
         ))
+        .subcommand(
+            Command::new("seal")
+                .about("Upgrade a legacy plaintext SQLite .vgdb into an encrypted VGDB1 container atomically")
+                .arg(
+                    Arg::new("target")
+                        .value_name("ALIAS_OR_VGDB")
+                        .help("Configured DB alias or path to .vgdb file (defaults to active DB)"),
+                )
+                .arg(
+                    Arg::new("suite")
+                        .long("suite")
+                        .value_name("1|2|3")
+                        .value_parser(clap::value_parser!(u8))
+                        .help("VGDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
+                ),
+        )
 }
 
 fn ls_cmd() -> Command {
@@ -1233,21 +1272,31 @@ fn policy_token_cmd() -> Command {
 fn exec_cmd() -> Command {
     Command::new("exec")
         .aliases(["x", "run"])
-        .about("Inject resolved vg:// secrets into a child process (or via daemon agent.sock)")
+        .about("Inject resolved vg:// secrets, literals, or .env files into a child process (or via daemon agent.sock)")
         .arg(
             Arg::new("bind")
                 .short('B')
                 .long("bind")
                 .action(ArgAction::Append)
-                .value_name("NAME=VG_URI")
-                .help("Environment variable mapping NAME=vg://vault/kind/path[#field]"),
+                .value_name("NAME=VAL_OR_VG_URI")
+                .help("Environment variable mapping NAME=vg://vault/kind/path[#field] or NAME=literal"),
         )
         .arg(
             Arg::new("env")
+                .short('e')
                 .long("env")
                 .action(ArgAction::Append)
-                .value_name("NAME=VG_URI")
-                .help("Alias for --bind NAME=vg://vault/kind/path[#field]"),
+                .value_name("NAME=VAL_OR_VG_URI")
+                .help("Environment variable mapping NAME=vg://vault/kind/path[#field] or NAME=literal"),
+        )
+        .arg(
+            Arg::new("env-file")
+                .short('E')
+                .long("env-file")
+                .action(ArgAction::Append)
+                .value_parser(clap::value_parser!(PathBuf))
+                .value_name("PATH")
+                .help("Load .env file (vg:// references or literals; repeatable)"),
         )
         .arg(
             Arg::new("token-env")
@@ -1264,13 +1313,95 @@ fn exec_cmd() -> Command {
                 .help("AgentExec timeout in seconds (1..=300)"),
         )
         .arg(
+            Arg::new("explicit-terminator")
+                .long("explicit-terminator")
+                .action(ArgAction::SetTrue)
+                .hide(true),
+        )
+        .arg(
             Arg::new("cmd")
                 .required(true)
                 .num_args(1..)
                 .trailing_var_arg(true)
                 .allow_hyphen_values(true)
                 .value_name("CMD")
-                .help("Command and arguments to execute after --"),
+                .help("Optional leading KEY=VAL / .env files followed by command and arguments"),
+        )
+}
+
+fn shell_cmd() -> Command {
+    Command::new("shell")
+        .alias("sh")
+        .about("Directory-scoped environment injection hooks, trust store, and 7-shell completions")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("hook")
+                .alias("activate")
+                .about("Emit shell hook script for directory-scoped env injection")
+                .arg(
+                    Arg::new("shell")
+                        .required(true)
+                        .value_name("SHELL")
+                        .help("Target shell: bash, sh, zsh, fish, nushell (nu), pwsh, powershell"),
+                ),
+        )
+        .subcommand(
+            Command::new("export")
+                .alias("hook-env")
+                .about("Emit non-interactive directory environment diff for the given shell")
+                .arg(
+                    Arg::new("shell")
+                        .required(true)
+                        .value_name("SHELL")
+                        .help("Target shell: bash, sh, zsh, fish, nushell (nu), pwsh, powershell"),
+                ),
+        )
+        .subcommand(
+            Command::new("trust")
+                .about("Verify and trust a .vaelsguard.toml directory configuration")
+                .arg(
+                    Arg::new("path")
+                        .value_name("PATH")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Directory or .vaelsguard.toml path (defaults to current directory)"),
+                ),
+        )
+        .subcommand(
+            Command::new("untrust")
+                .about("Remove a directory (or --all) from shell_trust.json")
+                .arg(
+                    Arg::new("path")
+                        .value_name("PATH")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Directory or .vaelsguard.toml path (defaults to current directory)"),
+                )
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Remove all trusted directories from shell_trust.json"),
+                ),
+        )
+        .subcommand(
+            Command::new("status")
+                .about("Show discovered .vaelsguard.toml trust state, daemon lock state, and exported var names")
+                .arg(
+                    Arg::new("path")
+                        .value_name("PATH")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Directory to inspect (defaults to current directory)"),
+                ),
+        )
+        .subcommand(
+            Command::new("completion")
+                .alias("comp")
+                .about("Emit shell completion script for vaelsguard, vg, vguard, and vgd")
+                .arg(
+                    Arg::new("shell")
+                        .required(true)
+                        .value_name("SHELL")
+                        .help("Target shell: bash, sh, zsh, fish, nushell (nu), pwsh, powershell"),
+                ),
         )
 }
 
@@ -1927,12 +2058,251 @@ fn note_cmd() -> Command {
         )
 }
 
+/// Parse CLI arguments from `args`, preserving an explicit `--` terminator before any
+/// positional token of `exec` / `x` / `run` via `--explicit-terminator`.
+#[must_use]
+pub fn parse_cli_from<I, T>(args: I) -> ArgMatches
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    try_parse_cli_from(args).unwrap_or_else(|err| err.exit())
+}
+
+/// Fallibly parse CLI arguments from `args` (injecting `--explicit-terminator` when `--`
+/// precedes any positional token of `exec` / `x` / `run`).
+///
+/// # Errors
+/// Returns [`clap::Error`] if `clap` argument parsing fails or help/version is requested.
+pub fn try_parse_cli_from<I, T>(args: I) -> Result<ArgMatches, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cmd = build_cli();
+    let raw_args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let preprocessed = preprocess_exec_argv(&cmd, raw_args);
+    cmd.try_get_matches_from(preprocessed)
+}
+
+#[derive(Default)]
+struct FlagSpecs<'a> {
+    val_longs: Vec<&'a str>,
+    val_shorts: Vec<char>,
+    bool_longs: Vec<&'a str>,
+    bool_shorts: Vec<char>,
+}
+
+fn collect_flag_specs<'a>(cmd: &'a Command, global_only: bool, out: &mut FlagSpecs<'a>) {
+    for arg in cmd.get_arguments() {
+        if arg.is_positional() || (global_only && !arg.is_global_set()) {
+            continue;
+        }
+        let takes_val = matches!(arg.get_action(), ArgAction::Set | ArgAction::Append);
+        if let Some(long) = arg.get_long() {
+            if takes_val {
+                out.val_longs.push(long);
+            } else {
+                out.bool_longs.push(long);
+            }
+        }
+        if let Some(short) = arg.get_short() {
+            if takes_val {
+                out.val_shorts.push(short);
+            } else {
+                out.bool_shorts.push(short);
+            }
+        }
+    }
+}
+
+fn preprocess_exec_argv(cmd: &Command, mut argv: Vec<OsString>) -> Vec<OsString> {
+    let mut specs = FlagSpecs {
+        bool_longs: vec!["help"],
+        bool_shorts: vec!['h'],
+        ..FlagSpecs::default()
+    };
+    collect_flag_specs(cmd, true, &mut specs);
+
+    let mut exec_sub_idx = None;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let Some(tok) = argv[i].to_str() else {
+            return argv;
+        };
+        if tok == "--" {
+            return argv;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            if tok.contains('=') || is_attached_short(tok, &specs.val_shorts) {
+                i += 1;
+                continue;
+            }
+            if matches_flag(tok, &specs.val_longs, &specs.val_shorts) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "exec" | "x" | "run") {
+            exec_sub_idx = Some(i);
+            break;
+        }
+        return argv;
+    }
+
+    let Some(sub_idx) = exec_sub_idx else {
+        return argv;
+    };
+
+    if let Some(exec_cmd) = cmd.find_subcommand("exec") {
+        collect_flag_specs(exec_cmd, false, &mut specs);
+    }
+
+    let mut j = sub_idx + 1;
+    while j < argv.len() {
+        let Some(tok) = argv[j].to_str() else {
+            return argv;
+        };
+        if tok == "--" {
+            argv.insert(j, OsString::from("--explicit-terminator"));
+            return argv;
+        }
+        if tok.starts_with('-') && tok != "-" {
+            if let Some((flag_part, _)) = tok.split_once('=') {
+                if matches_long(flag_part, &specs.val_longs)
+                    || matches_long(flag_part, &specs.bool_longs)
+                {
+                    j += 1;
+                    continue;
+                }
+                return argv;
+            }
+            if is_attached_short(tok, &specs.val_shorts) {
+                j += 1;
+                continue;
+            }
+            if matches_flag(tok, &specs.val_longs, &specs.val_shorts) {
+                j += 2;
+                continue;
+            }
+            if matches_flag(tok, &specs.bool_longs, &specs.bool_shorts) {
+                j += 1;
+                continue;
+            }
+            return argv;
+        }
+        return argv;
+    }
+
+    argv
+}
+
+fn matches_long(tok: &str, longs: &[&str]) -> bool {
+    tok.strip_prefix("--").is_some_and(|l| longs.contains(&l))
+}
+
+fn matches_flag(tok: &str, longs: &[&str], shorts: &[char]) -> bool {
+    if let Some(l) = tok.strip_prefix("--") {
+        return longs.contains(&l);
+    }
+    if let Some(rest) = tok.strip_prefix('-') {
+        let mut chars = rest.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            return shorts.contains(&c);
+        }
+    }
+    false
+}
+
+fn is_attached_short(tok: &str, shorts: &[char]) -> bool {
+    let Some(rest) = tok.strip_prefix('-') else {
+        return false;
+    };
+    if rest.starts_with('-') {
+        return false;
+    }
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    chars.next().is_some() && shorts.contains(&first)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::build_cli;
+    use super::{build_cli, try_parse_cli_from};
 
     #[test]
     fn cli_definition_is_valid() {
         build_cli().debug_assert();
+    }
+
+    #[test]
+    fn parse_cli_from_preserves_explicit_terminator_before_positional() {
+        let m = try_parse_cli_from([
+            "vg",
+            "x",
+            "-e",
+            "API=vg://default/secrets/app#key",
+            "--",
+            "app.env",
+            "--arg",
+        ])
+        .expect("parse");
+        let ("exec", sub) = m.subcommand().expect("exec") else {
+            panic!("expected exec");
+        };
+        assert!(sub.get_flag("explicit-terminator"));
+        let cmd: Vec<&str> = sub
+            .get_many::<String>("cmd")
+            .expect("cmd")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(cmd, vec!["app.env", "--arg"]);
+    }
+
+    #[test]
+    fn parse_cli_from_preserves_explicit_terminator_for_kv_command() {
+        let m =
+            try_parse_cli_from(["vaelsguard", "--fips", "exec", "--", "FOO=bar"]).expect("parse");
+        assert!(m.get_flag("fips"));
+        let ("exec", sub) = m.subcommand().expect("exec") else {
+            panic!("expected exec");
+        };
+        assert!(sub.get_flag("explicit-terminator"));
+        let cmd: Vec<&str> = sub
+            .get_many::<String>("cmd")
+            .expect("cmd")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(cmd, vec!["FOO=bar"]);
+    }
+
+    #[test]
+    fn parse_cli_from_leaves_implicit_positional_without_explicit_terminator() {
+        let m = try_parse_cli_from([
+            "vg",
+            "--local-db",
+            "/tmp/a.vgdb",
+            "x",
+            "../.env",
+            "FOO=bar",
+            "--",
+            "mycmd",
+            "--flag",
+        ])
+        .expect("parse");
+        let ("exec", sub) = m.subcommand().expect("exec") else {
+            panic!("expected exec");
+        };
+        assert!(!sub.get_flag("explicit-terminator"));
+        let cmd: Vec<&str> = sub
+            .get_many::<String>("cmd")
+            .expect("cmd")
+            .map(String::as_str)
+            .collect();
+        assert_eq!(cmd, vec!["../.env", "FOO=bar", "--", "mycmd", "--flag"]);
     }
 }
