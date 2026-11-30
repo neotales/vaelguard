@@ -49,6 +49,32 @@ impl From<OtpAlgorithm> for TotpAlg {
     }
 }
 
+/// Validate that `alg` is permitted under `fips_only` policy (`SHA-1` is disallowed).
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] if `fips_only` is `true` and `alg == OtpAlgorithm::Sha1`.
+pub const fn validate_otp_fips(alg: OtpAlgorithm, fips_only: bool) -> Result<(), SealError> {
+    if fips_only && matches!(alg, OtpAlgorithm::Sha1) {
+        return Err(SealError::FipsDisallowed(
+            "HMAC-SHA1 OTP is disallowed in FIPS mode",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that [`TotpAlg`] is permitted under `fips_only` policy (`SHA-1` is disallowed).
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] if `fips_only` is `true` and `alg == TotpAlg::Sha1`.
+pub const fn validate_totp_alg_fips(alg: TotpAlg, fips_only: bool) -> Result<(), SealError> {
+    if fips_only && matches!(alg, TotpAlg::Sha1) {
+        return Err(SealError::FipsDisallowed(
+            "HMAC-SHA1 OTP is disallowed in FIPS mode",
+        ));
+    }
+    Ok(())
+}
+
 /// OTP provisioning kind (`totp` vs `hotp`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OtpKind {
@@ -175,6 +201,18 @@ impl OtpAuthUri {
             period_secs: params.period_secs,
             counter: params.counter,
         })
+    }
+
+    /// Parse and validate an `otpauth://` URI, rejecting `SHA1` (including omitted `algorithm`,
+    /// which defaults to `SHA1`) when `fips_only` is `true`.
+    ///
+    /// # Errors
+    /// Returns [`SealError::FipsDisallowed`] if `fips_only` is `true` and the resolved algorithm
+    /// is `SHA1`, or [`SealError`] on syntax/bounds errors.
+    pub fn parse_with_fips(raw: &str, fips_only: bool) -> Result<Self, SealError> {
+        let parsed = Self::parse(raw)?;
+        validate_otp_fips(parsed.alg, fips_only)?;
+        Ok(parsed)
     }
 }
 
@@ -340,6 +378,39 @@ pub fn compute_totp(
         remaining_secs,
         period_secs,
     })
+}
+
+/// FIPS-checked wrapper around [`compute_hotp`].
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] if `fips_only` is `true` and `alg == OtpAlgorithm::Sha1`,
+/// or [`SealError::InvalidInput`] on invalid digits or secret bounds.
+pub fn compute_hotp_fips(
+    alg: OtpAlgorithm,
+    secret: &SecretBytes,
+    counter: u64,
+    digits: u8,
+    fips_only: bool,
+) -> Result<SecretText, SealError> {
+    validate_otp_fips(alg, fips_only)?;
+    compute_hotp(alg, secret, counter, digits)
+}
+
+/// FIPS-checked wrapper around [`compute_totp`].
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] if `fips_only` is `true` and `alg == OtpAlgorithm::Sha1`,
+/// or [`SealError::InvalidInput`] on invalid period, digits, or secret bounds.
+pub fn compute_totp_fips(
+    alg: OtpAlgorithm,
+    secret: &SecretBytes,
+    unix_secs: u64,
+    period_secs: u16,
+    digits: u8,
+    fips_only: bool,
+) -> Result<TotpCode, SealError> {
+    validate_otp_fips(alg, fips_only)?;
+    compute_totp(alg, secret, unix_secs, period_secs, digits)
 }
 
 fn dynamic_truncate(digest: &[u8]) -> Result<u32, SealError> {

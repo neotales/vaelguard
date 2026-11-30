@@ -547,6 +547,7 @@ pub struct OpenLimits {
     min_pbkdf2_sha256_iterations: u32,
     min_pbkdf2_sha512_iterations: u32,
     max_pbkdf2_iterations: u32,
+    fips_only: bool,
 }
 
 impl OpenLimits {
@@ -566,7 +567,19 @@ impl OpenLimits {
             min_pbkdf2_sha256_iterations: 310_000,
             min_pbkdf2_sha512_iterations: 210_000,
             max_pbkdf2_iterations: 5_000_000,
+            fips_only: false,
         }
+    }
+
+    /// Strict FIPS limits (`fips_only = true`, `Aes256Gcm` only, `HkdfSha256` / `Pbkdf2Hmac`
+    /// with `>= 600_000` iterations only; rejects `XChaCha20Poly1305`, `Argon2id`, `X25519`).
+    #[must_use]
+    pub const fn fips() -> Self {
+        let mut limits = Self::standard();
+        limits.fips_only = true;
+        limits.min_pbkdf2_sha256_iterations = 600_000;
+        limits.min_pbkdf2_sha512_iterations = 600_000;
+        limits
     }
 
     /// Standard native limits for single-layer `server_sealed`, inner `client_e2ee_double`,
@@ -584,10 +597,28 @@ impl OpenLimits {
         limits
     }
 
+    /// Strict FIPS limits for outer at-rest `server_dek` envelopes (`max_decoded_len = 68,608`).
+    #[must_use]
+    pub const fn for_outer_fips() -> Self {
+        let mut limits = Self::fips();
+        limits.max_decoded_len = MAX_DECODED_OUTER_BYTES;
+        limits
+    }
+
     /// Limits for `vault_attachments` envelopes (`max_total_len = 16,779,400`, `max_decoded_len = 16,777,216`).
     #[must_use]
     pub const fn for_attachment() -> Self {
         let mut limits = Self::standard();
+        limits.max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES;
+        limits.max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES;
+        limits
+    }
+
+    /// Strict FIPS limits for `vault_attachments` envelopes (`max_total_len = 16,779,400`,
+    /// `max_decoded_len = 16,777,216`).
+    #[must_use]
+    pub const fn for_attachment_fips() -> Self {
+        let mut limits = Self::fips();
         limits.max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES;
         limits.max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES;
         limits
@@ -599,6 +630,15 @@ impl OpenLimits {
     #[must_use]
     pub const fn for_outer_attachment() -> Self {
         let mut limits = Self::standard();
+        limits.max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280;
+        limits.max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES + 256;
+        limits
+    }
+
+    /// Strict FIPS limits for outer at-rest `server_dek` envelopes wrapping `vault_attachments`.
+    #[must_use]
+    pub const fn for_outer_attachment_fips() -> Self {
+        let mut limits = Self::fips();
         limits.max_decoded_len = MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280;
         limits.max_total_len = MAX_ATTACHMENT_ENVELOPE_BYTES + 256;
         limits
@@ -625,7 +665,7 @@ impl OpenLimits {
     }
 
     /// Return a copy of `self` with tightened-only bounds (raises floors, lowers ceilings,
-    /// and can only disable `allow_pbkdf2`).
+    /// can only disable `allow_pbkdf2`, and can only tighten `fips_only` from `false` to `true`).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub const fn with_tightened(
@@ -638,6 +678,7 @@ impl OpenLimits {
         max_argon2_time: Option<u32>,
         max_argon2_parallelism: Option<u32>,
         allow_pbkdf2: Option<bool>,
+        fips_only: Option<bool>,
     ) -> Self {
         if let Some(v) = max_total_len
             && v < self.max_total_len
@@ -676,6 +717,15 @@ impl OpenLimits {
         }
         if let Some(allow) = allow_pbkdf2 {
             self.allow_pbkdf2 = self.allow_pbkdf2 && allow;
+        }
+        if let Some(true) = fips_only {
+            self.fips_only = true;
+            if self.min_pbkdf2_sha256_iterations < 600_000 {
+                self.min_pbkdf2_sha256_iterations = 600_000;
+            }
+            if self.min_pbkdf2_sha512_iterations < 600_000 {
+                self.min_pbkdf2_sha512_iterations = 600_000;
+            }
         }
         self
     }
@@ -744,6 +794,12 @@ impl OpenLimits {
     #[must_use]
     pub const fn max_pbkdf2_iterations(&self) -> u32 {
         self.max_pbkdf2_iterations
+    }
+
+    /// Whether strict FIPS algorithm restrictions (`Aes256Gcm` + `HkdfSha256`/`Pbkdf2Hmac >= 600k`) are enforced.
+    #[must_use]
+    pub const fn fips_only(&self) -> bool {
+        self.fips_only
     }
 }
 
@@ -833,6 +889,18 @@ pub fn parse_header(
     let kdf_id = KdfId::from_byte(bytes[7])?;
     if !key_kind.allows(kdf_id) {
         return Err(SealError::WrongKeyKind);
+    }
+    if limits.fips_only {
+        if cipher_id != CipherId::Aes256Gcm {
+            return Err(SealError::FipsDisallowed(
+                "only AES-256-GCM is allowed in FIPS mode",
+            ));
+        }
+        if !matches!(kdf_id, KdfId::HkdfSha256 | KdfId::Pbkdf2Hmac) {
+            return Err(SealError::FipsDisallowed(
+                "Argon2id and X25519 KDFs are disallowed in FIPS mode",
+            ));
+        }
     }
     if kdf_id == KdfId::Pbkdf2Hmac && !limits.allow_pbkdf2 {
         return Err(SealError::WrongKeyKind);
@@ -937,6 +1005,11 @@ fn parse_kdf_params(
                 return Err(SealError::Corrupt);
             }
             let iterations = u32::from_le_bytes([slice[2], slice[3], slice[4], slice[5]]);
+            if limits.fips_only && iterations < 600_000 {
+                return Err(SealError::FipsDisallowed(
+                    "PBKDF2 iterations below FIPS 600,000 minimum",
+                ));
+            }
             let min_iters = match hash {
                 Pbkdf2Hash::Sha256 => limits.min_pbkdf2_sha256_iterations,
                 Pbkdf2Hash::Sha512 => limits.min_pbkdf2_sha512_iterations,

@@ -64,6 +64,8 @@ pub struct SealConfig {
     pub max_plaintext_len: usize,
     /// Maximum total `VG01` envelope size permitted on `seal` (`<= MAX_ATTACHMENT_ENVELOPE_BYTES + 256`).
     pub max_envelope_bytes: usize,
+    /// Enforce FIPS-approved cipher and KDF policies on `seal`.
+    pub fips_only: bool,
 }
 
 impl SealConfig {
@@ -75,6 +77,19 @@ impl SealConfig {
             kdf: WriteKdfConfig::HkdfSha256,
             max_plaintext_len: MAX_DECODED_INNER_BYTES,
             max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: false,
+        }
+    }
+
+    /// Strict FIPS write configuration for 32-byte symmetric keys (`AES-256-GCM` + `HKDF-SHA256`).
+    #[must_use]
+    pub const fn symmetric_fips() -> Self {
+        Self {
+            cipher: CipherId::Aes256Gcm,
+            kdf: WriteKdfConfig::HkdfSha256,
+            max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: true,
         }
     }
 
@@ -86,6 +101,19 @@ impl SealConfig {
             kdf: WriteKdfConfig::HkdfSha256,
             max_plaintext_len: MAX_DECODED_OUTER_BYTES,
             max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: false,
+        }
+    }
+
+    /// Strict FIPS write configuration for outer at-rest `server_dek` wrapping (`AES-256-GCM` + `HKDF-SHA256`).
+    #[must_use]
+    pub const fn outer_fips() -> Self {
+        Self {
+            cipher: CipherId::Aes256Gcm,
+            kdf: WriteKdfConfig::HkdfSha256,
+            max_plaintext_len: MAX_DECODED_OUTER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: true,
         }
     }
 
@@ -97,6 +125,19 @@ impl SealConfig {
             kdf: WriteKdfConfig::HkdfSha256,
             max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES,
             max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES,
+            fips_only: false,
+        }
+    }
+
+    /// Strict FIPS write configuration for encrypted attachments (`AES-256-GCM` + `HKDF-SHA256`).
+    #[must_use]
+    pub const fn attachment_fips() -> Self {
+        Self {
+            cipher: CipherId::Aes256Gcm,
+            kdf: WriteKdfConfig::HkdfSha256,
+            max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES,
+            max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES,
+            fips_only: true,
         }
     }
 
@@ -109,6 +150,19 @@ impl SealConfig {
             kdf: WriteKdfConfig::HkdfSha256,
             max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280,
             max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES + 256,
+            fips_only: false,
+        }
+    }
+
+    /// Strict FIPS write configuration for outer at-rest `server_dek` wrapping of `vault_attachments`.
+    #[must_use]
+    pub const fn outer_attachment_fips() -> Self {
+        Self {
+            cipher: CipherId::Aes256Gcm,
+            kdf: WriteKdfConfig::HkdfSha256,
+            max_plaintext_len: MAX_ATTACHMENT_PLAINTEXT_BYTES + 1280,
+            max_envelope_bytes: MAX_ATTACHMENT_ENVELOPE_BYTES + 256,
+            fips_only: true,
         }
     }
 
@@ -125,6 +179,23 @@ impl SealConfig {
             },
             max_plaintext_len: MAX_DECODED_INNER_BYTES,
             max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: false,
+        }
+    }
+
+    /// Strict FIPS write configuration for passphrases (`AES-256-GCM` + `PBKDF2-HMAC-SHA256`, 600,000 iterations).
+    #[must_use]
+    pub const fn passphrase_fips() -> Self {
+        Self {
+            cipher: CipherId::Aes256Gcm,
+            kdf: WriteKdfConfig::Pbkdf2Hmac {
+                hash: Pbkdf2Hash::Sha256,
+                iterations: 600_000,
+                salt_len: 32,
+            },
+            max_plaintext_len: MAX_DECODED_INNER_BYTES,
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: true,
         }
     }
 
@@ -136,6 +207,7 @@ impl SealConfig {
             kdf: WriteKdfConfig::X25519HkdfSha256,
             max_plaintext_len: MAX_DECODED_INNER_BYTES,
             max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            fips_only: false,
         }
     }
 }
@@ -198,6 +270,9 @@ impl VgEnvelope {
         context_aad: &ContextAad,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, SealError> {
+        if config.fips_only {
+            validate_seal_config_fips(config)?;
+        }
         if plaintext.len() > config.max_plaintext_len {
             return Err(SealError::Oversized);
         }
@@ -276,6 +351,7 @@ impl VgEnvelope {
             None,
             None,
             None,
+            Some(config.fips_only),
         );
         Self::parse_header(inner_bytes, KeyKind::SymmetricKey, &inner_limits)?;
         Self::seal(
@@ -312,6 +388,11 @@ impl VgEnvelope {
         if !key_matches_kind {
             return Err(SealError::InvalidConfig);
         }
+        if limits.fips_only() && key_kind == KeyKind::X25519 {
+            return Err(SealError::FipsDisallowed(
+                "X25519 is disallowed in FIPS mode",
+            ));
+        }
 
         let header = Self::parse_header(envelope_bytes, key_kind, limits)?;
         let aead_key = derive_for_open(&header, key, context_aad)?;
@@ -338,6 +419,31 @@ impl VgEnvelope {
         )?;
 
         Ok((header, SecretBytes::from_zeroizing(plaintext)))
+    }
+}
+
+fn validate_seal_config_fips(config: &SealConfig) -> Result<(), SealError> {
+    if config.cipher != CipherId::Aes256Gcm {
+        return Err(SealError::FipsDisallowed(
+            "only AES-256-GCM is allowed in FIPS mode",
+        ));
+    }
+    match config.kdf {
+        WriteKdfConfig::HkdfSha256 => Ok(()),
+        WriteKdfConfig::Pbkdf2Hmac { iterations, .. } => {
+            if iterations < 600_000 {
+                return Err(SealError::FipsDisallowed(
+                    "PBKDF2 iterations below FIPS 600,000 minimum",
+                ));
+            }
+            Ok(())
+        }
+        WriteKdfConfig::Argon2id { .. } => Err(SealError::FipsDisallowed(
+            "Argon2id is disallowed in FIPS mode",
+        )),
+        WriteKdfConfig::X25519HkdfSha256 => Err(SealError::FipsDisallowed(
+            "X25519 is disallowed in FIPS mode",
+        )),
     }
 }
 

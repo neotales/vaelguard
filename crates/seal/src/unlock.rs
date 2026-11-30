@@ -13,6 +13,7 @@ use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use hkdf::Hkdf;
+use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use vaelsguard_core::{
@@ -43,6 +44,12 @@ const MIN_KEYFILE_BYTES: usize = 32;
 const MAX_KEYFILE_BYTES: usize = 16 * 1024 * 1024;
 /// Expected plaintext length of `WrappedLocalMkBody` (`ver(1) + tag(1) + local_mk(32)`).
 const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 34;
+/// Default PBKDF2-HMAC-SHA256 iteration count under `FIPS_MODE` (NIST SP 800-132).
+pub const DEFAULT_FIPS_PBKDF2_ITERATIONS: u32 = 600_000;
+/// `hash_alg` byte for `PasswordPbkdf2` (`1` = PBKDF2-HMAC-SHA256).
+const PBKDF2_SHA256_ALG_ID: u8 = 1;
+/// `hash_alg` byte for `KeyFileSha256` (`2` = SHA-256).
+const KEYFILE_SHA256_ALG_ID: u8 = 2;
 
 struct ZeroizingBlake3(blake3::Hasher);
 
@@ -55,6 +62,20 @@ impl ZeroizingBlake3 {
 impl Drop for ZeroizingBlake3 {
     fn drop(&mut self) {
         self.0.zeroize();
+    }
+}
+
+struct ZeroizingSha256(Sha256);
+
+impl ZeroizingSha256 {
+    fn new() -> Self {
+        Self(Sha256::new())
+    }
+}
+
+impl Drop for ZeroizingSha256 {
+    fn drop(&mut self) {
+        Digest::reset(&mut self.0);
     }
 }
 
@@ -222,8 +243,20 @@ pub enum LocalFactorDescriptor {
         /// 32-byte CSPRNG salt.
         salt: [u8; 32],
     },
-    /// Keyfile domain salt.
+    /// PBKDF2-HMAC-SHA256 cost parameters and 32-byte CSPRNG salt (`FIPS_MODE` compatible).
+    PasswordPbkdf2 {
+        /// PBKDF2-HMAC-SHA256 iteration count (`>= 310_000` standard, `>= 600_000` FIPS).
+        iterations: u32,
+        /// 32-byte CSPRNG salt.
+        salt: [u8; 32],
+    },
+    /// Keyfile domain salt (streaming BLAKE3).
     KeyFile {
+        /// 32-byte CSPRNG salt.
+        salt: [u8; 32],
+    },
+    /// Keyfile domain salt (streaming SHA-256, `FIPS_MODE` compatible).
+    KeyFileSha256 {
         /// 32-byte CSPRNG salt.
         salt: [u8; 32],
     },
@@ -256,8 +289,8 @@ impl LocalFactorDescriptor {
     #[must_use]
     pub const fn kind(&self) -> LocalFactorKind {
         match self {
-            Self::Password { .. } => LocalFactorKind::Password,
-            Self::KeyFile { .. } => LocalFactorKind::KeyFile,
+            Self::Password { .. } | Self::PasswordPbkdf2 { .. } => LocalFactorKind::Password,
+            Self::KeyFile { .. } | Self::KeyFileSha256 { .. } => LocalFactorKind::KeyFile,
             Self::Fido2HmacSecret { .. } => LocalFactorKind::Fido2HmacSecret,
             Self::OsKeyring { .. } => LocalFactorKind::OsKeyring,
             Self::Recovery { .. } => LocalFactorKind::Recovery,
@@ -273,6 +306,11 @@ impl LocalFactorDescriptor {
                 parallelism,
                 salt,
             } => {
+                if limits.fips_only() {
+                    return Err(SealError::FipsDisallowed(
+                        "Argon2id password factor is disallowed in FIPS mode",
+                    ));
+                }
                 let Some(min_mem_for_p) = parallelism.checked_mul(8) else {
                     return Err(SealError::InvalidInput);
                 };
@@ -288,7 +326,33 @@ impl LocalFactorDescriptor {
                     return Err(SealError::InvalidInput);
                 }
             }
-            Self::KeyFile { salt }
+            Self::PasswordPbkdf2 { iterations, salt } => {
+                if !limits.allow_pbkdf2() {
+                    return Err(SealError::WrongKeyKind);
+                }
+                if limits.fips_only() && *iterations < 600_000 {
+                    return Err(SealError::FipsDisallowed(
+                        "PBKDF2 iterations below FIPS 600,000 minimum",
+                    ));
+                }
+                if *iterations < limits.min_pbkdf2_sha256_iterations()
+                    || *iterations > limits.max_pbkdf2_iterations()
+                    || bool::from(salt.ct_eq(&[0u8; 32]))
+                {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            Self::KeyFile { salt } => {
+                if limits.fips_only() {
+                    return Err(SealError::FipsDisallowed(
+                        "BLAKE3 keyfile factor is disallowed in FIPS mode",
+                    ));
+                }
+                if bool::from(salt.ct_eq(&[0u8; 32])) {
+                    return Err(SealError::InvalidInput);
+                }
+            }
+            Self::KeyFileSha256 { salt }
             | Self::Fido2HmacSecret { salt }
             | Self::OsKeyring { salt }
             | Self::Recovery { salt } => {
@@ -297,6 +361,11 @@ impl LocalFactorDescriptor {
                 }
             }
             Self::YubiKeyChallenge { slot, challenge } => {
+                if limits.fips_only() {
+                    return Err(SealError::FipsDisallowed(
+                        "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+                    ));
+                }
                 if !matches!(slot, 1 | 2) || bool::from(challenge.ct_eq(&[0u8; 32])) {
                     return Err(SealError::InvalidInput);
                 }
@@ -320,11 +389,22 @@ impl LocalFactorDescriptor {
                 out.extend_from_slice(&parallelism.to_le_bytes());
                 out.extend_from_slice(salt);
             }
+            Self::PasswordPbkdf2 { iterations, salt } => {
+                out.push(37); // descriptor byte length
+                out.push(PBKDF2_SHA256_ALG_ID);
+                out.extend_from_slice(&iterations.to_le_bytes());
+                out.extend_from_slice(salt);
+            }
             Self::KeyFile { salt }
             | Self::Fido2HmacSecret { salt }
             | Self::OsKeyring { salt }
             | Self::Recovery { salt } => {
                 out.push(32);
+                out.extend_from_slice(salt);
+            }
+            Self::KeyFileSha256 { salt } => {
+                out.push(33);
+                out.push(KEYFILE_SHA256_ALG_ID);
                 out.extend_from_slice(salt);
             }
             Self::YubiKeyChallenge { slot, challenge } => {
@@ -348,27 +428,40 @@ pub struct FactorManifest {
 }
 
 impl FactorManifest {
-    /// Serialize into canonical binary encoding (`ver=1 || count(1..=8) || descriptors...`).
+    /// Validate `self` against `limits` (factor count `1..=8`, `password_count <= 1`, and
+    /// per-descriptor KDF/FIPS bounds).
     ///
     /// # Errors
-    /// Returns [`SealError::InvalidInput`] if factor count is outside `1..=8`, multiple
-    /// `Password` factors exist, Argon2id bounds fail [`OpenLimits::standard()`], or any
-    /// 32-byte salt/challenge is all-zero.
-    pub fn encode(&self) -> Result<Vec<u8>, SealError> {
+    /// Returns [`SealError::InvalidInput`] or [`SealError::FipsDisallowed`] on policy or bound violation.
+    pub fn validate_for_limits(&self, limits: &OpenLimits) -> Result<(), SealError> {
         if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&self.descriptors.len()) {
             return Err(SealError::InvalidInput);
         }
-        let standard = OpenLimits::standard();
         let mut password_count = 0usize;
         for d in &self.descriptors {
-            if matches!(d, LocalFactorDescriptor::Password { .. }) {
+            if matches!(
+                d,
+                LocalFactorDescriptor::Password { .. }
+                    | LocalFactorDescriptor::PasswordPbkdf2 { .. }
+            ) {
                 password_count += 1;
                 if password_count > 1 {
                     return Err(SealError::InvalidInput);
                 }
             }
-            d.validate_for_limits(&standard)?;
+            d.validate_for_limits(limits)?;
         }
+        Ok(())
+    }
+
+    /// Serialize into canonical binary encoding (`ver=1 || count(1..=8) || descriptors...`).
+    ///
+    /// # Errors
+    /// Returns [`SealError::InvalidInput`] if factor count is outside `1..=8`, multiple
+    /// `Password` / `PasswordPbkdf2` factors exist, KDF bounds fail [`OpenLimits::standard()`], or any
+    /// 32-byte salt/challenge is all-zero.
+    pub fn encode(&self) -> Result<Vec<u8>, SealError> {
+        self.validate_for_limits(&OpenLimits::standard())?;
         let mut out = Vec::with_capacity(2 + self.descriptors.len() * 46);
         out.push(1); // manifest_ver = 1
         out.push(u8::try_from(self.descriptors.len()).map_err(|_| SealError::InvalidInput)?);
@@ -442,23 +535,47 @@ fn decode_descriptor(
     let desc = match kind {
         LocalFactorKind::Password => {
             *password_count += 1;
-            if *password_count > 1 || slice.len() != 44 {
+            if *password_count > 1 {
                 return Err(SealError::Corrupt);
             }
-            let mem_kib = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
-            let time = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
-            let parallelism = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
-            let salt = decode_non_zero_32(&slice[12..44])?;
-            LocalFactorDescriptor::Password {
-                mem_kib,
-                time,
-                parallelism,
-                salt,
+            if slice.len() == 44 {
+                let mem_kib = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                let time = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+                let parallelism = u32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+                let salt = decode_non_zero_32(&slice[12..44])?;
+                LocalFactorDescriptor::Password {
+                    mem_kib,
+                    time,
+                    parallelism,
+                    salt,
+                }
+            } else if slice.len() == 37 {
+                if slice[0] != PBKDF2_SHA256_ALG_ID {
+                    return Err(SealError::Corrupt);
+                }
+                let iterations = u32::from_le_bytes([slice[1], slice[2], slice[3], slice[4]]);
+                let salt = decode_non_zero_32(&slice[5..37])?;
+                LocalFactorDescriptor::PasswordPbkdf2 { iterations, salt }
+            } else {
+                return Err(SealError::Corrupt);
             }
         }
-        LocalFactorKind::KeyFile => LocalFactorDescriptor::KeyFile {
-            salt: decode_non_zero_32(slice)?,
-        },
+        LocalFactorKind::KeyFile => {
+            if slice.len() == 32 {
+                LocalFactorDescriptor::KeyFile {
+                    salt: decode_non_zero_32(slice)?,
+                }
+            } else if slice.len() == 33 {
+                if slice[0] != KEYFILE_SHA256_ALG_ID {
+                    return Err(SealError::Corrupt);
+                }
+                LocalFactorDescriptor::KeyFileSha256 {
+                    salt: decode_non_zero_32(&slice[1..33])?,
+                }
+            } else {
+                return Err(SealError::Corrupt);
+            }
+        }
         LocalFactorKind::Fido2HmacSecret => LocalFactorDescriptor::Fido2HmacSecret {
             salt: decode_non_zero_32(slice)?,
         },
@@ -478,8 +595,10 @@ fn decode_descriptor(
             }
         }
     };
-    desc.validate_for_limits(limits)
-        .map_err(|_| SealError::Corrupt)?;
+    desc.validate_for_limits(limits).map_err(|err| match err {
+        SealError::FipsDisallowed(msg) => SealError::FipsDisallowed(msg),
+        _ => SealError::Corrupt,
+    })?;
     Ok(desc)
 }
 
@@ -541,6 +660,64 @@ pub fn combine_factors_and_seal_local_mk(
     seal_local_mk_with_manifest(db_id, slot_id, epoch, local_mk, &manifest, factors, cipher)
 }
 
+/// FIPS-compliant variant of [`combine_factors_and_seal_local_mk`].
+///
+/// Uses [`LocalFactorDescriptor::PasswordPbkdf2`] (`>= 600_000` PBKDF2-HMAC-SHA256 iterations),
+/// [`LocalFactorDescriptor::KeyFileSha256`] (streaming SHA-256), and wraps `local_mk` with
+/// [`SealConfig::symmetric_fips()`] (`Aes256Gcm`). Rejects `YubiKeyResponse`.
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] on disallowed factors or `< 600_000` iterations, or
+/// [`SealError`] on invalid inputs, keyfile I/O failure, or OS CSPRNG failure.
+pub fn combine_factors_and_seal_local_mk_fips(
+    db_id: &[u8; 16],
+    slot_id: Id,
+    epoch: u32,
+    local_mk: &KeyBytes,
+    factors: &[LocalFactorInput<'_>],
+    pbkdf2_iterations: u32,
+) -> Result<(Vec<u8>, Vec<u8>), SealError> {
+    if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&factors.len()) || epoch < 1 {
+        return Err(SealError::InvalidInput);
+    }
+    if pbkdf2_iterations < DEFAULT_FIPS_PBKDF2_ITERATIONS {
+        return Err(SealError::FipsDisallowed(
+            "PBKDF2 iterations below FIPS 600,000 minimum",
+        ));
+    }
+    if pbkdf2_iterations > OpenLimits::fips().max_pbkdf2_iterations() {
+        return Err(SealError::InvalidConfig);
+    }
+    validate_factor_inputs(factors, true)?;
+
+    let mut descriptors = Vec::with_capacity(factors.len());
+    for factor in factors {
+        let mut salt = [0u8; 32];
+        getrandom::fill(&mut salt).map_err(|_| SealError::RngFailure)?;
+        let desc = match factor {
+            LocalFactorInput::Password(_) => LocalFactorDescriptor::PasswordPbkdf2 {
+                iterations: pbkdf2_iterations,
+                salt,
+            },
+            LocalFactorInput::KeyFilePath(_) | LocalFactorInput::KeyFileBytes(_) => {
+                LocalFactorDescriptor::KeyFileSha256 { salt }
+            }
+            LocalFactorInput::Fido2HmacSecret(_) => LocalFactorDescriptor::Fido2HmacSecret { salt },
+            LocalFactorInput::OsKeyring(_) => LocalFactorDescriptor::OsKeyring { salt },
+            LocalFactorInput::Recovery(_) => LocalFactorDescriptor::Recovery { salt },
+            LocalFactorInput::YubiKeyResponse(_) => {
+                return Err(SealError::FipsDisallowed(
+                    "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+                ));
+            }
+        };
+        descriptors.push(desc);
+    }
+
+    let manifest = FactorManifest { descriptors };
+    seal_local_mk_with_manifest_fips(db_id, slot_id, epoch, local_mk, &manifest, factors)
+}
+
 /// Seal `local_mk` using a caller-constructed [`FactorManifest`] (required when enrolling a
 /// [`LocalFactorDescriptor::YubiKeyChallenge`] factor so the caller can compute
 /// [`yubikey_domain_challenge`] first).
@@ -555,6 +732,57 @@ pub fn seal_local_mk_with_manifest(
     manifest: &FactorManifest,
     factors: &[LocalFactorInput<'_>],
     cipher: CipherId,
+) -> Result<(Vec<u8>, Vec<u8>), SealError> {
+    let seal_cfg = if cipher == CipherId::Aes256Gcm
+        && manifest.validate_for_limits(&OpenLimits::fips()).is_ok()
+    {
+        SealConfig::symmetric_fips()
+    } else {
+        let mut cfg = SealConfig::symmetric_default();
+        cfg.cipher = cipher;
+        cfg
+    };
+    seal_local_mk_with_manifest_config(
+        db_id, slot_id, epoch, local_mk, manifest, factors, &seal_cfg,
+    )
+}
+
+/// FIPS-strict variant of [`seal_local_mk_with_manifest`].
+///
+/// Enforces [`OpenLimits::fips()`] on `manifest` and wraps `local_mk` with
+/// [`SealConfig::symmetric_fips()`] (`Aes256Gcm`).
+///
+/// # Errors
+/// Returns [`SealError::FipsDisallowed`] if `manifest` contains non-FIPS factors or weak
+/// PBKDF2 iterations, or [`SealError`] on input/RNG/sealing errors.
+pub fn seal_local_mk_with_manifest_fips(
+    db_id: &[u8; 16],
+    slot_id: Id,
+    epoch: u32,
+    local_mk: &KeyBytes,
+    manifest: &FactorManifest,
+    factors: &[LocalFactorInput<'_>],
+) -> Result<(Vec<u8>, Vec<u8>), SealError> {
+    manifest.validate_for_limits(&OpenLimits::fips())?;
+    seal_local_mk_with_manifest_config(
+        db_id,
+        slot_id,
+        epoch,
+        local_mk,
+        manifest,
+        factors,
+        &SealConfig::symmetric_fips(),
+    )
+}
+
+fn seal_local_mk_with_manifest_config(
+    db_id: &[u8; 16],
+    slot_id: Id,
+    epoch: u32,
+    local_mk: &KeyBytes,
+    manifest: &FactorManifest,
+    factors: &[LocalFactorInput<'_>],
+    seal_cfg: &SealConfig,
 ) -> Result<(Vec<u8>, Vec<u8>), SealError> {
     if !(MIN_LOCAL_FACTORS..=MAX_LOCAL_FACTORS).contains(&factors.len())
         || factors.len() != manifest.descriptors.len()
@@ -586,8 +814,6 @@ pub fn seal_local_mk_with_manifest(
     }))
     .map_err(|_| SealError::Corrupt)?;
 
-    let mut seal_cfg = SealConfig::symmetric_default();
-    seal_cfg.cipher = cipher;
     let ext = HeaderExt {
         dek_epoch: Some(epoch),
         slot_id: Some(slot_id),
@@ -595,7 +821,7 @@ pub fn seal_local_mk_with_manifest(
     };
     let aad = ContextAad::local_mk(db_id, slot_id, &manifest_sha256, epoch)?;
     let wrapped = VgEnvelope::seal(
-        &seal_cfg,
+        seal_cfg,
         KeyMaterial::Symmetric(&slot_kek),
         &ext,
         &aad,
@@ -801,6 +1027,60 @@ fn derive_password_factor_share(
     )
 }
 
+fn derive_pbkdf2_password_factor_share(
+    slot_id: Id,
+    idx: usize,
+    iterations: u32,
+    salt: &[u8; 32],
+    pwd: &SecretBytes,
+    out: &mut [u8],
+) -> Result<(), SealError> {
+    let mut raw_pw = Zeroizing::new([0u8; 32]);
+    pbkdf2_hmac::<Sha256>(pwd.expose(), salt, iterations, &mut *raw_pw);
+    expand_factor_share(
+        salt,
+        b"vaelsguard-local-password-pbkdf2-v1\0",
+        slot_id,
+        idx,
+        &*raw_pw,
+        out,
+    )
+}
+
+fn derive_keyfile_factor_share(
+    slot_id: Id,
+    idx: usize,
+    salt: &[u8; 32],
+    hash_kind: KeyfileHashKind,
+    domain: &[u8],
+    input: &LocalFactorInput<'_>,
+    out: &mut [u8],
+) -> Result<Zeroizing<[u8; 32]>, SealError> {
+    let file_hash = match input {
+        LocalFactorInput::KeyFilePath(path) => hash_keyfile_streaming(path, hash_kind)?,
+        LocalFactorInput::KeyFileBytes(bytes) => match hash_kind {
+            KeyfileHashKind::Blake3 => {
+                let mut hasher = ZeroizingBlake3::new();
+                hasher.0.update(bytes.expose());
+                let finalized = Zeroizing::new(hasher.0.finalize());
+                let mut digest = Zeroizing::new([0u8; 32]);
+                digest.copy_from_slice(finalized.as_bytes());
+                digest
+            }
+            KeyfileHashKind::Sha256 => {
+                let mut hasher = ZeroizingSha256::new();
+                hasher.0.update(bytes.expose());
+                let mut digest = Zeroizing::new([0u8; 32]);
+                Digest::finalize_into_reset(&mut hasher.0, (&mut *digest).into());
+                digest
+            }
+        },
+        _ => return Err(SealError::InvalidInput),
+    };
+    expand_factor_share(salt, domain, slot_id, idx, &*file_hash, out)?;
+    Ok(file_hash)
+}
+
 fn derive_single_factor_share(
     slot_id: Id,
     idx: usize,
@@ -827,34 +1107,37 @@ fn derive_single_factor_share(
             )?;
             Ok(None)
         }
-        (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFilePath(path)) => {
-            let file_hash = hash_keyfile_streaming(path)?;
-            expand_factor_share(
-                salt,
-                b"vaelsguard-local-keyfile-v1\0",
-                slot_id,
-                idx,
-                &*file_hash,
-                out,
-            )?;
-            Ok(Some(file_hash))
+        (
+            LocalFactorDescriptor::PasswordPbkdf2 { iterations, salt },
+            LocalFactorInput::Password(pwd),
+        ) => {
+            derive_pbkdf2_password_factor_share(slot_id, idx, *iterations, salt, pwd, out)?;
+            Ok(None)
         }
-        (LocalFactorDescriptor::KeyFile { salt }, LocalFactorInput::KeyFileBytes(bytes)) => {
-            let mut hasher = ZeroizingBlake3::new();
-            hasher.0.update(bytes.expose());
-            let finalized = Zeroizing::new(hasher.0.finalize());
-            let mut file_hash = Zeroizing::new([0u8; 32]);
-            file_hash.copy_from_slice(finalized.as_bytes());
-            expand_factor_share(
-                salt,
-                b"vaelsguard-local-keyfile-v1\0",
-                slot_id,
-                idx,
-                &*file_hash,
-                out,
-            )?;
-            Ok(Some(file_hash))
-        }
+        (
+            LocalFactorDescriptor::KeyFile { salt },
+            LocalFactorInput::KeyFilePath(_) | LocalFactorInput::KeyFileBytes(_),
+        ) => Ok(Some(derive_keyfile_factor_share(
+            slot_id,
+            idx,
+            salt,
+            KeyfileHashKind::Blake3,
+            b"vaelsguard-local-keyfile-v1\0",
+            input,
+            out,
+        )?)),
+        (
+            LocalFactorDescriptor::KeyFileSha256 { salt },
+            LocalFactorInput::KeyFilePath(_) | LocalFactorInput::KeyFileBytes(_),
+        ) => Ok(Some(derive_keyfile_factor_share(
+            slot_id,
+            idx,
+            salt,
+            KeyfileHashKind::Sha256,
+            b"vaelsguard-local-keyfile-sha256-v1\0",
+            input,
+            out,
+        )?)),
         _ => {
             let (salt, label, ikm): (&[u8; 32], &[u8], &[u8]) = match (desc, input) {
                 (
@@ -911,7 +1194,16 @@ fn check_no_symlinks_on_path_and_ancestors(path: &Path) -> Result<(), SealError>
     Ok(())
 }
 
-fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError> {
+#[derive(Clone, Copy)]
+enum KeyfileHashKind {
+    Blake3,
+    Sha256,
+}
+
+fn hash_keyfile_streaming(
+    path: &Path,
+    hash_kind: KeyfileHashKind,
+) -> Result<Zeroizing<[u8; 32]>, SealError> {
     check_no_symlinks_on_path_and_ancestors(path)?;
     let sym_meta = std::fs::symlink_metadata(path).map_err(|_| SealError::InvalidInput)?;
     if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
@@ -943,7 +1235,8 @@ fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError>
         }
     }
 
-    let mut hasher = ZeroizingBlake3::new();
+    let mut blake3_hasher = matches!(hash_kind, KeyfileHashKind::Blake3).then(ZeroizingBlake3::new);
+    let mut sha256_hasher = matches!(hash_kind, KeyfileHashKind::Sha256).then(ZeroizingSha256::new);
     let mut chunk = Zeroizing::new([0u8; KEYFILE_CHUNK_BYTES]);
     let mut total_read = 0usize;
     loop {
@@ -961,13 +1254,22 @@ fn hash_keyfile_streaming(path: &Path) -> Result<Zeroizing<[u8; 32]>, SealError>
         if total_read > MAX_KEYFILE_BYTES {
             return Err(SealError::InvalidInput);
         }
-        hasher.0.update(&chunk[..n]);
+        if let Some(h) = blake3_hasher.as_mut() {
+            h.0.update(&chunk[..n]);
+        }
+        if let Some(h) = sha256_hasher.as_mut() {
+            h.0.update(&chunk[..n]);
+        }
     }
     if !(MIN_KEYFILE_BYTES..=MAX_KEYFILE_BYTES).contains(&total_read) {
         return Err(SealError::InvalidInput);
     }
-    let finalized = Zeroizing::new(hasher.0.finalize());
     let mut digest = Zeroizing::new([0u8; 32]);
-    digest.copy_from_slice(finalized.as_bytes());
+    if let Some(h) = blake3_hasher {
+        let finalized = Zeroizing::new(h.0.finalize());
+        digest.copy_from_slice(finalized.as_bytes());
+    } else if let Some(mut h) = sha256_hasher {
+        Digest::finalize_into_reset(&mut h.0, (&mut *digest).into());
+    }
     Ok(digest)
 }
