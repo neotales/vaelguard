@@ -23,9 +23,9 @@ use vaelsguard_daemon::{
 };
 
 use crate::commands::{
-    LocalOrDaemon, SlotOverride, ensure_local_only, load_config_best_effort, open_local,
-    open_local_or_daemon, resolve_alias_or_db_path, resolve_daemon_vault_slug, resolve_local_group,
-    resolve_local_vault, resolve_runtime_dir,
+    LocalOrDaemon, SlotOverride, ensure_local_only, ensure_vgdb_satisfies_fips,
+    load_config_best_effort, open_local, open_local_or_daemon, resolve_alias_or_db_path,
+    resolve_daemon_vault_slug, resolve_local_group, resolve_local_vault, resolve_runtime_dir,
 };
 use crate::factors::{
     OwnedFactor, UnlockPasswordOverride, collect_unlock_factors, has_any_unlock_factor_flags,
@@ -37,12 +37,22 @@ struct DaemonStartedOut {
     runtime_dir: String,
     idle_lock_secs: u64,
     clipboard_ttl_secs: u64,
+    fips_only: bool,
+}
+
+#[derive(Serialize)]
+struct DaemonDbStatusOut {
+    path: String,
+    fips_mode: bool,
+    is_vgdb1: bool,
 }
 
 #[derive(Serialize)]
 struct DaemonStatusOut {
     unlocked_dbs: Vec<String>,
     clipboard_armed: bool,
+    fips_only: bool,
+    dbs: Vec<DaemonDbStatusOut>,
 }
 
 #[derive(Serialize)]
@@ -109,6 +119,7 @@ struct RevokeTokOut {
 }
 
 /// Handle `vaelsguard daemon <subcommand>`.
+#[allow(clippy::too_many_lines)]
 pub async fn handle_daemon(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -126,11 +137,12 @@ pub async fn handle_daemon(
                 .get_one::<u64>("clip-ttl")
                 .copied()
                 .unwrap_or(cfg.clipboard_ttl_secs);
+            let require_fips = root.get_flag("fips");
             let d_cfg = DaemonConfig {
                 runtime_dir: runtime_dir.clone(),
                 default_idle_lock_secs: idle_secs,
                 default_clipboard_ttl_secs: clip_ttl,
-                require_fips: false,
+                require_fips,
             };
             let server = DaemonServer::start(d_cfg)?;
             let mut shutdown_rx = server.subscribe_shutdown();
@@ -138,11 +150,12 @@ pub async fn handle_daemon(
                 runtime_dir: server.runtime_dir().display().to_string(),
                 idle_lock_secs: idle_secs,
                 clipboard_ttl_secs: clip_ttl,
+                fips_only: require_fips,
             };
             emit(json, &out, |v| {
                 println!(
-                    "vaelsguard daemon listening in {} (idle={}s, clip_ttl={}s)",
-                    v.runtime_dir, v.idle_lock_secs, v.clipboard_ttl_secs
+                    "vaelsguard daemon listening in {} (idle={}s, clip_ttl={}s, fips_only={})",
+                    v.runtime_dir, v.idle_lock_secs, v.clipboard_ttl_secs, v.fips_only
                 );
             })?;
 
@@ -165,7 +178,8 @@ pub async fn handle_daemon(
             let DaemonResponse::Ping(PingStatus {
                 unlocked_dbs,
                 clipboard_armed,
-                ..
+                dbs,
+                fips_only,
             }) = client.request(&DaemonRequest::Ping).await?
             else {
                 return Err(CliError::Io("unexpected daemon Ping response".to_owned()));
@@ -176,15 +190,34 @@ pub async fn handle_daemon(
                     .map(|p| p.display().to_string())
                     .collect(),
                 clipboard_armed,
+                fips_only,
+                dbs: dbs
+                    .into_iter()
+                    .map(|d| DaemonDbStatusOut {
+                        path: d.path.display().to_string(),
+                        fips_mode: d.fips_mode,
+                        is_vgdb1: d.is_vgdb1,
+                    })
+                    .collect(),
             };
             emit(json, &out, |s| {
                 println!(
-                    "unlocked_dbs={} clipboard_armed={}",
+                    "unlocked_dbs={} clipboard_armed={} fips_only={}",
                     s.unlocked_dbs.len(),
-                    s.clipboard_armed
+                    s.clipboard_armed,
+                    s.fips_only
                 );
-                for db in &s.unlocked_dbs {
-                    println!("  {db}");
+                if s.dbs.is_empty() {
+                    for db in &s.unlocked_dbs {
+                        println!("  {db}");
+                    }
+                } else {
+                    for db in &s.dbs {
+                        println!(
+                            "  {}\tis_vgdb1={}\tfips_mode={}",
+                            db.path, db.is_vgdb1, db.fips_mode
+                        );
+                    }
                 }
             })
         }
@@ -247,6 +280,16 @@ pub async fn handle_unlock(
     let use_keyring = args.get_flag("keyring");
     let yk_slot_opt = args.get_one::<u8>("yubikey-slot").copied();
     let use_fido2 = args.get_flag("fido2");
+    let require_fips = root.get_flag("fips");
+
+    if require_fips {
+        ensure_vgdb_satisfies_fips(&db_path)?;
+        if yk_slot_opt.is_some() {
+            return Err(CliError::Client(ClientError::FipsDisallowed(
+                "YubiKey HMAC-SHA1 factor is disallowed in FIPS mode",
+            )));
+        }
+    }
 
     if let Some(s) = yk_slot_opt
         && !matches!(s, 1 | 2)
@@ -265,9 +308,12 @@ pub async fn handle_unlock(
             &db_path,
             slot_id_opt,
             litestream,
-            use_keyring,
-            yk_slot_opt,
-            use_fido2,
+            ProviderUnlockOpts {
+                use_keyring,
+                yk_slot_opt,
+                use_fido2,
+                require_fips,
+            },
         )
         .await?
     } else {
@@ -285,7 +331,7 @@ pub async fn handle_unlock(
             slot_id: slot_id_opt,
             idle_ttl_secs,
             litestream,
-            require_fips: false,
+            require_fips,
             factors,
         })
         .await?
@@ -304,17 +350,28 @@ pub async fn handle_unlock(
     })
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+struct ProviderUnlockOpts {
+    use_keyring: bool,
+    yk_slot_opt: Option<u8>,
+    use_fido2: bool,
+    require_fips: bool,
+}
+
+#[allow(clippy::too_many_lines)]
 async fn collect_provider_wire_factors(
     root: &ArgMatches,
     client: &mut DaemonClient,
     db_path: &Path,
     slot_id_opt: Option<Id>,
     litestream: bool,
-    use_keyring: bool,
-    yk_slot_opt: Option<u8>,
-    use_fido2: bool,
+    opts: ProviderUnlockOpts,
 ) -> Result<Vec<WireFactorInput>, CliError> {
+    let ProviderUnlockOpts {
+        use_keyring,
+        yk_slot_opt,
+        use_fido2,
+        require_fips,
+    } = opts;
     let DaemonResponse::Slots(slots) = client
         .request(&DaemonRequest::DiscoverUnlockSlots {
             db_path: db_path.to_path_buf(),
@@ -349,6 +406,13 @@ async fn collect_provider_wire_factors(
 
     let kr = SystemKeyringProvider::new();
     for slot in &slots {
+        if require_fips
+            && slot
+                .factor_kinds
+                .contains(&LocalFactorKind::YubiKeyChallenge)
+        {
+            continue;
+        }
         if let Some(target_id) = slot_id_opt
             && slot.slot_id != target_id
         {

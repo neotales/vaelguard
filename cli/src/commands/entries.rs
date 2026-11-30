@@ -1432,6 +1432,11 @@ const HIBP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Handle `vaelsguard leak [path-or-id | --all]`.
 pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "leak")?;
+    if root.get_flag("fips") {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "SHA-1 breach checks are disallowed in FIPS mode",
+        )));
+    }
     let item_ref = args.get_one::<String>("item").map(String::as_str);
     let all = args.get_flag("all");
     let hashlist = args.get_one::<PathBuf>("hashlist");
@@ -1455,6 +1460,11 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         &UnlockPasswordOverride::UseGlobalFlags,
     )
     .await?;
+    if local.is_fips_mode() {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "SHA-1 breach checks are disallowed in FIPS mode",
+        )));
+    }
     let vault = resolve_local_vault(root, &local).await?;
 
     let targets: Vec<ItemSummaryDto> = if let Some(ref_str) = item_ref {
@@ -1496,7 +1506,7 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             continue;
         };
         let res = if let Some(hl) = hashlist {
-            LocalVaultClient::check_password_offline(&pw, hl)?
+            local.check_password_offline_in_mode(&pw, hl)?
         } else {
             let split = sha1_prefix_and_suffix(&pw);
             check_split_online_hibp_cached(

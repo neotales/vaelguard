@@ -8,6 +8,7 @@ pub mod items;
 pub mod local;
 pub mod rich;
 pub mod server;
+pub mod shell_cmd;
 pub mod sync_run;
 pub mod vault;
 
@@ -22,9 +23,10 @@ use clap::parser::ValueSource;
 use vaelsguard::error::CliError;
 use vaelsguard::fs_safe::ensure_existing_local_db_file;
 use vaelsguard_client::{
-    ClientError, LocalVaultClient, MAX_CLIPBOARD_TTL_SECS, MIN_CLIPBOARD_TTL_SECS, RemoteClient,
-    SystemClipboard, TimedClipboard, VaelsguardConfig, default_config_path, default_vgdb_path,
-    load_config,
+    ClientError, DetectedContainer, LocalVaultClient, MAX_CLIPBOARD_TTL_SECS,
+    MIN_CLIPBOARD_TTL_SECS, RemoteClient, SystemClipboard, TimedClipboard, VaelsguardConfig,
+    default_config_path, default_vgdb_path, load_config, read_vgdb1_header_unverified,
+    sniff_container_format,
 };
 use vaelsguard_core::api::{FolderDto, ItemDetailDto, VaultDto};
 use vaelsguard_core::{Id, SecretText, Vault, VaultItemKind, VaultPath, VaultStore as _};
@@ -225,6 +227,24 @@ pub fn resolve_local_db_path(root: &ArgMatches, sub: &ArgMatches) -> Result<Path
     resolve_local_db_context(root).map(|(p, _, _)| p)
 }
 
+/// Verify upfront that an existing `.vgdb` path satisfies `require_fips` before prompting/KDF.
+pub fn ensure_vgdb_satisfies_fips(db_path: &Path) -> Result<(), CliError> {
+    match sniff_container_format(db_path)? {
+        DetectedContainer::PlainSqlite => Err(CliError::Client(ClientError::FipsDisallowed(
+            "plaintext SQLite vault is disallowed in FIPS mode",
+        ))),
+        DetectedContainer::Vgdb1 => {
+            let hdr = read_vgdb1_header_unverified(db_path)?;
+            if !hdr.fips_mode() {
+                return Err(CliError::Client(ClientError::FipsDisallowed(
+                    "non-FIPS VGDB1 container refused under --fips",
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Open and unlock a [`LocalVaultClient`].
 pub async fn open_local(
     root: &ArgMatches,
@@ -239,6 +259,10 @@ pub async fn open_local(
         (p, ls)
     };
     ensure_existing_local_db_file(&db_path)?;
+    let require_fips = root.get_flag("fips");
+    if require_fips {
+        ensure_vgdb_satisfies_fips(&db_path)?;
+    }
     let slot_id = match slot_override {
         SlotOverride::Explicit(s) => s,
         SlotOverride::FromGlobal => parse_first_slot_id(root)?,
@@ -248,7 +272,14 @@ pub async fn open_local(
         .iter()
         .map(crate::factors::OwnedFactor::as_input)
         .collect();
-    Ok(LocalVaultClient::unlock(&db_path, slot_id, &inputs, cfg_litestream).await?)
+    Ok(LocalVaultClient::unlock_with_options(
+        &db_path,
+        slot_id,
+        &inputs,
+        cfg_litestream,
+        require_fips,
+    )
+    .await?)
 }
 
 /// Attempt to connect to a running `vaelsguard-daemon` that already has `db_path` unlocked.
@@ -259,12 +290,18 @@ pub async fn try_connect_unlocked_daemon(
     if has_any_unlock_factor_flags(root) {
         return None;
     }
+    let require_fips = root.get_flag("fips");
     let canon = std::fs::canonicalize(db_path).ok()?;
     let runtime_dir = resolve_runtime_dir(root).ok()?;
     let mut client = DaemonClient::connect_human(&runtime_dir).await.ok()?;
     let resp = client.request(&DaemonRequest::Ping).await.ok()?;
     match resp {
         DaemonResponse::Ping(status) if status.unlocked_dbs.iter().any(|p| p == &canon) => {
+            if require_fips
+                && (!status.fips_only || !status.dbs.iter().any(|d| d.path == canon && d.fips_mode))
+            {
+                return None;
+            }
             Some((client, canon))
         }
         _ => None,
@@ -278,6 +315,10 @@ pub async fn open_local_or_daemon(
 ) -> Result<LocalOrDaemon, CliError> {
     let (db_path, litestream, _) = resolve_local_db_context(root)?;
     ensure_existing_local_db_file(&db_path)?;
+    let require_fips = root.get_flag("fips");
+    if require_fips {
+        ensure_vgdb_satisfies_fips(&db_path)?;
+    }
     if matches!(password_override, UnlockPasswordOverride::UseGlobalFlags)
         && let Some((client, canon)) = try_connect_unlocked_daemon(root, &db_path).await
     {
@@ -292,7 +333,9 @@ pub async fn open_local_or_daemon(
         .iter()
         .map(crate::factors::OwnedFactor::as_input)
         .collect();
-    let local = LocalVaultClient::unlock(&db_path, slot_id, &inputs, litestream).await?;
+    let local =
+        LocalVaultClient::unlock_with_options(&db_path, slot_id, &inputs, litestream, require_fips)
+            .await?;
     Ok(LocalOrDaemon::Local(local))
 }
 
@@ -737,6 +780,16 @@ async fn wait_and_clear_timed_clipboard(
     Ok(clipboard.clear_now().await?)
 }
 
+fn active_local_db_is_fips(root: &ArgMatches) -> bool {
+    let Ok((db_path, _, _)) = resolve_local_db_context(root) else {
+        return false;
+    };
+    matches!(
+        sniff_container_format(&db_path),
+        Ok(DetectedContainer::Vgdb1)
+    ) && read_vgdb1_header_unverified(&db_path).is_ok_and(|hdr| hdr.fips_mode())
+}
+
 /// Copy `secret` to the daemon's timed clipboard (if running) or fallback to local [`TimedClipboard`].
 pub async fn copy_to_clipboard(
     root: &ArgMatches,
@@ -747,23 +800,46 @@ pub async fn copy_to_clipboard(
     let ttl = ttl_override
         .unwrap_or(cfg.clipboard_ttl_secs)
         .clamp(MIN_CLIPBOARD_TTL_SECS, MAX_CLIPBOARD_TTL_SECS);
+    let require_fips = root.get_flag("fips");
+    let use_fips_clipboard = require_fips || active_local_db_is_fips(root);
 
     if let Ok(runtime_dir) = resolve_runtime_dir(root)
         && let Ok(mut client) = DaemonClient::connect_human(&runtime_dir).await
     {
-        client
-            .request(&DaemonRequest::ClipboardSet {
-                secret: SecretText::new(secret.as_str()),
-                ttl_secs: Some(ttl),
-            })
-            .await?;
-        return Ok(CopiedClipboard {
-            ttl_secs: ttl,
-            local: None,
-        });
+        let daemon_ok = if use_fips_clipboard {
+            match client.request(&DaemonRequest::Ping).await {
+                Ok(DaemonResponse::Ping(st)) => {
+                    if require_fips {
+                        st.fips_only
+                    } else {
+                        st.fips_only || st.dbs.iter().any(|d| d.fips_mode)
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            true
+        };
+        if daemon_ok {
+            client
+                .request(&DaemonRequest::ClipboardSet {
+                    secret: SecretText::new(secret.as_str()),
+                    ttl_secs: Some(ttl),
+                })
+                .await?;
+            return Ok(CopiedClipboard {
+                ttl_secs: ttl,
+                local: None,
+            });
+        }
     }
 
-    let timed = TimedClipboard::new(Arc::new(SystemClipboard::new()))?;
+    let backend = Arc::new(SystemClipboard::new());
+    let timed = if use_fips_clipboard {
+        TimedClipboard::new_fips(backend)?
+    } else {
+        TimedClipboard::new(backend)?
+    };
     timed.set_secret(secret, Duration::from_secs(ttl)).await?;
     Ok(CopiedClipboard {
         ttl_secs: ttl,
@@ -797,6 +873,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("merge", sub)) => archive_merge::handle_merge(matches, sub, json).await,
         Some(("policy", sub)) => daemon_cmd::handle_policy(matches, sub, json).await,
         Some(("exec", sub)) => sync_run::handle_run(matches, sub).await,
+        Some(("shell", sub)) => shell_cmd::handle_shell(matches, sub, json).await,
         Some(("daemon", sub)) => daemon_cmd::handle_daemon(matches, sub, json).await,
         Some(("unlock", sub)) => daemon_cmd::handle_unlock(matches, sub, json).await,
         Some(("lock", sub)) => daemon_cmd::handle_lock(matches, sub, json).await,
