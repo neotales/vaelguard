@@ -958,6 +958,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	ensureDir0700(LOCAL_V2_CONFIG_DIR);
 	ensureDir0700(LOCAL_V2_DATA_DIR);
 	ensureDir0700(LOCAL_V2_SOCK_DIR);
+	await ensureNoStaleDaemon(cliBin);
 
 	const probeBinCanon = await ensureLocalV2Fixtures();
 
@@ -1048,8 +1049,355 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		);
 	}
 
-	// 2. Start split-socket daemon in background & unlock personal.vgdb once (`vaelsguard u`)
-	await ensureNoStaleDaemon(cliBin);
+	// 2. Direct-local seeding BEFORE starting/unlocking the daemon on personal.vgdb
+	//    (single-writer VGDB1 generation CAS requires all disk mutations to complete before daemon load)
+	let groups = await cliJson<GroupInfo[]>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'ls'],
+		personalPassEnv
+	);
+	let prodDbGroup = groups.find((g) => g.path === 'prod/db');
+	if (!prodDbGroup) {
+		await runCapture(
+			cliBin,
+			['--json', '--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'add', 'prod/db'],
+			{ env: personalPassEnv }
+		);
+		groups = await cliJson<GroupInfo[]>(
+			cliBin,
+			['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'ls'],
+			personalPassEnv
+		);
+		prodDbGroup = groups.find((g) => g.path === 'prod/db');
+	}
+	if (!prodDbGroup) {
+		throw new Error('Failed to create or locate prod/db group');
+	}
+
+	const localItems = await cliJson<ItemSummary[]>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'ls'],
+		personalPassEnv
+	);
+	if (!localItems.some((i) => i.path === 'prod/db/primary')) {
+		await runCapture(
+			cliBin,
+			[
+				'--json',
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				's',
+				'prod/db/primary',
+				'--group',
+				'prod/db',
+				'--tag',
+				'env=prod',
+				'--tag',
+				'tier=primary',
+				'--title',
+				'Primary Prod DB (Local)',
+				'--env',
+				'DEMO_AGENT_DB_SECRET'
+			],
+			{
+				env: buildLocalV2Env({
+					DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
+					DEMO_AGENT_DB_SECRET
+				})
+			}
+		);
+	}
+
+	// Custom field
+	const existingFields = await cliJson<FieldMetaInfo[]>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'f', 'ls', 'prod/db/primary'],
+		personalPassEnv
+	);
+	if (!existingFields.some((f) => f.name === 'region')) {
+		await runCapture(
+			cliBin,
+			[
+				'--json',
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				'f',
+				'set',
+				'prod/db/primary',
+				'region',
+				'--env',
+				'DEMO_REGION_VAL'
+			],
+			{
+				env: buildLocalV2Env({
+					DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
+					DEMO_REGION_VAL: 'us-east-1'
+				})
+			}
+		);
+	}
+
+	// Encrypted attachment
+	const existingFiles = await cliJson<FileMetaInfo[]>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'files', 'ls', 'prod/db/primary'],
+		personalPassEnv
+	);
+	if (!existingFiles.some((f) => f.filename === 'prod-db-ca.pem')) {
+		await runCapture(
+			cliBin,
+			[
+				'--json',
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				'files',
+				'add',
+				'prod/db/primary',
+				V2_ATTACHMENT_PATH,
+				'-n',
+				'prod-db-ca.pem'
+			],
+			{ env: personalPassEnv }
+		);
+	}
+
+	// Built-in icons
+	const icons = await cliJson<Array<{ id: string }>>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'icon', 'ls'],
+		personalPassEnv
+	);
+	if (!icons.some((ic) => ic.id === 'dragon')) {
+		throw new Error('Expected built-in icon "dragon" in `vaelsguard icon ls`');
+	}
+
+	// Passkey
+	const passkeys = await cliJson<PasskeyInfo[]>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'pk', 'ls', '--rp', 'github.com'],
+		personalPassEnv
+	);
+	if (passkeys.length === 0) {
+		await runCapture(
+			cliBin,
+			[
+				'--json',
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				'pk',
+				'add',
+				'passkeys/github',
+				'--rp',
+				'github.com',
+				'--user',
+				'demo@vaelsguard.local'
+			],
+			{ env: personalPassEnv }
+		);
+	}
+
+	// Diceware generator (never print generated passphrase)
+	const generated = await cliJson<GenSecretInfo>(
+		cliBin,
+		['gen', '--words', '4'],
+		buildLocalV2Env()
+	);
+	if (generated.secret.split('-').length !== 4 || generated.entropy_bits <= 0) {
+		throw new Error('`vaelsguard gen --words 4` did not return 4-word Diceware passphrase');
+	}
+
+	// TOTP login seeding (verified passwordlessly via daemon `vaelsguard otp` in step 4)
+	if (!localItems.some((i) => i.path === 'logins/demo-totp')) {
+		await runCapture(
+			cliBin,
+			[
+				'--json',
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				's',
+				'logins/demo-totp',
+				'--kind',
+				'login',
+				'--username',
+				'demo-ops',
+				'--env',
+				'DEMO_TOTP_LOGIN_PASS',
+				'--totp-uri',
+				'DEMO_TOTP_URI'
+			],
+			{
+				env: buildLocalV2Env({
+					DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
+					DEMO_TOTP_LOGIN_PASS: 'DemoTotpLogin!2026',
+					DEMO_TOTP_URI
+				})
+			}
+		);
+	}
+
+	// Offline HIBP breach check (`leak --all --hashlist`)
+	if (!localItems.some((i) => i.path === 'logins/leaked-sample')) {
+		await runCapture(
+			cliBin,
+			[
+				'--json',
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				's',
+				'logins/leaked-sample',
+				'--kind',
+				'login',
+				'--username',
+				'sample',
+				'--env',
+				'DEMO_LEAKED_PW'
+			],
+			{
+				env: buildLocalV2Env({
+					DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
+					DEMO_LEAKED_PW
+				})
+			}
+		);
+	}
+	const leakResults = await cliJson<LeakResultInfo[]>(
+		cliBin,
+		[
+			'--password-env',
+			'DEMO_PERSONAL_VGDB_PASS',
+			'leak',
+			'--all',
+			'--hashlist',
+			V2_HASHLIST_PATH
+		],
+		personalPassEnv
+	);
+	const leakedHit = leakResults.find((r) => r.path === 'logins/leaked-sample');
+	const cleanHit = leakResults.find((r) => r.path === 'prod/db/primary');
+	if (!leakedHit?.compromised || cleanHit?.compromised !== false) {
+		throw new Error('Offline `vaelsguard leak` check did not match expected breach results');
+	}
+
+	// Encrypted `age` export + import into `work.vgdb` + `.vgdb` merge
+	await runCapture(
+		cliBin,
+		[
+			'--json',
+			'--password-env',
+			'DEMO_PERSONAL_VGDB_PASS',
+			'exp',
+			V2_EXPORT_AGE,
+			'--passphrase-env',
+			'DEMO_AGE_PASS',
+			'--armor'
+		],
+		{
+			env: buildLocalV2Env({
+				DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
+				DEMO_AGE_PASS: AGE_ARCHIVE_PASS
+			})
+		}
+	);
+	await runCapture(cliBin, ['--json', 'use', 'work', 'default'], {
+		env: buildLocalV2Env()
+	});
+	const workPassEnv = buildLocalV2Env({
+		DEMO_WORK_VGDB_PASS: WORK_VGDB_PASS,
+		DEMO_AGE_PASS: AGE_ARCHIVE_PASS,
+		DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS
+	});
+	await runCapture(
+		cliBin,
+		[
+			'--json',
+			'--password-env',
+			'DEMO_WORK_VGDB_PASS',
+			'imp',
+			V2_EXPORT_AGE,
+			'--passphrase-env',
+			'DEMO_AGE_PASS',
+			'--strategy',
+			'prefer-incoming'
+		],
+		{ env: workPassEnv }
+	);
+	const mergeRes = await cliJson<MergeResultInfo>(
+		cliBin,
+		[
+			'--password-env',
+			'DEMO_WORK_VGDB_PASS',
+			'merge',
+			PERSONAL_VGDB,
+			'--other-password-env',
+			'DEMO_PERSONAL_VGDB_PASS',
+			'--strategy',
+			'keep-both'
+		],
+		workPassEnv
+	);
+	if (mergeRes.created + mergeRes.updated + mergeRes.skipped + mergeRes.conflicts.length === 0) {
+		throw new Error('Expected non-empty merge report into work.vgdb');
+	}
+	await runCapture(cliBin, ['--json', 'use', 'personal', 'default'], {
+		env: buildLocalV2Env()
+	});
+
+	// Scoped Agent Policy + vgc_* token (seeded directly before daemon start)
+	const policies = await cliJson<AgentPolicyInfo[]>(
+		cliBin,
+		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', '--vault', 'default', 'pol', 'ls'],
+		personalPassEnv
+	);
+	let ciReader = policies.find((p) => p.name === 'ci-reader' && !p.revoked_at);
+	if (!ciReader) {
+		ciReader = await cliJson<AgentPolicyInfo>(
+			cliBin,
+			[
+				'--password-env',
+				'DEMO_PERSONAL_VGDB_PASS',
+				'--vault',
+				'default',
+				'pol',
+				'add',
+				'ci-reader',
+				'--group',
+				prodDbGroup.id,
+				'--cap',
+				'use',
+				'--cmd',
+				probeBinCanon
+			],
+			personalPassEnv
+		);
+	}
+
+	const issuedTok = await cliJson<IssuedTokenInfo>(
+		cliBin,
+		[
+			'--password-env',
+			'DEMO_PERSONAL_VGDB_PASS',
+			'--vault',
+			'default',
+			'pol',
+			'token',
+			'issue',
+			'--policy',
+			ciReader.id,
+			'--label',
+			'demo-ci',
+			'--ttl',
+			'300',
+			'--max-uses',
+			'3'
+		],
+		personalPassEnv
+	);
+	if (!issuedTok.token.startsWith('vgc_')) {
+		throw new Error('Issued agent token did not start with vgc_');
+	}
+
+	// 3. Start split-socket daemon in background & unlock personal.vgdb once (`vaelsguard u`)
+	//    From here on, the daemon is the sole unlocked owner of personal.vgdb.
 	const daemon = spawnDaemon(cliBin);
 	try {
 		await waitForDaemon(cliBin, daemon.earlyExit);
@@ -1075,62 +1423,14 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			throw new Error('Daemon status reported zero unlocked databases after `vaelsguard u`');
 		}
 
-		// 3. Local-first operations (groups, secrets, tags, fields, attachments, icons, passkeys, gen, otp, leak, age, merge)
-		let groups = await cliJson<GroupInfo[]>(
-			cliBin,
-			['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'ls'],
-			personalPassEnv
-		);
-		let prodDbGroup = groups.find((g) => g.path === 'prod/db');
-		if (!prodDbGroup) {
-			await runCapture(
-				cliBin,
-				['--json', '--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'add', 'prod/db'],
-				{ env: personalPassEnv }
-			);
-			groups = await cliJson<GroupInfo[]>(
-				cliBin,
-				['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'grp', 'ls'],
-				personalPassEnv
-			);
-			prodDbGroup = groups.find((g) => g.path === 'prod/db');
-		}
-		if (!prodDbGroup) {
-			throw new Error('Failed to create or locate prod/db group');
-		}
-
+		// 4. Passwordless daemon-backed operations while the daemon owns personal.vgdb
 		const daemonItems = await cliJson<ItemSummary[]>(
 			cliBin,
 			['ls', '--socket-dir', LOCAL_V2_SOCK_DIR],
 			buildLocalV2Env()
 		);
 		if (!daemonItems.some((i) => i.path === 'prod/db/primary')) {
-			await runCapture(
-				cliBin,
-				[
-					'--json',
-					'--password-env',
-					'DEMO_PERSONAL_VGDB_PASS',
-					's',
-					'prod/db/primary',
-					'--group',
-					'prod/db',
-					'--tag',
-					'env=prod',
-					'--tag',
-					'tier=primary',
-					'--title',
-					'Primary Prod DB (Local)',
-					'--env',
-					'DEMO_AGENT_DB_SECRET'
-				],
-				{
-					env: buildLocalV2Env({
-						DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
-						DEMO_AGENT_DB_SECRET
-					})
-				}
-			);
+			throw new Error('Daemon `ls` missing seeded item prod/db/primary');
 		}
 		if (!daemonItems.some((i) => i.path === 'ops/daemon-note')) {
 			await runCapture(
@@ -1156,7 +1456,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			);
 		}
 
-		// Passwordless daemon-backed read/show/get verification (never print secret)
+		// Passwordless daemon-backed read/show/get/otp verification (never print secret)
 		await cliJson<Record<string, unknown>>(
 			cliBin,
 			['show', 'prod/db/primary', '--socket-dir', LOCAL_V2_SOCK_DIR],
@@ -1171,132 +1471,6 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			throw new Error('Passwordless `vg g prod/db/primary` via daemon did not match expected secret');
 		}
 
-		// Custom field
-		const existingFields = await cliJson<FieldMetaInfo[]>(
-			cliBin,
-			['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'f', 'ls', 'prod/db/primary'],
-			personalPassEnv
-		);
-		if (!existingFields.some((f) => f.name === 'region')) {
-			await runCapture(
-				cliBin,
-				[
-					'--json',
-					'--password-env',
-					'DEMO_PERSONAL_VGDB_PASS',
-					'f',
-					'set',
-					'prod/db/primary',
-					'region',
-					'--env',
-					'DEMO_REGION_VAL'
-				],
-				{
-					env: buildLocalV2Env({
-						DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
-						DEMO_REGION_VAL: 'us-east-1'
-					})
-				}
-			);
-		}
-
-		// Encrypted attachment
-		const existingFiles = await cliJson<FileMetaInfo[]>(
-			cliBin,
-			['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'files', 'ls', 'prod/db/primary'],
-			personalPassEnv
-		);
-		if (!existingFiles.some((f) => f.filename === 'prod-db-ca.pem')) {
-			await runCapture(
-				cliBin,
-				[
-					'--json',
-					'--password-env',
-					'DEMO_PERSONAL_VGDB_PASS',
-					'files',
-					'add',
-					'prod/db/primary',
-					V2_ATTACHMENT_PATH,
-					'-n',
-					'prod-db-ca.pem'
-				],
-				{ env: personalPassEnv }
-			);
-		}
-
-		// Built-in icons
-		const icons = await cliJson<Array<{ id: string }>>(
-			cliBin,
-			['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'icon', 'ls'],
-			personalPassEnv
-		);
-		if (!icons.some((ic) => ic.id === 'dragon')) {
-			throw new Error('Expected built-in icon "dragon" in `vaelsguard icon ls`');
-		}
-
-		// Passkey
-		const passkeys = await cliJson<PasskeyInfo[]>(
-			cliBin,
-			['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'pk', 'ls', '--rp', 'github.com'],
-			personalPassEnv
-		);
-		if (passkeys.length === 0) {
-			await runCapture(
-				cliBin,
-				[
-					'--json',
-					'--password-env',
-					'DEMO_PERSONAL_VGDB_PASS',
-					'pk',
-					'add',
-					'passkeys/github',
-					'--rp',
-					'github.com',
-					'--user',
-					'demo@vaelsguard.local'
-				],
-				{ env: personalPassEnv }
-			);
-		}
-
-		// Diceware generator (never print generated passphrase)
-		const generated = await cliJson<GenSecretInfo>(
-			cliBin,
-			['gen', '--words', '4'],
-			buildLocalV2Env()
-		);
-		if (generated.secret.split('-').length !== 4 || generated.entropy_bits <= 0) {
-			throw new Error('`vaelsguard gen --words 4` did not return 4-word Diceware passphrase');
-		}
-
-		// TOTP login + passwordless daemon `vaelsguard otp`
-		if (!daemonItems.some((i) => i.path === 'logins/demo-totp')) {
-			await runCapture(
-				cliBin,
-				[
-					'--json',
-					'--password-env',
-					'DEMO_PERSONAL_VGDB_PASS',
-					's',
-					'logins/demo-totp',
-					'--kind',
-					'login',
-					'--username',
-					'demo-ops',
-					'--env',
-					'DEMO_TOTP_LOGIN_PASS',
-					'--totp-uri',
-					'DEMO_TOTP_URI'
-				],
-				{
-					env: buildLocalV2Env({
-						DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
-						DEMO_TOTP_LOGIN_PASS: 'DemoTotpLogin!2026',
-						DEMO_TOTP_URI
-					})
-				}
-			);
-		}
 		const otpRes = await cliJson<OtpResultInfo>(
 			cliBin,
 			['otp', 'logins/demo-totp', '--socket-dir', LOCAL_V2_SOCK_DIR],
@@ -1305,189 +1479,6 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		if (otpRes.kind !== 'totp' || otpRes.code.length !== 6) {
 			throw new Error('Passwordless `vaelsguard otp` via daemon returned invalid TOTP');
 		}
-
-		// Offline HIBP breach check (`leak --all --hashlist`)
-		if (!daemonItems.some((i) => i.path === 'logins/leaked-sample')) {
-			await runCapture(
-				cliBin,
-				[
-					'--json',
-					'--password-env',
-					'DEMO_PERSONAL_VGDB_PASS',
-					's',
-					'logins/leaked-sample',
-					'--kind',
-					'login',
-					'--username',
-					'sample',
-					'--env',
-					'DEMO_LEAKED_PW'
-				],
-				{
-					env: buildLocalV2Env({
-						DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
-						DEMO_LEAKED_PW
-					})
-				}
-			);
-		}
-		const leakResults = await cliJson<LeakResultInfo[]>(
-			cliBin,
-			[
-				'--password-env',
-				'DEMO_PERSONAL_VGDB_PASS',
-				'leak',
-				'--all',
-				'--hashlist',
-				V2_HASHLIST_PATH
-			],
-			personalPassEnv
-		);
-		const leakedHit = leakResults.find((r) => r.path === 'logins/leaked-sample');
-		const cleanHit = leakResults.find((r) => r.path === 'prod/db/primary');
-		if (!leakedHit?.compromised || cleanHit?.compromised !== false) {
-			throw new Error('Offline `vaelsguard leak` check did not match expected breach results');
-		}
-
-		// Encrypted `age` export + import into `work.vgdb` + `.vgdb` merge
-		await runCapture(
-			cliBin,
-			[
-				'--json',
-				'--password-env',
-				'DEMO_PERSONAL_VGDB_PASS',
-				'exp',
-				V2_EXPORT_AGE,
-				'--passphrase-env',
-				'DEMO_AGE_PASS',
-				'--armor'
-			],
-			{
-				env: buildLocalV2Env({
-					DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS,
-					DEMO_AGE_PASS: AGE_ARCHIVE_PASS
-				})
-			}
-		);
-		await runCapture(cliBin, ['--json', 'use', 'work', 'default'], {
-			env: buildLocalV2Env()
-		});
-		const workPassEnv = buildLocalV2Env({
-			DEMO_WORK_VGDB_PASS: WORK_VGDB_PASS,
-			DEMO_AGE_PASS: AGE_ARCHIVE_PASS,
-			DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS
-		});
-		await runCapture(
-			cliBin,
-			[
-				'--json',
-				'--password-env',
-				'DEMO_WORK_VGDB_PASS',
-				'imp',
-				V2_EXPORT_AGE,
-				'--passphrase-env',
-				'DEMO_AGE_PASS',
-				'--strategy',
-				'prefer-incoming'
-			],
-			{ env: workPassEnv }
-		);
-		const mergeRes = await cliJson<MergeResultInfo>(
-			cliBin,
-			[
-				'--password-env',
-				'DEMO_WORK_VGDB_PASS',
-				'merge',
-				PERSONAL_VGDB,
-				'--other-password-env',
-				'DEMO_PERSONAL_VGDB_PASS',
-				'--strategy',
-				'keep-both'
-			],
-			workPassEnv
-		);
-		if (mergeRes.created + mergeRes.updated + mergeRes.skipped + mergeRes.conflicts.length === 0) {
-			throw new Error('Expected non-empty merge report into work.vgdb');
-		}
-		await runCapture(cliBin, ['--json', 'use', 'personal', 'default'], {
-			env: buildLocalV2Env()
-		});
-
-		// 4. Scoped Agent Policy + vgc_* token + AgentExec over agent.sock
-		const policies = await cliJson<AgentPolicyInfo[]>(
-			cliBin,
-			['--vault', 'default', 'pol', 'ls', '--socket-dir', LOCAL_V2_SOCK_DIR],
-			buildLocalV2Env()
-		);
-		let ciReader = policies.find((p) => p.name === 'ci-reader' && !p.revoked_at);
-		if (!ciReader) {
-			ciReader = await cliJson<AgentPolicyInfo>(
-				cliBin,
-				[
-					'--vault',
-					'default',
-					'pol',
-					'add',
-					'ci-reader',
-					'--group',
-					prodDbGroup.id,
-					'--cap',
-					'use',
-					'--cmd',
-					probeBinCanon,
-					'--socket-dir',
-					LOCAL_V2_SOCK_DIR
-				],
-				buildLocalV2Env()
-			);
-		}
-
-		const issuedTok = await cliJson<IssuedTokenInfo>(
-			cliBin,
-			[
-				'--vault',
-				'default',
-				'pol',
-				'token',
-				'issue',
-				'--policy',
-				ciReader.id,
-				'--label',
-				'demo-ci',
-				'--ttl',
-				'300',
-				'--max-uses',
-				'3',
-				'--socket-dir',
-				LOCAL_V2_SOCK_DIR
-			],
-			buildLocalV2Env()
-		);
-		if (!issuedTok.token.startsWith('vgc_')) {
-			throw new Error('Issued agent token did not start with vgc_');
-		}
-
-		const execRes = await runCapture(
-			cliBin,
-			[
-				'x',
-				'-B',
-				'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
-				'--token-env',
-				'DEMO_AGENT_TOK',
-				'--socket-dir',
-				LOCAL_V2_SOCK_DIR,
-				'--',
-				probeBinCanon
-			],
-			{ env: buildLocalV2Env({ DEMO_AGENT_TOK: issuedTok.token }) }
-		);
-		const expectedLine = `AGENT_EXEC_OK len=${DEMO_AGENT_DB_SECRET.length} fnv1a=${fnv1a64Hex(DEMO_AGENT_DB_SECRET)} leaked=false`;
-		const actualLine = execRes.stdout.trim();
-		if (actualLine !== expectedLine) {
-			throw new Error(`AgentExec verification mismatch: expected "${expectedLine}", got "${actualLine}"`);
-		}
-		console.log(`    ${actualLine}`);
 
 		// 5. Ergonomic `vaelsguard x` WITHOUT `--` (implicit KEY=vg:// / literal / .env, and explicit -e / -E)
 		await verifyErgonomicExec(cliBin);
@@ -1517,6 +1508,32 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		});
 		await verifyShellExportRoundtrip(cliBin);
 		console.log('    vaelsguard shell (trust + export bash inside/outside trusted dir) ok');
+
+		// 7. AgentExec over agent.sock
+		const execRes = await runCapture(
+			cliBin,
+			[
+				'x',
+				'-B',
+				'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
+				'--token-env',
+				'DEMO_AGENT_TOK',
+				'--socket-dir',
+				LOCAL_V2_SOCK_DIR,
+				'--',
+				probeBinCanon
+			],
+			{ env: buildLocalV2Env({ DEMO_AGENT_TOK: issuedTok.token }) }
+		);
+		const expectedLine = `AGENT_EXEC_OK len=${DEMO_AGENT_DB_SECRET.length} fnv1a=${fnv1a64Hex(DEMO_AGENT_DB_SECRET)} leaked=false`;
+		const actualLine = execRes.stdout.trim();
+		if (actualLine !== expectedLine) {
+			throw new Error(`AgentExec verification mismatch: expected "${expectedLine}", got "${actualLine}"`);
+		}
+		console.log(`    ${actualLine}`);
+
+		// Verify VGDB1\0 container integrity and absence of -wal/-shm sidecars after daemon writes
+		assertVgdb1Container(PERSONAL_VGDB);
 
 		return { daemon, probeBinCanon, agentExecSummary: actualLine };
 	} catch (err) {
