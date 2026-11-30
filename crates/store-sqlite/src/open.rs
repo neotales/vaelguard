@@ -446,29 +446,44 @@ pub(crate) async fn configure_session(
     is_disk: bool,
     litestream_managed: bool,
 ) -> Result<(), DbError> {
-    session
-        .execute_async("PRAGMA foreign_keys = ON", QueryOptions::new())
-        .await?;
-    let fk = session
+    let mut fk = session
         .fetch_scalar_async("PRAGMA foreign_keys", QueryOptions::new())
         .await?;
+    if fk != Value::I64(1) {
+        session
+            .execute_async("PRAGMA foreign_keys = ON", QueryOptions::new())
+            .await?;
+        fk = session
+            .fetch_scalar_async("PRAGMA foreign_keys", QueryOptions::new())
+            .await?;
+    }
     if fk != Value::I64(1) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
 
-    session
-        .execute_async("PRAGMA recursive_triggers = ON", QueryOptions::new())
-        .await?;
-    let rt = session
+    let mut rt = session
         .fetch_scalar_async("PRAGMA recursive_triggers", QueryOptions::new())
         .await?;
+    if rt != Value::I64(1) {
+        session
+            .execute_async("PRAGMA recursive_triggers = ON", QueryOptions::new())
+            .await?;
+        rt = session
+            .fetch_scalar_async("PRAGMA recursive_triggers", QueryOptions::new())
+            .await?;
+    }
     if rt != Value::I64(1) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }
 
-    let sd = session
-        .fetch_scalar_async("PRAGMA secure_delete = ON", QueryOptions::new())
+    let mut sd = session
+        .fetch_scalar_async("PRAGMA secure_delete", QueryOptions::new())
         .await?;
+    if sd != Value::I64(1) {
+        sd = session
+            .fetch_scalar_async("PRAGMA secure_delete = ON", QueryOptions::new())
+            .await?;
+    }
     if sd != Value::I64(1) {
         return Err(DbError::new(ErrorKind::InvalidArgument));
     }

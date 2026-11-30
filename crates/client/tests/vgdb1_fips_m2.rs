@@ -1203,3 +1203,100 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         StoreError::Invalid | StoreError::Store
     ));
 }
+
+#[tokio::test]
+async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
+    use vaelsguard_client::generate_litestream_config;
+
+    // 1. TimedClipboard always uses HMAC-SHA256 regardless of constructor or set_digest_mode.
+    let backend = Arc::new(InMemoryClipboard::new());
+    let clip_default = TimedClipboard::new(backend.clone()).expect("new");
+    assert_eq!(
+        clip_default.digest_mode().await,
+        ClipboardDigestMode::HmacSha256
+    );
+    clip_default
+        .set_digest_mode(ClipboardDigestMode::Blake3)
+        .await;
+    assert_eq!(
+        clip_default.digest_mode().await,
+        ClipboardDigestMode::HmacSha256
+    );
+    let clip_explicit = TimedClipboard::new_with_mode(backend.clone(), ClipboardDigestMode::Blake3)
+        .expect("new_with_mode");
+    assert_eq!(
+        clip_explicit.digest_mode().await,
+        ClipboardDigestMode::HmacSha256
+    );
+    clip_explicit
+        .set_secret(
+            &SecretText::new("m6-clip"),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("set_secret");
+    clip_explicit.clear_now().await.expect("clear_now");
+
+    let dir = tempfile::tempdir().unwrap();
+    let vgdb_path = dir.path().join("m6-backup.vgdb");
+    let pw = SecretBytes::from_slice(b"m6-backup-passphrase-2026");
+    let client = LocalVaultClient::init_with_options(
+        &vgdb_path,
+        "slot1",
+        &[LocalFactorInput::Password(&pw)],
+        TEST_PASS_PARAMS,
+        InitVgdbOptions {
+            container: VgdbContainerMode::Vgdb1Fips,
+            ..InitVgdbOptions::default()
+        },
+    )
+    .await
+    .expect("init fips vgdb1");
+
+    // 2. VGDB1 backup_to refuses to overwrite an existing destination file.
+    let existing_backup = dir.path().join("existing-backup.vgdb");
+    std::fs::write(&existing_backup, b"sentinel-do-not-clobber").unwrap();
+    let backup_err = client
+        .backup_to(&existing_backup)
+        .await
+        .expect_err("VGDB1 backup_to must refuse existing destination");
+    assert!(matches!(backup_err, ClientError::InvalidInput(_)));
+    assert_eq!(
+        std::fs::read(&existing_backup).unwrap(),
+        b"sentinel-do-not-clobber"
+    );
+
+    // 3. generate_litestream_config propagates sniff/header errors on existing corrupt files.
+    let corrupt_file = dir.path().join("corrupt.sqlite");
+    std::fs::write(&corrupt_file, b"NOT_A_VALID_DB_MAGIC").unwrap();
+    assert!(generate_litestream_config(&corrupt_file, "s3://bucket/key").is_err());
+
+    let truncated_vgdb1 = dir.path().join("truncated-vgdb1.vgdb");
+    std::fs::write(&truncated_vgdb1, b"VGDB1\0truncated").unwrap();
+    assert!(generate_litestream_config(&truncated_vgdb1, "s3://bucket/key").is_err());
+
+    // 4. load_shell_trust_store rejects group/world-writable shell_trust.json and parent dir on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_dir = dir.path().join("cfg-perm");
+        std::fs::create_dir(&cfg_dir).unwrap();
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let trust_path = cfg_dir.join("shell_trust.json");
+        save_shell_trust_store(&trust_path, &ShellTrustStore::default()).expect("save trust");
+
+        std::fs::set_permissions(&trust_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(matches!(
+            load_shell_trust_store(&trust_path),
+            Err(ClientError::InvalidInput(_))
+        ));
+        std::fs::set_permissions(&trust_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            load_shell_trust_store(&trust_path),
+            Err(ClientError::InvalidInput(_))
+        ));
+        std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}

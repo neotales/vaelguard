@@ -438,6 +438,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             extra_env: vec![],
             cwd: None,
             timeout_secs: 10,
+            require_fips: false,
         })
         .await
         .expect_err("LD_PRELOAD env binding must be blocked");
@@ -461,6 +462,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             extra_env: vec![],
             cwd: None,
             timeout_secs: 10,
+            require_fips: false,
         })
         .await
         .expect_err("/bin/sh must be blocked");
@@ -482,6 +484,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
             extra_env: vec![("TZ".to_owned(), "UTC".to_owned())],
             cwd: None,
             timeout_secs: 10,
+            require_fips: false,
         })
         .await
         .expect("AgentExec probe_bin")
@@ -844,6 +847,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             extra_env: vec![],
             cwd: None,
             timeout_secs: 10,
+            require_fips: false,
         })
         .await
         .expect_err("wildcard '*' must deny private key AgentExec");
@@ -871,6 +875,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
                 extra_env: extra,
                 cwd: None,
                 timeout_secs: 10,
+                require_fips: false,
             })
             .await
             .expect_err("HOME/VGC_/TZ collision must be rejected");
@@ -902,6 +907,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             extra_env: vec![],
             cwd: None,
             timeout_secs: 10,
+            require_fips: false,
         })
         .await
     });
@@ -937,6 +943,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             extra_env: vec![],
             cwd: None,
             timeout_secs: 10,
+            require_fips: false,
         })
         .await
         .expect(">64 KiB AgentExecOutput must frame cleanly")
@@ -1300,11 +1307,12 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
                 env_var: "DB_PASS".to_owned(),
                 vg_uri: "vg://default/secrets/app/api_key".to_owned(),
             }],
-            program: probe_bin_str,
+            program: probe_bin_str.clone(),
             args: vec![],
             extra_env: vec![("TZ".to_owned(), "UTC".to_owned())],
             cwd: None,
             timeout_secs: 10,
+            require_fips: true,
         })
         .await
         .expect("agent exec")
@@ -1371,6 +1379,71 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         })
         .await
         .expect("clipboard copy after FIPS unlock");
+
+    // AgentExec with `require_fips: true` MUST be rejected with FipsDisallowed on a non-FIPS unlocked DB!
+    std_human
+        .request(&DaemonRequest::UnlockDb {
+            db_path: std_db.clone(),
+            slot_id: None,
+            idle_ttl_secs: None,
+            litestream: false,
+            require_fips: false,
+            factors: vec![WireFactorInput::Password(SecretBytes::from_slice(
+                pw.expose(),
+            ))],
+        })
+        .await
+        .expect("unlock std db on std daemon");
+    let fips_human_err = std_human
+        .request(&DaemonRequest::AgentExec {
+            db_path: std_db.clone(),
+            vault_slug: "default".to_owned(),
+            token: SecretText::new("vgc_unused_for_fips_precheck"),
+            bindings: vec![AgentEnvBinding {
+                env_var: "DB_PASS".to_owned(),
+                vg_uri: "vg://default/secrets/app/api_key".to_owned(),
+            }],
+            program: probe_bin_str.clone(),
+            args: vec![],
+            extra_env: vec![],
+            cwd: None,
+            timeout_secs: 10,
+            require_fips: true,
+        })
+        .await
+        .expect_err("AgentExec(require_fips=true) on daemon.sock must reject non-FIPS DB");
+    assert!(
+        matches!(fips_human_err, DaemonError::FipsDisallowed(_)),
+        "expected FipsDisallowed, got: {fips_human_err:?}"
+    );
+
+    let mut std_agent = DaemonClient::connect_agent(&rt_std)
+        .await
+        .expect("connect std agent");
+    let fips_exec_err = std_agent
+        .request(&DaemonRequest::AgentExec {
+            db_path: std_db.clone(),
+            vault_slug: "default".to_owned(),
+            token: SecretText::new("vgc_unused_for_fips_precheck"),
+            bindings: vec![AgentEnvBinding {
+                env_var: "DB_PASS".to_owned(),
+                vg_uri: "vg://default/secrets/app/api_key".to_owned(),
+            }],
+            program: probe_bin_str,
+            args: vec![],
+            extra_env: vec![],
+            cwd: None,
+            timeout_secs: 10,
+            require_fips: true,
+        })
+        .await
+        .expect_err("AgentExec(require_fips=true) on agent.sock must reject non-FIPS DB");
+    assert!(
+        matches!(fips_exec_err, DaemonError::Forbidden(_)),
+        "expected Forbidden (collapsed from FipsDisallowed on agent.sock), got: {fips_exec_err:?}"
+    );
+    drop(std_agent);
+
     drop(std_human);
     std_server.shutdown().await;
 

@@ -3479,7 +3479,7 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
     assert!(!rt.state.backend.is_fips_mode());
     assert_eq!(
         rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
-        ClipboardDigestMode::Blake3
+        ClipboardDigestMode::HmacSha256
     );
 
     // Header shows VGDB1 badge (not FIPS badge).
@@ -4537,5 +4537,154 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             .expect("standard VGDB1 upgrade succeeds");
         assert!(bad_b.is_vgdb1_container());
         assert!(!bad_b.is_fips_mode());
+    });
+}
+
+#[test]
+fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
+    use vaelsguard_core::api::{
+        Base64Bytes, CreateItemRequestDto, ItemPayloadDto, KeyFormatDto, KeyMetaInputDto,
+        KeyPayloadDto, SshKeyAlgDto, UpdateItemRequestDto, WireSecretBytes,
+    };
+    use vaelsguard_core::{Id, KeyUsage, KeyVisibility};
+
+    let dir = tempdir().unwrap();
+    let fips_db = dir.path().join("fips-remote-guard.vgdb");
+    let pw = SecretBytes::from_slice(b"fips-remote-guard-passphrase-2026");
+
+    let rt_tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt_tokio.block_on(async {
+        let mut backend = DesktopBackend::new();
+        backend
+            .init_vgdb_with_factors_and_options(
+                None,
+                &fips_db,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Fips,
+            )
+            .await
+            .expect("init fips db");
+        backend.set_mode(BackendMode::Remote);
+        assert!(backend.has_active_fips_session());
+
+        // 1. Argon2id remote passphrase unlock must be refused with FipsDisallowed.
+        let unl_err = backend
+            .unlock_remote_passphrase(SecretText::new("remote-argon2-pass"), None)
+            .await
+            .expect_err("remote Argon2id unlock must fail during active FIPS session");
+        assert!(matches!(unl_err, ClientError::FipsDisallowed(_)));
+
+        let vid = Id::now_v7();
+        let iid = Id::now_v7();
+
+        // 2. Remote Key create/update with Ed25519 / X25519 / age metadata or payload must fail with FipsDisallowed.
+        for alg in ["Ed25519", "X25519", "age"] {
+            let create_req = CreateItemRequestDto {
+                id: None,
+                version_id: None,
+                item_kind: VaultItemKind::Key,
+                path: format!("keys/{alg}"),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                    key_usage: if alg == "age" {
+                        KeyUsage::Age
+                    } else {
+                        KeyUsage::Ssh
+                    },
+                    visibility: KeyVisibility::Private,
+                    algorithm: alg.to_owned(),
+                    body: if alg == "Ed25519" {
+                        KeyFormatDto::SshParsed {
+                            alg: SshKeyAlgDto::Ed25519,
+                            pub_blob: Base64Bytes(vec![1, 2, 3]),
+                            comment: String::new(),
+                            private: None,
+                        }
+                    } else {
+                        KeyFormatDto::GenericRaw {
+                            bytes: WireSecretBytes::new(SecretBytes::from_slice(b"raw")),
+                        }
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: if alg == "age" {
+                        KeyUsage::Age
+                    } else {
+                        KeyUsage::Ssh
+                    },
+                    visibility: KeyVisibility::Private,
+                    algorithm: alg.to_owned(),
+                    fingerprint: "0".repeat(64),
+                    public_blob: None,
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            };
+            let create_err = backend
+                .create_item(vid, create_req)
+                .await
+                .expect_err("remote Key create with non-FIPS alg must fail");
+            assert!(matches!(create_err, ClientError::FipsDisallowed(_)));
+
+            let update_req = UpdateItemRequestDto {
+                expected_row_version: 1,
+                version_id: None,
+                path: format!("keys/{alg}"),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                payload: None,
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: if alg == "age" {
+                        KeyUsage::Age
+                    } else {
+                        KeyUsage::Ssh
+                    },
+                    visibility: KeyVisibility::Private,
+                    algorithm: alg.to_owned(),
+                    fingerprint: "0".repeat(64),
+                    public_blob: None,
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            };
+            let update_err = backend
+                .update_item(vid, iid, update_req)
+                .await
+                .expect_err("remote Key update with non-FIPS key_meta must fail");
+            assert!(matches!(update_err, ClientError::FipsDisallowed(_)));
+        }
     });
 }

@@ -835,11 +835,7 @@ pub async fn copy_to_clipboard(
     }
 
     let backend = Arc::new(SystemClipboard::new());
-    let timed = if use_fips_clipboard {
-        TimedClipboard::new_fips(backend)?
-    } else {
-        TimedClipboard::new(backend)?
-    };
+    let timed = TimedClipboard::new(backend)?;
     timed.set_secret(secret, Duration::from_secs(ttl)).await?;
     Ok(CopiedClipboard {
         ttl_secs: ttl,

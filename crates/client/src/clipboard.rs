@@ -1,4 +1,4 @@
-//! Timed clipboard manager with per-instance keyed-BLAKE3 verification and history exclusion.
+//! Timed clipboard manager with per-instance `HMAC-SHA256` verification and history exclusion.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -280,10 +280,10 @@ impl ClipboardBackend for SystemClipboard {
 /// Digest algorithm used by [`TimedClipboard`] to verify clipboard ownership before auto-clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClipboardDigestMode {
-    /// Keyed BLAKE3 (`blake3::keyed_hash`, default).
-    #[default]
+    /// Legacy variant retained for API compatibility; [`TimedClipboard`] always uses `HMAC-SHA256`.
     Blake3,
-    /// `HMAC-SHA256` (strict FIPS-approved mode).
+    /// `HMAC-SHA256` (unified default and strict FIPS-approved mode).
+    #[default]
     HmacSha256,
 }
 
@@ -302,8 +302,8 @@ struct TimedClipboardInner {
     active: Option<ClipboardLease>,
 }
 
-/// Timed clipboard manager holding only a per-instance random 32-byte keyed-BLAKE3 key and
-/// the active lease's keyed-BLAKE3 digest (never retaining copied plaintext in memory).
+/// Timed clipboard manager holding only a per-instance random 32-byte `HMAC-SHA256` key and
+/// the active lease's `HMAC-SHA256` digest (never retaining copied plaintext in memory).
 #[derive(Clone)]
 pub struct TimedClipboard {
     state: Arc<AsyncMutex<TimedClipboardInner>>,
@@ -318,22 +318,22 @@ impl fmt::Debug for TimedClipboard {
 }
 
 impl TimedClipboard {
-    /// Construct a new [`TimedClipboard`] wrapping `backend` with a fresh 32-byte keyed-BLAKE3 key.
+    /// Construct a new [`TimedClipboard`] wrapping `backend` with a fresh 32-byte `HMAC-SHA256` key.
     ///
     /// # Errors
     /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
     pub fn new(backend: Arc<dyn ClipboardBackend>) -> Result<Self, ClientError> {
-        Self::new_with_mode(backend, ClipboardDigestMode::Blake3)
+        Self::new_with_mode(backend, ClipboardDigestMode::HmacSha256)
     }
 
-    /// Construct a new [`TimedClipboard`] using an explicit [`ClipboardDigestMode`] (`Blake3` or
-    /// `HmacSha256`).
+    /// Construct a new [`TimedClipboard`] unified on `HMAC-SHA256` lease verification (`_digest_mode`
+    /// is accepted for API compatibility and normalized to [`ClipboardDigestMode::HmacSha256`]).
     ///
     /// # Errors
     /// Returns [`ClientError::Io`] if OS CSPRNG initialization fails.
     pub fn new_with_mode(
         backend: Arc<dyn ClipboardBackend>,
-        digest_mode: ClipboardDigestMode,
+        _digest_mode: ClipboardDigestMode,
     ) -> Result<Self, ClientError> {
         let mut raw = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *raw).map_err(|_| ClientError::Io("rng failure"))?;
@@ -341,7 +341,7 @@ impl TimedClipboard {
             state: Arc::new(AsyncMutex::new(TimedClipboardInner {
                 backend,
                 mac_key: KeyBytes::from_zeroizing(raw),
-                digest_mode,
+                digest_mode: ClipboardDigestMode::HmacSha256,
                 next_lease_id: 1,
                 active: None,
             })),
@@ -356,33 +356,25 @@ impl TimedClipboard {
         Self::new_with_mode(backend, ClipboardDigestMode::HmacSha256)
     }
 
-    /// Return the currently configured [`ClipboardDigestMode`].
+    /// Return the currently configured [`ClipboardDigestMode`] (always [`ClipboardDigestMode::HmacSha256`]).
     pub async fn digest_mode(&self) -> ClipboardDigestMode {
         let inner = self.state.lock().await;
         inner.digest_mode
     }
 
-    /// Update the [`ClipboardDigestMode`] for subsequent clipboard leases (existing active leases
-    /// retain their original digest mode until cleared).
-    pub async fn set_digest_mode(&self, mode: ClipboardDigestMode) {
+    /// Retain [`ClipboardDigestMode::HmacSha256`] for clipboard leases (`_mode` is accepted for API
+    /// compatibility so mixed-mode verification mismatches cannot occur).
+    pub async fn set_digest_mode(&self, _mode: ClipboardDigestMode) {
         let mut inner = self.state.lock().await;
-        inner.digest_mode = mode;
+        inner.digest_mode = ClipboardDigestMode::HmacSha256;
     }
 
-    fn keyed_hash(mode: ClipboardDigestMode, key: &KeyBytes, bytes: &[u8]) -> Zeroizing<[u8; 32]> {
-        match mode {
-            ClipboardDigestMode::Blake3 => {
-                let digest = blake3::keyed_hash(key.expose(), bytes);
-                Zeroizing::new(*digest.as_bytes())
-            }
-            ClipboardDigestMode::HmacSha256 => {
-                let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.expose())
-                    .expect("32-byte key always valid for HMAC-SHA256");
-                mac.update(bytes);
-                let bytes: [u8; 32] = mac.finalize().into_bytes().into();
-                Zeroizing::new(bytes)
-            }
-        }
+    fn keyed_hash(_mode: ClipboardDigestMode, key: &KeyBytes, bytes: &[u8]) -> Zeroizing<[u8; 32]> {
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.expose())
+            .expect("32-byte key always valid for HMAC-SHA256");
+        mac.update(bytes);
+        let bytes: [u8; 32] = mac.finalize().into_bytes().into();
+        Zeroizing::new(bytes)
     }
 
     /// Copy `secret` to the clipboard and schedule automatic MAC-verified clearing after `ttl`.
