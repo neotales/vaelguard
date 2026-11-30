@@ -13,9 +13,10 @@ use serde_json::Value;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
 use vaelsguard_client::{
-    AgeExportTarget, AgeImportIdentity, ClientError, Fido2PrfProvider as _, InMemoryClipboard,
-    InMemoryKeyringProvider, MergeStrategy, SoftwareFido2Provider, SoftwareYubiKeyProvider,
-    YubiKeyProvider as _,
+    AgeExportTarget, AgeImportIdentity, ClientError, ClipboardDigestMode, DetectedContainer,
+    Fido2PrfProvider as _, InMemoryClipboard, InMemoryKeyringProvider, MergeStrategy,
+    SoftwareFido2Provider, SoftwareYubiKeyProvider, VgdbContainerMode, YubiKeyProvider as _,
+    sniff_container_format,
 };
 use vaelsguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateItemRequestDto, ItemPayloadDto,
@@ -23,19 +24,19 @@ use vaelsguard_core::api::{
     UpdateItemRequestDto, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
-    BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, KeyBytes,
-    KeyUsage, KeyVisibility, LoginBody, PasskeyAlg, Payload, SecretBody, SecretBytes, SecretText,
-    TotpAlg, TotpConfig, VaultItemKind, VaultKind,
+    BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, KeyBody,
+    KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, PasskeyAlg, Payload, SecretBody,
+    SecretBytes, SecretText, SshKeyAlg, TotpAlg, TotpConfig, VaultItemKind, VaultKind,
 };
 use vaelsguard_daemon::{DaemonConfig, DaemonServer};
 use vaelsguard_desktop::{
     BackendMode, DesktopApp, DesktopBackend, ExpiryState, MAX_THEME_JSON_BYTES, RevealedPayload,
     ThemeLoadError, ThemePreset, ThemeState, app_spec, classify_expiry, generate_passkey_body,
-    load_theme_json, preset_theme_json, view,
+    generate_ssh_key_body, load_theme_json, preset_theme_json, view,
 };
 use vaelsguard_seal::{
-    LocalPasswordParams, PassphraseGenConfig, PasswordGenConfig, compute_hotp,
-    sha1_prefix_and_suffix,
+    LocalPasswordParams, OtpAuthUri, PassphraseGenConfig, PasswordGenConfig, SealError,
+    Vgdb1CipherSuite, compute_hotp, compute_hotp_fips, compute_totp_fips, sha1_prefix_and_suffix,
 };
 use vaelsguard_server::{KEY_LEN, Settings, app_with};
 
@@ -53,6 +54,12 @@ fn find_a11y_node<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
         .as_array()?
         .iter()
         .find_map(|c| find_a11y_node(c, key))
+}
+
+fn has_a11y_state(v: &Value, state: &str) -> bool {
+    v["states"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(state)))
 }
 
 fn ssh_ed25519_public_blob(pub_bytes: [u8; 32]) -> Vec<u8> {
@@ -546,12 +553,33 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     backend.backup_to(&backup_path).await.unwrap();
     assert!(backup_path.exists());
 
-    let yaml = backend
+    assert!(matches!(
+        backend.generate_litestream_config("s3://vaelsguard-bucket/desktop"),
+        Err(ClientError::InvalidInput(_))
+    ));
+
+    let ls_db_path = dir.path().join("desktop-litestream.sqlite");
+    let mut ls_backend = DesktopBackend::new();
+    ls_backend
+        .init_local(
+            &ls_db_path,
+            "litestream",
+            Some(&pw),
+            None,
+            None,
+            None,
+            TEST_PASS_PARAMS,
+            true,
+        )
+        .await
+        .unwrap();
+    let yaml = ls_backend
         .generate_litestream_config("s3://vaelsguard-bucket/desktop")
         .unwrap();
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://vaelsguard-bucket/desktop"));
-    assert!(backend.generate_litestream_config("ftp://bad").is_err());
+    assert!(ls_backend.generate_litestream_config("ftp://bad").is_err());
+    ls_backend.lock();
 
     backend.lock();
     assert!(!backend.is_local_unlocked());
@@ -2930,7 +2958,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
                 false,
                 None,
                 TEST_PASS_PARAMS,
-                false,
+                true,
             )
             .await
             .unwrap();
@@ -3072,6 +3100,23 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             .state
             .backend
             .connect_daemon(Some(&daemon_dir))
+            .await
+            .unwrap();
+        rt.state
+            .backend
+            .unlock_with_factors(
+                &db1,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                false,
+                None,
+                true,
+            )
             .await
             .unwrap();
         rt.state
@@ -3397,4 +3442,1100 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
         ),
         "merge_vgdb_file must enforce 256 MiB size cap, got {oversized_err:?}"
     );
+}
+
+#[test]
+fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("default-vgdb1.vgdb");
+    let pw = SecretBytes::from_slice(b"default-vgdb1-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("config.json"))
+        .unwrap();
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Default UI create without checking FIPS Mode creates a VGDB1\0 container with zero -wal/-shm.
+    rt.update(|s, _| {
+        s.local_db_path_edit.replace_text(db_path.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("default-vgdb1-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("init-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    assert!(rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(!rt.state.backend.is_fips_mode());
+    assert_eq!(
+        rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
+        ClipboardDigestMode::Blake3
+    );
+
+    // Header shows VGDB1 badge (not FIPS badge).
+    let tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&tree, "vgdb1-badge").unwrap()["name"],
+        "VGDB1"
+    );
+    assert!(find_a11y_node(&tree, "fips-badge").is_none());
+
+    // Create a secret entry, then lock and verify VGDB1\0 magic and zero -wal/-shm sidecars.
+    let vid = rt.state.backend.selected_vault_id().unwrap();
+    rt_tokio.block_on(async {
+        rt.state
+            .backend
+            .create_item_payload(
+                vid,
+                None,
+                "prod/db",
+                Some("Prod DB"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                    b"super-secret-value",
+                ))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+    });
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+
+    assert_eq!(
+        sniff_container_format(&db_path).unwrap(),
+        DetectedContainer::Vgdb1
+    );
+    let magic = std::fs::read(&db_path).unwrap();
+    assert_eq!(&magic[..6], b"VGDB1\0");
+    assert!(!dir.path().join("default-vgdb1.vgdb-wal").exists());
+    assert!(!dir.path().join("default-vgdb1.vgdb-shm").exists());
+
+    // Reload via UI unlock and verify item persists and require_fips=true refuses non-FIPS DB.
+    rt.update(|s, _| {
+        s.local_db_path_edit.replace_text(db_path.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("default-vgdb1-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("unlock-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(!rt.state.backend.is_fips_mode());
+    assert_eq!(rt.state.backend.items().len(), 1);
+    assert_eq!(rt.state.backend.items()[0].path, "prod/db");
+
+    // Standard VGDB1 must also reject Litestream YAML generation (UI disabled + backend error).
+    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let std_backup_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&std_backup_tree, "litestream-vgdb1-disabled-notice").is_some());
+    assert!(has_a11y_state(
+        find_a11y_node(&std_backup_tree, "gen-litestream-btn").unwrap(),
+        "disabled"
+    ));
+    let litestream_vgdb1_err = rt
+        .state
+        .backend
+        .generate_litestream_config("s3://valid-bucket/path")
+        .expect_err("generate_litestream_config must refuse standard VGDB1");
+    assert!(matches!(litestream_vgdb1_err, ClientError::InvalidInput(_)));
+
+    // require_fips unlock must refuse standard non-FIPS VGDB1 with FipsDisallowed.
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    rt_tokio.block_on(async {
+        let mut strict_b = DesktopBackend::new();
+        let err = strict_b
+            .unlock_with_factors_and_options(
+                &db_path,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                false,
+                None,
+                false,
+                true,
+            )
+            .await
+            .expect_err("require_fips must refuse non-FIPS VGDB1");
+        assert!(matches!(err, ClientError::FipsDisallowed(_)));
+    });
+
+    let _ = backend;
+}
+
+#[test]
+fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
+    let dir = tempdir().unwrap();
+    let fips_db = dir.path().join("fips-vault.vgdb");
+    let pw = SecretBytes::from_slice(b"fips-desktop-passphrase-2026");
+    let yk = Arc::new(SoftwareYubiKeyProvider::new(KeyBytes::new([0x55; 32])));
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    // 1. Pre-create check: FIPS + YubiKey MUST refuse BEFORE touching disk.
+    let yk_orphan = dir.path().join("fips-yk-orphan.vgdb");
+    rt_tokio.block_on(async {
+        let mut b = DesktopBackend::new();
+        b.set_providers(Some(yk.clone()), None, None);
+        let err = b
+            .init_vgdb_with_factors_and_options(
+                None,
+                &yk_orphan,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                true,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Fips,
+            )
+            .await
+            .expect_err("FIPS init with YubiKey must fail with FipsDisallowed");
+        assert!(matches!(err, ClientError::FipsDisallowed(_)));
+        assert!(!yk_orphan.exists());
+    });
+
+    // 2. Toggle FIPS Mode checkbox in Rune UI (auto-clears & disables YubiKey) and initialize!
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("config.json"))
+        .unwrap();
+    backend.set_providers(Some(yk), None, None);
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.local_use_yubikey = true;
+        s.local_db_path_edit.replace_text(fips_db.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("fips-desktop-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("fips-mode-checkbox", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.local_fips_mode);
+    assert!(!rt.state.local_use_yubikey);
+    let pre_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&pre_tree, "yubikey-fips-disabled-notice").is_some());
+
+    assert!(rt.accessibility_action("init-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_fips_mode());
+    assert_eq!(
+        rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
+        ClipboardDigestMode::HmacSha256
+    );
+
+    let probe = DesktopBackend::probe_container(&fips_db).unwrap();
+    assert!(probe.is_vgdb1);
+    assert!(probe.fips_mode);
+    assert_eq!(
+        probe.cipher_suite,
+        Some(Vgdb1CipherSuite::Aes256CtrHmacSha256)
+    );
+
+    // Lock and re-unlock with require_fips-strict unlock checkbox!
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.local_fips_mode = false;
+        s.local_db_path_edit.replace_text(fips_db.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("fips-desktop-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("require-fips-unlock-checkbox", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("unlock-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.is_fips_mode());
+    assert_eq!(
+        rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
+        ClipboardDigestMode::HmacSha256
+    );
+
+    // 3. Verify "FIPS" & "VGDB1" badges in Accessibility tree.
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y_node(&tree, "fips-badge").unwrap()["name"], "FIPS");
+    assert_eq!(
+        find_a11y_node(&tree, "vgdb1-badge").unwrap()["name"],
+        "VGDB1"
+    );
+
+    // 4. Verify UI disabled notices across Generator (HIBP), Import/Export (age), Backup/Sync (Litestream/Sync),
+    //    and Entry Editor (Passkey ES256-only, Key Age/Ed25519 disabled, OTP SHA-1 disabled).
+    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let gen_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&gen_tree, "breach-fips-disabled-notice").is_some());
+    assert!(has_a11y_state(
+        find_a11y_node(&gen_tree, "check-breach-btn").unwrap(),
+        "disabled"
+    ));
+
+    assert!(rt.accessibility_action("import-export-merge-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let age_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&age_tree, "age-fips-disabled-notice").is_some());
+    assert!(has_a11y_state(
+        find_a11y_node(&age_tree, "export-age-btn").unwrap(),
+        "disabled"
+    ));
+    assert!(has_a11y_state(
+        find_a11y_node(&age_tree, "import-age-btn").unwrap(),
+        "disabled"
+    ));
+
+    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let backup_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&backup_tree, "litestream-fips-disabled-notice").is_some());
+    assert!(find_a11y_node(&backup_tree, "sync-fips-disabled-notice").is_some());
+    assert!(has_a11y_state(
+        find_a11y_node(&backup_tree, "gen-litestream-btn").unwrap(),
+        "disabled"
+    ));
+    assert!(has_a11y_state(
+        find_a11y_node(&backup_tree, "run-sync-btn").unwrap(),
+        "disabled"
+    ));
+
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| s.entry_kind = VaultItemKind::Passkey);
+    rt.frame(0.0);
+    let pk_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&pk_tree, "passkey-fips-disabled-notice").is_some());
+    let pk_alg_json = find_a11y_node(&pk_tree, "passkey-alg-select")
+        .unwrap()
+        .to_string();
+    assert!(pk_alg_json.contains("ES256 (P-256)"));
+    assert!(!pk_alg_json.contains("Ed25519"));
+
+    rt.update(|s, _| s.entry_kind = VaultItemKind::Key);
+    rt.frame(0.0);
+    let key_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&key_tree, "key-fips-disabled-notice").is_some());
+
+    rt.update(|s, _| s.entry_kind = VaultItemKind::Login);
+    rt.frame(0.0);
+    let login_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&login_tree, "otp-fips-disabled-notice").is_some());
+
+    // 5. Backend MUST refuse every non-FIPS action with ClientError::FipsDisallowed!
+    let vid = rt.state.backend.selected_vault_id().unwrap();
+    let age_out = dir.path().join("blocked.age");
+    let hibp_file = dir.path().join("hibp.txt");
+    std::fs::write(&hibp_file, b"0000000000000000000000000000000000000000:1\n").unwrap();
+
+    rt_tokio.block_on(async {
+        let b = &mut rt.state.backend;
+
+        let age_exp_err = b
+            .export_vault_age(
+                vid,
+                &age_out,
+                &AgeExportTarget::Passphrase(SecretText::new("pass")),
+                true,
+            )
+            .await
+            .expect_err("age export must fail in FIPS mode");
+        assert!(matches!(age_exp_err, ClientError::FipsDisallowed(_)));
+        assert!(!age_out.exists());
+
+        let age_imp_err = b
+            .import_vault_age(
+                "default",
+                &age_out,
+                &AgeImportIdentity::Passphrase(SecretText::new("pass")),
+                MergeStrategy::KeepBoth,
+            )
+            .await
+            .expect_err("age import must fail in FIPS mode");
+        assert!(matches!(age_imp_err, ClientError::FipsDisallowed(_)));
+
+        let hibp_err = b
+            .check_password_breach_offline(&pw, &hibp_file)
+            .expect_err("SHA-1 breach check must fail in FIPS mode");
+        assert!(matches!(hibp_err, ClientError::FipsDisallowed(_)));
+
+        let ed_pk =
+            generate_passkey_body("example.com", "Ex", "alice", PasskeyAlg::Ed25519).unwrap();
+        let ed_pk_err = b
+            .create_passkey_item(vid, None, "pk/ed", None, vec![], None, ed_pk)
+            .await
+            .expect_err("Ed25519 passkey must fail in FIPS mode");
+        assert!(matches!(ed_pk_err, ClientError::FipsDisallowed(_)));
+
+        let es_pk = generate_passkey_body("example.com", "Ex", "alice", PasskeyAlg::Es256).unwrap();
+        b.create_passkey_item(vid, None, "pk/es256", None, vec![], None, es_pk)
+            .await
+            .expect("ES256 passkey must succeed in FIPS mode");
+
+        let ssh_ed_err = b
+            .create_ssh_key_item(
+                vid,
+                None,
+                "ssh/ed",
+                None,
+                vec![],
+                None,
+                SshKeyAlg::Ed25519,
+                "blocked",
+            )
+            .await
+            .expect_err("Ed25519 SSH key must fail in FIPS mode");
+        assert!(matches!(ssh_ed_err, ClientError::FipsDisallowed(_)));
+
+        b.create_ssh_key_item(
+            vid,
+            None,
+            "ssh/p256",
+            None,
+            vec![],
+            None,
+            SshKeyAlg::EcdsaNistP256,
+            "fips-p256",
+        )
+        .await
+        .expect("P-256 SSH key must succeed in FIPS mode");
+
+        let age_key_err = b
+            .create_item_payload(
+                vid,
+                None,
+                "key/age",
+                None,
+                vec![],
+                None,
+                None,
+                Payload::Key(KeyBody {
+                    key_usage: KeyUsage::Age,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "x25519".to_owned(),
+                    format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"age-secret")),
+                }),
+                None,
+                None,
+            )
+            .await
+            .expect_err("KeyUsage::Age must fail in FIPS mode");
+        assert!(matches!(age_key_err, ClientError::FipsDisallowed(_)));
+
+        let sha1_totp_err = b
+            .create_item_payload(
+                vid,
+                None,
+                "login/sha1-totp",
+                None,
+                vec![],
+                None,
+                None,
+                Payload::Login(LoginBody {
+                    username: SecretBytes::from_slice(b"u"),
+                    password: SecretBytes::from_slice(b"p"),
+                    totp: Some(TotpConfig {
+                        alg: TotpAlg::Sha1,
+                        digits: 6,
+                        period_secs: 30,
+                        secret: SecretBytes::from_slice(b"12345678901234567890"),
+                    }),
+                    urls: vec![],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: SecretBytes::new(vec![]),
+                }),
+                None,
+                None,
+            )
+            .await
+            .expect_err("SHA-1 TOTP must fail in FIPS mode");
+        assert!(matches!(sha1_totp_err, ClientError::FipsDisallowed(_)));
+
+        let sha1_hotp_err = b
+            .create_item_payload(
+                vid,
+                None,
+                "login/sha1-hotp",
+                None,
+                vec![],
+                None,
+                None,
+                Payload::Extended {
+                    inner: Box::new(Payload::Login(LoginBody {
+                        username: SecretBytes::from_slice(b"u"),
+                        password: SecretBytes::from_slice(b"p"),
+                        totp: None,
+                        urls: vec![],
+                        recovery_codes: vec![],
+                        custom_fields: vec![],
+                        notes: SecretBytes::new(vec![]),
+                    })),
+                    custom_fields: vec![],
+                    hotp: Some(HotpConfig {
+                        alg: TotpAlg::Sha1,
+                        digits: 6,
+                        counter: 0,
+                        secret: SecretBytes::from_slice(b"12345678901234567890"),
+                    }),
+                },
+                None,
+                None,
+            )
+            .await
+            .expect_err("SHA-1 HOTP must fail in FIPS mode");
+        assert!(matches!(sha1_hotp_err, ClientError::FipsDisallowed(_)));
+
+        // SHA-256 TOTP succeeds in FIPS mode, and omitted-algorithm otpauth:// URI (defaults to SHA-1)
+        // is rejected with FipsDisallowed.
+        assert!(matches!(
+            OtpAuthUri::parse_with_fips(
+                "otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP",
+                true,
+            ),
+            Err(SealError::FipsDisallowed(_))
+        ));
+        let raw_otp = SecretBytes::from_slice(b"12345678901234567890");
+        assert!(matches!(
+            compute_totp_fips(TotpAlg::Sha1.into(), &raw_otp, 60, 30, 6, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+        assert!(matches!(
+            compute_hotp_fips(TotpAlg::Sha1.into(), &raw_otp, 0, 6, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+
+        let sha256_item = b
+            .create_item_payload(
+                vid,
+                None,
+                "login/sha256-totp",
+                None,
+                vec![],
+                None,
+                None,
+                Payload::Login(LoginBody {
+                    username: SecretBytes::from_slice(b"u"),
+                    password: SecretBytes::from_slice(b"p"),
+                    totp: Some(TotpConfig {
+                        alg: TotpAlg::Sha256,
+                        digits: 6,
+                        period_secs: 30,
+                        secret: SecretBytes::from_slice(&[0x42u8; 32]),
+                    }),
+                    urls: vec![],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: SecretBytes::new(vec![]),
+                }),
+                None,
+                None,
+            )
+            .await
+            .expect("SHA-256 TOTP must succeed in FIPS mode");
+        b.compute_totp(vid, sha256_item.id)
+            .await
+            .expect("SHA-256 compute_totp succeeds in FIPS mode");
+
+        // merge_vgdb_file refuses non-FIPS -> FIPS with FipsDisallowed, and allows FIPS -> FIPS!
+        let std_src = dir.path().join("nonfips-merge-src.vgdb");
+        let fips_src = dir.path().join("fips-merge-src.vgdb");
+        let mut aux_b = DesktopBackend::new();
+        aux_b
+            .init_vgdb_with_factors_and_options(
+                None,
+                &std_src,
+                "p",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Default,
+            )
+            .await
+            .unwrap();
+        aux_b.lock();
+        let merge_nonfips_err = b
+            .merge_vgdb_file(
+                &std_src,
+                Some(&pw),
+                None,
+                None,
+                "default",
+                MergeStrategy::KeepBoth,
+                false,
+            )
+            .await
+            .expect_err("non-FIPS -> FIPS merge must fail with FipsDisallowed");
+        assert!(matches!(merge_nonfips_err, ClientError::FipsDisallowed(_)));
+
+        aux_b
+            .init_vgdb_with_factors_and_options(
+                None,
+                &fips_src,
+                "p",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Fips,
+            )
+            .await
+            .unwrap();
+        let fips_src_vid = aux_b.selected_vault_id().unwrap();
+        aux_b
+            .create_item_payload(
+                fips_src_vid,
+                None,
+                "fips/merged-secret",
+                Some("Merged FIPS Secret"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"fips-merged"))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        aux_b.lock();
+        let merge_fips_rep = b
+            .merge_vgdb_file(
+                &fips_src,
+                Some(&pw),
+                None,
+                None,
+                "default",
+                MergeStrategy::KeepBoth,
+                false,
+            )
+            .await
+            .expect("FIPS -> FIPS merge must succeed");
+        assert_eq!(merge_fips_rep.created, 1);
+
+        let litestream_err = b
+            .generate_litestream_config("s3://bucket/path")
+            .expect_err("Litestream must fail in FIPS mode");
+        assert!(matches!(litestream_err, ClientError::FipsDisallowed(_)));
+
+        let sync_err = b
+            .sync_vault_with_remote(vid, vid)
+            .await
+            .expect_err("remote sync must fail in FIPS mode");
+        assert!(matches!(sync_err, ClientError::FipsDisallowed(_)));
+
+        // TimedClipboard uses HmacSha256 when has_active_fips_session() is true.
+        let _lease = b
+            .local_clipboard_set(
+                &SecretText::new("fips-clipboard-secret"),
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            b.local_clipboard_digest_mode().await,
+            ClipboardDigestMode::HmacSha256
+        );
+    });
+
+    // Omitted-algorithm otpauth:// URI in UI Login editor refuses with FipsDisallowed!
+    rt.update(|s, _| {
+        s.entry_kind = VaultItemKind::Login;
+        s.entry_path_edit.replace_text("login/omitted-alg-ui");
+        s.entry_username_edit.replace_text("alice");
+        s.entry_secret_edit.replace_text("Pass123!");
+        s.entry_totp_uri_edit
+            .replace_text("otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP");
+    });
+    assert!(rt.accessibility_action("save-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .status_banner
+            .as_ref()
+            .is_some_and(|(is_err, msg)| *is_err && msg.contains("FIPS"))
+    );
+
+    // Switching UI to Remote mode MUST NOT bypass active local FIPS enforcement or revert clipboard!
+    rt.update(|s, _| s.backend.set_mode(BackendMode::Remote));
+    rt.frame(0.0);
+    assert!(rt.state.backend.has_active_fips_session());
+    assert_eq!(
+        rt_tokio.block_on(async {
+            rt.state.backend.sync_local_clipboard_digest_mode().await;
+            rt.state.backend.local_clipboard_digest_mode().await
+        }),
+        ClipboardDigestMode::HmacSha256
+    );
+    let remote_mode_hibp = rt
+        .state
+        .backend
+        .check_password_breach_offline(&pw, &hibp_file)
+        .expect_err(
+            "breach check must remain blocked in Remote mode when local FIPS session is open",
+        );
+    assert!(matches!(remote_mode_hibp, ClientError::FipsDisallowed(_)));
+    let remote_mode_ls = rt
+        .state
+        .backend
+        .generate_litestream_config("s3://bucket/path")
+        .expect_err(
+            "litestream must remain blocked in Remote mode when local FIPS session is open",
+        );
+    assert!(matches!(remote_mode_ls, ClientError::FipsDisallowed(_)));
+    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let remote_gen_tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&remote_gen_tree, "fips-badge").unwrap()["name"],
+        "FIPS"
+    );
+    assert!(has_a11y_state(
+        find_a11y_node(&remote_gen_tree, "check-breach-btn").unwrap(),
+        "disabled"
+    ));
+    // Remote Key entry editor keeps entry-secret-input visible!
+    rt.update(|s, _| {
+        s.pane = vaelsguard_desktop::RightPaneView::NewEntry;
+        s.entry_kind = VaultItemKind::Key;
+    });
+    rt.frame(0.0);
+    let remote_key_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&remote_key_tree, "entry-secret-input").is_some());
+    assert!(find_a11y_node(&remote_key_tree, "key-usage-select").is_none());
+    rt.update(|s, _| s.backend.set_mode(BackendMode::Local));
+    rt.frame(0.0);
+
+    // 6. Daemon FIPS detection via PingStatus.dbs & require_fips daemon!
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+
+    let daemon_dir = dir.path().join("fips-daemon");
+    let daemon = rt_tokio.block_on(async {
+        DaemonServer::start_with_clipboard(
+            DaemonConfig {
+                runtime_dir: daemon_dir.clone(),
+                default_idle_lock_secs: 600,
+                default_clipboard_ttl_secs: 30,
+                require_fips: true,
+            },
+            Arc::new(InMemoryClipboard::new()),
+        )
+        .unwrap()
+    });
+    rt.update(|s, _| {
+        rt_tokio.block_on(async {
+            let ping = s.backend.connect_daemon(Some(&daemon_dir)).await.unwrap();
+            assert!(ping.fips_only);
+            s.backend
+                .unlock_with_factors_and_options(
+                    &fips_db,
+                    None,
+                    Some(&pw),
+                    None,
+                    None,
+                    false,
+                    false,
+                    1,
+                    false,
+                    None,
+                    false,
+                    true,
+                )
+                .await
+                .unwrap();
+        });
+    });
+    rt.frame(0.0);
+    assert!(rt.state.backend.is_daemon_unlocked());
+    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_fips_mode());
+    assert_eq!(
+        rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
+        ClipboardDigestMode::HmacSha256
+    );
+    let daemon_tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&daemon_tree, "fips-badge").unwrap()["name"],
+        "FIPS"
+    );
+    assert_eq!(
+        find_a11y_node(&daemon_tree, "vgdb1-badge").unwrap()["name"],
+        "VGDB1"
+    );
+
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    rt_tokio.block_on(daemon.shutdown());
+}
+
+#[test]
+fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
+    let dir = tempdir().unwrap();
+    let plain_std_db = dir.path().join("legacy-std.vgdb");
+    let plain_fips_db = dir.path().join("legacy-fips.vgdb");
+    let pw = SecretBytes::from_slice(b"legacy-upgrade-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    // 1. Create two legacy plaintext SQLite .vgdb files via PlainSqlite container mode.
+    rt_tokio.block_on(async {
+        let mut b1 = DesktopBackend::new();
+        b1.init_vgdb_with_factors_and_options(
+            None,
+            &plain_std_db,
+            "primary",
+            Some(&pw),
+            None,
+            None,
+            false,
+            false,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+            false,
+            1,
+            false,
+            None,
+            VgdbContainerMode::PlainSqlite,
+        )
+        .await
+        .unwrap();
+        let vid1 = b1.selected_vault_id().unwrap();
+        b1.create_item_payload(
+            vid1,
+            None,
+            "legacy/secret",
+            Some("Legacy Secret"),
+            vec![],
+            None,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                b"legacy-secret-value",
+            ))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        b1.lock();
+
+        let mut b2 = DesktopBackend::new();
+        b2.init_vgdb_with_factors_and_options(
+            None,
+            &plain_fips_db,
+            "primary",
+            Some(&pw),
+            None,
+            None,
+            false,
+            false,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+            false,
+            1,
+            false,
+            None,
+            VgdbContainerMode::PlainSqlite,
+        )
+        .await
+        .unwrap();
+        let vid2 = b2.selected_vault_id().unwrap();
+        b2.create_item_payload(
+            vid2,
+            None,
+            "legacy/fips-ready",
+            Some("FIPS Ready Secret"),
+            vec![],
+            None,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                b"fips-ready-value",
+            ))),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        b2.lock();
+    });
+
+    assert_eq!(
+        sniff_container_format(&plain_std_db).unwrap(),
+        DetectedContainer::PlainSqlite
+    );
+    assert_eq!(
+        sniff_container_format(&plain_fips_db).unwrap(),
+        DetectedContainer::PlainSqlite
+    );
+
+    // 2. Open legacy DB in UI, see legacy-sqlite-badge + seal-legacy-vgdb-btn, and upgrade to standard VGDB1!
+    let mut backend = DesktopBackend::new();
+    rt_tokio.block_on(async {
+        backend
+            .unlock_with_factors(
+                &plain_std_db,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                false,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    });
+    assert!(backend.is_legacy_plaintext_open());
+    assert!(!backend.is_vgdb1_container());
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let legacy_tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&legacy_tree, "legacy-sqlite-badge").unwrap()["name"],
+        "Legacy SQLite"
+    );
+
+    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("goto-seal-legacy-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let unlock_tree = rt.accessibility_json();
+    assert!(find_a11y_node(&unlock_tree, "legacy-upgrade-card").is_some());
+    assert!(find_a11y_node(&unlock_tree, "upgrade-to-fips-checkbox").is_some());
+    assert!(find_a11y_node(&unlock_tree, "seal-legacy-vgdb-btn").is_some());
+
+    rt.update(|s, _| {
+        s.local_passphrase_edit
+            .replace_text("legacy-upgrade-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("seal-legacy-vgdb-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    assert!(rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(!rt.state.backend.is_fips_mode());
+    assert!(!rt.state.backend.is_legacy_plaintext_open());
+    assert_eq!(
+        sniff_container_format(&plain_std_db).unwrap(),
+        DetectedContainer::Vgdb1
+    );
+    assert_eq!(rt.state.backend.items().len(), 1);
+    assert_eq!(rt.state.backend.items()[0].path, "legacy/secret");
+
+    // 3. Upgrade second legacy plaintext DB to FIPS VGDB1 via UI checkbox + seal-legacy-vgdb-btn!
+    rt.update(|s, tx| s.on_lock(tx));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.local_db_path_edit
+            .replace_text(plain_fips_db.to_str().unwrap());
+        s.local_passphrase_edit
+            .replace_text("legacy-upgrade-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("unlock-local-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.is_legacy_plaintext_open());
+
+    rt.update(|s, _| s.switch_pane(vaelsguard_desktop::RightPaneView::LocalUnlock));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.local_passphrase_edit
+            .replace_text("legacy-upgrade-passphrase-2026");
+    });
+    assert!(rt.accessibility_action("upgrade-to-fips-checkbox", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("seal-legacy-vgdb-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    assert!(rt.state.backend.is_local_unlocked());
+    assert!(rt.state.backend.is_vgdb1_container());
+    assert!(rt.state.backend.is_fips_mode());
+    assert_eq!(
+        rt_tokio.block_on(rt.state.backend.local_clipboard_digest_mode()),
+        ClipboardDigestMode::HmacSha256
+    );
+    let fips_tree = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&fips_tree, "fips-badge").unwrap()["name"],
+        "FIPS"
+    );
+    assert_eq!(
+        find_a11y_node(&fips_tree, "vgdb1-badge").unwrap()["name"],
+        "VGDB1"
+    );
+
+    let probe = DesktopBackend::probe_container(&plain_fips_db).unwrap();
+    assert!(probe.is_vgdb1);
+    assert!(probe.fips_mode);
+    assert_eq!(
+        probe.cipher_suite,
+        Some(Vgdb1CipherSuite::Aes256CtrHmacSha256)
+    );
+
+    // Verify upgraded FIPS DB reloads cleanly with require_fips = true and preserves items.
+    rt.update(|s, tx| s.on_lock(tx));
+    rt_tokio.block_on(async {
+        let mut verify_b = DesktopBackend::new();
+        verify_b
+            .unlock_with_factors_and_options(
+                &plain_fips_db,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                1,
+                false,
+                None,
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(verify_b.is_fips_mode());
+        assert_eq!(verify_b.items().len(), 1);
+        assert_eq!(verify_b.items()[0].path, "legacy/fips-ready");
+    });
+
+    // 4. Plaintext DB containing an Ed25519 SSH key refuses FIPS upgrade with FipsDisallowed,
+    //    leaving the plaintext DB intact and allowing standard VGDB1 upgrade.
+    let plain_bad_db = dir.path().join("legacy-nonfips-item.vgdb");
+    rt_tokio.block_on(async {
+        let mut bad_b = DesktopBackend::new();
+        bad_b
+            .init_vgdb_with_factors_and_options(
+                None,
+                &plain_bad_db,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::PlainSqlite,
+            )
+            .await
+            .unwrap();
+        let vid = bad_b.selected_vault_id().unwrap();
+        let ed_ssh = generate_ssh_key_body(SshKeyAlg::Ed25519, "legacy-ed").unwrap();
+        bad_b
+            .create_item_payload(
+                vid,
+                None,
+                "ssh/legacy-ed",
+                Some("Legacy Ed25519 SSH"),
+                vec![],
+                None,
+                None,
+                Payload::Key(ed_ssh),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        bad_b.lock();
+
+        let fips_err = bad_b
+            .seal_plaintext_vgdb_with_options(
+                &plain_bad_db,
+                None,
+                Some(&pw),
+                None,
+                None,
+                true,
+                None,
+            )
+            .await
+            .expect_err("FIPS upgrade must refuse Ed25519 SSH key");
+        assert!(matches!(fips_err, ClientError::FipsDisallowed(_)));
+        assert_eq!(
+            sniff_container_format(&plain_bad_db).unwrap(),
+            DetectedContainer::PlainSqlite
+        );
+
+        bad_b
+            .seal_plaintext_vgdb_with_options(
+                &plain_bad_db,
+                None,
+                Some(&pw),
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .expect("standard VGDB1 upgrade succeeds");
+        assert!(bad_b.is_vgdb1_container());
+        assert!(!bad_b.is_fips_mode());
+    });
 }
