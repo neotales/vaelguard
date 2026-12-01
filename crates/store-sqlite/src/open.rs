@@ -450,6 +450,10 @@ pub(crate) fn prepare_non_unix_sqlite_path(path: &Path) -> Result<(), OpenError>
     {
         std::fs::create_dir_all(parent)
             .map_err(|_| OpenError::Database(DbError::new(ErrorKind::Connection)))?;
+        let meta = std::fs::symlink_metadata(parent).map_err(|_| OpenError::InvalidPath)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(OpenError::InvalidPath);
+        }
     }
     Ok(())
 }
@@ -844,19 +848,10 @@ async fn run_staged_backup(
             .map_err(|_| StoreError::Store)?;
     }
 
-    // Verify backup integrity, foreign keys, vault_meta, and vault_audit hash chains on a fresh connection.
-    let verify_provider =
-        SqlitePoolProvider::connect(SqliteConfig::new(staging_file).max_connections(1))
-            .await
-            .map_err(map_db_error)?;
-    {
-        let mut check_sess = verify_provider
-            .acquire_async()
-            .await
-            .map_err(map_db_error)?;
-        verify_session_integrity_and_audit(&mut *check_sess).await?;
-    }
-    drop(verify_provider);
+    // Verify backup integrity, foreign keys, vault_meta, and vault_audit hash chains synchronously
+    // on a dedicated read-only rusqlite handle and close it explicitly before renaming (avoids
+    // sqlx::SqlitePool async-drop sharing violations on Windows).
+    verify_staged_backup_sync(staging_file)?;
 
     std::fs::File::open(staging_file)
         .and_then(|f| f.sync_all())
@@ -872,6 +867,101 @@ async fn run_staged_backup(
         std::fs::File::open(parent)
             .and_then(|d| d.sync_all())
             .map_err(|_| StoreError::Store)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlx-compat")]
+fn verify_staged_backup_sync(staging_file: &Path) -> Result<(), StoreError> {
+    let conn = rusqlite::Connection::open_with_flags(
+        staging_file,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|_| StoreError::Store)?;
+
+    let check_res = (|| -> Result<(), StoreError> {
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|_| StoreError::Corrupt)?;
+        if !integrity.eq_ignore_ascii_case("ok") {
+            return Err(StoreError::Corrupt);
+        }
+        {
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check")
+                .map_err(|_| StoreError::Store)?;
+            let mut fk_rows = fk_stmt.query([]).map_err(|_| StoreError::Store)?;
+            if fk_rows.next().map_err(|_| StoreError::Store)?.is_some() {
+                return Err(StoreError::Corrupt);
+            }
+        }
+        let meta_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM vault_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| StoreError::CorruptSchema)?;
+        if meta_count != 1 {
+            return Err(StoreError::CorruptSchema);
+        }
+        verify_backup_audit_chains_rusqlite(&conn)
+    })();
+
+    let close_res = conn.close();
+    check_res?;
+    close_res.map_err(|_| StoreError::Store)
+}
+
+#[cfg(feature = "sqlx-compat")]
+fn verify_backup_audit_chains_rusqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    let mut last_scope: Option<Vec<u8>> = None;
+    let mut prev_hash = [0u8; 32];
+    let mut expected_seq = 1u64;
+    let mut after_seq = 0u64;
+    let limit = RowLimit::new(1024, 8 * 1024 * 1024).map_err(map_db_error)?;
+
+    loop {
+        let rows = if let Some(scope) = &last_scope {
+            let after_seq_i64 = i64::try_from(after_seq).map_err(|_| StoreError::Invalid)?;
+            crate::ram_pool::query_rusqlite_rows(
+                conn,
+                "SELECT * FROM vault_audit \
+                 WHERE (chain_scope = ? AND chain_seq > ?) OR chain_scope > ? \
+                 ORDER BY chain_scope ASC, chain_seq ASC LIMIT 1024",
+                &[scope, &after_seq_i64, scope],
+                limit,
+            )?
+        } else {
+            crate::ram_pool::query_rusqlite_rows(
+                conn,
+                "SELECT * FROM vault_audit ORDER BY chain_scope ASC, chain_seq ASC LIMIT 1024",
+                &[],
+                limit,
+            )?
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for row in &rows {
+            let entry = row_to_audit(row)?;
+            let scope_bytes = entry.chain_scope.as_bytes().to_vec();
+            if last_scope.as_ref() != Some(&scope_bytes) {
+                last_scope = Some(scope_bytes);
+                prev_hash = [0u8; 32];
+                expected_seq = 1;
+            }
+            if entry.chain_seq != expected_seq {
+                return Err(StoreError::Corrupt);
+            }
+            entry.verify_hash(&prev_hash)?;
+            prev_hash = entry.entry_hash;
+            expected_seq = expected_seq.checked_add(1).ok_or(StoreError::Corrupt)?;
+            after_seq = entry.chain_seq;
+        }
+        if rows.len() < 1024 {
+            break;
+        }
     }
     Ok(())
 }

@@ -142,9 +142,39 @@ Options:
 `);
 }
 
+function resolveRealPathBestEffort(candidatePath: string): string {
+	const resolved = path.resolve(candidatePath);
+	try {
+		return fs.realpathSync(resolved);
+	} catch {
+		let cur = resolved;
+		const tail: string[] = [];
+		while (true) {
+			const parent = path.dirname(cur);
+			if (parent === cur) {
+				return resolved;
+			}
+			tail.push(path.basename(cur));
+			cur = parent;
+			try {
+				const realParent = fs.realpathSync(cur);
+				return path.join(realParent, ...tail.reverse());
+			} catch {
+				// Keep walking up until an existing ancestor is found.
+			}
+		}
+	}
+}
+
 function isInsideStash(candidatePath: string): boolean {
 	const resolved = path.resolve(candidatePath);
-	return resolved === STASH_PREFIX || resolved.startsWith(`${STASH_PREFIX}${path.sep}`);
+	const real = resolveRealPathBestEffort(resolved);
+	return (
+		resolved === STASH_PREFIX ||
+		resolved.startsWith(`${STASH_PREFIX}${path.sep}`) ||
+		real === STASH_PREFIX ||
+		real.startsWith(`${STASH_PREFIX}${path.sep}`)
+	);
 }
 
 function assertNotCompilingInStash(): void {
@@ -306,19 +336,22 @@ function findCargoSubcommand(name: string): string | null {
 	if (onPath !== null) {
 		return onPath;
 	}
-	const cargoBin = path.join(
-		os.homedir(),
-		'.cargo',
-		'bin',
-		process.platform === 'win32' ? `${name}.exe` : name
-	);
-	try {
-		const stat = fs.statSync(cargoBin);
-		if (stat.isFile()) {
-			return cargoBin;
+	const exeName = process.platform === 'win32' ? `${name}.exe` : name;
+	const candidates: string[] = [];
+	const rawCargoHome = process.env.CARGO_HOME?.trim();
+	if (rawCargoHome) {
+		candidates.push(path.join(rawCargoHome, 'bin', exeName));
+	}
+	candidates.push(path.join(os.homedir(), '.cargo', 'bin', exeName));
+	for (const cargoBin of candidates) {
+		try {
+			const stat = fs.statSync(cargoBin);
+			if (stat.isFile()) {
+				return cargoBin;
+			}
+		} catch {
+			// Not in this cargo bin directory.
 		}
-	} catch {
-		// Not in ~/.cargo/bin.
 	}
 	return null;
 }
@@ -402,12 +435,14 @@ function effectiveTriple(targetId: TargetId, windowsGnu: boolean): string {
 
 function buildCargoEnv(extra: Record<string, string | undefined>): Record<string, string | undefined> {
 	const env: Record<string, string | undefined> = { ...extra };
-	const rawTargetDir = process.env.CARGO_TARGET_DIR;
-	if (rawTargetDir && isInsideStash(rawTargetDir)) {
-		console.log(
-			`[note] Ignoring CARGO_TARGET_DIR=${rawTargetDir} so builds stay in local target/.`
-		);
-		env.CARGO_TARGET_DIR = undefined;
+	for (const key of ['CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR'] as const) {
+		const rawTargetDir = process.env[key];
+		if (rawTargetDir && isInsideStash(rawTargetDir)) {
+			console.log(
+				`[note] Ignoring ${key}=${rawTargetDir} so builds stay in local target/.`
+			);
+			env[key] = undefined;
+		}
 	}
 	return env;
 }

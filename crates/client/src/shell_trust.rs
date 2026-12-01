@@ -2,7 +2,9 @@
 //! `<= 64 KiB`, `<= 128` entries), and unified `validate_shell_env_var` blocklist enforcement.
 
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 

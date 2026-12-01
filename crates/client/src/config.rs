@@ -351,92 +351,120 @@ pub fn save_config(path: &Path, cfg: &VaelsguardConfig) -> Result<(), ClientErro
 pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-        let uid = current_uid()?;
-
-        let mut missing = Vec::new();
-        let mut cur = dir;
-        while !cur.as_os_str().is_empty() {
-            match std::fs::symlink_metadata(cur) {
-                Ok(meta) => {
-                    if cur == dir && (meta.file_type().is_symlink() || !meta.file_type().is_dir()) {
-                        return Err(ClientError::InvalidInput("config dir is not a real dir"));
-                    }
-                    if meta.uid() != 0 && meta.uid() != uid {
-                        return Err(ClientError::InvalidInput("untrusted ancestor owner"));
-                    }
-                    if cur != dir && !meta.file_type().is_symlink() && !meta.file_type().is_dir() {
-                        return Err(ClientError::InvalidInput(
-                            "ancestor path is not a directory",
-                        ));
-                    }
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    missing.push(cur.to_path_buf());
-                    let Some(next) = cur.parent() else {
-                        break;
-                    };
-                    cur = next;
-                }
-                Err(_) => return Err(ClientError::Io("failed inspecting config dir")),
-            }
-        }
-        if let Some(parent) = dir.parent()
-            && !parent.as_os_str().is_empty()
-            && let Ok(pmeta) = std::fs::symlink_metadata(parent)
-        {
-            if pmeta.uid() != 0 && pmeta.uid() != uid {
-                return Err(ClientError::InvalidInput("untrusted parent dir owner"));
-            }
-            if !pmeta.file_type().is_symlink() && !pmeta.file_type().is_dir() {
-                return Err(ClientError::InvalidInput("parent path is not a directory"));
-            }
-        }
-        for d in missing.into_iter().rev() {
-            match std::fs::DirBuilder::new().mode(0o700).create(&d) {
-                Ok(()) => {
-                    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|_| ClientError::Io("failed setting 0700 permissions"))?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(ClientError::Io("failed creating config dir")),
-            }
-        }
-        let meta = std::fs::symlink_metadata(dir)
-            .map_err(|_| ClientError::Io("failed verifying config dir"))?;
-        if meta.file_type().is_symlink()
-            || !meta.file_type().is_dir()
-            || meta.uid() != uid
-            || (meta.mode() & 0o777) != 0o700
-        {
-            return Err(ClientError::InvalidInput(
-                "config dir ownership, type, or 0700 mode invalid",
-            ));
-        }
-        Ok(())
+        ensure_secure_dir_unix(dir)
     }
     #[cfg(not(unix))]
     {
-        match std::fs::symlink_metadata(dir) {
+        ensure_secure_dir_non_unix(dir)
+    }
+}
+
+#[cfg(unix)]
+fn ensure_secure_dir_unix(dir: &Path) -> Result<(), ClientError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = current_uid()?;
+
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.as_os_str().is_empty() {
+        match std::fs::symlink_metadata(cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                if cur == dir && (meta.file_type().is_symlink() || !meta.file_type().is_dir()) {
                     return Err(ClientError::InvalidInput("config dir is not a real dir"));
                 }
-                Ok(())
+                if meta.uid() != 0 && meta.uid() != uid {
+                    return Err(ClientError::InvalidInput("untrusted ancestor owner"));
+                }
+                if cur != dir && !meta.file_type().is_symlink() && !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput(
+                        "ancestor path is not a directory",
+                    ));
+                }
+                break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(dir)
-                    .map_err(|_| ClientError::Io("failed creating config dir"))?;
-                let meta = std::fs::symlink_metadata(dir)
-                    .map_err(|_| ClientError::Io("failed verifying config dir"))?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(ClientError::InvalidInput("config dir is not a real dir"));
-                }
-                Ok(())
+                missing.push(cur.to_path_buf());
+                let Some(next) = cur.parent() else {
+                    break;
+                };
+                cur = next;
             }
-            Err(_) => Err(ClientError::Io("failed inspecting config dir")),
+            Err(_) => return Err(ClientError::Io("failed inspecting config dir")),
         }
+    }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(pmeta) = std::fs::symlink_metadata(parent)
+    {
+        if pmeta.uid() != 0 && pmeta.uid() != uid {
+            return Err(ClientError::InvalidInput("untrusted parent dir owner"));
+        }
+        if !pmeta.file_type().is_symlink() && !pmeta.file_type().is_dir() {
+            return Err(ClientError::InvalidInput("parent path is not a directory"));
+        }
+    }
+    for d in missing.into_iter().rev() {
+        match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+            Ok(()) => {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|_| ClientError::Io("failed setting 0700 permissions"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(ClientError::Io("failed creating config dir")),
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|_| ClientError::Io("failed verifying config dir"))?;
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_dir()
+        || meta.uid() != uid
+        || (meta.mode() & 0o777) != 0o700
+    {
+        return Err(ClientError::InvalidInput(
+            "config dir ownership, type, or 0700 mode invalid",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_secure_dir_non_unix(dir: &Path) -> Result<(), ClientError> {
+    let mut cur = dir.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput(
+                        "config dir ancestor is symlinked or not a directory",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ClientError::Io("failed inspecting config dir ancestor")),
+        }
+        cur = ancestor.parent();
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ClientError::InvalidInput("config dir is not a real dir"));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .map_err(|_| ClientError::Io("failed creating config dir"))?;
+            let meta = std::fs::symlink_metadata(dir)
+                .map_err(|_| ClientError::Io("failed verifying config dir"))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ClientError::InvalidInput("config dir is not a real dir"));
+            }
+            Ok(())
+        }
+        Err(_) => Err(ClientError::Io("failed inspecting config dir")),
     }
 }
 
@@ -460,6 +488,12 @@ pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, Client
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts.open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ClientError::NotFound,
         _ => ClientError::Io("failed opening config file"),
@@ -467,7 +501,7 @@ pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, Client
     let meta = file
         .metadata()
         .map_err(|_| ClientError::Io("failed stating config file"))?;
-    if !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(ClientError::InvalidInput(
             "config path is not a regular file",
         ));
