@@ -1,4 +1,4 @@
-//! `VGA1` binary portable vault archive format and `age` (`0.12.1`) encrypted import/export.
+//! `VGA1` binary portable vault archive format and `age` (`0.13.0`) encrypted import/export.
 //!
 //! Supports:
 //! - Native `age` X25519 recipients/identities (`age1...` / `AGE-SECRET-KEY-1...`)
@@ -1491,8 +1491,11 @@ fn build_age_encryptor(target: &AgeExportTarget) -> Result<age::Encryptor, Clien
             if recips.is_empty() || recips.len() > 64 {
                 return Err(ClientError::InvalidInput("invalid recipient count"));
             }
+            // `age` 0.13 deprecates classic X25519 recipients in favor of `age::pq`; retained for compatibility.
+            #[allow(deprecated)]
             let mut parsed = Vec::with_capacity(recips.len());
             for s in recips {
+                #[allow(deprecated)]
                 let r: age::x25519::Recipient = s
                     .trim()
                     .parse()
@@ -1507,8 +1510,11 @@ fn build_age_encryptor(target: &AgeExportTarget) -> Result<age::Encryptor, Clien
             if recips.is_empty() || recips.len() > 64 {
                 return Err(ClientError::InvalidInput("invalid SSH recipient count"));
             }
+            // `age` 0.13 deprecates SSH recipients in favor of `age::pq`; retained for compatibility.
+            #[allow(deprecated)]
             let mut parsed = Vec::with_capacity(recips.len());
             for s in recips {
+                #[allow(deprecated)]
                 let r: age::ssh::Recipient = s
                     .trim()
                     .parse()

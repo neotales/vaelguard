@@ -984,6 +984,7 @@ fn age_export_import_and_vgdb_merge() {
     );
 
     // 1. Export with X25519 recipient + Export with passphrase
+    #[allow(deprecated)]
     let x_id = age::x25519::Identity::generate();
     let x_recip = x_id.to_public().to_string();
     let x_id_file = dir.path().join("age.key");

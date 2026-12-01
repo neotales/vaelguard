@@ -276,6 +276,7 @@ impl<S: AuthStore> Auth<'_, S> {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn finish_passkey_login_with(
         &self,
         meta: Option<Meta<'_>>,
