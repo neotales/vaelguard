@@ -36,7 +36,10 @@ pub const MAX_EXEC_TIMEOUT_SECS: u64 = 300;
 /// Maximum combined stdout + stderr bytes per `AgentExec` invocation (`MAX_FRAME_PAYLOAD_BYTES - 64`).
 pub const MAX_EXEC_OUTPUT_BYTES: usize = MAX_EXEC_COMBINED_OUTPUT_BYTES;
 
+#[cfg(not(windows))]
 const PINNED_SAFE_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+#[cfg(windows)]
+const PINNED_SAFE_PATH: &str = r"C:\Windows\System32;C:\Windows";
 
 const ALLOWLISTED_SAFE_ENV: &[&str] = &["LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ"];
 

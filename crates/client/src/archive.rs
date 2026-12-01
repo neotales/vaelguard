@@ -1659,6 +1659,16 @@ fn parse_ssh_identity_str(
 
 fn read_bounded_ssh_identity_file(path: &Path) -> Result<Zeroizing<String>, ClientError> {
     validate_config_path(path)?;
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)
+            .map_err(|_| ClientError::Io("failed stating SSH identity file"))?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(ClientError::InvalidInput(
+                "SSH identity is not a regular file",
+            ));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1825,6 +1835,15 @@ pub async fn export_vault_age(
                 ));
             }
         }
+        #[cfg(not(unix))]
+        if let Ok(meta) = std::fs::symlink_metadata(&out_owned)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::InvalidInput(
+                "refusing symlinked or non-regular export target",
+            ));
+        }
 
         if std::fs::rename(&tmp_path, &out_owned).is_err() {
             let _ = std::fs::remove_file(&tmp_path);
@@ -1858,6 +1877,16 @@ pub async fn import_vault_age(
     let id_owned = identity.clone();
 
     let archive = tokio::task::spawn_blocking(move || -> Result<Vga1Archive, ClientError> {
+        #[cfg(not(unix))]
+        {
+            let sym_meta = std::fs::symlink_metadata(&path_owned)
+                .map_err(|_| ClientError::Io("failed stating age archive"))?;
+            if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+                return Err(ClientError::InvalidInput(
+                    "archive path is not a regular file",
+                ));
+            }
+        }
         let mut opts = OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]

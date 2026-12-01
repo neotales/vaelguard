@@ -639,6 +639,15 @@ pub fn save_shell_trust_store(path: &Path, store: &ShellTrustStore) -> Result<()
             ));
         }
     }
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ClientError::InvalidInput(
+            "refusing symlinked or non-regular shell_trust.json target",
+        ));
+    }
 
     if std::fs::rename(&tmp_path, path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);

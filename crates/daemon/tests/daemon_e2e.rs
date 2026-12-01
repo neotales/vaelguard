@@ -28,7 +28,11 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
 
 fn build_probe_binary(dir: &std::path::Path) -> PathBuf {
     let src_path = dir.join("probe.rs");
-    let bin_path = dir.join("db-probe");
+    let bin_path = dir.join(if cfg!(windows) {
+        "db-probe.exe"
+    } else {
+        "db-probe"
+    });
     std::fs::write(
         &src_path,
         r#"
@@ -529,8 +533,11 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .await
         .expect("Shutdown request");
     server.shutdown().await;
-    assert!(!human_socket_path(&runtime_dir).exists());
-    assert!(!agent_socket_path(&runtime_dir).exists());
+    #[cfg(unix)]
+    {
+        assert!(!human_socket_path(&runtime_dir).exists());
+        assert!(!agent_socket_path(&runtime_dir).exists());
+    }
     assert!(!daemon_token_path(&runtime_dir).exists());
 }
 
@@ -1448,12 +1455,30 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
     std_server.shutdown().await;
 
     // 3. `request_with_timeout` MUST bound hangs cleanly instead of blocking for 320s.
-    let stall_sock = tmp.path().join("stall.sock");
-    let stall_listener = tokio::net::UnixListener::bind(&stall_sock).expect("bind stall sock");
-    let accept_task = tokio::spawn(async move {
-        let (_stream, _) = stall_listener.accept().await.expect("accept");
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    });
+    #[cfg(unix)]
+    let (stall_sock, accept_task) = {
+        let stall_sock = tmp.path().join("stall.sock");
+        let stall_listener = tokio::net::UnixListener::bind(&stall_sock).expect("bind stall sock");
+        let accept_task = tokio::spawn(async move {
+            let (_stream, _) = stall_listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        (stall_sock, accept_task)
+    };
+    #[cfg(windows)]
+    let (stall_sock, accept_task) = {
+        let stall_sock = human_socket_path(&tmp.path().join("stall_rt"));
+        let server = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&stall_sock)
+            .expect("create stall named pipe");
+        let accept_task = tokio::spawn(async move {
+            let _ = server.connect().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        (stall_sock, accept_task)
+    };
     let mut stall_client = DaemonClient::connect_human_with_token_timeout(
         &stall_sock,
         None,
