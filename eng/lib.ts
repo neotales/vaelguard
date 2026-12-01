@@ -85,27 +85,62 @@ export function buildPathEnv(basePath: string | undefined = process.env.PATH): s
 	return entries.join(path.delimiter);
 }
 
-/** Resolve an executable on `PATH` or `/home/dev/.local/share/mise/shims`. */
-export function findBin(name: string): string {
+/** Resolve an executable on `PATH` or `/home/dev/.local/share/mise/shims`, returning `null` if not found. */
+export function tryFindBin(name: string): string | null {
+	const extensions =
+		process.platform === 'win32' && path.extname(name) === ''
+			? ['', '.exe', '.cmd', '.bat']
+			: [''];
+
 	if (name.includes(path.sep) || name.includes('/')) {
-		fs.accessSync(name, fs.constants.X_OK);
-		return name;
-	}
-	const searchDirs = buildPathEnv().split(path.delimiter).filter((d) => d.length > 0);
-	for (const dir of searchDirs) {
-		const candidate = path.join(dir, name);
-		try {
-			const stat = fs.statSync(candidate);
-			if (!stat.isFile()) {
-				continue;
+		for (const ext of extensions) {
+			const candidate = `${name}${ext}`;
+			try {
+				const stat = fs.statSync(candidate);
+				if (!stat.isFile()) {
+					continue;
+				}
+				if (process.platform !== 'win32') {
+					fs.accessSync(candidate, fs.constants.X_OK);
+				}
+				return candidate;
+			} catch {
+				// Try next extension.
 			}
-			fs.accessSync(candidate, fs.constants.X_OK);
-			return candidate;
-		} catch {
-			// Continue searching PATH directories.
+		}
+		return null;
+	}
+
+	const searchDirs = buildPathEnv()
+		.split(path.delimiter)
+		.filter((d) => d.length > 0);
+	for (const dir of searchDirs) {
+		for (const ext of extensions) {
+			const candidate = path.join(dir, `${name}${ext}`);
+			try {
+				const stat = fs.statSync(candidate);
+				if (!stat.isFile()) {
+					continue;
+				}
+				if (process.platform !== 'win32') {
+					fs.accessSync(candidate, fs.constants.X_OK);
+				}
+				return candidate;
+			} catch {
+				// Continue searching PATH directories.
+			}
 		}
 	}
-	throw new Error(`Required binary not found on PATH or ${MISE_SHIMS_DIR}: ${name}`);
+	return null;
+}
+
+/** Resolve an executable on `PATH` or `/home/dev/.local/share/mise/shims`. */
+export function findBin(name: string): string {
+	const resolved = tryFindBin(name);
+	if (resolved === null) {
+		throw new Error(`Required binary not found on PATH or ${MISE_SHIMS_DIR}: ${name}`);
+	}
+	return resolved;
 }
 
 function mergeEnv(extra?: Record<string, string | undefined>): NodeJS.ProcessEnv {
