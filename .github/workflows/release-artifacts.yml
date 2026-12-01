@@ -14,16 +14,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  pack:
-    name: server and ui
+  web:
+    name: static web ui
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: "1.100.0"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -35,40 +31,175 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
-      - name: Build the static UI
+      - name: Build static web UI
         working-directory: web
+        env:
+          VAELSGUARD_UI: static
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
-          VAELSGUARD_UI=static pnpm build
-
-      - name: Build the server without the UI
-        run: cargo build --release --locked -p vaelsguard-server
-
-      - name: Keep the server without the UI
-        run: |
-          mkdir -p dist/vaelsguard-server
-          cp target/release/vaelsguard-server dist/vaelsguard-server/vaelsguard-server
-
-      - name: Build the server with the UI embedded
-        run: cargo build --release --locked -p vaelsguard-server --features embed-ui
-
-      - name: Pack tar and zip
-        run: |
-          set -eu
-          mkdir -p dist/vaelsguard-server-ui dist/ui
-          cp target/release/vaelsguard-server dist/vaelsguard-server-ui/vaelsguard-server
-          cp -a web/build/. dist/ui/
-          tar -C dist -czf dist/vaelsguard-server.tar.gz vaelsguard-server
-          tar -C dist -czf dist/vaelsguard-server-ui.tar.gz vaelsguard-server-ui
-          tar -C dist -czf dist/ui.tar.gz ui
-          (cd dist && zip -r vaelsguard-server.zip vaelsguard-server)
-          (cd dist && zip -r vaelsguard-server-ui.zip vaelsguard-server-ui)
-          (cd dist && zip -r ui.zip ui)
+          pnpm build
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vaelsguard-${{ github.sha }}
+          name: web-build
+          path: web/build
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: ${{ matrix.id }}
+    needs: web
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-amd64
+            runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            bin_ext: ""
+            embed_ui: true
+            pack_ui: true
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            bin_ext: ""
+            embed_ui: true
+            pack_ui: false
+          - id: windows-amd64
+            runner: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            bin_ext: ".exe"
+            embed_ui: false
+            pack_ui: false
+          - id: windows-arm64
+            runner: windows-2022
+            rust_target: aarch64-pc-windows-msvc
+            bin_ext: ".exe"
+            embed_ui: false
+            pack_ui: false
+          - id: macos-amd64
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+            bin_ext: ""
+            embed_ui: false
+            pack_ui: false
+          - id: macos-arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+            bin_ext: ""
+            embed_ui: false
+            pack_ui: false
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install Linux desktop and build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev
+
+      - name: Download static web UI
+        if: matrix.embed_ui
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: web-build
+          path: web/build
+
+      - name: Build CLI and server
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelsguard -p vaelsguard-server
+
+      - name: Stage CLI and server binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "stage/${{ matrix.id }}" dist
+          cp "target/${{ matrix.rust_target }}/release/vaelsguard${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelsguard${{ matrix.bin_ext }}"
+          cp "target/${{ matrix.rust_target }}/release/vaelsguard-server${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelsguard-server${{ matrix.bin_ext }}"
+
+      - name: Build server with embedded UI
+        if: matrix.embed_ui
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelsguard-server --features embed-ui
+
+      - name: Build Rune desktop client
+        shell: bash
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --target "${{ matrix.rust_target }}"
+
+      - name: Pack tar.gz archives and SHA256SUMS (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "desktop/target/${{ matrix.rust_target }}/release/vaelsguard-desktop" "stage/${{ matrix.id }}/vaelsguard-desktop"
+          tar -C stage -czf "dist/vaelsguard-${{ matrix.id }}.tar.gz" "${{ matrix.id }}"
+
+          if [ "${{ matrix.embed_ui }}" = "true" ]; then
+            mkdir -p "stage-server-ui/vaelsguard-server-ui-${{ matrix.id }}"
+            cp "target/${{ matrix.rust_target }}/release/vaelsguard-server" "stage-server-ui/vaelsguard-server-ui-${{ matrix.id }}/vaelsguard-server"
+            tar -C stage-server-ui -czf "dist/vaelsguard-server-ui-${{ matrix.id }}.tar.gz" "vaelsguard-server-ui-${{ matrix.id }}"
+          fi
+
+          if [ "${{ matrix.pack_ui }}" = "true" ]; then
+            mkdir -p stage-ui/vaelsguard-ui
+            cp -a web/build/. stage-ui/vaelsguard-ui/
+            tar -C stage-ui -czf "dist/vaelsguard-ui.tar.gz" vaelsguard-ui
+          fi
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum *.tar.gz > SHA256SUMS.txt
+              sha256sum -c SHA256SUMS.txt
+            else
+              shasum -a 256 *.tar.gz > SHA256SUMS.txt
+              shasum -a 256 -c SHA256SUMS.txt
+            fi
+          )
+
+      - name: Pack zip archive and SHA256SUMS (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetId = '${{ matrix.id }}'
+          $rustTarget = '${{ matrix.rust_target }}'
+          Copy-Item "desktop/target/$rustTarget/release/vaelsguard-desktop.exe" "stage/$targetId/vaelsguard-desktop.exe"
+          Compress-Archive -Path "stage/$targetId" -DestinationPath "dist/vaelsguard-$targetId.zip" -Force
+
+          $lines = Get-ChildItem -Path dist -Filter *.zip | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $sumsPath = Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n")
+          Get-Content $sumsPath
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vaelsguard-${{ matrix.id }}-${{ github.sha }}
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 5
