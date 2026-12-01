@@ -6,6 +6,8 @@
 	"scripts": {
 		"build": "node --experimental-strip-types eng/build.ts",
 		"build:offline": "node --experimental-strip-types eng/build.ts --offline",
+		"cross": "node --experimental-strip-types eng/cross.ts",
+		"cross:check": "node --experimental-strip-types eng/cross.ts --check-tools",
 		"test": "node --experimental-strip-types eng/test.ts",
 		"test:offline": "node --experimental-strip-types eng/test.ts --offline",
 		"demo": "node --experimental-strip-types eng/demo.ts",
