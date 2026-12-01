@@ -6176,7 +6176,6 @@ dependencies = [
  "vaelsguard-core",
  "vaelsguard-seal",
  "vaelsguard-store-sqlite",
- "windows-sys 0.61.2",
  "zbus",
  "zeroize",
 ]

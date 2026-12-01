@@ -1501,6 +1501,15 @@ fn fetch_rusqlite_rows(
     sql: &str,
     limit: RowLimit,
 ) -> Result<Vec<Row>, StoreError> {
+    query_rusqlite_rows(conn, sql, &[], limit)
+}
+
+pub(crate) fn query_rusqlite_rows(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+    limit: RowLimit,
+) -> Result<Vec<Row>, StoreError> {
     let mut stmt = conn.prepare_cached(sql).map_err(|_| StoreError::Store)?;
     let borrowed_columns = stmt.columns();
     let column_name_bytes = borrowed_columns
@@ -1511,7 +1520,7 @@ fn fetch_rusqlite_rows(
         .into_iter()
         .map(|col| (col.name().to_owned(), null_type(col.decl_type())))
         .collect();
-    let mut rows = stmt.raw_query();
+    let mut rows = stmt.query(params).map_err(|_| StoreError::Store)?;
     let mut result = Vec::new();
     let mut bytes = 0usize;
     while let Some(row) = rows.next().map_err(|_| StoreError::Store)? {

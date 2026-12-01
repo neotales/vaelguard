@@ -27,7 +27,9 @@ use vaelsguard_core::{
 use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, VgEnvelope};
 use zeroize::Zeroizing;
 
-use crate::config::{current_uid, validate_config_path};
+#[cfg(unix)]
+use crate::config::current_uid;
+use crate::config::validate_config_path;
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
 use crate::merge::{MergeReport, MergeStrategy, merge_vga1_archive};
@@ -1676,13 +1678,19 @@ fn read_bounded_ssh_identity_file(path: &Path) -> Result<Zeroizing<String>, Clie
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut file = opts
         .open(path)
         .map_err(|_| ClientError::Io("failed opening SSH identity file"))?;
     let meta = file
         .metadata()
         .map_err(|_| ClientError::Io("failed stating SSH identity file"))?;
-    if !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(ClientError::InvalidInput(
             "SSH identity is not a regular file",
         ));
@@ -1723,6 +1731,7 @@ fn verify_existing_dir(dir: &Path) -> Result<(), ClientError> {
     let uid = current_uid()?;
 
     let mut cur = Some(dir);
+    #[cfg(unix)]
     let mut is_target_parent = true;
     while let Some(d) = cur {
         if d.as_os_str().is_empty() {
@@ -1742,7 +1751,10 @@ fn verify_existing_dir(dir: &Path) -> Result<(), ClientError> {
                 return Err(ClientError::InvalidInput("untrusted export parent owner"));
             }
         }
-        is_target_parent = false;
+        #[cfg(unix)]
+        {
+            is_target_parent = false;
+        }
         cur = d.parent();
     }
     Ok(())
@@ -1894,13 +1906,19 @@ pub async fn import_vault_age(
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let f = opts
             .open(&path_owned)
             .map_err(|_| ClientError::Io("failed opening age archive"))?;
         let meta = f
             .metadata()
             .map_err(|_| ClientError::Io("failed stating age archive"))?;
-        if !meta.file_type().is_file() {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             return Err(ClientError::InvalidInput(
                 "archive path is not a regular file",
             ));
