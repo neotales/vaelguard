@@ -35,6 +35,14 @@ enum ClientRole {
 ///
 /// Verifies `peer_cred().uid() == current_unix_uid()` on Unix before sending any credential,
 /// `daemon.token`, or `vgc_*` token over the wire.
+///
+/// # Security Boundary (Windows Named Pipes)
+///
+/// On Windows, [`DaemonServer`] binds local Named Pipes with `reject_remote_clients(true)` and
+/// authenticates human channel requests with the per-instance 32-byte `daemon.token` (and agent
+/// channel requests with `vgc_*` tokens). Because `vaelsguard-daemon` operates under
+/// `#![forbid(unsafe_code)]`, this forms a single-user local security boundary; multi-user
+/// SID/DACL enforcement requires a dedicated audited Win32 FFI wrapper.
 pub struct DaemonClient {
     #[cfg(unix)]
     stream: UnixStream,
@@ -353,13 +361,19 @@ fn read_daemon_token_file(path: &Path) -> Result<KeyBytes, DaemonError> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut file = opts
         .open(path)
         .map_err(|_| DaemonError::Unauthorized("failed opening daemon.token"))?;
     let meta = file
         .metadata()
         .map_err(|_| DaemonError::Unauthorized("failed reading daemon.token metadata"))?;
-    if !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(DaemonError::Unauthorized(
             "daemon.token is not a regular file",
         ));

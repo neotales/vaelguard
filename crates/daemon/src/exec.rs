@@ -407,6 +407,22 @@ pub async fn prepare_agent_exec(
     })
 }
 
+#[cfg(any(windows, test))]
+fn windows_spawn_program_path(canonical_str: &str) -> &str {
+    if let Some(stripped) = canonical_str.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if stripped.len() < 260
+            && bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return stripped;
+        }
+    }
+    canonical_str
+}
+
 /// Spawn the canonicalized executable from [`PreparedAgentExec`] with `env_clear()`, pinned `PATH`,
 /// `kill_on_drop(true)`, and bounded combined stdout+stderr capture (`<= MAX_EXEC_OUTPUT_BYTES`).
 ///
@@ -426,7 +442,15 @@ pub async fn spawn_and_wait_agent_exec(
         secret_envs,
     } = prepared;
 
-    let mut cmd = tokio::process::Command::new(&canonical);
+    #[cfg(windows)]
+    let spawn_path: PathBuf = canonical
+        .to_str()
+        .map(windows_spawn_program_path)
+        .map_or_else(|| canonical.clone(), PathBuf::from);
+    #[cfg(not(windows))]
+    let spawn_path = canonical;
+
+    let mut cmd = tokio::process::Command::new(&spawn_path);
     cmd.env_clear()
         .env("PATH", PINNED_SAFE_PATH)
         .args(&args)
@@ -761,5 +785,23 @@ mod tests {
             validate_target_env_var("RUSTC_WORKSPACE_WRAPPER"),
             Err(DaemonError::Forbidden(_))
         ));
+    }
+
+    #[test]
+    fn windows_spawn_program_path_strips_short_verbatim_drive_paths() {
+        assert_eq!(
+            windows_spawn_program_path(r"\\?\C:\Program Files\App\tool.exe"),
+            r"C:\Program Files\App\tool.exe"
+        );
+        assert_eq!(
+            windows_spawn_program_path(r"C:\Program Files\App\tool.exe"),
+            r"C:\Program Files\App\tool.exe"
+        );
+        assert_eq!(
+            windows_spawn_program_path(r"\\?\UNC\server\share\tool.exe"),
+            r"\\?\UNC\server\share\tool.exe"
+        );
+        let long_path = format!(r"\\?\C:\{}\tool.exe", "a".repeat(255));
+        assert_eq!(windows_spawn_program_path(&long_path), long_path);
     }
 }
