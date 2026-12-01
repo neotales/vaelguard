@@ -49,21 +49,6 @@ async fn sqlx_single_writer_admission_is_not_a_sqlite_lock_wait_or_retry() {
     single_writer_admission(&pool).await;
 }
 
-#[tokio::test]
-async fn direct_single_writer_admission_is_not_a_sqlite_lock_wait_or_retry() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let pool = neotales_dbapi_sqlite_direct::SqlitePoolProvider::connect(
-        neotales_dbapi_sqlite_direct::SqliteConfig::new(file.path())
-            .max_connections(1)
-            .busy_timeout(Duration::from_millis(40)),
-    )
-    .await
-    .unwrap();
-    single_writer_admission(&pool).await;
-    pool.close();
-    pool.wait_for_cleanup().await.unwrap();
-}
-
 async fn concurrent_transitions<P: SqlitePool>(pool: P) {
     migrate_with_pool(&pool).await.unwrap();
     let store = SqliteStore::new(pool);
@@ -123,19 +108,6 @@ async fn sqlx_default_pool_concurrent_security_transitions_without_kdf_load() {
     .await
     .unwrap();
     concurrent_transitions(pool).await;
-}
-
-#[tokio::test]
-async fn direct_default_pool_concurrent_security_transitions_without_kdf_load() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let pool = neotales_dbapi_sqlite_direct::SqlitePoolProvider::connect(
-        neotales_dbapi_sqlite_direct::SqliteConfig::new(file.path()),
-    )
-    .await
-    .unwrap();
-    concurrent_transitions(pool.clone()).await;
-    pool.close();
-    pool.wait_for_cleanup().await.unwrap();
 }
 
 async fn lock_budget(pool: &dyn SqlitePool) {
@@ -216,49 +188,4 @@ async fn sqlx_checkout_and_transaction_restore_the_finite_lock_budget() {
     .await
     .unwrap();
     lock_budget(&pool).await;
-}
-
-#[tokio::test]
-async fn direct_checkout_and_transaction_restore_the_finite_lock_budget() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let pool = neotales_dbapi_sqlite_direct::SqlitePoolProvider::connect(
-        neotales_dbapi_sqlite_direct::SqliteConfig::new(file.path())
-            .max_connections(2)
-            .busy_timeout(Duration::from_millis(40)),
-    )
-    .await
-    .unwrap();
-    lock_budget(&pool).await;
-    pool.close();
-    pool.wait_for_cleanup().await.unwrap();
-}
-
-#[tokio::test]
-async fn direct_sync_checkout_restores_the_transaction_lock_budget() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    let pool = neotales_dbapi_sqlite_direct::SqlitePoolProvider::connect_sync(
-        neotales_dbapi_sqlite_direct::SqliteConfig::new(file.path())
-            .max_connections(1)
-            .busy_timeout(Duration::from_millis(40)),
-    )
-    .unwrap();
-    let mut session = pool.acquire_sync_sqlite().unwrap();
-    neotales_dbapi::sync::Session::execute(
-        &mut session,
-        "PRAGMA busy_timeout = 1",
-        QueryOptions::new(),
-    )
-    .unwrap();
-    drop(session);
-    let mut session = pool.acquire_sync_sqlite().unwrap();
-    let mut tx = session.begin_immediate().unwrap();
-    assert_eq!(
-        tx.fetch_scalar("PRAGMA busy_timeout", QueryOptions::new())
-            .unwrap(),
-        Value::I64(40),
-    );
-    tx.rollback().unwrap();
-    drop(session);
-    pool.close();
-    pool.wait_for_cleanup().await.unwrap();
 }

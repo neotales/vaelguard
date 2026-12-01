@@ -832,6 +832,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     .expect("put attachment");
 
     // 1. X25519 armored roundtrip.
+    #[allow(deprecated)]
     let x25519_id = age::x25519::Identity::generate();
     let x25519_recip = x25519_id.to_public().to_string();
     let x25519_sec = SecretText::new(x25519_id.to_string().expose_secret());

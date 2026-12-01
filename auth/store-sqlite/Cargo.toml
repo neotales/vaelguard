@@ -43,4 +43,3 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 
 tempfile = "3.24"
 neotales-dbapi-sqlite = "=0.0.0-alpha.0"
-neotales-dbapi-sqlite-direct = "=0.0.0-alpha.0"
