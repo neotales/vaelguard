@@ -18,19 +18,20 @@ use serde_json::{Value as Json, json};
 use tower::ServiceExt;
 use vaelsguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyResponseDto,
-    CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto, CreateVaultRequestDto,
-    DbModeDto, ItemDetailDto, ItemPayloadDto, ItemSummaryDto, ItemVersionMetaDto, KeyFormatDto,
-    KeyPayloadDto, ListAuditResponseDto, ListChangesResponseDto, ListItemVersionsResponseDto,
-    ListItemsResponseDto, ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto,
-    LoginPayloadDto, MeResponseDto, NotePayloadDto, RevealItemResponseDto, SecretFieldDto,
-    SecretPayloadDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto, SystemStatusDto,
-    UpdateItemRequestDto, VaultDto, WireKeyBytes, WireSecretBytes, WireSecretText,
+    CreateGrantRequestDto, CreateSecretLinkRequestDto, CreateSecretRequestDto,
+    CreateVaultRequestDto, DbModeDto, KeyFormatDto, KeyPayloadDto, ListAuditResponseDto,
+    ListChangesResponseDto, ListItemsResponseDto, ListMembersResponseDto, ListRolesResponseDto,
+    ListSecretVersionsResponseDto, ListVaultsResponseDto, LoginPayloadDto, MeResponseDto,
+    NotePayloadDto, RevealSecretResponseDto, SecretDetailDto, SecretFieldDto, SecretPayloadDto,
+    SecretSummaryDto, SecretVersionMetaDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto,
+    SystemStatusDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireKeyBytes,
+    WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
-    CertEncoding, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    ItemLinkKind, ItemMetadataBody, KeyBytes, KeyUsage, KeyVisibility, Payload, PayloadCodec,
-    PrincipalKind, SecretBody, SecretBytes, SecretText, SlotLayer, VaultCapability, VaultItemKind,
-    VaultPath, WrappedDekBody,
+    CertEncoding, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyBytes,
+    KeyUsage, KeyVisibility, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes,
+    SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, VaultCapability, VaultPath,
+    VaultSecretKind, WrappedDekBody,
 };
 use vaelsguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
@@ -660,11 +661,11 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, s_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets", vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "db/primary".to_owned(),
                 folder_id: None,
                 title: Some("Primary DB".to_owned()),
@@ -672,7 +673,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 summary: Some("PG credentials".to_owned()),
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![SecretFieldDto {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"super-secret-pg-pw")),
@@ -690,14 +691,14 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{s_body}");
-    let secret_item: ItemSummaryDto = serde_json::from_str(&s_body).unwrap();
+    let secret_item: SecretSummaryDto = serde_json::from_str(&s_body).unwrap();
 
     // Update secret to v2
     let (st, s_upd) = owner
         .req(
             Method::PUT,
-            &format!("/api/v1/vaults/{}/items/{}", vault.id, secret_item.id),
-            &serde_json::to_string(&UpdateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets/{}", vault.id, secret_item.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
                 expected_row_version: secret_item.row_version,
                 version_id: None,
                 path: "db/primary".to_owned(),
@@ -705,7 +706,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 title: Some("Primary DB v2".to_owned()),
                 tags: vec!["prod".to_owned()],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![SecretFieldDto {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"super-secret-pg-v2")),
@@ -727,25 +728,25 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .req(
             Method::GET,
             &format!(
-                "/api/v1/vaults/{}/items/{}/versions",
+                "/api/v1/vaults/{}/secrets/{}/versions",
                 vault.id, secret_item.id
             ),
             "",
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let versions: ListItemVersionsResponseDto = serde_json::from_str(&ver_body).unwrap();
+    let versions: ListSecretVersionsResponseDto = serde_json::from_str(&ver_body).unwrap();
     assert_eq!(versions.versions.len(), 2);
 
     // Login
     let (st, l_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/logins", vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Login,
+                secret_kind: VaultSecretKind::Login,
                 path: "github/ci".to_owned(),
                 folder_id: None,
                 title: Some("GitHub CI".to_owned()),
@@ -753,7 +754,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Login(LoginPayloadDto {
+                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
                     username: WireSecretText::from_str_slice("ci-bot"),
                     password: WireSecretText::from_str_slice("ghp_secret_pw"),
                     totp: None,
@@ -779,11 +780,11 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, n_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/notes", vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Note,
+                secret_kind: VaultSecretKind::Note,
                 path: "runbooks/failover".to_owned(),
                 folder_id: None,
                 title: Some("Failover".to_owned()),
@@ -791,7 +792,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Note(NotePayloadDto {
+                payload: Some(VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::from_str_slice("Step 1: promote standby."),
                     tags: vec![],
                     custom_fields: vec![],
@@ -815,11 +816,11 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, k_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/keys", vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: "ssh/deploy".to_owned(),
                 folder_id: None,
                 title: Some("Deploy SSH".to_owned()),
@@ -827,7 +828,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Ssh,
                     visibility: KeyVisibility::Private,
                     algorithm: "ssh-ed25519".to_owned(),
@@ -852,18 +853,18 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{k_body}");
-    let key_item: ItemSummaryDto = serde_json::from_str(&k_body).unwrap();
+    let key_item: SecretSummaryDto = serde_json::from_str(&k_body).unwrap();
 
     // Certificate
     let der = build_minimal_x509_der();
     let (st, c_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/certs", vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Certificate,
+                secret_kind: VaultSecretKind::Certificate,
                 path: "tls/api".to_owned(),
                 folder_id: None,
                 title: Some("API Cert".to_owned()),
@@ -871,7 +872,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Certificate(CertificatePayloadDto {
+                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
                     encoding: CertEncoding::Der,
                     leaf: Base64Bytes(der),
                     chain: vec![],
@@ -896,19 +897,19 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{c_body}");
-    let cert_item: ItemSummaryDto = serde_json::from_str(&c_body).unwrap();
+    let cert_item: SecretSummaryDto = serde_json::from_str(&c_body).unwrap();
 
     // Link cert -> key (`cert_key`)
     let (st, link_body) = owner
         .req(
             Method::POST,
             &format!("/api/v1/vaults/{}/links", vault.id),
-            &serde_json::to_string(&CreateItemLinkRequestDto {
-                link_kind: ItemLinkKind::CertKey,
+            &serde_json::to_string(&CreateSecretLinkRequestDto {
+                link_kind: SecretLinkKind::CertKey,
                 source_id: cert_item.id,
-                source_kind: VaultItemKind::Certificate,
+                source_kind: VaultSecretKind::Certificate,
                 target_id: key_item.id,
-                target_kind: VaultItemKind::Key,
+                target_kind: VaultSecretKind::Key,
             })
             .unwrap(),
         )
@@ -930,16 +931,16 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let listed_items: ListItemsResponseDto = serde_json::from_str(&items_list_body).unwrap();
     assert_eq!(listed_items.items.len(), 5);
 
-    // GET item detail has key_meta and links
+    // GET secret detail has key_meta and links
     let (st, detail_body) = owner
         .req(
             Method::GET,
-            &format!("/api/v1/vaults/{}/items/{}", vault.id, key_item.id),
+            &format!("/api/v1/vaults/{}/keys/{}", vault.id, key_item.id),
             "",
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let key_detail: ItemDetailDto = serde_json::from_str(&detail_body).unwrap();
+    let key_detail: SecretDetailDto = serde_json::from_str(&detail_body).unwrap();
     assert!(key_detail.key_meta.is_some());
     assert_eq!(key_detail.links.len(), 1);
 
@@ -948,17 +949,17 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .req(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{}/items/{}/reveal",
+                "/api/v1/vaults/{}/secrets/{}/reveal",
                 vault.id, secret_item.id
             ),
             "",
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{rev_body}");
-    let rev: RevealItemResponseDto = serde_json::from_str(&rev_body).unwrap();
+    let rev: RevealSecretResponseDto = serde_json::from_str(&rev_body).unwrap();
     match rev {
-        RevealItemResponseDto::ServerSealed { payload, .. } => match payload {
-            ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }) => {
+        RevealSecretResponseDto::ServerSealed { payload, .. } => match payload {
+            VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }) => {
                 assert_eq!(fields[0].value.as_secret().expose(), b"super-secret-pg-v2");
             }
             other => panic!("unexpected payload: {other:?}"),
@@ -970,7 +971,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, _) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items/{}/revoke", vault.id, key_item.id),
+            &format!("/api/v1/vaults/{}/keys/{}/revoke", vault.id, key_item.id),
             "",
         )
         .await;
@@ -978,7 +979,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, _) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, key_item.id),
+            &format!("/api/v1/vaults/{}/keys/{}/reveal", vault.id, key_item.id),
             "",
         )
         .await;
@@ -986,7 +987,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, _) = owner
         .req(
             Method::GET,
-            &format!("/api/v1/vaults/{}/items/{}", vault.id, key_item.id),
+            &format!("/api/v1/vaults/{}/keys/{}", vault.id, key_item.id),
             "",
         )
         .await;
@@ -1000,7 +1001,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .req(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{}/items/{}/reveal",
+                "/api/v1/vaults/{}/secrets/{}/reveal",
                 vault.id, secret_item.id
             ),
             "",
@@ -1015,7 +1016,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
             &serde_json::to_string(&CreateGrantRequestDto {
                 scope_kind: GrantScopeKind::Vault,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: member_id,
                 effect: GrantEffect::Allow,
@@ -1030,7 +1031,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .req(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{}/items/{}/reveal",
+                "/api/v1/vaults/{}/secrets/{}/reveal",
                 vault.id, secret_item.id
             ),
             "",
@@ -1046,7 +1047,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
             &serde_json::to_string(&CreateGrantRequestDto {
                 scope_kind: GrantScopeKind::Item,
                 folder_id: None,
-                item_id: Some(secret_item.id),
+                secret_id: Some(secret_item.id),
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: admin2_id,
                 effect: GrantEffect::Deny,
@@ -1063,7 +1064,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .req(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{}/items/{}/reveal",
+                "/api/v1/vaults/{}/secrets/{}/reveal",
                 vault.id, secret_item.id
             ),
             "",
@@ -1208,10 +1209,10 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         SecretBytes::from_slice(b"e2ee-inner-secret"),
     )))
     .unwrap();
-    let inner_aad = ContextAad::item_version(
+    let inner_aad = ContextAad::secret_version(
         e2ee_vault.tenant_id,
         e2ee_vault.id,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         e2ee_item_id,
         e2ee_ver_id,
         1,
@@ -1231,7 +1232,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         inner_pt.expose(),
     )
     .unwrap();
-    let inner_meta_pt = PayloadCodec::encode(&Payload::ItemMetadata(ItemMetadataBody {
+    let inner_meta_pt = PayloadCodec::encode(&Payload::SecretMetadata(SecretMetadataBody {
         path: VaultPath::parse("e2ee/token").unwrap(),
         folder_id: None,
         title: SecretText::new("E2EE Token"),
@@ -1239,11 +1240,11 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         summary: SecretText::new(""),
     }))
     .unwrap();
-    let inner_meta_aad = ContextAad::item_metadata(
+    let inner_meta_aad = ContextAad::secret_metadata(
         e2ee_vault.tenant_id,
         e2ee_vault.id,
         None,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         e2ee_item_id,
         1,
         1,
@@ -1261,11 +1262,11 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let (st, e2ee_item_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", e2ee_vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets", e2ee_vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: Some(e2ee_item_id),
                 version_id: Some(e2ee_ver_id),
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "e2ee/token".to_owned(),
                 folder_id: None,
                 title: None,
@@ -1291,15 +1292,15 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         .req(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{}/items/{}/reveal",
+                "/api/v1/vaults/{}/secrets/{}/reveal",
                 e2ee_vault.id, e2ee_item_id
             ),
             "",
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{e2ee_rev_body}");
-    let e2ee_rev: RevealItemResponseDto = serde_json::from_str(&e2ee_rev_body).unwrap();
-    let RevealItemResponseDto::ClientE2eeDouble {
+    let e2ee_rev: RevealSecretResponseDto = serde_json::from_str(&e2ee_rev_body).unwrap();
+    let RevealSecretResponseDto::ClientE2eeDouble {
         inner_ciphertext, ..
     } = e2ee_rev
     else {
@@ -1314,7 +1315,8 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     )
     .unwrap();
     let Payload::Secret(SecretBody::Opaque(s)) =
-        PayloadCodec::decode_for_item_kind(opened_inner.expose(), VaultItemKind::Secret).unwrap()
+        PayloadCodec::decode_for_secret_kind(opened_inner.expose(), VaultSecretKind::Secret)
+            .unwrap()
     else {
         panic!("expected opaque secret");
     };
@@ -1420,11 +1422,11 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
     let (st, item_body) = wildcard_client
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets", vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "db/pass".to_owned(),
                 folder_id: None,
                 title: Some("DB Pass".to_owned()),
@@ -1432,7 +1434,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t")),
                 })),
                 inner_ciphertext: None,
@@ -1447,7 +1449,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{item_body}");
-    let item: ItemSummaryDto = serde_json::from_str(&item_body).unwrap();
+    let item: SecretSummaryDto = serde_json::from_str(&item_body).unwrap();
 
     // 3. Read-only API key succeeds on GET reads and gets 403 on write/reveal/admin/seal/api-keys/audit
     let (st, read_key_body) = wildcard_client
@@ -1478,7 +1480,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
         (Method::POST, "/api/v1/vaults".to_owned(), "{}".to_owned()),
         (
             Method::POST,
-            format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
+            format!("/api/v1/vaults/{}/secrets/{}/reveal", vault.id, item.id),
             String::new(),
         ),
         (
@@ -1517,8 +1519,8 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
     let (st, _) = write_client
         .req(
             Method::PUT,
-            &format!("/api/v1/vaults/{}/items/{}", vault.id, item.id),
-            &serde_json::to_string(&UpdateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets/{}", vault.id, item.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
                 expected_row_version: 1,
                 version_id: None,
                 path: "db/pass".to_owned(),
@@ -1526,7 +1528,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
                 title: Some("DB Pass Updated".to_owned()),
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
                 })),
                 inner_ciphertext: None,
@@ -1544,7 +1546,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
     let (st, _) = write_client
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
+            &format!("/api/v1/vaults/{}/secrets/{}/reveal", vault.id, item.id),
             "",
         )
         .await;
@@ -1553,7 +1555,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
         .req(
             Method::DELETE,
             &format!(
-                "/api/v1/vaults/{}/items/{}?expected_row_version=2",
+                "/api/v1/vaults/{}/secrets/{}?expected_row_version=2",
                 vault.id, item.id
             ),
             "",
@@ -1577,7 +1579,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
     let (st, _) = reveal_client
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, item.id),
+            &format!("/api/v1/vaults/{}/secrets/{}/reveal", vault.id, item.id),
             "",
         )
         .await;
@@ -1833,10 +1835,10 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     assert_eq!(st, StatusCode::CREATED);
     let f2: vaelsguard_core::api::FolderDto = serde_json::from_str(&f2_body).unwrap();
 
-    let make_item = |path: &str, folder_id: Id| CreateItemRequestDto {
+    let make_item = |path: &str, folder_id: Id| CreateSecretRequestDto {
         id: None,
         version_id: None,
-        item_kind: VaultItemKind::Secret,
+        secret_kind: VaultSecretKind::Secret,
         path: path.to_owned(),
         folder_id: Some(folder_id),
         title: Some(path.to_owned()),
@@ -1844,7 +1846,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         summary: None,
         disabled: false,
         expires_at: None,
-        payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+        payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
             value: WireSecretBytes::new(SecretBytes::from_slice(b"val")),
         })),
         inner_ciphertext: None,
@@ -1858,33 +1860,33 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     let (st, i1_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
+            &format!("/api/v1/vaults/{}/secrets", vault.id),
             &serde_json::to_string(&make_item("vis/a", f1.id)).unwrap(),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
-    let i1: ItemSummaryDto = serde_json::from_str(&i1_body).unwrap();
+    let i1: SecretSummaryDto = serde_json::from_str(&i1_body).unwrap();
 
     let (st, i2_body) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items", vault.id),
+            &format!("/api/v1/vaults/{}/secrets", vault.id),
             &serde_json::to_string(&make_item("hid/b", f2.id)).unwrap(),
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
-    let i2: ItemSummaryDto = serde_json::from_str(&i2_body).unwrap();
+    let i2: SecretSummaryDto = serde_json::from_str(&i2_body).unwrap();
 
     let (st, _) = owner
         .req(
             Method::POST,
             &format!("/api/v1/vaults/{}/links", vault.id),
-            &serde_json::to_string(&CreateItemLinkRequestDto {
-                link_kind: ItemLinkKind::RotatesWith,
+            &serde_json::to_string(&CreateSecretLinkRequestDto {
+                link_kind: SecretLinkKind::RotatesWith,
                 source_id: i1.id,
-                source_kind: VaultItemKind::Secret,
+                source_kind: VaultSecretKind::Secret,
                 target_id: i2.id,
-                target_kind: VaultItemKind::Secret,
+                target_kind: VaultSecretKind::Secret,
             })
             .unwrap(),
         )
@@ -1902,7 +1904,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 principal_id: member2_id,
                 scope_kind: GrantScopeKind::Vault,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 effect: GrantEffect::Allow,
                 permissions: vec![VaultCapability::ReadMeta, VaultCapability::Write],
                 expires_at: None,
@@ -1920,7 +1922,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 principal_id: member2_id,
                 scope_kind: GrantScopeKind::Folder,
                 folder_id: Some(f2.id),
-                item_id: None,
+                secret_id: None,
                 effect: GrantEffect::Deny,
                 permissions: vec![VaultCapability::ReadMeta],
                 expires_at: None,
@@ -1976,7 +1978,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 principal_id: member2_id,
                 scope_kind: GrantScopeKind::Item,
                 folder_id: None,
-                item_id: Some(i2.id),
+                secret_id: Some(i2.id),
                 effect: GrantEffect::Deny,
                 permissions: vec![VaultCapability::Write],
                 expires_at: None,
@@ -1989,12 +1991,12 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         .req(
             Method::POST,
             &format!("/api/v1/vaults/{}/links", vault.id),
-            &serde_json::to_string(&CreateItemLinkRequestDto {
-                link_kind: ItemLinkKind::RotatesWith,
+            &serde_json::to_string(&CreateSecretLinkRequestDto {
+                link_kind: SecretLinkKind::RotatesWith,
                 source_id: i1.id,
-                source_kind: VaultItemKind::Secret,
+                source_kind: VaultSecretKind::Secret,
                 target_id: i2.id,
-                target_kind: VaultItemKind::Secret,
+                target_kind: VaultSecretKind::Secret,
             })
             .unwrap(),
         )
@@ -2022,7 +2024,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 principal_id: member2_id,
                 scope_kind: GrantScopeKind::Vault,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 effect: GrantEffect::Deny,
                 permissions: vec![VaultCapability::Write],
                 expires_at: None,
@@ -2041,7 +2043,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 principal_id: member2_id,
                 scope_kind: GrantScopeKind::Folder,
                 folder_id: Some(f1.id),
-                item_id: None,
+                secret_id: None,
                 effect: GrantEffect::Allow,
                 permissions: vec![VaultCapability::Write],
                 expires_at: None,
@@ -2053,8 +2055,8 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     let (st, _) = member2
         .req(
             Method::PUT,
-            &format!("/api/v1/vaults/{}/items/{}", vault.id, i1.id),
-            &serde_json::to_string(&UpdateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets/{}", vault.id, i1.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
                 expected_row_version: 1,
                 version_id: None,
                 path: "vis/a".to_owned(),
@@ -2062,7 +2064,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 title: None,
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
                 })),
                 inner_ciphertext: None,
@@ -2088,7 +2090,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 principal_id: admin2_id,
                 scope_kind: GrantScopeKind::Vault,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 effect: GrantEffect::Deny,
                 permissions: vec![VaultCapability::ReadSecret],
                 expires_at: None,
@@ -2111,8 +2113,8 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     let (st, _) = owner
         .req(
             Method::PUT,
-            &format!("/api/v1/vaults/{}/items/{}", vault.id, i1.id),
-            &serde_json::to_string(&UpdateItemRequestDto {
+            &format!("/api/v1/vaults/{}/secrets/{}", vault.id, i1.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
                 expected_row_version: u64::MAX,
                 version_id: None,
                 path: "vis/a".to_owned(),
@@ -2120,7 +2122,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 title: Some("Overflow".to_owned()),
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
                 })),
                 inner_ciphertext: None,
@@ -2136,12 +2138,12 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // 5. DELETE with ?expected_row_version and If-Match, and reveal on soft-deleted item -> 404
+    // 5. DELETE with ?expected_row_version and If-Match, and reveal on soft-deleted secret -> 404
     let (st, _) = owner
         .req(
             Method::DELETE,
             &format!(
-                "/api/v1/vaults/{}/items/{}?expected_row_version=1",
+                "/api/v1/vaults/{}/secrets/{}?expected_row_version=1",
                 vault.id, i1.id
             ),
             "",
@@ -2151,7 +2153,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     let (st, _) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{}/items/{}/reveal", vault.id, i1.id),
+            &format!("/api/v1/vaults/{}/secrets/{}/reveal", vault.id, i1.id),
             "",
         )
         .await;
@@ -2241,11 +2243,11 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
     let (st, pt_err) = owner
         .req(
             Method::POST,
-            &format!("/api/v1/vaults/{e2ee_vault_id}/items"),
-            &serde_json::to_string(&CreateItemRequestDto {
+            &format!("/api/v1/vaults/{e2ee_vault_id}/secrets"),
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "e2ee/pt".to_owned(),
                 folder_id: None,
                 title: None,
@@ -2373,13 +2375,13 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
     assert_eq!(st, StatusCode::CREATED, "{v_body}");
     let vault: VaultDto = serde_json::from_str(&v_body).unwrap();
 
-    // POST /secrets with omitted item_kind works and forces Secret; mismatched item_kind fails 400.
+    // POST /secrets with omitted secret_kind works and forces Secret; mismatched secret_kind fails 400.
     let (st, bad_kind) = owner
         .req(
             Method::POST,
             "/api/v1/vaults/app-prod/secrets",
             &json!({
-                "item_kind": "key",
+                "secret_kind": "key",
                 "path": "wrong-kind",
                 "payload": { "kind": "secret", "mode": "opaque", "value": B64.encode(b"x") }
             })
@@ -2405,8 +2407,8 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{sec_body}");
-    let secret_v1: ItemSummaryDto = serde_json::from_str(&sec_body).unwrap();
-    assert_eq!(secret_v1.item_kind, VaultItemKind::Secret);
+    let secret_v1: SecretSummaryDto = serde_json::from_str(&sec_body).unwrap();
+    assert_eq!(secret_v1.secret_kind, VaultSecretKind::Secret);
 
     // Also create a nested-path secret to verify percent-encoded `%2F` segment resolution.
     let (st, nested_body) = owner
@@ -2433,10 +2435,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{nested_rev_body}");
-    let nested_rev: RevealItemResponseDto = serde_json::from_str(&nested_rev_body).unwrap();
+    let nested_rev: RevealSecretResponseDto = serde_json::from_str(&nested_rev_body).unwrap();
     match nested_rev {
-        RevealItemResponseDto::ServerSealed {
-            payload: ItemPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
+        RevealSecretResponseDto::ServerSealed {
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
             ..
         } => assert_eq!(value.as_secret().expose(), b"nested-pg-secret"),
         other => panic!("unexpected reveal: {other:?}"),
@@ -2447,7 +2449,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(
             Method::PUT,
             "/api/v1/vaults/app-prod/secrets/db-postgres",
-            &serde_json::to_string(&UpdateItemRequestDto {
+            &serde_json::to_string(&UpdateSecretRequestDto {
                 expected_row_version: secret_v1.row_version,
                 version_id: None,
                 path: "db-postgres".to_owned(),
@@ -2455,7 +2457,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                 title: Some("Postgres v2".to_owned()),
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![SecretFieldDto {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"v2-pg-pass")),
@@ -2473,10 +2475,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{upd_body}");
-    let secret_v2: ItemSummaryDto = serde_json::from_str(&upd_body).unwrap();
+    let secret_v2: SecretSummaryDto = serde_json::from_str(&upd_body).unwrap();
     assert_eq!(secret_v2.current_version_num, 2);
 
-    // GET by slug+name AND by vault_id+item_id
+    // GET by slug+name AND by vault_id+secret_id
     let (st, detail_slug) = owner
         .req(
             Method::GET,
@@ -2485,8 +2487,8 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{detail_slug}");
-    let d1: ItemDetailDto = serde_json::from_str(&detail_slug).unwrap();
-    assert_eq!(d1.item.id, secret_v1.id);
+    let d1: SecretDetailDto = serde_json::from_str(&detail_slug).unwrap();
+    assert_eq!(d1.secret.id, secret_v1.id);
 
     let (st, detail_id) = owner
         .req(
@@ -2496,8 +2498,8 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{detail_id}");
-    let d2: ItemDetailDto = serde_json::from_str(&detail_id).unwrap();
-    assert_eq!(d2.item.id, secret_v1.id);
+    let d2: SecretDetailDto = serde_json::from_str(&detail_id).unwrap();
+    assert_eq!(d2.secret.id, secret_v1.id);
 
     // GET .../versions + GET .../{version} (`1`, `latest`, version_id UUID) + invalid_version 400
     let (st, vers_body) = owner
@@ -2508,7 +2510,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{vers_body}");
-    let vers: ListItemVersionsResponseDto = serde_json::from_str(&vers_body).unwrap();
+    let vers: ListSecretVersionsResponseDto = serde_json::from_str(&vers_body).unwrap();
     assert_eq!(vers.versions.len(), 2);
     let v1_meta_expected = vers.versions.iter().find(|v| v.version_num == 1).unwrap();
 
@@ -2520,7 +2522,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{ver1_body}");
-    let ver1: ItemVersionMetaDto = serde_json::from_str(&ver1_body).unwrap();
+    let ver1: SecretVersionMetaDto = serde_json::from_str(&ver1_body).unwrap();
     assert_eq!(ver1.id, v1_meta_expected.id);
     assert_eq!(ver1.version_num, 1);
 
@@ -2535,7 +2537,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{ver_latest_body}");
-    let ver_latest: ItemVersionMetaDto = serde_json::from_str(&ver_latest_body).unwrap();
+    let ver_latest: SecretVersionMetaDto = serde_json::from_str(&ver_latest_body).unwrap();
     assert_eq!(ver_latest.version_num, 2);
 
     let (st, ver_uuid_body) = owner
@@ -2549,7 +2551,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{ver_uuid_body}");
-    let ver_uuid: ItemVersionMetaDto = serde_json::from_str(&ver_uuid_body).unwrap();
+    let ver_uuid: SecretVersionMetaDto = serde_json::from_str(&ver_uuid_body).unwrap();
     assert_eq!(ver_uuid.version_num, 1);
 
     for bad_ver in ["0", "01", "not-a-version"] {
@@ -2564,7 +2566,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         assert!(err_body.contains("invalid_version"), "{err_body}");
     }
 
-    // POST .../{version}/reveal by slug+name (`2`, `1`, version_id UUID) AND by vault_id+item_id
+    // POST .../{version}/reveal by slug+name (`2`, `1`, version_id UUID) AND by vault_id+secret_id
     let (st, rev2_body) = owner
         .req(
             Method::POST,
@@ -2573,10 +2575,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{rev2_body}");
-    match serde_json::from_str::<RevealItemResponseDto>(&rev2_body).unwrap() {
-        RevealItemResponseDto::ServerSealed {
+    match serde_json::from_str::<RevealSecretResponseDto>(&rev2_body).unwrap() {
+        RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
             ..
         } => {
             assert_eq!(version_num, 2);
@@ -2596,10 +2598,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{rev1_id_body}");
-    match serde_json::from_str::<RevealItemResponseDto>(&rev1_id_body).unwrap() {
-        RevealItemResponseDto::ServerSealed {
+    match serde_json::from_str::<RevealSecretResponseDto>(&rev1_id_body).unwrap() {
+        RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
             ..
         } => {
             assert_eq!(version_num, 1);
@@ -2614,10 +2616,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(
             Method::POST,
             "/api/v1/vaults/app-prod/certs",
-            &serde_json::to_string(&CreateItemRequestDto {
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Certificate,
+                secret_kind: VaultSecretKind::Certificate,
                 path: "tls-api".to_owned(),
                 folder_id: None,
                 title: Some("API Cert".to_owned()),
@@ -2625,7 +2627,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Certificate(CertificatePayloadDto {
+                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
                     encoding: CertEncoding::Der,
                     leaf: Base64Bytes(cert_der),
                     chain: vec![],
@@ -2660,7 +2662,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{cert_detail_body}");
-        let cert_detail: ItemDetailDto = serde_json::from_str(&cert_detail_body).unwrap();
+        let cert_detail: SecretDetailDto = serde_json::from_str(&cert_detail_body).unwrap();
         let cm = cert_detail.cert_meta.expect("cert_meta");
         assert_eq!(cm.encoding, CertEncoding::Der);
         assert_eq!(cm.fingerprint, "a".repeat(64));
@@ -2677,10 +2679,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(
             Method::POST,
             "/api/v1/vaults/app-prod/keys",
-            &serde_json::to_string(&CreateItemRequestDto {
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: "deploy-ssh".to_owned(),
                 folder_id: None,
                 title: Some("Deploy SSH".to_owned()),
@@ -2688,7 +2690,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Ssh,
                     visibility: KeyVisibility::Private,
                     algorithm: "ssh-ed25519".to_owned(),
@@ -2713,7 +2715,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "{key_created}");
-    let key_summary: ItemSummaryDto = serde_json::from_str(&key_created).unwrap();
+    let key_summary: SecretSummaryDto = serde_json::from_str(&key_created).unwrap();
 
     // Kind-mismatch: GET /vaults/{slug}/secrets/{key_id} -> 404!
     let (st, _) = owner
@@ -2737,7 +2739,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(Method::GET, "/api/v1/vaults/app-prod/keys/deploy-ssh", "")
         .await;
     assert_eq!(st, StatusCode::OK, "{key_detail_body}");
-    let key_detail: ItemDetailDto = serde_json::from_str(&key_detail_body).unwrap();
+    let key_detail: SecretDetailDto = serde_json::from_str(&key_detail_body).unwrap();
     assert!(key_detail.key_meta.is_some());
 
     // Create Login via /logins and Note via /notes.
@@ -2745,10 +2747,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(
             Method::POST,
             "/api/v1/vaults/app-prod/logins",
-            &serde_json::to_string(&CreateItemRequestDto {
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Login,
+                secret_kind: VaultSecretKind::Login,
                 path: "github-ci".to_owned(),
                 folder_id: None,
                 title: Some("GitHub CI".to_owned()),
@@ -2756,7 +2758,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Login(LoginPayloadDto {
+                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
                     username: WireSecretText::from_str_slice("ci-bot"),
                     password: WireSecretText::new(SecretText::new("ci-pass")),
                     totp: None,
@@ -2786,10 +2788,10 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(
             Method::POST,
             "/api/v1/vaults/app-prod/notes",
-            &serde_json::to_string(&CreateItemRequestDto {
+            &serde_json::to_string(&CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Note,
+                secret_kind: VaultSecretKind::Note,
                 path: "runbook".to_owned(),
                 folder_id: None,
                 title: Some("Runbook".to_owned()),
@@ -2797,7 +2799,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Note(NotePayloadDto {
+                payload: Some(VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::new(SecretText::new("Rotate keys quarterly.")),
                     tags: vec![],
                     custom_fields: vec![],
@@ -2830,7 +2832,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         secrets_list
             .items
             .iter()
-            .all(|i| i.item_kind == VaultItemKind::Secret)
+            .all(|i| i.secret_kind == VaultSecretKind::Secret)
     );
 
     // Revoke key via /keys/{name}/revoke -> subsequent reveal returns 410 Gone.
@@ -2860,7 +2862,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
             &serde_json::to_string(&CreateGrantRequestDto {
                 scope_kind: GrantScopeKind::Vault,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: reader_id,
                 effect: GrantEffect::Allow,
@@ -2880,7 +2882,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
             &serde_json::to_string(&CreateGrantRequestDto {
                 scope_kind: GrantScopeKind::Item,
                 folder_id: None,
-                item_id: Some(secret_v1.id),
+                secret_id: Some(secret_v1.id),
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: reader_id,
                 effect: GrantEffect::Deny,
@@ -2925,7 +2927,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
             &serde_json::to_string(&CreateGrantRequestDto {
                 scope_kind: GrantScopeKind::Item,
                 folder_id: None,
-                item_id: Some(secret_v1.id),
+                secret_id: Some(secret_v1.id),
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: reader_id,
                 effect: GrantEffect::Deny,
@@ -3017,4 +3019,24 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         )
         .await;
     assert_eq!(st, StatusCode::OK);
+
+    // Removed legacy `/items` write & single-secret routes must be rejected (`405` / `404`),
+    // while `GET /items` remains active as the generic cross-kind list endpoint.
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/items", vault.id),
+            "{}",
+        )
+        .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+    let legacy_item_url = format!("/api/v1/vaults/{}/items/{}", vault.id, secret_v1.id);
+    for method in [Method::GET, Method::PUT, Method::DELETE] {
+        let (st, _) = owner.req(method, &legacy_item_url, "").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+    let (st, _) = owner
+        .req(Method::POST, &format!("{legacy_item_url}/reveal"), "")
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }

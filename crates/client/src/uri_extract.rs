@@ -1,19 +1,19 @@
-//! Shared `vg://<slug>/<kind>/<path>[#<field>]` field extraction from [`ItemPayloadDto`] and [`Payload`].
+//! Shared `vg://<slug>/<kind>/<path>[#<field>]` field extraction from [`VaultPayloadDto`] and [`Payload`].
 
-use vaelsguard_core::api::{ItemPayloadDto, KeyFormatDto, SecretPayloadDto, SshPrivateKeyDto};
+use vaelsguard_core::api::{KeyFormatDto, SecretPayloadDto, SshPrivateKeyDto, VaultPayloadDto};
 use vaelsguard_core::{
     KeyBodyFormat, KeyVisibility, Payload, SecretBody, SecretBytes, SshPrivateKey,
 };
 
 use crate::error::ClientError;
 
-/// Extract the requested field (or default secret value) from a revealed [`ItemPayloadDto`].
+/// Extract the requested field (or default secret value) from a revealed [`VaultPayloadDto`].
 pub(crate) fn extract_vg_field(
-    payload: ItemPayloadDto,
+    payload: VaultPayloadDto,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {
     match payload {
-        ItemPayloadDto::Secret(secret) => match secret {
+        VaultPayloadDto::Secret(secret) => match secret {
             SecretPayloadDto::Opaque { value } => {
                 if field.is_some() {
                     return Err(ClientError::InvalidInput(
@@ -38,7 +38,7 @@ pub(crate) fn extract_vg_field(
                     .ok_or(ClientError::NotFound)
             }
         },
-        ItemPayloadDto::Login(login) => match field {
+        VaultPayloadDto::Login(login) => match field {
             None | Some("password") => Ok(SecretBytes::from_slice(
                 login.password.as_secret().as_bytes(),
             )),
@@ -57,7 +57,7 @@ pub(crate) fn extract_vg_field(
                 .map(|c| c.value.into_inner())
                 .ok_or(ClientError::NotFound),
         },
-        ItemPayloadDto::Note(note) => match field {
+        VaultPayloadDto::Note(note) => match field {
             None | Some("body") => Ok(SecretBytes::from_slice(note.body.as_secret().as_bytes())),
             Some(other) => note
                 .custom_fields
@@ -66,7 +66,7 @@ pub(crate) fn extract_vg_field(
                 .map(|c| c.value.into_inner())
                 .ok_or(ClientError::NotFound),
         },
-        ItemPayloadDto::Certificate(cert) => {
+        VaultPayloadDto::Certificate(cert) => {
             if field.is_some() {
                 return Err(ClientError::InvalidInput(
                     "certificate URI must not specify #field",
@@ -74,7 +74,7 @@ pub(crate) fn extract_vg_field(
             }
             Ok(SecretBytes::from_slice(&cert.leaf.0))
         }
-        ItemPayloadDto::Key(key) => extract_vg_key_dto_field(key, field),
+        VaultPayloadDto::Key(key) => extract_vg_key_dto_field(key, field),
     }
 }
 

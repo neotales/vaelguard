@@ -4,12 +4,12 @@ pub mod archive_merge;
 pub mod context;
 pub mod daemon_cmd;
 pub mod entries;
-pub mod items;
 pub mod local;
 pub mod rich;
 pub mod server;
 pub mod shell_cmd;
 pub mod sync_run;
+pub mod typed_secrets;
 pub mod vault;
 
 use std::collections::HashMap;
@@ -28,8 +28,8 @@ use vaelsguard_client::{
     default_config_path, default_vgdb_path, load_config, read_vgdb1_header_unverified,
     sniff_container_format,
 };
-use vaelsguard_core::api::{FolderDto, ItemDetailDto, VaultDto};
-use vaelsguard_core::{Id, SecretText, Vault, VaultItemKind, VaultPath, VaultStore as _};
+use vaelsguard_core::api::{FolderDto, SecretDetailDto, VaultDto};
+use vaelsguard_core::{Id, SecretText, Vault, VaultPath, VaultSecretKind, VaultStore as _};
 use vaelsguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
 
 use crate::factors::{
@@ -504,50 +504,50 @@ pub async fn resolve_remote_vault(
     }
 }
 
-/// Resolve a local item of `kind` by UUID or path.
-pub async fn resolve_local_item(
+/// Resolve a local secret of `kind` by UUID or path.
+pub async fn resolve_local_secret(
     local: &LocalVaultClient,
     vault_id: Id,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     name_or_id: &str,
-) -> Result<ItemDetailDto, CliError> {
+) -> Result<SecretDetailDto, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
-        let detail = local.get_item(vault_id, id).await?;
-        if detail.item.item_kind != kind {
+        let detail = local.get_secret(vault_id, id).await?;
+        if detail.secret.secret_kind != kind {
             return Err(CliError::Client(ClientError::NotFound));
         }
         return Ok(detail);
     }
     let path = VaultPath::parse(name_or_id)?;
-    let item = local
+    let secret = local
         .store()
-        .get_item_by_path(local.tenant_id(), vault_id, kind, &path)
+        .get_secret_by_path(local.tenant_id(), vault_id, kind, &path)
         .await?;
-    Ok(local.get_item(vault_id, item.id).await?)
+    Ok(local.get_secret(vault_id, secret.id).await?)
 }
 
-/// Resolve a local item across any kind (or constrained to `kind_opt`) by UUID or path.
-pub async fn resolve_any_local_item(
+/// Resolve a local secret across any kind (or constrained to `kind_opt`) by UUID or path.
+pub async fn resolve_any_local_secret(
     local: &LocalVaultClient,
     vault_id: Id,
     name_or_id: &str,
-    kind_opt: Option<VaultItemKind>,
-) -> Result<ItemDetailDto, CliError> {
-    resolve_any_local_item_with_deleted(local, vault_id, name_or_id, kind_opt, false).await
+    kind_opt: Option<VaultSecretKind>,
+) -> Result<SecretDetailDto, CliError> {
+    resolve_any_local_secret_with_deleted(local, vault_id, name_or_id, kind_opt, false).await
 }
 
-/// Resolve a local item (optionally including trashed items) by UUID or path.
-pub async fn resolve_any_local_item_with_deleted(
+/// Resolve a local secret (optionally including trashed entries) by UUID or path.
+pub async fn resolve_any_local_secret_with_deleted(
     local: &LocalVaultClient,
     vault_id: Id,
     name_or_id: &str,
-    kind_opt: Option<VaultItemKind>,
+    kind_opt: Option<VaultSecretKind>,
     include_deleted: bool,
-) -> Result<ItemDetailDto, CliError> {
+) -> Result<SecretDetailDto, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
-        let detail = local.get_item(vault_id, id).await?;
+        let detail = local.get_secret(vault_id, id).await?;
         if let Some(k) = kind_opt
-            && detail.item.item_kind != k
+            && detail.secret.secret_kind != k
         {
             return Err(CliError::Client(ClientError::NotFound));
         }
@@ -556,62 +556,62 @@ pub async fn resolve_any_local_item_with_deleted(
     if let Some(k) = kind_opt
         && !include_deleted
     {
-        return resolve_local_item(local, vault_id, k, name_or_id).await;
+        return resolve_local_secret(local, vault_id, k, name_or_id).await;
     }
     let parsed = VaultPath::parse(name_or_id)?;
-    let items = local
-        .list_items(vault_id, kind_opt, include_deleted, None)
+    let secrets = local
+        .list_secrets(vault_id, kind_opt, include_deleted, None)
         .await?;
-    let matches: Vec<_> = items
+    let matches: Vec<_> = secrets
         .into_iter()
         .filter(|i| i.path == parsed.as_str())
         .collect();
     match matches.len() {
         0 => Err(CliError::Client(ClientError::NotFound)),
-        1 => Ok(local.get_item(vault_id, matches[0].id).await?),
+        1 => Ok(local.get_secret(vault_id, matches[0].id).await?),
         _ => Err(CliError::InvalidArgs(format!(
-            "multiple entry kinds share path '{}'; pass --kind or item UUID",
+            "multiple entry kinds share path '{}'; pass --kind or secret UUID",
             parsed.as_str()
         ))),
     }
 }
 
-/// Resolve an item through a running daemon (`ListItems` + `GetItem`).
-pub async fn resolve_any_daemon_item(
+/// Resolve a secret through a running daemon (`ListSecrets` + `GetSecret`).
+pub async fn resolve_any_daemon_secret(
     client: &mut DaemonClient,
     db_path: &Path,
     vault_slug: &str,
     name_or_id: &str,
-    kind_opt: Option<VaultItemKind>,
-) -> Result<ItemDetailDto, CliError> {
-    resolve_any_daemon_item_with_deleted(client, db_path, vault_slug, name_or_id, kind_opt, false)
+    kind_opt: Option<VaultSecretKind>,
+) -> Result<SecretDetailDto, CliError> {
+    resolve_any_daemon_secret_with_deleted(client, db_path, vault_slug, name_or_id, kind_opt, false)
         .await
 }
 
-/// Resolve an item through a running daemon (optionally including trashed items).
-pub async fn resolve_any_daemon_item_with_deleted(
+/// Resolve a secret through a running daemon (optionally including trashed entries).
+pub async fn resolve_any_daemon_secret_with_deleted(
     client: &mut DaemonClient,
     db_path: &Path,
     vault_slug: &str,
     name_or_id: &str,
-    kind_opt: Option<VaultItemKind>,
+    kind_opt: Option<VaultSecretKind>,
     include_deleted: bool,
-) -> Result<ItemDetailDto, CliError> {
+) -> Result<SecretDetailDto, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
-        let DaemonResponse::ItemDetail(detail) = client
-            .request(&DaemonRequest::GetItem {
+        let DaemonResponse::SecretDetail(detail) = client
+            .request(&DaemonRequest::GetSecret {
                 db_path: db_path.to_path_buf(),
                 vault_slug: vault_slug.to_owned(),
-                item_id: id,
+                secret_id: id,
             })
             .await?
         else {
             return Err(CliError::Io(
-                "unexpected daemon GetItem response".to_owned(),
+                "unexpected daemon GetSecret response".to_owned(),
             ));
         };
         if let Some(k) = kind_opt
-            && detail.item.item_kind != k
+            && detail.secret.secret_kind != k
         {
             return Err(CliError::Client(ClientError::NotFound));
         }
@@ -619,8 +619,8 @@ pub async fn resolve_any_daemon_item_with_deleted(
     }
 
     let parsed = VaultPath::parse(name_or_id)?;
-    let DaemonResponse::Items(items) = client
-        .request(&DaemonRequest::ListItems {
+    let DaemonResponse::SecretsList(secrets) = client
+        .request(&DaemonRequest::ListSecrets {
             db_path: db_path.to_path_buf(),
             vault_slug: vault_slug.to_owned(),
             kind: kind_opt,
@@ -630,33 +630,33 @@ pub async fn resolve_any_daemon_item_with_deleted(
         .await?
     else {
         return Err(CliError::Io(
-            "unexpected daemon ListItems response".to_owned(),
+            "unexpected daemon ListSecrets response".to_owned(),
         ));
     };
-    let matches: Vec<_> = items
+    let matches: Vec<_> = secrets
         .into_iter()
         .filter(|i| i.path == parsed.as_str())
         .collect();
-    let item_id = match matches.len() {
+    let secret_id = match matches.len() {
         0 => return Err(CliError::Client(ClientError::NotFound)),
         1 => matches[0].id,
         _ => {
             return Err(CliError::InvalidArgs(format!(
-                "multiple entry kinds share path '{}'; pass --kind or item UUID",
+                "multiple entry kinds share path '{}'; pass --kind or secret UUID",
                 parsed.as_str()
             )));
         }
     };
-    let DaemonResponse::ItemDetail(detail) = client
-        .request(&DaemonRequest::GetItem {
+    let DaemonResponse::SecretDetail(detail) = client
+        .request(&DaemonRequest::GetSecret {
             db_path: db_path.to_path_buf(),
             vault_slug: vault_slug.to_owned(),
-            item_id,
+            secret_id,
         })
         .await?
     else {
         return Err(CliError::Io(
-            "unexpected daemon GetItem response".to_owned(),
+            "unexpected daemon GetSecret response".to_owned(),
         ));
     };
     Ok(detail)
@@ -718,17 +718,17 @@ pub async fn resolve_local_group(
     }
 }
 
-/// Parse an item kind string (`secret`, `login`, `key`, `cert`, `note`, `passkey`).
-pub fn parse_item_kind(raw: &str) -> Result<VaultItemKind, CliError> {
+/// Parse a secret kind string (`secret`, `login`, `key`, `cert`, `note`, `passkey`).
+pub fn parse_secret_kind(raw: &str) -> Result<VaultSecretKind, CliError> {
     match raw.to_ascii_lowercase().as_str() {
-        "secret" | "secrets" => Ok(VaultItemKind::Secret),
-        "login" | "logins" => Ok(VaultItemKind::Login),
-        "key" | "keys" => Ok(VaultItemKind::Key),
-        "cert" | "certs" | "certificate" | "certificates" => Ok(VaultItemKind::Certificate),
-        "note" | "notes" => Ok(VaultItemKind::Note),
-        "passkey" | "passkeys" | "pk" => Ok(VaultItemKind::Passkey),
+        "secret" | "secrets" => Ok(VaultSecretKind::Secret),
+        "login" | "logins" => Ok(VaultSecretKind::Login),
+        "key" | "keys" => Ok(VaultSecretKind::Key),
+        "cert" | "certs" | "certificate" | "certificates" => Ok(VaultSecretKind::Certificate),
+        "note" | "notes" => Ok(VaultSecretKind::Note),
+        "passkey" | "passkeys" | "pk" => Ok(VaultSecretKind::Passkey),
         _ => Err(CliError::InvalidArgs(format!(
-            "invalid item kind '{raw}'; expected secret, login, key, cert, note, or passkey"
+            "invalid secret kind '{raw}'; expected secret, login, key, cert, note, or passkey"
         ))),
     }
 }
@@ -878,12 +878,12 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("api-key", sub)) => server::handle_api_key(matches, sub, json).await,
         Some(("role", sub)) => server::handle_role(matches, sub, json).await,
         Some(("vault", sub)) => vault::handle(matches, sub, json).await,
-        Some(("secret", sub)) => items::handle_secret(matches, sub, json).await,
-        Some(("cert", sub)) => items::handle_cert(matches, sub, json).await,
-        Some(("key", sub)) => items::handle_key(matches, sub, json).await,
-        Some(("login", sub)) => items::handle_login(matches, sub, json).await,
-        Some(("note", sub)) => items::handle_note(matches, sub, json).await,
-        Some(("resolve", sub)) => items::handle_resolve(matches, sub, json).await,
+        Some(("secret", sub)) => typed_secrets::handle_secret(matches, sub, json).await,
+        Some(("cert", sub)) => typed_secrets::handle_cert(matches, sub, json).await,
+        Some(("key", sub)) => typed_secrets::handle_key(matches, sub, json).await,
+        Some(("login", sub)) => typed_secrets::handle_login(matches, sub, json).await,
+        Some(("note", sub)) => typed_secrets::handle_note(matches, sub, json).await,
+        Some(("resolve", sub)) => typed_secrets::handle_resolve(matches, sub, json).await,
         Some(("sync", sub)) => sync_run::handle_sync(matches, sub, json).await,
         _ => Err(CliError::InvalidArgs("unknown subcommand".to_owned())),
     }

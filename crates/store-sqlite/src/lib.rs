@@ -31,8 +31,8 @@ mod tx_helpers;
 
 pub use open::{
     FipsResealBatch, OpenError, OpenOptions, SCHEMA, SUPPORTED_SCHEMA_VERSION,
-    apply_fips_reseal_batch, list_raw_item_versions_for_reseal, migrate_with_pool, open_with_pool,
-    validate_sqlite_open_path, verify_store_integrity_and_audit,
+    apply_fips_reseal_batch, list_raw_secret_versions_for_reseal, migrate_with_pool,
+    open_with_pool, validate_sqlite_open_path, verify_store_integrity_and_audit,
 };
 #[cfg(feature = "sqlx-compat")]
 pub use open::{migrate, open, open_with_options};

@@ -21,14 +21,14 @@ use vaelsguard_client::{
 };
 use vaelsguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyRequestDto,
-    CreateItemRequestDto, CreateVaultRequestDto, ItemPayloadDto, KeyFormatDto, KeyPayloadDto,
-    LoginPayloadDto, NotePayloadDto, RevealItemResponseDto, SecretFieldDto, SecretPayloadDto,
-    SshKeyAlgDto, SshPrivateKeyDto, UpdateItemRequestDto, WireKeyBytes, WireSecretBytes,
+    CreateSecretRequestDto, CreateVaultRequestDto, KeyFormatDto, KeyPayloadDto, LoginPayloadDto,
+    NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretPayloadDto, SshKeyAlgDto,
+    SshPrivateKeyDto, UpdateSecretRequestDto, VaultPayloadDto, WireKeyBytes, WireSecretBytes,
     WireSecretText,
 };
 use vaelsguard_core::{
-    CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, VaultItemKind,
-    VaultKind, VaultOwnerKind, VgUri,
+    CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, VaultKind,
+    VaultOwnerKind, VaultSecretKind, VgUri,
 };
 use vaelsguard_seal::{LocalFactorInput, LocalPasswordParams};
 use vaelsguard_server::{KEY_LEN, Settings, app_with};
@@ -122,12 +122,12 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .unwrap();
 
     client
-        .create_item(
+        .create_secret(
             personal.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "db/prod".to_owned(),
                 folder_id: Some(folder.id),
                 title: Some("Prod DB".to_owned()),
@@ -135,7 +135,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![
                         SecretFieldDto {
                             name: "username".to_owned(),
@@ -160,12 +160,12 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .unwrap();
 
     client
-        .create_item(
+        .create_secret(
             personal.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Login,
+                secret_kind: VaultSecretKind::Login,
                 path: "github/work".to_owned(),
                 folder_id: None,
                 title: Some("GitHub".to_owned()),
@@ -173,7 +173,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Login(LoginPayloadDto {
+                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
                     username: WireSecretText::new(SecretText::new("octocat")),
                     password: WireSecretText::new(SecretText::new("gh-pw-99")),
                     totp: None,
@@ -195,12 +195,12 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .unwrap();
 
     client
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Certificate,
+                secret_kind: VaultSecretKind::Certificate,
                 path: "tls/edge".to_owned(),
                 folder_id: None,
                 title: Some("Edge TLS".to_owned()),
@@ -208,7 +208,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Certificate(CertificatePayloadDto {
+                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
                     encoding: CertEncoding::Der,
                     leaf: Base64Bytes(vec![
                         0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01,
@@ -237,12 +237,12 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .unwrap();
 
     client
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: "ssh/deploy".to_owned(),
                 folder_id: None,
                 title: Some("Deploy SSH".to_owned()),
@@ -250,7 +250,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Ssh,
                     visibility: KeyVisibility::Private,
                     algorithm: "ssh-ed25519".to_owned(),
@@ -276,12 +276,12 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .unwrap();
 
     client
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Note,
+                secret_kind: VaultSecretKind::Note,
                 path: "runbook/failover".to_owned(),
                 folder_id: None,
                 title: Some("Failover".to_owned()),
@@ -289,7 +289,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Note(NotePayloadDto {
+                payload: Some(VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::new(SecretText::new("Promote replica first.")),
                     tags: vec![],
                     custom_fields: vec![],
@@ -474,12 +474,12 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
 
     // Seed an initial remote item.
     let remote_only = api_client
-        .create_item(
+        .create_secret(
             remote_vault.id,
-            &CreateItemRequestDto {
+            &CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "cloud/token".to_owned(),
                 folder_id: None,
                 title: Some("Cloud Token".to_owned()),
@@ -487,7 +487,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-v1")),
                 })),
                 inner_ciphertext: None,
@@ -530,12 +530,12 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .await
         .unwrap();
     local
-        .create_item(
+        .create_secret(
             local_vault.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "laptop/key".to_owned(),
                 folder_id: None,
                 title: Some("Laptop Key".to_owned()),
@@ -543,7 +543,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"local-v1")),
                 })),
                 inner_ciphertext: None,
@@ -586,7 +586,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     // 3. Create a true dual-modification conflict on `cloud/token`!
     tokio::time::sleep(Duration::from_millis(20)).await;
     let remote_items = api_client
-        .list_items(remote_vault.id, Some(VaultItemKind::Secret), false, None)
+        .list_items(remote_vault.id, Some(VaultSecretKind::Secret), false, None)
         .await
         .unwrap();
     let remote_cloud = remote_items
@@ -594,10 +594,11 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .find(|i| i.id == remote_only.id)
         .unwrap();
     api_client
-        .update_item(
+        .update_secret(
             remote_vault.id,
+            remote_cloud.secret_kind,
             remote_cloud.id,
-            &UpdateItemRequestDto {
+            &UpdateSecretRequestDto {
                 expected_row_version: remote_cloud.row_version,
                 version_id: None,
                 path: "cloud/token".to_owned(),
@@ -605,7 +606,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 title: Some("Cloud Token".to_owned()),
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-v2-wins-path")),
                 })),
                 inner_ciphertext: None,
@@ -621,7 +622,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .unwrap();
 
     let local_items = local
-        .list_items(local_vault.id, Some(VaultItemKind::Secret), false, None)
+        .list_secrets(local_vault.id, Some(VaultSecretKind::Secret), false, None)
         .await
         .unwrap();
     let local_cloud = local_items
@@ -629,10 +630,10 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .find(|i| i.path == "cloud/token")
         .unwrap();
     local
-        .update_item(
+        .update_secret(
             local_vault.id,
             local_cloud.id,
-            UpdateItemRequestDto {
+            UpdateSecretRequestDto {
                 expected_row_version: local_cloud.row_version,
                 version_id: None,
                 path: "cloud/token".to_owned(),
@@ -640,7 +641,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 title: Some("Cloud Token".to_owned()),
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"local-v2-conflict-copy")),
                 })),
                 inner_ciphertext: None,
@@ -678,10 +679,11 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         b"local-v2-conflict-copy"
     );
     match api_client
-        .reveal_item(
+        .reveal_secret(
             remote_vault.id,
+            VaultSecretKind::Secret,
             api_client
-                .list_items(remote_vault.id, Some(VaultItemKind::Secret), false, None)
+                .list_items(remote_vault.id, Some(VaultSecretKind::Secret), false, None)
                 .await
                 .unwrap()
                 .into_iter()
@@ -693,8 +695,8 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .await
         .unwrap()
     {
-        RevealItemResponseDto::ServerSealed {
-            payload: ItemPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
+        RevealSecretResponseDto::ServerSealed {
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
             ..
         } => assert_eq!(value.as_secret().expose(), b"local-v2-conflict-copy"),
         other => panic!("unexpected reveal response: {other:?}"),
@@ -903,12 +905,12 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         .await
         .unwrap();
     let folder_item = read_write_client
-        .create_item(
+        .create_secret(
             v1.id,
-            &CreateItemRequestDto {
+            &CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "infra/db".to_owned(),
                 folder_id: Some(remote_folder.id),
                 title: Some("Infra DB".to_owned()),
@@ -916,7 +918,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"db-secret")),
                 })),
                 inner_ciphertext: None,
@@ -934,25 +936,25 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     // read_write_client lacks vault:reveal -> Forbidden; rev_client succeeds!
     assert!(matches!(
         read_write_client
-            .reveal_item(v1.id, folder_item.id, None)
+            .reveal_secret(v1.id, VaultSecretKind::Secret, folder_item.id, None)
             .await,
         Err(ClientError::Forbidden)
     ));
     assert!(
         rev_client
-            .reveal_item(v1.id, folder_item.id, None)
+            .reveal_secret(v1.id, VaultSecretKind::Secret, folder_item.id, None)
             .await
             .is_ok()
     );
 
     // Expired item forbidden on RemoteClient::resolve_vg_uri
     read_write_client
-        .create_item(
+        .create_secret(
             v1.id,
-            &CreateItemRequestDto {
+            &CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "expired/token".to_owned(),
                 folder_id: None,
                 title: None,
@@ -960,7 +962,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 summary: None,
                 disabled: false,
                 expires_at: Some("1970-01-01T00:00:01Z".to_owned()),
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"old")),
                 })),
                 inner_ciphertext: None,
@@ -999,12 +1001,12 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         s
     };
     read_write_client
-        .create_item(
+        .create_secret(
             v1.id,
-            &CreateItemRequestDto {
+            &CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: "ssh/rsa".to_owned(),
                 folder_id: None,
                 title: None,
@@ -1012,7 +1014,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Ssh,
                     visibility: KeyVisibility::Private,
                     algorithm: "ssh-rsa".to_owned(),
@@ -1057,7 +1059,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
 
     // Folder preserved on pull
     let local_items = local
-        .list_items(local_vault.id, Some(VaultItemKind::Secret), false, None)
+        .list_secrets(local_vault.id, Some(VaultSecretKind::Secret), false, None)
         .await
         .unwrap();
     let synced_db = local_items.iter().find(|i| i.path == "infra/db").unwrap();
@@ -1077,14 +1079,14 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
 
     // Hard purge locally propagates ChangeOp::Delete to remote
     local
-        .purge_item(local_vault.id, synced_db.id, synced_db.row_version)
+        .purge_secret(local_vault.id, synced_db.id, synced_db.row_version)
         .await
         .unwrap();
     sync_vault(&local, local_vault.id, &star_client, v1.id)
         .await
         .unwrap();
     let remote_after_purge = star_client
-        .list_items(v1.id, Some(VaultItemKind::Secret), true, None)
+        .list_items(v1.id, Some(VaultSecretKind::Secret), true, None)
         .await
         .unwrap();
     assert!(!remote_after_purge.iter().any(|i| i.id == folder_item.id));
@@ -1093,11 +1095,11 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     let created_sec = read_write_client
         .create_by_kind(
             "sync-hardening",
-            VaultItemKind::Secret,
-            &CreateItemRequestDto {
+            VaultSecretKind::Secret,
+            &CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "db/postgres".to_owned(),
                 folder_id: None,
                 title: Some("PG".to_owned()),
@@ -1105,7 +1107,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![SecretFieldDto {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v1")),
@@ -1126,9 +1128,9 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     let updated_sec = read_write_client
         .update_by_name_or_id(
             "sync-hardening",
-            VaultItemKind::Secret,
+            VaultSecretKind::Secret,
             "db/postgres",
-            &UpdateItemRequestDto {
+            &UpdateSecretRequestDto {
                 expected_row_version: created_sec.row_version,
                 version_id: None,
                 path: "db/postgres".to_owned(),
@@ -1136,7 +1138,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 title: Some("PG v2".to_owned()),
                 tags: vec![],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![SecretFieldDto {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v2")),
@@ -1156,30 +1158,35 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     assert_eq!(updated_sec.current_version_num, 2);
 
     let typed_secrets = read_only_client
-        .list_by_kind("sync-hardening", VaultItemKind::Secret, false, None)
+        .list_by_kind("sync-hardening", VaultSecretKind::Secret, false, None)
         .await
         .unwrap();
     assert!(typed_secrets.iter().any(|s| s.id == created_sec.id));
 
     let by_slug_name = read_only_client
-        .get_by_name_or_id("sync-hardening", VaultItemKind::Secret, "db/postgres")
+        .get_by_name_or_id("sync-hardening", VaultSecretKind::Secret, "db/postgres")
         .await
         .unwrap();
     let v1_id_str = v1.id.to_string();
     let sec_id_str = created_sec.id.to_string();
     let by_uuid = read_only_client
-        .get_by_name_or_id(&v1_id_str, VaultItemKind::Secret, &sec_id_str)
+        .get_by_name_or_id(&v1_id_str, VaultSecretKind::Secret, &sec_id_str)
         .await
         .unwrap();
-    assert_eq!(by_slug_name.item.id, by_uuid.item.id);
+    assert_eq!(by_slug_name.secret.id, by_uuid.secret.id);
 
     let ver1_meta = read_only_client
-        .get_version("sync-hardening", VaultItemKind::Secret, "db/postgres", "1")
+        .get_version(
+            "sync-hardening",
+            VaultSecretKind::Secret,
+            "db/postgres",
+            "1",
+        )
         .await
         .unwrap();
     assert_eq!(ver1_meta.version_num, 1);
     let ver_latest_meta = read_only_client
-        .get_version(&v1_id_str, VaultItemKind::Secret, &sec_id_str, "latest")
+        .get_version(&v1_id_str, VaultSecretKind::Secret, &sec_id_str, "latest")
         .await
         .unwrap();
     assert_eq!(ver_latest_meta.version_num, 2);
@@ -1187,7 +1194,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     // Kind mismatch returns NotFound.
     assert!(matches!(
         read_only_client
-            .get_by_name_or_id("sync-hardening", VaultItemKind::Key, &sec_id_str)
+            .get_by_name_or_id("sync-hardening", VaultSecretKind::Key, &sec_id_str)
             .await,
         Err(ClientError::NotFound)
     ));
@@ -1195,26 +1202,41 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     // Scope enforcement: vault:read cannot reveal typed routes.
     assert!(matches!(
         read_only_client
-            .reveal_by_name_or_id("sync-hardening", VaultItemKind::Secret, "db/postgres", None)
+            .reveal_by_name_or_id(
+                "sync-hardening",
+                VaultSecretKind::Secret,
+                "db/postgres",
+                None
+            )
             .await,
         Err(ClientError::Forbidden)
     ));
     assert!(matches!(
         read_only_client
-            .reveal_version("sync-hardening", VaultItemKind::Secret, "db/postgres", "2")
+            .reveal_version(
+                "sync-hardening",
+                VaultSecretKind::Secret,
+                "db/postgres",
+                "2"
+            )
             .await,
         Err(ClientError::Forbidden)
     ));
 
     // Reveal specific version by number and by version_id UUID.
     match rev_client
-        .reveal_version("sync-hardening", VaultItemKind::Secret, "db/postgres", "2")
+        .reveal_version(
+            "sync-hardening",
+            VaultSecretKind::Secret,
+            "db/postgres",
+            "2",
+        )
         .await
         .unwrap()
     {
-        RevealItemResponseDto::ServerSealed {
+        RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
             ..
         } => {
             assert_eq!(version_num, 2);
@@ -1225,16 +1247,16 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     match rev_client
         .reveal_version(
             &v1_id_str,
-            VaultItemKind::Secret,
+            VaultSecretKind::Secret,
             &sec_id_str,
             &ver1_meta.id.to_string(),
         )
         .await
         .unwrap()
     {
-        RevealItemResponseDto::ServerSealed {
+        RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
             ..
         } => {
             assert_eq!(version_num, 1);
@@ -1260,7 +1282,12 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     .unwrap();
     assert!(
         rev_only_client
-            .reveal_by_name_or_id("sync-hardening", VaultItemKind::Secret, "db/postgres", None)
+            .reveal_by_name_or_id(
+                "sync-hardening",
+                VaultSecretKind::Secret,
+                "db/postgres",
+                None
+            )
             .await
             .is_ok()
     );
@@ -1277,14 +1304,14 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         .unwrap();
     assert!(matches!(
         rev_only_client
-            .reveal_by_name_or_id("sync-hardening", VaultItemKind::Key, "ssh/rsa", None)
+            .reveal_by_name_or_id("sync-hardening", VaultSecretKind::Key, "ssh/rsa", None)
             .await,
         Err(ClientError::KeyRevoked)
     ));
     star_client
         .delete_by_name_or_id(
             "sync-hardening",
-            VaultItemKind::Secret,
+            VaultSecretKind::Secret,
             "db/postgres",
             false,
             None,
@@ -1292,7 +1319,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         .await
         .unwrap();
     star_client
-        .restore_by_name_or_id("sync-hardening", VaultItemKind::Secret, &sec_id_str, None)
+        .restore_by_name_or_id("sync-hardening", VaultSecretKind::Secret, &sec_id_str, None)
         .await
         .unwrap();
 

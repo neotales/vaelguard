@@ -14,13 +14,13 @@ use vaelsguard_core::api::{FolderDto, WireSecretBytes};
 use vaelsguard_core::{
     BUILTIN_ICONS, CustomField, CustomFieldKind, Id, KeyBytes, MAX_ATTACHMENT_BYTES,
     MAX_ICON_BYTES, MAX_PAYLOAD_BYTES, PasskeyAlg, PasskeyBody, Payload, SecretBytes, SecretText,
-    Vault, VaultIconKind, VaultItemKind, VaultPath,
+    Vault, VaultIconKind, VaultPath, VaultSecretKind,
 };
 use zeroize::Zeroizing;
 
 use crate::commands::{
     SlotOverride, build_folder_path_map, copy_to_clipboard, ensure_local_only, open_local,
-    resolve_any_local_item, resolve_local_group, resolve_local_vault,
+    resolve_any_local_secret, resolve_local_group, resolve_local_vault,
 };
 use crate::factors::{
     MAX_SECRET_STDIN_BYTES, UnlockPasswordOverride, prompt_secret_bytes, read_env_secret_bytes,
@@ -53,7 +53,7 @@ struct RmGroupOut {
 
 #[derive(Serialize)]
 struct TagOut {
-    item_id: Id,
+    secret_id: Id,
     path: String,
     key: String,
     value: Option<String>,
@@ -61,7 +61,7 @@ struct TagOut {
 
 #[derive(Serialize)]
 struct RmTagOut<'a> {
-    item_id: Id,
+    secret_id: Id,
     removed_key: &'a str,
     sync_seq: u64,
 }
@@ -86,7 +86,7 @@ struct FieldValOut<'a> {
 
 #[derive(Serialize)]
 struct SetFieldOut<'a> {
-    item_id: Id,
+    secret_id: Id,
     field: &'a str,
     kind: &'static str,
     row_version: u64,
@@ -94,7 +94,7 @@ struct SetFieldOut<'a> {
 
 #[derive(Serialize)]
 struct RmFieldOut<'a> {
-    item_id: Id,
+    secret_id: Id,
     removed: &'a str,
     row_version: u64,
 }
@@ -102,7 +102,7 @@ struct RmFieldOut<'a> {
 #[derive(Serialize)]
 struct AttachmentMetaOut {
     id: Id,
-    item_id: Id,
+    secret_id: Id,
     filename: String,
     content_type: String,
     byte_len: u64,
@@ -160,7 +160,7 @@ struct PasskeyMetaOut {
 
 #[derive(Serialize)]
 struct RmPkOut {
-    item_id: Id,
+    secret_id: Id,
     purged: bool,
     sync_seq: u64,
 }
@@ -383,20 +383,20 @@ async fn handle_tag_ls(
     let entry_opt = args.get_one::<String>("entry").map(String::as_str);
     let mut out = Vec::new();
     if let Some(entry) = entry_opt {
-        let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
-        for t in local.list_item_tags(vault.id, detail.item.id).await? {
+        let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
+        for t in local.list_secret_tags(vault.id, detail.secret.id).await? {
             out.push(TagOut {
-                item_id: detail.item.id,
-                path: detail.item.path.clone(),
+                secret_id: detail.secret.id,
+                path: detail.secret.path.clone(),
                 key: t.tag_key,
                 value: t.tag_value,
             });
         }
     } else {
-        for it in local.list_items(vault.id, None, false, None).await? {
-            for t in local.list_item_tags(vault.id, it.id).await? {
+        for it in local.list_secrets(vault.id, None, false, None).await? {
+            for t in local.list_secret_tags(vault.id, it.id).await? {
                 out.push(TagOut {
-                    item_id: it.id,
+                    secret_id: it.id,
                     path: it.path.clone(),
                     key: t.tag_key,
                     value: t.tag_value,
@@ -424,10 +424,10 @@ async fn handle_tag_set(
     let kvs: Vec<&String> = args
         .get_many::<String>("kv")
         .map_or_default(Iterator::collect);
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
 
     let mut existing: Vec<(String, Option<String>)> = local
-        .list_item_tags(vault.id, detail.item.id)
+        .list_secret_tags(vault.id, detail.secret.id)
         .await?
         .into_iter()
         .map(|t| (t.tag_key, t.tag_value))
@@ -446,18 +446,20 @@ async fn handle_tag_set(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
-    let seq = local.set_item_tags(vault.id, detail.item.id, &refs).await?;
+    let seq = local
+        .set_secret_tags(vault.id, detail.secret.id, &refs)
+        .await?;
     let out: Vec<TagOut> = existing
         .into_iter()
         .map(|(key, value)| TagOut {
-            item_id: detail.item.id,
-            path: detail.item.path.clone(),
+            secret_id: detail.secret.id,
+            path: detail.secret.path.clone(),
             key,
             value,
         })
         .collect();
     emit(json, &out, |_| {
-        println!("Updated tags on {} (sync_seq={seq})", detail.item.path);
+        println!("Updated tags on {} (sync_seq={seq})", detail.secret.path);
     })
 }
 
@@ -469,8 +471,8 @@ async fn handle_tag_rm(
 ) -> Result<(), CliError> {
     let entry = required_str(args, "entry")?;
     let key = required_str(args, "key")?;
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
-    let existing = local.list_item_tags(vault.id, detail.item.id).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
+    let existing = local.list_secret_tags(vault.id, detail.secret.id).await?;
     let before = existing.len();
     let remaining: Vec<(String, Option<String>)> = existing
         .into_iter()
@@ -484,11 +486,13 @@ async fn handle_tag_rm(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_deref()))
         .collect();
-    let seq = local.set_item_tags(vault.id, detail.item.id, &refs).await?;
+    let seq = local
+        .set_secret_tags(vault.id, detail.secret.id, &refs)
+        .await?;
     emit(
         json,
         &RmTagOut {
-            item_id: detail.item.id,
+            secret_id: detail.secret.id,
             removed_key: key,
             sync_seq: seq,
         },
@@ -524,9 +528,9 @@ async fn handle_field_ls(
     json: bool,
 ) -> Result<(), CliError> {
     let entry = required_str(args, "entry")?;
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
     let fields = local
-        .get_item_custom_fields(vault.id, detail.item.id)
+        .get_secret_custom_fields(vault.id, detail.secret.id)
         .await?;
     let out: Vec<FieldMetaOut> = fields
         .into_iter()
@@ -556,9 +560,9 @@ async fn handle_field_get(
     let name = required_str(args, "name")?;
     let clip = args.get_flag("clip");
     let ttl = args.get_one::<u64>("ttl").copied();
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
     let fields = local
-        .get_item_custom_fields(vault.id, detail.item.id)
+        .get_secret_custom_fields(vault.id, detail.secret.id)
         .await?;
     let found = fields
         .into_iter()
@@ -635,9 +639,9 @@ async fn handle_field_set(
         CustomFieldKind::Text
     };
 
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
     let mut fields = local
-        .get_item_custom_fields(vault.id, detail.item.id)
+        .get_secret_custom_fields(vault.id, detail.secret.id)
         .await?;
     if let Some(slot) = fields.iter_mut().find(|f| f.name == name) {
         slot.kind = kind;
@@ -650,12 +654,17 @@ async fn handle_field_set(
         });
     }
     let updated = local
-        .set_item_custom_fields(vault.id, detail.item.id, fields, detail.item.row_version)
+        .set_secret_custom_fields(
+            vault.id,
+            detail.secret.id,
+            fields,
+            detail.secret.row_version,
+        )
         .await?;
     emit(
         json,
         &SetFieldOut {
-            item_id: updated.id,
+            secret_id: updated.id,
             field: name,
             kind: if protected { "hidden" } else { "text" },
             row_version: updated.row_version,
@@ -677,9 +686,9 @@ async fn handle_field_rm(
 ) -> Result<(), CliError> {
     let entry = required_str(args, "entry")?;
     let name = required_str(args, "name")?;
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
     let mut fields = local
-        .get_item_custom_fields(vault.id, detail.item.id)
+        .get_secret_custom_fields(vault.id, detail.secret.id)
         .await?;
     let before = fields.len();
     fields.retain(|f| f.name != name);
@@ -687,12 +696,17 @@ async fn handle_field_rm(
         return Err(CliError::Client(ClientError::NotFound));
     }
     let updated = local
-        .set_item_custom_fields(vault.id, detail.item.id, fields, detail.item.row_version)
+        .set_secret_custom_fields(
+            vault.id,
+            detail.secret.id,
+            fields,
+            detail.secret.row_version,
+        )
         .await?;
     emit(
         json,
         &RmFieldOut {
-            item_id: updated.id,
+            secret_id: updated.id,
             removed: name,
             row_version: updated.row_version,
         },
@@ -733,13 +747,15 @@ async fn handle_files_ls(
     json: bool,
 ) -> Result<(), CliError> {
     let entry = required_str(args, "entry")?;
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
-    let metas = local.list_attachment_meta(vault.id, detail.item.id).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
+    let metas = local
+        .list_secret_attachments(vault.id, detail.secret.id)
+        .await?;
     let out: Vec<AttachmentMetaOut> = metas
         .into_iter()
         .map(|m| AttachmentMetaOut {
             id: m.id,
-            item_id: m.item_id,
+            secret_id: m.secret_id,
             filename: m.filename.as_str().to_owned(),
             content_type: m.content_type,
             byte_len: m.byte_len,
@@ -781,13 +797,13 @@ async fn handle_files_add(
     let max_bytes = usize::try_from(MAX_ATTACHMENT_BYTES).unwrap_or(16_777_216);
     let bytes = read_bounded_regular_file(file_path, max_bytes, "attachment file")?;
     let secret = SecretBytes::from_zeroizing(bytes);
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
     let meta = local
-        .put_attachment(vault.id, detail.item.id, &filename, mime, &secret)
+        .put_secret_attachment(vault.id, detail.secret.id, &filename, mime, &secret)
         .await?;
     let out = AttachmentMetaOut {
         id: meta.id,
-        item_id: meta.item_id,
+        secret_id: meta.secret_id,
         filename: meta.filename.as_str().to_owned(),
         content_type: meta.content_type,
         byte_len: meta.byte_len,
@@ -812,9 +828,9 @@ async fn handle_files_get(
     let out_path = args
         .get_one::<PathBuf>("out")
         .ok_or_else(|| CliError::InvalidArgs("--out is required".to_owned()))?;
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
-    let att_id = resolve_attachment_id(local, vault.id, detail.item.id, file_ref).await?;
-    let (meta, plaintext) = local.get_attachment(vault.id, att_id).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
+    let att_id = resolve_attachment_id(local, vault.id, detail.secret.id, file_ref).await?;
+    let (meta, plaintext) = local.get_secret_attachment(vault.id, att_id).await?;
     write_regular_file_0600(out_path, plaintext.expose(), "attachment output")?;
     let out = GetFileOut {
         id: meta.id,
@@ -838,9 +854,9 @@ async fn handle_files_rm(
 ) -> Result<(), CliError> {
     let entry = required_str(args, "entry")?;
     let file_ref = required_str(args, "file-id")?;
-    let detail = resolve_any_local_item(local, vault.id, entry, None).await?;
-    let att_id = resolve_attachment_id(local, vault.id, detail.item.id, file_ref).await?;
-    let seq = local.delete_attachment(vault.id, att_id).await?;
+    let detail = resolve_any_local_secret(local, vault.id, entry, None).await?;
+    let att_id = resolve_attachment_id(local, vault.id, detail.secret.id, file_ref).await?;
+    let seq = local.delete_secret_attachment(vault.id, att_id).await?;
     emit(
         json,
         &RmFileOut {
@@ -859,13 +875,13 @@ async fn handle_files_rm(
 async fn resolve_attachment_id(
     local: &LocalVaultClient,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     file_ref: &str,
 ) -> Result<Id, CliError> {
     if let Ok(id) = Id::parse_str(file_ref) {
         return Ok(id);
     }
-    let metas = local.list_attachment_meta(vault_id, item_id).await?;
+    let metas = local.list_secret_attachments(vault_id, secret_id).await?;
     let matches: Vec<_> = metas
         .into_iter()
         .filter(|m| m.filename.as_str() == file_ref)
@@ -1011,17 +1027,17 @@ async fn handle_icon_set(
             .await?;
         ("group", grp.id, seq)
     } else {
-        match resolve_any_local_item(local, vault.id, target, None).await {
+        match resolve_any_local_secret(local, vault.id, target, None).await {
             Ok(detail) => {
                 let seq = local
-                    .set_item_icon(
+                    .set_secret_icon(
                         vault.id,
-                        detail.item.id,
+                        detail.secret.id,
                         Some(&resolved_icon),
-                        detail.item.row_version,
+                        detail.secret.row_version,
                     )
                     .await?;
-                ("item", detail.item.id, seq)
+                ("secret", detail.secret.id, seq)
             }
             Err(CliError::Client(ClientError::NotFound)) => {
                 let grp = resolve_local_group(local, vault.id, target).await?;
@@ -1122,8 +1138,8 @@ async fn handle_passkey_ls(
         let items = local.list_passkeys_by_rp(vault.id, rp).await?;
         let mut out = Vec::with_capacity(items.len());
         for it in items {
-            let detail = local.get_item(vault.id, it.id).await?;
-            out.push(detail.item);
+            let detail = local.get_secret(vault.id, it.id).await?;
+            out.push(detail.secret);
         }
         emit(json, &out, |list| {
             for it in list {
@@ -1132,7 +1148,7 @@ async fn handle_passkey_ls(
         })
     } else {
         let items = local
-            .list_items(vault.id, Some(VaultItemKind::Passkey), false, None)
+            .list_secrets(vault.id, Some(VaultSecretKind::Passkey), false, None)
             .await?;
         emit(json, &items, |list| {
             for it in list {
@@ -1228,18 +1244,19 @@ async fn handle_passkey_show(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let item_ref = required_str(args, "path")?;
+    let secret_ref = required_str(args, "path")?;
     let detail =
-        resolve_any_local_item(local, vault.id, item_ref, Some(VaultItemKind::Passkey)).await?;
+        resolve_any_local_secret(local, vault.id, secret_ref, Some(VaultSecretKind::Passkey))
+            .await?;
     let payload = local
-        .reveal_item_payload(vault.id, detail.item.id, None)
+        .reveal_secret_payload(vault.id, detail.secret.id, None)
         .await?;
     let Payload::Passkey(pk) = payload else {
         return Err(CliError::Client(ClientError::Decode));
     };
     let out = PasskeyMetaOut {
-        id: detail.item.id,
-        path: detail.item.path,
+        id: detail.secret.id,
+        path: detail.secret.path,
         rp_id: pk.rp_id.as_str().to_owned(),
         rp_name: pk.rp_name.as_str().to_owned(),
         user_name: pk.user_name.as_str().to_owned(),
@@ -1264,23 +1281,24 @@ async fn handle_passkey_rm(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let item_ref = required_str(args, "path")?;
+    let secret_ref = required_str(args, "path")?;
     let purge = args.get_flag("purge");
     let detail =
-        resolve_any_local_item(local, vault.id, item_ref, Some(VaultItemKind::Passkey)).await?;
+        resolve_any_local_secret(local, vault.id, secret_ref, Some(VaultSecretKind::Passkey))
+            .await?;
     let seq = if purge {
         local
-            .purge_item(vault.id, detail.item.id, detail.item.row_version)
+            .purge_secret(vault.id, detail.secret.id, detail.secret.row_version)
             .await?
     } else {
         local
-            .trash_item(vault.id, detail.item.id, detail.item.row_version)
+            .trash_secret(vault.id, detail.secret.id, detail.secret.row_version)
             .await?
     };
     emit(
         json,
         &RmPkOut {
-            item_id: detail.item.id,
+            secret_id: detail.secret.id,
             purged: purge,
             sync_seq: seq,
         },
@@ -1288,7 +1306,7 @@ async fn handle_passkey_rm(
             println!(
                 "{} passkey {} (sync_seq={})",
                 if v.purged { "Purged" } else { "Trashed" },
-                v.item_id,
+                v.secret_id,
                 v.sync_seq
             );
         },

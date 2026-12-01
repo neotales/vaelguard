@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 use vaelsguard_client::{LocalVaultClient, extract_vg_field_from_payload};
-use vaelsguard_core::api::ItemDetailDto;
+use vaelsguard_core::api::SecretDetailDto;
 use vaelsguard_core::{
     AgentCapability, AgentPolicyMatcher, Id, KeyBodyFormat, KeyVisibility, Payload, SecretBytes,
-    SecretText, Timestamp, VaultItemKind, VaultStore, VgUri, floor_micros,
+    SecretText, Timestamp, VaultSecretKind, VaultStore, VgUri, floor_micros,
 };
 use zeroize::Zeroizing;
 
@@ -329,13 +329,13 @@ pub async fn prepare_agent_exec(
     for (env_var, uri) in parsed_uris {
         let item = client
             .store()
-            .get_item_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
+            .get_secret_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
             .await
             .map_err(|_| DaemonError::Forbidden("access denied"))?;
         if item.disabled || item.expires_at.is_some_and(|exp| exp <= now) {
             return Err(DaemonError::Forbidden("access denied"));
         }
-        let policy_field = if item.item_kind == VaultItemKind::Key {
+        let policy_field = if item.secret_kind == VaultSecretKind::Key {
             let km = client
                 .store()
                 .read_key_meta(client.tenant_id(), vault.id, item.id)
@@ -373,9 +373,9 @@ pub async fn prepare_agent_exec(
     // 6. Decrypt secret values into zeroizing buffers only AFTER policy check + audit commit.
     let mut secret_envs: Vec<(String, Zeroizing<String>)> =
         Vec::with_capacity(parsed_bindings.len());
-    for (env_var, item_id, extract_field, policy_field) in &parsed_bindings {
+    for (env_var, secret_id, extract_field, policy_field) in &parsed_bindings {
         let payload = client
-            .reveal_item_payload_for_agent(vault.id, *item_id)
+            .reveal_secret_payload_for_agent(vault.id, *secret_id)
             .await?;
         if payload_contains_private_key(&payload)
             && extract_field.as_deref() != Some("public_key")
@@ -617,7 +617,7 @@ pub async fn execute_agent_read_meta(
     vault_slug: &str,
     token: &SecretText,
     vg_uri: &str,
-) -> Result<ItemDetailDto, DaemonError> {
+) -> Result<SecretDetailDto, DaemonError> {
     let uri = VgUri::parse(vg_uri)?;
     if uri.vault_slug.as_str() != vault_slug {
         return Err(DaemonError::Forbidden(
@@ -634,7 +634,7 @@ pub async fn execute_agent_read_meta(
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
     let item = client
         .store()
-        .get_item_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
+        .get_secret_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
     let now = floor_micros(Timestamp::now_utc())?;
@@ -654,7 +654,7 @@ pub async fn execute_agent_read_meta(
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
-    Ok(client.get_item(vault.id, item.id).await?)
+    Ok(client.get_secret(vault.id, item.id).await?)
 }
 
 /// Evaluate `vgc_*` token for `AgentCapability::ReadSecret` and reveal the requested field bytes.
@@ -685,7 +685,7 @@ pub async fn execute_agent_reveal(
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
     let item = client
         .store()
-        .get_item_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
+        .get_secret_by_path(client.tenant_id(), vault.id, uri.kind, &uri.path)
         .await
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
     let now = floor_micros(Timestamp::now_utc())?;
@@ -693,7 +693,7 @@ pub async fn execute_agent_reveal(
         return Err(DaemonError::Forbidden("access denied"));
     }
 
-    let policy_field = if item.item_kind == VaultItemKind::Key {
+    let policy_field = if item.secret_kind == VaultSecretKind::Key {
         let km = client
             .store()
             .read_key_meta(client.tenant_id(), vault.id, item.id)
@@ -721,7 +721,7 @@ pub async fn execute_agent_reveal(
         .map_err(|_| DaemonError::Forbidden("access denied"))?;
 
     let payload = client
-        .reveal_item_payload_for_agent(vault.id, item.id)
+        .reveal_secret_payload_for_agent(vault.id, item.id)
         .await?;
     if payload_contains_private_key(&payload)
         && uri.field.as_deref() != Some("public_key")

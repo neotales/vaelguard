@@ -22,24 +22,24 @@ use time::Duration;
 use vaelsguard_core::api::{
     ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
     CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto,
-    CreateVaultRequestDto, FolderDto, GrantDto, ItemDetailDto, ItemLinkDto, ItemPayloadDto,
-    ItemSummaryDto, ItemVersionMetaDto, KeyMetaDto, KeyMetaInputDto, ListApiKeysResponseDto,
-    ListAuditResponseDto, ListChangesResponseDto, ListFoldersResponseDto, ListGrantsResponseDto,
-    ListItemVersionsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListVaultsResponseDto, LoginIndexInputDto,
-    MeResponseDto, MemberDto, RevealItemRequestDto, RevealItemResponseDto, RoleDto,
-    RowVersionRequestDto, SyncSeqResponseDto, UnlockRequestDto, UpdateItemRequestDto, VaultDto,
-    WireSecretText,
+    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
+    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
+    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
+    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
+    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
+    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, RevealSecretRequestDto,
+    RevealSecretResponseDto, RoleDto, RowVersionRequestDto, SecretDetailDto, SecretLinkDto,
+    SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto, UnlockRequestDto,
+    UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireSecretText,
 };
 use vaelsguard_core::{
-    ActorKind, AuditOutcome, CreateItemRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody,
-    GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, ItemMetadataBody, KeyBody,
-    KeyBodyFormat, KeyBytes, KeyStatus, Payload, PayloadCodec, PrincipalKind,
-    PutItemVersionRequest, SecretBody, SecretText, SlotLayer, StoreError, Timestamp, Vault,
+    ActorKind, AuditOutcome, CreateSecretRequest, EncryptionMode, EvalGrantRequest,
+    FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyBody, KeyBodyFormat,
+    KeyBytes, KeyStatus, Payload, PayloadCodec, PrincipalKind, PutSecretVersionRequest, SecretBody,
+    SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, StoreError, Timestamp, Vault,
     VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultFolder, VaultGrant,
-    VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultKeyMeta, VaultKeySlot,
-    VaultKind, VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSlug, VaultStore, floor_micros,
+    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret,
+    VaultSecretKind, VaultSecretLink, VaultSecretVersion, VaultSlug, VaultStore, floor_micros,
     format_rfc3339_micros, parse_rfc3339_micros, validate_uuid_v7,
 };
 use vaelsguard_seal::{
@@ -50,7 +50,7 @@ use zeroize::Zeroizing;
 use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
 use crate::vault_query::{
     ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_item_query, parse_items_query, parse_optional_item_id_query,
+    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
     parse_row_version_query, parse_version_selector,
 };
 use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
@@ -117,13 +117,13 @@ async fn require_system_admin_middleware(
 }
 
 /// Typed resource URL segment mappings mounted under `/api/v1/vaults/{vault}/...`.
-const TYPED_RESOURCE_PREFIXES: [(&str, VaultItemKind); 6] = [
-    ("secrets", VaultItemKind::Secret),
-    ("certs", VaultItemKind::Certificate),
-    ("certificates", VaultItemKind::Certificate),
-    ("keys", VaultItemKind::Key),
-    ("logins", VaultItemKind::Login),
-    ("notes", VaultItemKind::Note),
+const TYPED_RESOURCE_PREFIXES: [(&str, VaultSecretKind); 6] = [
+    ("secrets", VaultSecretKind::Secret),
+    ("certs", VaultSecretKind::Certificate),
+    ("certificates", VaultSecretKind::Certificate),
+    ("keys", VaultSecretKind::Key),
+    ("logins", VaultSecretKind::Login),
+    ("notes", VaultSecretKind::Note),
 ];
 
 fn mount_typed_routes(mut router: Router<VaultServerState>) -> Router<VaultServerState> {
@@ -131,43 +131,43 @@ fn mount_typed_routes(mut router: Router<VaultServerState>) -> Router<VaultServe
         router = router
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}"),
-                get(move |s, c, Path(v), q| list_typed_items(s, c, v, kind, q))
-                    .post(move |s, c, Path(v), b| create_typed_item(s, c, v, kind, b)),
+                get(move |s, c, Path(v), q| list_typed_secrets(s, c, v, kind, q))
+                    .post(move |s, c, Path(v), b| create_typed_secret(s, c, v, kind, b)),
             )
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}"),
-                get(move |s, c, Path((v, n))| get_typed_item(s, c, v, kind, n))
-                    .put(move |s, c, Path((v, n)), b| update_typed_item(s, c, v, kind, n, b))
+                get(move |s, c, Path((v, n))| get_typed_secret(s, c, v, kind, n))
+                    .put(move |s, c, Path((v, n)), b| update_typed_secret(s, c, v, kind, n, b))
                     .delete(move |s, c, Path((v, n)), q, h, b| {
-                        delete_typed_item(s, c, v, kind, n, q, h, b)
+                        delete_typed_secret(s, c, v, kind, n, q, h, b)
                     }),
             )
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/reveal"),
-                post(move |s, c, Path((v, n)), b| reveal_typed_item(s, c, v, kind, n, b)),
+                post(move |s, c, Path((v, n)), b| reveal_typed_secret(s, c, v, kind, n, b)),
             )
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/versions"),
-                get(move |s, c, Path((v, n))| list_typed_item_versions(s, c, v, kind, n)),
+                get(move |s, c, Path((v, n))| list_typed_secret_versions(s, c, v, kind, n)),
             )
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/restore"),
-                post(move |s, c, Path((v, n)), b| restore_typed_item(s, c, v, kind, n, b)),
+                post(move |s, c, Path((v, n)), b| restore_typed_secret(s, c, v, kind, n, b)),
             )
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/{{version}}"),
-                get(move |s, c, Path((v, n, ver))| get_typed_item_version(s, c, v, kind, n, ver)),
+                get(move |s, c, Path((v, n, ver))| get_typed_secret_version(s, c, v, kind, n, ver)),
             )
             .route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/{{version}}/reveal"),
                 post(move |s, c, Path((v, n, ver))| {
-                    reveal_typed_item_version(s, c, v, kind, n, ver)
+                    reveal_typed_secret_version(s, c, v, kind, n, ver)
                 }),
             );
-        if kind == VaultItemKind::Key {
+        if kind == VaultSecretKind::Key {
             router = router.route(
                 &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/revoke"),
-                post(move |s, c, Path((v, n)), b| revoke_typed_key_item(s, c, v, n, b)),
+                post(move |s, c, Path((v, n)), b| revoke_typed_key_secret(s, c, v, n, b)),
             );
         }
     }
@@ -187,30 +187,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
             "/vaults/{vault_id}/folders/{folder_id}",
             delete(delete_folder),
         )
-        .route(
-            "/vaults/{vault_id}/items",
-            get(list_items).post(create_item),
-        )
-        .route(
-            "/vaults/{vault_id}/items/{item_id}",
-            get(get_item).put(update_item).delete(delete_item),
-        )
-        .route(
-            "/vaults/{vault_id}/items/{item_id}/reveal",
-            post(reveal_item),
-        )
-        .route(
-            "/vaults/{vault_id}/items/{item_id}/versions",
-            get(list_item_versions),
-        )
-        .route(
-            "/vaults/{vault_id}/items/{item_id}/restore",
-            post(restore_item),
-        )
-        .route(
-            "/vaults/{vault_id}/items/{item_id}/revoke",
-            post(revoke_key_item),
-        )
+        .route("/vaults/{vault_id}/items", get(list_items))
         .route(
             "/vaults/{vault_id}/links",
             get(list_links).post(create_link),
@@ -450,7 +427,7 @@ async fn has_effective_capability(
     caller: &CallerContext,
     vault: &Vault,
     folder_id: Option<Id>,
-    item_id: Option<Id>,
+    secret_id: Option<Id>,
     required: VaultCapability,
     now: Timestamp,
 ) -> Result<bool, Response> {
@@ -460,7 +437,7 @@ async fn has_effective_capability(
             tenant_id: caller.tenant_id,
             vault_id: vault.id,
             folder_id,
-            item_id,
+            secret_id,
             principal_kind: caller.principal_kind,
             principal_id: caller.user_id,
             group_ids: caller.group_ids.clone(),
@@ -492,7 +469,7 @@ async fn pre_authorize_vault_or_scoped(
             tenant_id: caller.tenant_id,
             vault_id: vault.id,
             folder_id: None,
-            item_id: None,
+            secret_id: None,
             principal_kind: caller.principal_kind,
             principal_id: caller.user_id,
             group_ids: caller.group_ids.clone(),
@@ -565,7 +542,7 @@ async fn authorize_vault(
     caller: &CallerContext,
     vault: &Vault,
     folder_id: Option<Id>,
-    item_id: Option<Id>,
+    secret_id: Option<Id>,
     required: VaultCapability,
     action: &str,
 ) -> Result<(), Response> {
@@ -576,7 +553,7 @@ async fn authorize_vault(
             tenant_id: caller.tenant_id,
             vault_id: vault.id,
             folder_id,
-            item_id,
+            secret_id,
             principal_kind: caller.principal_kind,
             principal_id: caller.user_id,
             group_ids: caller.group_ids.clone(),
@@ -591,8 +568,8 @@ async fn authorize_vault(
             caller,
             Some(vault.id),
             action,
-            item_id.map(|_| "item").or(Some("vault")),
-            item_id.or(Some(vault.id)),
+            secret_id.map(|_| "item").or(Some("vault")),
+            secret_id.or(Some(vault.id)),
             "explicit_deny",
         )
         .await?;
@@ -608,8 +585,8 @@ async fn authorize_vault(
         caller,
         Some(vault.id),
         action,
-        item_id.map(|_| "item").or(Some("vault")),
-        item_id.or(Some(vault.id)),
+        secret_id.map(|_| "item").or(Some("vault")),
+        secret_id.or(Some(vault.id)),
         "missing_capability",
     )
     .await?;
@@ -1541,7 +1518,7 @@ async fn list_vaults(
                 tenant_id: caller.tenant_id,
                 vault_id: vault.id,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 principal_kind: caller.principal_kind,
                 principal_id: caller.user_id,
                 group_ids: caller.group_ids.clone(),
@@ -2338,17 +2315,17 @@ async fn delete_folder(
 }
 
 // ---------------------------------------------------------------------------
-// Item CRUD, Reveal, Versions, Trash, Restore, Revoke
+// Secret CRUD, Reveal, Versions, Trash, Restore, Revoke
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-async fn item_to_summary_dto(
+async fn secret_to_summary_dto(
     state: &VaultServerState,
     vault: &Vault,
-    item: &VaultItem,
+    secret: &VaultSecret,
     server_kek: &KeyBytes,
     key_cache: &mut HashMap<(SlotLayer, u32), KeyBytes>,
-) -> Result<ItemSummaryDto, Response> {
+) -> Result<SecretSummaryDto, Response> {
     match vault.encryption_mode {
         EncryptionMode::ServerSealed => {
             let dek = get_cached_key(
@@ -2357,17 +2334,17 @@ async fn item_to_summary_dto(
                 server_kek,
                 key_cache,
                 SlotLayer::VaultDek,
-                item.dek_epoch,
+                secret.dek_epoch,
             )
             .await?;
-            let aad = ContextAad::item_metadata(
-                item.tenant_id,
-                item.vault_id,
-                item.folder_id,
-                item.item_kind,
-                item.id,
-                item.dek_epoch,
-                item.row_version,
+            let aad = ContextAad::secret_metadata(
+                secret.tenant_id,
+                secret.vault_id,
+                secret.folder_id,
+                secret.secret_kind,
+                secret.id,
+                secret.dek_epoch,
+                secret.row_version,
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let (_hdr, pt) = VgEnvelope::open(
@@ -2375,17 +2352,17 @@ async fn item_to_summary_dto(
                 KeyKind::SymmetricKey,
                 &OpenLimits::standard(),
                 &aad,
-                &item.metadata_cipher,
+                &secret.metadata_cipher,
             )
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_item_metadata"))?;
-            let Ok(Payload::ItemMetadata(meta)) = PayloadCodec::decode(pt.expose()) else {
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata"))?;
+            let Ok(Payload::SecretMetadata(meta)) = PayloadCodec::decode(pt.expose()) else {
                 return Err(fail(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "corrupt_item_metadata",
+                    "corrupt_secret_metadata",
                 ));
             };
             let title = if meta.title.is_empty() {
-                item.title.clone()
+                secret.title.clone()
             } else {
                 Some(meta.title.as_str().to_owned())
             };
@@ -2395,31 +2372,31 @@ async fn item_to_summary_dto(
                 .map(|t| t.as_str().to_owned())
                 .collect();
             let summary = (!meta.summary.is_empty()).then(|| meta.summary.as_str().to_owned());
-            Ok(ItemSummaryDto {
-                id: item.id,
-                vault_id: item.vault_id,
-                folder_id: item.folder_id,
-                item_kind: item.item_kind,
-                path: item.path.as_str().to_owned(),
+            Ok(SecretSummaryDto {
+                id: secret.id,
+                vault_id: secret.vault_id,
+                folder_id: secret.folder_id,
+                secret_kind: secret.secret_kind,
+                path: secret.path.as_str().to_owned(),
                 title,
                 tags,
                 summary,
                 metadata_cipher: None,
-                current_version_id: item.current_version_id,
-                current_version_num: item.current_version_num,
-                dek_epoch: item.dek_epoch,
-                disabled: item.disabled,
-                expires_at: item.expires_at.map(fmt_ts).transpose()?,
-                deleted_at: item.deleted_at.map(fmt_ts).transpose()?,
-                created_at: fmt_ts(item.created_at)?,
-                updated_at: fmt_ts(item.updated_at)?,
-                row_version: item.row_version,
+                current_version_id: secret.current_version_id,
+                current_version_num: secret.current_version_num,
+                dek_epoch: secret.dek_epoch,
+                disabled: secret.disabled,
+                expires_at: secret.expires_at.map(fmt_ts).transpose()?,
+                deleted_at: secret.deleted_at.map(fmt_ts).transpose()?,
+                created_at: fmt_ts(secret.created_at)?,
+                updated_at: fmt_ts(secret.updated_at)?,
+                row_version: secret.row_version,
             })
         }
         EncryptionMode::ClientE2eeDouble => {
-            let outer_epoch = item
-                .outer_dek_epoch
-                .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_item_metadata"))?;
+            let outer_epoch = secret.outer_dek_epoch.ok_or_else(|| {
+                fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata")
+            })?;
             let outer_dek = get_cached_key(
                 state,
                 vault,
@@ -2429,15 +2406,15 @@ async fn item_to_summary_dto(
                 outer_epoch,
             )
             .await?;
-            let outer_aad = ContextAad::outer_item_metadata(
-                item.tenant_id,
-                item.vault_id,
-                item.folder_id,
-                item.item_kind,
-                item.id,
+            let outer_aad = ContextAad::outer_secret_metadata(
+                secret.tenant_id,
+                secret.vault_id,
+                secret.folder_id,
+                secret.secret_kind,
+                secret.id,
                 outer_epoch,
-                item.dek_epoch,
-                item.row_version,
+                secret.dek_epoch,
+                secret.row_version,
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
             let (_hdr, inner) = VgEnvelope::open(
@@ -2445,28 +2422,28 @@ async fn item_to_summary_dto(
                 KeyKind::SymmetricKey,
                 &OpenLimits::standard(),
                 &outer_aad,
-                &item.metadata_cipher,
+                &secret.metadata_cipher,
             )
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_item_metadata"))?;
-            Ok(ItemSummaryDto {
-                id: item.id,
-                vault_id: item.vault_id,
-                folder_id: item.folder_id,
-                item_kind: item.item_kind,
-                path: item.path.as_str().to_owned(),
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata"))?;
+            Ok(SecretSummaryDto {
+                id: secret.id,
+                vault_id: secret.vault_id,
+                folder_id: secret.folder_id,
+                secret_kind: secret.secret_kind,
+                path: secret.path.as_str().to_owned(),
                 title: None,
                 tags: Vec::new(),
                 summary: None,
                 metadata_cipher: Some(Base64Bytes(inner.expose().to_vec())),
-                current_version_id: item.current_version_id,
-                current_version_num: item.current_version_num,
-                dek_epoch: item.dek_epoch,
-                disabled: item.disabled,
-                expires_at: item.expires_at.map(fmt_ts).transpose()?,
-                deleted_at: item.deleted_at.map(fmt_ts).transpose()?,
-                created_at: fmt_ts(item.created_at)?,
-                updated_at: fmt_ts(item.updated_at)?,
-                row_version: item.row_version,
+                current_version_id: secret.current_version_id,
+                current_version_num: secret.current_version_num,
+                dek_epoch: secret.dek_epoch,
+                disabled: secret.disabled,
+                expires_at: secret.expires_at.map(fmt_ts).transpose()?,
+                deleted_at: secret.deleted_at.map(fmt_ts).transpose()?,
+                created_at: fmt_ts(secret.created_at)?,
+                updated_at: fmt_ts(secret.updated_at)?,
+                row_version: secret.row_version,
             })
         }
     }
@@ -2492,18 +2469,18 @@ async fn resolve_vault(
     }
 }
 
-async fn resolve_typed_item(
+async fn resolve_typed_secret(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: &str,
     has_vault_level: bool,
-) -> Result<VaultItem, Response> {
-    let res = if let Ok(item_id) = Id::parse_str(raw_name_or_id) {
+) -> Result<VaultSecret, Response> {
+    let res = if let Ok(secret_id) = Id::parse_str(raw_name_or_id) {
         state
             .vault_store
-            .get_item(caller.tenant_id, vault.id, item_id)
+            .get_secret(caller.tenant_id, vault.id, secret_id)
             .await
     } else {
         let Ok(path) = VaultPath::parse(raw_name_or_id) else {
@@ -2511,11 +2488,11 @@ async fn resolve_typed_item(
         };
         state
             .vault_store
-            .get_item_by_path(caller.tenant_id, vault.id, route_kind, &path)
+            .get_secret_by_path(caller.tenant_id, vault.id, route_kind, &path)
             .await
     };
     match res {
-        Ok(item) => Ok(item),
+        Ok(secret) => Ok(secret),
         Err(StoreError::NotFound) if !has_vault_level => {
             Err(fail(StatusCode::FORBIDDEN, "forbidden"))
         }
@@ -2523,7 +2500,7 @@ async fn resolve_typed_item(
     }
 }
 
-async fn list_items_with_vault(
+async fn list_secrets_with_vault(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
@@ -2537,9 +2514,9 @@ async fn list_items_with_vault(
         return resp;
     }
 
-    let items = match state
+    let secrets = match state
         .vault_store
-        .list_items(caller.tenant_id, vault.id, filter.include_deleted)
+        .list_secrets(caller.tenant_id, vault.id, filter.include_deleted)
         .await
     {
         Ok(i) => i,
@@ -2553,9 +2530,9 @@ async fn list_items_with_vault(
     let q_lower = filter.q.as_deref().map(str::to_ascii_lowercase);
     let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
     let mut out = Vec::new();
-    for item in items {
+    for secret in secrets {
         if let Some(kind) = filter.kind
-            && item.item_kind != kind
+            && secret.secret_kind != kind
         {
             continue;
         }
@@ -2563,8 +2540,8 @@ async fn list_items_with_vault(
             state,
             caller,
             vault,
-            item.folder_id,
-            Some(item.id),
+            secret.folder_id,
+            Some(secret.id),
             VaultCapability::ReadMeta,
             now,
         )
@@ -2574,10 +2551,11 @@ async fn list_items_with_vault(
             Ok(false) => continue,
             Err(r) => return r,
         }
-        let dto = match item_to_summary_dto(state, vault, &item, server_kek, &mut key_cache).await {
-            Ok(d) => d,
-            Err(r) => return r,
-        };
+        let dto =
+            match secret_to_summary_dto(state, vault, &secret, server_kek, &mut key_cache).await {
+                Ok(d) => d,
+                Err(r) => return r,
+            };
         if let Some(q) = &q_lower {
             let path_match = dto.path.to_ascii_lowercase().contains(q);
             let title_match = dto
@@ -2618,14 +2596,14 @@ async fn list_items(
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
     };
-    list_items_with_vault(&state, &caller, &vault, &server_kek, filter).await
+    list_secrets_with_vault(&state, &caller, &vault, &server_kek, filter).await
 }
 
-async fn list_typed_items(
+async fn list_typed_secrets(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
     if let Err(resp) = require_scope(&caller, "vault:read") {
@@ -2646,7 +2624,7 @@ async fn list_typed_items(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    list_items_with_vault(&state, &caller, &vault, &server_kek, filter).await
+    list_secrets_with_vault(&state, &caller, &vault, &server_kek, filter).await
 }
 
 fn sha256_hex_lower(bytes: &[u8]) -> String {
@@ -2702,14 +2680,14 @@ fn validate_cert_meta_bounds(cm: &VaultCertMeta) -> Result<(), Response> {
 fn build_key_meta(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     payload: Option<&Payload>,
     key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
     now: Timestamp,
 ) -> Result<VaultKeyMeta, Response> {
     if let Some(km) = key_meta_in {
         return Ok(VaultKeyMeta {
-            item_id,
+            secret_id,
             tenant_id,
             vault_id,
             key_usage: km.key_usage,
@@ -2743,7 +2721,7 @@ fn build_key_meta(
         KeyBodyFormat::GenericRaw(raw) => (sha256_hex_lower(raw.expose()), None, None),
     };
     Ok(VaultKeyMeta {
-        item_id,
+        secret_id,
         tenant_id,
         vault_id,
         key_usage: *key_usage,
@@ -2761,7 +2739,7 @@ fn build_key_meta(
 fn build_cert_meta(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     payload: Option<&Payload>,
     cm: &vaelsguard_core::api::CertMetaInputDto,
     now: Timestamp,
@@ -2787,7 +2765,7 @@ fn build_cert_meta(
     let not_after = parse_rfc3339_micros(&cm.not_after)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_not_after"))?;
     Ok(VaultCertMeta {
-        item_id,
+        secret_id,
         tenant_id,
         vault_id,
         encoding,
@@ -2805,27 +2783,27 @@ fn build_cert_meta(
 fn build_aux_meta_from_payload(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
-    item_kind: VaultItemKind,
+    secret_id: Id,
+    secret_kind: VaultSecretKind,
     payload: Option<&Payload>,
     key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
     cert_meta_in: Option<&vaelsguard_core::api::CertMetaInputDto>,
     now: Timestamp,
 ) -> Result<(Option<VaultKeyMeta>, Option<VaultCertMeta>), Response> {
-    let key_meta = match item_kind {
-        VaultItemKind::Key => {
-            let km = build_key_meta(tenant_id, vault_id, item_id, payload, key_meta_in, now)?;
+    let key_meta = match secret_kind {
+        VaultSecretKind::Key => {
+            let km = build_key_meta(tenant_id, vault_id, secret_id, payload, key_meta_in, now)?;
             validate_key_meta_bounds(&km)?;
             Some(km)
         }
         _ => None,
     };
-    let cert_meta = match item_kind {
-        VaultItemKind::Certificate => {
+    let cert_meta = match secret_kind {
+        VaultSecretKind::Certificate => {
             let Some(cm_in) = cert_meta_in else {
                 return Err(fail(StatusCode::BAD_REQUEST, "missing_cert_meta"));
             };
-            let cm = build_cert_meta(tenant_id, vault_id, item_id, payload, cm_in, now)?;
+            let cm = build_cert_meta(tenant_id, vault_id, secret_id, payload, cm_in, now)?;
             validate_cert_meta_bounds(&cm)?;
             Some(cm)
         }
@@ -2837,7 +2815,7 @@ fn build_aux_meta_from_payload(
 fn convert_login_index(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     entries: Vec<vaelsguard_core::api::LoginIndexInputDto>,
 ) -> Result<Vec<VaultLoginIndex>, Response> {
     let mut out = Vec::with_capacity(entries.len());
@@ -2850,7 +2828,7 @@ fn convert_login_index(
         out.push(VaultLoginIndex {
             tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             dek_epoch: e.dek_epoch,
             match_kind: e.match_kind,
             origin_hmac: hmac,
@@ -2868,7 +2846,7 @@ fn extract_field_manifest(payload: &Payload) -> Option<Vec<String>> {
     }
 }
 
-struct SealedItemParts {
+struct SealedSecretParts {
     title: Option<String>,
     metadata_cipher: Vec<u8>,
     ciphertext: Vec<u8>,
@@ -2882,21 +2860,21 @@ struct SealedItemParts {
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn prepare_item_crypto(
+async fn prepare_secret_crypto(
     state: &VaultServerState,
     vault: &Vault,
     server_kek: &KeyBytes,
-    item_id: Id,
+    secret_id: Id,
     version_id: Id,
     version_num: u64,
     row_version: u64,
-    item_kind: VaultItemKind,
+    secret_kind: VaultSecretKind,
     path: &VaultPath,
     folder_id: Option<Id>,
     title: Option<String>,
     tags: Vec<String>,
     summary: Option<String>,
-    payload_dto: Option<ItemPayloadDto>,
+    payload_dto: Option<VaultPayloadDto>,
     inner_ciphertext: Option<Base64Bytes>,
     inner_metadata_cipher: Option<Base64Bytes>,
     req_dek_id: Option<Id>,
@@ -2904,14 +2882,14 @@ async fn prepare_item_crypto(
     key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
     cert_meta_in: Option<&vaelsguard_core::api::CertMetaInputDto>,
     now: Timestamp,
-) -> Result<SealedItemParts, Response> {
+) -> Result<SealedSecretParts, Response> {
     match vault.encryption_mode {
         EncryptionMode::ServerSealed => {
             let Some(p_dto) = payload_dto else {
                 return Err(fail(StatusCode::BAD_REQUEST, "missing_payload"));
             };
-            if p_dto.item_kind() != item_kind {
-                return Err(fail(StatusCode::BAD_REQUEST, "item_kind_mismatch"));
+            if p_dto.secret_kind() != secret_kind {
+                return Err(fail(StatusCode::BAD_REQUEST, "secret_kind_mismatch"));
             }
             let payload = p_dto
                 .into_payload()
@@ -2922,8 +2900,8 @@ async fn prepare_item_crypto(
             let (key_meta, cert_meta) = build_aux_meta_from_payload(
                 vault.tenant_id,
                 vault.id,
-                item_id,
-                item_kind,
+                secret_id,
+                secret_kind,
                 Some(&payload),
                 key_meta_in,
                 cert_meta_in,
@@ -2936,11 +2914,11 @@ async fn prepare_item_crypto(
                 unwrap_vault_server_key(state, vault, server_kek, SlotLayer::VaultDek, dek_epoch)
                     .await?;
 
-            let ver_aad = ContextAad::item_version(
+            let ver_aad = ContextAad::secret_version(
                 vault.tenant_id,
                 vault.id,
-                item_kind,
-                item_id,
+                secret_kind,
+                secret_id,
                 version_id,
                 version_num,
                 dek_id,
@@ -2961,7 +2939,7 @@ async fn prepare_item_crypto(
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
             let meta_title = title.clone().unwrap_or_default();
-            let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+            let meta_body = Payload::SecretMetadata(SecretMetadataBody {
                 path: path.clone(),
                 folder_id,
                 title: SecretText::new(&meta_title),
@@ -2970,12 +2948,12 @@ async fn prepare_item_crypto(
             });
             let encoded_meta = PayloadCodec::encode(&meta_body)
                 .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_metadata"))?;
-            let meta_aad = ContextAad::item_metadata(
+            let meta_aad = ContextAad::secret_metadata(
                 vault.tenant_id,
                 vault.id,
                 folder_id,
-                item_kind,
-                item_id,
+                secret_kind,
+                secret_id,
                 dek_epoch,
                 row_version,
             )
@@ -2989,7 +2967,7 @@ async fn prepare_item_crypto(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
-            Ok(SealedItemParts {
+            Ok(SealedSecretParts {
                 title,
                 metadata_cipher,
                 ciphertext,
@@ -3021,8 +2999,8 @@ async fn prepare_item_crypto(
             let (key_meta, cert_meta) = build_aux_meta_from_payload(
                 vault.tenant_id,
                 vault.id,
-                item_id,
-                item_kind,
+                secret_id,
+                secret_kind,
                 None,
                 key_meta_in,
                 cert_meta_in,
@@ -3045,11 +3023,11 @@ async fn prepare_item_crypto(
             )
             .await?;
 
-            let outer_ver_aad = ContextAad::outer_item_version(
+            let outer_ver_aad = ContextAad::outer_secret_version(
                 vault.tenant_id,
                 vault.id,
-                item_kind,
-                item_id,
+                secret_kind,
+                secret_id,
                 version_id,
                 version_num,
                 outer_dek_id,
@@ -3072,12 +3050,12 @@ async fn prepare_item_crypto(
             )
             .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_inner_envelope"))?;
 
-            let outer_meta_aad = ContextAad::outer_item_metadata(
+            let outer_meta_aad = ContextAad::outer_secret_metadata(
                 vault.tenant_id,
                 vault.id,
                 folder_id,
-                item_kind,
-                item_id,
+                secret_kind,
+                secret_id,
                 outer_dek_epoch,
                 dek_epoch,
                 row_version,
@@ -3092,7 +3070,7 @@ async fn prepare_item_crypto(
             )
             .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_inner_metadata_envelope"))?;
 
-            Ok(SealedItemParts {
+            Ok(SealedSecretParts {
                 title: None,
                 metadata_cipher,
                 ciphertext,
@@ -3109,13 +3087,13 @@ async fn prepare_item_crypto(
 }
 
 #[derive(Deserialize)]
-struct CreateTypedItemBody {
+struct CreateTypedSecretBody {
     #[serde(default)]
     id: Option<Id>,
     #[serde(default)]
     version_id: Option<Id>,
     #[serde(default)]
-    item_kind: Option<VaultItemKind>,
+    secret_kind: Option<VaultSecretKind>,
     path: String,
     #[serde(default)]
     folder_id: Option<Id>,
@@ -3130,7 +3108,7 @@ struct CreateTypedItemBody {
     #[serde(default)]
     expires_at: Option<String>,
     #[serde(default)]
-    payload: Option<ItemPayloadDto>,
+    payload: Option<VaultPayloadDto>,
     #[serde(default)]
     inner_ciphertext: Option<Base64Bytes>,
     #[serde(default)]
@@ -3147,17 +3125,17 @@ struct CreateTypedItemBody {
     login_index: Vec<LoginIndexInputDto>,
 }
 
-impl CreateTypedItemBody {
-    fn into_request(self, route_kind: VaultItemKind) -> Result<CreateItemRequestDto, Response> {
-        if let Some(kind) = self.item_kind
+impl CreateTypedSecretBody {
+    fn into_request(self, route_kind: VaultSecretKind) -> Result<CreateSecretRequestDto, Response> {
+        if let Some(kind) = self.secret_kind
             && kind != route_kind
         {
             return Err(fail(StatusCode::BAD_REQUEST, "kind_mismatch"));
         }
-        Ok(CreateItemRequestDto {
+        Ok(CreateSecretRequestDto {
             id: self.id,
             version_id: self.version_id,
-            item_kind: route_kind,
+            secret_kind: route_kind,
             path: self.path,
             folder_id: self.folder_id,
             title: self.title,
@@ -3178,12 +3156,12 @@ impl CreateTypedItemBody {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn create_item_with_vault(
+async fn create_secret_with_vault(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
     server_kek: &KeyBytes,
-    req: CreateItemRequestDto,
+    req: CreateSecretRequestDto,
 ) -> Response {
     if let Err(resp) = authorize_vault(
         state,
@@ -3213,26 +3191,26 @@ async fn create_item_with_vault(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let item_id = req.id.unwrap_or_else(Id::now_v7);
+    let secret_id = req.id.unwrap_or_else(Id::now_v7);
     let version_id = req.version_id.unwrap_or_else(Id::now_v7);
-    if !validate_uuid_v7(item_id) || !validate_uuid_v7(version_id) {
+    if !validate_uuid_v7(secret_id) || !validate_uuid_v7(version_id) {
         return fail(StatusCode::BAD_REQUEST, "invalid_id");
     }
     let login_index =
-        match convert_login_index(caller.tenant_id, vault.id, item_id, req.login_index) {
+        match convert_login_index(caller.tenant_id, vault.id, secret_id, req.login_index) {
             Ok(idx) => idx,
             Err(r) => return r,
         };
 
-    let parts = match prepare_item_crypto(
+    let parts = match prepare_secret_crypto(
         state,
         vault,
         server_kek,
-        item_id,
+        secret_id,
         version_id,
         1,
         1,
-        req.item_kind,
+        req.secret_kind,
         &path,
         req.folder_id,
         req.title,
@@ -3253,12 +3231,12 @@ async fn create_item_with_vault(
         Err(r) => return r,
     };
 
-    let item = VaultItem {
-        id: item_id,
+    let secret = VaultSecret {
+        id: secret_id,
         tenant_id: caller.tenant_id,
         vault_id: vault.id,
         folder_id: req.folder_id,
-        item_kind: req.item_kind,
+        secret_kind: req.secret_kind,
         path,
         title: parts.title,
         icon_id: None,
@@ -3278,12 +3256,12 @@ async fn create_item_with_vault(
         updated_at: now,
         row_version: 1,
     };
-    let version = VaultItemVersion {
+    let version = VaultSecretVersion {
         id: version_id,
         tenant_id: caller.tenant_id,
         vault_id: vault.id,
-        item_id,
-        item_kind: req.item_kind,
+        secret_id,
+        secret_kind: req.secret_kind,
         version_num: 1,
         dek_id: parts.dek_id,
         dek_epoch: parts.dek_epoch,
@@ -3300,7 +3278,7 @@ async fn create_item_with_vault(
         Some(vault.id),
         "item.create",
         Some("item"),
-        Some(item_id),
+        Some(secret_id),
         AuditOutcome::Ok,
         None,
         now,
@@ -3308,8 +3286,8 @@ async fn create_item_with_vault(
 
     if let Err(err) = state
         .vault_store
-        .create_item(CreateItemRequest {
-            item: item.clone(),
+        .create_secret(CreateSecretRequest {
+            secret: secret.clone(),
             version,
             key_meta: parts.key_meta,
             cert_meta: parts.cert_meta,
@@ -3322,57 +3300,17 @@ async fn create_item_with_vault(
     }
 
     let mut cache = HashMap::new();
-    match item_to_summary_dto(state, vault, &item, server_kek, &mut cache).await {
+    match secret_to_summary_dto(state, vault, &secret, server_kek, &mut cache).await {
         Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
         Err(r) => r,
     }
 }
 
-async fn create_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path(vault_id): Path<Id>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:write") {
-        return resp;
-    }
-    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::Write,
-        "item.create",
-    )
-    .await
-    {
-        return resp;
-    }
-    let req: CreateItemRequestDto = match parse_json_bytes(&body) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
-    create_item_with_vault(&state, &caller, &vault, &server_kek, req).await
-}
-
-async fn create_typed_item(
+async fn create_typed_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     body: Bytes,
 ) -> Response {
     if let Err(resp) = require_scope(&caller, "vault:write") {
@@ -3397,7 +3335,7 @@ async fn create_typed_item(
     {
         return resp;
     }
-    let parsed: CreateTypedItemBody = match parse_json_bytes(&body) {
+    let parsed: CreateTypedSecretBody = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -3405,7 +3343,7 @@ async fn create_typed_item(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    create_item_with_vault(&state, &caller, &vault, &server_kek, req).await
+    create_secret_with_vault(&state, &caller, &vault, &server_kek, req).await
 }
 
 fn key_meta_to_dto(km: &VaultKeyMeta) -> Result<KeyMetaDto, Response> {
@@ -3433,8 +3371,8 @@ fn cert_meta_to_dto(cm: &VaultCertMeta) -> Result<CertMetaDto, Response> {
     })
 }
 
-fn link_to_dto(l: &VaultItemLink) -> Result<ItemLinkDto, Response> {
-    Ok(ItemLinkDto {
+fn link_to_dto(l: &VaultSecretLink) -> Result<SecretLinkDto, Response> {
+    Ok(SecretLinkDto {
         link_kind: l.link_kind,
         source_id: l.source_id,
         source_kind: l.source_kind,
@@ -3444,28 +3382,28 @@ fn link_to_dto(l: &VaultItemLink) -> Result<ItemLinkDto, Response> {
     })
 }
 
-struct LoadedTypedItem {
+struct LoadedTypedSecret {
     server_kek: KeyBytes,
     vault: Vault,
-    item: VaultItem,
+    secret: VaultSecret,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn authorize_typed_item_access(
+async fn authorize_typed_secret_access(
     state: &VaultServerState,
     caller: &CallerContext,
     raw_vault: &str,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: &str,
     scope: &str,
     cap: VaultCapability,
     action: &str,
-) -> Result<LoadedTypedItem, Response> {
+) -> Result<LoadedTypedSecret, Response> {
     require_scope(caller, scope)?;
     let (_kek_id, server_kek) = state.require_unlocked_kek().await?;
     let vault = resolve_vault(state, caller.tenant_id, raw_vault).await?;
     let pre = pre_authorize_vault_or_scoped(state, caller, &vault, cap, action).await?;
-    let item = resolve_typed_item(
+    let secret = resolve_typed_secret(
         state,
         caller,
         &vault,
@@ -3478,32 +3416,32 @@ async fn authorize_typed_item_access(
         state,
         caller,
         &vault,
-        item.folder_id,
-        Some(item.id),
+        secret.folder_id,
+        Some(secret.id),
         cap,
         action,
     )
     .await?;
-    if item.item_kind != route_kind {
+    if secret.secret_kind != route_kind {
         return Err(fail(StatusCode::NOT_FOUND, "not_found"));
     }
-    Ok(LoadedTypedItem {
+    Ok(LoadedTypedSecret {
         server_kek,
         vault,
-        item,
+        secret,
     })
 }
 
 #[allow(clippy::too_many_lines)]
-async fn get_item_detail_with_loaded(
+async fn get_secret_detail_with_loaded(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
     server_kek: &KeyBytes,
-    item: &VaultItem,
+    secret: &VaultSecret,
 ) -> Response {
     let mut cache = HashMap::new();
-    let summary = match item_to_summary_dto(state, vault, item, server_kek, &mut cache).await {
+    let summary = match secret_to_summary_dto(state, vault, secret, server_kek, &mut cache).await {
         Ok(s) => s,
         Err(r) => return r,
     };
@@ -3511,7 +3449,7 @@ async fn get_item_detail_with_loaded(
     let field_manifest = if vault.encryption_mode == EncryptionMode::ServerSealed {
         state
             .vault_store
-            .list_item_versions(caller.tenant_id, vault.id, item.id)
+            .list_secret_versions(caller.tenant_id, vault.id, secret.id)
             .await
             .ok()
             .and_then(|v| v.into_iter().next().and_then(|m| m.field_manifest))
@@ -3519,10 +3457,10 @@ async fn get_item_detail_with_loaded(
         None
     };
 
-    let key_meta = if item.item_kind == VaultItemKind::Key {
+    let key_meta = if secret.secret_kind == VaultSecretKind::Key {
         match state
             .vault_store
-            .read_key_meta(caller.tenant_id, vault.id, item.id)
+            .read_key_meta(caller.tenant_id, vault.id, secret.id)
             .await
         {
             Ok(km) => match key_meta_to_dto(&km) {
@@ -3536,10 +3474,10 @@ async fn get_item_detail_with_loaded(
         None
     };
 
-    let cert_meta = if item.item_kind == VaultItemKind::Certificate {
+    let cert_meta = if secret.secret_kind == VaultSecretKind::Certificate {
         match state
             .vault_store
-            .read_cert_meta(caller.tenant_id, vault.id, item.id)
+            .read_cert_meta(caller.tenant_id, vault.id, secret.id)
             .await
         {
             Ok(cm) => match cert_meta_to_dto(&cm) {
@@ -3555,7 +3493,7 @@ async fn get_item_detail_with_loaded(
 
     let links_raw = match state
         .vault_store
-        .list_item_links(caller.tenant_id, vault.id, item.id)
+        .list_secret_links(caller.tenant_id, vault.id, secret.id)
         .await
     {
         Ok(l) => l,
@@ -3604,8 +3542,8 @@ async fn get_item_detail_with_loaded(
         }
     }
 
-    Json(ItemDetailDto {
-        item: summary,
+    Json(SecretDetailDto {
+        secret: summary,
         field_manifest,
         key_meta,
         cert_meta,
@@ -3614,74 +3552,14 @@ async fn get_item_detail_with_loaded(
     .into_response()
 }
 
-async fn get_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:read") {
-        return resp;
-    }
-    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let pre = match pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::ReadMeta,
-        "item.read_meta",
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        VaultCapability::ReadMeta,
-        "item.read_meta",
-    )
-    .await
-    {
-        return resp;
-    }
-    get_item_detail_with_loaded(&state, &caller, &vault, &server_kek, &item).await
-}
-
-async fn get_typed_item(
+async fn get_typed_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
 ) -> Response {
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -3696,26 +3574,26 @@ async fn get_typed_item(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    get_item_detail_with_loaded(
+    get_secret_detail_with_loaded(
         &state,
         &caller,
         &loaded.vault,
         &loaded.server_kek,
-        &loaded.item,
+        &loaded.secret,
     )
     .await
 }
 
 #[allow(clippy::too_many_lines)]
-async fn update_item_with_existing(
+async fn update_secret_with_existing(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
     server_kek: &KeyBytes,
-    existing: VaultItem,
+    existing: VaultSecret,
     body: Bytes,
 ) -> Response {
-    let req: UpdateItemRequestDto = match parse_json_bytes(&body) {
+    let req: UpdateSecretRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -3760,7 +3638,7 @@ async fn update_item_with_existing(
             Err(r) => return r,
         };
 
-    let parts = match prepare_item_crypto(
+    let parts = match prepare_secret_crypto(
         state,
         vault,
         server_kek,
@@ -3768,7 +3646,7 @@ async fn update_item_with_existing(
         version_id,
         next_ver_num,
         next_row_ver,
-        existing.item_kind,
+        existing.secret_kind,
         &new_path,
         req.folder_id,
         req.title,
@@ -3789,12 +3667,12 @@ async fn update_item_with_existing(
         Err(r) => return r,
     };
 
-    let new_version = VaultItemVersion {
+    let new_version = VaultSecretVersion {
         id: version_id,
         tenant_id: caller.tenant_id,
         vault_id: vault.id,
-        item_id: existing.id,
-        item_kind: existing.item_kind,
+        secret_id: existing.id,
+        secret_kind: existing.secret_kind,
         version_num: next_ver_num,
         dek_id: parts.dek_id,
         dek_epoch: parts.dek_epoch,
@@ -3819,10 +3697,10 @@ async fn update_item_with_existing(
 
     if let Err(err) = state
         .vault_store
-        .put_item_version(PutItemVersionRequest {
+        .put_secret_version(PutSecretVersionRequest {
             tenant_id: caller.tenant_id,
             vault_id: vault.id,
-            item_id: existing.id,
+            secret_id: existing.id,
             new_version,
             new_folder_id: req.folder_id,
             new_path,
@@ -3844,89 +3722,28 @@ async fn update_item_with_existing(
 
     let updated = match state
         .vault_store
-        .get_item(caller.tenant_id, vault.id, existing.id)
+        .get_secret(caller.tenant_id, vault.id, existing.id)
         .await
     {
         Ok(i) => i,
         Err(err) => return map_store_error(err),
     };
     let mut cache = HashMap::new();
-    match item_to_summary_dto(state, vault, &updated, server_kek, &mut cache).await {
+    match secret_to_summary_dto(state, vault, &updated, server_kek, &mut cache).await {
         Ok(dto) => Json(dto).into_response(),
         Err(r) => r,
     }
 }
 
-async fn update_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:write") {
-        return resp;
-    }
-    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let pre = match pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::Write,
-        "item.update",
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let existing = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        existing.folder_id,
-        Some(existing.id),
-        VaultCapability::Write,
-        "item.update",
-    )
-    .await
-    {
-        return resp;
-    }
-    update_item_with_existing(&state, &caller, &vault, &server_kek, existing, body).await
-}
-
-async fn update_typed_item(
+async fn update_typed_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
     body: Bytes,
 ) -> Response {
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -3941,27 +3758,27 @@ async fn update_typed_item(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    update_item_with_existing(
+    update_secret_with_existing(
         &state,
         &caller,
         &loaded.vault,
         &loaded.server_kek,
-        loaded.item,
+        loaded.secret,
         body,
     )
     .await
 }
 
 #[allow(clippy::too_many_lines)]
-async fn reveal_item_with_loaded(
+async fn reveal_secret_with_loaded(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
     server_kek: &KeyBytes,
-    item: &VaultItem,
+    secret: &VaultSecret,
     version_num: Option<u64>,
 ) -> Response {
-    if item.deleted_at.is_some() {
+    if secret.deleted_at.is_some() {
         return fail(StatusCode::NOT_FOUND, "not_found");
     }
     let now = match now_micros() {
@@ -3971,7 +3788,7 @@ async fn reveal_item_with_loaded(
 
     let version = match state
         .vault_store
-        .get_item_version(caller.tenant_id, vault.id, item.id, version_num)
+        .get_secret_version(caller.tenant_id, vault.id, secret.id, version_num)
         .await
     {
         Ok(v) => v,
@@ -3982,7 +3799,7 @@ async fn reveal_item_with_loaded(
                 Some(vault.id),
                 "item.reveal",
                 Some("item"),
-                Some(item.id),
+                Some(secret.id),
                 "key_revoked",
             )
             .await
@@ -3993,9 +3810,9 @@ async fn reveal_item_with_loaded(
         }
         Err(err) => return map_store_error(err),
     };
-    if !(version.item_id == item.id
-        && version.item_kind == item.item_kind
-        && item.deleted_at.is_none())
+    if !(version.secret_id == secret.id
+        && version.secret_kind == secret.secret_kind
+        && secret.deleted_at.is_none())
     {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_version");
     }
@@ -4014,11 +3831,11 @@ async fn reveal_item_with_loaded(
                 Ok(k) => k,
                 Err(r) => return r,
             };
-            let Ok(aad) = ContextAad::item_version(
+            let Ok(aad) = ContextAad::secret_version(
                 version.tenant_id,
                 version.vault_id,
-                version.item_kind,
-                version.item_id,
+                version.secret_kind,
+                version.secret_id,
                 version.id,
                 version.version_num,
                 version.dek_id,
@@ -4035,15 +3852,16 @@ async fn reveal_item_with_loaded(
             ) else {
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_ciphertext");
             };
-            let Ok(payload) = PayloadCodec::decode_for_item_kind(pt.expose(), version.item_kind)
+            let Ok(payload) =
+                PayloadCodec::decode_for_secret_kind(pt.expose(), version.secret_kind)
             else {
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload");
             };
-            let Ok(dto) = ItemPayloadDto::from_payload(payload) else {
+            let Ok(dto) = VaultPayloadDto::from_payload(payload) else {
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload");
             };
-            RevealItemResponseDto::ServerSealed {
-                item_id: item.id,
+            RevealSecretResponseDto::ServerSealed {
+                secret_id: secret.id,
                 version_id: version.id,
                 version_num: version.version_num,
                 payload: dto,
@@ -4068,11 +3886,11 @@ async fn reveal_item_with_loaded(
                 Ok(k) => k,
                 Err(r) => return r,
             };
-            let Ok(outer_aad) = ContextAad::outer_item_version(
+            let Ok(outer_aad) = ContextAad::outer_secret_version(
                 version.tenant_id,
                 version.vault_id,
-                version.item_kind,
-                version.item_id,
+                version.secret_kind,
+                version.secret_id,
                 version.id,
                 version.version_num,
                 outer_id,
@@ -4091,11 +3909,11 @@ async fn reveal_item_with_loaded(
             ) else {
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_ciphertext");
             };
-            RevealItemResponseDto::ClientE2eeDouble {
-                item_id: item.id,
+            RevealSecretResponseDto::ClientE2eeDouble {
+                secret_id: secret.id,
                 version_id: version.id,
                 version_num: version.version_num,
-                item_kind: version.item_kind,
+                secret_kind: version.secret_kind,
                 dek_id: version.dek_id,
                 dek_epoch: version.dek_epoch,
                 inner_ciphertext: Base64Bytes(inner.expose().to_vec()),
@@ -4110,7 +3928,7 @@ async fn reveal_item_with_loaded(
             Some(vault.id),
             "item.reveal",
             Some("item"),
-            Some(item.id),
+            Some(secret.id),
             AuditOutcome::Ok,
             None,
             now,
@@ -4123,84 +3941,15 @@ async fn reveal_item_with_loaded(
     Json(response_dto).into_response()
 }
 
-async fn reveal_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:reveal") {
-        return resp;
-    }
-    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
-        Ok(k) => k,
-        Err(resp) => return resp,
-    };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let pre = match pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::ReadSecret,
-        "item.reveal",
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let req: RevealItemRequestDto = if body.is_empty() {
-        RevealItemRequestDto::default()
-    } else {
-        match parse_json_bytes(&body) {
-            Ok(r) => r,
-            Err(resp) => return resp,
-        }
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        VaultCapability::ReadSecret,
-        "item.reveal",
-    )
-    .await
-    {
-        return resp;
-    }
-    reveal_item_with_loaded(&state, &caller, &vault, &server_kek, &item, req.version_num).await
-}
-
-async fn reveal_typed_item(
+async fn reveal_typed_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
     body: Bytes,
 ) -> Response {
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -4215,30 +3964,30 @@ async fn reveal_typed_item(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    let req: RevealItemRequestDto = if body.is_empty() {
-        RevealItemRequestDto::default()
+    let req: RevealSecretRequestDto = if body.is_empty() {
+        RevealSecretRequestDto::default()
     } else {
         match parse_json_bytes(&body) {
             Ok(r) => r,
             Err(resp) => return resp,
         }
     };
-    reveal_item_with_loaded(
+    reveal_secret_with_loaded(
         &state,
         &caller,
         &loaded.vault,
         &loaded.server_kek,
-        &loaded.item,
+        &loaded.secret,
         req.version_num,
     )
     .await
 }
 
-async fn resolve_version_num_for_item(
+async fn resolve_version_num_for_secret(
     state: &VaultServerState,
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     selector: VersionSelector,
 ) -> Result<Option<u64>, Response> {
     match selector {
@@ -4247,7 +3996,7 @@ async fn resolve_version_num_for_item(
         VersionSelector::Id(version_id) => {
             let metas = state
                 .vault_store
-                .list_item_versions(tenant_id, vault_id, item_id)
+                .list_secret_versions(tenant_id, vault_id, secret_id)
                 .await
                 .map_err(map_store_error)?;
             let Some(found) = metas.into_iter().find(|m| m.id == version_id) else {
@@ -4258,18 +4007,18 @@ async fn resolve_version_num_for_item(
     }
 }
 
-async fn reveal_typed_item_version(
+async fn reveal_typed_secret_version(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
     raw_version: String,
 ) -> Response {
     let Ok(selector) = parse_version_selector(&raw_version) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_version");
     };
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -4284,11 +4033,11 @@ async fn reveal_typed_item_version(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    let version_num = match resolve_version_num_for_item(
+    let version_num = match resolve_version_num_for_secret(
         &state,
         caller.tenant_id,
         loaded.vault.id,
-        loaded.item.id,
+        loaded.secret.id,
         selector,
     )
     .await
@@ -4296,26 +4045,26 @@ async fn reveal_typed_item_version(
         Ok(n) => n,
         Err(resp) => return resp,
     };
-    reveal_item_with_loaded(
+    reveal_secret_with_loaded(
         &state,
         &caller,
         &loaded.vault,
         &loaded.server_kek,
-        &loaded.item,
+        &loaded.secret,
         version_num,
     )
     .await
 }
 
 fn version_meta_to_dto(
-    m: vaelsguard_core::VaultItemVersionMeta,
-) -> Result<ItemVersionMetaDto, Response> {
+    m: vaelsguard_core::VaultSecretVersionMeta,
+) -> Result<SecretVersionMetaDto, Response> {
     let Ok(created_at) = fmt_ts(m.created_at) else {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
-    Ok(ItemVersionMetaDto {
+    Ok(SecretVersionMetaDto {
         id: m.id,
-        item_id: m.item_id,
+        secret_id: m.secret_id,
         version_num: m.version_num,
         dek_id: m.dek_id,
         dek_epoch: m.dek_epoch,
@@ -4324,15 +4073,15 @@ fn version_meta_to_dto(
     })
 }
 
-async fn list_item_versions_for_item(
+async fn list_secret_versions_for_secret(
     state: &VaultServerState,
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
 ) -> Response {
     let metas = match state
         .vault_store
-        .list_item_versions(tenant_id, vault_id, item_id)
+        .list_secret_versions(tenant_id, vault_id, secret_id)
         .await
     {
         Ok(m) => m,
@@ -4345,76 +4094,17 @@ async fn list_item_versions_for_item(
             Err(r) => return r,
         }
     }
-    Json(ListItemVersionsResponseDto { versions }).into_response()
+    Json(ListSecretVersionsResponseDto { versions }).into_response()
 }
 
-async fn list_item_versions(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:read") {
-        return resp;
-    }
-    if let Err(resp) = state.require_unlocked_kek().await {
-        return resp;
-    }
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let pre = match pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::ReadMeta,
-        "item.versions",
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        VaultCapability::ReadMeta,
-        "item.versions",
-    )
-    .await
-    {
-        return resp;
-    }
-    list_item_versions_for_item(&state, caller.tenant_id, vault.id, item.id).await
-}
-
-async fn list_typed_item_versions(
+async fn list_typed_secret_versions(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
 ) -> Response {
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -4429,21 +4119,22 @@ async fn list_typed_item_versions(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    list_item_versions_for_item(&state, caller.tenant_id, loaded.vault.id, loaded.item.id).await
+    list_secret_versions_for_secret(&state, caller.tenant_id, loaded.vault.id, loaded.secret.id)
+        .await
 }
 
-async fn get_typed_item_version(
+async fn get_typed_secret_version(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
     raw_version: String,
 ) -> Response {
     let Ok(selector) = parse_version_selector(&raw_version) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_version");
     };
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -4460,7 +4151,7 @@ async fn get_typed_item_version(
     };
     let metas = match state
         .vault_store
-        .list_item_versions(caller.tenant_id, loaded.vault.id, loaded.item.id)
+        .list_secret_versions(caller.tenant_id, loaded.vault.id, loaded.secret.id)
         .await
     {
         Ok(m) => m,
@@ -4468,12 +4159,12 @@ async fn get_typed_item_version(
     };
     let found = match selector {
         VersionSelector::Latest => {
-            if loaded.item.current_version_num == 0 {
+            if loaded.secret.current_version_num == 0 {
                 None
             } else {
                 metas
                     .into_iter()
-                    .find(|m| m.version_num == loaded.item.current_version_num)
+                    .find(|m| m.version_num == loaded.secret.current_version_num)
             }
         }
         VersionSelector::Num(num) => metas.into_iter().find(|m| m.version_num == num),
@@ -4489,11 +4180,11 @@ async fn get_typed_item_version(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_item_delete(
+async fn execute_secret_delete(
     state: &VaultServerState,
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     purge: bool,
     expected_row_version: u64,
     now: Timestamp,
@@ -4502,10 +4193,10 @@ async fn execute_item_delete(
     let res = if purge {
         state
             .vault_store
-            .purge_item(
+            .purge_secret(
                 tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 expected_row_version,
                 now,
                 Some(audit),
@@ -4514,10 +4205,10 @@ async fn execute_item_delete(
     } else {
         state
             .vault_store
-            .trash_item(
+            .soft_delete_secret(
                 tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 expected_row_version,
                 now,
                 Some(audit),
@@ -4531,11 +4222,11 @@ async fn execute_item_delete(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn delete_item_with_loaded(
+async fn delete_secret_with_loaded(
     state: &VaultServerState,
     caller: &CallerContext,
     vault_id: Id,
-    item: &VaultItem,
+    secret: &VaultSecret,
     purge: bool,
     query_ver: Option<u64>,
     action: &str,
@@ -4543,7 +4234,7 @@ async fn delete_item_with_loaded(
     body: &Bytes,
 ) -> Response {
     let expected_row_version =
-        match resolve_expected_row_version(headers, query_ver, body, item.row_version) {
+        match resolve_expected_row_version(headers, query_ver, body, secret.row_version) {
             Ok(v) => v,
             Err(resp) => return resp,
         };
@@ -4556,16 +4247,16 @@ async fn delete_item_with_loaded(
         Some(vault_id),
         action,
         Some("item"),
-        Some(item.id),
+        Some(secret.id),
         AuditOutcome::Ok,
         None,
         now,
     );
-    execute_item_delete(
+    execute_secret_delete(
         state,
         caller.tenant_id,
         vault_id,
-        item.id,
+        secret.id,
         purge,
         expected_row_version,
         now,
@@ -4574,83 +4265,19 @@ async fn delete_item_with_loaded(
     .await
 }
 
-async fn delete_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:delete") {
-        return resp;
-    }
-    if let Err(resp) = state.require_unlocked_kek().await {
-        return resp;
-    }
-    let Ok((purge, query_ver)) = parse_delete_item_query(raw_query.as_deref().unwrap_or("")) else {
-        return fail(StatusCode::BAD_REQUEST, "invalid_query");
-    };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let (cap, action) = if purge {
-        (VaultCapability::Purge, "item.purge")
-    } else {
-        (VaultCapability::Delete, "item.trash")
-    };
-    let pre = match pre_authorize_vault_or_scoped(&state, &caller, &vault, cap, action).await {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        cap,
-        action,
-    )
-    .await
-    {
-        return resp;
-    }
-    delete_item_with_loaded(
-        &state, &caller, vault.id, &item, purge, query_ver, action, &headers, &body,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn delete_typed_item(
+async fn delete_typed_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
     RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Ok((purge, query_ver)) = parse_delete_item_query(raw_query.as_deref().unwrap_or("")) else {
+    let Ok((purge, query_ver)) = parse_delete_secret_query(raw_query.as_deref().unwrap_or(""))
+    else {
         return fail(StatusCode::BAD_REQUEST, "invalid_query");
     };
     let (cap, action) = if purge {
@@ -4658,7 +4285,7 @@ async fn delete_typed_item(
     } else {
         (VaultCapability::Delete, "item.trash")
     };
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -4673,11 +4300,11 @@ async fn delete_typed_item(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    delete_item_with_loaded(
+    delete_secret_with_loaded(
         &state,
         &caller,
         loaded.vault.id,
-        &loaded.item,
+        &loaded.secret,
         purge,
         query_ver,
         action,
@@ -4687,16 +4314,16 @@ async fn delete_typed_item(
     .await
 }
 
-async fn restore_item_with_loaded(
+async fn restore_secret_with_loaded(
     state: &VaultServerState,
     caller: &CallerContext,
     vault_id: Id,
-    item: &VaultItem,
+    secret: &VaultSecret,
     body: &Bytes,
 ) -> Response {
     let expected_row_version = match parse_optional_row_version(body) {
         Ok(Some(v)) => v,
-        Ok(None) => item.row_version,
+        Ok(None) => secret.row_version,
         Err(resp) => return resp,
     };
     let now = match now_micros() {
@@ -4708,17 +4335,17 @@ async fn restore_item_with_loaded(
         Some(vault_id),
         "item.restore",
         Some("item"),
-        Some(item.id),
+        Some(secret.id),
         AuditOutcome::Ok,
         None,
         now,
     );
     match state
         .vault_store
-        .restore_item(
+        .restore_secret(
             caller.tenant_id,
             vault_id,
-            item.id,
+            secret.id,
             expected_row_version,
             now,
             Some(audit),
@@ -4730,75 +4357,15 @@ async fn restore_item_with_loaded(
     }
 }
 
-async fn restore_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:write") {
-        return resp;
-    }
-    if let Err(resp) = state.require_unlocked_kek().await {
-        return resp;
-    }
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let pre = match pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::Write,
-        "item.restore",
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        VaultCapability::Write,
-        "item.restore",
-    )
-    .await
-    {
-        return resp;
-    }
-    restore_item_with_loaded(&state, &caller, vault.id, &item, &body).await
-}
-
-async fn restore_typed_item(
+async fn restore_typed_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
-    route_kind: VaultItemKind,
+    route_kind: VaultSecretKind,
     raw_name_or_id: String,
     body: Bytes,
 ) -> Response {
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
@@ -4813,24 +4380,24 @@ async fn restore_typed_item(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    restore_item_with_loaded(&state, &caller, loaded.vault.id, &loaded.item, &body).await
+    restore_secret_with_loaded(&state, &caller, loaded.vault.id, &loaded.secret, &body).await
 }
 
 async fn revoke_key_with_loaded(
     state: &VaultServerState,
     caller: &CallerContext,
     vault_id: Id,
-    item: &VaultItem,
+    secret: &VaultSecret,
     body: &Bytes,
 ) -> Response {
-    if item.item_kind != VaultItemKind::Key {
-        return fail(StatusCode::BAD_REQUEST, "not_a_key_item");
+    if secret.secret_kind != VaultSecretKind::Key {
+        return fail(StatusCode::BAD_REQUEST, "not_a_key_secret");
     }
     let expected_key_row_version = match parse_optional_row_version(body) {
         Ok(Some(v)) => v,
         Ok(None) => match state
             .vault_store
-            .read_key_meta(caller.tenant_id, vault_id, item.id)
+            .read_key_meta(caller.tenant_id, vault_id, secret.id)
             .await
         {
             Ok(km) => km.row_version,
@@ -4847,7 +4414,7 @@ async fn revoke_key_with_loaded(
         Some(vault_id),
         "key.revoke",
         Some("key"),
-        Some(item.id),
+        Some(secret.id),
         AuditOutcome::Ok,
         None,
         now,
@@ -4857,7 +4424,7 @@ async fn revoke_key_with_loaded(
         .revoke_key(
             caller.tenant_id,
             vault_id,
-            item.id,
+            secret.id,
             expected_key_row_version,
             caller.principal_kind,
             Some(caller.user_id),
@@ -4871,78 +4438,18 @@ async fn revoke_key_with_loaded(
     }
 }
 
-async fn revoke_key_item(
-    State(state): State<VaultServerState>,
-    Extension(caller): Extension<CallerContext>,
-    Path((vault_id, item_id)): Path<(Id, Id)>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = require_scope(&caller, "vault:delete") {
-        return resp;
-    }
-    if let Err(resp) = state.require_unlocked_kek().await {
-        return resp;
-    }
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
-    };
-    let pre = match pre_authorize_vault_or_scoped(
-        &state,
-        &caller,
-        &vault,
-        VaultCapability::Write,
-        "key.revoke",
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
-    let item = match state
-        .vault_store
-        .get_item(caller.tenant_id, vault_id, item_id)
-        .await
-    {
-        Ok(i) => i,
-        Err(StoreError::NotFound) if !pre.has_vault_level => {
-            return fail(StatusCode::FORBIDDEN, "forbidden");
-        }
-        Err(err) => return map_store_error(err),
-    };
-    if let Err(resp) = authorize_vault(
-        &state,
-        &caller,
-        &vault,
-        item.folder_id,
-        Some(item.id),
-        VaultCapability::Write,
-        "key.revoke",
-    )
-    .await
-    {
-        return resp;
-    }
-    revoke_key_with_loaded(&state, &caller, vault.id, &item, &body).await
-}
-
-async fn revoke_typed_key_item(
+async fn revoke_typed_key_secret(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     raw_vault: String,
     raw_name_or_id: String,
     body: Bytes,
 ) -> Response {
-    let loaded = match authorize_typed_item_access(
+    let loaded = match authorize_typed_secret_access(
         &state,
         &caller,
         &raw_vault,
-        VaultItemKind::Key,
+        VaultSecretKind::Key,
         &raw_name_or_id,
         "vault:delete",
         VaultCapability::Write,
@@ -4953,7 +4460,7 @@ async fn revoke_typed_key_item(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    revoke_key_with_loaded(&state, &caller, loaded.vault.id, &loaded.item, &body).await
+    revoke_key_with_loaded(&state, &caller, loaded.vault.id, &loaded.secret, &body).await
 }
 
 // ---------------------------------------------------------------------------
@@ -4964,9 +4471,9 @@ async fn filter_readable_links(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
-    links_raw: &[VaultItemLink],
+    links_raw: &[VaultSecretLink],
     now: Timestamp,
-) -> Result<Vec<ItemLinkDto>, Response> {
+) -> Result<Vec<SecretLinkDto>, Response> {
     let mut links = Vec::with_capacity(links_raw.len());
     for l in links_raw {
         let can_src = has_effective_capability(
@@ -5008,7 +4515,8 @@ async fn list_links(
     if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
-    let Ok(item_filter) = parse_optional_item_id_query(raw_query.as_deref().unwrap_or("")) else {
+    let Ok(secret_filter) = parse_optional_secret_id_query(raw_query.as_deref().unwrap_or(""))
+    else {
         return fail(StatusCode::BAD_REQUEST, "invalid_query");
     };
     let vault = match state
@@ -5032,10 +4540,10 @@ async fn list_links(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Some(item_id) = item_filter {
-        let item = match state
+    if let Some(secret_id) = secret_filter {
+        let secret = match state
             .vault_store
-            .get_item(caller.tenant_id, vault_id, item_id)
+            .get_secret(caller.tenant_id, vault_id, secret_id)
             .await
         {
             Ok(i) => i,
@@ -5048,8 +4556,8 @@ async fn list_links(
             &state,
             &caller,
             &vault,
-            item.folder_id,
-            Some(item.id),
+            secret.folder_id,
+            Some(secret.id),
             VaultCapability::ReadMeta,
             "link.list",
         )
@@ -5059,11 +4567,11 @@ async fn list_links(
         }
     }
 
-    let raw = match item_filter {
-        Some(item_id) => {
+    let raw = match secret_filter {
+        Some(secret_id) => {
             state
                 .vault_store
-                .list_item_links(caller.tenant_id, vault_id, item_id)
+                .list_secret_links(caller.tenant_id, vault_id, secret_id)
                 .await
         }
         None => {
@@ -5120,14 +4628,14 @@ async fn create_link(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let req: CreateItemLinkRequestDto = match parse_json_bytes(&body) {
+    let req: CreateSecretLinkRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
     for target in [req.source_id, req.target_id] {
-        let item = match state
+        let secret = match state
             .vault_store
-            .get_item(caller.tenant_id, vault_id, target)
+            .get_secret(caller.tenant_id, vault_id, target)
             .await
         {
             Ok(i) => i,
@@ -5140,8 +4648,8 @@ async fn create_link(
             &state,
             &caller,
             &vault,
-            item.folder_id,
-            Some(item.id),
+            secret.folder_id,
+            Some(secret.id),
             VaultCapability::Write,
             "link.create",
         )
@@ -5154,7 +4662,7 @@ async fn create_link(
         Ok(t) => t,
         Err(r) => return r,
     };
-    let link = VaultItemLink {
+    let link = VaultSecretLink {
         tenant_id: caller.tenant_id,
         vault_id,
         link_kind: req.link_kind,
@@ -5174,7 +4682,11 @@ async fn create_link(
         None,
         now,
     );
-    match state.vault_store.create_item_link(&link, Some(audit)).await {
+    match state
+        .vault_store
+        .create_secret_link(&link, Some(audit))
+        .await
+    {
         Ok(_) => match link_to_dto(&link) {
             Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
             Err(r) => r,
@@ -5187,14 +4699,14 @@ async fn create_link(
 ///
 /// # Errors
 /// Returns a `400 Bad Request` Axum [`Response`] if syntax, link kind, or UUIDs are invalid.
-pub fn parse_composite_link_id(raw: &str) -> Result<(ItemLinkKind, Id, Id), Response> {
+pub fn parse_composite_link_id(raw: &str) -> Result<(SecretLinkKind, Id, Id), Response> {
     let mut parts = raw.split(':');
     let (Some(kind_s), Some(src_s), Some(dst_s), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid_link_id"));
     };
-    let kind = ItemLinkKind::parse(kind_s)
+    let kind = SecretLinkKind::parse(kind_s)
         .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_link_id"))?;
     let src = Id::parse_str(src_s).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_link_id"))?;
     let dst = Id::parse_str(dst_s).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_link_id"))?;
@@ -5238,9 +4750,9 @@ async fn delete_link(
         Err(resp) => return resp,
     };
     for target in [source_id, target_id] {
-        let item = match state
+        let secret = match state
             .vault_store
-            .get_item(caller.tenant_id, vault_id, target)
+            .get_secret(caller.tenant_id, vault_id, target)
             .await
         {
             Ok(i) => i,
@@ -5253,8 +4765,8 @@ async fn delete_link(
             &state,
             &caller,
             &vault,
-            item.folder_id,
-            Some(item.id),
+            secret.folder_id,
+            Some(secret.id),
             VaultCapability::Write,
             "link.delete",
         )
@@ -5279,7 +4791,7 @@ async fn delete_link(
     );
     match state
         .vault_store
-        .delete_item_link(
+        .delete_secret_link(
             caller.tenant_id,
             vault_id,
             link_kind,
@@ -5301,7 +4813,7 @@ fn grant_to_dto(g: &VaultGrant) -> Result<GrantDto, Response> {
         vault_id: g.vault_id,
         scope_kind: g.scope_kind,
         folder_id: g.folder_id,
-        item_id: g.item_id,
+        secret_id: g.secret_id,
         principal_kind: g.principal_kind,
         principal_id: g.principal_id,
         effect: g.effect,
@@ -5366,9 +4878,9 @@ async fn list_grants(
 
 fn validate_grant_request(req: &CreateGrantRequestDto) -> Result<(), Response> {
     let valid_scope = match req.scope_kind {
-        GrantScopeKind::Vault => req.folder_id.is_none() && req.item_id.is_none(),
-        GrantScopeKind::Folder => req.folder_id.is_some() && req.item_id.is_none(),
-        GrantScopeKind::Item => req.folder_id.is_none() && req.item_id.is_some(),
+        GrantScopeKind::Vault => req.folder_id.is_none() && req.secret_id.is_none(),
+        GrantScopeKind::Folder => req.folder_id.is_some() && req.secret_id.is_none(),
+        GrantScopeKind::Item => req.folder_id.is_none() && req.secret_id.is_some(),
     };
     if !valid_scope {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid_grant_scope"));
@@ -5416,7 +4928,7 @@ fn build_grant_record(
         vault_id,
         scope_kind: req.scope_kind,
         folder_id: req.folder_id,
-        item_id: req.item_id,
+        secret_id: req.secret_id,
         principal_kind: req.principal_kind,
         principal_id: req.principal_id,
         effect: req.effect,
@@ -5474,7 +4986,7 @@ async fn create_grant(
         &caller,
         &vault,
         req.folder_id,
-        req.item_id,
+        req.secret_id,
         VaultCapability::Grant,
         "grant.create",
     )
@@ -5558,7 +5070,7 @@ async fn delete_grant(
         &caller,
         &vault,
         grant.folder_id,
-        grant.item_id,
+        grant.secret_id,
         VaultCapability::Grant,
         "grant.revoke",
     )
@@ -5662,7 +5174,7 @@ async fn list_changes(
             folder_id: c.folder_id,
             entity_kind: c.entity_kind,
             entity_id: c.entity_id,
-            item_kind: c.item_kind,
+            secret_kind: c.secret_kind,
             op: c.op,
             created_at,
         });

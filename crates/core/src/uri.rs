@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::types::VaultItemKind;
+use crate::types::VaultSecretKind;
 
 /// Maximum UTF-8 byte length of a [`VaultPath`].
 pub const MAX_VAULT_PATH_BYTES: usize = 1024;
@@ -146,9 +146,9 @@ impl AsRef<str> for VaultPath {
 pub struct VgUri {
     /// Target vault slug.
     pub vault_slug: VaultSlug,
-    /// Item kind (`secrets`, `logins`, `keys`, `certificates`, `notes`, or `passkeys`).
-    pub kind: VaultItemKind,
-    /// Validated hierarchical item path.
+    /// Secret kind (`secrets`, `logins`, `keys`, `certificates`, `notes`, or `passkeys`).
+    pub kind: VaultSecretKind,
+    /// Validated hierarchical secret path.
     pub path: VaultPath,
     /// Optional `#field` selector (strictly forbidden for `Key` and `Certificate`).
     pub field: Option<String>,
@@ -162,7 +162,7 @@ impl VgUri {
     /// or violates fragment bounds/characters.
     pub fn new(
         vault_slug: VaultSlug,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         path: VaultPath,
         field: Option<String>,
     ) -> Result<Self, UriError> {
@@ -197,12 +197,12 @@ impl VgUri {
 
         let (kind_str, path_str) = kind_and_path.split_once('/').ok_or(UriError::InvalidUri)?;
         let kind = match kind_str {
-            "secrets" => VaultItemKind::Secret,
-            "logins" => VaultItemKind::Login,
-            "keys" => VaultItemKind::Key,
-            "certificates" => VaultItemKind::Certificate,
-            "notes" => VaultItemKind::Note,
-            "passkeys" => VaultItemKind::Passkey,
+            "secrets" => VaultSecretKind::Secret,
+            "logins" => VaultSecretKind::Login,
+            "keys" => VaultSecretKind::Key,
+            "certificates" => VaultSecretKind::Certificate,
+            "notes" => VaultSecretKind::Note,
+            "passkeys" => VaultSecretKind::Passkey,
             _ => return Err(UriError::UnknownKind),
         };
 
@@ -224,8 +224,8 @@ impl VgUri {
     }
 }
 
-fn validate_fragment(kind: VaultItemKind, fragment: &str) -> Result<(), UriError> {
-    if matches!(kind, VaultItemKind::Key | VaultItemKind::Certificate) {
+fn validate_fragment(kind: VaultSecretKind, fragment: &str) -> Result<(), UriError> {
+    if matches!(kind, VaultSecretKind::Key | VaultSecretKind::Certificate) {
         return Err(UriError::InvalidFragment);
     }
     if fragment.is_empty()

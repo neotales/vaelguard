@@ -33,19 +33,19 @@ use vaelsguard_client::{
     upsert_slot_factor_hint, validate_config_path,
 };
 use vaelsguard_core::api::{
-    ApiKeyMetaDto, AuditEntryDto, CertMetaInputDto, CreateApiKeyRequestDto, CreateItemRequestDto,
-    CreateVaultRequestDto, CustomFieldKindDto, FolderDto, ItemDetailDto, ItemPayloadDto,
-    ItemSummaryDto, ItemVersionMetaDto, KeyFormatDto, KeyMetaInputDto, MeResponseDto, MemberDto,
-    RevealItemResponseDto, RoleDto, SshKeyAlgDto, SshPrivateKeyDto, SystemStatusDto, TotpAlgDto,
-    UpdateItemRequestDto, VaultDto,
+    ApiKeyMetaDto, AuditEntryDto, CertMetaInputDto, CreateApiKeyRequestDto, CreateSecretRequestDto,
+    CreateVaultRequestDto, CustomFieldKindDto, FolderDto, KeyFormatDto, KeyMetaInputDto,
+    MeResponseDto, MemberDto, RevealSecretResponseDto, RoleDto, SecretDetailDto, SecretSummaryDto,
+    SecretVersionMetaDto, SshKeyAlgDto, SshPrivateKeyDto, SystemStatusDto, TotpAlgDto,
+    UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
 };
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, CustomField, CustomFieldKind, EncryptionMode,
     GrantEffect, HotpConfig, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage,
     KeyVisibility, LocalFactorKind, MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, PasskeyAlg, PasskeyBody,
     Payload, PayloadCodec, SecretBytes, SecretText, SshKeyAlg, SshPrivateKey, StoreKind, Timestamp,
-    TotpAlg, VaultAgentPolicy, VaultAgentToken, VaultAuditInput, VaultIcon, VaultItemKind,
-    VaultKind, VaultLocalUnlockSlot, VaultSecretTag, VaultSlug, VaultStore, floor_micros,
+    TotpAlg, VaultAgentPolicy, VaultAgentToken, VaultAuditInput, VaultIcon, VaultKind,
+    VaultLocalUnlockSlot, VaultSecretKind, VaultSecretTag, VaultSlug, VaultStore, floor_micros,
     format_rfc3339_micros, parse_rfc3339_micros, validate_agent_policy,
 };
 use vaelsguard_daemon::{
@@ -298,15 +298,15 @@ impl fmt::Debug for RevealedPayload {
 
 /// Active revealed entry state, wiped on Hide, entry switch, mode switch, or `lock()`.
 pub struct RevealedSecret {
-    /// Item UUID.
-    pub item_id: Id,
-    /// Item kind.
-    pub item_kind: VaultItemKind,
+    /// Secret UUID.
+    pub secret_id: Id,
+    /// Secret kind.
+    pub secret_kind: VaultSecretKind,
     /// Version number decrypted.
     pub version_num: u64,
     /// Zeroizing decrypted payload.
     pub payload: RevealedPayload,
-    /// Encrypted custom fields decoded alongside this item.
+    /// Encrypted custom fields decoded alongside this secret.
     pub custom_fields: Vec<RevealedCustomField>,
     /// Whether the login entry configures RFC 6238 TOTP.
     pub has_totp: bool,
@@ -321,8 +321,8 @@ pub struct RevealedSecret {
 impl fmt::Debug for RevealedSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RevealedSecret")
-            .field("item_id", &self.item_id)
-            .field("item_kind", &self.item_kind)
+            .field("secret_id", &self.secret_id)
+            .field("secret_kind", &self.secret_kind)
             .field("version_num", &self.version_num)
             .field("payload", &self.payload)
             .field("custom_field_count", &self.custom_fields.len())
@@ -336,7 +336,7 @@ impl fmt::Debug for RevealedSecret {
 impl RevealedSecret {
     /// Convert a decoded domain [`Payload`] into a zeroizing [`RevealedSecret`].
     #[must_use]
-    pub fn from_payload(item_id: Id, version_num: u64, payload: Payload) -> Self {
+    pub fn from_payload(secret_id: Id, version_num: u64, payload: Payload) -> Self {
         let mut custom_fields_raw: Vec<CustomField> = Vec::new();
         let mut hotp_cfg: Option<HotpConfig> = None;
 
@@ -357,9 +357,9 @@ impl RevealedSecret {
         let has_hotp = hotp_cfg.is_some();
         let hotp_counter = hotp_cfg.as_ref().map(|h| h.counter);
 
-        let (item_kind, revealed_payload) = match base_payload {
+        let (secret_kind, revealed_payload) = match base_payload {
             Payload::Secret(s) => (
-                VaultItemKind::Secret,
+                VaultSecretKind::Secret,
                 match s {
                     vaelsguard_core::SecretBody::Opaque(value) => {
                         RevealedPayload::SecretOpaque { value }
@@ -382,7 +382,7 @@ impl RevealedSecret {
                 let password = SecretText::from_utf8(l.password.expose()).unwrap_or_default();
                 let notes = SecretText::from_utf8(l.notes.expose()).unwrap_or_default();
                 (
-                    VaultItemKind::Login,
+                    VaultSecretKind::Login,
                     RevealedPayload::Login {
                         username,
                         password,
@@ -393,7 +393,7 @@ impl RevealedSecret {
                 )
             }
             Payload::Certificate(c) => (
-                VaultItemKind::Certificate,
+                VaultSecretKind::Certificate,
                 RevealedPayload::Certificate {
                     encoding: c.encoding,
                     leaf: c.leaf,
@@ -435,12 +435,12 @@ impl RevealedSecret {
                         }
                     }
                 };
-                (VaultItemKind::Key, revealed_key)
+                (VaultSecretKind::Key, revealed_key)
             }
             Payload::Note(n) => {
                 custom_fields_raw.extend(n.custom_fields);
                 (
-                    VaultItemKind::Note,
+                    VaultSecretKind::Note,
                     RevealedPayload::Note {
                         body: SecretText::from_utf8(n.body.expose()).unwrap_or_default(),
                         tags: n.tags,
@@ -450,7 +450,7 @@ impl RevealedSecret {
             Payload::Passkey(p) => {
                 custom_fields_raw.extend(p.custom_fields);
                 (
-                    VaultItemKind::Passkey,
+                    VaultSecretKind::Passkey,
                     RevealedPayload::Passkey {
                         rp_id: p.rp_id,
                         rp_name: p.rp_name,
@@ -467,7 +467,7 @@ impl RevealedSecret {
                 )
             }
             _ => (
-                VaultItemKind::Secret,
+                VaultSecretKind::Secret,
                 RevealedPayload::SecretOpaque {
                     value: SecretBytes::new(Vec::new()),
                 },
@@ -480,8 +480,8 @@ impl RevealedSecret {
             .collect();
         let display_text = format_revealed_display_text(&revealed_payload);
         Self {
-            item_id,
-            item_kind,
+            secret_id,
+            secret_kind,
             version_num,
             payload: revealed_payload,
             custom_fields,
@@ -492,14 +492,14 @@ impl RevealedSecret {
         }
     }
 
-    /// Convert a decoded [`ItemPayloadDto`] into a zeroizing [`RevealedSecret`].
+    /// Convert a decoded [`VaultPayloadDto`] into a zeroizing [`RevealedSecret`].
     #[must_use]
-    pub fn from_dto(item_id: Id, version_num: u64, dto: ItemPayloadDto) -> Self {
-        let item_kind = dto.item_kind();
+    pub fn from_dto(secret_id: Id, version_num: u64, dto: VaultPayloadDto) -> Self {
+        let secret_kind = dto.secret_kind();
         let mut has_totp = false;
         let mut custom_fields_raw: Vec<RevealedCustomField> = Vec::new();
         let payload = match dto {
-            ItemPayloadDto::Secret(s) => match s {
+            VaultPayloadDto::Secret(s) => match s {
                 vaelsguard_core::api::SecretPayloadDto::Opaque { value } => {
                     RevealedPayload::SecretOpaque {
                         value: value.into_inner(),
@@ -517,7 +517,7 @@ impl RevealedSecret {
                     }
                 }
             },
-            ItemPayloadDto::Login(l) => {
+            VaultPayloadDto::Login(l) => {
                 has_totp = l.totp.is_some();
                 custom_fields_raw = l
                     .custom_fields
@@ -545,12 +545,12 @@ impl RevealedSecret {
                     notes: l.notes.into_inner(),
                 }
             }
-            ItemPayloadDto::Certificate(c) => RevealedPayload::Certificate {
+            VaultPayloadDto::Certificate(c) => RevealedPayload::Certificate {
                 encoding: c.encoding,
                 leaf: c.leaf.0,
                 chain_len: c.chain.len(),
             },
-            ItemPayloadDto::Key(k) => match k.body {
+            VaultPayloadDto::Key(k) => match k.body {
                 KeyFormatDto::GenericRaw { bytes } => RevealedPayload::Key {
                     key_usage: k.key_usage,
                     visibility: k.visibility,
@@ -584,7 +584,7 @@ impl RevealedSecret {
                     }
                 }
             },
-            ItemPayloadDto::Note(n) => {
+            VaultPayloadDto::Note(n) => {
                 custom_fields_raw = n
                     .custom_fields
                     .into_iter()
@@ -611,8 +611,8 @@ impl RevealedSecret {
         };
         let display_text = format_revealed_display_text(&payload);
         Self {
-            item_id,
-            item_kind,
+            secret_id,
+            secret_kind,
             version_num,
             payload,
             custom_fields: custom_fields_raw,
@@ -768,8 +768,8 @@ pub struct AgentPolicySummary {
     pub folder_id: Option<Id>,
     /// Include descendant folders.
     pub include_subfolders: bool,
-    /// Optional item scope.
-    pub item_id: Option<Id>,
+    /// Optional secret scope.
+    pub secret_id: Option<Id>,
     /// Optional non-regex path pattern.
     pub path_pattern: Option<String>,
     /// Optional KV tag key scope.
@@ -803,7 +803,7 @@ impl AgentPolicySummary {
             effect: p.effect,
             folder_id: p.folder_id,
             include_subfolders: p.include_subfolders,
-            item_id: p.item_id,
+            secret_id: p.secret_id,
             path_pattern: p.path_pattern.clone(),
             tag_key: p.tag_key.clone(),
             tag_value: p.tag_value.clone(),
@@ -826,7 +826,7 @@ impl AgentPolicySummary {
             effect: d.effect,
             folder_id: None,
             include_subfolders: false,
-            item_id: None,
+            secret_id: None,
             path_pattern: d.path_pattern,
             tag_key: None,
             tag_value: None,
@@ -1150,13 +1150,13 @@ fn validate_key_algorithm_fips(key_usage: KeyUsage, algorithm: &str) -> Result<(
     Ok(())
 }
 
-fn validate_desktop_item_request_fips(
-    payload: Option<&ItemPayloadDto>,
+fn validate_desktop_secret_request_fips(
+    payload: Option<&VaultPayloadDto>,
     key_meta_in: Option<&KeyMetaInputDto>,
 ) -> Result<(), ClientError> {
     if let Some(p) = payload {
         match p {
-            ItemPayloadDto::Login(login) => {
+            VaultPayloadDto::Login(login) => {
                 if let Some(ref totp) = login.totp
                     && totp.alg == TotpAlgDto::Sha1
                 {
@@ -1165,7 +1165,7 @@ fn validate_desktop_item_request_fips(
                     ));
                 }
             }
-            ItemPayloadDto::Key(k) => {
+            VaultPayloadDto::Key(k) => {
                 if matches!(
                     k.body,
                     KeyFormatDto::SshParsed {
@@ -1179,9 +1179,9 @@ fn validate_desktop_item_request_fips(
                 }
                 validate_key_algorithm_fips(k.key_usage, &k.algorithm)?;
             }
-            ItemPayloadDto::Secret(_)
-            | ItemPayloadDto::Certificate(_)
-            | ItemPayloadDto::Note(_) => {}
+            VaultPayloadDto::Secret(_)
+            | VaultPayloadDto::Certificate(_)
+            | VaultPayloadDto::Note(_) => {}
         }
     }
     if let Some(km) = key_meta_in {
@@ -1239,7 +1239,7 @@ fn validate_desktop_payload_fips(
         | Payload::Note(_)
         | Payload::Certificate(_)
         | Payload::FolderLabel(_)
-        | Payload::ItemMetadata(_)
+        | Payload::SecretMetadata(_)
         | Payload::AttachmentMeta(_)
         | Payload::WrappedDek(_)
         | Payload::PrincipalKeyBackup(_)
@@ -1569,21 +1569,21 @@ pub struct DesktopBackend {
     folders: Vec<FolderDto>,
     folder_icon_ids: HashMap<Id, Option<String>>,
     selected_folder_id: Option<Id>,
-    kind_filter: Option<VaultItemKind>,
+    kind_filter: Option<VaultSecretKind>,
     tag_filter: Option<(String, Option<String>)>,
     vault_tags: Vec<(String, Option<String>)>,
-    item_tags_by_id: HashMap<Id, Vec<(String, Option<String>)>>,
+    secret_tags_by_id: HashMap<Id, Vec<(String, Option<String>)>>,
     icons: Vec<VaultIcon>,
-    item_icon_ids: HashMap<Id, Option<String>>,
+    secret_icon_ids: HashMap<Id, Option<String>>,
     search_query: String,
-    all_vault_items: Vec<ItemSummaryDto>,
-    items: Vec<ItemSummaryDto>,
+    all_vault_secrets: Vec<SecretSummaryDto>,
+    secrets: Vec<SecretSummaryDto>,
     vault_refresh_count: u64,
-    selected_detail: Option<ItemDetailDto>,
-    selected_item_icon_id: Option<String>,
-    selected_item_tags: Vec<VaultSecretTag>,
+    selected_detail: Option<SecretDetailDto>,
+    selected_secret_icon_id: Option<String>,
+    selected_secret_tags: Vec<VaultSecretTag>,
     selected_attachments: Vec<AttachmentMetaSummary>,
-    selected_versions: Vec<ItemVersionMetaDto>,
+    selected_versions: Vec<SecretVersionMetaDto>,
     revealed: Option<RevealedSecret>,
     totp_code: Option<TotpCode>,
     totp_expires_at: Option<u64>,
@@ -1618,7 +1618,7 @@ impl fmt::Debug for DesktopBackend {
             .field("daemon_connected", &self.is_daemon_connected())
             .field("remote_connected", &self.is_remote_connected())
             .field("vault_count", &self.vaults.len())
-            .field("item_count", &self.items.len())
+            .field("secret_count", &self.secrets.len())
             .field("has_revealed", &self.revealed.is_some())
             .field("has_totp_code", &self.totp_code.is_some())
             .field("has_hotp_code", &self.hotp_code.is_some())
@@ -1692,16 +1692,16 @@ impl DesktopBackend {
             kind_filter: None,
             tag_filter: None,
             vault_tags: Vec::new(),
-            item_tags_by_id: HashMap::new(),
+            secret_tags_by_id: HashMap::new(),
             icons: Vec::new(),
-            item_icon_ids: HashMap::new(),
+            secret_icon_ids: HashMap::new(),
             search_query: String::new(),
-            all_vault_items: Vec::new(),
-            items: Vec::new(),
+            all_vault_secrets: Vec::new(),
+            secrets: Vec::new(),
             vault_refresh_count: 0,
             selected_detail: None,
-            selected_item_icon_id: None,
-            selected_item_tags: Vec::new(),
+            selected_secret_icon_id: None,
+            selected_secret_tags: Vec::new(),
             selected_attachments: Vec::new(),
             selected_versions: Vec::new(),
             revealed: None,
@@ -2013,9 +2013,9 @@ impl DesktopBackend {
         self.vaults.iter().find(|v| v.id == id)
     }
 
-    /// Active item kind filter (`None` means all 6 kinds).
+    /// Active secret kind filter (`None` means all 6 kinds).
     #[must_use]
-    pub const fn kind_filter(&self) -> Option<VaultItemKind> {
+    pub const fn kind_filter(&self) -> Option<VaultSecretKind> {
         self.kind_filter
     }
 
@@ -2051,10 +2051,12 @@ impl DesktopBackend {
             .and_then(|v| v.as_deref())
     }
 
-    /// Look up the `icon_id` assigned to an item.
+    /// Look up the `icon_id` assigned to a secret.
     #[must_use]
-    pub fn item_icon_id(&self, item_id: Id) -> Option<&str> {
-        self.item_icon_ids.get(&item_id).and_then(|v| v.as_deref())
+    pub fn secret_icon_id(&self, secret_id: Id) -> Option<&str> {
+        self.secret_icon_ids
+            .get(&secret_id)
+            .and_then(|v| v.as_deref())
     }
 
     /// Current entry search query.
@@ -2065,11 +2067,11 @@ impl DesktopBackend {
 
     /// Filtered entry summaries in the active vault.
     #[must_use]
-    pub fn items(&self) -> &[ItemSummaryDto] {
-        &self.items
+    pub fn secrets(&self) -> &[SecretSummaryDto] {
+        &self.secrets
     }
 
-    /// Number of vault-level item decryption/query refreshes executed on this backend.
+    /// Number of vault-level secret decryption/query refreshes executed on this backend.
     #[must_use]
     pub const fn vault_refresh_count(&self) -> u64 {
         self.vault_refresh_count
@@ -2081,33 +2083,33 @@ impl DesktopBackend {
         &self.folders
     }
 
-    /// Detailed metadata for the selected item (never carries secret payload).
+    /// Detailed metadata for the selected secret (never carries secret payload).
     #[must_use]
-    pub const fn selected_detail(&self) -> Option<&ItemDetailDto> {
+    pub const fn selected_detail(&self) -> Option<&SecretDetailDto> {
         self.selected_detail.as_ref()
     }
 
-    /// Optional icon ID assigned to the currently selected item.
+    /// Optional icon ID assigned to the currently selected secret.
     #[must_use]
-    pub fn selected_item_icon_id(&self) -> Option<&str> {
-        self.selected_item_icon_id.as_deref()
+    pub fn selected_secret_icon_id(&self) -> Option<&str> {
+        self.selected_secret_icon_id.as_deref()
     }
 
-    /// KV/plain tags attached to the currently selected item.
+    /// KV/plain tags attached to the currently selected secret.
     #[must_use]
-    pub fn selected_item_tags(&self) -> &[VaultSecretTag] {
-        &self.selected_item_tags
+    pub fn selected_secret_tags(&self) -> &[VaultSecretTag] {
+        &self.selected_secret_tags
     }
 
-    /// Attachment metadata list for the currently selected item (blobs never preloaded).
+    /// Attachment metadata list for the currently selected secret (blobs never preloaded).
     #[must_use]
     pub fn selected_attachments(&self) -> &[AttachmentMetaSummary] {
         &self.selected_attachments
     }
 
-    /// Version history for the selected item.
+    /// Version history for the selected secret.
     #[must_use]
-    pub fn selected_versions(&self) -> &[ItemVersionMetaDto] {
+    pub fn selected_versions(&self) -> &[SecretVersionMetaDto] {
         &self.selected_versions
     }
 
@@ -2304,21 +2306,21 @@ impl DesktopBackend {
         self.wipe_transient_secrets();
         self.search_query.clear();
         self.vaults.clear();
-        self.all_vault_items.clear();
-        self.items.clear();
+        self.all_vault_secrets.clear();
+        self.secrets.clear();
         self.folders.clear();
         self.folder_icon_ids.clear();
         self.selected_folder_id = None;
         self.kind_filter = None;
         self.tag_filter = None;
         self.vault_tags.clear();
-        self.item_tags_by_id.clear();
+        self.secret_tags_by_id.clear();
         self.icons.clear();
-        self.item_icon_ids.clear();
+        self.secret_icon_ids.clear();
         self.selected_vault_id = None;
         self.selected_detail = None;
-        self.selected_item_icon_id = None;
-        self.selected_item_tags.clear();
+        self.selected_secret_icon_id = None;
+        self.selected_secret_tags.clear();
         self.selected_attachments.clear();
         self.selected_versions.clear();
         self.agent_policies.clear();
@@ -2396,21 +2398,21 @@ impl DesktopBackend {
         self.wipe_remote_session_and_caches();
     }
 
-    /// Re-compute [`Self::items`] purely in memory from the cached vault item list using the
+    /// Re-compute [`Self::secrets`] purely in memory from the cached vault secret list using the
     /// active kind, folder, search-query, and KV tag filters (zero SQLite queries or decryption).
-    pub fn apply_item_filters(&mut self) {
+    pub fn apply_secret_filters(&mut self) {
         let q_trimmed = self.search_query.trim();
         let q_lower = (!q_trimmed.is_empty()).then(|| q_trimmed.to_ascii_lowercase());
         let kind_filter = self.kind_filter;
         let folder_filter = self.selected_folder_id;
         let tag_filter = self.tag_filter.as_ref();
 
-        self.items = self
-            .all_vault_items
+        self.secrets = self
+            .all_vault_secrets
             .iter()
             .filter(|it| {
                 if let Some(k) = kind_filter
-                    && it.item_kind != k
+                    && it.secret_kind != k
                 {
                     return false;
                 }
@@ -2430,7 +2432,7 @@ impl DesktopBackend {
                     }
                 }
                 if let Some((tk, tv)) = tag_filter {
-                    let matched = self.item_tags_by_id.get(&it.id).is_some_and(|tags| {
+                    let matched = self.secret_tags_by_id.get(&it.id).is_some_and(|tags| {
                         tags.iter().any(|(k, v)| {
                             k == tk
                                 && match tv {
@@ -2449,28 +2451,28 @@ impl DesktopBackend {
             .collect();
     }
 
-    /// Update the item kind filter (`None` = All) in memory.
-    pub fn set_kind_filter(&mut self, kind: Option<VaultItemKind>) {
+    /// Update the secret kind filter (`None` = All) in memory.
+    pub fn set_kind_filter(&mut self, kind: Option<VaultSecretKind>) {
         self.kind_filter = kind;
-        self.apply_item_filters();
+        self.apply_secret_filters();
     }
 
     /// Update the active group/folder filter (`None` = All groups) in memory.
     pub fn set_folder_filter(&mut self, folder_id: Option<Id>) {
         self.selected_folder_id = folder_id;
-        self.apply_item_filters();
+        self.apply_secret_filters();
     }
 
     /// Update the active KV tag filter (`None` = All tags) in memory.
     pub fn set_tag_filter(&mut self, tag: Option<(String, Option<String>)>) {
         self.tag_filter = tag;
-        self.apply_item_filters();
+        self.apply_secret_filters();
     }
 
-    /// Update the item search query string and filter cached items in memory.
+    /// Update the secret search query string and filter cached secrets in memory.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
-        self.apply_item_filters();
+        self.apply_secret_filters();
     }
 
     // -----------------------------------------------------------------------
@@ -3983,11 +3985,11 @@ impl DesktopBackend {
         {
             created.row_version = created.row_version.saturating_add(1);
         }
-        self.refresh_items().await?;
+        self.refresh_secrets().await?;
         Ok(created)
     }
 
-    /// Rename a group by creating the renamed group, migrating any child groups/items, and
+    /// Rename a group by creating the renamed group, migrating any child groups/secrets, and
     /// trashing the old empty group (preserving notes, parent, icon, `cert_meta`, and `key_meta`).
     /// Rejects groups containing revoked keys before mutating, and rolls back created/moved
     /// records if migration fails.
@@ -4002,7 +4004,7 @@ impl DesktopBackend {
         new_name: &str,
         expected_row_version: u64,
     ) -> Result<FolderDto, ClientError> {
-        struct PendingItemMove {
+        struct PendingSecretMove {
             id: Id,
             path: String,
             title: Option<String>,
@@ -4035,18 +4037,18 @@ impl DesktopBackend {
             .filter(|f| f.parent_id == Some(folder_id))
             .collect();
 
-        let all_items = local.list_items(vault_id, None, false, None).await?;
-        let folder_items: Vec<ItemSummaryDto> = all_items
+        let all_secrets = local.list_secrets(vault_id, None, false, None).await?;
+        let folder_secrets: Vec<SecretSummaryDto> = all_secrets
             .into_iter()
             .filter(|i| i.folder_id == Some(folder_id))
             .collect();
 
-        // Pre-validate every item in the group (e.g. revoked keys) and load metadata/payloads
+        // Pre-validate every secret in the group (e.g. revoked keys) and load metadata/payloads
         // BEFORE creating any new folder or mutating state.
-        let mut pending_items = Vec::with_capacity(folder_items.len());
-        for it in folder_items {
-            let detail = local.get_item(vault_id, it.id).await?;
-            if it.item_kind == VaultItemKind::Key
+        let mut pending_secrets = Vec::with_capacity(folder_secrets.len());
+        for it in folder_secrets {
+            let detail = local.get_secret(vault_id, it.id).await?;
+            if it.secret_kind == VaultSecretKind::Key
                 && detail
                     .key_meta
                     .as_ref()
@@ -4054,7 +4056,9 @@ impl DesktopBackend {
             {
                 return Err(ClientError::KeyRevoked);
             }
-            let payload = local.reveal_item_payload_for_agent(vault_id, it.id).await?;
+            let payload = local
+                .reveal_secret_payload_for_agent(vault_id, it.id)
+                .await?;
             let key_meta = detail.key_meta.map(|km| KeyMetaInputDto {
                 key_usage: km.key_usage,
                 visibility: km.visibility,
@@ -4072,7 +4076,7 @@ impl DesktopBackend {
                 not_before: cm.not_before,
                 not_after: cm.not_after,
             });
-            pending_items.push(PendingItemMove {
+            pending_secrets.push(PendingSecretMove {
                 id: it.id,
                 path: it.path,
                 title: it.title,
@@ -4109,7 +4113,7 @@ impl DesktopBackend {
             }
         }
 
-        struct PendingItemRollback {
+        struct PendingSecretRollback {
             id: Id,
             path: String,
             title: Option<String>,
@@ -4121,7 +4125,8 @@ impl DesktopBackend {
         }
 
         let mut moved_folders: Vec<(Id, u64)> = Vec::with_capacity(child_folders.len());
-        let mut moved_items: Vec<PendingItemRollback> = Vec::with_capacity(pending_items.len());
+        let mut moved_secrets: Vec<PendingSecretRollback> =
+            Vec::with_capacity(pending_secrets.len());
 
         for child in child_folders {
             match local
@@ -4141,8 +4146,8 @@ impl DesktopBackend {
             }
         }
 
-        for p in pending_items {
-            let rollback_info = PendingItemRollback {
+        for p in pending_secrets {
+            let rollback_info = PendingSecretRollback {
                 id: p.id,
                 path: p.path.clone(),
                 title: p.title.clone(),
@@ -4153,7 +4158,7 @@ impl DesktopBackend {
                 cert_meta: p.cert_meta.clone(),
             };
             match local
-                .update_item_payload(
+                .update_secret_payload(
                     vault_id,
                     p.id,
                     Some(new_group.id),
@@ -4171,26 +4176,27 @@ impl DesktopBackend {
                 Ok(updated) => {
                     let mut rb = rollback_info;
                     rb.cur_row_version = updated.row_version;
-                    moved_items.push(rb);
+                    moved_secrets.push(rb);
                 }
                 Err(e) => {
-                    for item in moved_items.into_iter().rev() {
-                        if let Ok(rb_payload) =
-                            local.reveal_item_payload_for_agent(vault_id, item.id).await
+                    for secret in moved_secrets.into_iter().rev() {
+                        if let Ok(rb_payload) = local
+                            .reveal_secret_payload_for_agent(vault_id, secret.id)
+                            .await
                         {
                             let _ = local
-                                .update_item_payload(
+                                .update_secret_payload(
                                     vault_id,
-                                    item.id,
+                                    secret.id,
                                     Some(folder_id),
-                                    &item.path,
-                                    item.title.as_deref(),
-                                    item.tags,
-                                    item.summary.as_deref(),
+                                    &secret.path,
+                                    secret.title.as_deref(),
+                                    secret.tags,
+                                    secret.summary.as_deref(),
                                     rb_payload,
-                                    item.key_meta.as_ref(),
-                                    item.cert_meta.as_ref(),
-                                    item.cur_row_version,
+                                    secret.key_meta.as_ref(),
+                                    secret.cert_meta.as_ref(),
+                                    secret.cur_row_version,
                                 )
                                 .await;
                         }
@@ -4210,22 +4216,24 @@ impl DesktopBackend {
             .trash_group(vault_id, folder_id, expected_row_version)
             .await
         {
-            for item in moved_items.into_iter().rev() {
-                if let Ok(rb_payload) = local.reveal_item_payload_for_agent(vault_id, item.id).await
+            for secret in moved_secrets.into_iter().rev() {
+                if let Ok(rb_payload) = local
+                    .reveal_secret_payload_for_agent(vault_id, secret.id)
+                    .await
                 {
                     let _ = local
-                        .update_item_payload(
+                        .update_secret_payload(
                             vault_id,
-                            item.id,
+                            secret.id,
                             Some(folder_id),
-                            &item.path,
-                            item.title.as_deref(),
-                            item.tags,
-                            item.summary.as_deref(),
+                            &secret.path,
+                            secret.title.as_deref(),
+                            secret.tags,
+                            secret.summary.as_deref(),
                             rb_payload,
-                            item.key_meta.as_ref(),
-                            item.cert_meta.as_ref(),
-                            item.cur_row_version,
+                            secret.key_meta.as_ref(),
+                            secret.cert_meta.as_ref(),
+                            secret.cur_row_version,
                         )
                         .await;
                 }
@@ -4242,7 +4250,7 @@ impl DesktopBackend {
         if self.selected_folder_id == Some(folder_id) {
             self.selected_folder_id = Some(new_group.id);
         }
-        self.refresh_items().await?;
+        self.refresh_secrets().await?;
         Ok(new_group)
     }
 
@@ -4261,7 +4269,7 @@ impl DesktopBackend {
         let _ = local
             .move_group(vault_id, folder_id, new_parent_id, expected_row_version)
             .await?;
-        self.refresh_items().await
+        self.refresh_secrets().await
     }
 
     /// Soft-delete (trash) an empty group.
@@ -4281,7 +4289,7 @@ impl DesktopBackend {
         if self.selected_folder_id == Some(folder_id) {
             self.selected_folder_id = None;
         }
-        self.refresh_items().await
+        self.refresh_secrets().await
     }
 
     /// Assign or clear a built-in or custom icon on a group.
@@ -4299,31 +4307,31 @@ impl DesktopBackend {
         let _ = local
             .set_group_icon(vault_id, folder_id, icon_id, expected_row_version)
             .await?;
-        self.refresh_items().await
+        self.refresh_secrets().await
     }
 
-    /// Replace KV/plain tags on an item (`vault_secret_tags`).
+    /// Replace KV/plain tags on a secret (`vault_secret_tags`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, validation failure, or DB failure.
-    pub async fn set_item_tags(
+    pub async fn set_secret_tags(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         tags: &[(&str, Option<&str>)],
     ) -> Result<(), ClientError> {
         {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            let _ = local.set_item_tags(vault_id, item_id, tags).await?;
+            let _ = local.set_secret_tags(vault_id, secret_id, tags).await?;
         }
-        self.refresh_items().await?;
+        self.refresh_secrets().await?;
         if self
             .selected_detail
             .as_ref()
-            .is_some_and(|d| d.item.id == item_id)
+            .is_some_and(|d| d.secret.id == secret_id)
         {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            self.selected_item_tags = local.list_item_tags(vault_id, item_id).await?;
+            self.selected_secret_tags = local.list_secret_tags(vault_id, secret_id).await?;
         }
         Ok(())
     }
@@ -4363,30 +4371,30 @@ impl DesktopBackend {
         self.import_custom_icon_bytes(vault_id, slug, &raw).await
     }
 
-    /// Assign or clear an icon (`BUILTIN_ICONS` slug or custom `VaultIcon.id`) on an item.
+    /// Assign or clear an icon (`BUILTIN_ICONS` slug or custom `VaultIcon.id`) on a secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, invalid icon ID, or conflict.
-    pub async fn set_item_icon(
+    pub async fn set_secret_icon(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         icon_id: Option<&str>,
     ) -> Result<(), ClientError> {
         let expected_rv = {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            let item = local
+            let secret = local
                 .store()
-                .get_item(local.tenant_id(), vault_id, item_id)
+                .get_secret(local.tenant_id(), vault_id, secret_id)
                 .await?;
-            item.row_version
+            secret.row_version
         };
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let _ = local
-            .set_item_icon(vault_id, item_id, icon_id, expected_rv)
+            .set_secret_icon(vault_id, secret_id, icon_id, expected_rv)
             .await?;
-        self.refresh_items().await?;
-        let _ = self.select_item(vault_id, item_id).await?;
+        self.refresh_secrets().await?;
+        let _ = self.select_secret(vault_id, secret_id).await?;
         Ok(())
     }
 
@@ -4394,66 +4402,69 @@ impl DesktopBackend {
     // Custom Fields, Attachments, Passkeys & Live TOTP / HOTP
     // -----------------------------------------------------------------------
 
-    /// Replace encrypted custom fields on any of the 6 item kinds (`Secret`, `Login`, `Cert`,
+    /// Replace encrypted custom fields on any of the 6 secret kinds (`Secret`, `Login`, `Cert`,
     /// `Key`, `Note`, `Passkey`) and refresh metadata + revealed view if open.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, codec violation, or DB failure.
-    pub async fn set_item_custom_fields(
+    pub async fn set_secret_custom_fields(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         fields: Vec<CustomField>,
     ) -> Result<(), ClientError> {
-        let was_revealed = self.revealed.as_ref().is_some_and(|r| r.item_id == item_id);
+        let was_revealed = self
+            .revealed
+            .as_ref()
+            .is_some_and(|r| r.secret_id == secret_id);
         let expected_rv = {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
             local
                 .store()
-                .get_item(local.tenant_id(), vault_id, item_id)
+                .get_secret(local.tenant_id(), vault_id, secret_id)
                 .await?
                 .row_version
         };
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let _ = local
-            .set_item_custom_fields(vault_id, item_id, fields, expected_rv)
+            .set_secret_custom_fields(vault_id, secret_id, fields, expected_rv)
             .await?;
         self.refresh_active().await?;
-        let _ = self.select_item(vault_id, item_id).await?;
+        let _ = self.select_secret(vault_id, secret_id).await?;
         if was_revealed {
-            let _ = self.reveal_item(vault_id, item_id, None).await?;
+            let _ = self.reveal_secret(vault_id, secret_id, None).await?;
         }
         Ok(())
     }
 
-    /// Attach raw encrypted bytes (`<= 16 MiB`) to an item.
+    /// Attach raw encrypted bytes (`<= 16 MiB`) to a secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, oversized payload, unsafe filename, or DB error.
     pub async fn put_attachment_bytes(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         filename: &str,
         content_type: &str,
         plaintext: &SecretBytes,
     ) -> Result<AttachmentMetaSummary, ClientError> {
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let meta = local
-            .put_attachment(vault_id, item_id, filename, content_type, plaintext)
+            .put_secret_attachment(vault_id, secret_id, filename, content_type, plaintext)
             .await?;
-        self.selected_attachments = local.list_attachment_meta(vault_id, item_id).await?;
+        self.selected_attachments = local.list_secret_attachments(vault_id, secret_id).await?;
         Ok(meta)
     }
 
-    /// Read a local file (`<= 16 MiB`) into [`SecretBytes`] and attach it encrypted to an item.
+    /// Read a local file (`<= 16 MiB`) into [`SecretBytes`] and attach it encrypted to a secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on path validation, size limit, lock, or DB error.
     pub async fn attach_file(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         src_path: impl AsRef<Path>,
         content_type: &str,
     ) -> Result<AttachmentMetaSummary, ClientError> {
@@ -4470,7 +4481,7 @@ impl DesktopBackend {
         .await
         .map_err(|_| ClientError::Io("attachment read task panicked"))??;
         let sec = SecretBytes::from_slice(&raw);
-        self.put_attachment_bytes(vault_id, item_id, &filename, content_type, &sec)
+        self.put_attachment_bytes(vault_id, secret_id, &filename, content_type, &sec)
             .await
     }
 
@@ -4487,7 +4498,7 @@ impl DesktopBackend {
         let dest = dest_path.as_ref().to_path_buf();
         validate_config_path(&dest)?;
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let (summary, plaintext) = local.get_attachment(vault_id, attachment_id).await?;
+        let (summary, plaintext) = local.get_secret_attachment(vault_id, attachment_id).await?;
         tokio::task::spawn_blocking(move || write_secret_file_0600(&dest, plaintext.expose()))
             .await
             .map_err(|_| ClientError::Io("attachment export task panicked"))??;
@@ -4502,21 +4513,23 @@ impl DesktopBackend {
         &mut self,
         vault_id: Id,
         attachment_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<(), ClientError> {
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-        let _ = local.delete_attachment(vault_id, attachment_id).await?;
-        self.selected_attachments = local.list_attachment_meta(vault_id, item_id).await?;
+        let _ = local
+            .delete_secret_attachment(vault_id, attachment_id)
+            .await?;
+        self.selected_attachments = local.list_secret_attachments(vault_id, secret_id).await?;
         Ok(())
     }
 
-    /// Create a WebAuthn/FIDO2 passkey item directly via [`LocalVaultClient::create_item_payload`].
+    /// Create a WebAuthn/FIDO2 passkey secret directly via [`LocalVaultClient::create_secret_payload`].
     ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] for `Ed25519` passkeys when `is_fips_mode()`, or
     /// [`ClientError`] on lock, validation, or DB failure.
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_passkey_item(
+    pub async fn create_passkey_secret(
         &mut self,
         vault_id: Id,
         folder_id: Option<Id>,
@@ -4525,7 +4538,7 @@ impl DesktopBackend {
         tags: Vec<String>,
         icon_id: Option<&str>,
         body: PasskeyBody,
-    ) -> Result<ItemSummaryDto, ClientError> {
+    ) -> Result<SecretSummaryDto, ClientError> {
         if self.has_active_fips_session() && body.alg == PasskeyAlg::Ed25519 {
             return Err(ClientError::FipsDisallowed(
                 "Ed25519 passkeys are disallowed in FIPS mode",
@@ -4533,7 +4546,7 @@ impl DesktopBackend {
         }
         let local = self.local.as_ref().ok_or(ClientError::Locked)?;
         let created = local
-            .create_item_payload(
+            .create_secret_payload(
                 vault_id,
                 folder_id,
                 path,
@@ -4550,18 +4563,18 @@ impl DesktopBackend {
             .await?;
         self.selected_vault_id = Some(vault_id);
         self.refresh_active().await?;
-        let detail = self.select_item(vault_id, created.id).await?;
-        Ok(detail.item.clone())
+        let detail = self.select_secret(vault_id, created.id).await?;
+        Ok(detail.secret.clone())
     }
 
-    /// Generate and store a fresh SSH key item (`SshKeyAlg::EcdsaNistP256` or `SshKeyAlg::Ed25519`)
+    /// Generate and store a fresh SSH key secret (`SshKeyAlg::EcdsaNistP256` or `SshKeyAlg::Ed25519`)
     /// in `vault_id`.
     ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] for `SshKeyAlg::Ed25519` when `is_fips_mode()`, or
     /// [`ClientError`] on lock, validation, or DB failure.
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_ssh_key_item(
+    pub async fn create_ssh_key_secret(
         &mut self,
         vault_id: Id,
         folder_id: Option<Id>,
@@ -4571,14 +4584,14 @@ impl DesktopBackend {
         icon_id: Option<&str>,
         alg: SshKeyAlg,
         comment: &str,
-    ) -> Result<ItemSummaryDto, ClientError> {
+    ) -> Result<SecretSummaryDto, ClientError> {
         if self.has_active_fips_session() && alg == SshKeyAlg::Ed25519 {
             return Err(ClientError::FipsDisallowed(
                 "Ed25519 SSH keys are disallowed in FIPS mode",
             ));
         }
         let body = generate_ssh_key_body(alg, comment)?;
-        self.create_item_payload(
+        self.create_secret_payload(
             vault_id,
             folder_id,
             path,
@@ -4593,14 +4606,14 @@ impl DesktopBackend {
         .await
     }
 
-    /// Compute the live RFC 6238 TOTP code for a `Login` item and store it in [`SecretText`].
+    /// Compute the live RFC 6238 TOTP code for a `Login` secret and store it in [`SecretText`].
     ///
     /// # Errors
     /// Returns [`ClientError`] if locked, missing TOTP config, or computation fails.
     pub async fn compute_totp(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<&TotpCode, ClientError> {
         let now_secs = current_unix_secs();
         let totp = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -4616,7 +4629,7 @@ impl DesktopBackend {
                 .request(&DaemonRequest::ComputeOtp {
                     db_path,
                     vault_slug,
-                    item_id,
+                    secret_id,
                     is_hotp: false,
                     unix_secs: now_secs,
                 })
@@ -4636,7 +4649,9 @@ impl DesktopBackend {
             }
         } else {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            local.compute_item_totp(vault_id, item_id, now_secs).await?
+            local
+                .compute_secret_totp(vault_id, secret_id, now_secs)
+                .await?
         };
         self.totp_ttl_label = format!("{}s / {}s", totp.remaining_secs, totp.period_secs);
         self.totp_expires_at = Some(now_secs.saturating_add(u64::from(totp.remaining_secs.max(1))));
@@ -4650,7 +4665,7 @@ impl DesktopBackend {
         self.totp_expires_at
     }
 
-    /// Atomically increment the HOTP counter via `compute_and_advance_item_hotp` and store the
+    /// Atomically increment the HOTP counter via `compute_and_advance_secret_hotp` and store the
     /// resulting code in [`SecretText`].
     ///
     /// # Errors
@@ -4658,7 +4673,7 @@ impl DesktopBackend {
     pub async fn advance_hotp(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<&SecretText, ClientError> {
         let code = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
@@ -4673,7 +4688,7 @@ impl DesktopBackend {
                 .request(&DaemonRequest::ComputeOtp {
                     db_path,
                     vault_slug,
-                    item_id,
+                    secret_id,
                     is_hotp: true,
                     unix_secs: current_unix_secs(),
                 })
@@ -4686,19 +4701,22 @@ impl DesktopBackend {
         } else {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
             local
-                .compute_and_advance_item_hotp(vault_id, item_id)
+                .compute_and_advance_secret_hotp(vault_id, secret_id)
                 .await?
         };
-        let was_revealed = self.revealed.as_ref().is_some_and(|r| r.item_id == item_id);
+        let was_revealed = self
+            .revealed
+            .as_ref()
+            .is_some_and(|r| r.secret_id == secret_id);
         self.hotp_code = Some(code);
         let preserved_hotp = self.hotp_code.clone();
         let preserved_totp = self.totp_code.clone();
         let preserved_totp_exp = self.totp_expires_at;
         let preserved_ttl = self.totp_ttl_label.clone();
         self.refresh_active().await?;
-        let _ = self.select_item(vault_id, item_id).await?;
+        let _ = self.select_secret(vault_id, secret_id).await?;
         if was_revealed {
-            let _ = self.reveal_item(vault_id, item_id, None).await?;
+            let _ = self.reveal_secret(vault_id, secret_id, None).await?;
         }
         self.hotp_code = preserved_hotp;
         self.totp_code = preserved_totp;
@@ -4904,7 +4922,7 @@ impl DesktopBackend {
         effect: GrantEffect,
         folder_id: Option<Id>,
         include_subfolders: bool,
-        item_id: Option<Id>,
+        secret_id: Option<Id>,
         path_pattern: Option<String>,
         tag_key: Option<String>,
         tag_value: Option<String>,
@@ -4935,7 +4953,7 @@ impl DesktopBackend {
                         effect,
                         folder_id,
                         include_subfolders,
-                        item_id,
+                        secret_id,
                         path_pattern,
                         tag_key,
                         tag_value,
@@ -4966,7 +4984,7 @@ impl DesktopBackend {
             effect,
             folder_id,
             include_subfolders,
-            item_id,
+            secret_id,
             path_pattern,
             tag_key,
             tag_value,
@@ -5381,7 +5399,7 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Unified Vault & Item Operations (Local + Daemon + Remote)
+    // Unified Vault & Secret Operations (Local + Daemon + Remote)
     // -----------------------------------------------------------------------
 
     /// Refresh vaults, items, groups, tags, icons, agent policies, and audit logs for the active mode.
@@ -5451,8 +5469,8 @@ impl DesktopBackend {
                 self.selected_folder_id = None;
                 self.tag_filter = None;
                 self.selected_detail = None;
-                self.selected_item_icon_id = None;
-                self.selected_item_tags.clear();
+                self.selected_secret_icon_id = None;
+                self.selected_secret_tags.clear();
                 self.selected_attachments.clear();
                 self.selected_versions.clear();
                 self.hide_revealed();
@@ -5467,7 +5485,7 @@ impl DesktopBackend {
                 .map(|v| v.id);
         }
 
-        self.refresh_items().await
+        self.refresh_secrets().await
     }
 
     /// Create a vault in the active mode (`Local` or `Remote`) and select it.
@@ -5513,8 +5531,8 @@ impl DesktopBackend {
         self.selected_folder_id = None;
         self.tag_filter = None;
         self.selected_detail = None;
-        self.selected_item_icon_id = None;
-        self.selected_item_tags.clear();
+        self.selected_secret_icon_id = None;
+        self.selected_secret_tags.clear();
         self.selected_attachments.clear();
         self.selected_versions.clear();
         self.hide_revealed();
@@ -5522,18 +5540,18 @@ impl DesktopBackend {
         Ok(created)
     }
 
-    /// Select an active vault and refresh its items (wiping any previously revealed secret).
+    /// Select an active vault and refresh its secrets (wiping any previously revealed secret).
     ///
     /// # Errors
-    /// Returns [`ClientError`] if listing items fails.
+    /// Returns [`ClientError`] if listing secrets fails.
     pub async fn select_vault(&mut self, vault_id: Id) -> Result<(), ClientError> {
         self.hide_revealed();
         self.selected_vault_id = Some(vault_id);
         self.selected_folder_id = None;
         self.tag_filter = None;
         self.selected_detail = None;
-        self.selected_item_icon_id = None;
-        self.selected_item_tags.clear();
+        self.selected_secret_icon_id = None;
+        self.selected_secret_tags.clear();
         self.selected_attachments.clear();
         self.selected_versions.clear();
         if let Some(slug) = self
@@ -5544,27 +5562,27 @@ impl DesktopBackend {
         {
             self.config.active_vault = Some(slug);
         }
-        self.refresh_vault_items().await
+        self.refresh_vault_secrets().await
     }
 
     /// Refresh the entry list, groups, KV tags, icons, and agent policies for the active vault.
     ///
-    /// Loads and decrypts vault item summaries, `item_icon_ids`, and `item_tags_by_id` once per
-    /// vault load/mutation and caches them on [`Self`] so search-query, folder, kind, and tag
+    /// Loads and decrypts vault secret summaries, `secret_icon_ids`, and `secret_tags_by_id` once
+    /// per vault load/mutation and caches them on [`Self`] so search-query, folder, kind, and tag
     /// filtering runs purely in memory.
     ///
     /// # Errors
     /// Returns [`ClientError`] if locked/sealed or IO fails.
-    pub async fn refresh_vault_items(&mut self) -> Result<(), ClientError> {
+    pub async fn refresh_vault_secrets(&mut self) -> Result<(), ClientError> {
         let Some(vault_id) = self.selected_vault_id else {
-            self.all_vault_items.clear();
-            self.items.clear();
+            self.all_vault_secrets.clear();
+            self.secrets.clear();
             self.folders.clear();
             self.folder_icon_ids.clear();
             self.vault_tags.clear();
-            self.item_tags_by_id.clear();
+            self.secret_tags_by_id.clear();
             self.icons.clear();
-            self.item_icon_ids.clear();
+            self.secret_icon_ids.clear();
             self.agent_policies.clear();
             self.agent_tokens.clear();
             return Ok(());
@@ -5581,8 +5599,8 @@ impl DesktopBackend {
                         .ok_or(ClientError::NotFound)?;
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-                    let all_items = match daemon
-                        .request(&DaemonRequest::ListItems {
+                    let all_secrets = match daemon
+                        .request(&DaemonRequest::ListSecrets {
                             db_path,
                             vault_slug,
                             kind: None,
@@ -5592,17 +5610,17 @@ impl DesktopBackend {
                         .await
                         .map_err(map_daemon_err)?
                     {
-                        DaemonResponse::Items(it) => it,
-                        _ => return Err(ClientError::Io("unexpected daemon list items")),
+                        DaemonResponse::SecretsList(it) => it,
+                        _ => return Err(ClientError::Io("unexpected daemon list secrets")),
                     };
                     self.folders.clear();
                     self.folder_icon_ids.clear();
                     self.vault_tags.clear();
-                    self.item_tags_by_id.clear();
+                    self.secret_tags_by_id.clear();
                     self.icons.clear();
-                    self.item_icon_ids.clear();
-                    self.all_vault_items = all_items;
-                    self.apply_item_filters();
+                    self.secret_icon_ids.clear();
+                    self.all_vault_secrets = all_secrets;
+                    self.apply_secret_filters();
                     let _ = self.refresh_agent_state(vault_id).await;
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
@@ -5616,58 +5634,89 @@ impl DesktopBackend {
                         raw_folders.into_iter().map(|f| (f.id, f.icon_id)).collect();
 
                     self.icons = local.list_icons(vault_id).await?;
-                    let raw_items = local
+                    let raw_secrets = local
                         .store()
-                        .list_items(local.tenant_id(), vault_id, false)
+                        .list_secrets(local.tenant_id(), vault_id, false)
                         .await?;
-                    self.item_icon_ids = raw_items.into_iter().map(|i| (i.id, i.icon_id)).collect();
+                    self.secret_icon_ids =
+                        raw_secrets.into_iter().map(|i| (i.id, i.icon_id)).collect();
 
-                    let all_items = local.list_items(vault_id, None, false, None).await?;
+                    let all_secrets = local.list_secrets(vault_id, None, false, None).await?;
 
                     let mut tag_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
                     let mut tags_by_id: HashMap<Id, Vec<(String, Option<String>)>> =
-                        HashMap::with_capacity(all_items.len());
-                    for it in &all_items {
-                        if let Ok(tags) = local.list_item_tags(vault_id, it.id).await {
-                            let mut per_item = Vec::with_capacity(tags.len());
+                        HashMap::with_capacity(all_secrets.len());
+                    for it in &all_secrets {
+                        if let Ok(tags) = local.list_secret_tags(vault_id, it.id).await {
+                            let mut per_secret = Vec::with_capacity(tags.len());
                             for t in tags {
                                 tag_set.insert((t.tag_key.clone(), t.tag_value.clone()));
-                                per_item.push((t.tag_key, t.tag_value));
+                                per_secret.push((t.tag_key, t.tag_value));
                             }
-                            tags_by_id.insert(it.id, per_item);
+                            tags_by_id.insert(it.id, per_secret);
                         }
                     }
                     self.vault_tags = tag_set.into_iter().collect();
-                    self.item_tags_by_id = tags_by_id;
-                    self.all_vault_items = all_items;
-                    self.apply_item_filters();
+                    self.secret_tags_by_id = tags_by_id;
+                    self.all_vault_secrets = all_secrets;
+                    self.apply_secret_filters();
                     let _ = self.refresh_agent_state(vault_id).await;
                 }
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 self.folders = remote.list_folders(vault_id).await?;
-                let all_items = remote.list_items(vault_id, None, false, None).await?;
+                let all_secrets = remote.list_items(vault_id, None, false, None).await?;
                 self.folder_icon_ids.clear();
                 self.vault_tags.clear();
-                self.item_tags_by_id.clear();
+                self.secret_tags_by_id.clear();
                 self.icons.clear();
-                self.item_icon_ids.clear();
+                self.secret_icon_ids.clear();
                 self.agent_policies.clear();
                 self.agent_tokens.clear();
-                self.all_vault_items = all_items;
-                self.apply_item_filters();
+                self.all_vault_secrets = all_secrets;
+                self.apply_secret_filters();
             }
         }
         Ok(())
     }
 
-    /// Alias for [`Self::refresh_vault_items`].
+    /// Alias for [`Self::refresh_vault_secrets`].
     ///
     /// # Errors
     /// Returns [`ClientError`] if locked/sealed or IO fails.
-    pub async fn refresh_items(&mut self) -> Result<(), ClientError> {
-        self.refresh_vault_items().await
+    pub async fn refresh_secrets(&mut self) -> Result<(), ClientError> {
+        self.refresh_vault_secrets().await
+    }
+
+    fn lookup_cached_secret_kind(&self, secret_id: Id) -> Option<VaultSecretKind> {
+        if let Some(detail) = self
+            .selected_detail
+            .as_ref()
+            .filter(|d| d.secret.id == secret_id)
+        {
+            return Some(detail.secret.secret_kind);
+        }
+        self.all_vault_secrets
+            .iter()
+            .find(|s| s.id == secret_id)
+            .map(|s| s.secret_kind)
+    }
+
+    async fn resolve_remote_secret_kind(
+        &self,
+        remote: &RemoteClient,
+        vault_id: Id,
+        secret_id: Id,
+    ) -> Result<VaultSecretKind, ClientError> {
+        if let Some(kind) = self.lookup_cached_secret_kind(secret_id) {
+            return Ok(kind);
+        }
+        let all = remote.list_items(vault_id, None, true, None).await?;
+        all.into_iter()
+            .find(|s| s.id == secret_id)
+            .map(|s| s.secret_kind)
+            .ok_or(ClientError::NotFound)
     }
 
     /// Select an entry and load its non-secret metadata + attachments + tags + version history,
@@ -5675,11 +5724,11 @@ impl DesktopBackend {
     ///
     /// # Errors
     /// Returns [`ClientError`] if missing or locked/sealed.
-    pub async fn select_item(
+    pub async fn select_secret(
         &mut self,
         vault_id: Id,
-        item_id: Id,
-    ) -> Result<&ItemDetailDto, ClientError> {
+        secret_id: Id,
+    ) -> Result<&SecretDetailDto, ClientError> {
         self.hide_revealed();
         match self.mode {
             BackendMode::Local => {
@@ -5693,32 +5742,32 @@ impl DesktopBackend {
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
                     let detail = match daemon
-                        .request(&DaemonRequest::GetItem {
+                        .request(&DaemonRequest::GetSecret {
                             db_path,
                             vault_slug,
-                            item_id,
+                            secret_id,
                         })
                         .await
                         .map_err(map_daemon_err)?
                     {
-                        DaemonResponse::ItemDetail(d) => d,
-                        _ => return Err(ClientError::Io("unexpected daemon get item")),
+                        DaemonResponse::SecretDetail(d) => d,
+                        _ => return Err(ClientError::Io("unexpected daemon get secret")),
                     };
                     self.selected_versions.clear();
-                    self.selected_item_tags.clear();
+                    self.selected_secret_tags.clear();
                     self.selected_attachments.clear();
-                    self.selected_item_icon_id = None;
+                    self.selected_secret_icon_id = None;
                     self.selected_detail = Some(detail);
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                    let detail = local.get_item(vault_id, item_id).await?;
-                    let versions_raw = local.list_item_versions(vault_id, item_id).await?;
+                    let detail = local.get_secret(vault_id, secret_id).await?;
+                    let versions_raw = local.list_secret_versions(vault_id, secret_id).await?;
                     self.selected_versions = versions_raw
                         .into_iter()
                         .map(|v| {
-                            Ok(ItemVersionMetaDto {
+                            Ok(SecretVersionMetaDto {
                                 id: v.id,
-                                item_id: v.item_id,
+                                secret_id: v.secret_id,
                                 version_num: v.version_num,
                                 dek_id: v.dek_id,
                                 dek_epoch: v.dek_epoch,
@@ -5727,22 +5776,27 @@ impl DesktopBackend {
                             })
                         })
                         .collect::<Result<Vec<_>, ClientError>>()?;
-                    self.selected_item_tags = local.list_item_tags(vault_id, item_id).await?;
+                    self.selected_secret_tags = local.list_secret_tags(vault_id, secret_id).await?;
                     self.selected_attachments =
-                        local.list_attachment_meta(vault_id, item_id).await?;
-                    self.selected_item_icon_id =
-                        self.item_icon_ids.get(&item_id).cloned().flatten();
+                        local.list_secret_attachments(vault_id, secret_id).await?;
+                    self.selected_secret_icon_id =
+                        self.secret_icon_ids.get(&secret_id).cloned().flatten();
                     self.selected_detail = Some(detail);
                 }
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                let detail = remote.get_item(vault_id, item_id).await?;
-                let versions = remote.list_item_versions(vault_id, item_id).await?;
+                let kind = self
+                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
+                    .await?;
+                let detail = remote.get_secret(vault_id, kind, secret_id).await?;
+                let versions = remote
+                    .list_secret_versions(vault_id, kind, secret_id)
+                    .await?;
                 self.selected_versions = versions.versions;
-                self.selected_item_tags.clear();
+                self.selected_secret_tags.clear();
                 self.selected_attachments.clear();
-                self.selected_item_icon_id = None;
+                self.selected_secret_icon_id = None;
                 self.selected_detail = Some(detail);
             }
         }
@@ -5753,43 +5807,43 @@ impl DesktopBackend {
     ///
     /// # Errors
     /// Returns [`ClientError`] on validation, conflict, lock, or server failure.
-    pub async fn create_item(
+    pub async fn create_secret(
         &mut self,
         vault_id: Id,
-        req: CreateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
+        req: CreateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
         if self.has_active_fips_session() {
-            validate_desktop_item_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
+            validate_desktop_secret_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
         }
         let summary = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
                     return Err(ClientError::InvalidInput(
-                        "daemon mode item creation requires create_item_payload",
+                        "daemon mode secret creation requires create_secret_payload",
                     ));
                 }
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local.create_item(vault_id, req).await?
+                local.create_secret(vault_id, req).await?
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                remote.create_item(vault_id, &req).await?
+                remote.create_secret(vault_id, &req).await?
             }
         };
         self.selected_vault_id = Some(vault_id);
         self.refresh_active().await?;
-        let _ = self.select_item(vault_id, summary.id).await?;
+        let _ = self.select_secret(vault_id, summary.id).await?;
         Ok(summary)
     }
 
     /// Create a local entry directly from a domain [`Payload`] (supporting all 6 kinds, custom
     /// fields, HOTP, group assignment, and icon ID) — routed through `vaelsguard-daemon`
-    /// (`DaemonRequest::PutItem`) when connected in daemon-only mode.
+    /// (`DaemonRequest::PutSecret`) when connected in daemon-only mode.
     ///
     /// # Errors
     /// Returns [`ClientError`] on validation, lock, or DB/daemon failure.
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_item_payload(
+    pub async fn create_secret_payload(
         &mut self,
         vault_id: Id,
         folder_id: Option<Id>,
@@ -5801,11 +5855,11 @@ impl DesktopBackend {
         payload: Payload,
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
-    ) -> Result<ItemSummaryDto, ClientError> {
+    ) -> Result<SecretSummaryDto, ClientError> {
         if self.has_active_fips_session() {
             validate_desktop_payload_fips(&payload, key_meta_in)?;
         }
-        let item_id = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
+        let secret_id = if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
             let vault_slug = self
                 .vaults
                 .iter()
@@ -5817,10 +5871,10 @@ impl DesktopBackend {
             let payload_bytes = SecretBytes::from_slice(encoded.expose());
             let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
             match daemon
-                .request(&DaemonRequest::PutItem {
+                .request(&DaemonRequest::PutSecret {
                     db_path,
                     vault_slug,
-                    item_id: None,
+                    secret_id: None,
                     folder_id,
                     path: path.to_owned(),
                     title: title.map(str::to_owned),
@@ -5837,13 +5891,13 @@ impl DesktopBackend {
                 .await
                 .map_err(map_daemon_err)?
             {
-                DaemonResponse::PutItemResult(summary) => summary.id,
-                _ => return Err(ClientError::Io("unexpected daemon PutItem response")),
+                DaemonResponse::PutSecretResult(summary) => summary.id,
+                _ => return Err(ClientError::Io("unexpected daemon PutSecret response")),
             }
         } else {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
             local
-                .create_item_payload(
+                .create_secret_payload(
                     vault_id,
                     folder_id,
                     path,
@@ -5862,55 +5916,60 @@ impl DesktopBackend {
         };
         self.selected_vault_id = Some(vault_id);
         self.refresh_active().await?;
-        let detail = self.select_item(vault_id, item_id).await?;
-        Ok(detail.item.clone())
+        let detail = self.select_secret(vault_id, secret_id).await?;
+        Ok(detail.secret.clone())
     }
 
     /// Update an entry (appending a new encrypted version) and refresh metadata.
     ///
     /// # Errors
     /// Returns [`ClientError`] on optimistic conflict, validation, lock, or server failure.
-    pub async fn update_item(
+    pub async fn update_secret(
         &mut self,
         vault_id: Id,
-        item_id: Id,
-        req: UpdateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
+        secret_id: Id,
+        req: UpdateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
         if self.has_active_fips_session() {
-            validate_desktop_item_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
+            validate_desktop_secret_request_fips(req.payload.as_ref(), req.key_meta.as_ref())?;
         }
         self.hide_revealed();
         let summary = match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
                     return Err(ClientError::InvalidInput(
-                        "daemon mode item updates require update_item_payload",
+                        "daemon mode secret updates require update_secret_payload",
                     ));
                 }
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-                local.update_item(vault_id, item_id, req).await?
+                local.update_secret(vault_id, secret_id, req).await?
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                remote.update_item(vault_id, item_id, &req).await?
+                let kind = self
+                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
+                    .await?;
+                remote
+                    .update_secret(vault_id, kind, secret_id, &req)
+                    .await?
             }
         };
         self.refresh_active().await?;
-        let _ = self.select_item(vault_id, summary.id).await?;
+        let _ = self.select_secret(vault_id, summary.id).await?;
         Ok(summary)
     }
 
     /// Update a local entry directly from a domain [`Payload`], appending a new encrypted version
-    /// — routed through `vaelsguard-daemon` (`DaemonRequest::PutItem`) when connected in
+    /// — routed through `vaelsguard-daemon` (`DaemonRequest::PutSecret`) when connected in
     /// daemon-only mode.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, or DB/daemon failure.
     #[allow(clippy::too_many_arguments)]
-    pub async fn update_item_payload(
+    pub async fn update_secret_payload(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         folder_id: Option<Id>,
         path: &str,
         title: Option<&str>,
@@ -5919,7 +5978,7 @@ impl DesktopBackend {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
         expected_row_version: u64,
-    ) -> Result<ItemSummaryDto, ClientError> {
+    ) -> Result<SecretSummaryDto, ClientError> {
         if self.has_active_fips_session() {
             validate_desktop_payload_fips(&payload, key_meta_in)?;
         }
@@ -5934,21 +5993,21 @@ impl DesktopBackend {
             let existing_detail = self
                 .selected_detail
                 .as_ref()
-                .filter(|d| d.item.id == item_id);
-            let existing_icon = self.item_icon_ids.get(&item_id).cloned().flatten();
-            let existing_disabled = existing_detail.is_some_and(|d| d.item.disabled);
+                .filter(|d| d.secret.id == secret_id);
+            let existing_icon = self.secret_icon_ids.get(&secret_id).cloned().flatten();
+            let existing_disabled = existing_detail.is_some_and(|d| d.secret.disabled);
             let existing_expires = existing_detail
-                .and_then(|d| d.item.expires_at.as_deref())
+                .and_then(|d| d.secret.expires_at.as_deref())
                 .and_then(|s| parse_rfc3339_micros(s).ok());
             let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
             let encoded = PayloadCodec::encode(&payload)?;
             let payload_bytes = SecretBytes::from_slice(encoded.expose());
             let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
             match daemon
-                .request(&DaemonRequest::PutItem {
+                .request(&DaemonRequest::PutSecret {
                     db_path,
                     vault_slug,
-                    item_id: Some(item_id),
+                    secret_id: Some(secret_id),
                     folder_id,
                     path: path.to_owned(),
                     title: title.map(str::to_owned),
@@ -5965,15 +6024,15 @@ impl DesktopBackend {
                 .await
                 .map_err(map_daemon_err)?
             {
-                DaemonResponse::PutItemResult(summary) => summary.id,
-                _ => return Err(ClientError::Io("unexpected daemon PutItem response")),
+                DaemonResponse::PutSecretResult(summary) => summary.id,
+                _ => return Err(ClientError::Io("unexpected daemon PutSecret response")),
             }
         } else {
             let local = self.local.as_ref().ok_or(ClientError::Locked)?;
             local
-                .update_item_payload(
+                .update_secret_payload(
                     vault_id,
-                    item_id,
+                    secret_id,
                     folder_id,
                     path,
                     title,
@@ -5988,25 +6047,25 @@ impl DesktopBackend {
                 .id
         };
         self.refresh_active().await?;
-        let detail = self.select_item(vault_id, updated_id).await?;
-        Ok(detail.item.clone())
+        let detail = self.select_secret(vault_id, updated_id).await?;
+        Ok(detail.secret.clone())
     }
 
-    /// Decrypt and store an item's secret payload in zeroizing [`RevealedSecret`].
+    /// Decrypt and store a secret's payload in zeroizing [`RevealedSecret`].
     ///
     /// # Errors
     /// Returns [`ClientError::KeyRevoked`] for revoked keys, [`ClientError::Locked`], or IO failure.
-    pub async fn reveal_item(
+    pub async fn reveal_secret(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         version_num: Option<u64>,
     ) -> Result<&RevealedSecret, ClientError> {
         let ver = version_num.unwrap_or_else(|| {
             self.selected_detail
                 .as_ref()
-                .filter(|d| d.item.id == item_id)
-                .map_or(1, |d| d.item.current_version_num)
+                .filter(|d| d.secret.id == secret_id)
+                .map_or(1, |d| d.secret.current_version_num)
         });
         let revealed = match self.mode {
             BackendMode::Local => {
@@ -6019,44 +6078,50 @@ impl DesktopBackend {
                         .ok_or(ClientError::NotFound)?;
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
-                    let (item_kind, payload_bytes) = match daemon
-                        .request(&DaemonRequest::RevealItem {
+                    let (secret_kind, payload_bytes) = match daemon
+                        .request(&DaemonRequest::RevealSecret {
                             db_path,
                             vault_slug,
-                            item_id,
+                            secret_id,
                             version_num,
                         })
                         .await
                         .map_err(map_daemon_err)?
                     {
                         DaemonResponse::RevealedPayload {
-                            item_kind,
+                            secret_kind,
                             payload_bytes,
-                        } => (item_kind, payload_bytes),
+                        } => (secret_kind, payload_bytes),
                         _ => return Err(ClientError::Io("unexpected daemon reveal response")),
                     };
                     let payload =
-                        PayloadCodec::decode_for_item_kind(payload_bytes.expose(), item_kind)?;
-                    RevealedSecret::from_payload(item_id, ver, payload)
+                        PayloadCodec::decode_for_secret_kind(payload_bytes.expose(), secret_kind)?;
+                    RevealedSecret::from_payload(secret_id, ver, payload)
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
                     let payload = local
-                        .reveal_item_payload(vault_id, item_id, version_num)
+                        .reveal_secret_payload(vault_id, secret_id, version_num)
                         .await?;
-                    RevealedSecret::from_payload(item_id, ver, payload)
+                    RevealedSecret::from_payload(secret_id, ver, payload)
                 }
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
-                match remote.reveal_item(vault_id, item_id, version_num).await? {
-                    RevealItemResponseDto::ServerSealed {
+                let kind = self
+                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
+                    .await?;
+                match remote
+                    .reveal_secret(vault_id, kind, secret_id, version_num)
+                    .await?
+                {
+                    RevealSecretResponseDto::ServerSealed {
                         version_num: ver,
                         payload,
                         ..
-                    } => RevealedSecret::from_dto(item_id, ver, payload),
-                    RevealItemResponseDto::ClientE2eeDouble { .. } => {
+                    } => RevealedSecret::from_dto(secret_id, ver, payload),
+                    RevealSecretResponseDto::ClientE2eeDouble { .. } => {
                         return Err(ClientError::InvalidInput(
-                            "client_e2ee_double items require local DEK unwrap",
+                            "client_e2ee_double secrets require local DEK unwrap",
                         ));
                     }
                 }
@@ -6101,7 +6166,7 @@ impl DesktopBackend {
     pub async fn revoke_key(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_key_row_version: u64,
     ) -> Result<(), ClientError> {
         self.hide_revealed();
@@ -6109,29 +6174,29 @@ impl DesktopBackend {
             BackendMode::Local => {
                 let local = self.local.as_ref().ok_or(ClientError::Locked)?;
                 let _ = local
-                    .revoke_key_item(vault_id, item_id, expected_key_row_version)
+                    .revoke_key_secret(vault_id, secret_id, expected_key_row_version)
                     .await?;
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 let _ = remote
-                    .revoke_key_item(vault_id, item_id, Some(expected_key_row_version))
+                    .revoke_key_secret(vault_id, secret_id, Some(expected_key_row_version))
                     .await?;
             }
         }
         self.refresh_active().await?;
-        let _ = self.select_item(vault_id, item_id).await?;
+        let _ = self.select_secret(vault_id, secret_id).await?;
         Ok(())
     }
 
-    /// Soft-delete (trash) an item.
+    /// Soft-delete (trash) a secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on conflict, lock, or HTTP failure.
-    pub async fn trash_item(
+    pub async fn trash_secret(
         &mut self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
     ) -> Result<(), ClientError> {
         self.hide_revealed();
@@ -6147,10 +6212,10 @@ impl DesktopBackend {
                     let db_path = self.local_db_path.clone().ok_or(ClientError::Locked)?;
                     let daemon = self.daemon.as_mut().ok_or(ClientError::Locked)?;
                     let _ = daemon
-                        .request(&DaemonRequest::DeleteItem {
+                        .request(&DaemonRequest::DeleteSecret {
                             db_path,
                             vault_slug,
-                            item_id,
+                            secret_id,
                             expected_row_version,
                             purge: false,
                         })
@@ -6159,20 +6224,23 @@ impl DesktopBackend {
                 } else {
                     let local = self.local.as_ref().ok_or(ClientError::Locked)?;
                     let _ = local
-                        .trash_item(vault_id, item_id, expected_row_version)
+                        .trash_secret(vault_id, secret_id, expected_row_version)
                         .await?;
                 }
             }
             BackendMode::Remote => {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+                let kind = self
+                    .resolve_remote_secret_kind(remote, vault_id, secret_id)
+                    .await?;
                 let _ = remote
-                    .delete_item(vault_id, item_id, false, Some(expected_row_version))
+                    .delete_secret(vault_id, kind, secret_id, false, Some(expected_row_version))
                     .await?;
             }
         }
         self.selected_detail = None;
-        self.selected_item_icon_id = None;
-        self.selected_item_tags.clear();
+        self.selected_secret_icon_id = None;
+        self.selected_secret_tags.clear();
         self.selected_attachments.clear();
         self.selected_versions.clear();
         self.refresh_active().await

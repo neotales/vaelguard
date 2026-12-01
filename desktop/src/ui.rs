@@ -31,14 +31,14 @@ use vaelsguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy, VgdbContainerMode,
 };
 use vaelsguard_core::api::{
-    Base64Bytes, CertMetaInputDto, FolderDto, ItemPayloadDto, KeyFormatDto, KeyMetaInputDto,
-    KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretPayloadDto, WireSecretBytes,
+    Base64Bytes, CertMetaInputDto, FolderDto, KeyFormatDto, KeyMetaInputDto, KeyPayloadDto,
+    LoginPayloadDto, NotePayloadDto, SecretPayloadDto, VaultPayloadDto, WireSecretBytes,
     WireSecretText,
 };
 use vaelsguard_core::{
     BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, Id,
     KeyBytes, KeyUsage, KeyVisibility, PasskeyAlg, Payload, SecretBytes, SecretText, SshKeyAlg,
-    TotpConfig, VaultIconKind, VaultItemKind, VaultKind,
+    TotpConfig, VaultIconKind, VaultKind, VaultSecretKind,
 };
 use vaelsguard_seal::{
     LocalPasswordParams, OtpAuthUri, OtpKind, PassphraseGenConfig, PasswordGenConfig,
@@ -241,7 +241,7 @@ pub struct DesktopApp {
     pub custom_icon_slug_edit: TextEdit,
 
     // Entry create / new version inputs
-    pub entry_kind: VaultItemKind,
+    pub entry_kind: VaultSecretKind,
     pub entry_path_edit: TextEdit,
     pub entry_title_edit: TextEdit,
     pub entry_tags_edit: TextEdit,
@@ -319,7 +319,7 @@ pub struct DesktopApp {
     pub policy_can_write: bool,
     pub policy_scope_selected_group: bool,
     pub policy_include_subfolders: bool,
-    pub policy_scope_selected_item: bool,
+    pub policy_scope_selected_secret: bool,
     pub selected_policy_ids: Vec<Id>,
     pub agent_token_label_edit: TextEdit,
     pub agent_token_max_uses_edit: TextEdit,
@@ -451,7 +451,7 @@ impl DesktopApp {
             group_selected_icon: "folder".to_owned(),
             custom_icon_path_edit: TextEdit::new(""),
             custom_icon_slug_edit: TextEdit::new(""),
-            entry_kind: VaultItemKind::Secret,
+            entry_kind: VaultSecretKind::Secret,
             entry_path_edit: TextEdit::new("app/api-token"),
             entry_title_edit: TextEdit::new("API Token"),
             entry_tags_edit: TextEdit::new(""),
@@ -521,7 +521,7 @@ impl DesktopApp {
             policy_can_write: false,
             policy_scope_selected_group: false,
             policy_include_subfolders: true,
-            policy_scope_selected_item: false,
+            policy_scope_selected_secret: false,
             selected_policy_ids: Vec::new(),
             agent_token_label_edit: TextEdit::new("agent-ci"),
             agent_token_max_uses_edit: TextEdit::new(""),
@@ -788,13 +788,13 @@ impl DesktopApp {
         };
     }
 
-    /// Apply `search_edit` to the cached item list purely in memory and wipe transient secrets.
-    pub fn refresh_items_from_search(&mut self) {
+    /// Apply `search_edit` to the cached secret list purely in memory and wipe transient secrets.
+    pub fn refresh_secrets_from_search(&mut self) {
         self.wipe_transient_and_clipboard(None);
         self.backend.set_search_query(self.search_edit.text.clone());
     }
 
-    fn select_kind_filter(&mut self, kind: Option<VaultItemKind>) {
+    fn select_kind_filter(&mut self, kind: Option<VaultSecretKind>) {
         self.wipe_transient_and_clipboard(None);
         self.backend.set_kind_filter(kind);
     }
@@ -825,10 +825,10 @@ impl DesktopApp {
         }
     }
 
-    fn select_item(&mut self, vault_id: Id, item_id: Id) {
+    fn select_secret(&mut self, vault_id: Id, secret_id: Id) {
         self.wipe_transient_and_clipboard(None);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.select_item(vault_id, item_id)) {
+        match rt.block_on(self.backend.select_secret(vault_id, secret_id)) {
             Ok(_) => self.pane = RightPaneView::Detail,
             Err(e) => self.set_error(e),
         }
@@ -860,9 +860,9 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.reveal_item(vault_id, item_id, None)) {
+        match rt.block_on(self.backend.reveal_secret(vault_id, secret_id, None)) {
             Ok(_) => self.set_info("Secret decrypted into zeroizing buffer."),
             Err(e) => self.set_error(e),
         }
@@ -875,9 +875,9 @@ impl DesktopApp {
             let Some(detail) = self.backend.selected_detail() else {
                 return;
             };
-            let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+            let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
             let rt = Arc::clone(&self.tokio_rt);
-            match rt.block_on(self.backend.reveal_item(vault_id, item_id, None)) {
+            match rt.block_on(self.backend.reveal_secret(vault_id, secret_id, None)) {
                 Ok(r) => {
                     let s = r.primary_secret_text();
                     self.backend.hide_revealed();
@@ -1344,23 +1344,23 @@ impl DesktopApp {
         }
     }
 
-    fn set_selected_item_icon(&mut self, icon_id: Option<&str>) {
+    fn set_selected_secret_icon(&mut self, icon_id: Option<&str>) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.set_item_icon(vault_id, item_id, icon_id)) {
+        match rt.block_on(self.backend.set_secret_icon(vault_id, secret_id, icon_id)) {
             Ok(()) => self.set_info("Entry icon updated."),
             Err(e) => self.set_error(e),
         }
     }
 
-    fn add_kv_tag_to_selected_item(&mut self) {
+    fn add_kv_tag_to_selected_secret(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let key = self.detail_tag_key_edit.text.trim().to_owned();
         let val_raw = self.detail_tag_value_edit.text.trim().to_owned();
         if key.is_empty() {
@@ -1369,7 +1369,7 @@ impl DesktopApp {
         }
         let mut combined: Vec<(String, Option<String>)> = self
             .backend
-            .selected_item_tags()
+            .selected_secret_tags()
             .iter()
             .filter(|t| t.tag_key != key)
             .map(|t| (t.tag_key.clone(), t.tag_value.clone()))
@@ -1380,20 +1380,20 @@ impl DesktopApp {
             .map(|(k, v)| (k.as_str(), v.as_deref()))
             .collect();
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.set_item_tags(vault_id, item_id, &borrowed)) {
+        match rt.block_on(self.backend.set_secret_tags(vault_id, secret_id, &borrowed)) {
             Ok(()) => self.set_info("KV tags updated."),
             Err(e) => self.set_error(e),
         }
     }
 
-    fn remove_kv_tag_from_selected_item(&mut self, tag_key: &str) {
+    fn remove_kv_tag_from_selected_secret(&mut self, tag_key: &str) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let remaining: Vec<(String, Option<String>)> = self
             .backend
-            .selected_item_tags()
+            .selected_secret_tags()
             .iter()
             .filter(|t| t.tag_key != tag_key)
             .map(|t| (t.tag_key.clone(), t.tag_value.clone()))
@@ -1403,17 +1403,17 @@ impl DesktopApp {
             .map(|(k, v)| (k.as_str(), v.as_deref()))
             .collect();
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.set_item_tags(vault_id, item_id, &borrowed)) {
+        match rt.block_on(self.backend.set_secret_tags(vault_id, secret_id, &borrowed)) {
             Ok(()) => self.set_info("KV tag removed."),
             Err(e) => self.set_error(e),
         }
     }
 
-    fn add_custom_field_to_selected_item(&mut self) {
+    fn add_custom_field_to_selected_secret(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let name = self.custom_field_name_edit.text.trim().to_owned();
         if name.is_empty() {
             self.set_error("Custom field name is required.");
@@ -1430,7 +1430,7 @@ impl DesktopApp {
         let rt = Arc::clone(&self.tokio_rt);
         let res = rt.block_on(async {
             let mut fields: Vec<CustomField> = if let Some(r) = self.backend.revealed()
-                && r.item_id == item_id
+                && r.secret_id == secret_id
             {
                 r.custom_fields
                     .iter()
@@ -1441,7 +1441,10 @@ impl DesktopApp {
                     })
                     .collect()
             } else {
-                let r = self.backend.reveal_item(vault_id, item_id, None).await?;
+                let r = self
+                    .backend
+                    .reveal_secret(vault_id, secret_id, None)
+                    .await?;
                 let list = r
                     .custom_fields
                     .iter()
@@ -1461,7 +1464,7 @@ impl DesktopApp {
                 value: val,
             });
             self.backend
-                .set_item_custom_fields(vault_id, item_id, fields)
+                .set_secret_custom_fields(vault_id, secret_id, fields)
                 .await
         });
         match res {
@@ -1470,11 +1473,11 @@ impl DesktopApp {
         }
     }
 
-    fn remove_custom_field_from_selected_item(&mut self, field_name: &str) {
+    fn remove_custom_field_from_selected_secret(&mut self, field_name: &str) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let Some(r) = self.backend.revealed() else {
             return;
         };
@@ -1491,18 +1494,18 @@ impl DesktopApp {
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
             self.backend
-                .set_item_custom_fields(vault_id, item_id, fields),
+                .set_secret_custom_fields(vault_id, secret_id, fields),
         ) {
             Ok(()) => self.set_info("Custom field removed."),
             Err(e) => self.set_error(e),
         }
     }
 
-    fn attach_file_to_selected_item(&mut self) {
+    fn attach_file_to_selected_secret(&mut self) {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let src_path = PathBuf::from(self.attachment_src_path_edit.text.trim());
         let content_type = if self.attachment_content_type_edit.text.trim().is_empty() {
             "application/octet-stream".to_owned()
@@ -1512,7 +1515,7 @@ impl DesktopApp {
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
             self.backend
-                .attach_file(vault_id, item_id, &src_path, &content_type),
+                .attach_file(vault_id, secret_id, &src_path, &content_type),
         ) {
             Ok(meta) => self.set_info(format!(
                 "Encrypted attachment stored ({} bytes).",
@@ -1526,7 +1529,7 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let vault_id = detail.item.vault_id;
+        let vault_id = detail.secret.vault_id;
         let dest = PathBuf::from(self.attachment_export_path_edit.text.trim());
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
@@ -1546,11 +1549,11 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(
             self.backend
-                .delete_attachment(vault_id, attachment_id, item_id),
+                .delete_attachment(vault_id, attachment_id, secret_id),
         ) {
             Ok(()) => self.set_info("Attachment deleted."),
             Err(e) => self.set_error(e),
@@ -1561,9 +1564,9 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.compute_totp(vault_id, item_id)) {
+        match rt.block_on(self.backend.compute_totp(vault_id, secret_id)) {
             Ok(_) => self.set_info("Computed live TOTP code."),
             Err(e) => self.set_error(e),
         }
@@ -1573,9 +1576,9 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id) = (detail.item.vault_id, detail.item.id);
+        let (vault_id, secret_id) = (detail.secret.vault_id, detail.secret.id);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.advance_hotp(vault_id, item_id)) {
+        match rt.block_on(self.backend.advance_hotp(vault_id, secret_id)) {
             Ok(_) => self.set_info("Generated next HOTP code (counter persisted)."),
             Err(e) => self.set_error(e),
         }
@@ -1657,12 +1660,12 @@ impl DesktopApp {
         self.entry_totp_uri_edit.replace_text("");
 
         match self.entry_kind {
-            VaultItemKind::Secret => Ok((
+            VaultSecretKind::Secret => Ok((
                 Payload::Secret(vaelsguard_core::SecretBody::Opaque(secret_bytes)),
                 None,
                 None,
             )),
-            VaultItemKind::Login => {
+            VaultSecretKind::Login => {
                 let mut totp_cfg: Option<TotpConfig> = None;
                 let mut hotp_cfg: Option<HotpConfig> = None;
                 if !otp_uri_sec.is_empty() {
@@ -1724,7 +1727,7 @@ impl DesktopApp {
                 };
                 Ok((payload, None, None))
             }
-            VaultItemKind::Certificate => {
+            VaultSecretKind::Certificate => {
                 if secret_bytes.is_empty() {
                     return Err("Certificate PEM, DER, or OpenSSH material is required.".to_owned());
                 }
@@ -1757,7 +1760,7 @@ impl DesktopApp {
                     Some(cert_meta),
                 ))
             }
-            VaultItemKind::Key => {
+            VaultSecretKind::Key => {
                 let fips = self.backend.is_fips_mode();
                 if fips && self.key_usage == KeyUsage::Age {
                     return Err(ClientError::FipsDisallowed(
@@ -1809,7 +1812,7 @@ impl DesktopApp {
                     None,
                 ))
             }
-            VaultItemKind::Note => Ok((
+            VaultSecretKind::Note => Ok((
                 Payload::Note(vaelsguard_core::NoteBody {
                     body: SecretBytes::from_slice(secret_text.as_bytes()),
                     tags: Vec::new(),
@@ -1818,7 +1821,7 @@ impl DesktopApp {
                 None,
                 None,
             )),
-            VaultItemKind::Passkey => {
+            VaultSecretKind::Passkey => {
                 let alg = if self.passkey_alg_is_ed25519 {
                     PasskeyAlg::Ed25519
                 } else {
@@ -1844,26 +1847,26 @@ impl DesktopApp {
 
     fn build_remote_dto_payload(
         &mut self,
-    ) -> Result<(ItemPayloadDto, Option<CertMetaInputDto>), String> {
+    ) -> Result<(VaultPayloadDto, Option<CertMetaInputDto>), String> {
         let secret_bytes = SecretBytes::from_slice(self.entry_secret_edit.text.as_bytes());
         let secret_text = SecretText::new(self.entry_secret_edit.text.as_str());
         self.entry_secret_edit.replace_text("");
 
         match self.entry_kind {
-            VaultItemKind::Secret => Ok((
-                ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+            VaultSecretKind::Secret => Ok((
+                VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(secret_bytes),
                 }),
                 None,
             )),
-            VaultItemKind::Login => {
+            VaultSecretKind::Login => {
                 let username =
                     WireSecretText::new(SecretText::new(self.entry_username_edit.text.trim()));
                 self.entry_username_edit.replace_text("");
                 let url_trimmed = self.entry_url_edit.text.trim().to_owned();
                 self.entry_url_edit.replace_text("");
                 Ok((
-                    ItemPayloadDto::Login(LoginPayloadDto {
+                    VaultPayloadDto::Login(LoginPayloadDto {
                         username,
                         password: WireSecretText::new(secret_text),
                         totp: None,
@@ -1879,7 +1882,7 @@ impl DesktopApp {
                     None,
                 ))
             }
-            VaultItemKind::Certificate => {
+            VaultSecretKind::Certificate => {
                 if secret_bytes.is_empty() {
                     return Err("Certificate material is required.".to_owned());
                 }
@@ -1903,7 +1906,7 @@ impl DesktopApp {
                     not_after: self.cert_not_after_edit.text.trim().to_owned(),
                 };
                 Ok((
-                    ItemPayloadDto::Certificate(vaelsguard_core::api::CertificatePayloadDto {
+                    VaultPayloadDto::Certificate(vaelsguard_core::api::CertificatePayloadDto {
                         encoding,
                         leaf: Base64Bytes(leaf_bytes),
                         chain: Vec::new(),
@@ -1911,8 +1914,8 @@ impl DesktopApp {
                     Some(cert_meta),
                 ))
             }
-            VaultItemKind::Key => Ok((
-                ItemPayloadDto::Key(KeyPayloadDto {
+            VaultSecretKind::Key => Ok((
+                VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Symmetric,
                     visibility: KeyVisibility::Private,
                     algorithm: if self.key_algorithm_edit.text.trim().is_empty() {
@@ -1926,15 +1929,15 @@ impl DesktopApp {
                 }),
                 None,
             )),
-            VaultItemKind::Note => Ok((
-                ItemPayloadDto::Note(NotePayloadDto {
+            VaultSecretKind::Note => Ok((
+                VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::new(secret_text),
                     tags: Vec::new(),
                     custom_fields: Vec::new(),
                 }),
                 None,
             )),
-            VaultItemKind::Passkey => Err("Passkeys are local-first in this release.".to_owned()),
+            VaultSecretKind::Passkey => Err("Passkeys are local-first in this release.".to_owned()),
         }
     }
 
@@ -1991,11 +1994,11 @@ impl DesktopApp {
                     self.set_error("No entry selected.");
                     return;
                 };
-                let item_id = detail.item.id;
-                let row_version = detail.item.row_version;
-                match rt.block_on(self.backend.update_item_payload(
+                let secret_id = detail.secret.id;
+                let row_version = detail.secret.row_version;
+                match rt.block_on(self.backend.update_secret_payload(
                     vault_id,
-                    item_id,
+                    secret_id,
                     folder_id,
                     &path,
                     title.as_deref(),
@@ -2008,7 +2011,7 @@ impl DesktopApp {
                     Ok(s) => {
                         if self.backend.has_direct_local_client()
                             && let Err(e) =
-                                rt.block_on(self.backend.set_item_tags(vault_id, s.id, &kv_pairs))
+                                rt.block_on(self.backend.set_secret_tags(vault_id, s.id, &kv_pairs))
                         {
                             self.set_error(e);
                             return;
@@ -2019,7 +2022,7 @@ impl DesktopApp {
                     Err(e) => self.set_error(e),
                 }
             } else {
-                match rt.block_on(self.backend.create_item_payload(
+                match rt.block_on(self.backend.create_secret_payload(
                     vault_id,
                     folder_id,
                     &path,
@@ -2035,7 +2038,7 @@ impl DesktopApp {
                         if !kv_pairs.is_empty()
                             && self.backend.has_direct_local_client()
                             && let Err(e) =
-                                rt.block_on(self.backend.set_item_tags(vault_id, s.id, &kv_pairs))
+                                rt.block_on(self.backend.set_secret_tags(vault_id, s.id, &kv_pairs))
                         {
                             self.set_error(e);
                             return;
@@ -2062,9 +2065,9 @@ impl DesktopApp {
                 self.set_error("No entry selected.");
                 return;
             };
-            let item_id = detail.item.id;
-            let row_version = detail.item.row_version;
-            let req = vaelsguard_core::api::UpdateItemRequestDto {
+            let secret_id = detail.secret.id;
+            let row_version = detail.secret.row_version;
+            let req = vaelsguard_core::api::UpdateSecretRequestDto {
                 expected_row_version: row_version,
                 version_id: None,
                 path,
@@ -2081,7 +2084,7 @@ impl DesktopApp {
                 cert_meta,
                 login_index: Vec::new(),
             };
-            match rt.block_on(self.backend.update_item(vault_id, item_id, req)) {
+            match rt.block_on(self.backend.update_secret(vault_id, secret_id, req)) {
                 Ok(s) => {
                     self.switch_pane(RightPaneView::Detail);
                     self.set_info(format!("Saved version v{}.", s.current_version_num));
@@ -2089,10 +2092,10 @@ impl DesktopApp {
                 Err(e) => self.set_error(e),
             }
         } else {
-            let req = vaelsguard_core::api::CreateItemRequestDto {
+            let req = vaelsguard_core::api::CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: self.entry_kind,
+                secret_kind: self.entry_kind,
                 path,
                 folder_id,
                 title,
@@ -2109,7 +2112,7 @@ impl DesktopApp {
                 cert_meta,
                 login_index: Vec::new(),
             };
-            match rt.block_on(self.backend.create_item(vault_id, req)) {
+            match rt.block_on(self.backend.create_secret(vault_id, req)) {
                 Ok(s) => {
                     self.switch_pane(RightPaneView::Detail);
                     self.set_info(format!("Created entry '{}'.", s.path));
@@ -2126,9 +2129,10 @@ impl DesktopApp {
         let Some(km) = detail.key_meta.as_ref() else {
             return;
         };
-        let (vault_id, item_id, key_rv) = (detail.item.vault_id, detail.item.id, km.row_version);
+        let (vault_id, secret_id, key_rv) =
+            (detail.secret.vault_id, detail.secret.id, km.row_version);
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.revoke_key(vault_id, item_id, key_rv)) {
+        match rt.block_on(self.backend.revoke_key(vault_id, secret_id, key_rv)) {
             Ok(()) => self.set_info("Key revoked."),
             Err(e) => self.set_error(e),
         }
@@ -2138,13 +2142,13 @@ impl DesktopApp {
         let Some(detail) = self.backend.selected_detail() else {
             return;
         };
-        let (vault_id, item_id, rv) = (
-            detail.item.vault_id,
-            detail.item.id,
-            detail.item.row_version,
+        let (vault_id, secret_id, rv) = (
+            detail.secret.vault_id,
+            detail.secret.id,
+            detail.secret.row_version,
         );
         let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.trash_item(vault_id, item_id, rv)) {
+        match rt.block_on(self.backend.trash_secret(vault_id, secret_id, rv)) {
             Ok(()) => self.set_info("Entry moved to trash."),
             Err(e) => self.set_error(e),
         }
@@ -2271,8 +2275,8 @@ impl DesktopApp {
         } else {
             None
         };
-        let item_id = if self.policy_scope_selected_item {
-            self.backend.selected_detail().map(|d| d.item.id)
+        let secret_id = if self.policy_scope_selected_secret {
+            self.backend.selected_detail().map(|d| d.secret.id)
         } else {
             None
         };
@@ -2313,7 +2317,7 @@ impl DesktopApp {
             effect,
             folder_id,
             self.policy_include_subfolders,
-            item_id,
+            secret_id,
             path_pattern,
             tag_key,
             tag_value,
@@ -3205,18 +3209,18 @@ fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
     }
 
     // 5. All 6 Resource Kind tabs + All
-    let kind_items: [(&'static str, Option<VaultItemKind>, &'static str); 7] = [
+    let kind_items: [(&'static str, Option<VaultSecretKind>, &'static str); 7] = [
         ("kind-all", None, "All Entries"),
-        ("kind-secret", Some(VaultItemKind::Secret), "Secrets"),
+        ("kind-secret", Some(VaultSecretKind::Secret), "Secrets"),
         (
             "kind-certificate",
-            Some(VaultItemKind::Certificate),
+            Some(VaultSecretKind::Certificate),
             "Certs",
         ),
-        ("kind-key", Some(VaultItemKind::Key), "Keys"),
-        ("kind-login", Some(VaultItemKind::Login), "Logins"),
-        ("kind-note", Some(VaultItemKind::Note), "Notes"),
-        ("kind-passkey", Some(VaultItemKind::Passkey), "Passkeys"),
+        ("kind-key", Some(VaultSecretKind::Key), "Keys"),
+        ("kind-login", Some(VaultSecretKind::Login), "Logins"),
+        ("kind-note", Some(VaultSecretKind::Note), "Notes"),
+        ("kind-passkey", Some(VaultSecretKind::Passkey), "Passkeys"),
     ];
 
     let mut kind_col = col()
@@ -3377,7 +3381,7 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
         .leading_icon(&glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
-        .on_change(|s: &mut DesktopApp, _| s.refresh_items_from_search())
+        .on_change(|s: &mut DesktopApp, _| s.refresh_secrets_from_search())
         .build(k)
         .key("search-box");
 
@@ -3387,7 +3391,7 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
         .label("Vault entries")
         .w_full()
         .gap(6.0);
-    if s.backend.items().is_empty() {
+    if s.backend.secrets().is_empty() {
         list_col = list_col.child(
             text(if s.backend.selected_vault_id().is_some() {
                 "No matching entries"
@@ -3399,32 +3403,32 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
             .padding(12.0),
         );
     } else {
-        for item in s.backend.items() {
-            let item_id = item.id;
-            let vault_id = item.vault_id;
+        for secret in s.backend.secrets() {
+            let secret_id = secret.id;
+            let vault_id = secret.vault_id;
             let selected = s
                 .backend
                 .selected_detail()
-                .is_some_and(|d| d.item.id == item_id);
+                .is_some_and(|d| d.secret.id == secret_id);
             let fill = if selected { c.layer_02 } else { c.layer_01 };
             let border = if selected {
                 c.border_focus
             } else {
                 c.border_base
             };
-            let title_text = item.title.as_deref().unwrap_or(&item.path);
-            let expiry = classify_expiry(item.expires_at.as_deref());
-            let icon_id = s.backend.item_icon_id(item_id);
+            let title_text = secret.title.as_deref().unwrap_or(&secret.path);
+            let expiry = classify_expiry(secret.expires_at.as_deref());
+            let icon_id = s.backend.secret_icon_id(secret_id);
 
             let mut badges = row().gap(4.0).center_y();
             badges = badges.child(
-                Badge::new(kind_badge_label(item.item_kind))
+                Badge::new(kind_badge_label(secret.secret_kind))
                     .variant(BadgeVariant::Subtle)
                     .build(k)
                     .a11y_hidden(),
             );
             badges = badges.child(
-                Badge::new(format!("v{}", item.current_version_num))
+                Badge::new(format!("v{}", secret.current_version_num))
                     .variant(BadgeVariant::Neutral)
                     .build(k)
                     .a11y_hidden(),
@@ -3448,7 +3452,7 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
                 }
                 ExpiryState::None | ExpiryState::Active => {}
             }
-            if item.disabled {
+            if secret.disabled {
                 badges = badges.child(
                     Badge::new("Disabled")
                         .variant(BadgeVariant::Neutral)
@@ -3459,9 +3463,9 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
 
             list_col = list_col.child(
                 col()
-                    .key(format!("entry-{}", item.id))
+                    .key(format!("entry-{}", secret.id))
                     .role("button")
-                    .label(format!("{title_text} ({})", item.path))
+                    .label(format!("{title_text} ({})", secret.path))
                     .checked(selected)
                     .focusable(true)
                     .w_full()
@@ -3472,7 +3476,7 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
                     .border(1.0, border)
                     .hover(c.hover)
                     .focus_ring(2.0, 1.0, c.border_focus)
-                    .on_press(move |s: &mut DesktopApp| s.select_item(vault_id, item_id))
+                    .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, secret_id))
                     .child(
                         row()
                             .w_full()
@@ -3482,7 +3486,7 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
                                 render_vault_icon(
                                     s,
                                     icon_id,
-                                    kind_default_icon(item.item_kind),
+                                    kind_default_icon(secret.secret_kind),
                                     c.text_muted,
                                     14.0,
                                 )
@@ -3499,7 +3503,7 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
                             .child(badges),
                     )
                     .child(
-                        text(item.path.as_str())
+                        text(secret.path.as_str())
                             .font(k.ty.small.mono())
                             .color(c.text_muted)
                             .truncate()
@@ -3544,25 +3548,25 @@ fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
         )
 }
 
-fn kind_badge_label(kind: VaultItemKind) -> &'static str {
+fn kind_badge_label(kind: VaultSecretKind) -> &'static str {
     match kind {
-        VaultItemKind::Secret => "Secret",
-        VaultItemKind::Certificate => "Cert",
-        VaultItemKind::Key => "Key",
-        VaultItemKind::Login => "Login",
-        VaultItemKind::Note => "Note",
-        VaultItemKind::Passkey => "Passkey",
+        VaultSecretKind::Secret => "Secret",
+        VaultSecretKind::Certificate => "Cert",
+        VaultSecretKind::Key => "Key",
+        VaultSecretKind::Login => "Login",
+        VaultSecretKind::Note => "Note",
+        VaultSecretKind::Passkey => "Passkey",
     }
 }
 
-fn kind_default_icon(kind: VaultItemKind) -> &'static Icon {
+fn kind_default_icon(kind: VaultSecretKind) -> &'static Icon {
     match kind {
-        VaultItemKind::Secret => &glyphs::LOCK,
-        VaultItemKind::Certificate => &ICON_CERT,
-        VaultItemKind::Key => &ICON_KEY,
-        VaultItemKind::Login => &ICON_GLOBE,
-        VaultItemKind::Note => &glyphs::FILE_TEXT,
-        VaultItemKind::Passkey => &ICON_PASSKEY,
+        VaultSecretKind::Secret => &glyphs::LOCK,
+        VaultSecretKind::Certificate => &ICON_CERT,
+        VaultSecretKind::Key => &ICON_KEY,
+        VaultSecretKind::Login => &ICON_GLOBE,
+        VaultSecretKind::Note => &glyphs::FILE_TEXT,
+        VaultSecretKind::Passkey => &ICON_PASSKEY,
     }
 }
 
@@ -3607,8 +3611,8 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
             .key("empty-detail-card");
     };
 
-    let item = &detail.item;
-    let title = item.title.as_deref().unwrap_or(&item.path).to_owned();
+    let secret = &detail.secret;
+    let title = secret.title.as_deref().unwrap_or(&secret.path).to_owned();
     let mut card = col().w_full().gap(14.0);
 
     // Header + actions
@@ -3622,10 +3626,10 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                 .on_press(|s: &mut DesktopApp| {
                     let meta = s.backend.selected_detail().map(|d| {
                         (
-                            d.item.item_kind,
-                            d.item.path.clone(),
-                            d.item.title.clone().unwrap_or_default(),
-                            d.item.folder_id,
+                            d.secret.secret_kind,
+                            d.secret.path.clone(),
+                            d.secret.title.clone().unwrap_or_default(),
+                            d.secret.folder_id,
                         )
                     });
                     s.switch_pane(RightPaneView::NewVersion);
@@ -3655,8 +3659,8 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
             .center_y()
             .child(render_vault_icon(
                 s,
-                s.backend.selected_item_icon_id(),
-                kind_default_icon(item.item_kind),
+                s.backend.selected_secret_icon_id(),
+                kind_default_icon(secret.secret_kind),
                 c.info.icon,
                 22.0,
             ))
@@ -3679,8 +3683,8 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                             s.backend
                                 .selected_vault()
                                 .map_or("vault", |v| v.slug.as_str()),
-                            item.item_kind.uri_segment(),
-                            item.path
+                            secret.secret_kind.uri_segment(),
+                            secret.path
                         ))
                         .font(k.ty.small.mono())
                         .color(c.text_muted),
@@ -3698,17 +3702,20 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
         .radius(k.radius.md)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
-        .child(meta_row(k, "Kind", kind_badge_label(item.item_kind)))
+        .child(meta_row(k, "Kind", kind_badge_label(secret.secret_kind)))
         .child(meta_row(
             k,
             "Version",
-            &format!("v{} (row v{})", item.current_version_num, item.row_version),
+            &format!(
+                "v{} (row v{})",
+                secret.current_version_num, secret.row_version
+            ),
         ))
-        .child(meta_row(k, "Updated", &item.updated_at))
+        .child(meta_row(k, "Updated", &secret.updated_at))
         .child(meta_row(
             k,
             "Expires",
-            item.expires_at.as_deref().unwrap_or("Never"),
+            secret.expires_at.as_deref().unwrap_or("Never"),
         ));
 
     if let Some(cert) = &detail.cert_meta {
@@ -3771,7 +3778,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
         let mut icon_row = row().w_full().gap(4.0).center_y();
         for slug in BUILTIN_ICONS.iter().take(8) {
             let slug_s = *slug;
-            let active = s.backend.selected_item_icon_id() == Some(slug_s);
+            let active = s.backend.selected_secret_icon_id() == Some(slug_s);
             icon_row = icon_row.child(
                 Button::new(slug_s)
                     .icon(builtin_svg_icon(slug_s))
@@ -3781,13 +3788,13 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                         ButtonVariant::GhostMuted
                     })
                     .control_size(ControlSize::Mini)
-                    .on_press(move |s: &mut DesktopApp| s.set_selected_item_icon(Some(slug_s)))
+                    .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(slug_s)))
                     .build(k),
             );
         }
 
         let mut tags_row = row().w_full().gap(6.0).center_y();
-        for t in s.backend.selected_item_tags() {
+        for t in s.backend.selected_secret_tags() {
             let label = match &t.tag_value {
                 Some(v) if !v.is_empty() => format!("{}={v}", t.tag_key),
                 _ => t.tag_key.clone(),
@@ -3797,7 +3804,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                 Button::new(format!("{label} ×"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
-                    .on_press(move |s: &mut DesktopApp| s.remove_kv_tag_from_selected_item(&tk))
+                    .on_press(move |s: &mut DesktopApp| s.remove_kv_tag_from_selected_secret(&tk))
                     .build(k),
             );
         }
@@ -3842,7 +3849,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                             Button::new("Add KV Tag")
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
-                                .on_press(|s: &mut DesktopApp| s.add_kv_tag_to_selected_item())
+                                .on_press(|s: &mut DesktopApp| s.add_kv_tag_to_selected_secret())
                                 .build(k)
                                 .key("add-kv-tag-btn"),
                         ),
@@ -3950,7 +3957,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
     card = card.child(secret_panel);
 
     // Live TOTP / HOTP Panel on Login entries
-    if item.item_kind == VaultItemKind::Login {
+    if secret.secret_kind == VaultSecretKind::Login {
         let mut otp_panel = col()
             .key("otp-panel")
             .w_full()
@@ -4153,7 +4160,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                                     .variant(ButtonVariant::GhostMuted)
                                     .control_size(ControlSize::Mini)
                                     .on_press(move |s: &mut DesktopApp| {
-                                        s.remove_custom_field_from_selected_item(&fname_rm)
+                                        s.remove_custom_field_from_selected_secret(&fname_rm)
                                     })
                                     .build(k),
                             ),
@@ -4202,7 +4209,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Add Field")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut DesktopApp| s.add_custom_field_to_selected_item())
+                        .on_press(|s: &mut DesktopApp| s.add_custom_field_to_selected_secret())
                         .build(k)
                         .key("add-custom-field-btn"),
                 ),
@@ -4297,7 +4304,7 @@ fn build_detail_view(s: &DesktopApp, k: &Kit) -> El {
                         Button::new("Attach File")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
-                            .on_press(|s: &mut DesktopApp| s.attach_file_to_selected_item())
+                            .on_press(|s: &mut DesktopApp| s.attach_file_to_selected_secret())
                             .build(k)
                             .key("attach-file-btn"),
                     ),
@@ -4352,8 +4359,8 @@ fn secure_revealed_text(val: &str, label: &str, font: TextStyle, color: rune::Co
 
 fn render_revealed_payload(revealed: &crate::backend::RevealedSecret, k: &Kit) -> El {
     let c = &k.c;
-    let body_font = match revealed.item_kind {
-        VaultItemKind::Note => k.ty.body,
+    let body_font = match revealed.secret_kind {
+        VaultSecretKind::Note => k.ty.body,
         _ => k.ty.body.mono(),
     };
     col()
@@ -5191,12 +5198,12 @@ fn build_entry_editor_panel(
                         .on_close(|s: &mut DesktopApp| s.entry_kind_select_open = false)
                         .on_choose(|s: &mut DesktopApp, val: &str, _| {
                             s.entry_kind = match val {
-                                "Login" => VaultItemKind::Login,
-                                "Cert" | "Certificate" => VaultItemKind::Certificate,
-                                "Key" => VaultItemKind::Key,
-                                "Note" => VaultItemKind::Note,
-                                "Passkey" => VaultItemKind::Passkey,
-                                _ => VaultItemKind::Secret,
+                                "Login" => VaultSecretKind::Login,
+                                "Cert" | "Certificate" => VaultSecretKind::Certificate,
+                                "Key" => VaultSecretKind::Key,
+                                "Note" => VaultSecretKind::Note,
+                                "Passkey" => VaultSecretKind::Passkey,
+                                _ => VaultSecretKind::Secret,
                             };
                             s.entry_kind_select_open = false;
                         })
@@ -5276,7 +5283,7 @@ fn build_entry_editor_panel(
         );
 
     match s.entry_kind {
-        VaultItemKind::Login => {
+        VaultSecretKind::Login => {
             form = form
                 .child(
                     Field::new()
@@ -5334,7 +5341,7 @@ fn build_entry_editor_panel(
                 );
             }
         }
-        VaultItemKind::Certificate => {
+        VaultSecretKind::Certificate => {
             form = form
                 .child(
                     Field::new()
@@ -5373,7 +5380,7 @@ fn build_entry_editor_panel(
                         .build(k),
                 );
         }
-        VaultItemKind::Key => {
+        VaultSecretKind::Key => {
             if s.backend.mode() == BackendMode::Local {
                 let fips = s.backend.has_active_fips_session();
                 let usage_idx = if fips {
@@ -5471,7 +5478,7 @@ fn build_entry_editor_panel(
                     .build(k),
             );
         }
-        VaultItemKind::Passkey => {
+        VaultSecretKind::Passkey => {
             let fips = s.backend.has_active_fips_session();
             form = form
                 .child(
@@ -5539,12 +5546,12 @@ fn build_entry_editor_panel(
                 );
             }
         }
-        VaultItemKind::Secret | VaultItemKind::Note => {}
+        VaultSecretKind::Secret | VaultSecretKind::Note => {}
     }
 
-    if s.entry_kind != VaultItemKind::Passkey
+    if s.entry_kind != VaultSecretKind::Passkey
         && !(s.backend.mode() == BackendMode::Local
-            && s.entry_kind == VaultItemKind::Key
+            && s.entry_kind == VaultSecretKind::Key
             && s.key_usage == KeyUsage::Ssh)
     {
         form = form.child(
@@ -6273,10 +6280,10 @@ fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                         .build(k),
                 )
                 .child(
-                    Checkbox::new(s.policy_scope_selected_item)
+                    Checkbox::new(s.policy_scope_selected_secret)
                         .label("Scope to Selected Entry")
                         .on_toggle(|s: &mut DesktopApp| {
-                            s.policy_scope_selected_item = !s.policy_scope_selected_item
+                            s.policy_scope_selected_secret = !s.policy_scope_selected_secret
                         })
                         .build(k),
                 ),

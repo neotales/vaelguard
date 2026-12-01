@@ -267,7 +267,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_ok(&out, "secret get");
     let sec_get: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(sec_get["item"]["path"], "db/prod");
+    assert_eq!(sec_get["secret"]["path"], "db/prod");
 
     let out = run_cli(
         &[

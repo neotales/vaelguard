@@ -1,6 +1,6 @@
 //! Pure query-string parsers with strict bounds for `/api/v1/**` endpoints.
 
-use vaelsguard_core::{Id, VaultItemKind};
+use vaelsguard_core::{Id, VaultSecretKind};
 
 /// Maximum UTF-8 byte length for item substring search (`?q=...`).
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
@@ -23,8 +23,8 @@ pub enum QueryParseError {
 /// Parsed filter for `GET /api/v1/vaults/{vault_id}/items`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ItemsQueryFilter {
-    /// Optional item kind filter (`?kind=secret|login|key|certificate|note`).
-    pub kind: Option<VaultItemKind>,
+    /// Optional secret kind filter (`?kind=secret|login|key|certificate|note`).
+    pub kind: Option<VaultSecretKind>,
     /// Whether to include trashed items (`?include_deleted=true|false`).
     pub include_deleted: bool,
     /// Optional bounded search substring (`?q=...`, `<= 256` bytes, no control bytes).
@@ -156,7 +156,7 @@ pub fn parse_items_query(raw: &str) -> Result<ItemsQueryFilter, QueryParseError>
             "kind" => {
                 if !v.is_empty() {
                     let kind =
-                        VaultItemKind::parse(&v).map_err(|_| QueryParseError::InvalidValue)?;
+                        VaultSecretKind::parse(&v).map_err(|_| QueryParseError::InvalidValue)?;
                     filter.kind = Some(kind);
                 }
             }
@@ -249,7 +249,7 @@ pub fn parse_audit_query(raw: &str) -> Result<AuditQueryFilter, QueryParseError>
     Ok(filter)
 }
 
-/// Parse `?purge=true|false` for `DELETE /items/{item_id}`.
+/// Parse `?purge=true|false` for typed `DELETE /{kind}/{name_or_id}` routes.
 ///
 /// # Errors
 /// Returns [`QueryParseError`] on unknown keys, invalid encoding, or non-boolean value.
@@ -290,11 +290,11 @@ pub fn parse_row_version_query(raw: &str) -> Result<Option<u64>, QueryParseError
     Ok(ver)
 }
 
-/// Parse `?purge=true|false&expected_row_version=<u64>` for `DELETE /items/{item_id}`.
+/// Parse `?purge=true|false&expected_row_version=<u64>` for `DELETE` secret endpoints.
 ///
 /// # Errors
 /// Returns [`QueryParseError`] on unknown keys, invalid encoding, or malformed values.
-pub fn parse_delete_item_query(raw: &str) -> Result<(bool, Option<u64>), QueryParseError> {
+pub fn parse_delete_secret_query(raw: &str) -> Result<(bool, Option<u64>), QueryParseError> {
     let mut purge = false;
     let mut ver = None;
     for (k, v) in iter_pairs(raw)? {
@@ -321,7 +321,7 @@ pub fn parse_delete_item_query(raw: &str) -> Result<(bool, Option<u64>), QueryPa
 /// Parsed `{version}` selector for typed version endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionSelector {
-    /// Current item version (`"latest"`).
+    /// Current secret version (`"latest"`).
     Latest,
     /// Specific positive version number (`>= 1`).
     Num(u64),
@@ -355,21 +355,21 @@ pub fn parse_version_selector(raw: &str) -> Result<VersionSelector, QueryParseEr
     Ok(VersionSelector::Id(id))
 }
 
-/// Parse optional `?item_id=<uuid>` for `GET /links`.
+/// Parse optional `?secret_id=<uuid>` for `GET /links`.
 ///
 /// # Errors
 /// Returns [`QueryParseError`] on unknown keys, malformed UUID, or encoding violations.
-pub fn parse_optional_item_id_query(raw: &str) -> Result<Option<Id>, QueryParseError> {
-    let mut item_id = None;
+pub fn parse_optional_secret_id_query(raw: &str) -> Result<Option<Id>, QueryParseError> {
+    let mut secret_id = None;
     for (k, v) in iter_pairs(raw)? {
         match k.as_str() {
-            "item_id" => {
+            "secret_id" => {
                 if !v.is_empty() {
-                    item_id = Some(Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?);
+                    secret_id = Some(Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?);
                 }
             }
             _ => return Err(QueryParseError::InvalidValue),
         }
     }
-    Ok(item_id)
+    Ok(secret_id)
 }

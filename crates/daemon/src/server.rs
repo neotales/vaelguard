@@ -900,7 +900,7 @@ async fn dispatch_request(
             }
             Ok((DaemonResponse::Vaults(dtos), false))
         }
-        DaemonRequest::ListItems {
+        DaemonRequest::ListSecrets {
             db_path,
             vault_slug,
             kind,
@@ -909,23 +909,23 @@ async fn dispatch_request(
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
-            let items = {
+            let secrets = {
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
                 let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
                 entry
                     .client
-                    .list_items(vault.id, kind, include_deleted, query.as_deref())
+                    .list_secrets(vault.id, kind, include_deleted, query.as_deref())
                     .await?
             };
             touch_active_entry(&mut map, &key_path, state);
-            Ok((DaemonResponse::Items(items), false))
+            Ok((DaemonResponse::SecretsList(secrets), false))
         }
-        DaemonRequest::GetItem {
+        DaemonRequest::GetSecret {
             db_path,
             vault_slug,
-            item_id,
+            secret_id,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
@@ -934,20 +934,20 @@ async fn dispatch_request(
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
                 let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
-                entry.client.get_item(vault.id, item_id).await?
+                entry.client.get_secret(vault.id, secret_id).await?
             };
             touch_active_entry(&mut map, &key_path, state);
-            Ok((DaemonResponse::ItemDetail(detail), false))
+            Ok((DaemonResponse::SecretDetail(detail), false))
         }
-        DaemonRequest::RevealItem {
+        DaemonRequest::RevealSecret {
             db_path,
             vault_slug,
-            item_id,
+            secret_id,
             version_num,
         } => {
             let key_path = normalize_db_path(&db_path)?;
             let mut map = get_active_client_checked(state, &key_path).await?;
-            let (item_kind, encoded) = {
+            let (secret_kind, encoded) = {
                 let entry = map
                     .get(&key_path)
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
@@ -955,28 +955,28 @@ async fn dispatch_request(
                 let item = entry
                     .client
                     .store()
-                    .get_item(entry.client.tenant_id(), vault.id, item_id)
+                    .get_secret(entry.client.tenant_id(), vault.id, secret_id)
                     .await?;
                 let payload = entry
                     .client
-                    .reveal_item_payload(vault.id, item_id, version_num)
+                    .reveal_secret_payload(vault.id, secret_id, version_num)
                     .await?;
                 let encoded = PayloadCodec::encode(&payload)?;
-                (item.item_kind, encoded)
+                (item.secret_kind, encoded)
             };
             touch_active_entry(&mut map, &key_path, state);
             Ok((
                 DaemonResponse::RevealedPayload {
-                    item_kind,
+                    secret_kind,
                     payload_bytes: encoded,
                 },
                 false,
             ))
         }
-        DaemonRequest::PutItem {
+        DaemonRequest::PutSecret {
             db_path,
             vault_slug,
-            item_id,
+            secret_id,
             folder_id,
             path,
             title,
@@ -998,13 +998,13 @@ async fn dispatch_request(
                     .ok_or(DaemonError::NotFound("database is not unlocked in daemon"))?;
                 let vault = entry.client.get_vault_by_slug(&vault_slug).await?;
                 let payload = PayloadCodec::decode(payload_bytes.expose())?;
-                if let Some(id) = item_id {
+                if let Some(id) = secret_id {
                     let exp_ver = expected_row_version.ok_or(DaemonError::InvalidInput(
                         "expected_row_version required for update",
                     ))?;
                     let updated = entry
                         .client
-                        .update_item_payload(
+                        .update_secret_payload(
                             vault.id,
                             id,
                             folder_id,
@@ -1022,21 +1022,21 @@ async fn dispatch_request(
                     if updated.icon_id.as_deref() != icon_id.as_deref() {
                         let _ = entry
                             .client
-                            .set_item_icon(vault.id, id, icon_id.as_deref(), cur_ver)
+                            .set_secret_icon(vault.id, id, icon_id.as_deref(), cur_ver)
                             .await?;
                         cur_ver = cur_ver.saturating_add(1);
                     }
                     if updated.disabled != disabled || updated.expires_at != expires_at {
                         let _ = entry
                             .client
-                            .set_item_status(vault.id, id, disabled, expires_at, cur_ver)
+                            .set_secret_status(vault.id, id, disabled, expires_at, cur_ver)
                             .await?;
                     }
-                    entry.client.get_item(vault.id, updated.id).await?.item
+                    entry.client.get_secret(vault.id, updated.id).await?.secret
                 } else {
                     let created = entry
                         .client
-                        .create_item_payload(
+                        .create_secret_payload(
                             vault.id,
                             folder_id,
                             &path,
@@ -1051,16 +1051,16 @@ async fn dispatch_request(
                             cert_meta.as_ref(),
                         )
                         .await?;
-                    entry.client.get_item(vault.id, created.id).await?.item
+                    entry.client.get_secret(vault.id, created.id).await?.secret
                 }
             };
             touch_active_entry(&mut map, &key_path, state);
-            Ok((DaemonResponse::PutItemResult(summary_dto), false))
+            Ok((DaemonResponse::PutSecretResult(summary_dto), false))
         }
-        DaemonRequest::DeleteItem {
+        DaemonRequest::DeleteSecret {
             db_path,
             vault_slug,
-            item_id,
+            secret_id,
             expected_row_version,
             purge,
         } => {
@@ -1074,12 +1074,12 @@ async fn dispatch_request(
                 if purge {
                     let _ = entry
                         .client
-                        .purge_item(vault.id, item_id, expected_row_version)
+                        .purge_secret(vault.id, secret_id, expected_row_version)
                         .await?;
                 } else {
                     let _ = entry
                         .client
-                        .trash_item(vault.id, item_id, expected_row_version)
+                        .trash_secret(vault.id, secret_id, expected_row_version)
                         .await?;
                 }
             }
@@ -1089,7 +1089,7 @@ async fn dispatch_request(
         DaemonRequest::ComputeOtp {
             db_path,
             vault_slug,
-            item_id,
+            secret_id,
             is_hotp,
             unix_secs,
         } => {
@@ -1103,7 +1103,7 @@ async fn dispatch_request(
                 if is_hotp {
                     let code = entry
                         .client
-                        .compute_and_advance_item_hotp(vault.id, item_id)
+                        .compute_and_advance_secret_hotp(vault.id, secret_id)
                         .await?;
                     DaemonResponse::Otp {
                         code,
@@ -1113,7 +1113,7 @@ async fn dispatch_request(
                 } else {
                     let totp = entry
                         .client
-                        .compute_item_totp(vault.id, item_id, unix_secs)
+                        .compute_secret_totp(vault.id, secret_id, unix_secs)
                         .await?;
                     DaemonResponse::Otp {
                         code: totp.code,
@@ -1295,7 +1295,7 @@ async fn dispatch_request(
                 execute_agent_read_meta(&entry.client, &vault_slug, &token, &vg_uri).await?
             };
             touch_active_entry(&mut map, &key_path, state);
-            Ok((DaemonResponse::ItemDetail(detail), false))
+            Ok((DaemonResponse::SecretDetail(detail), false))
         }
         DaemonRequest::AgentReveal {
             db_path,
