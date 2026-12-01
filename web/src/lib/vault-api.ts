@@ -20,13 +20,13 @@ export type AuthChannelKind = 'session' | 'api_key';
 export type VaultKind = 'personal' | 'shared' | 'service';
 export type VaultOwnerKind = 'tenant' | 'user' | 'service_account';
 export type EncryptionMode = 'server_sealed' | 'client_e2ee_double';
-export type VaultItemKind = 'secret' | 'login' | 'key' | 'certificate' | 'note';
+export type VaultSecretKind = 'secret' | 'login' | 'key' | 'certificate' | 'note';
 
 export type KeyUsage = 'ssh' | 'tls' | 'signing' | 'symmetric' | 'age' | 'pgp';
 export type KeyVisibility = 'public' | 'private';
 export type CertEncoding = 'pem' | 'der' | 'openssh_cert';
 export type SshKeyAlgDto = 'ed25519' | 'ecdsa_nist_p256' | 'rsa';
-export type ItemLinkKind = 'cert_key' | 'login_ssh_key' | 'rotates_with';
+export type SecretLinkKind = 'cert_key' | 'login_ssh_key' | 'rotates_with';
 
 export type GrantScopeKind = 'vault' | 'folder' | 'item';
 export type GrantPrincipalKind = 'user' | 'group' | 'service_account';
@@ -202,28 +202,28 @@ export type CertMetaInputDto = {
 	not_after: string;
 };
 
-export type ItemLinkDto = {
-	link_kind: ItemLinkKind;
+export type SecretLinkDto = {
+	link_kind: SecretLinkKind;
 	source_id: string;
-	source_kind: VaultItemKind;
+	source_kind: VaultSecretKind;
 	target_id: string;
-	target_kind: VaultItemKind;
+	target_kind: VaultSecretKind;
 	created_at: string;
 };
 
-export type CreateItemLinkRequestDto = {
-	link_kind: ItemLinkKind;
+export type CreateSecretLinkRequestDto = {
+	link_kind: SecretLinkKind;
 	source_id: string;
-	source_kind: VaultItemKind;
+	source_kind: VaultSecretKind;
 	target_id: string;
-	target_kind: VaultItemKind;
+	target_kind: VaultSecretKind;
 };
 
-export type ItemSummaryDto = {
+export type SecretSummaryDto = {
 	id: string;
 	vault_id: string;
 	folder_id: string | null;
-	item_kind: VaultItemKind;
+	secret_kind: VaultSecretKind;
 	path: string;
 	title: string | null;
 	tags: string[];
@@ -239,17 +239,17 @@ export type ItemSummaryDto = {
 	row_version: number;
 };
 
-export type ItemDetailDto = {
-	item: ItemSummaryDto;
+export type SecretDetailDto = {
+	secret: SecretSummaryDto;
 	field_manifest?: string[];
 	key_meta?: KeyMetaDto;
 	cert_meta?: CertMetaDto;
-	links: ItemLinkDto[];
+	links: SecretLinkDto[];
 };
 
-export type ItemVersionMetaDto = {
+export type SecretVersionMetaDto = {
 	id: string;
-	item_id: string;
+	secret_id: string;
 	version_num: number;
 	dek_id: string;
 	dek_epoch: number;
@@ -324,14 +324,14 @@ export type NotePayloadDto = {
 	custom_fields: CustomFieldDto[];
 };
 
-export type ItemPayloadDto =
+export type VaultPayloadDto =
 	| ({ kind: 'secret' } & SecretPayloadDto)
 	| ({ kind: 'login' } & LoginPayloadDto)
 	| ({ kind: 'certificate' } & CertificatePayloadDto)
 	| ({ kind: 'key' } & KeyPayloadDto)
 	| ({ kind: 'note' } & NotePayloadDto);
 
-export type CreateTypedItemRequestDto = {
+export type CreateTypedSecretRequestDto = {
 	path: string;
 	folder_id?: string;
 	title?: string;
@@ -339,37 +339,37 @@ export type CreateTypedItemRequestDto = {
 	summary?: string;
 	disabled?: boolean;
 	expires_at?: string;
-	payload: ItemPayloadDto;
+	payload: VaultPayloadDto;
 	key_meta?: KeyMetaInputDto;
 	cert_meta?: CertMetaInputDto;
 };
 
-export type UpdateItemRequestDto = {
+export type UpdateSecretRequestDto = {
 	expected_row_version: number;
 	path: string;
 	folder_id?: string;
 	title?: string;
 	tags?: string[];
 	summary?: string;
-	payload: ItemPayloadDto;
+	payload: VaultPayloadDto;
 	key_meta?: KeyMetaInputDto;
 	cert_meta?: CertMetaInputDto;
 };
 
-export type RevealItemResponseDto =
+export type RevealSecretResponseDto =
 	| {
 			encryption_mode: 'server_sealed';
-			item_id: string;
+			secret_id: string;
 			version_id: string;
 			version_num: number;
-			payload: ItemPayloadDto;
+			payload: VaultPayloadDto;
 	  }
 	| {
 			encryption_mode: 'client_e2ee_double';
-			item_id: string;
+			secret_id: string;
 			version_id: string;
 			version_num: number;
-			item_kind: VaultItemKind;
+			secret_kind: VaultSecretKind;
 			dek_id: string;
 			dek_epoch: number;
 			inner_ciphertext: string;
@@ -384,7 +384,7 @@ export type GrantDto = {
 	vault_id: string;
 	scope_kind: GrantScopeKind;
 	folder_id: string | null;
-	item_id: string | null;
+	secret_id: string | null;
 	principal_kind: GrantPrincipalKind;
 	principal_id: string;
 	effect: GrantEffect;
@@ -397,7 +397,7 @@ export type GrantDto = {
 export type CreateGrantRequestDto = {
 	scope_kind: GrantScopeKind;
 	folder_id?: string;
-	item_id?: string;
+	secret_id?: string;
 	principal_kind: GrantPrincipalKind;
 	principal_id: string;
 	effect: GrantEffect;
@@ -451,8 +451,8 @@ const ERROR_MESSAGES: Record<string, string> = {
 	unauthorized: 'Your session has expired. Please sign in again.',
 	forbidden: 'You do not have permission to perform this action.',
 	insufficient_scope: 'Your session or API key lacks the required scope.',
-	not_found: 'The requested vault or item was not found.',
-	conflict: 'The item changed concurrently (row version conflict). Refresh and try again.',
+	not_found: 'The requested vault or secret was not found.',
+	conflict: 'The secret changed concurrently (row version conflict). Refresh and try again.',
 	key_revoked: 'This key has been revoked and its private material can no longer be revealed.',
 	invalid_unlock_key: 'The passphrase or KEK did not match existing vault key slots.',
 	invalid_kek_hex: 'KEK must be exactly 64 hexadecimal characters (32 bytes).',
@@ -474,7 +474,7 @@ const ERROR_MESSAGES: Record<string, string> = {
 	policy_violation: 'The requested encryption mode or action violates tenant policy.',
 	rekey_required: 'This vault requires DEK rotation before new writes are allowed.',
 	invalid_query: 'The search or filter query is invalid.',
-	invalid_version: 'The requested item version number or identifier is invalid.',
+	invalid_version: 'The requested secret version number or identifier is invalid.',
 	role_not_found: 'The specified role does not exist in this tenant.',
 	invalid_expiry: 'The expiration timestamp must be a valid RFC3339 date/time.',
 	inactive_membership: 'The target user does not have an active tenant membership.',
@@ -564,7 +564,7 @@ async function requestJson<T>(
 	}
 }
 
-export function resourcePrefixForKind(kind: VaultItemKind): string {
+export function resourcePrefixForKind(kind: VaultSecretKind): string {
 	switch (kind) {
 		case 'secret':
 			return 'secrets';
@@ -666,11 +666,11 @@ export async function listFolders(vaultId: string): Promise<FolderDto[]> {
 }
 
 // ---------------------------------------------------------------------------
-// Items & Typed Resources
+// Generic Cross-Kind List & Typed Secret Resources
 // ---------------------------------------------------------------------------
 
-function buildItemsQuery(opts?: {
-	kind?: VaultItemKind;
+function buildListQuery(opts?: {
+	kind?: VaultSecretKind;
 	q?: string;
 	include_deleted?: boolean;
 }): string {
@@ -684,72 +684,72 @@ function buildItemsQuery(opts?: {
 
 export async function listAllItems(
 	vaultId: string,
-	opts?: { kind?: VaultItemKind; q?: string; include_deleted?: boolean }
-): Promise<ItemSummaryDto[]> {
-	const qs = buildItemsQuery(opts);
-	const res = await requestJson<{ items: ItemSummaryDto[] }>(
+	opts?: { kind?: VaultSecretKind; q?: string; include_deleted?: boolean }
+): Promise<SecretSummaryDto[]> {
+	const qs = buildListQuery(opts);
+	const res = await requestJson<{ items: SecretSummaryDto[] }>(
 		'GET',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/items${qs}`
 	);
 	return res.items;
 }
 
-export async function listTypedItems(
+export async function listTypedSecrets(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	opts?: { q?: string; include_deleted?: boolean }
-): Promise<ItemSummaryDto[]> {
+): Promise<SecretSummaryDto[]> {
 	const prefix = resourcePrefixForKind(kind);
-	const qs = buildItemsQuery({ q: opts?.q, include_deleted: opts?.include_deleted });
-	const res = await requestJson<{ items: ItemSummaryDto[] }>(
+	const qs = buildListQuery({ q: opts?.q, include_deleted: opts?.include_deleted });
+	const res = await requestJson<{ items: SecretSummaryDto[] }>(
 		'GET',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}${qs}`
 	);
 	return res.items;
 }
 
-export async function createTypedItem(
+export async function createTypedSecret(
 	vaultId: string,
-	kind: VaultItemKind,
-	req: CreateTypedItemRequestDto
-): Promise<ItemSummaryDto> {
+	kind: VaultSecretKind,
+	req: CreateTypedSecretRequestDto
+): Promise<SecretSummaryDto> {
 	const prefix = resourcePrefixForKind(kind);
-	return requestJson<ItemSummaryDto>(
+	return requestJson<SecretSummaryDto>(
 		'POST',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}`,
 		req
 	);
 }
 
-export async function getTypedItem(
+export async function getTypedSecret(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string
-): Promise<ItemDetailDto> {
+): Promise<SecretDetailDto> {
 	const prefix = resourcePrefixForKind(kind);
-	return requestJson<ItemDetailDto>(
+	return requestJson<SecretDetailDto>(
 		'GET',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}`
 	);
 }
 
-export async function updateTypedItem(
+export async function updateTypedSecret(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string,
-	req: UpdateItemRequestDto
-): Promise<ItemSummaryDto> {
+	req: UpdateSecretRequestDto
+): Promise<SecretSummaryDto> {
 	const prefix = resourcePrefixForKind(kind);
-	return requestJson<ItemSummaryDto>(
+	return requestJson<SecretSummaryDto>(
 		'PUT',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}`,
 		req
 	);
 }
 
-export async function deleteTypedItem(
+export async function deleteTypedSecret(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string,
 	expectedRowVersion: number,
 	purge = false
@@ -762,9 +762,9 @@ export async function deleteTypedItem(
 	);
 }
 
-export async function restoreTypedItem(
+export async function restoreTypedSecret(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string,
 	expectedRowVersion: number
 ): Promise<SyncSeqResponseDto> {
@@ -776,41 +776,41 @@ export async function restoreTypedItem(
 	);
 }
 
-export async function revealTypedItem(
+export async function revealTypedSecret(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string,
 	versionNum?: number
-): Promise<RevealItemResponseDto> {
+): Promise<RevealSecretResponseDto> {
 	const prefix = resourcePrefixForKind(kind);
-	return requestJson<RevealItemResponseDto>(
+	return requestJson<RevealSecretResponseDto>(
 		'POST',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}/reveal`,
 		versionNum !== undefined ? { version_num: versionNum } : {}
 	);
 }
 
-export async function listTypedItemVersions(
+export async function listTypedSecretVersions(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string
-): Promise<ItemVersionMetaDto[]> {
+): Promise<SecretVersionMetaDto[]> {
 	const prefix = resourcePrefixForKind(kind);
-	const res = await requestJson<{ versions: ItemVersionMetaDto[] }>(
+	const res = await requestJson<{ versions: SecretVersionMetaDto[] }>(
 		'GET',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}/versions`
 	);
 	return res.versions;
 }
 
-export async function revealTypedItemVersion(
+export async function revealTypedSecretVersion(
 	vaultId: string,
-	kind: VaultItemKind,
+	kind: VaultSecretKind,
 	nameOrId: string,
 	version: number | string
-): Promise<RevealItemResponseDto> {
+): Promise<RevealSecretResponseDto> {
 	const prefix = resourcePrefixForKind(kind);
-	return requestJson<RevealItemResponseDto>(
+	return requestJson<RevealSecretResponseDto>(
 		'POST',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}/${encodeURIComponent(String(version))}/reveal`
 	);
@@ -832,9 +832,9 @@ export async function revokeKey(
 // Links, Grants, Audit
 // ---------------------------------------------------------------------------
 
-export async function listLinks(vaultId: string, itemId?: string): Promise<ItemLinkDto[]> {
-	const qs = itemId ? `?item_id=${encodeURIComponent(itemId)}` : '';
-	const res = await requestJson<{ links: ItemLinkDto[] }>(
+export async function listLinks(vaultId: string, secretId?: string): Promise<SecretLinkDto[]> {
+	const qs = secretId ? `?secret_id=${encodeURIComponent(secretId)}` : '';
+	const res = await requestJson<{ links: SecretLinkDto[] }>(
 		'GET',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/links${qs}`
 	);
@@ -843,9 +843,9 @@ export async function listLinks(vaultId: string, itemId?: string): Promise<ItemL
 
 export async function createLink(
 	vaultId: string,
-	req: CreateItemLinkRequestDto
-): Promise<ItemLinkDto> {
-	return requestJson<ItemLinkDto>(
+	req: CreateSecretLinkRequestDto
+): Promise<SecretLinkDto> {
+	return requestJson<SecretLinkDto>(
 		'POST',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/links`,
 		req
@@ -854,7 +854,7 @@ export async function createLink(
 
 export async function deleteLink(
 	vaultId: string,
-	link: Pick<ItemLinkDto, 'link_kind' | 'source_id' | 'target_id'>
+	link: Pick<SecretLinkDto, 'link_kind' | 'source_id' | 'target_id'>
 ): Promise<SyncSeqResponseDto> {
 	const composite = `${link.link_kind}:${link.source_id}:${link.target_id}`;
 	return requestJson<SyncSeqResponseDto>(

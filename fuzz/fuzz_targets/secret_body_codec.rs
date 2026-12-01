@@ -5,11 +5,10 @@
 use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{
-    AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, HotpConfig, Id,
-    ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody,
-    MAX_PAYLOAD_BYTES, NoteBody, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody,
-    SecretBytes, SecretField, SecretText, SshKeyAlg, SshPrivateKey, TotpAlg, VaultItemKind,
-    VaultPath,
+    AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, HotpConfig, Id, KeyBody,
+    KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, NoteBody,
+    PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody, SecretBytes, SecretField,
+    SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, TotpAlg, VaultPath, VaultSecretKind,
 };
 
 const FUZZ_SENTINEL: &str = "VAELSGUARD_FUZZ_SENTINEL_NEVER_LEAK";
@@ -23,23 +22,23 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(reencoded.expose(), data);
 
         let expected_kind = match &payload {
-            Payload::Secret(_) => Some(VaultItemKind::Secret),
-            Payload::Login(_) => Some(VaultItemKind::Login),
-            Payload::Certificate(_) => Some(VaultItemKind::Certificate),
-            Payload::Key(_) => Some(VaultItemKind::Key),
-            Payload::Note(_) => Some(VaultItemKind::Note),
-            Payload::Passkey(_) => Some(VaultItemKind::Passkey),
+            Payload::Secret(_) => Some(VaultSecretKind::Secret),
+            Payload::Login(_) => Some(VaultSecretKind::Login),
+            Payload::Certificate(_) => Some(VaultSecretKind::Certificate),
+            Payload::Key(_) => Some(VaultSecretKind::Key),
+            Payload::Note(_) => Some(VaultSecretKind::Note),
+            Payload::Passkey(_) => Some(VaultSecretKind::Passkey),
             Payload::Extended { inner, .. } => match inner.as_ref() {
-                Payload::Secret(_) => Some(VaultItemKind::Secret),
-                Payload::Login(_) => Some(VaultItemKind::Login),
-                Payload::Certificate(_) => Some(VaultItemKind::Certificate),
-                Payload::Key(_) => Some(VaultItemKind::Key),
+                Payload::Secret(_) => Some(VaultSecretKind::Secret),
+                Payload::Login(_) => Some(VaultSecretKind::Login),
+                Payload::Certificate(_) => Some(VaultSecretKind::Certificate),
+                Payload::Key(_) => Some(VaultSecretKind::Key),
                 _ => None,
             },
             _ => None,
         };
         if let Some(kind) = expected_kind {
-            assert!(PayloadCodec::decode_for_item_kind(data, kind).is_ok());
+            assert!(PayloadCodec::decode_for_secret_kind(data, kind).is_ok());
         }
 
         // Debug output must never panic and must redact secret/metadata payloads.
@@ -53,14 +52,14 @@ fuzz_target!(|data: &[u8]| {
     }
 
     for kind in [
-        VaultItemKind::Secret,
-        VaultItemKind::Login,
-        VaultItemKind::Certificate,
-        VaultItemKind::Key,
-        VaultItemKind::Note,
-        VaultItemKind::Passkey,
+        VaultSecretKind::Secret,
+        VaultSecretKind::Login,
+        VaultSecretKind::Certificate,
+        VaultSecretKind::Key,
+        VaultSecretKind::Note,
+        VaultSecretKind::Passkey,
     ] {
-        let _ = PayloadCodec::decode_for_item_kind(data, kind);
+        let _ = PayloadCodec::decode_for_secret_kind(data, kind);
     }
 
     // Structured Debug redaction assertion using a synthetic sentinel embedded in field names,
@@ -89,8 +88,8 @@ fuzz_target!(|data: &[u8]| {
                 tags: vec![SecretText::new(FUZZ_SENTINEL)],
                 custom_fields: vec![],
             }),
-            Payload::ItemMetadata(ItemMetadataBody {
-                path: VaultPath::parse("fuzz/item").expect("valid path"),
+            Payload::SecretMetadata(SecretMetadataBody {
+                path: VaultPath::parse("fuzz/secret").expect("valid path"),
                 folder_id: Some(Id::from_bytes([0x01; 16])),
                 title: SecretText::new(FUZZ_SENTINEL),
                 tags: vec![SecretText::new(FUZZ_SENTINEL)],

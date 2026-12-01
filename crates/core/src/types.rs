@@ -608,10 +608,10 @@ pub struct VaultFolder {
     pub row_version: u64,
 }
 
-/// Closed set of item kinds supported by `vault_item`.
+/// Closed set of secret kinds supported by `vault_secrets`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VaultItemKind {
+pub enum VaultSecretKind {
     /// Arbitrary secret bytes or up to 32 named KV fields (`0x01`).
     Secret,
     /// Website/application login credential (`0x02`).
@@ -626,7 +626,7 @@ pub enum VaultItemKind {
     Passkey,
 }
 
-impl VaultItemKind {
+impl VaultSecretKind {
     /// Stable SQL and AAD string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -653,7 +653,7 @@ impl VaultItemKind {
         }
     }
 
-    /// Expected `PayloadCodec` profile tag byte for this item kind.
+    /// Expected `PayloadCodec` profile tag byte for this secret kind.
     #[must_use]
     pub const fn profile_tag(self) -> u8 {
         match self {
@@ -683,9 +683,9 @@ impl VaultItemKind {
     }
 }
 
-/// Vault item header row.
+/// Vault secret header row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VaultItem {
+pub struct VaultSecret {
     /// `UUIDv7` identifier.
     pub id: Id,
     /// Owning tenant identifier.
@@ -694,15 +694,15 @@ pub struct VaultItem {
     pub vault_id: Id,
     /// Optional parent folder ID.
     pub folder_id: Option<Id>,
-    /// Closed item kind.
-    pub item_kind: VaultItemKind,
-    /// Validated hierarchical item path.
+    /// Closed secret kind.
+    pub secret_kind: VaultSecretKind,
+    /// Validated hierarchical secret path.
     pub path: VaultPath,
     /// Optional plaintext title (`NULL` in `client_e2ee_double` mode).
     pub title: Option<String>,
     /// Optional icon identifier (built-in slug or custom `UUIDv7` string).
     pub icon_id: Option<String>,
-    /// Self-contained `VG01` envelope encrypting `ItemMetadataBody` (`0x10`).
+    /// Self-contained `VG01` envelope encrypting `SecretMetadataBody` (`0x10`).
     pub metadata_cipher: Vec<u8>,
     /// Active version ID (`NULL` only before first version).
     pub current_version_id: Option<Id>,
@@ -712,7 +712,7 @@ pub struct VaultItem {
     pub dek_epoch: u32,
     /// Outer server DEK epoch when stored on a server in `client_e2ee_double`.
     pub outer_dek_epoch: Option<u32>,
-    /// Whether the item is administratively disabled.
+    /// Whether the secret is administratively disabled.
     pub disabled: bool,
     /// Optional expiry timestamp.
     pub expires_at: Option<Timestamp>,
@@ -734,20 +734,20 @@ pub struct VaultItem {
     pub row_version: u64,
 }
 
-/// Immutable ciphertext version row for a [`VaultItem`].
+/// Immutable ciphertext version row for a [`VaultSecret`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VaultItemVersion {
+pub struct VaultSecretVersion {
     /// `UUIDv7` identifier.
     pub id: Id,
     /// Owning tenant identifier.
     pub tenant_id: Id,
     /// Owning vault identifier.
     pub vault_id: Id,
-    /// Owning item identifier.
-    pub item_id: Id,
-    /// Item kind matching `vault_item.item_kind`.
-    pub item_kind: VaultItemKind,
-    /// Strictly increasing per-item version number (`>= 1`).
+    /// Owning secret identifier.
+    pub secret_id: Id,
+    /// Secret kind matching `vault_secrets.item_kind`.
+    pub secret_kind: VaultSecretKind,
+    /// Strictly increasing per-secret version number (`>= 1`).
     pub version_num: u64,
     /// Inner DEK `UUIDv7`.
     pub dek_id: Id,
@@ -759,7 +759,7 @@ pub struct VaultItemVersion {
     pub outer_dek_epoch: Option<u32>,
     /// Self-contained `VG01` envelope bytes.
     pub ciphertext: Vec<u8>,
-    /// Optional field-name manifest for `server_sealed` `Secret` KV items (`NULL` in E2EE).
+    /// Optional field-name manifest for `server_sealed` `Secret` KV entries (`NULL` in E2EE).
     pub field_manifest: Option<Vec<String>>,
     /// Creator actor kind.
     pub created_by_kind: ActorKind,
@@ -769,13 +769,13 @@ pub struct VaultItemVersion {
     pub created_at: Timestamp,
 }
 
-/// Non-ciphertext metadata projection for listing [`VaultItemVersion`] history.
+/// Non-ciphertext metadata projection for listing [`VaultSecretVersion`] history.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VaultItemVersionMeta {
+pub struct VaultSecretVersionMeta {
     /// `UUIDv7` version identifier.
     pub id: Id,
-    /// Item identifier.
-    pub item_id: Id,
+    /// Secret identifier.
+    pub secret_id: Id,
     /// Version number.
     pub version_num: u64,
     /// Inner DEK ID.
@@ -1031,11 +1031,11 @@ impl KeyVisibility {
     }
 }
 
-/// Non-secret metadata for a `key` item (`vault_key_meta`).
+/// Non-secret metadata for a `key` entry (`vault_key_meta`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultKeyMeta {
-    /// Linked `vault_item.id` (`item_kind = 'key'`).
-    pub item_id: Id,
+    /// Linked `vault_secrets.id` (`item_kind = 'key'`).
+    pub secret_id: Id,
     /// Owning tenant ID.
     pub tenant_id: Id,
     /// Owning vault ID.
@@ -1118,11 +1118,11 @@ impl CertEncoding {
     }
 }
 
-/// Non-secret metadata for a `certificate` item (`vault_cert_meta`).
+/// Non-secret metadata for a `certificate` entry (`vault_cert_meta`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultCertMeta {
-    /// Linked `vault_item.id` (`item_kind = 'certificate'`).
-    pub item_id: Id,
+    /// Linked `vault_secrets.id` (`item_kind = 'certificate'`).
+    pub secret_id: Id,
     /// Owning tenant ID.
     pub tenant_id: Id,
     /// Owning vault ID.
@@ -1185,8 +1185,8 @@ pub struct VaultLoginIndex {
     pub tenant_id: Id,
     /// Owning vault ID.
     pub vault_id: Id,
-    /// Linked `vault_item.id` (`item_kind = 'login'`).
-    pub item_id: Id,
+    /// Linked `vault_secrets.id` (`item_kind = 'login'`).
+    pub secret_id: Id,
     /// DEK epoch under which `origin_hmac` was derived.
     pub dek_epoch: u32,
     /// Match kind (`origin` or `etld1`).
@@ -1195,10 +1195,10 @@ pub struct VaultLoginIndex {
     pub origin_hmac: [u8; 32],
 }
 
-/// Relationship type between two items (`vault_item_link.link_kind`).
+/// Relationship type between two secrets (`vault_secret_links.link_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ItemLinkKind {
+pub enum SecretLinkKind {
     /// Certificate (`source_id`) paired with private key (`target_id`).
     CertKey,
     /// Login (`source_id`) paired with SSH key (`target_id`).
@@ -1207,7 +1207,7 @@ pub enum ItemLinkKind {
     RotatesWith,
 }
 
-impl ItemLinkKind {
+impl SecretLinkKind {
     /// Stable SQL string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -1232,23 +1232,23 @@ impl ItemLinkKind {
     }
 }
 
-/// Directional link between two items in the same vault (`vault_item_link`).
+/// Directional link between two secrets in the same vault (`vault_secret_links`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VaultItemLink {
+pub struct VaultSecretLink {
     /// Owning tenant ID.
     pub tenant_id: Id,
     /// Owning vault ID.
     pub vault_id: Id,
     /// Relationship kind.
-    pub link_kind: ItemLinkKind,
-    /// Source item ID.
+    pub link_kind: SecretLinkKind,
+    /// Source secret ID.
     pub source_id: Id,
-    /// Source item kind.
-    pub source_kind: VaultItemKind,
-    /// Target item ID.
+    /// Source secret kind.
+    pub source_kind: VaultSecretKind,
+    /// Target secret ID.
     pub target_id: Id,
-    /// Target item kind.
-    pub target_kind: VaultItemKind,
+    /// Target secret kind.
+    pub target_kind: VaultSecretKind,
     /// Creation timestamp.
     pub created_at: Timestamp,
 }
@@ -1531,8 +1531,8 @@ pub struct VaultGrant {
     pub scope_kind: GrantScopeKind,
     /// Target folder ID when `scope_kind == Folder`.
     pub folder_id: Option<Id>,
-    /// Target item ID when `scope_kind == Item`.
-    pub item_id: Option<Id>,
+    /// Target secret ID when `scope_kind == Item`.
+    pub secret_id: Option<Id>,
     /// Subject principal kind.
     pub principal_kind: GrantPrincipalKind,
     /// Subject principal ID.
@@ -1934,8 +1934,8 @@ pub struct VaultChangeLog {
     pub entity_kind: ChangeEntityKind,
     /// Mutated entity ID.
     pub entity_id: Id,
-    /// Optional item kind.
-    pub item_kind: Option<VaultItemKind>,
+    /// Optional secret kind.
+    pub secret_kind: Option<VaultSecretKind>,
     /// Operation (`upsert`, `trash`, `restore`, `delete`).
     pub op: ChangeOp,
     /// Timestamp.
@@ -2416,7 +2416,7 @@ impl VaultIcon {
     }
 }
 
-/// Validate `VaultItem.icon_id` or `VaultFolder.icon_id`: either a curated built-in slug or a
+/// Validate `VaultSecret.icon_id` or `VaultFolder.icon_id`: either a curated built-in slug or a
 /// canonical lowercase `UUIDv7` string.
 ///
 /// # Errors
@@ -2442,8 +2442,8 @@ pub struct VaultSecretTag {
     pub tenant_id: Id,
     /// Owning vault ID.
     pub vault_id: Id,
-    /// Owning item ID.
-    pub item_id: Id,
+    /// Owning secret ID.
+    pub secret_id: Id,
     /// Tag key (`1..=64` UTF-8 bytes, no NUL, control characters, or `=`).
     pub tag_key: String,
     /// Optional tag value (`0..=128` UTF-8 bytes, no NUL or control characters).
@@ -2497,8 +2497,8 @@ pub struct VaultAttachmentMeta {
     pub tenant_id: Id,
     /// Owning vault ID.
     pub vault_id: Id,
-    /// Owning item ID.
-    pub item_id: Id,
+    /// Owning secret ID.
+    pub secret_id: Id,
     /// Inner DEK `UUIDv7`.
     pub dek_id: Id,
     /// Inner DEK epoch (`>= 1`).
@@ -2532,7 +2532,7 @@ pub struct VaultAttachment {
 #[derive(Clone, PartialEq, Eq)]
 pub struct VaultPasskeyIndex {
     /// Linked `vault_secrets.id` (`item_kind = 'passkey'`).
-    pub item_id: Id,
+    pub secret_id: Id,
     /// Owning tenant ID.
     pub tenant_id: Id,
     /// Owning vault ID.
@@ -2548,7 +2548,7 @@ pub struct VaultPasskeyIndex {
 impl fmt::Debug for VaultPasskeyIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultPasskeyIndex")
-            .field("item_id", &self.item_id)
+            .field("secret_id", &self.secret_id)
             .field("tenant_id", &self.tenant_id)
             .field("vault_id", &self.vault_id)
             .field("dek_epoch", &self.dek_epoch)
@@ -2578,8 +2578,8 @@ pub struct VaultAgentPolicy {
     pub folder_id: Option<Id>,
     /// When `folder_id` is `Some`, whether descendant folders are also matched.
     pub include_subfolders: bool,
-    /// Optional specific item scope.
-    pub item_id: Option<Id>,
+    /// Optional specific secret scope.
+    pub secret_id: Option<Id>,
     /// Optional non-regex path glob pattern (`<= 1024` bytes).
     pub path_pattern: Option<String>,
     /// Optional tag key scope (`1..=64` bytes).

@@ -1,6 +1,6 @@
 //! Domain-separated external AAD constructors (`spec/envelope-format.md` §4).
 
-use vaelsguard_core::{Id, PrincipalKind, SlotLayer, VaultItemKind};
+use vaelsguard_core::{Id, PrincipalKind, SlotLayer, VaultSecretKind};
 
 use crate::error::SealError;
 
@@ -22,16 +22,16 @@ impl ContextAad {
         &self.0
     }
 
-    /// Build `"vaelsguard-v1"` AAD for `vault_item_version.ciphertext` (single/inner layer).
+    /// Build `"vaelsguard-v1"` AAD for `vault_secret_versions.ciphertext` (single/inner layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
     #[allow(clippy::too_many_arguments)]
-    pub fn item_version(
+    pub fn secret_version(
         tenant_id: Id,
         vault_id: Id,
-        item_kind: VaultItemKind,
-        item_id: Id,
+        secret_kind: VaultSecretKind,
+        secret_id: Id,
         version_id: Id,
         version_num: u64,
         dek_id: Id,
@@ -41,8 +41,8 @@ impl ContextAad {
         push_u8_str(&mut buf, "vaelsguard-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
-        push_u8_str(&mut buf, item_kind.as_str())?;
-        buf.extend_from_slice(item_id.as_bytes());
+        push_u8_str(&mut buf, secret_kind.as_str())?;
+        buf.extend_from_slice(secret_id.as_bytes());
         buf.extend_from_slice(version_id.as_bytes());
         buf.extend_from_slice(&version_num.to_le_bytes());
         buf.extend_from_slice(dek_id.as_bytes());
@@ -50,16 +50,16 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelsguard-meta-v1"` AAD for `vault_item.metadata_cipher` (single/inner layer).
+    /// Build `"vaelsguard-meta-v1"` AAD for `vault_secrets.metadata_cipher` (single/inner layer).
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
-    pub fn item_metadata(
+    pub fn secret_metadata(
         tenant_id: Id,
         vault_id: Id,
         folder_id: Option<Id>,
-        item_kind: VaultItemKind,
-        item_id: Id,
+        secret_kind: VaultSecretKind,
+        secret_id: Id,
         dek_epoch: u32,
         row_version: u64,
     ) -> Result<Self, SealError> {
@@ -68,8 +68,8 @@ impl ContextAad {
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_opt_uuid(&mut buf, folder_id);
-        push_u8_str(&mut buf, item_kind.as_str())?;
-        buf.extend_from_slice(item_id.as_bytes());
+        push_u8_str(&mut buf, secret_kind.as_str())?;
+        buf.extend_from_slice(secret_id.as_bytes());
         buf.extend_from_slice(&dek_epoch.to_le_bytes());
         buf.extend_from_slice(&row_version.to_le_bytes());
         Ok(Self(buf))
@@ -96,16 +96,16 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelsguard-outer-v1"` AAD for outer at-rest wrapping of `vault_item_version.ciphertext`.
+    /// Build `"vaelsguard-outer-v1"` AAD for outer at-rest wrapping of `vault_secret_versions.ciphertext`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
     #[allow(clippy::too_many_arguments)]
-    pub fn outer_item_version(
+    pub fn outer_secret_version(
         tenant_id: Id,
         vault_id: Id,
-        item_kind: VaultItemKind,
-        item_id: Id,
+        secret_kind: VaultSecretKind,
+        secret_id: Id,
         version_id: Id,
         version_num: u64,
         outer_dek_id: Id,
@@ -117,8 +117,8 @@ impl ContextAad {
         push_u8_str(&mut buf, "vaelsguard-outer-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
-        push_u8_str(&mut buf, item_kind.as_str())?;
-        buf.extend_from_slice(item_id.as_bytes());
+        push_u8_str(&mut buf, secret_kind.as_str())?;
+        buf.extend_from_slice(secret_id.as_bytes());
         buf.extend_from_slice(version_id.as_bytes());
         buf.extend_from_slice(&version_num.to_le_bytes());
         buf.extend_from_slice(outer_dek_id.as_bytes());
@@ -128,17 +128,17 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
-    /// Build `"vaelsguard-outer-meta-v1"` AAD for outer at-rest wrapping of `vault_item.metadata_cipher`.
+    /// Build `"vaelsguard-outer-meta-v1"` AAD for outer at-rest wrapping of `vault_secrets.metadata_cipher`.
     ///
     /// # Errors
     /// Returns [`SealError::InvalidInput`] if a domain string exceeds `u8::MAX`.
     #[allow(clippy::too_many_arguments)]
-    pub fn outer_item_metadata(
+    pub fn outer_secret_metadata(
         tenant_id: Id,
         vault_id: Id,
         folder_id: Option<Id>,
-        item_kind: VaultItemKind,
-        item_id: Id,
+        secret_kind: VaultSecretKind,
+        secret_id: Id,
         outer_dek_epoch: u32,
         dek_epoch: u32,
         row_version: u64,
@@ -148,8 +148,8 @@ impl ContextAad {
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
         push_opt_uuid(&mut buf, folder_id);
-        push_u8_str(&mut buf, item_kind.as_str())?;
-        buf.extend_from_slice(item_id.as_bytes());
+        push_u8_str(&mut buf, secret_kind.as_str())?;
+        buf.extend_from_slice(secret_id.as_bytes());
         buf.extend_from_slice(&outer_dek_epoch.to_le_bytes());
         buf.extend_from_slice(&dek_epoch.to_le_bytes());
         buf.extend_from_slice(&row_version.to_le_bytes());
@@ -259,7 +259,7 @@ impl ContextAad {
     pub fn attachment(
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         attachment_id: Id,
         dek_id: Id,
         dek_epoch: u32,
@@ -268,7 +268,7 @@ impl ContextAad {
         push_u8_str(&mut buf, "vaelsguard-attach-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
-        buf.extend_from_slice(item_id.as_bytes());
+        buf.extend_from_slice(secret_id.as_bytes());
         buf.extend_from_slice(attachment_id.as_bytes());
         buf.extend_from_slice(dek_id.as_bytes());
         buf.extend_from_slice(&dek_epoch.to_le_bytes());
@@ -282,7 +282,7 @@ impl ContextAad {
     pub fn attachment_meta(
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         attachment_id: Id,
         dek_id: Id,
         dek_epoch: u32,
@@ -291,7 +291,7 @@ impl ContextAad {
         push_u8_str(&mut buf, "vaelsguard-attach-meta-v1")?;
         buf.extend_from_slice(tenant_id.as_bytes());
         buf.extend_from_slice(vault_id.as_bytes());
-        buf.extend_from_slice(item_id.as_bytes());
+        buf.extend_from_slice(secret_id.as_bytes());
         buf.extend_from_slice(attachment_id.as_bytes());
         buf.extend_from_slice(dek_id.as_bytes());
         buf.extend_from_slice(&dek_epoch.to_le_bytes());

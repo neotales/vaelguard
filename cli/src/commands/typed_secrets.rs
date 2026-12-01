@@ -1,4 +1,4 @@
-//! Typed item commands (`secret`, `cert`, `key`, `login`, `note`) and `resolve`.
+//! Typed secret commands (`secret`, `cert`, `key`, `login`, `note`) and `resolve`.
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -15,19 +15,19 @@ use vaelsguard::key_import::{
 };
 use vaelsguard_client::{ClientError, LocalVaultClient, RemoteClient};
 use vaelsguard_core::api::{
-    CertMetaInputDto, CreateItemLinkRequestDto, CreateItemRequestDto, ItemPayloadDto,
-    ItemSummaryDto, KeyMetaInputDto, LoginPayloadDto, NotePayloadDto, RevealItemResponseDto,
-    SecretFieldDto, SecretPayloadDto, SyncSeqResponseDto, UpdateItemRequestDto, WireSecretBytes,
-    WireSecretText,
+    CertMetaInputDto, CreateSecretLinkRequestDto, CreateSecretRequestDto, KeyMetaInputDto,
+    LoginPayloadDto, NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretLinkDto,
+    SecretPayloadDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
+    UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
-    CertEncoding, Id, ItemLinkKind, KeyUsage, SecretText, StoreError, VaultItemKind, VaultPath,
+    CertEncoding, Id, KeyUsage, SecretLinkKind, SecretText, StoreError, VaultPath, VaultSecretKind,
     VaultStore as _, VgUri, format_rfc3339_micros,
 };
 use zeroize::Zeroizing;
 
 use crate::commands::{
-    TargetClient, open_target, resolve_local_item, resolve_local_vault, resolve_remote_vault,
+    TargetClient, open_target, resolve_local_secret, resolve_local_vault, resolve_remote_vault,
     resolve_remote_vault_ref,
 };
 use crate::factors::{
@@ -39,15 +39,15 @@ use crate::output::{emit, write_raw_stdout};
 const MAX_NOTE_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
-struct DeleteItemOut {
-    item_id: Id,
+struct DeleteSecretOut {
+    secret_id: Id,
     purged: bool,
     sync_seq: u64,
 }
 
 #[derive(Serialize)]
 struct RevokeKeyOut {
-    item_id: Id,
+    secret_id: Id,
     revoked: bool,
     sync_seq: u64,
 }
@@ -68,8 +68,10 @@ pub async fn handle_secret(
 ) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_list(&target, root, VaultItemKind::Secret, args, json).await,
-        Some(("get", args)) => handle_get(&target, root, VaultItemKind::Secret, args, json).await,
+        Some(("list", args)) => {
+            handle_list(&target, root, VaultSecretKind::Secret, args, json).await
+        }
+        Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Secret, args, json).await,
         Some(("set", args)) => handle_secret_set(&target, root, args, json).await,
         Some(("reveal", args)) => handle_secret_reveal(&target, root, args, json).await,
         Some(("versions", args)) => handle_secret_versions(&target, root, args, json).await,
@@ -130,18 +132,18 @@ async fn handle_secret_set(
         SecretPayloadDto::KvFields { fields }
     };
 
-    let summary = upsert_item(
+    let summary = upsert_secret(
         target,
         root,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         path,
         title,
-        ItemPayloadDto::Secret(secret_payload),
+        VaultPayloadDto::Secret(secret_payload),
         None,
         None,
     )
     .await?;
-    emit_item_summary(json, &summary)
+    emit_secret_summary(json, &summary)
 }
 
 async fn handle_secret_reveal(
@@ -153,8 +155,9 @@ async fn handle_secret_reveal(
     let name_or_id = required_str(args, "name-or-id")?;
     let version = args.get_one::<String>("version").map(String::as_str);
     let field = args.get_one::<String>("field").map(String::as_str);
-    let payload = reveal_payload(target, root, VaultItemKind::Secret, name_or_id, version).await?;
-    let ItemPayloadDto::Secret(secret) = payload else {
+    let payload =
+        reveal_payload(target, root, VaultSecretKind::Secret, name_or_id, version).await?;
+    let VaultPayloadDto::Secret(secret) = payload else {
         return Err(CliError::Client(ClientError::Decode));
     };
     match (secret, field) {
@@ -163,7 +166,7 @@ async fn handle_secret_reveal(
         )),
         (SecretPayloadDto::Opaque { value }, None) => {
             if json {
-                let wrap = ItemPayloadDto::Secret(SecretPayloadDto::Opaque { value });
+                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value });
                 emit(true, &wrap, |_| {})
             } else {
                 write_raw_stdout(value.as_secret().expose())
@@ -194,7 +197,7 @@ async fn handle_secret_reveal(
         }
         (SecretPayloadDto::KvFields { fields }, None) => {
             if json {
-                let wrap = ItemPayloadDto::Secret(SecretPayloadDto::KvFields { fields });
+                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields });
                 emit(true, &wrap, |_| {})
             } else {
                 let mut stdout = std::io::stdout().lock();
@@ -234,13 +237,15 @@ async fn handle_secret_versions(
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
             let detail =
-                resolve_local_item(local, vault.id, VaultItemKind::Secret, name_or_id).await?;
-            let metas = local.list_item_versions(vault.id, detail.item.id).await?;
+                resolve_local_secret(local, vault.id, VaultSecretKind::Secret, name_or_id).await?;
+            let metas = local
+                .list_secret_versions(vault.id, detail.secret.id)
+                .await?;
             let mut dtos = Vec::with_capacity(metas.len());
             for m in metas {
-                dtos.push(vaelsguard_core::api::ItemVersionMetaDto {
+                dtos.push(SecretVersionMetaDto {
                     id: m.id,
-                    item_id: m.item_id,
+                    secret_id: m.secret_id,
                     version_num: m.version_num,
                     dek_id: m.dek_id,
                     dek_epoch: m.dek_epoch,
@@ -253,7 +258,7 @@ async fn handle_secret_versions(
         TargetClient::Remote(remote) => {
             let vault_ref = resolve_remote_vault_ref(root, remote).await?;
             remote
-                .list_versions_by_name_or_id(&vault_ref, VaultItemKind::Secret, name_or_id)
+                .list_versions_by_name_or_id(&vault_ref, VaultSecretKind::Secret, name_or_id)
                 .await?
                 .versions
         }
@@ -274,46 +279,53 @@ async fn handle_secret_delete(
     let name_or_id = required_str(args, "name-or-id")?;
     let purge = args.get_flag("purge");
     let expected = args.get_one::<u64>("expected-row-version").copied();
-    let (item_id, sync_seq) = match target {
+    let (secret_id, sync_seq) = match target {
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
             let detail =
-                resolve_local_item(local, vault.id, VaultItemKind::Secret, name_or_id).await?;
-            let row_ver = expected.unwrap_or(detail.item.row_version);
+                resolve_local_secret(local, vault.id, VaultSecretKind::Secret, name_or_id).await?;
+            let row_ver = expected.unwrap_or(detail.secret.row_version);
             let seq = if purge {
-                local.purge_item(vault.id, detail.item.id, row_ver).await?
+                local
+                    .purge_secret(vault.id, detail.secret.id, row_ver)
+                    .await?
             } else {
-                local.trash_item(vault.id, detail.item.id, row_ver).await?
+                local
+                    .trash_secret(vault.id, detail.secret.id, row_ver)
+                    .await?
             };
-            (detail.item.id, seq)
+            (detail.secret.id, seq)
         }
         TargetClient::Remote(remote) => {
             let vault_ref = resolve_remote_vault_ref(root, remote).await?;
             let detail = remote
-                .get_by_name_or_id(&vault_ref, VaultItemKind::Secret, name_or_id)
+                .get_by_name_or_id(&vault_ref, VaultSecretKind::Secret, name_or_id)
                 .await?;
             let SyncSeqResponseDto { sync_seq } = remote
                 .delete_by_name_or_id(
                     &vault_ref,
-                    VaultItemKind::Secret,
+                    VaultSecretKind::Secret,
                     name_or_id,
                     purge,
                     expected,
                 )
                 .await?;
-            (detail.item.id, sync_seq)
+            (detail.secret.id, sync_seq)
         }
     };
     emit(
         json,
-        &DeleteItemOut {
-            item_id,
+        &DeleteSecretOut {
+            secret_id,
             purged: purge,
             sync_seq,
         },
         |out| {
             let verb = if out.purged { "Purged" } else { "Trashed" };
-            println!("{verb} secret {} (sync_seq={})", out.item_id, out.sync_seq);
+            println!(
+                "{verb} secret {} (sync_seq={})",
+                out.secret_id, out.sync_seq
+            );
         },
     )
 }
@@ -323,10 +335,10 @@ pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
         Some(("list", args)) => {
-            handle_list(&target, root, VaultItemKind::Certificate, args, json).await
+            handle_list(&target, root, VaultSecretKind::Certificate, args, json).await
         }
         Some(("get", args)) => {
-            handle_get(&target, root, VaultItemKind::Certificate, args, json).await
+            handle_get(&target, root, VaultSecretKind::Certificate, args, json).await
         }
         Some(("import", args)) => handle_cert_import(&target, root, args, json).await,
         Some(("reveal", args)) => {
@@ -335,12 +347,12 @@ pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
             let payload = reveal_payload(
                 &target,
                 root,
-                VaultItemKind::Certificate,
+                VaultSecretKind::Certificate,
                 name_or_id,
                 version,
             )
             .await?;
-            let ItemPayloadDto::Certificate(cert) = payload else {
+            let VaultPayloadDto::Certificate(cert) = payload else {
                 return Err(CliError::Client(ClientError::Decode));
             };
             if json {
@@ -402,18 +414,18 @@ async fn handle_cert_import(
         not_after: required_str(args, "not-after")?.to_owned(),
     };
     let title = args.get_one::<String>("title").cloned();
-    let summary = upsert_item(
+    let summary = upsert_secret(
         target,
         root,
-        VaultItemKind::Certificate,
+        VaultSecretKind::Certificate,
         path,
         title,
-        ItemPayloadDto::Certificate(cert_payload),
+        VaultPayloadDto::Certificate(cert_payload),
         None,
         Some(cert_meta),
     )
     .await?;
-    emit_item_summary(json, &summary)
+    emit_secret_summary(json, &summary)
 }
 
 async fn handle_cert_link_key(
@@ -428,19 +440,20 @@ async fn handle_cert_link_key(
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
             let cert =
-                resolve_local_item(local, vault.id, VaultItemKind::Certificate, cert_ref).await?;
-            let key = resolve_local_item(local, vault.id, VaultItemKind::Key, key_ref).await?;
+                resolve_local_secret(local, vault.id, VaultSecretKind::Certificate, cert_ref)
+                    .await?;
+            let key = resolve_local_secret(local, vault.id, VaultSecretKind::Key, key_ref).await?;
             let l = local
                 .create_link(
                     vault.id,
-                    ItemLinkKind::CertKey,
-                    cert.item.id,
-                    VaultItemKind::Certificate,
-                    key.item.id,
-                    VaultItemKind::Key,
+                    SecretLinkKind::CertKey,
+                    cert.secret.id,
+                    VaultSecretKind::Certificate,
+                    key.secret.id,
+                    VaultSecretKind::Key,
                 )
                 .await?;
-            vaelsguard_core::api::ItemLinkDto {
+            SecretLinkDto {
                 link_kind: l.link_kind,
                 source_id: l.source_id,
                 source_kind: l.source_kind,
@@ -453,20 +466,20 @@ async fn handle_cert_link_key(
             let vault_arg = root.get_one::<String>("vault").map(String::as_str);
             let vault = resolve_remote_vault(remote, vault_arg).await?;
             let cert = remote
-                .get_by_name_or_id(&vault.slug, VaultItemKind::Certificate, cert_ref)
+                .get_by_name_or_id(&vault.slug, VaultSecretKind::Certificate, cert_ref)
                 .await?;
             let key = remote
-                .get_by_name_or_id(&vault.slug, VaultItemKind::Key, key_ref)
+                .get_by_name_or_id(&vault.slug, VaultSecretKind::Key, key_ref)
                 .await?;
             remote
                 .create_link(
                     vault.id,
-                    &CreateItemLinkRequestDto {
-                        link_kind: ItemLinkKind::CertKey,
-                        source_id: cert.item.id,
-                        source_kind: VaultItemKind::Certificate,
-                        target_id: key.item.id,
-                        target_kind: VaultItemKind::Key,
+                    &CreateSecretLinkRequestDto {
+                        link_kind: SecretLinkKind::CertKey,
+                        source_id: cert.secret.id,
+                        source_kind: VaultSecretKind::Certificate,
+                        target_id: key.secret.id,
+                        target_kind: VaultSecretKind::Key,
                     },
                 )
                 .await?
@@ -481,8 +494,8 @@ async fn handle_cert_link_key(
 pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_list(&target, root, VaultItemKind::Key, args, json).await,
-        Some(("get", args)) => handle_get(&target, root, VaultItemKind::Key, args, json).await,
+        Some(("list", args)) => handle_list(&target, root, VaultSecretKind::Key, args, json).await,
+        Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Key, args, json).await,
         Some(("import", args)) => handle_key_import(&target, root, args, json).await,
         Some(("reveal", args)) => handle_key_reveal(&target, root, args, json).await,
         Some(("revoke", args)) => handle_key_revoke(&target, root, args, json).await,
@@ -537,18 +550,18 @@ async fn handle_key_import(
             "Ed25519 SSH keys are disallowed in FIPS mode",
         )));
     }
-    let summary = upsert_item(
+    let summary = upsert_secret(
         target,
         root,
-        VaultItemKind::Key,
+        VaultSecretKind::Key,
         path,
         title,
-        ItemPayloadDto::Key(key_payload),
+        VaultPayloadDto::Key(key_payload),
         None,
         None,
     )
     .await?;
-    emit_item_summary(json, &summary)
+    emit_secret_summary(json, &summary)
 }
 
 async fn handle_key_reveal(
@@ -559,8 +572,8 @@ async fn handle_key_reveal(
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let version = args.get_one::<String>("version").map(String::as_str);
-    let payload = reveal_payload(target, root, VaultItemKind::Key, name_or_id, version).await?;
-    let ItemPayloadDto::Key(key) = payload else {
+    let payload = reveal_payload(target, root, VaultSecretKind::Key, name_or_id, version).await?;
+    let VaultPayloadDto::Key(key) = payload else {
         return Err(CliError::Client(ClientError::Decode));
     };
     if json {
@@ -591,11 +604,11 @@ async fn handle_key_revoke(
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let expected = args.get_one::<u64>("expected-row-version").copied();
-    let (item_id, sync_seq) = match target {
+    let (secret_id, sync_seq) = match target {
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
             let detail =
-                resolve_local_item(local, vault.id, VaultItemKind::Key, name_or_id).await?;
+                resolve_local_secret(local, vault.id, VaultSecretKind::Key, name_or_id).await?;
             let row_ver = match expected {
                 Some(v) => v,
                 None => {
@@ -606,29 +619,29 @@ async fn handle_key_revoke(
                 }
             };
             let seq = local
-                .revoke_key_item(vault.id, detail.item.id, row_ver)
+                .revoke_key_secret(vault.id, detail.secret.id, row_ver)
                 .await?;
-            (detail.item.id, seq)
+            (detail.secret.id, seq)
         }
         TargetClient::Remote(remote) => {
             let vault_ref = resolve_remote_vault_ref(root, remote).await?;
             let detail = remote
-                .get_by_name_or_id(&vault_ref, VaultItemKind::Key, name_or_id)
+                .get_by_name_or_id(&vault_ref, VaultSecretKind::Key, name_or_id)
                 .await?;
             let SyncSeqResponseDto { sync_seq } = remote
                 .revoke_key_by_name_or_id(&vault_ref, name_or_id, expected)
                 .await?;
-            (detail.item.id, sync_seq)
+            (detail.secret.id, sync_seq)
         }
     };
     emit(
         json,
         &RevokeKeyOut {
-            item_id,
+            secret_id,
             revoked: true,
             sync_seq,
         },
-        |out| println!("Revoked key {} (sync_seq={})", out.item_id, out.sync_seq),
+        |out| println!("Revoked key {} (sync_seq={})", out.secret_id, out.sync_seq),
     )
 }
 
@@ -637,14 +650,14 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
     match sub.subcommand() {
         Some(("list", args)) => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_list(&target, root, VaultItemKind::Login, args, json).await
+            handle_list(&target, root, VaultSecretKind::Login, args, json).await
         }
         Some(("get", args)) => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_get(&target, root, VaultItemKind::Login, args, json).await
+            handle_get(&target, root, VaultSecretKind::Login, args, json).await
         }
         Some(("set", args)) => {
-            let (unlock_pw_override, item_pw_source) = split_login_set_passwords(root)?;
+            let (unlock_pw_override, secret_pw_source) = split_login_set_passwords(root)?;
             let target = open_target(root, &unlock_pw_override).await?;
 
             let path = required_str(args, "path")?;
@@ -655,40 +668,40 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
                 .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
             let notes = args.get_one::<String>("notes").map_or("", String::as_str);
 
-            let item_password = match item_pw_source {
+            let secret_password = match secret_pw_source {
                 PasswordSource::Env(var) => read_env_secret_text(&var)?,
                 PasswordSource::Stdin => read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?,
             };
 
             let login_payload = LoginPayloadDto {
                 username: WireSecretText::from_str_slice(username),
-                password: WireSecretText::new(item_password),
+                password: WireSecretText::new(secret_password),
                 totp: None,
                 urls,
                 recovery_codes: Vec::new(),
                 custom_fields: Vec::new(),
                 notes: WireSecretText::from_str_slice(notes),
             };
-            let summary = upsert_item(
+            let summary = upsert_secret(
                 &target,
                 root,
-                VaultItemKind::Login,
+                VaultSecretKind::Login,
                 path,
                 title,
-                ItemPayloadDto::Login(login_payload),
+                VaultPayloadDto::Login(login_payload),
                 None,
                 None,
             )
             .await?;
-            emit_item_summary(json, &summary)
+            emit_secret_summary(json, &summary)
         }
         Some(("reveal", args)) => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
             let name_or_id = required_str(args, "name-or-id")?;
             let version = args.get_one::<String>("version").map(String::as_str);
             let payload =
-                reveal_payload(&target, root, VaultItemKind::Login, name_or_id, version).await?;
-            let ItemPayloadDto::Login(login) = payload else {
+                reveal_payload(&target, root, VaultSecretKind::Login, name_or_id, version).await?;
+            let VaultPayloadDto::Login(login) = payload else {
                 return Err(CliError::Client(ClientError::Decode));
             };
             emit(json, &login, |l| {
@@ -789,9 +802,9 @@ fn split_login_set_passwords(
             events.pop().expect("len == 1").1,
         )),
         2 => {
-            let item_pw = events.pop().expect("2nd").1;
+            let secret_pw = events.pop().expect("2nd").1;
             let unlock_pw = events.pop().expect("1st").1;
-            Ok((UnlockPasswordOverride::Force(unlock_pw), item_pw))
+            Ok((UnlockPasswordOverride::Force(unlock_pw), secret_pw))
         }
         _ => Err(CliError::InvalidArgs(
             "too many --password-env/--password-stdin flags; use --unlock-password-env + --password-env"
@@ -804,8 +817,8 @@ fn split_login_set_passwords(
 pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_list(&target, root, VaultItemKind::Note, args, json).await,
-        Some(("get", args)) => handle_get(&target, root, VaultItemKind::Note, args, json).await,
+        Some(("list", args)) => handle_list(&target, root, VaultSecretKind::Note, args, json).await,
+        Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Note, args, json).await,
         Some(("set", args)) => {
             let path = required_str(args, "path")?;
             let title = args.get_one::<String>("title").cloned();
@@ -827,13 +840,13 @@ pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
             let tags: Vec<WireSecretText> = args
                 .get_many::<String>("tag")
                 .map_or_default(|iter| iter.map(|t| WireSecretText::from_str_slice(t)).collect());
-            let summary = upsert_item(
+            let summary = upsert_secret(
                 &target,
                 root,
-                VaultItemKind::Note,
+                VaultSecretKind::Note,
                 path,
                 title,
-                ItemPayloadDto::Note(NotePayloadDto {
+                VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::new(body_text),
                     tags,
                     custom_fields: Vec::new(),
@@ -842,14 +855,14 @@ pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
                 None,
             )
             .await?;
-            emit_item_summary(json, &summary)
+            emit_secret_summary(json, &summary)
         }
         Some(("reveal", args)) => {
             let name_or_id = required_str(args, "name-or-id")?;
             let version = args.get_one::<String>("version").map(String::as_str);
             let payload =
-                reveal_payload(&target, root, VaultItemKind::Note, name_or_id, version).await?;
-            let ItemPayloadDto::Note(note) = payload else {
+                reveal_payload(&target, root, VaultSecretKind::Note, name_or_id, version).await?;
+            let VaultPayloadDto::Note(note) = payload else {
                 return Err(CliError::Client(ClientError::Decode));
             };
             if json {
@@ -894,17 +907,17 @@ pub async fn handle_resolve(
 async fn handle_list(
     target: &TargetClient,
     root: &ArgMatches,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let include_deleted = args.get_flag("include-deleted");
     let query = args.get_one::<String>("query").map(String::as_str);
-    let items = match target {
+    let secrets = match target {
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
             local
-                .list_items(vault.id, Some(kind), include_deleted, query)
+                .list_secrets(vault.id, Some(kind), include_deleted, query)
                 .await?
         }
         TargetClient::Remote(remote) => {
@@ -914,15 +927,15 @@ async fn handle_list(
                 .await?
         }
     };
-    emit(json, &items, |list| {
-        for item in list {
+    emit(json, &secrets, |list| {
+        for secret in list {
             println!(
                 "{}\t{}\t{}\tv{}\trow={}",
-                item.id,
-                item.path,
-                item.title.as_deref().unwrap_or(""),
-                item.current_version_num,
-                item.row_version
+                secret.id,
+                secret.path,
+                secret.title.as_deref().unwrap_or(""),
+                secret.current_version_num,
+                secret.row_version
             );
         }
     })
@@ -931,7 +944,7 @@ async fn handle_list(
 async fn handle_get(
     target: &TargetClient,
     root: &ArgMatches,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -939,7 +952,7 @@ async fn handle_get(
     let detail = match target {
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
-            resolve_local_item(local, vault.id, kind, name_or_id).await?
+            resolve_local_secret(local, vault.id, kind, name_or_id).await?
         }
         TargetClient::Remote(remote) => {
             let vault_ref = resolve_remote_vault_ref(root, remote).await?;
@@ -951,11 +964,11 @@ async fn handle_get(
     emit(json, &detail, |d| {
         println!(
             "id={} kind={} path={} version={} row_version={}",
-            d.item.id,
-            d.item.item_kind.as_str(),
-            d.item.path,
-            d.item.current_version_num,
-            d.item.row_version
+            d.secret.id,
+            d.secret.secret_kind.as_str(),
+            d.secret.path,
+            d.secret.current_version_num,
+            d.secret.row_version
         );
         if let Some(ref km) = d.key_meta {
             println!(
@@ -981,22 +994,22 @@ async fn handle_get(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upsert_item(
+async fn upsert_secret(
     target: &TargetClient,
     root: &ArgMatches,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     path: &str,
     title: Option<String>,
-    payload: ItemPayloadDto,
+    payload: VaultPayloadDto,
     key_meta: Option<KeyMetaInputDto>,
     cert_meta: Option<CertMetaInputDto>,
-) -> Result<ItemSummaryDto, CliError> {
+) -> Result<SecretSummaryDto, CliError> {
     match target {
         TargetClient::Local(local) => {
-            upsert_local_item(local, root, kind, path, title, payload, key_meta, cert_meta).await
+            upsert_local_secret(local, root, kind, path, title, payload, key_meta, cert_meta).await
         }
         TargetClient::Remote(remote) => {
-            upsert_remote_item(
+            upsert_remote_secret(
                 remote, root, kind, path, title, payload, key_meta, cert_meta,
             )
             .await
@@ -1005,38 +1018,38 @@ async fn upsert_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upsert_local_item(
+async fn upsert_local_secret(
     local: &LocalVaultClient,
     root: &ArgMatches,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     path: &str,
     title: Option<String>,
-    payload: ItemPayloadDto,
+    payload: VaultPayloadDto,
     key_meta: Option<KeyMetaInputDto>,
     cert_meta: Option<CertMetaInputDto>,
-) -> Result<ItemSummaryDto, CliError> {
+) -> Result<SecretSummaryDto, CliError> {
     let vault = resolve_local_vault(root, local).await?;
     let parsed_path = VaultPath::parse(path)?;
     match local
         .store()
-        .get_item_by_path(local.tenant_id(), vault.id, kind, &parsed_path)
+        .get_secret_by_path(local.tenant_id(), vault.id, kind, &parsed_path)
         .await
     {
         Ok(existing) => {
-            let detail = local.get_item(vault.id, existing.id).await?;
-            let merged_title = title.or(detail.item.title);
+            let detail = local.get_secret(vault.id, existing.id).await?;
+            let merged_title = title.or(detail.secret.title);
             Ok(local
-                .update_item(
+                .update_secret(
                     vault.id,
                     existing.id,
-                    UpdateItemRequestDto {
+                    UpdateSecretRequestDto {
                         expected_row_version: existing.row_version,
                         version_id: None,
                         path: path.to_owned(),
                         folder_id: existing.folder_id,
                         title: merged_title,
-                        tags: detail.item.tags,
-                        summary: detail.item.summary,
+                        tags: detail.secret.tags,
+                        summary: detail.secret.summary,
                         payload: Some(payload),
                         inner_ciphertext: None,
                         inner_metadata_cipher: None,
@@ -1050,12 +1063,12 @@ async fn upsert_local_item(
                 .await?)
         }
         Err(StoreError::NotFound) => Ok(local
-            .create_item(
+            .create_secret(
                 vault.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: kind,
+                    secret_kind: kind,
                     path: path.to_owned(),
                     folder_id: None,
                     title,
@@ -1079,33 +1092,33 @@ async fn upsert_local_item(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upsert_remote_item(
+async fn upsert_remote_secret(
     remote: &RemoteClient,
     root: &ArgMatches,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     path: &str,
     title: Option<String>,
-    payload: ItemPayloadDto,
+    payload: VaultPayloadDto,
     key_meta: Option<KeyMetaInputDto>,
     cert_meta: Option<CertMetaInputDto>,
-) -> Result<ItemSummaryDto, CliError> {
+) -> Result<SecretSummaryDto, CliError> {
     let vault_ref = resolve_remote_vault_ref(root, remote).await?;
     match remote.get_by_name_or_id(&vault_ref, kind, path).await {
         Ok(detail) => {
-            let merged_title = title.or(detail.item.title);
+            let merged_title = title.or(detail.secret.title);
             Ok(remote
                 .update_by_name_or_id(
                     &vault_ref,
                     kind,
                     path,
-                    &UpdateItemRequestDto {
-                        expected_row_version: detail.item.row_version,
+                    &UpdateSecretRequestDto {
+                        expected_row_version: detail.secret.row_version,
                         version_id: None,
                         path: path.to_owned(),
-                        folder_id: detail.item.folder_id,
+                        folder_id: detail.secret.folder_id,
                         title: merged_title,
-                        tags: detail.item.tags,
-                        summary: detail.item.summary,
+                        tags: detail.secret.tags,
+                        summary: detail.secret.summary,
                         payload: Some(payload),
                         inner_ciphertext: None,
                         inner_metadata_cipher: None,
@@ -1122,10 +1135,10 @@ async fn upsert_remote_item(
             .create_by_kind(
                 &vault_ref,
                 kind,
-                &CreateItemRequestDto {
+                &CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: kind,
+                    secret_kind: kind,
                     path: path.to_owned(),
                     folder_id: None,
                     title,
@@ -1151,16 +1164,18 @@ async fn upsert_remote_item(
 async fn reveal_payload(
     target: &TargetClient,
     root: &ArgMatches,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     name_or_id: &str,
     version: Option<&str>,
-) -> Result<ItemPayloadDto, CliError> {
+) -> Result<VaultPayloadDto, CliError> {
     match target {
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
-            let detail = resolve_local_item(local, vault.id, kind, name_or_id).await?;
-            let ver_num = parse_local_version(local, vault.id, detail.item.id, version).await?;
-            Ok(local.reveal_item(vault.id, detail.item.id, ver_num).await?)
+            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
+            let ver_num = parse_local_version(local, vault.id, detail.secret.id, version).await?;
+            Ok(local
+                .reveal_secret(vault.id, detail.secret.id, ver_num)
+                .await?)
         }
         TargetClient::Remote(remote) => {
             let vault_ref = resolve_remote_vault_ref(root, remote).await?;
@@ -1177,9 +1192,9 @@ async fn reveal_payload(
                 }
             };
             match resp {
-                RevealItemResponseDto::ServerSealed { payload, .. } => Ok(payload),
-                RevealItemResponseDto::ClientE2eeDouble { .. } => Err(CliError::InvalidArgs(
-                    "client_e2ee_double items require client vault DEK".to_owned(),
+                RevealSecretResponseDto::ServerSealed { payload, .. } => Ok(payload),
+                RevealSecretResponseDto::ClientE2eeDouble { .. } => Err(CliError::InvalidArgs(
+                    "client_e2ee_double secrets require client vault DEK".to_owned(),
                 )),
             }
         }
@@ -1189,7 +1204,7 @@ async fn reveal_payload(
 async fn parse_local_version(
     local: &LocalVaultClient,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     version: Option<&str>,
 ) -> Result<Option<u64>, CliError> {
     let Some(raw) = version else {
@@ -1207,7 +1222,7 @@ async fn parse_local_version(
         return Ok(Some(num));
     }
     if let Ok(ver_id) = Id::parse_str(raw) {
-        let versions = local.list_item_versions(vault_id, item_id).await?;
+        let versions = local.list_secret_versions(vault_id, secret_id).await?;
         let found = versions
             .into_iter()
             .find(|v| v.id == ver_id)
@@ -1219,11 +1234,11 @@ async fn parse_local_version(
     )))
 }
 
-fn emit_item_summary(json: bool, summary: &ItemSummaryDto) -> Result<(), CliError> {
+fn emit_secret_summary(json: bool, summary: &SecretSummaryDto) -> Result<(), CliError> {
     emit(json, summary, |s| {
         println!(
             "Saved {} {} (path={}, v{}, row_version={})",
-            s.item_kind.as_str(),
+            s.secret_kind.as_str(),
             s.id,
             s.path,
             s.current_version_num,

@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use crate::policy::{AgentCapability, AgentPolicyDecision};
 use crate::secret::KeyBytes;
 use crate::types::{
-    ActorKind, Id, ItemLinkKind, LoginMatchKind, PolicyScopeKind, StoreKind, Timestamp, Vault,
+    ActorKind, Id, LoginMatchKind, PolicyScopeKind, SecretLinkKind, StoreKind, Timestamp, Vault,
     VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta, VaultAudit,
     VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy,
-    VaultFolder, VaultGrant, VaultIcon, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
-    VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot,
-    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultPasskeyIndex, VaultPrincipalKey,
-    VaultSecretTag, VaultSyncCursor, VaultSyncRemote,
+    VaultFolder, VaultGrant, VaultIcon, VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint,
+    VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultPasskeyIndex,
+    VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretTag,
+    VaultSecretVersion, VaultSecretVersionMeta, VaultSyncCursor, VaultSyncRemote,
 };
 use crate::uri::{VaultPath, VaultSlug};
 
@@ -90,53 +90,53 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Request payload for atomically creating a new item and its initial version.
+/// Request payload for atomically creating a new secret and its initial version.
 #[derive(Debug, Clone)]
-pub struct CreateItemRequest {
-    /// Item header row.
-    pub item: VaultItem,
+pub struct CreateSecretRequest {
+    /// Secret header row.
+    pub secret: VaultSecret,
     /// Initial ciphertext version (`version_num = 1`).
-    pub version: VaultItemVersion,
-    /// Required when `item.item_kind == VaultItemKind::Key`.
+    pub version: VaultSecretVersion,
+    /// Required when `secret.secret_kind == VaultSecretKind::Key`.
     pub key_meta: Option<VaultKeyMeta>,
-    /// Required when `item.item_kind == VaultItemKind::Certificate`.
+    /// Required when `secret.secret_kind == VaultSecretKind::Certificate`.
     pub cert_meta: Option<VaultCertMeta>,
-    /// Optional blind origin HMAC rows for `VaultItemKind::Login`.
+    /// Optional blind origin HMAC rows for `VaultSecretKind::Login`.
     pub login_index: Vec<VaultLoginIndex>,
     /// Optional audit entry committed in the same transaction.
     pub audit: Option<VaultAuditInput>,
 }
 
-/// Request payload for atomically appending a new item version and updating header metadata.
+/// Request payload for atomically appending a new secret version and updating header metadata.
 #[derive(Debug, Clone)]
-pub struct PutItemVersionRequest {
+pub struct PutSecretVersionRequest {
     /// Owning tenant ID.
     pub tenant_id: Id,
     /// Owning vault ID.
     pub vault_id: Id,
-    /// Target item ID.
-    pub item_id: Id,
+    /// Target secret ID.
+    pub secret_id: Id,
     /// New version row (`version_num = prev + 1`).
-    pub new_version: VaultItemVersion,
-    /// Updated `vault_item.folder_id`.
+    pub new_version: VaultSecretVersion,
+    /// Updated `vault_secrets.folder_id`.
     pub new_folder_id: Option<Id>,
-    /// Updated `vault_item.path`.
+    /// Updated `vault_secrets.path`.
     pub new_path: VaultPath,
     /// Updated plaintext title (`None` mandatory in `client_e2ee_double`).
     pub new_title: Option<String>,
-    /// Updated `vault_item.metadata_cipher` envelope bytes.
+    /// Updated `vault_secrets.metadata_cipher` envelope bytes.
     pub new_metadata_cipher: Vec<u8>,
-    /// Optional updated key metadata (`VaultItemKind::Key`).
+    /// Optional updated key metadata (`VaultSecretKind::Key`).
     pub key_meta: Option<VaultKeyMeta>,
-    /// Optional updated certificate metadata (`VaultItemKind::Certificate`).
+    /// Optional updated certificate metadata (`VaultSecretKind::Certificate`).
     pub cert_meta: Option<VaultCertMeta>,
-    /// Replacement blind origin HMAC rows (`VaultItemKind::Login`).
+    /// Replacement blind origin HMAC rows (`VaultSecretKind::Login`).
     pub login_index: Vec<VaultLoginIndex>,
     /// Actor kind performing the update.
     pub updated_by_kind: ActorKind,
     /// Actor ID performing the update.
     pub updated_by_id: Option<Id>,
-    /// Expected `vault_item.row_version` for optimistic concurrency.
+    /// Expected `vault_secrets.row_version` for optimistic concurrency.
     pub expected_row_version: u64,
     /// Mutation timestamp.
     pub now: Timestamp,
@@ -174,8 +174,8 @@ pub struct EvalGrantRequest {
     pub vault_id: Id,
     /// Optional target folder ID (for folder or item scope evaluation).
     pub folder_id: Option<Id>,
-    /// Optional target item ID (walks item's `folder_id` ancestors if present).
-    pub item_id: Option<Id>,
+    /// Optional target secret ID (walks secret's `folder_id` ancestors if present).
+    pub secret_id: Option<Id>,
     /// Subject principal kind (`User` or `ServiceAccount`).
     pub principal_kind: ActorKind,
     /// Subject principal ID.
@@ -288,89 +288,89 @@ pub trait VaultStore: Send + Sync {
         include_deleted: bool,
     ) -> Result<Vec<VaultFolder>, StoreError>;
 
-    /// Atomically create a `vault_item`, initial `vault_item_version`, auxiliary metadata,
+    /// Atomically create a `vault_secrets` row, initial `vault_secret_versions` row, auxiliary metadata,
     /// `vault_change_log`, and optional `vault_audit`; returns `sync_seq`.
-    async fn create_item(&self, req: CreateItemRequest) -> Result<u64, StoreError>;
+    async fn create_secret(&self, req: CreateSecretRequest) -> Result<u64, StoreError>;
 
-    /// Fetch an item header by ID.
-    async fn get_item(
+    /// Fetch a secret header by ID.
+    async fn get_secret(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
-    ) -> Result<VaultItem, StoreError>;
+        secret_id: Id,
+    ) -> Result<VaultSecret, StoreError>;
 
-    /// Fetch a live (non-deleted) item header by kind and path.
-    async fn get_item_by_path(
+    /// Fetch a live (non-deleted) secret header by kind and path.
+    async fn get_secret_by_path(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_kind: VaultItemKind,
+        secret_kind: VaultSecretKind,
         path: &VaultPath,
-    ) -> Result<VaultItem, StoreError>;
+    ) -> Result<VaultSecret, StoreError>;
 
-    /// List items in a vault.
-    async fn list_items(
+    /// List secrets in a vault.
+    async fn list_secrets(
         &self,
         tenant_id: Id,
         vault_id: Id,
         include_deleted: bool,
-    ) -> Result<Vec<VaultItem>, StoreError>;
+    ) -> Result<Vec<VaultSecret>, StoreError>;
 
-    /// Atomically write a new item version and update item header/metadata; returns `sync_seq`.
-    async fn put_item_version(&self, req: PutItemVersionRequest) -> Result<u64, StoreError>;
+    /// Atomically write a new secret version and update secret header/metadata; returns `sync_seq`.
+    async fn put_secret_version(&self, req: PutSecretVersionRequest) -> Result<u64, StoreError>;
 
-    /// Fetch a specific or current item version.
+    /// Fetch a specific or current secret version.
     ///
-    /// For `VaultItemKind::Key`, if `vault_key_meta.revoked_at` is set, returns [`StoreError::Revoked`]
+    /// For `VaultSecretKind::Key`, if `vault_key_meta.revoked_at` is set, returns [`StoreError::Revoked`]
     /// without returning ciphertext or private key material.
-    async fn get_item_version(
+    async fn get_secret_version(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         version_num: Option<u64>,
-    ) -> Result<VaultItemVersion, StoreError>;
+    ) -> Result<VaultSecretVersion, StoreError>;
 
-    /// List non-ciphertext version history entries for an item, newest first.
-    async fn list_item_versions(
+    /// List non-ciphertext version history entries for a secret, newest first.
+    async fn list_secret_versions(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
-    ) -> Result<Vec<VaultItemVersionMeta>, StoreError>;
+        secret_id: Id,
+    ) -> Result<Vec<VaultSecretVersionMeta>, StoreError>;
 
-    /// Soft-delete (Trash) an item; returns `sync_seq`.
-    async fn trash_item(
+    /// Soft-delete (Trash) a secret; returns `sync_seq`.
+    async fn soft_delete_secret(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
         now: Timestamp,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError>;
 
-    /// Restore a trashed item; returns `sync_seq`.
-    async fn restore_item(
+    /// Restore a trashed secret; returns `sync_seq`.
+    async fn restore_secret(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
         now: Timestamp,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError>;
 
-    /// Permanently hard-purge an item, all its ciphertext versions, and auxiliary rows while
+    /// Permanently hard-purge a secret, all its ciphertext versions, and auxiliary rows while
     /// recording a metadata-only `op = 'delete'` tombstone in `vault_change_log`.
     ///
-    /// Fails with [`StoreError::Conflict`] if any `vault_item_link` still references the item.
-    async fn purge_item(
+    /// Fails with [`StoreError::Conflict`] if any `vault_secret_links` row still references the secret.
+    async fn purge_secret(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
         now: Timestamp,
         audit: Option<VaultAuditInput>,
@@ -381,16 +381,16 @@ pub trait VaultStore: Send + Sync {
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<VaultKeyMeta, StoreError>;
 
-    /// Revoke a key item atomically (optimistic `row_version` on `vault_key_meta`); returns `sync_seq`.
+    /// Revoke a key secret atomically (optimistic `row_version` on `vault_key_meta`); returns `sync_seq`.
     #[allow(clippy::too_many_arguments)]
     async fn revoke_key(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_key_row_version: u64,
         actor_kind: ActorKind,
         actor_id: Option<Id>,
@@ -403,10 +403,10 @@ pub trait VaultStore: Send + Sync {
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<VaultCertMeta, StoreError>;
 
-    /// Lookup live, enabled, unexpired login items by keyed blind origin/eTLD+1 HMAC.
+    /// Lookup live, enabled, unexpired login secrets by keyed blind origin/eTLD+1 HMAC.
     async fn lookup_login_index(
         &self,
         tenant_id: Id,
@@ -414,42 +414,42 @@ pub trait VaultStore: Send + Sync {
         match_kind: LoginMatchKind,
         origin_hmac: &[u8; 32],
         now: Timestamp,
-    ) -> Result<Vec<VaultItem>, StoreError>;
+    ) -> Result<Vec<VaultSecret>, StoreError>;
 
-    /// Create a directional item link (`cert_key`, `login_ssh_key`, or `rotates_with`).
-    async fn create_item_link(
+    /// Create a directional secret link (`cert_key`, `login_ssh_key`, or `rotates_with`).
+    async fn create_secret_link(
         &self,
-        link: &VaultItemLink,
+        link: &VaultSecretLink,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError>;
 
-    /// Delete an item link.
+    /// Delete a secret link.
     #[allow(clippy::too_many_arguments)]
-    async fn delete_item_link(
+    async fn delete_secret_link(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        link_kind: ItemLinkKind,
+        link_kind: SecretLinkKind,
         source_id: Id,
         target_id: Id,
         now: Timestamp,
         audit: Option<VaultAuditInput>,
     ) -> Result<u64, StoreError>;
 
-    /// List all links involving `item_id` (as source or target).
-    async fn list_item_links(
+    /// List all links involving `secret_id` (as source or target).
+    async fn list_secret_links(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
-    ) -> Result<Vec<VaultItemLink>, StoreError>;
+        secret_id: Id,
+    ) -> Result<Vec<VaultSecretLink>, StoreError>;
 
     /// List all links in a vault.
     async fn list_vault_links(
         &self,
         tenant_id: Id,
         vault_id: Id,
-    ) -> Result<Vec<VaultItemLink>, StoreError> {
+    ) -> Result<Vec<VaultSecretLink>, StoreError> {
         let _ = (tenant_id, vault_id);
         Err(StoreError::Unsupported)
     }
@@ -664,32 +664,32 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// Replace all [`VaultSecretTag`] rows for an item (`<= 32` tags); returns `sync_seq`.
-    async fn set_item_tags(
+    /// Replace all [`VaultSecretTag`] rows for a secret (`<= 32` tags); returns `sync_seq`.
+    async fn set_secret_tags(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         tags: &[VaultSecretTag],
         now: Timestamp,
     ) -> Result<u64, StoreError> {
-        let _ = (tenant_id, vault_id, item_id, tags, now);
+        let _ = (tenant_id, vault_id, secret_id, tags, now);
         Err(StoreError::Unsupported)
     }
 
-    /// List [`VaultSecretTag`] rows for an item.
-    async fn list_item_tags(
+    /// List [`VaultSecretTag`] rows for a secret.
+    async fn list_secret_tags(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<Vec<VaultSecretTag>, StoreError> {
-        let _ = (tenant_id, vault_id, item_id);
+        let _ = (tenant_id, vault_id, secret_id);
         Err(StoreError::Unsupported)
     }
 
-    /// Find live item IDs matching `(tag_key, optional tag_value)`.
-    async fn find_item_ids_by_tag(
+    /// Find live secret IDs matching `(tag_key, optional tag_value)`.
+    async fn find_secret_ids_by_tag(
         &self,
         tenant_id: Id,
         vault_id: Id,
@@ -700,8 +700,8 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// Store an encrypted attachment (`vault_attachments`); returns `sync_seq`.
-    async fn put_attachment(
+    /// Store an encrypted attachment (`vault_secret_files`); returns `sync_seq`.
+    async fn put_secret_attachment(
         &self,
         attachment: &VaultAttachment,
         audit: Option<VaultAuditInput>,
@@ -710,19 +710,19 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// List attachment metadata projections for an item (deliberately omits `ciphertext` BLOBs).
-    async fn list_attachment_meta(
+    /// List attachment metadata projections for a secret (deliberately omits `ciphertext` BLOBs).
+    async fn list_secret_attachments(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<Vec<VaultAttachmentMeta>, StoreError> {
-        let _ = (tenant_id, vault_id, item_id);
+        let _ = (tenant_id, vault_id, secret_id);
         Err(StoreError::Unsupported)
     }
 
     /// Fetch a full encrypted attachment including `ciphertext`.
-    async fn get_attachment(
+    async fn get_secret_attachment(
         &self,
         tenant_id: Id,
         vault_id: Id,
@@ -733,7 +733,7 @@ pub trait VaultStore: Send + Sync {
     }
 
     /// Permanently delete an encrypted attachment; returns `sync_seq`.
-    async fn delete_attachment(
+    async fn delete_secret_attachment(
         &self,
         tenant_id: Id,
         vault_id: Id,
@@ -751,14 +751,14 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// Lookup live, enabled, unexpired passkey items by keyed blind `rp_id_hmac`.
+    /// Lookup live, enabled, unexpired passkey secrets by keyed blind `rp_id_hmac`.
     async fn list_passkeys_by_rp(
         &self,
         tenant_id: Id,
         vault_id: Id,
         rp_id_hmac: &[u8; 32],
         now: Timestamp,
-    ) -> Result<Vec<VaultItem>, StoreError> {
+    ) -> Result<Vec<VaultSecret>, StoreError> {
         let _ = (tenant_id, vault_id, rp_id_hmac, now);
         Err(StoreError::Unsupported)
     }
@@ -882,13 +882,13 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// Set or clear a [`VaultItem`]'s `icon_id` while updating `metadata_cipher` for `row_version + 1`.
+    /// Set or clear a [`VaultSecret`]'s `icon_id` while updating `metadata_cipher` for `row_version + 1`.
     #[allow(clippy::too_many_arguments)]
-    async fn set_item_icon(
+    async fn set_secret_icon(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         icon_id: Option<&str>,
         new_metadata_cipher: &[u8],
         expected_row_version: u64,
@@ -898,7 +898,7 @@ pub trait VaultStore: Send + Sync {
         let _ = (
             tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             icon_id,
             new_metadata_cipher,
             expected_row_version,
@@ -934,14 +934,14 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
-    /// Update a [`VaultItem`]'s `disabled` flag and `expires_at` timestamp while re-sealing
+    /// Update a [`VaultSecret`]'s `disabled` flag and `expires_at` timestamp while re-sealing
     /// `metadata_cipher` for `row_version + 1`.
     #[allow(clippy::too_many_arguments)]
-    async fn set_item_status(
+    async fn set_secret_status(
         &self,
         tenant_id: Id,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         disabled: bool,
         expires_at: Option<Timestamp>,
         new_metadata_cipher: &[u8],
@@ -952,7 +952,7 @@ pub trait VaultStore: Send + Sync {
         let _ = (
             tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             disabled,
             expires_at,
             new_metadata_cipher,
@@ -989,8 +989,8 @@ pub struct AgentTokenConsumeRequest {
     pub tenant_id: Id,
     /// Target vault ID.
     pub vault_id: Id,
-    /// Target item ID.
-    pub item_id: Id,
+    /// Target secret ID.
+    pub secret_id: Id,
     /// Public 16-char `vgc_*` lookup prefix.
     pub token_prefix: String,
     /// SHA-256 digest of the presented `vgc_*` token (redacted via [`KeyBytes`]).

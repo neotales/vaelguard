@@ -405,7 +405,7 @@ fn ls_cmd() -> Command {
             Arg::new("kind")
                 .long("kind")
                 .value_name("KIND")
-                .help("Filter by item kind (secret, login, key, cert, note, passkey)"),
+                .help("Filter by secret kind (secret, login, key, cert, note, passkey)"),
         )
         .arg(
             Arg::new("include-deleted")
@@ -418,12 +418,12 @@ fn ls_cmd() -> Command {
 fn show_cmd() -> Command {
     Command::new("show")
         .about("Show complete redacted metadata for an entry (zero secret bytes)")
-        .arg(Arg::new("item").required(true).value_name("PATH_OR_ID"))
+        .arg(Arg::new("secret").required(true).value_name("PATH_OR_ID"))
         .arg(
             Arg::new("kind")
                 .long("kind")
                 .value_name("KIND")
-                .help("Disambiguate item kind when path is shared across kinds"),
+                .help("Disambiguate secret kind when path is shared across kinds"),
         )
 }
 
@@ -431,7 +431,7 @@ fn get_cmd() -> Command {
     Command::new("get")
         .alias("g")
         .about("Retrieve a secret value to stdout or clipboard")
-        .arg(Arg::new("item").required(true).value_name("PATH_OR_ID"))
+        .arg(Arg::new("secret").required(true).value_name("PATH_OR_ID"))
         .arg(
             Arg::new("field")
                 .short('F')
@@ -463,7 +463,7 @@ fn get_cmd() -> Command {
             Arg::new("kind")
                 .long("kind")
                 .value_name("KIND")
-                .help("Disambiguate item kind"),
+                .help("Disambiguate secret kind"),
         )
 }
 
@@ -564,7 +564,7 @@ fn rm_cmd() -> Command {
     Command::new("rm")
         .alias("remove")
         .about("Trash or permanently purge an entry")
-        .arg(Arg::new("item").required(true).value_name("PATH_OR_ID"))
+        .arg(Arg::new("secret").required(true).value_name("PATH_OR_ID"))
         .arg(
             Arg::new("yes")
                 .short('y')
@@ -684,7 +684,7 @@ fn gen_cmd() -> Command {
 fn otp_cmd() -> Command {
     Command::new("otp")
         .about("Compute a TOTP code (+ remaining seconds) or atomic HOTP code for a Login entry")
-        .arg(Arg::new("item").required(true).value_name("PATH_OR_ID"))
+        .arg(Arg::new("secret").required(true).value_name("PATH_OR_ID"))
         .arg(
             Arg::new("clip")
                 .short('c')
@@ -712,7 +712,7 @@ fn leak_cmd() -> Command {
         .aliases(["pwned", "breach"])
         .about("Check stored passwords against an offline HIBP hashlist (or opt-in --online)")
         .arg(
-            Arg::new("item")
+            Arg::new("secret")
                 .value_name("PATH_OR_ID")
                 .help("Entry to check (or pass --all)"),
         )
@@ -1769,7 +1769,7 @@ fn list_args(cmd: Command) -> Command {
         Arg::new("include-deleted")
             .long("include-deleted")
             .action(ArgAction::SetTrue)
-            .help("Include trashed items"),
+            .help("Include trashed entries"),
     )
     .arg(
         Arg::new("query")
@@ -1781,7 +1781,7 @@ fn list_args(cmd: Command) -> Command {
 
 fn secret_cmd() -> Command {
     Command::new("secret")
-        .about("Manage Secret items (--local-db or --server)")
+        .about("Manage secrets (--local-db or --server)")
         .subcommand_required(true)
         .subcommand(list_args(Command::new("list").about("List secrets")))
         .subcommand(
@@ -1840,7 +1840,7 @@ fn secret_cmd() -> Command {
 
 fn cert_cmd() -> Command {
     Command::new("cert")
-        .about("Manage Certificate items (--local-db or --server)")
+        .about("Manage certificates (--local-db or --server)")
         .subcommand_required(true)
         .subcommand(list_args(Command::new("list").about("List certificates")))
         .subcommand(
@@ -1905,7 +1905,7 @@ fn cert_cmd() -> Command {
         )
         .subcommand(
             Command::new("link-key")
-                .about("Link a certificate item to its private key item")
+                .about("Link a certificate to its private key")
                 .arg(Arg::new("cert-id").required(true).value_name("CERT"))
                 .arg(Arg::new("key-id").required(true).value_name("KEY")),
         )
@@ -1913,7 +1913,7 @@ fn cert_cmd() -> Command {
 
 fn key_cmd() -> Command {
     Command::new("key")
-        .about("Manage Key items (--local-db or --server)")
+        .about("Manage keys (--local-db or --server)")
         .subcommand_required(true)
         .subcommand(list_args(Command::new("list").about("List keys")))
         .subcommand(
@@ -1969,8 +1969,8 @@ fn key_cmd() -> Command {
         )
         .subcommand(
             Command::new("revoke")
-                .about("Permanently revoke a key item")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                .about("Permanently revoke a key")
+                .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
                 .arg(
                     Arg::new("expected-row-version")
                         .long("expected-row-version")
@@ -1982,17 +1982,17 @@ fn key_cmd() -> Command {
 
 fn login_cmd() -> Command {
     Command::new("login")
-        .about("Manage Login items (--local-db or --server)")
+        .about("Manage logins (--local-db or --server)")
         .subcommand_required(true)
         .subcommand(list_args(Command::new("list").about("List logins")))
         .subcommand(
             Command::new("get")
                 .about("Get login metadata")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+                .arg(Arg::new("name-or-id").required(true).value_name("SECRET")),
         )
         .subcommand(
             Command::new("set")
-                .about("Create or update a login item")
+                .about("Create or update a login")
                 .arg(Arg::new("path").required(true).value_name("PATH"))
                 .arg(
                     Arg::new("username")
@@ -2012,24 +2012,24 @@ fn login_cmd() -> Command {
         .subcommand(
             Command::new("reveal")
                 .about("Reveal login payload")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
                 .arg(Arg::new("version").long("version").value_name("VERSION")),
         )
 }
 
 fn note_cmd() -> Command {
     Command::new("note")
-        .about("Manage Note items (--local-db or --server)")
+        .about("Manage notes (--local-db or --server)")
         .subcommand_required(true)
         .subcommand(list_args(Command::new("list").about("List notes")))
         .subcommand(
             Command::new("get")
                 .about("Get note metadata")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+                .arg(Arg::new("name-or-id").required(true).value_name("SECRET")),
         )
         .subcommand(
             Command::new("set")
-                .about("Create or update a note item")
+                .about("Create or update a note")
                 .arg(Arg::new("path").required(true).value_name("PATH"))
                 .arg(
                     Arg::new("body-file")

@@ -12,31 +12,31 @@
 	import { encodeUtf8ToBase64, hexToBase64, parseOpenSshPublicKeyLine } from '$lib/secret-buffer';
 	import {
 		createLink,
-		createTypedItem,
+		createTypedSecret,
 		describeVaultError,
 		isLockedError,
 		isUnauthorizedError,
-		updateTypedItem,
+		updateTypedSecret,
 		type CertEncoding,
-		type ItemDetailDto,
-		type ItemPayloadDto,
-		type ItemSummaryDto,
 		type KeyUsage,
 		type KeyVisibility,
+		type SecretDetailDto,
+		type SecretSummaryDto,
 		type SshKeyAlgDto,
 		type SshPrivateKeyDto,
-		type VaultItemKind
+		type VaultPayloadDto,
+		type VaultSecretKind
 	} from '$lib/vault-api';
 
 	type KvRow = { id: number; name: string; value: string };
 
 	type Props = {
 		vaultId: string;
-		defaultKind: VaultItemKind;
-		editDetail?: ItemDetailDto | null;
-		availableKeys: ItemSummaryDto[];
+		defaultKind: VaultSecretKind;
+		editDetail?: SecretDetailDto | null;
+		availableKeys: SecretSummaryDto[];
 		onclose: () => void;
-		onsaved: (item: ItemSummaryDto, isNew: boolean) => void;
+		onsaved: (secret: SecretSummaryDto, isNew: boolean) => void;
 		onlocked: () => void;
 		onunauthorized: () => void;
 	};
@@ -55,7 +55,7 @@
 	const isEditing = $derived(editDetail !== null);
 
 	// Shared metadata fields
-	let kind = $state<VaultItemKind>('secret');
+	let kind = $state<VaultSecretKind>('secret');
 	let path = $state('');
 	let title = $state('');
 	let tagsInput = $state('');
@@ -108,11 +108,11 @@
 
 	$effect(() => {
 		if (editDetail) {
-			kind = editDetail.item.item_kind;
-			path = editDetail.item.path;
-			title = editDetail.item.title ?? '';
-			tagsInput = editDetail.item.tags.join(', ');
-			summary = editDetail.item.summary ?? '';
+			kind = editDetail.secret.secret_kind;
+			path = editDetail.secret.path;
+			title = editDetail.secret.title ?? '';
+			tagsInput = editDetail.secret.tags.join(', ');
+			summary = editDetail.secret.summary ?? '';
 			if (editDetail.cert_meta) {
 				certEncoding = editDetail.cert_meta.encoding;
 				certSubject = editDetail.cert_meta.subject;
@@ -192,7 +192,7 @@
 	}
 
 	function buildPayload(): {
-		payload: ItemPayloadDto;
+		payload: VaultPayloadDto;
 		certMeta?: {
 			encoding: CertEncoding;
 			subject: string;
@@ -400,12 +400,12 @@
 
 		busy = true;
 		try {
-			let saved: ItemSummaryDto;
+			let saved: SecretSummaryDto;
 			if (editDetail) {
-				saved = await updateTypedItem(vaultId, kind, editDetail.item.id, {
-					expected_row_version: editDetail.item.row_version,
+				saved = await updateTypedSecret(vaultId, kind, editDetail.secret.id, {
+					expected_row_version: editDetail.secret.row_version,
 					path: cleanPath,
-					folder_id: editDetail.item.folder_id ?? undefined,
+					folder_id: editDetail.secret.folder_id ?? undefined,
 					title: title.trim() === '' ? undefined : title.trim(),
 					tags,
 					summary: summary.trim() === '' ? undefined : summary.trim(),
@@ -413,7 +413,7 @@
 					cert_meta: built.certMeta
 				});
 			} else {
-				saved = await createTypedItem(vaultId, kind, {
+				saved = await createTypedSecret(vaultId, kind, {
 					path: cleanPath,
 					title: title.trim() === '' ? undefined : title.trim(),
 					tags,
@@ -458,7 +458,7 @@
 		<div class="flex items-center justify-between gap-2">
 			<Card.Title class="text-base">
 				{isEditing
-					? `New Version (v${(editDetail?.item.current_version_num ?? 0) + 1})`
+					? `New Version (v${(editDetail?.secret.current_version_num ?? 0) + 1})`
 					: 'Create Entry'}
 			</Card.Title>
 			<Button
@@ -475,7 +475,7 @@
 		</div>
 		<Card.Description>
 			{isEditing
-				? `Creates a new immutable ciphertext version for ${editDetail?.item.path}.`
+				? `Creates a new immutable ciphertext version for ${editDetail?.secret.path}.`
 				: 'All payload fields are encrypted server-side under the active vault DEK.'}
 		</Card.Description>
 	</Card.Header>
@@ -484,9 +484,9 @@
 		<form class="flex flex-col gap-4" onsubmit={handleSubmit}>
 			<div class="grid gap-3 sm:grid-cols-2">
 				<div class="flex flex-col gap-1.5">
-					<label for="item-kind" class="text-xs font-medium">Resource Kind</label>
+					<label for="secret-kind" class="text-xs font-medium">Resource Kind</label>
 					<select
-						id="item-kind"
+						id="secret-kind"
 						bind:value={kind}
 						disabled={busy || isEditing}
 						class="h-8 rounded-lg border border-input bg-background px-2.5 text-sm focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none disabled:opacity-60"
@@ -500,9 +500,9 @@
 				</div>
 
 				<div class="flex flex-col gap-1.5">
-					<label for="item-path" class="text-xs font-medium">Path / Name</label>
+					<label for="secret-path" class="text-xs font-medium">Path / Name</label>
 					<Input
-						id="item-path"
+						id="secret-path"
 						bind:value={path}
 						class="font-mono text-xs"
 						placeholder="prod/api/token"
@@ -511,9 +511,9 @@
 				</div>
 
 				<div class="flex flex-col gap-1.5">
-					<label for="item-title" class="text-xs font-medium">Title</label>
+					<label for="secret-title" class="text-xs font-medium">Title</label>
 					<Input
-						id="item-title"
+						id="secret-title"
 						bind:value={title}
 						placeholder="Production API Token"
 						disabled={busy}
@@ -521,9 +521,9 @@
 				</div>
 
 				<div class="flex flex-col gap-1.5">
-					<label for="item-tags" class="text-xs font-medium">Tags (comma-separated)</label>
+					<label for="secret-tags" class="text-xs font-medium">Tags (comma-separated)</label>
 					<Input
-						id="item-tags"
+						id="secret-tags"
 						bind:value={tagsInput}
 						placeholder="prod, backend"
 						disabled={busy}

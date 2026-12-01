@@ -30,7 +30,7 @@ use crate::output::emit;
 
 #[derive(Serialize)]
 struct SyncConflictOut {
-    item_kind: String,
+    secret_kind: String,
     path: String,
     conflict_path: String,
 }
@@ -93,7 +93,7 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
             .conflicts
             .into_iter()
             .map(|c| SyncConflictOut {
-                item_kind: c.item_kind.as_str().to_owned(),
+                secret_kind: c.secret_kind.as_str().to_owned(),
                 path: c.path,
                 conflict_path: c.conflict_path,
             })
@@ -114,7 +114,7 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
         for c in &r.conflicts {
             println!(
                 "  conflict ({}): {} -> preserved local copy at {}",
-                c.item_kind, c.path, c.conflict_path
+                c.secret_kind, c.path, c.conflict_path
             );
         }
     })
@@ -284,7 +284,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
                             }
                             PendingValue::VgUri { uri, .. } => {
                                 let vault_slug = uri.vault_slug.as_str().to_owned();
-                                let detail = crate::commands::resolve_any_daemon_item(
+                                let detail = crate::commands::resolve_any_daemon_secret(
                                     &mut client,
                                     &db_path,
                                     &vault_slug,
@@ -292,26 +292,26 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
                                     Some(uri.kind),
                                 )
                                 .await?;
-                                if detail.item.disabled {
+                                if detail.secret.disabled {
                                     return Err(CliError::Client(ClientError::Forbidden));
                                 }
-                                if let Some(ref exp_str) = detail.item.expires_at {
+                                if let Some(ref exp_str) = detail.secret.expires_at {
                                     let exp = parse_rfc3339_micros(exp_str)?;
                                     if exp <= now {
                                         return Err(CliError::Client(ClientError::Forbidden));
                                     }
                                 }
                                 let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
-                                    .request(&DaemonRequest::RevealItem {
+                                    .request(&DaemonRequest::RevealSecret {
                                         db_path: db_path.clone(),
                                         vault_slug,
-                                        item_id: detail.item.id,
+                                        secret_id: detail.secret.id,
                                         version_num: None,
                                     })
                                     .await?
                                 else {
                                     return Err(CliError::Io(
-                                        "unexpected daemon RevealItem response".to_owned(),
+                                        "unexpected daemon RevealSecret response".to_owned(),
                                     ));
                                 };
                                 let payload = PayloadCodec::decode(payload_bytes.expose())?;

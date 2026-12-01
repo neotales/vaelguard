@@ -1087,25 +1087,25 @@ pub struct FipsResealBatch {
     pub key_slot_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
     /// Updated `(folder_id, label_cipher)` pairs.
     pub folder_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
-    /// Updated `(item_id, metadata_cipher)` pairs.
-    pub item_meta_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    /// Updated `(secret_id, metadata_cipher)` pairs.
+    pub secret_meta_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
     /// Updated `(version_id, ciphertext)` pairs.
     pub version_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
     /// Updated `(attachment_id, meta_cipher, blob_cipher)` triples.
     pub attachment_updates: Vec<(vaelsguard_core::Id, Vec<u8>, Vec<u8>)>,
 }
 
-/// Read all raw `vault_secret_versions` rows for `item_id` (including revoked keys) strictly for
+/// Read all raw `vault_secret_versions` rows for `secret_id` (including revoked keys) strictly for
 /// in-place `VG01` envelope re-sealing during `seal_plaintext_vgdb`.
 ///
 /// # Errors
 /// Returns [`StoreError::Store`] or [`StoreError::Corrupt`] on DB or row decode errors.
-pub async fn list_raw_item_versions_for_reseal(
+pub async fn list_raw_secret_versions_for_reseal(
     pool: &crate::ram_pool::VaultSqlitePool,
     tenant_id: vaelsguard_core::Id,
     vault_id: vaelsguard_core::Id,
-    item_id: vaelsguard_core::Id,
-) -> Result<Vec<vaelsguard_core::VaultItemVersion>, StoreError> {
+    secret_id: vaelsguard_core::Id,
+) -> Result<Vec<vaelsguard_core::VaultSecretVersion>, StoreError> {
     let mut session = pool
         .acquire_sqlite_async()
         .await
@@ -1113,7 +1113,7 @@ pub async fn list_raw_item_versions_for_reseal(
     let params = [
         crate::params::id(tenant_id),
         crate::params::id(vault_id),
-        crate::params::id(item_id),
+        crate::params::id(secret_id),
     ];
     let rows = session
         .fetch_all_async(
@@ -1126,7 +1126,7 @@ pub async fn list_raw_item_versions_for_reseal(
         .map_err(map_db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(crate::rows::row_to_item_version(row)?);
+        out.push(crate::rows::row_to_secret_version(row)?);
     }
     Ok(out)
 }
@@ -1179,8 +1179,8 @@ pub async fn apply_fips_reseal_batch(
         .await
         .map_err(|_| StoreError::Store)?;
     }
-    for (iid, meta_cipher) in batch.item_meta_updates {
-        let params = [crate::params::bytes(&meta_cipher), crate::params::id(iid)];
+    for (sid, meta_cipher) in batch.secret_meta_updates {
+        let params = [crate::params::bytes(&meta_cipher), crate::params::id(sid)];
         tx.execute_async(
             "UPDATE vault_secrets SET metadata_cipher = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),

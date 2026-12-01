@@ -37,7 +37,7 @@ struct ExportOut {
 
 #[derive(Serialize)]
 struct MergeConflictSummaryOut {
-    item_kind: String,
+    secret_kind: String,
     path: String,
     conflict_path: String,
 }
@@ -64,7 +64,7 @@ impl From<MergeReport> for MergeReportOut {
                 .conflicts
                 .into_iter()
                 .map(|c| MergeConflictSummaryOut {
-                    item_kind: c.item_kind.as_str().to_owned(),
+                    secret_kind: c.secret_kind.as_str().to_owned(),
                     path: c.path,
                     conflict_path: c.conflict_path,
                 })
@@ -357,7 +357,7 @@ fn emit_merge_report(json: bool, report: MergeReport) -> Result<(), CliError> {
         for c in &r.conflicts {
             println!(
                 "  conflict ({}): {} -> {}",
-                c.item_kind, c.path, c.conflict_path
+                c.secret_kind, c.path, c.conflict_path
             );
         }
     })

@@ -8,13 +8,13 @@ use vaelsguard_core::{
     ActorKind, AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, AttachmentMetaBody,
     AuditOutcome, BUILTIN_ICONS, CODEC_VERSION, CODEC_VERSION_V2, CertEncoding, CertificateBody,
     CodecError, CustomField, CustomFieldKind, EncryptionMode, FolderLabelBody, GrantEffect,
-    HotpConfig, IconError, Id, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage,
-    KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, PasskeyAlg, PasskeyBody,
-    Payload, PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody,
-    SecretBytes, SecretField, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg,
+    HotpConfig, IconError, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility,
+    LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, PasskeyAlg, PasskeyBody, Payload,
+    PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody, SecretBytes,
+    SecretField, SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg,
     TotpConfig, UriError, VaultAgentPolicy, VaultAgentToken, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultEncryptionPolicy, VaultIcon, VaultIconKind, VaultItemKind,
-    VaultOwnerKind, VaultPath, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody,
+    VaultCapability, VaultEncryptionPolicy, VaultIcon, VaultIconKind, VaultOwnerKind, VaultPath,
+    VaultSecretKind, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody,
     encode_canonical_permissions, evaluate_agent_policies, format_rfc3339_micros, is_builtin_icon,
     parse_canonical_permissions, parse_field_manifest, parse_rfc3339_micros, profile_tag,
     resolve_mode, validate_and_normalize_icon, validate_rp_id, validate_uuid_v7,
@@ -68,7 +68,7 @@ fn vault_path_and_vg_uri_rules() {
 
     let uri =
         VgUri::parse("vg://prod-infra/secrets/db/postgres#password").expect("valid secret uri");
-    assert_eq!(uri.kind, VaultItemKind::Secret);
+    assert_eq!(uri.kind, VaultSecretKind::Secret);
     assert_eq!(uri.field.as_deref(), Some("password"));
     assert_eq!(
         uri.to_string(),
@@ -115,12 +115,12 @@ fn payload_codec_secret_login_and_note() {
     assert!(secret_dbg.contains("[redacted]"));
     let enc = PayloadCodec::encode(&secret_payload).expect("encode secret kv");
     assert!(!format!("{enc:?}").contains(SENTINEL));
-    let dec = PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Secret)
+    let dec = PayloadCodec::decode_for_secret_kind(enc.expose(), VaultSecretKind::Secret)
         .expect("decode secret kv");
     assert!(!format!("{dec:?}").contains(SENTINEL));
     assert!(!format!("{dec:?}").contains("API_TOKEN"));
     assert_eq!(
-        PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Login).unwrap_err(),
+        PayloadCodec::decode_for_secret_kind(enc.expose(), VaultSecretKind::Login).unwrap_err(),
         CodecError::KindMismatch
     );
 
@@ -152,8 +152,9 @@ fn payload_codec_secret_login_and_note() {
         assert_eq!(url_dbg, "SecretText([redacted])");
     }
     let enc_login = PayloadCodec::encode(&login_payload).expect("encode login");
-    let dec_login = PayloadCodec::decode_for_item_kind(enc_login.expose(), VaultItemKind::Login)
-        .expect("decode login");
+    let dec_login =
+        PayloadCodec::decode_for_secret_kind(enc_login.expose(), VaultSecretKind::Login)
+            .expect("decode login");
     assert_eq!(
         PayloadCodec::encode(&dec_login)
             .expect("re-encode")
@@ -168,7 +169,7 @@ fn payload_codec_secret_login_and_note() {
     };
     assert_eq!(format!("{:?}", note_body.tags[0]), "SecretText([redacted])");
     let note = PayloadCodec::encode(&Payload::Note(note_body)).expect("encode note");
-    assert!(PayloadCodec::decode_for_item_kind(note.expose(), VaultItemKind::Note).is_ok());
+    assert!(PayloadCodec::decode_for_secret_kind(note.expose(), VaultSecretKind::Note).is_ok());
 }
 
 #[test]
@@ -184,7 +185,8 @@ fn payload_codec_certificate_and_key_profiles() {
     });
     let enc_cert = PayloadCodec::encode(&cert_payload).expect("encode cert");
     assert!(
-        PayloadCodec::decode_for_item_kind(enc_cert.expose(), VaultItemKind::Certificate).is_ok()
+        PayloadCodec::decode_for_secret_kind(enc_cert.expose(), VaultSecretKind::Certificate)
+            .is_ok()
     );
 
     // Reject private key markers and PKCS#8 PrivateKeyInfo (SEQUENCE { INTEGER, ... })
@@ -253,7 +255,7 @@ fn payload_codec_ssh_key_profiles() {
         assert!(fmt_dbg.contains("[redacted]"));
     }
     let enc_key = PayloadCodec::encode(&ssh_key).expect("encode ssh rsa");
-    let dec_key = PayloadCodec::decode_for_item_kind(enc_key.expose(), VaultItemKind::Key)
+    let dec_key = PayloadCodec::decode_for_secret_kind(enc_key.expose(), VaultSecretKind::Key)
         .expect("decode ssh rsa");
     assert_eq!(
         PayloadCodec::encode(&dec_key).expect("re-encode").expose(),
@@ -363,7 +365,7 @@ fn openssh_cert_wire_validation() {
 
 #[test]
 fn payload_codec_metadata_wrappers_and_size_bounds() {
-    let meta_body = ItemMetadataBody {
+    let meta_body = SecretMetadataBody {
         path: VaultPath::parse("db/prod").expect("path"),
         folder_id: Some(Id::now_v7()),
         title: SecretText::new("Prod DB"),
@@ -373,7 +375,8 @@ fn payload_codec_metadata_wrappers_and_size_bounds() {
     assert!(!format!("{:?}", meta_body.title).contains("Prod DB"));
     assert!(!format!("{:?}", meta_body.tags[0]).contains("prod"));
     assert!(!format!("{:?}", meta_body.summary).contains("primary"));
-    let meta = PayloadCodec::encode(&Payload::ItemMetadata(meta_body)).expect("encode item meta");
+    let meta =
+        PayloadCodec::encode(&Payload::SecretMetadata(meta_body)).expect("encode secret meta");
     assert!(PayloadCodec::decode(meta.expose()).is_ok());
 
     let folder_body = FolderLabelBody {
@@ -610,13 +613,15 @@ fn passkey_codec_cose_and_rp_id_validation() {
         let enc = PayloadCodec::encode(&pk).expect("encode ed25519 passkey");
         assert_eq!(enc.expose()[0], CODEC_VERSION);
         assert_eq!(enc.expose()[1], profile_tag::PASSKEY);
-        let dec = PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Passkey)
+        let dec = PayloadCodec::decode_for_secret_kind(enc.expose(), VaultSecretKind::Passkey)
             .expect("decode passkey");
         assert_eq!(
             PayloadCodec::encode(&dec).expect("reencode").expose(),
             enc.expose()
         );
-        assert!(PayloadCodec::decode_for_item_kind(enc.expose(), VaultItemKind::Login).is_err());
+        assert!(
+            PayloadCodec::decode_for_secret_kind(enc.expose(), VaultSecretKind::Login).is_err()
+        );
     }
 
     // ES256 (P-256) raw SEC1 + canonical COSE_Key
@@ -697,7 +702,7 @@ fn passkey_validation_guards_and_vg_uri() {
     assert!(validate_rp_id("example.com.").is_err());
 
     let uri = VgUri::parse("vg://my-vault/passkeys/web/github#user_name").expect("passkey uri");
-    assert_eq!(uri.kind, VaultItemKind::Passkey);
+    assert_eq!(uri.kind, VaultSecretKind::Passkey);
     assert_eq!(
         uri.to_string(),
         "vg://my-vault/passkeys/web/github#user_name"
@@ -748,7 +753,7 @@ fn codec_v2_extended_whitelist_and_rejections() {
     };
     let enc_ext = PayloadCodec::encode(&ext_secret).expect("encode v2 secret");
     assert_eq!(enc_ext.expose()[0], CODEC_VERSION_V2);
-    let dec_ext = PayloadCodec::decode_for_item_kind(enc_ext.expose(), VaultItemKind::Secret)
+    let dec_ext = PayloadCodec::decode_for_secret_kind(enc_ext.expose(), VaultSecretKind::Secret)
         .expect("decode v2 secret");
     assert_eq!(
         PayloadCodec::encode(&dec_ext).expect("reencode").expose(),
@@ -776,7 +781,7 @@ fn codec_v2_extended_whitelist_and_rejections() {
     };
     let enc_hotp = PayloadCodec::encode(&ext_login).expect("encode v2 login hotp");
     assert_eq!(enc_hotp.expose()[0], CODEC_VERSION_V2);
-    let dec_hotp = PayloadCodec::decode_for_item_kind(enc_hotp.expose(), VaultItemKind::Login)
+    let dec_hotp = PayloadCodec::decode_for_secret_kind(enc_hotp.expose(), VaultSecretKind::Login)
         .expect("decode v2 login hotp");
     assert_eq!(
         PayloadCodec::encode(&dec_hotp).expect("reencode").expose(),
@@ -964,7 +969,7 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
         effect: GrantEffect::Allow,
         folder_id: Some(f_root),
         include_subfolders: true,
-        item_id: None,
+        secret_id: None,
         path_pattern: Some("prod/**".to_owned()),
         tag_key: Some("env".to_owned()),
         tag_value: Some("prod".to_owned()),
@@ -1004,8 +1009,8 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     let ctx_ok = AgentPolicyEvalContext {
         tenant_id: tid,
         vault_id: vid,
-        item_id: Some(iid),
-        item_path: Some(&path),
+        secret_id: Some(iid),
+        secret_path: Some(&path),
         folder_ancestors: &[f_leaf, f_root],
         tags: &tags,
         capability: AgentCapability::UseSecret,
@@ -1036,7 +1041,7 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
         effect: GrantEffect::Deny,
         folder_id: Some(f_leaf),
         include_subfolders: false,
-        item_id: None,
+        secret_id: None,
         path_pattern: None,
         tag_key: None,
         tag_value: None,
@@ -1102,7 +1107,7 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     assert_eq!(bad_sha_icon.validate(), Err(StoreError::Invalid));
 
     let pk_idx = vaelsguard_core::VaultPasskeyIndex {
-        item_id: iid,
+        secret_id: iid,
         tenant_id: tid,
         vault_id: vid,
         dek_epoch: 1,
@@ -1189,7 +1194,7 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
 
     let mut ctx_missing_path = ctx_ok.clone();
     ctx_missing_path.capability = AgentCapability::ReadSecret;
-    ctx_missing_path.item_path = None;
+    ctx_missing_path.secret_path = None;
     ctx_missing_path.command = None;
     assert_eq!(
         evaluate_agent_policies(&token, std::slice::from_ref(&allow_read), &ctx_missing_path)
@@ -1224,8 +1229,8 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     let ctx_meta_no_path = AgentPolicyEvalContext {
         tenant_id: tid,
         vault_id: vid,
-        item_id: None,
-        item_path: None,
+        secret_id: None,
+        secret_path: None,
         folder_ancestors: &[f_leaf, f_root],
         tags: &tags,
         capability: AgentCapability::ReadMeta,

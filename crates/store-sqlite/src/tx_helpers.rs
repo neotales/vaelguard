@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashSet};
 use neotales_dbapi::{QueryOptions, RowLimit, Transaction};
 use vaelsguard_core::{
     ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, Id, StoreError, Timestamp,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultItemKind, parse_canonical_permissions,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultSecretKind, parse_canonical_permissions,
 };
 
 use crate::params::{
@@ -50,7 +50,7 @@ pub async fn insert_change_log(
     folder_id: Option<Id>,
     entity_kind: ChangeEntityKind,
     entity_id: Id,
-    item_kind: Option<VaultItemKind>,
+    secret_kind: Option<VaultSecretKind>,
     op: ChangeOp,
     now: Timestamp,
 ) -> Result<(), StoreError> {
@@ -61,7 +61,7 @@ pub async fn insert_change_log(
         opt_id(folder_id),
         text(entity_kind.as_str()),
         id(entity_id),
-        opt_text(item_kind.map(VaultItemKind::as_str)),
+        opt_text(secret_kind.map(VaultSecretKind::as_str)),
         text(op.as_str()),
         ts_p(now)?,
     ];
@@ -281,8 +281,8 @@ pub async fn eval_grants_with_denies_in_tx(
     }
 
     let mut folder_id = req.folder_id;
-    if let Some(item_id) = req.item_id {
-        let params = [id(req.tenant_id), id(req.vault_id), id(item_id)];
+    if let Some(secret_id) = req.secret_id {
+        let params = [id(req.tenant_id), id(req.vault_id), id(secret_id)];
         let row = tx
             .fetch_first_async(
                 "SELECT folder_id FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
@@ -336,7 +336,7 @@ pub async fn eval_grants_with_denies_in_tx(
             "folder" => {
                 read_opt_id(&row, "folder_id")?.is_some_and(|fid| folder_set.contains(&fid))
             }
-            "item" => req.item_id.is_some() && read_opt_id(&row, "item_id")? == req.item_id,
+            "item" => req.secret_id.is_some() && read_opt_id(&row, "item_id")? == req.secret_id,
             _ => return Err(StoreError::CorruptAcl),
         };
         if !scope_matches {
