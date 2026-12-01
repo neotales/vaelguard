@@ -438,6 +438,22 @@ pub(crate) fn prepare_unix_sqlite_path(path: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
+#[cfg(all(not(unix), feature = "sqlx-compat"))]
+pub(crate) fn prepare_non_unix_sqlite_path(path: &Path) -> Result<(), OpenError> {
+    if !validate_sqlite_open_path(path)? {
+        return Ok(());
+    }
+    check_no_symlinks_on_existing(path).map_err(|_| OpenError::InvalidPath)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && std::fs::symlink_metadata(parent).is_err()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|_| OpenError::Database(DbError::new(ErrorKind::Connection)))?;
+    }
+    Ok(())
+}
+
 /// Enforce mandatory session PRAGMAs (`foreign_keys`, `recursive_triggers`, `secure_delete`,
 /// `journal_mode`, `synchronous`, `wal_autocheckpoint`, `busy_timeout`) and assert active enforcement
 /// before returning a session.
@@ -671,6 +687,8 @@ pub async fn open_with_options(
     let is_disk = validate_sqlite_open_path(&path)?;
     #[cfg(unix)]
     prepare_unix_sqlite_path(&path)?;
+    #[cfg(not(unix))]
+    prepare_non_unix_sqlite_path(&path)?;
 
     let max_connections = if is_disk {
         options.max_connections.max(1)
@@ -1154,10 +1172,18 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), StoreError> {
     }
     #[cfg(not(unix))]
     {
-        if dir.exists() {
-            return Ok(());
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(StoreError::Invalid);
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir).map_err(|_| StoreError::Store)
+            }
+            Err(_) => Err(StoreError::Store),
         }
-        std::fs::create_dir_all(dir).map_err(|_| StoreError::Store)
     }
 }
 

@@ -1286,7 +1286,11 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
 
     // 4. `vg pol add` + `vg pol token issue` + `vg x -B ... --token-env ...` over agent.sock
     let probe_src = dir.path().join("probe.rs");
-    let probe_bin = dir.path().join("db-probe");
+    let probe_bin = dir.path().join(if cfg!(windows) {
+        "db-probe.exe"
+    } else {
+        "db-probe"
+    });
     std::fs::write(
         &probe_src,
         r#"

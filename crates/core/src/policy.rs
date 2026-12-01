@@ -39,6 +39,9 @@ const BANNED_SHELLS_AND_INTERPRETERS: &[&str] = &[
     "cmd",
     "powershell",
     "pwsh",
+    "wscript",
+    "cscript",
+    "mshta",
     "env",
     "printenv",
     "python",
@@ -151,6 +154,58 @@ pub struct AgentPolicyDecision {
     pub matched_policy_id: Option<Id>,
 }
 
+fn validate_posix_command_path(cmd: &str) -> Result<&str, StoreError> {
+    if !cmd.starts_with('/')
+        || cmd.ends_with('/')
+        || cmd.contains("//")
+        || cmd.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || cmd.chars().any(|c| c.is_control() || c.is_whitespace())
+        || cmd.contains([
+            '*', '?', '[', ']', '{', '}', '$', '`', ';', '&', '|', '<', '>', '(', ')', '\'', '"',
+            '\\', '!', '~',
+        ])
+    {
+        return Err(StoreError::Invalid);
+    }
+    for seg in cmd[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(StoreError::Invalid);
+        }
+    }
+    Ok(cmd.rsplit('/').next().unwrap_or(""))
+}
+
+#[cfg(any(windows, test))]
+fn validate_windows_command_path(cmd: &str) -> Result<&str, StoreError> {
+    let rest = cmd.strip_prefix(r"\\?\").unwrap_or(cmd);
+    let bytes = rest.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return Err(StoreError::Invalid);
+    }
+    let tail = &rest[3..];
+    if tail.is_empty()
+        || tail.ends_with('\\')
+        || tail.ends_with(' ')
+        || tail.contains("\\\\")
+        || tail.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || tail
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+        || tail.contains([
+            '*', '?', '[', ']', '{', '}', '$', '`', ';', '&', '|', '<', '>', '(', ')', '\'', '"',
+            '!', '~', '/', ':',
+        ])
+    {
+        return Err(StoreError::Invalid);
+    }
+    for seg in tail.split('\\') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(StoreError::Invalid);
+        }
+    }
+    Ok(tail.rsplit('\\').next().unwrap_or(""))
+}
+
 /// Stateless matcher helpers for [`VaultAgentPolicy`] predicates.
 pub struct AgentPolicyMatcher;
 
@@ -223,46 +278,30 @@ impl AgentPolicyMatcher {
     /// Validate a canonical absolute executable path for `allowed_commands` or `AgentExec`.
     ///
     /// Bans wildcards (`*`, `?`), relative paths, shell metacharacters, traversal segments,
-    /// whitespace, and default shells/interpreters/wrappers (`sh`, `bash*`, `dash`, `zsh*`,
-    /// `fish`, `cmd`, `powershell`, `pwsh*`, `env`, `printenv`, `python*`, `node*`, `perl*`,
-    /// `ruby*`, `php*`, `lua*`, `luajit*`, `deno`, `bun`, `expect`, `tclsh`, `xargs`, `timeout`,
-    /// `stdbuf`, `nohup`, `awk`, with optional `.exe`/`.bat`/`.cmd`/`.ps1` suffixes).
+    /// whitespace (outside Windows drive paths), and default shells/interpreters/wrappers (`sh`,
+    /// `bash*`, `dash`, `zsh*`, `fish`, `cmd`, `powershell`, `pwsh*`, `wscript`, `cscript`, `mshta`,
+    /// `env`, `printenv`, `python*`, `node*`, `perl*`, `ruby*`, `php*`, `lua*`, `luajit*`, `deno`,
+    /// `bun`, `expect`, `tclsh`, `xargs`, `timeout`, `stdbuf`, `nohup`, `awk`, with optional
+    /// `.exe`/`.bat`/`.cmd`/`.ps1`/`.vbs`/`.wsf`/`.hta`/`.com` suffixes).
     ///
     /// # Errors
     /// Returns [`StoreError::Invalid`] if validation fails.
     pub fn validate_command_path(cmd: &str) -> Result<(), StoreError> {
-        if cmd.is_empty()
-            || cmd.len() > MAX_AGENT_COMMAND_BYTES
-            || !cmd.starts_with('/')
-            || cmd.ends_with('/')
-            || cmd.contains("//")
-            || cmd.bytes().any(|b| b <= 0x20 || b == 0x7F)
-            || cmd.chars().any(|c| c.is_control() || c.is_whitespace())
-            || cmd.contains([
-                '*', '?', '[', ']', '{', '}', '$', '`', ';', '&', '|', '<', '>', '(', ')', '\'',
-                '"', '\\', '!', '~',
-            ])
-        {
+        if cmd.is_empty() || cmd.len() > MAX_AGENT_COMMAND_BYTES {
             return Err(StoreError::Invalid);
         }
-        for seg in cmd[1..].split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." {
-                return Err(StoreError::Invalid);
-            }
-        }
-        let basename = cmd.rsplit('/').next().unwrap_or("");
-        let lower = basename.to_ascii_lowercase();
-        let stem = lower
-            .strip_suffix(".exe")
-            .or_else(|| lower.strip_suffix(".bat"))
-            .or_else(|| lower.strip_suffix(".cmd"))
-            .or_else(|| lower.strip_suffix(".ps1"))
-            .unwrap_or(&lower);
-        if BANNED_SHELLS_AND_INTERPRETERS.contains(&stem)
-            || VERSIONED_INTERPRETER_PREFIXES
-                .iter()
-                .any(|base| is_versioned_interpreter(stem, base))
-        {
+
+        #[cfg(windows)]
+        let basename = if cmd.starts_with('/') {
+            validate_posix_command_path(cmd)?
+        } else {
+            validate_windows_command_path(cmd)?
+        };
+
+        #[cfg(not(windows))]
+        let basename = validate_posix_command_path(cmd)?;
+
+        if is_banned_command_basename(basename) {
             return Err(StoreError::Invalid);
         }
         Ok(())
@@ -662,4 +701,72 @@ fn find_matching_allow<'a>(
         }
     }
     allowing_policy
+}
+
+fn is_banned_command_basename(basename: &str) -> bool {
+    let lower = basename.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".ps1"))
+        .or_else(|| lower.strip_suffix(".vbs"))
+        .or_else(|| lower.strip_suffix(".wsf"))
+        .or_else(|| lower.strip_suffix(".hta"))
+        .or_else(|| lower.strip_suffix(".com"))
+        .unwrap_or(&lower);
+    BANNED_SHELLS_AND_INTERPRETERS.contains(&stem)
+        || VERSIONED_INTERPRETER_PREFIXES
+            .iter()
+            .any(|base| is_versioned_interpreter(stem, base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_command_path_validation_rules() {
+        assert_eq!(
+            validate_windows_command_path(r"C:\Program Files\PostgreSQL\16\bin\psql.exe"),
+            Ok("psql.exe")
+        );
+        assert_eq!(
+            validate_windows_command_path(r"\\?\C:\Users\dev\db-probe.exe"),
+            Ok("db-probe.exe")
+        );
+        for bad in [
+            r"\\server\share\tool.exe",
+            r"\\?\UNC\server\share\tool.exe",
+            r"C:\foo\..\bar.exe",
+            r"C:\foo\*.exe",
+            r"C:\foo\bar.exe ",
+            r"C:/foo/bar.exe",
+            r"relative\tool.exe",
+            r"C:tool.exe",
+        ] {
+            assert!(
+                validate_windows_command_path(bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        for banned in [
+            "cmd.exe",
+            "CMD.EXE",
+            "powershell.exe",
+            "pwsh.exe",
+            "pwsh7.exe",
+            "wscript.exe",
+            "cscript.exe",
+            "mshta.exe",
+            "python3.12.exe",
+        ] {
+            assert!(
+                is_banned_command_basename(banned),
+                "expected banned basename {banned}"
+            );
+        }
+        assert!(!is_banned_command_basename("psql.exe"));
+        assert!(!is_banned_command_basename("db-probe.exe"));
+    }
 }

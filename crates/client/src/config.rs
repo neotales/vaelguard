@@ -322,6 +322,15 @@ pub fn save_config(path: &Path, cfg: &VaelsguardConfig) -> Result<(), ClientErro
             ));
         }
     }
+    #[cfg(not(unix))]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ClientError::InvalidInput(
+            "refusing symlinked or non-regular config target",
+        ));
+    }
 
     if std::fs::rename(&tmp_path, path).is_err() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -409,11 +418,41 @@ pub fn ensure_secure_dir_0700(dir: &Path) -> Result<(), ClientError> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::create_dir_all(dir).map_err(|_| ClientError::Io("failed creating config dir"))
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput("config dir is not a real dir"));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir)
+                    .map_err(|_| ClientError::Io("failed creating config dir"))?;
+                let meta = std::fs::symlink_metadata(dir)
+                    .map_err(|_| ClientError::Io("failed verifying config dir"))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput("config dir is not a real dir"));
+                }
+                Ok(())
+            }
+            Err(_) => Err(ClientError::Io("failed inspecting config dir")),
+        }
     }
 }
 
 pub(crate) fn open_regular_nofollow_readonly(path: &Path) -> Result<File, ClientError> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => ClientError::NotFound,
+            _ => ClientError::Io("failed stating config file"),
+        })?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(ClientError::InvalidInput(
+                "config path is not a regular file",
+            ));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
