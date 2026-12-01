@@ -19,14 +19,14 @@ use vaelsguard_client::{
     sniff_container_format,
 };
 use vaelsguard_core::api::{
-    Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateItemRequestDto, ItemPayloadDto,
-    KeyFormatDto, KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretFieldDto, SecretPayloadDto,
-    UpdateItemRequestDto, WireSecretBytes, WireSecretText,
+    Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateSecretRequestDto, KeyFormatDto,
+    KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretFieldDto, SecretPayloadDto,
+    UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
     BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, KeyBody,
     KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, PasskeyAlg, Payload, SecretBody,
-    SecretBytes, SecretText, SshKeyAlg, TotpAlg, TotpConfig, VaultItemKind, VaultKind,
+    SecretBytes, SecretText, SshKeyAlg, TotpAlg, TotpConfig, VaultKind, VaultSecretKind,
 };
 use vaelsguard_daemon::{DaemonConfig, DaemonServer};
 use vaelsguard_desktop::{
@@ -250,12 +250,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
 
     // 3. CRUD across all 5 item kinds: Secret, Certificate, Key, Login, Note.
     let secret_item = backend
-        .create_item(
+        .create_secret(
             personal.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Secret,
+                secret_kind: VaultSecretKind::Secret,
                 path: "db/postgres".to_owned(),
                 folder_id: None,
                 title: Some("Postgres DB".to_owned()),
@@ -263,7 +263,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![
                         SecretFieldDto {
                             name: "username".to_owned(),
@@ -289,10 +289,10 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
 
     // Update secret item to v2.
     let updated_secret = backend
-        .update_item(
+        .update_secret(
             personal.id,
             secret_item.id,
-            UpdateItemRequestDto {
+            UpdateSecretRequestDto {
                 expected_row_version: secret_item.row_version,
                 version_id: None,
                 path: "db/postgres".to_owned(),
@@ -300,7 +300,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 title: Some("Postgres DB".to_owned()),
                 tags: vec!["prod".to_owned()],
                 summary: None,
-                payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::KvFields {
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
                     fields: vec![SecretFieldDto {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
@@ -320,12 +320,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert_eq!(updated_secret.current_version_num, 2);
 
     let cert_item = backend
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Certificate,
+                secret_kind: VaultSecretKind::Certificate,
                 path: "tls/ingress".to_owned(),
                 folder_id: None,
                 title: Some("Ingress TLS".to_owned()),
@@ -333,7 +333,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: Some("2020-01-01T00:00:00.000000Z".to_owned()),
-                payload: Some(ItemPayloadDto::Certificate(CertificatePayloadDto {
+                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
                     encoding: CertEncoding::Der,
                     leaf: Base64Bytes(vec![
                         0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01,
@@ -366,12 +366,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     );
 
     let _ssh_pub_item = backend
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: "ssh/bastion-pub".to_owned(),
                 folder_id: None,
                 title: Some("Bastion SSH".to_owned()),
@@ -379,7 +379,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Ssh,
                     visibility: KeyVisibility::Public,
                     algorithm: "ssh-ed25519".to_owned(),
@@ -403,12 +403,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .unwrap();
 
     let priv_key_item = backend
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: "signing/artifact".to_owned(),
                 folder_id: None,
                 title: Some("Artifact Signing Key".to_owned()),
@@ -416,7 +416,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: KeyUsage::Signing,
                     visibility: KeyVisibility::Private,
                     algorithm: "hmac-sha256".to_owned(),
@@ -437,12 +437,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .unwrap();
 
     let _login_item = backend
-        .create_item(
+        .create_secret(
             personal.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Login,
+                secret_kind: VaultSecretKind::Login,
                 path: "forge/admin".to_owned(),
                 folder_id: None,
                 title: Some("Git Forge".to_owned()),
@@ -450,7 +450,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Login(LoginPayloadDto {
+                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
                     username: WireSecretText::new(SecretText::new("ops-admin")),
                     password: WireSecretText::new(SecretText::new("forge-pw-99")),
                     totp: None,
@@ -472,12 +472,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .unwrap();
 
     let _note_item = backend
-        .create_item(
+        .create_secret(
             work.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Note,
+                secret_kind: VaultSecretKind::Note,
                 path: "runbook/recovery".to_owned(),
                 folder_id: None,
                 title: Some("Recovery Runbook".to_owned()),
@@ -485,7 +485,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Note(NotePayloadDto {
+                payload: Some(VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::new(SecretText::new("Verify quorum before failover.")),
                     tags: vec![],
                     custom_fields: vec![],
@@ -503,14 +503,14 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .unwrap();
 
     // 4. Inspect metadata, Reveal, Hide & Wipe, Key revocation.
-    let cert_detail = backend.select_item(work.id, cert_item.id).await.unwrap();
+    let cert_detail = backend.select_secret(work.id, cert_item.id).await.unwrap();
     assert_eq!(
         cert_detail.cert_meta.as_ref().unwrap().subject,
         "CN=edge.internal"
     );
 
     let revealed = backend
-        .reveal_item(personal.id, secret_item.id, None)
+        .reveal_secret(personal.id, secret_item.id, None)
         .await
         .unwrap();
     assert_eq!(revealed.as_display_text(), "password: s3cr3t-v2");
@@ -527,7 +527,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
 
     // Revoke private key and verify reveal fails with KeyRevoked.
     let key_detail = backend
-        .select_item(work.id, priv_key_item.id)
+        .select_secret(work.id, priv_key_item.id)
         .await
         .unwrap();
     let key_rv = key_detail.key_meta.as_ref().unwrap().row_version;
@@ -536,7 +536,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .await
         .unwrap();
     let rev_err = backend
-        .reveal_item(work.id, priv_key_item.id, None)
+        .reveal_secret(work.id, priv_key_item.id, None)
         .await
         .unwrap_err();
     assert!(matches!(rev_err, ClientError::KeyRevoked));
@@ -585,9 +585,11 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(!backend.is_local_unlocked());
     assert!(backend.revealed().is_none());
     assert!(backend.vaults().is_empty());
-    assert!(backend.items().is_empty());
+    assert!(backend.secrets().is_empty());
     assert!(matches!(
-        backend.reveal_item(personal.id, secret_item.id, None).await,
+        backend
+            .reveal_secret(personal.id, secret_item.id, None)
+            .await,
         Err(ClientError::Locked)
     ));
 
@@ -687,12 +689,12 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
 
     // Add an item remotely and pull it into local via sync_vault_with_remote.
     api_backend
-        .create_item(
+        .create_secret(
             remote_vault.id,
-            CreateItemRequestDto {
+            CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Note,
+                secret_kind: VaultSecretKind::Note,
                 path: "cloud/welcome".to_owned(),
                 folder_id: None,
                 title: Some("Cloud Note".to_owned()),
@@ -700,7 +702,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Note(NotePayloadDto {
+                payload: Some(VaultPayloadDto::Note(NotePayloadDto {
                     body: WireSecretText::new(SecretText::new("Synced from server")),
                     tags: vec![],
                     custom_fields: vec![],
@@ -728,7 +730,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     restored_backend.select_vault(personal.id).await.unwrap();
     assert!(
         restored_backend
-            .items()
+            .secrets()
             .iter()
             .any(|it| it.path == "cloud/welcome"),
         "synced remote note must exist in local vault"
@@ -789,12 +791,12 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
             .await
             .unwrap();
         let sec = backend
-            .create_item(
+            .create_secret(
                 personal.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: VaultItemKind::Secret,
+                    secret_kind: VaultSecretKind::Secret,
                     path: "api/stripe".to_owned(),
                     folder_id: None,
                     title: Some("Stripe Key".to_owned()),
@@ -802,7 +804,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
                     summary: None,
                     disabled: false,
                     expires_at: None,
-                    payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"sk_test_123456")),
                     })),
                     inner_ciphertext: None,
@@ -817,12 +819,12 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
             .await
             .unwrap();
         let _cert = backend
-            .create_item(
+            .create_secret(
                 personal.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: VaultItemKind::Certificate,
+                    secret_kind: VaultSecretKind::Certificate,
                     path: "tls/api".to_owned(),
                     folder_id: None,
                     title: Some("API Cert".to_owned()),
@@ -830,7 +832,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
                     summary: None,
                     disabled: false,
                     expires_at: Some("2020-01-01T00:00:00.000000Z".to_owned()),
-                    payload: Some(ItemPayloadDto::Certificate(CertificatePayloadDto {
+                    payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
                         encoding: CertEncoding::Der,
                         leaf: Base64Bytes(vec![
                             0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01,
@@ -923,10 +925,10 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     // 3. Filter entries by Certificate tab.
     assert!(rt.accessibility_action("kind-certificate", Ak::Click, None));
     rt.frame(0.0);
-    assert_eq!(rt.state.backend.items().len(), 1);
+    assert_eq!(rt.state.backend.secrets().len(), 1);
     assert_eq!(
-        rt.state.backend.items()[0].item_kind,
-        VaultItemKind::Certificate
+        rt.state.backend.secrets()[0].secret_kind,
+        VaultSecretKind::Certificate
     );
 
     // 4. Switch themes Dark -> Light -> HighContrast and render a full headless GPU frame via Gpu::headless().
@@ -1186,7 +1188,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
     let _cert_in_group = backend
-        .create_item_payload(
+        .create_secret_payload(
             default_vault_id,
             Some(g_cert.id),
             "certs/service-leaf",
@@ -1225,7 +1227,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
     let rev_key = backend
-        .create_item_payload(
+        .create_secret_payload(
             default_vault_id,
             Some(g_revoked.id),
             "keys/revoked-in-group",
@@ -1290,7 +1292,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     )
     .unwrap();
     let pk_item = backend
-        .create_passkey_item(
+        .create_passkey_secret(
             default_vault_id,
             Some(g_child.id),
             "passkeys/alice",
@@ -1302,28 +1304,28 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
     backend
-        .set_item_tags(
+        .set_secret_tags(
             default_vault_id,
             pk_item.id,
             &[("env", Some("prod")), ("team", Some("sec"))],
         )
         .await
         .unwrap();
-    assert_eq!(backend.selected_item_tags().len(), 2);
+    assert_eq!(backend.selected_secret_tags().len(), 2);
 
     // Group + KV tag filter check.
     backend.set_folder_filter(Some(g_child.id));
     backend.set_tag_filter(Some(("env".to_owned(), Some("prod".to_owned()))));
-    backend.refresh_items().await.unwrap();
-    assert_eq!(backend.items().len(), 1);
-    assert_eq!(backend.items()[0].id, pk_item.id);
+    backend.refresh_secrets().await.unwrap();
+    assert_eq!(backend.secrets().len(), 1);
+    assert_eq!(backend.secrets()[0].id, pk_item.id);
     backend.set_folder_filter(None);
     backend.set_tag_filter(None);
-    backend.refresh_items().await.unwrap();
+    backend.refresh_secrets().await.unwrap();
 
     // Reveal Passkey & verify Debug + display redaction of private_key hex.
     let pk_revealed = backend
-        .reveal_item(default_vault_id, pk_item.id, None)
+        .reveal_secret(default_vault_id, pk_item.id, None)
         .await
         .unwrap();
     let pk_priv_hex: String = match &pk_revealed.payload {
@@ -1354,7 +1356,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
 
     // Encrypted custom fields on a Secret entry.
     let sec_item = backend
-        .create_item_payload(
+        .create_secret_payload(
             default_vault_id,
             Some(g_root.id),
             "app/service-secret",
@@ -1371,7 +1373,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
     backend
-        .set_item_custom_fields(
+        .set_secret_custom_fields(
             default_vault_id,
             sec_item.id,
             vec![CustomField {
@@ -1383,7 +1385,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
     let sec_rev = backend
-        .reveal_item(default_vault_id, sec_item.id, None)
+        .reveal_secret(default_vault_id, sec_item.id, None)
         .await
         .unwrap();
     assert_eq!(sec_rev.custom_fields.len(), 1);
@@ -1403,7 +1405,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
     backend
-        .select_item(default_vault_id, pk_item.id)
+        .select_secret(default_vault_id, pk_item.id)
         .await
         .unwrap();
     assert_eq!(backend.selected_attachments().len(), 1);
@@ -1481,7 +1483,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         }),
     };
     let login_item = backend
-        .create_item_payload(
+        .create_secret_payload(
             default_vault_id,
             None,
             "web/example",
@@ -1647,7 +1649,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     // Add a unique entry in personal.vgdb, then switch to work.vgdb and merge_vgdb_file!
     let p_vault_id = backend.selected_vault_id().unwrap();
     backend
-        .create_item_payload(
+        .create_secret_payload(
             p_vault_id,
             None,
             "personal/only-in-personal",
@@ -1725,7 +1727,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(merge_report.created >= 1);
     assert!(
         backend
-            .items()
+            .secrets()
             .iter()
             .any(|it| it.path == "personal/only-in-personal")
     );
@@ -1765,7 +1767,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(backend.is_local_unlocked());
     assert!(backend.is_daemon_unlocked());
     assert!(!backend.vaults().is_empty());
-    assert!(!backend.items().is_empty());
+    assert!(!backend.secrets().is_empty());
     assert_eq!(daemon.unlocked_db_paths().await.len(), 1);
 
     // Reject merge_vgdb_file while in daemon-only mode without direct local unlock.
@@ -1790,7 +1792,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(!backend.is_daemon_connected());
     assert!(!backend.is_daemon_unlocked());
     assert!(backend.vaults().is_empty());
-    assert!(backend.items().is_empty());
+    assert!(backend.secrets().is_empty());
     assert!(backend.agent_policies().is_empty());
     assert!(backend.icons().is_empty());
     assert!(backend.vault_tags().is_empty());
@@ -1845,7 +1847,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
 
         let otp_sec = SecretBytes::from_slice(b"12345678901234567890");
         let login = backend
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "corp/sso",
@@ -1885,7 +1887,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
             .map(|b| format!("{b:02x}"))
             .collect();
         let pk_item = backend
-            .create_passkey_item(
+            .create_passkey_secret(
                 vid,
                 None,
                 "passkeys/sso",
@@ -2127,7 +2129,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
             .unwrap();
         let ovid = other_backend.selected_vault_id().unwrap();
         other_backend
-            .create_item_payload(
+            .create_secret_payload(
                 ovid,
                 None,
                 "incoming/merged-from-ui",
@@ -2175,7 +2177,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
         backend.select_vault(v1).await.unwrap();
 
         let login = backend
-            .create_item_payload(
+            .create_secret_payload(
                 v1,
                 None,
                 "corp/hotp-login",
@@ -2212,7 +2214,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
             .await
             .unwrap();
         let sec = backend
-            .create_item_payload(
+            .create_secret_payload(
                 v1,
                 None,
                 "corp/other-secret",
@@ -2296,7 +2298,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     rt_tokio_handle.block_on(async {
         rt.state
             .backend
-            .reveal_item(v1_id, login_id, None)
+            .reveal_secret(v1_id, login_id, None)
             .await
             .unwrap();
     });
@@ -2345,7 +2347,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(
         rt.state
             .backend
-            .items()
+            .secrets()
             .iter()
             .any(|it| it.path == "incoming/merged-from-ui")
     );
@@ -2406,7 +2408,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     rt.update(|s, _tx| {
-        s.entry_kind = VaultItemKind::Secret;
+        s.entry_kind = VaultSecretKind::Secret;
         s.entry_path_edit.replace_text("daemon/created-via-ui");
         s.entry_title_edit.replace_text("Daemon UI Entry");
         s.entry_secret_edit.replace_text("daemon-secret-999");
@@ -2416,7 +2418,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(
         rt.state
             .backend
-            .items()
+            .secrets()
             .iter()
             .any(|it| it.path == "daemon/created-via-ui"),
         "daemon PutItem via submit_entry must create item"
@@ -2468,7 +2470,7 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
             .unwrap();
 
         let s1 = backend
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 Some(grp.id),
                 "prod/api-token",
@@ -2483,12 +2485,12 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
             .await
             .unwrap();
         backend
-            .set_item_tags(vid, s1.id, &[("env", Some("prod")), ("team", Some("core"))])
+            .set_secret_tags(vid, s1.id, &[("env", Some("prod")), ("team", Some("core"))])
             .await
             .unwrap();
 
         let s2 = backend
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "staging/db-login",
@@ -2511,12 +2513,12 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
             .await
             .unwrap();
         backend
-            .set_item_tags(vid, s2.id, &[("env", Some("staging"))])
+            .set_secret_tags(vid, s2.id, &[("env", Some("staging"))])
             .await
             .unwrap();
 
         let _s3 = backend
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 Some(grp.id),
                 "notes/runbook",
@@ -2546,10 +2548,10 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
     rt.frame(0.0);
 
     let baseline_refreshes = rt.state.backend.vault_refresh_count();
-    assert_eq!(rt.state.backend.items().len(), 3);
+    assert_eq!(rt.state.backend.secrets().len(), 3);
     assert_eq!(rt.state.backend.vault_tags().len(), 3);
 
-    // Simulate repeated search keystrokes via `refresh_items_from_search` (the `on_change` handler)
+    // Simulate repeated search keystrokes via `refresh_secrets_from_search` (the `on_change` handler)
     // and verify ZERO DB queries / decryptions occur while filtering in memory.
     for (typed, expected_count) in [
         ("s", 3usize),      // Stripe API Key + staging/db-login + notes/runbook
@@ -2562,11 +2564,11 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
     ] {
         rt.update(|s, _tx| {
             s.search_edit.replace_text(typed);
-            s.refresh_items_from_search();
+            s.refresh_secrets_from_search();
         });
         rt.frame(0.0);
         assert_eq!(
-            rt.state.backend.items().len(),
+            rt.state.backend.secrets().len(),
             expected_count,
             "search '{typed}' mismatch"
         );
@@ -2578,16 +2580,16 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
     }
 
     // Kind, folder, and KV tag filters must also run purely in memory.
-    rt.update(|s, _| s.backend.set_kind_filter(Some(VaultItemKind::Login)));
-    assert_eq!(rt.state.backend.items().len(), 1);
-    assert_eq!(rt.state.backend.items()[0].path, "staging/db-login");
+    rt.update(|s, _| s.backend.set_kind_filter(Some(VaultSecretKind::Login)));
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].path, "staging/db-login");
     assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
 
     rt.update(|s, _| {
         s.backend.set_kind_filter(None);
         s.backend.set_folder_filter(Some(folder_id));
     });
-    assert_eq!(rt.state.backend.items().len(), 2);
+    assert_eq!(rt.state.backend.secrets().len(), 2);
     assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
 
     rt.update(|s, _| {
@@ -2595,20 +2597,20 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
         s.backend
             .set_tag_filter(Some(("env".to_owned(), Some("prod".to_owned()))));
     });
-    assert_eq!(rt.state.backend.items().len(), 1);
-    assert_eq!(rt.state.backend.items()[0].path, "prod/api-token");
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].path, "prod/api-token");
     assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
 
     // Key-only tag filter (`value == None`) matches any value for key `env`.
     rt.update(|s, _| s.backend.set_tag_filter(Some(("env".to_owned(), None))));
-    assert_eq!(rt.state.backend.items().len(), 2);
+    assert_eq!(rt.state.backend.secrets().len(), 2);
     assert_eq!(rt.state.backend.vault_refresh_count(), baseline_refreshes);
 
     // Locking clears cached items, tags, and vault state completely.
     let _ = vault_id;
     rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
-    assert!(rt.state.backend.items().is_empty());
+    assert!(rt.state.backend.secrets().is_empty());
     assert!(rt.state.backend.vault_tags().is_empty());
     assert!(rt.state.backend.vaults().is_empty());
 }
@@ -2970,7 +2972,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             .await
             .unwrap();
         let item = backend
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "corp/login-1",
@@ -3036,7 +3038,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     rt.update(|s, _| {
-        s.entry_kind = VaultItemKind::Login;
+        s.entry_kind = VaultSecretKind::Login;
         s.entry_path_edit.replace_text("corp/ui-created-login");
         s.entry_title_edit.replace_text("UI Created Login");
         s.entry_username_edit.replace_text("HiddenUiUser#99");
@@ -3122,7 +3124,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             .unwrap();
         rt.state
             .backend
-            .reveal_item(v1_id, login_id, None)
+            .reveal_secret(v1_id, login_id, None)
             .await
             .unwrap();
         rt.state
@@ -3156,7 +3158,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     assert!(!rt.state.backend.is_daemon_connected());
     assert!(!rt.state.backend.is_local_unlocked());
     assert!(rt.state.backend.revealed().is_none());
-    assert!(rt.state.backend.items().is_empty());
+    assert!(rt.state.backend.secrets().is_empty());
     assert!(rt.state.backend.vaults().is_empty());
     assert!(rt.state.active_copy.is_none());
     assert!(rt.state.entry_username_edit.text.is_empty());
@@ -3184,12 +3186,12 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
         let ri = rt
             .state
             .backend
-            .create_item(
+            .create_secret(
                 rv.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: VaultItemKind::Secret,
+                    secret_kind: VaultSecretKind::Secret,
                     path: "remote/sec".to_owned(),
                     folder_id: None,
                     title: Some("Remote Secret".to_owned()),
@@ -3197,7 +3199,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
                     summary: None,
                     disabled: false,
                     expires_at: None,
-                    payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-secret-val")),
                     })),
                     inner_ciphertext: None,
@@ -3213,7 +3215,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             .unwrap();
         rt.state
             .backend
-            .reveal_item(rv.id, ri.id, None)
+            .reveal_secret(rv.id, ri.id, None)
             .await
             .unwrap();
     });
@@ -3223,7 +3225,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
         s.active_copy = Some(copy);
     });
     assert!(rt.state.backend.revealed().is_some());
-    assert!(!rt.state.backend.items().is_empty());
+    assert!(!rt.state.backend.secrets().is_empty());
 
     // Lock the remote server out-of-band, then refresh status in DesktopApp!
     rt_tokio.block_on(async {
@@ -3238,7 +3240,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     rt.frame(0.0);
     assert!(rt.state.backend.remote_status().unwrap().locked);
     assert!(rt.state.backend.revealed().is_none());
-    assert!(rt.state.backend.items().is_empty());
+    assert!(rt.state.backend.secrets().is_empty());
     assert!(rt.state.backend.vaults().is_empty());
     assert!(rt.state.backend.api_keys().is_empty());
     assert!(rt.state.backend.remote_audit().is_empty());
@@ -3294,7 +3296,7 @@ async fn l45b_chunked_zeroizing_read_ancestor_symlinks_0600_and_merge_cap() {
         .unwrap();
     let vid = backend.selected_vault_id().unwrap();
     let item = backend
-        .create_item_payload(
+        .create_secret_payload(
             vid,
             None,
             "files/blob",
@@ -3496,7 +3498,7 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
     rt_tokio.block_on(async {
         rt.state
             .backend
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "prod/db",
@@ -3536,8 +3538,8 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
     assert!(rt.state.backend.is_local_unlocked());
     assert!(rt.state.backend.is_vgdb1_container());
     assert!(!rt.state.backend.is_fips_mode());
-    assert_eq!(rt.state.backend.items().len(), 1);
-    assert_eq!(rt.state.backend.items()[0].path, "prod/db");
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].path, "prod/db");
 
     // Standard VGDB1 must also reject Litestream YAML generation (UI disabled + backend error).
     assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
@@ -3736,7 +3738,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
 
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
-    rt.update(|s, _| s.entry_kind = VaultItemKind::Passkey);
+    rt.update(|s, _| s.entry_kind = VaultSecretKind::Passkey);
     rt.frame(0.0);
     let pk_tree = rt.accessibility_json();
     assert!(find_a11y_node(&pk_tree, "passkey-fips-disabled-notice").is_some());
@@ -3746,12 +3748,12 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     assert!(pk_alg_json.contains("ES256 (P-256)"));
     assert!(!pk_alg_json.contains("Ed25519"));
 
-    rt.update(|s, _| s.entry_kind = VaultItemKind::Key);
+    rt.update(|s, _| s.entry_kind = VaultSecretKind::Key);
     rt.frame(0.0);
     let key_tree = rt.accessibility_json();
     assert!(find_a11y_node(&key_tree, "key-fips-disabled-notice").is_some());
 
-    rt.update(|s, _| s.entry_kind = VaultItemKind::Login);
+    rt.update(|s, _| s.entry_kind = VaultSecretKind::Login);
     rt.frame(0.0);
     let login_tree = rt.accessibility_json();
     assert!(find_a11y_node(&login_tree, "otp-fips-disabled-notice").is_some());
@@ -3796,18 +3798,18 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         let ed_pk =
             generate_passkey_body("example.com", "Ex", "alice", PasskeyAlg::Ed25519).unwrap();
         let ed_pk_err = b
-            .create_passkey_item(vid, None, "pk/ed", None, vec![], None, ed_pk)
+            .create_passkey_secret(vid, None, "pk/ed", None, vec![], None, ed_pk)
             .await
             .expect_err("Ed25519 passkey must fail in FIPS mode");
         assert!(matches!(ed_pk_err, ClientError::FipsDisallowed(_)));
 
         let es_pk = generate_passkey_body("example.com", "Ex", "alice", PasskeyAlg::Es256).unwrap();
-        b.create_passkey_item(vid, None, "pk/es256", None, vec![], None, es_pk)
+        b.create_passkey_secret(vid, None, "pk/es256", None, vec![], None, es_pk)
             .await
             .expect("ES256 passkey must succeed in FIPS mode");
 
         let ssh_ed_err = b
-            .create_ssh_key_item(
+            .create_ssh_key_secret(
                 vid,
                 None,
                 "ssh/ed",
@@ -3821,7 +3823,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
             .expect_err("Ed25519 SSH key must fail in FIPS mode");
         assert!(matches!(ssh_ed_err, ClientError::FipsDisallowed(_)));
 
-        b.create_ssh_key_item(
+        b.create_ssh_key_secret(
             vid,
             None,
             "ssh/p256",
@@ -3835,7 +3837,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         .expect("P-256 SSH key must succeed in FIPS mode");
 
         let age_key_err = b
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "key/age",
@@ -3857,7 +3859,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         assert!(matches!(age_key_err, ClientError::FipsDisallowed(_)));
 
         let sha1_totp_err = b
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "login/sha1-totp",
@@ -3887,7 +3889,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         assert!(matches!(sha1_totp_err, ClientError::FipsDisallowed(_)));
 
         let sha1_hotp_err = b
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "login/sha1-hotp",
@@ -3940,7 +3942,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         ));
 
         let sha256_item = b
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "login/sha256-totp",
@@ -4034,7 +4036,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
             .unwrap();
         let fips_src_vid = aux_b.selected_vault_id().unwrap();
         aux_b
-            .create_item_payload(
+            .create_secret_payload(
                 fips_src_vid,
                 None,
                 "fips/merged-secret",
@@ -4090,7 +4092,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
 
     // Omitted-algorithm otpauth:// URI in UI Login editor refuses with FipsDisallowed!
     rt.update(|s, _| {
-        s.entry_kind = VaultItemKind::Login;
+        s.entry_kind = VaultSecretKind::Login;
         s.entry_path_edit.replace_text("login/omitted-alg-ui");
         s.entry_username_edit.replace_text("alice");
         s.entry_secret_edit.replace_text("Pass123!");
@@ -4147,7 +4149,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     // Remote Key entry editor keeps entry-secret-input visible!
     rt.update(|s, _| {
         s.pane = vaelsguard_desktop::RightPaneView::NewEntry;
-        s.entry_kind = VaultItemKind::Key;
+        s.entry_kind = VaultSecretKind::Key;
     });
     rt.frame(0.0);
     let remote_key_tree = rt.accessibility_json();
@@ -4257,7 +4259,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         .await
         .unwrap();
         let vid1 = b1.selected_vault_id().unwrap();
-        b1.create_item_payload(
+        b1.create_secret_payload(
             vid1,
             None,
             "legacy/secret",
@@ -4297,7 +4299,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         .await
         .unwrap();
         let vid2 = b2.selected_vault_id().unwrap();
-        b2.create_item_payload(
+        b2.create_secret_payload(
             vid2,
             None,
             "legacy/fips-ready",
@@ -4383,8 +4385,8 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         sniff_container_format(&plain_std_db).unwrap(),
         DetectedContainer::Vgdb1
     );
-    assert_eq!(rt.state.backend.items().len(), 1);
-    assert_eq!(rt.state.backend.items()[0].path, "legacy/secret");
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].path, "legacy/secret");
 
     // 3. Upgrade second legacy plaintext DB to FIPS VGDB1 via UI checkbox + seal-legacy-vgdb-btn!
     rt.update(|s, tx| s.on_lock(tx));
@@ -4457,8 +4459,8 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
             .await
             .unwrap();
         assert!(verify_b.is_fips_mode());
-        assert_eq!(verify_b.items().len(), 1);
-        assert_eq!(verify_b.items()[0].path, "legacy/fips-ready");
+        assert_eq!(verify_b.secrets().len(), 1);
+        assert_eq!(verify_b.secrets()[0].path, "legacy/fips-ready");
     });
 
     // 4. Plaintext DB containing an Ed25519 SSH key refuses FIPS upgrade with FipsDisallowed,
@@ -4490,7 +4492,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         let vid = bad_b.selected_vault_id().unwrap();
         let ed_ssh = generate_ssh_key_body(SshKeyAlg::Ed25519, "legacy-ed").unwrap();
         bad_b
-            .create_item_payload(
+            .create_secret_payload(
                 vid,
                 None,
                 "ssh/legacy-ed",
@@ -4544,8 +4546,8 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
 #[test]
 fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
     use vaelsguard_core::api::{
-        Base64Bytes, CreateItemRequestDto, ItemPayloadDto, KeyFormatDto, KeyMetaInputDto,
-        KeyPayloadDto, SshKeyAlgDto, UpdateItemRequestDto, WireSecretBytes,
+        Base64Bytes, CreateSecretRequestDto, KeyFormatDto, KeyMetaInputDto, KeyPayloadDto,
+        SshKeyAlgDto, UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes,
     };
     use vaelsguard_core::{Id, KeyUsage, KeyVisibility};
 
@@ -4596,10 +4598,10 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
 
         // 2. Remote Key create/update with Ed25519 / X25519 / age metadata or payload must fail with FipsDisallowed.
         for alg in ["Ed25519", "X25519", "age"] {
-            let create_req = CreateItemRequestDto {
+            let create_req = CreateSecretRequestDto {
                 id: None,
                 version_id: None,
-                item_kind: VaultItemKind::Key,
+                secret_kind: VaultSecretKind::Key,
                 path: format!("keys/{alg}"),
                 folder_id: None,
                 title: None,
@@ -4607,7 +4609,7 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
                 summary: None,
                 disabled: false,
                 expires_at: None,
-                payload: Some(ItemPayloadDto::Key(KeyPayloadDto {
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
                     key_usage: if alg == "age" {
                         KeyUsage::Age
                     } else {
@@ -4648,12 +4650,12 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
                 login_index: vec![],
             };
             let create_err = backend
-                .create_item(vid, create_req)
+                .create_secret(vid, create_req)
                 .await
                 .expect_err("remote Key create with non-FIPS alg must fail");
             assert!(matches!(create_err, ClientError::FipsDisallowed(_)));
 
-            let update_req = UpdateItemRequestDto {
+            let update_req = UpdateSecretRequestDto {
                 expected_row_version: 1,
                 version_id: None,
                 path: format!("keys/{alg}"),
@@ -4682,7 +4684,7 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
                 login_index: vec![],
             };
             let update_err = backend
-                .update_item(vid, iid, update_req)
+                .update_secret(vid, iid, update_req)
                 .await
                 .expect_err("remote Key update with non-FIPS key_meta must fail");
             assert!(matches!(update_err, ClientError::FipsDisallowed(_)));

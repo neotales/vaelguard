@@ -13,13 +13,13 @@ use vaelsguard::error::CliError;
 use vaelsguard::fs_safe::read_bounded_regular_file;
 use vaelsguard_client::{ClientError, LocalVaultClient, extract_vg_field_from_payload};
 use vaelsguard_core::api::{
-    CertMetaDto, ItemDetailDto, ItemLinkDto, ItemPayloadDto, ItemSummaryDto, KeyMetaDto,
-    RevealItemResponseDto, WireSecretBytes, WireSecretText,
+    CertMetaDto, KeyMetaDto, RevealSecretResponseDto, SecretDetailDto, SecretLinkDto,
+    SecretSummaryDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
 use vaelsguard_core::{
     CustomFieldKind, HotpConfig, Id, LoginBody, MAX_PAYLOAD_BYTES, NoteBody, Payload, PayloadCodec,
-    SecretBody, SecretBytes, SecretField, SecretText, StoreError, TotpConfig, VaultItemKind,
-    VaultPath, VaultStore as _, parse_rfc3339_micros,
+    SecretBody, SecretBytes, SecretField, SecretText, StoreError, TotpConfig, VaultPath,
+    VaultSecretKind, VaultStore as _, parse_rfc3339_micros,
 };
 use vaelsguard_daemon::{DaemonError, DaemonRequest, DaemonResponse};
 use vaelsguard_seal::{
@@ -32,9 +32,9 @@ use zeroize::Zeroizing;
 use crate::commands::rich::resolve_icon_ref;
 use crate::commands::{
     LocalOrDaemon, TargetClient, TargetMode, build_folder_path_map, copy_to_clipboard,
-    ensure_local_only, open_local, open_local_or_daemon, open_target, parse_item_kind,
-    resolve_any_daemon_item, resolve_any_daemon_item_with_deleted, resolve_any_local_item,
-    resolve_any_local_item_with_deleted, resolve_daemon_vault_slug, resolve_local_group,
+    ensure_local_only, open_local, open_local_or_daemon, open_target, parse_secret_kind,
+    resolve_any_daemon_secret, resolve_any_daemon_secret_with_deleted, resolve_any_local_secret,
+    resolve_any_local_secret_with_deleted, resolve_daemon_vault_slug, resolve_local_group,
     resolve_local_vault, resolve_remote_vault, resolve_remote_vault_ref, resolve_target_mode,
 };
 use crate::factors::{
@@ -76,7 +76,7 @@ struct ShowPasskeyMeta {
 struct ShowMetadataOut {
     id: Id,
     vault_id: Id,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     path: String,
     title: Option<String>,
     summary: Option<String>,
@@ -93,7 +93,7 @@ struct ShowMetadataOut {
     passkey: Option<ShowPasskeyMeta>,
     key_meta: Option<KeyMetaDto>,
     cert_meta: Option<CertMetaDto>,
-    links: Vec<ItemLinkDto>,
+    links: Vec<SecretLinkDto>,
     version: u64,
     row_version: u64,
     disabled: bool,
@@ -128,17 +128,17 @@ struct OtpOut {
 }
 
 #[derive(Serialize)]
-struct LeakItemOut {
-    item_id: Id,
+struct LeakSecretOut {
+    secret_id: Id,
     path: String,
-    kind: VaultItemKind,
+    kind: VaultSecretKind,
     compromised: bool,
     count: u64,
 }
 
 #[derive(Serialize)]
 struct RmOut {
-    item_id: Id,
+    secret_id: Id,
     purged: bool,
 }
 
@@ -149,7 +149,7 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
     let tag_arg = args.get_one::<String>("tag").map(String::as_str);
     let kind_opt = args
         .get_one::<String>("kind")
-        .map(|s| parse_item_kind(s))
+        .map(|s| parse_secret_kind(s))
         .transpose()?;
     let include_deleted = args.get_flag("include-deleted");
 
@@ -163,7 +163,7 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
         let items = remote
             .list_items(vault_dto.id, kind_opt, include_deleted, query)
             .await?;
-        return emit_item_table(json, &items);
+        return emit_secret_table(json, &items);
     }
 
     // Group/tag filtering uses LocalVaultClient APIs when non-UUID group or tag filter is given.
@@ -195,8 +195,8 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
                 db_path,
             } => {
                 let vault_slug = resolve_daemon_vault_slug(root, &mut client, &db_path).await?;
-                let DaemonResponse::Items(mut list) = client
-                    .request(&DaemonRequest::ListItems {
+                let DaemonResponse::SecretsList(mut list) = client
+                    .request(&DaemonRequest::ListSecrets {
                         db_path,
                         vault_slug,
                         kind: kind_opt,
@@ -206,7 +206,7 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
                     .await?
                 else {
                     return Err(CliError::Io(
-                        "unexpected daemon ListItems response".to_owned(),
+                        "unexpected daemon ListSecrets response".to_owned(),
                     ));
                 };
                 if let Some(g_id_str) = group_arg {
@@ -231,21 +231,21 @@ pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
         }
     };
 
-    emit_item_table(json, &items)
+    emit_secret_table(json, &items)
 }
 
 async fn list_local_filtered(
     local: &LocalVaultClient,
     root: &ArgMatches,
-    kind_opt: Option<VaultItemKind>,
+    kind_opt: Option<VaultSecretKind>,
     include_deleted: bool,
     query: Option<&str>,
     group_arg: Option<&str>,
     tag_arg: Option<&str>,
-) -> Result<Vec<ItemSummaryDto>, CliError> {
+) -> Result<Vec<SecretSummaryDto>, CliError> {
     let vault = resolve_local_vault(root, local).await?;
     let mut list = local
-        .list_items(vault.id, kind_opt, include_deleted, query)
+        .list_secrets(vault.id, kind_opt, include_deleted, query)
         .await?;
     if let Some(g_raw) = group_arg {
         let grp = resolve_local_group(local, vault.id, g_raw).await?;
@@ -254,7 +254,7 @@ async fn list_local_filtered(
     if let Some(t_raw) = tag_arg {
         let (k, v_opt) = parse_kv_opt(t_raw)?;
         let matching_ids: HashSet<Id> = local
-            .find_item_ids_by_tag(vault.id, k, v_opt)
+            .find_secret_ids_by_tag(vault.id, k, v_opt)
             .await?
             .into_iter()
             .collect();
@@ -263,13 +263,13 @@ async fn list_local_filtered(
     Ok(list)
 }
 
-fn emit_item_table(json: bool, items: &[ItemSummaryDto]) -> Result<(), CliError> {
+fn emit_secret_table(json: bool, items: &[SecretSummaryDto]) -> Result<(), CliError> {
     emit(json, &items, |list| {
         for it in *list {
             println!(
                 "{}\t{}\t{}\t{}\tv{}",
                 it.id,
-                it.item_kind.as_str(),
+                it.secret_kind.as_str(),
                 it.path,
                 it.title.as_deref().unwrap_or("-"),
                 it.current_version_num
@@ -281,10 +281,10 @@ fn emit_item_table(json: bool, items: &[ItemSummaryDto]) -> Result<(), CliError>
 /// Handle `vaelsguard show <path-or-id>` (complete redacted metadata, ZERO secret bytes).
 #[allow(clippy::too_many_lines)]
 pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
-    let item_ref = required_str(args, "item")?;
+    let secret_ref = required_str(args, "secret")?;
     let kind_opt = args
         .get_one::<String>("kind")
-        .map(|s| parse_item_kind(s))
+        .map(|s| parse_secret_kind(s))
         .transpose()?;
 
     if resolve_target_mode(root)? == TargetMode::Remote {
@@ -296,7 +296,9 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         let kind = kind_opt.ok_or_else(|| {
             CliError::InvalidArgs("--kind is required for remote 'show'".to_owned())
         })?;
-        let detail = remote.get_by_name_or_id(&vault_ref, kind, item_ref).await?;
+        let detail = remote
+            .get_by_name_or_id(&vault_ref, kind, secret_ref)
+            .await?;
         let out = show_from_detail(&detail, None, None, Vec::new(), Vec::new());
         return emit_show_out(json, &out);
     }
@@ -308,14 +310,14 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         } => {
             let vault_slug = resolve_daemon_vault_slug(root, &mut client, &db_path).await?;
             let detail =
-                resolve_any_daemon_item(&mut client, &db_path, &vault_slug, item_ref, kind_opt)
+                resolve_any_daemon_secret(&mut client, &db_path, &vault_slug, secret_ref, kind_opt)
                     .await?;
             let mut out = show_from_detail(&detail, None, None, Vec::new(), Vec::new());
             match client
-                .request(&DaemonRequest::RevealItem {
+                .request(&DaemonRequest::RevealSecret {
                     db_path,
                     vault_slug,
-                    item_id: detail.item.id,
+                    secret_id: detail.secret.id,
                     version_num: None,
                 })
                 .await
@@ -326,7 +328,7 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
                 }
                 Ok(_) => {
                     return Err(CliError::Io(
-                        "unexpected daemon RevealItem response".to_owned(),
+                        "unexpected daemon RevealSecret response".to_owned(),
                     ));
                 }
                 Err(DaemonError::Forbidden(_)) => {}
@@ -336,19 +338,19 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         }
         LocalOrDaemon::Local(local) => {
             let vault = resolve_local_vault(root, &local).await?;
-            let detail = resolve_any_local_item(&local, vault.id, item_ref, kind_opt).await?;
-            let raw_item = local
+            let detail = resolve_any_local_secret(&local, vault.id, secret_ref, kind_opt).await?;
+            let raw_secret = local
                 .store()
-                .get_item(local.tenant_id(), vault.id, detail.item.id)
+                .get_secret(local.tenant_id(), vault.id, detail.secret.id)
                 .await?;
             let groups = local.list_groups(vault.id, false).await?;
             let folder_map = build_folder_path_map(&groups);
             let group_path = detail
-                .item
+                .secret
                 .folder_id
                 .and_then(|fid| folder_map.get(&fid).cloned());
             let kv_tags: Vec<ShowKvTag> = local
-                .list_item_tags(vault.id, detail.item.id)
+                .list_secret_tags(vault.id, detail.secret.id)
                 .await?
                 .into_iter()
                 .map(|t| ShowKvTag {
@@ -357,7 +359,7 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
                 })
                 .collect();
             let attachments: Vec<ShowAttachmentMeta> = local
-                .list_attachment_meta(vault.id, detail.item.id)
+                .list_secret_attachments(vault.id, detail.secret.id)
                 .await?
                 .into_iter()
                 .map(|a| ShowAttachmentMeta {
@@ -368,11 +370,16 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
                 })
                 .collect();
 
-            let mut out =
-                show_from_detail(&detail, raw_item.icon_id, group_path, kv_tags, attachments);
+            let mut out = show_from_detail(
+                &detail,
+                raw_secret.icon_id,
+                group_path,
+                kv_tags,
+                attachments,
+            );
 
             match local
-                .reveal_item_payload(vault.id, detail.item.id, None)
+                .reveal_secret_payload(vault.id, detail.secret.id, None)
                 .await
             {
                 Ok(payload) => populate_redacted_payload_meta(&mut out, payload),
@@ -387,24 +394,24 @@ pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
 }
 
 fn show_from_detail(
-    detail: &ItemDetailDto,
+    detail: &SecretDetailDto,
     icon_id: Option<String>,
     group: Option<String>,
     kv_tags: Vec<ShowKvTag>,
     attachments: Vec<ShowAttachmentMeta>,
 ) -> ShowMetadataOut {
     ShowMetadataOut {
-        id: detail.item.id,
-        vault_id: detail.item.vault_id,
-        kind: detail.item.item_kind,
-        path: detail.item.path.clone(),
-        title: detail.item.title.clone(),
-        summary: detail.item.summary.clone(),
+        id: detail.secret.id,
+        vault_id: detail.secret.vault_id,
+        kind: detail.secret.secret_kind,
+        path: detail.secret.path.clone(),
+        title: detail.secret.title.clone(),
+        summary: detail.secret.summary.clone(),
         icon_id,
         group,
-        folder_id: detail.item.folder_id,
+        folder_id: detail.secret.folder_id,
         kv_tags,
-        meta_tags: detail.item.tags.clone(),
+        meta_tags: detail.secret.tags.clone(),
         custom_fields: Vec::new(),
         kv_field_names: detail.field_manifest.clone().unwrap_or_default(),
         attachments,
@@ -414,10 +421,10 @@ fn show_from_detail(
         key_meta: detail.key_meta.clone(),
         cert_meta: detail.cert_meta.clone(),
         links: detail.links.clone(),
-        version: detail.item.current_version_num,
-        row_version: detail.item.row_version,
-        disabled: detail.item.disabled,
-        expires_at: detail.item.expires_at.clone(),
+        version: detail.secret.current_version_num,
+        row_version: detail.secret.row_version,
+        disabled: detail.secret.disabled,
+        expires_at: detail.secret.expires_at.clone(),
     }
 }
 
@@ -562,45 +569,53 @@ fn emit_show_out(json: bool, out: &ShowMetadataOut) -> Result<(), CliError> {
     })
 }
 
+async fn fetch_remote_payload(
+    root: &ArgMatches,
+    secret_ref: &str,
+    version_str: Option<&str>,
+    kind_opt: Option<VaultSecretKind>,
+) -> Result<Payload, CliError> {
+    let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+    let TargetClient::Remote(remote) = target else {
+        unreachable!();
+    };
+    let vault_ref = resolve_remote_vault_ref(root, &remote).await?;
+    let kind = kind_opt
+        .ok_or_else(|| CliError::InvalidArgs("--kind is required for remote 'get'".to_owned()))?;
+    let resp = match version_str {
+        Some(ver) => {
+            remote
+                .reveal_version(&vault_ref, kind, secret_ref, ver)
+                .await?
+        }
+        None => {
+            remote
+                .reveal_by_name_or_id(&vault_ref, kind, secret_ref, None)
+                .await?
+        }
+    };
+    let RevealSecretResponseDto::ServerSealed { payload, .. } = resp else {
+        return Err(CliError::InvalidArgs(
+            "client_e2ee_double secrets require client vault DEK".to_owned(),
+        ));
+    };
+    Ok(payload.into_payload()?)
+}
+
 /// Handle `vaelsguard get <path-or-id>`.
 pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
-    let item_ref = required_str(args, "item")?;
+    let secret_ref = required_str(args, "secret")?;
     let field = args.get_one::<String>("field").map(String::as_str);
     let clip = args.get_flag("clip");
     let ttl = args.get_one::<u64>("ttl").copied();
     let version_str = args.get_one::<String>("version").map(String::as_str);
     let kind_opt = args
         .get_one::<String>("kind")
-        .map(|s| parse_item_kind(s))
+        .map(|s| parse_secret_kind(s))
         .transpose()?;
 
     if resolve_target_mode(root)? == TargetMode::Remote {
-        let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-        let TargetClient::Remote(remote) = target else {
-            unreachable!();
-        };
-        let vault_ref = resolve_remote_vault_ref(root, &remote).await?;
-        let kind = kind_opt.ok_or_else(|| {
-            CliError::InvalidArgs("--kind is required for remote 'get'".to_owned())
-        })?;
-        let resp = match version_str {
-            Some(ver) => {
-                remote
-                    .reveal_version(&vault_ref, kind, item_ref, ver)
-                    .await?
-            }
-            None => {
-                remote
-                    .reveal_by_name_or_id(&vault_ref, kind, item_ref, None)
-                    .await?
-            }
-        };
-        let RevealItemResponseDto::ServerSealed { payload, .. } = resp else {
-            return Err(CliError::InvalidArgs(
-                "client_e2ee_double items require client vault DEK".to_owned(),
-            ));
-        };
-        let domain_payload = payload.into_payload()?;
+        let domain_payload = fetch_remote_payload(root, secret_ref, version_str, kind_opt).await?;
         return emit_revealed_payload(root, domain_payload, field, clip, ttl, json).await;
     }
 
@@ -614,17 +629,17 @@ pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         )
         .await?;
         let vault = resolve_local_vault(root, &local).await?;
-        let detail = resolve_any_local_item(&local, vault.id, item_ref, kind_opt).await?;
+        let detail = resolve_any_local_secret(&local, vault.id, secret_ref, kind_opt).await?;
         let vid = Id::parse_str(version_str.expect("uuid version")).expect("valid uuid");
         let ver_num = local
-            .list_item_versions(vault.id, detail.item.id)
+            .list_secret_versions(vault.id, detail.secret.id)
             .await?
             .into_iter()
             .find(|v| v.id == vid)
             .ok_or(CliError::Client(ClientError::NotFound))?
             .version_num;
         local
-            .reveal_item_payload(vault.id, detail.item.id, Some(ver_num))
+            .reveal_secret_payload(vault.id, detail.secret.id, Some(ver_num))
             .await?
     } else {
         match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
@@ -633,31 +648,37 @@ pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 db_path,
             } => {
                 let vault_slug = resolve_daemon_vault_slug(root, &mut client, &db_path).await?;
-                let detail =
-                    resolve_any_daemon_item(&mut client, &db_path, &vault_slug, item_ref, kind_opt)
-                        .await?;
+                let detail = resolve_any_daemon_secret(
+                    &mut client,
+                    &db_path,
+                    &vault_slug,
+                    secret_ref,
+                    kind_opt,
+                )
+                .await?;
                 let ver_num = parse_version_num_opt(version_str)?;
                 let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
-                    .request(&DaemonRequest::RevealItem {
+                    .request(&DaemonRequest::RevealSecret {
                         db_path,
                         vault_slug,
-                        item_id: detail.item.id,
+                        secret_id: detail.secret.id,
                         version_num: ver_num,
                     })
                     .await?
                 else {
                     return Err(CliError::Io(
-                        "unexpected daemon RevealItem response".to_owned(),
+                        "unexpected daemon RevealSecret response".to_owned(),
                     ));
                 };
                 PayloadCodec::decode(payload_bytes.expose())?
             }
             LocalOrDaemon::Local(local) => {
                 let vault = resolve_local_vault(root, &local).await?;
-                let detail = resolve_any_local_item(&local, vault.id, item_ref, kind_opt).await?;
+                let detail =
+                    resolve_any_local_secret(&local, vault.id, secret_ref, kind_opt).await?;
                 let ver_num = parse_version_num_opt(version_str)?;
                 local
-                    .reveal_item_payload(vault.id, detail.item.id, ver_num)
+                    .reveal_secret_payload(vault.id, detail.secret.id, ver_num)
                     .await?
             }
         }
@@ -696,7 +717,7 @@ async fn emit_revealed_payload(
         && fields.len() > 1
     {
         if json {
-            let dto = ItemPayloadDto::from_payload(payload)?;
+            let dto = VaultPayloadDto::from_payload(payload)?;
             return emit(true, &dto, |_| {});
         }
         let mut stdout = std::io::stdout().lock();
@@ -768,9 +789,9 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     let group_arg = args.get_one::<String>("group").map(String::as_str);
     let kind = args
         .get_one::<String>("kind")
-        .map(|s| parse_item_kind(s))
+        .map(|s| parse_secret_kind(s))
         .transpose()?
-        .unwrap_or(VaultItemKind::Secret);
+        .unwrap_or(VaultSecretKind::Secret);
 
     let use_stdin = args.get_flag("stdin");
     let file_path = args.get_one::<PathBuf>("file");
@@ -795,7 +816,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     }
 
     let payload = match kind {
-        VaultItemKind::Secret => {
+        VaultSecretKind::Secret => {
             if let Some(var) = env_var {
                 Payload::Secret(SecretBody::Opaque(read_env_secret_bytes(var)?))
             } else if use_stdin {
@@ -837,10 +858,10 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 ));
             }
         }
-        VaultItemKind::Note => {
+        VaultSecretKind::Note => {
             if !field_args.is_empty() || use_gen {
                 return Err(CliError::InvalidArgs(
-                    "note items require --stdin, --file, or --env".to_owned(),
+                    "note secrets require --stdin, --file, or --env".to_owned(),
                 ));
             }
             let body = if let Some(var) = env_var {
@@ -864,10 +885,10 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 custom_fields: Vec::new(),
             })
         }
-        VaultItemKind::Login => {
+        VaultSecretKind::Login => {
             if !field_args.is_empty() {
                 return Err(CliError::InvalidArgs(
-                    "login items do not accept -F/--field; use 'field set' after creating"
+                    "login secrets do not accept -F/--field; use 'field set' after creating"
                         .to_owned(),
                 ));
             }
@@ -962,8 +983,8 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     .map(Id::parse_str)
                     .transpose()
                     .map_err(|_| CliError::InvalidArgs("invalid group UUID".to_owned()))?;
-                let DaemonResponse::Items(existing_list) = client
-                    .request(&DaemonRequest::ListItems {
+                let DaemonResponse::SecretsList(existing_list) = client
+                    .request(&DaemonRequest::ListSecrets {
                         db_path: db_path.clone(),
                         vault_slug: vault_slug.clone(),
                         kind: Some(kind),
@@ -983,11 +1004,11 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     .map(parse_rfc3339_micros)
                     .transpose()?;
                 let payload_bytes = PayloadCodec::encode(&payload)?;
-                let DaemonResponse::PutItemResult(summary) = client
-                    .request(&DaemonRequest::PutItem {
+                let DaemonResponse::PutSecretResult(summary) = client
+                    .request(&DaemonRequest::PutSecret {
                         db_path,
                         vault_slug,
-                        item_id: existing.as_ref().map(|e| e.id),
+                        secret_id: existing.as_ref().map(|e| e.id),
                         folder_id: folder_id
                             .or_else(|| existing.as_ref().and_then(|e| e.folder_id)),
                         path: parsed_path.as_str().to_owned(),
@@ -1007,13 +1028,13 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     .await?
                 else {
                     return Err(CliError::Io(
-                        "unexpected daemon PutItem response".to_owned(),
+                        "unexpected daemon PutSecret response".to_owned(),
                     ));
                 };
                 return emit(json, &summary, |s| {
                     println!(
                         "Saved {} {} (path={}, v{})",
-                        s.item_kind.as_str(),
+                        s.secret_kind.as_str(),
                         s.id,
                         s.path,
                         s.current_version_num
@@ -1044,24 +1065,24 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         None
     };
 
-    let item = match local
+    let secret = match local
         .store()
-        .get_item_by_path(local.tenant_id(), vault.id, kind, &parsed_path)
+        .get_secret_by_path(local.tenant_id(), vault.id, kind, &parsed_path)
         .await
     {
         Ok(existing) => {
-            let detail = local.get_item(vault.id, existing.id).await?;
-            let merged_title = title.map(str::to_owned).or(detail.item.title);
+            let detail = local.get_secret(vault.id, existing.id).await?;
+            let merged_title = title.map(str::to_owned).or(detail.secret.title);
             let folder_id = resolved_folder_id.or(existing.folder_id);
             let updated = local
-                .update_item_payload(
+                .update_secret_payload(
                     vault.id,
                     existing.id,
                     folder_id,
                     parsed_path.as_str(),
                     merged_title.as_deref(),
-                    detail.item.tags,
-                    detail.item.summary.as_deref(),
+                    detail.secret.tags,
+                    detail.secret.summary.as_deref(),
                     payload,
                     None,
                     None,
@@ -1070,7 +1091,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 .await?;
             if let Some(ref ic_id) = resolved_icon {
                 let _ = local
-                    .set_item_icon(
+                    .set_secret_icon(
                         vault.id,
                         updated.id,
                         Some(ic_id.as_str()),
@@ -1082,7 +1103,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         }
         Err(StoreError::NotFound) => {
             local
-                .create_item_payload(
+                .create_secret_payload(
                     vault.id,
                     resolved_folder_id,
                     parsed_path.as_str(),
@@ -1106,14 +1127,14 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         for raw in &tag_args {
             pairs.push(parse_kv_opt(raw)?);
         }
-        let _ = local.set_item_tags(vault.id, item.id, &pairs).await?;
+        let _ = local.set_secret_tags(vault.id, secret.id, &pairs).await?;
     }
 
-    let summary = local.get_item(vault.id, item.id).await?.item;
+    let summary = local.get_secret(vault.id, secret.id).await?.secret;
     emit(json, &summary, |s| {
         println!(
             "Saved {} {} (path={}, v{})",
-            s.item_kind.as_str(),
+            s.secret_kind.as_str(),
             s.id,
             s.path,
             s.current_version_num
@@ -1125,18 +1146,18 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
 #[allow(clippy::too_many_lines)]
 pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "rm")?;
-    let item_ref = required_str(args, "item")?;
+    let secret_ref = required_str(args, "secret")?;
     let yes = args.get_flag("yes");
     let purge = args.get_flag("purge");
     let expected = args.get_one::<u64>("expected-row-version").copied();
     let kind_opt = args
         .get_one::<String>("kind")
-        .map(|s| parse_item_kind(s))
+        .map(|s| parse_secret_kind(s))
         .transpose()?;
 
     if !yes && std::io::stdin().is_terminal() {
         eprint!(
-            "Delete '{item_ref}'{}? [y/N]: ",
+            "Delete '{secret_ref}'{}? [y/N]: ",
             if purge { " (PERMANENT PURGE)" } else { "" }
         );
         let _ = std::io::stderr().flush();
@@ -1149,86 +1170,89 @@ pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
         }
     }
 
-    let item_id = match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
-        LocalOrDaemon::Daemon {
-            mut client,
-            db_path,
-        } => {
-            let vault_slug = resolve_daemon_vault_slug(root, &mut client, &db_path).await?;
-            let detail = match resolve_any_daemon_item_with_deleted(
-                &mut client,
-                &db_path,
-                &vault_slug,
-                item_ref,
-                kind_opt,
-                false,
-            )
-            .await
-            {
-                Ok(d) => d,
-                Err(
-                    CliError::Daemon(DaemonError::NotFound(_))
-                    | CliError::Client(ClientError::NotFound),
-                ) if purge => {
-                    resolve_any_daemon_item_with_deleted(
-                        &mut client,
-                        &db_path,
-                        &vault_slug,
-                        item_ref,
-                        kind_opt,
-                        true,
-                    )
-                    .await?
-                }
-                Err(e) => return Err(e),
-            };
-            let ver = expected.unwrap_or(detail.item.row_version);
-            client
-                .request(&DaemonRequest::DeleteItem {
-                    db_path,
-                    vault_slug,
-                    item_id: detail.item.id,
-                    expected_row_version: ver,
-                    purge,
-                })
-                .await?;
-            detail.item.id
-        }
-        LocalOrDaemon::Local(local) => {
-            let vault = resolve_local_vault(root, &local).await?;
-            let detail = match resolve_any_local_item_with_deleted(
-                &local, vault.id, item_ref, kind_opt, false,
-            )
-            .await
-            {
-                Ok(d) => d,
-                Err(CliError::Client(ClientError::NotFound)) if purge => {
-                    resolve_any_local_item_with_deleted(&local, vault.id, item_ref, kind_opt, true)
+    let secret_id =
+        match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
+            LocalOrDaemon::Daemon {
+                mut client,
+                db_path,
+            } => {
+                let vault_slug = resolve_daemon_vault_slug(root, &mut client, &db_path).await?;
+                let detail = match resolve_any_daemon_secret_with_deleted(
+                    &mut client,
+                    &db_path,
+                    &vault_slug,
+                    secret_ref,
+                    kind_opt,
+                    false,
+                )
+                .await
+                {
+                    Ok(d) => d,
+                    Err(
+                        CliError::Daemon(DaemonError::NotFound(_))
+                        | CliError::Client(ClientError::NotFound),
+                    ) if purge => {
+                        resolve_any_daemon_secret_with_deleted(
+                            &mut client,
+                            &db_path,
+                            &vault_slug,
+                            secret_ref,
+                            kind_opt,
+                            true,
+                        )
                         .await?
-                }
-                Err(e) => return Err(e),
-            };
-            let ver = expected.unwrap_or(detail.item.row_version);
-            if purge {
-                let _ = local.purge_item(vault.id, detail.item.id, ver).await?;
-            } else {
-                let _ = local.trash_item(vault.id, detail.item.id, ver).await?;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let ver = expected.unwrap_or(detail.secret.row_version);
+                client
+                    .request(&DaemonRequest::DeleteSecret {
+                        db_path,
+                        vault_slug,
+                        secret_id: detail.secret.id,
+                        expected_row_version: ver,
+                        purge,
+                    })
+                    .await?;
+                detail.secret.id
             }
-            detail.item.id
-        }
-    };
+            LocalOrDaemon::Local(local) => {
+                let vault = resolve_local_vault(root, &local).await?;
+                let detail = match resolve_any_local_secret_with_deleted(
+                    &local, vault.id, secret_ref, kind_opt, false,
+                )
+                .await
+                {
+                    Ok(d) => d,
+                    Err(CliError::Client(ClientError::NotFound)) if purge => {
+                        resolve_any_local_secret_with_deleted(
+                            &local, vault.id, secret_ref, kind_opt, true,
+                        )
+                        .await?
+                    }
+                    Err(e) => return Err(e),
+                };
+                let ver = expected.unwrap_or(detail.secret.row_version);
+                if purge {
+                    let _ = local.purge_secret(vault.id, detail.secret.id, ver).await?;
+                } else {
+                    let _ = local.trash_secret(vault.id, detail.secret.id, ver).await?;
+                }
+                detail.secret.id
+            }
+        };
 
     emit(
         json,
         &RmOut {
-            item_id,
+            secret_id,
             purged: purge,
         },
         |v| {
             println!(
                 "{} {}",
                 if v.purged { "Purged" } else { "Trashed" },
-                v.item_id
+                v.secret_id
             );
         },
     )
@@ -1318,7 +1342,7 @@ pub async fn handle_gen(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
 #[allow(clippy::too_many_lines)]
 pub async fn handle_otp(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "otp")?;
-    let item_ref = required_str(args, "item")?;
+    let secret_ref = required_str(args, "secret")?;
     let clip = args.get_flag("clip");
     let ttl = args.get_one::<u64>("ttl").copied();
     let is_hotp = args.get_flag("hotp");
@@ -1334,12 +1358,12 @@ pub async fn handle_otp(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 db_path,
             } => {
                 let vault_slug = resolve_daemon_vault_slug(root, &mut client, &db_path).await?;
-                let detail = resolve_any_daemon_item(
+                let detail = resolve_any_daemon_secret(
                     &mut client,
                     &db_path,
                     &vault_slug,
-                    item_ref,
-                    Some(VaultItemKind::Login),
+                    secret_ref,
+                    Some(VaultSecretKind::Login),
                 )
                 .await?;
                 let DaemonResponse::Otp {
@@ -1350,7 +1374,7 @@ pub async fn handle_otp(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     .request(&DaemonRequest::ComputeOtp {
                         db_path,
                         vault_slug,
-                        item_id: detail.item.id,
+                        secret_id: detail.secret.id,
                         is_hotp,
                         unix_secs,
                     })
@@ -1364,17 +1388,21 @@ pub async fn handle_otp(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
             }
             LocalOrDaemon::Local(local) => {
                 let vault = resolve_local_vault(root, &local).await?;
-                let detail =
-                    resolve_any_local_item(&local, vault.id, item_ref, Some(VaultItemKind::Login))
-                        .await?;
+                let detail = resolve_any_local_secret(
+                    &local,
+                    vault.id,
+                    secret_ref,
+                    Some(VaultSecretKind::Login),
+                )
+                .await?;
                 if is_hotp {
                     let code = local
-                        .compute_and_advance_item_hotp(vault.id, detail.item.id)
+                        .compute_and_advance_secret_hotp(vault.id, detail.secret.id)
                         .await?;
                     (code, None, None)
                 } else {
                     let totp = local
-                        .compute_item_totp(vault.id, detail.item.id, unix_secs)
+                        .compute_secret_totp(vault.id, detail.secret.id, unix_secs)
                         .await?;
                     (totp.code, Some(totp.remaining_secs), Some(totp.period_secs))
                 }
@@ -1429,6 +1457,31 @@ const HIBP_RANGE_BASE: &str = "https://api.pwnedpasswords.com/range/";
 const HIBP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const HIBP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+async fn collect_leak_targets(
+    local: &LocalVaultClient,
+    vault_id: Id,
+    secret_ref: Option<&str>,
+) -> Result<Vec<SecretSummaryDto>, CliError> {
+    if let Some(ref_str) = secret_ref {
+        return Ok(vec![
+            resolve_any_local_secret(local, vault_id, ref_str, None)
+                .await?
+                .secret,
+        ]);
+    }
+    Ok(local
+        .list_secrets(vault_id, None, false, None)
+        .await?
+        .into_iter()
+        .filter(|it| {
+            matches!(
+                it.secret_kind,
+                VaultSecretKind::Login | VaultSecretKind::Secret
+            )
+        })
+        .collect())
+}
+
 /// Handle `vaelsguard leak [path-or-id | --all]`.
 pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "leak")?;
@@ -1437,12 +1490,12 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             "SHA-1 breach checks are disallowed in FIPS mode",
         )));
     }
-    let item_ref = args.get_one::<String>("item").map(String::as_str);
+    let secret_ref = args.get_one::<String>("secret").map(String::as_str);
     let all = args.get_flag("all");
     let hashlist = args.get_one::<PathBuf>("hashlist");
     let online = args.get_flag("online");
 
-    if item_ref.is_some() == all {
+    if secret_ref.is_some() == all {
         return Err(CliError::InvalidArgs(
             "specify either <path-or-id> or --all".to_owned(),
         ));
@@ -1466,21 +1519,7 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         )));
     }
     let vault = resolve_local_vault(root, &local).await?;
-
-    let targets: Vec<ItemSummaryDto> = if let Some(ref_str) = item_ref {
-        vec![
-            resolve_any_local_item(&local, vault.id, ref_str, None)
-                .await?
-                .item,
-        ]
-    } else {
-        local
-            .list_items(vault.id, None, false, None)
-            .await?
-            .into_iter()
-            .filter(|it| matches!(it.item_kind, VaultItemKind::Login | VaultItemKind::Secret))
-            .collect()
-    };
+    let targets = collect_leak_targets(&local, vault.id, secret_ref).await?;
 
     let http_client = if online {
         Some(
@@ -1499,7 +1538,7 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     let mut results = Vec::new();
     for summary in targets {
         let payload = local
-            .reveal_item_payload(vault.id, summary.id, None)
+            .reveal_secret_payload(vault.id, summary.id, None)
             .await?;
         let pw_opt = extract_password_for_breach(payload);
         let Some(pw) = pw_opt else {
@@ -1517,10 +1556,10 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             )
             .await?
         };
-        results.push(LeakItemOut {
-            item_id: summary.id,
+        results.push(LeakSecretOut {
+            secret_id: summary.id,
             path: summary.path,
-            kind: summary.item_kind,
+            kind: summary.secret_kind,
             compromised: res.compromised,
             count: res.count,
         });

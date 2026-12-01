@@ -13,7 +13,7 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
-use crate::types::{CertEncoding, Id, KeyUsage, KeyVisibility, VaultItemKind, validate_rp_id};
+use crate::types::{CertEncoding, Id, KeyUsage, KeyVisibility, VaultSecretKind, validate_rp_id};
 use crate::uri::VaultPath;
 
 /// Binary codec format version 1.
@@ -46,8 +46,8 @@ pub mod profile_tag {
     pub const NOTE: u8 = 0x05;
     /// `PasskeyBody` (`0x06`).
     pub const PASSKEY: u8 = 0x06;
-    /// `ItemMetadataBody` (`0x10`).
-    pub const ITEM_METADATA: u8 = 0x10;
+    /// `SecretMetadataBody` (`0x10`).
+    pub const SECRET_METADATA: u8 = 0x10;
     /// `FolderLabelBody` (`0x11`).
     pub const FOLDER_LABEL: u8 = 0x11;
     /// `WrappedDekBody` (`0x12`).
@@ -75,7 +75,7 @@ pub enum CodecError {
     UnsupportedVersionOrTag,
     /// Payload violates structural, UTF-8, uniqueness, SSH, or certificate rules.
     Refused,
-    /// Decoded `profile_tag` does not match the expected [`VaultItemKind`].
+    /// Decoded `profile_tag` does not match the expected [`VaultSecretKind`].
     KindMismatch,
 }
 
@@ -89,7 +89,7 @@ impl fmt::Display for CodecError {
                 f.write_str("unsupported codec version or profile tag")
             }
             Self::Refused => f.write_str("invalid or refused payload structure"),
-            Self::KindMismatch => f.write_str("payload profile tag does not match item kind"),
+            Self::KindMismatch => f.write_str("payload profile tag does not match secret kind"),
         }
     }
 }
@@ -406,11 +406,11 @@ impl fmt::Debug for NoteBody {
     }
 }
 
-/// Encrypted item metadata payload (`profile_tag = 0x10`), stored in `vault_item.metadata_cipher`.
-pub struct ItemMetadataBody {
-    /// Mirrors `vault_item.path`; verified on open.
+/// Encrypted secret metadata payload (`profile_tag = 0x10`), stored in `vault_secrets.metadata_cipher`.
+pub struct SecretMetadataBody {
+    /// Mirrors `vault_secrets.path`; verified on open.
     pub path: VaultPath,
-    /// Mirrors `vault_item.folder_id`; verified on open.
+    /// Mirrors `vault_secrets.folder_id`; verified on open.
     pub folder_id: Option<Id>,
     /// Encrypted title (`0..=256` UTF-8 bytes; zeroized on drop).
     pub title: SecretText,
@@ -420,9 +420,9 @@ pub struct ItemMetadataBody {
     pub summary: SecretText,
 }
 
-impl fmt::Debug for ItemMetadataBody {
+impl fmt::Debug for SecretMetadataBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ItemMetadataBody")
+        f.debug_struct("SecretMetadataBody")
             .field("path", &"[redacted]")
             .field("has_folder_id", &self.folder_id.is_some())
             .field("title", &"[redacted]")
@@ -581,7 +581,7 @@ impl fmt::Debug for AttachmentMetaBody {
 }
 
 /// Optional RFC 4226 HOTP parameters encoded inside `CODEC_VERSION = 2` [`Payload::Extended`]
-/// for [`VaultItemKind::Login`].
+/// for [`VaultSecretKind::Login`].
 pub struct HotpConfig {
     /// Hash algorithm.
     pub alg: TotpAlg,
@@ -618,8 +618,8 @@ pub enum Payload {
     Note(NoteBody),
     /// `0x06` passkey body.
     Passkey(PasskeyBody),
-    /// `0x10` item metadata body.
-    ItemMetadata(ItemMetadataBody),
+    /// `0x10` secret metadata body.
+    SecretMetadata(SecretMetadataBody),
     /// `0x11` folder label body.
     FolderLabel(FolderLabelBody),
     /// `0x12` wrapped DEK body.
@@ -653,7 +653,7 @@ impl Payload {
             Self::Key(_) => profile_tag::KEY,
             Self::Note(_) => profile_tag::NOTE,
             Self::Passkey(_) => profile_tag::PASSKEY,
-            Self::ItemMetadata(_) => profile_tag::ITEM_METADATA,
+            Self::SecretMetadata(_) => profile_tag::SECRET_METADATA,
             Self::FolderLabel(_) => profile_tag::FOLDER_LABEL,
             Self::WrappedDek(_) => profile_tag::WRAPPED_DEK,
             Self::PrincipalKeyBackup(_) => profile_tag::PRINCIPAL_KEY_BACKUP,
@@ -673,7 +673,7 @@ impl fmt::Debug for Payload {
             Self::Key(b) => f.debug_tuple("Payload::Key").field(b).finish(),
             Self::Note(b) => f.debug_tuple("Payload::Note").field(b).finish(),
             Self::Passkey(b) => f.debug_tuple("Payload::Passkey").field(b).finish(),
-            Self::ItemMetadata(b) => f.debug_tuple("Payload::ItemMetadata").field(b).finish(),
+            Self::SecretMetadata(b) => f.debug_tuple("Payload::SecretMetadata").field(b).finish(),
             Self::FolderLabel(b) => f.debug_tuple("Payload::FolderLabel").field(b).finish(),
             Self::WrappedDek(b) => f.debug_tuple("Payload::WrappedDek").field(b).finish(),
             Self::PrincipalKeyBackup(b) => f
@@ -750,9 +750,9 @@ impl PayloadCodec {
     ///
     /// # Errors
     /// Returns [`CodecError::KindMismatch`] if the decoded profile does not match `expected_kind`.
-    pub fn decode_for_item_kind(
+    pub fn decode_for_secret_kind(
         bytes: &[u8],
-        expected_kind: VaultItemKind,
+        expected_kind: VaultSecretKind,
     ) -> Result<Payload, CodecError> {
         let payload = Self::decode(bytes)?;
         if payload.profile_tag() != expected_kind.profile_tag() {
@@ -770,7 +770,7 @@ fn decode_v1_tag(tag: u8, r: &mut Reader<'_>) -> Result<Payload, CodecError> {
         profile_tag::KEY => Ok(Payload::Key(decode_key(r)?)),
         profile_tag::NOTE => Ok(Payload::Note(decode_note(r)?)),
         profile_tag::PASSKEY => Ok(Payload::Passkey(decode_passkey(r)?)),
-        profile_tag::ITEM_METADATA => Ok(Payload::ItemMetadata(decode_item_metadata(r)?)),
+        profile_tag::SECRET_METADATA => Ok(Payload::SecretMetadata(decode_secret_metadata(r)?)),
         profile_tag::FOLDER_LABEL => Ok(Payload::FolderLabel(decode_folder_label(r)?)),
         profile_tag::WRAPPED_DEK => Ok(Payload::WrappedDek(decode_wrapped_dek(r)?)),
         profile_tag::PRINCIPAL_KEY_BACKUP => {
@@ -1087,7 +1087,7 @@ fn validate_and_measure(payload: &Payload) -> Result<usize, CodecError> {
         Payload::Key(body) => measure_key(body)?,
         Payload::Note(body) => measure_note(body)?,
         Payload::Passkey(body) => measure_passkey(body)?,
-        Payload::ItemMetadata(body) => measure_item_metadata(body)?,
+        Payload::SecretMetadata(body) => measure_secret_metadata(body)?,
         Payload::FolderLabel(body) => measure_folder_label(body)?,
         Payload::WrappedDek(_) | Payload::WrappedLocalMk(_) => 32,
         Payload::PrincipalKeyBackup(_) => 64,
@@ -1319,7 +1319,7 @@ fn measure_note(body: &NoteBody) -> Result<usize, CodecError> {
         .ok_or(CodecError::TooLarge)
 }
 
-fn measure_item_metadata(body: &ItemMetadataBody) -> Result<usize, CodecError> {
+fn measure_secret_metadata(body: &SecretMetadataBody) -> Result<usize, CodecError> {
     if body.title.len() > 256 || body.tags.len() > MAX_COLLECTION_ITEMS || body.summary.len() > 1024
     {
         return Err(CodecError::Refused);
@@ -1403,7 +1403,7 @@ fn write_inner_body(payload: &Payload, buf: &mut [u8], pos: &mut usize) -> Resul
             write_custom_fields(buf, pos, &body.custom_fields)
         }
         Payload::Passkey(body) => write_passkey(body, buf, pos),
-        Payload::ItemMetadata(body) => {
+        Payload::SecretMetadata(body) => {
             write_u16_bytes(buf, pos, body.path.as_str().as_bytes())?;
             if let Some(id) = body.folder_id {
                 write_u8(buf, pos, 1)?;
@@ -1926,7 +1926,7 @@ fn decode_note(r: &mut Reader<'_>) -> Result<NoteBody, CodecError> {
     })
 }
 
-fn decode_item_metadata(r: &mut Reader<'_>) -> Result<ItemMetadataBody, CodecError> {
+fn decode_secret_metadata(r: &mut Reader<'_>) -> Result<SecretMetadataBody, CodecError> {
     let path_str = r.read_u16_str(1, 1024)?;
     let path = VaultPath::parse(&path_str).map_err(|_| CodecError::Refused)?;
     let folder_id = match r.read_u8()? {
@@ -1949,7 +1949,7 @@ fn decode_item_metadata(r: &mut Reader<'_>) -> Result<ItemMetadataBody, CodecErr
         tags.push(tag);
     }
     let summary = r.read_u16_secret_text(0, 1024)?;
-    Ok(ItemMetadataBody {
+    Ok(SecretMetadataBody {
         path,
         folder_id,
         title,
@@ -2243,7 +2243,7 @@ fn validate_extended_combination(
         }
         Payload::Note(_)
         | Payload::Passkey(_)
-        | Payload::ItemMetadata(_)
+        | Payload::SecretMetadata(_)
         | Payload::FolderLabel(_)
         | Payload::WrappedDek(_)
         | Payload::PrincipalKeyBackup(_)
@@ -2286,7 +2286,7 @@ fn decode_extended(r: &mut Reader<'_>) -> Result<Payload, CodecError> {
         profile_tag::KEY => Payload::Key(decode_key(r)?),
         profile_tag::NOTE
         | profile_tag::PASSKEY
-        | profile_tag::ITEM_METADATA
+        | profile_tag::SECRET_METADATA
         | profile_tag::FOLDER_LABEL
         | profile_tag::WRAPPED_DEK
         | profile_tag::PRINCIPAL_KEY_BACKUP

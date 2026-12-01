@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use vaelsguard_core::{
     Id, KeyBytes, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SlotLayer,
-    VaultItemKind,
+    VaultSecretKind,
 };
 use vaelsguard_seal::{
     CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor,
@@ -27,8 +27,9 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     let ver_id = Id::now_v7();
     let dek_id = Id::now_v7();
     let dek = KeyBytes::new([0x42; 32]);
-    let aad = ContextAad::item_version(tid, vid, VaultItemKind::Secret, iid, ver_id, 1, dek_id, 1)
-        .expect("aad");
+    let aad =
+        ContextAad::secret_version(tid, vid, VaultSecretKind::Secret, iid, ver_id, 1, dek_id, 1)
+            .expect("aad");
     let ext = HeaderExt {
         dek_epoch: Some(1),
         dek_id: Some(dek_id),
@@ -179,10 +180,10 @@ fn double_layer_client_e2ee_and_aad_binding() {
     )))
     .expect("encode payload");
 
-    let inner_aad = ContextAad::item_version(
+    let inner_aad = ContextAad::secret_version(
         tid,
         vid,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         iid,
         ver_id,
         1,
@@ -204,10 +205,10 @@ fn double_layer_client_e2ee_and_aad_binding() {
     )
     .expect("seal inner");
 
-    let outer_aad = ContextAad::outer_item_version(
+    let outer_aad = ContextAad::outer_secret_version(
         tid,
         vid,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         iid,
         ver_id,
         1,
@@ -251,10 +252,10 @@ fn double_layer_client_e2ee_and_aad_binding() {
     .expect("open inner");
     assert_eq!(plaintext.expose(), payload.expose());
 
-    let swapped_outer_aad = ContextAad::outer_item_version(
+    let swapped_outer_aad = ContextAad::outer_secret_version(
         tid,
         vid,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         iid,
         ver_id,
         2,
@@ -594,10 +595,10 @@ fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
 
     // seal_outer_envelope rejects non-VG01 bytes.
     let outer_key = KeyBytes::new([0x22; 32]);
-    let aad = ContextAad::item_version(
+    let aad = ContextAad::secret_version(
         Id::now_v7(),
         Id::now_v7(),
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         Id::now_v7(),
         Id::now_v7(),
         1,

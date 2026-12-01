@@ -17,10 +17,10 @@ use age::secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use vaelsguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
 use vaelsguard_core::{
-    AttachmentMetaBody, CertEncoding, FolderLabelBody, Id, ItemLinkKind, KeyBody, KeyBodyFormat,
-    KeyBytes, KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, Payload, PayloadCodec, SecretBytes,
-    SecretText, StoreError, Timestamp, VaultIcon, VaultIconKind, VaultItemKind, VaultKind,
-    VaultPath, VaultSlug, VaultStore, floor_micros, format_rfc3339_micros,
+    AttachmentMetaBody, CertEncoding, FolderLabelBody, Id, KeyBody, KeyBodyFormat, KeyBytes,
+    KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, Payload, PayloadCodec, SecretBytes,
+    SecretLinkKind, SecretText, StoreError, Timestamp, VaultIcon, VaultIconKind, VaultKind,
+    VaultPath, VaultSecretKind, VaultSlug, VaultStore, floor_micros, format_rfc3339_micros,
     timestamp_to_unix_micros, validate_and_normalize_icon, validate_icon_id, validate_tag_key,
     validate_tag_value,
 };
@@ -179,7 +179,7 @@ impl fmt::Debug for Vga1FolderRecord {
     }
 }
 
-/// Exported tag pair inside a [`Vga1ItemRecord`].
+/// Exported tag pair inside a [`Vga1SecretRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vga1Tag {
     /// Tag key (`1..=64` bytes).
@@ -188,7 +188,7 @@ pub struct Vga1Tag {
     pub tag_value: Option<String>,
 }
 
-/// Exported key metadata inside a [`Vga1ItemRecord`], preserving `revoked_at` monotonically.
+/// Exported key metadata inside a [`Vga1SecretRecord`], preserving `revoked_at` monotonically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vga1KeyMeta {
     /// Key usage classification.
@@ -207,7 +207,7 @@ pub struct Vga1KeyMeta {
     pub revoked_at: Option<Timestamp>,
 }
 
-/// Exported certificate metadata inside a [`Vga1ItemRecord`].
+/// Exported certificate metadata inside a [`Vga1SecretRecord`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vga1CertMeta {
     /// Certificate encoding.
@@ -226,15 +226,15 @@ pub struct Vga1CertMeta {
     pub not_after: Timestamp,
 }
 
-/// `0x04` item record inside a `VGA1` archive.
-pub struct Vga1ItemRecord {
-    /// Source item ID.
+/// `0x04` secret record inside a `VGA1` archive.
+pub struct Vga1SecretRecord {
+    /// Source secret ID.
     pub id: Id,
     /// Optional source folder ID.
     pub folder_id: Option<Id>,
-    /// Closed item kind.
-    pub item_kind: VaultItemKind,
-    /// Validated hierarchical item path.
+    /// Closed secret kind.
+    pub secret_kind: VaultSecretKind,
+    /// Validated hierarchical secret path.
     pub path: VaultPath,
     /// Optional icon ID.
     pub icon_id: Option<String>,
@@ -242,7 +242,7 @@ pub struct Vga1ItemRecord {
     pub title: SecretText,
     /// Decrypted summary (`""` if absent).
     pub summary: SecretText,
-    /// Item metadata tags (from `ItemMetadataBody.tags`).
+    /// Secret metadata tags (from `SecretMetadataBody.tags`).
     pub meta_tags: Vec<SecretText>,
     /// Creation timestamp.
     pub created_at: Timestamp,
@@ -254,20 +254,20 @@ pub struct Vga1ItemRecord {
     pub expires_at: Option<Timestamp>,
     /// Indexed KV/plain tags (`vault_secret_tags`).
     pub tags: Vec<Vga1Tag>,
-    /// Key metadata including monotonic `revoked_at` (when `item_kind == Key`).
+    /// Key metadata including monotonic `revoked_at` (when `secret_kind == Key`).
     pub key_meta: Option<Vga1KeyMeta>,
-    /// Certificate metadata (when `item_kind == Certificate`).
+    /// Certificate metadata (when `secret_kind == Certificate`).
     pub cert_meta: Option<Vga1CertMeta>,
     /// Canonical `PayloadCodec::encode` bytes (zeroizing).
     pub payload_bytes: SecretBytes,
 }
 
-impl fmt::Debug for Vga1ItemRecord {
+impl fmt::Debug for Vga1SecretRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Vga1ItemRecord")
+        f.debug_struct("Vga1SecretRecord")
             .field("id", &self.id)
             .field("folder_id", &self.folder_id)
-            .field("item_kind", &self.item_kind)
+            .field("secret_kind", &self.secret_kind)
             .field("path", &self.path)
             .field("title", &"[redacted]")
             .field("updated_at", &self.updated_at)
@@ -281,8 +281,8 @@ impl fmt::Debug for Vga1ItemRecord {
 pub struct Vga1AttachmentRecord {
     /// Source attachment ID.
     pub id: Id,
-    /// Owning source item ID.
-    pub item_id: Id,
+    /// Owning source secret ID.
+    pub secret_id: Id,
     /// Attachment filename (`SecretText`).
     pub filename: SecretText,
     /// MIME content type.
@@ -299,7 +299,7 @@ impl fmt::Debug for Vga1AttachmentRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Vga1AttachmentRecord")
             .field("id", &self.id)
-            .field("item_id", &self.item_id)
+            .field("secret_id", &self.secret_id)
             .field("filename", &"[redacted]")
             .field("content_type", &self.content_type)
             .field("data_len", &self.data.len())
@@ -307,19 +307,19 @@ impl fmt::Debug for Vga1AttachmentRecord {
     }
 }
 
-/// `0x06` directional item link record inside a `VGA1` archive.
+/// `0x06` directional secret link record inside a `VGA1` archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Vga1LinkRecord {
     /// Link kind.
-    pub link_kind: ItemLinkKind,
-    /// Source item ID.
+    pub link_kind: SecretLinkKind,
+    /// Source secret ID.
     pub source_id: Id,
-    /// Source item kind.
-    pub source_kind: VaultItemKind,
-    /// Target item ID.
+    /// Source secret kind.
+    pub source_kind: VaultSecretKind,
+    /// Target secret ID.
     pub target_id: Id,
-    /// Target item kind.
-    pub target_kind: VaultItemKind,
+    /// Target secret kind.
+    pub target_kind: VaultSecretKind,
 }
 
 /// Decoded `VGA1` vault archive (redacted `Debug`).
@@ -328,15 +328,15 @@ pub struct Vga1Archive {
     pub exported_at: Timestamp,
     /// Vault metadata header.
     pub vault: Vga1VaultHeader,
-    /// Icons referenced by folders/items.
+    /// Icons referenced by folders/secrets.
     pub icons: Vec<Vga1IconRecord>,
     /// Folders in the exported vault.
     pub folders: Vec<Vga1FolderRecord>,
-    /// Items in the exported vault.
-    pub items: Vec<Vga1ItemRecord>,
+    /// Secret entries in the exported vault.
+    pub items: Vec<Vga1SecretRecord>,
     /// Encrypted-at-rest attachment plaintexts (re-sealed on import).
     pub attachments: Vec<Vga1AttachmentRecord>,
-    /// Directional item links.
+    /// Directional secret links.
     pub links: Vec<Vga1LinkRecord>,
 }
 
@@ -354,7 +354,7 @@ impl fmt::Debug for Vga1Archive {
     }
 }
 
-impl Vga1ItemRecord {
+impl Vga1SecretRecord {
     /// Convert key metadata into [`KeyMetaInputDto`] for re-creation.
     #[must_use]
     pub fn key_meta_input(&self) -> Option<KeyMetaInputDto> {
@@ -460,7 +460,7 @@ pub async fn build_vga1_archive_from_vault(
 
     let items_raw = client
         .store()
-        .list_items(tenant_id, vault_id, false)
+        .list_secrets(tenant_id, vault_id, false)
         .await?;
     if items_raw.len() > MAX_ARCHIVE_ITEMS {
         return Err(ClientError::InvalidInput("vault exceeds max archive items"));
@@ -470,11 +470,11 @@ pub async fn build_vga1_archive_from_vault(
     let mut attachments = Vec::new();
     for item in items_raw {
         let dek = client.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, item.dek_epoch)?;
-        let meta_aad = ContextAad::item_metadata(
+        let meta_aad = ContextAad::secret_metadata(
             item.tenant_id,
             item.vault_id,
             item.folder_id,
-            item.item_kind,
+            item.secret_kind,
             item.id,
             item.dek_epoch,
             item.row_version,
@@ -486,11 +486,11 @@ pub async fn build_vga1_archive_from_vault(
             &meta_aad,
             &item.metadata_cipher,
         )?;
-        let Payload::ItemMetadata(meta_body) = PayloadCodec::decode(meta_pt.expose())? else {
+        let Payload::SecretMetadata(meta_body) = PayloadCodec::decode(meta_pt.expose())? else {
             return Err(ClientError::Store(StoreError::Corrupt));
         };
 
-        let key_meta = if item.item_kind == VaultItemKind::Key {
+        let key_meta = if item.secret_kind == VaultSecretKind::Key {
             match client
                 .store()
                 .read_key_meta(tenant_id, vault_id, item.id)
@@ -512,7 +512,7 @@ pub async fn build_vga1_archive_from_vault(
             None
         };
 
-        let cert_meta = if item.item_kind == VaultItemKind::Certificate {
+        let cert_meta = if item.secret_kind == VaultSecretKind::Certificate {
             match client
                 .store()
                 .read_cert_meta(tenant_id, vault_id, item.id)
@@ -535,7 +535,7 @@ pub async fn build_vga1_archive_from_vault(
         };
 
         let payload_bytes = match client
-            .reveal_item_payload_raw(vault_id, item.id, None, false)
+            .reveal_secret_payload_raw(vault_id, item.id, None, false)
             .await
         {
             Ok(payload) => SecretBytes::from_slice(PayloadCodec::encode(&payload)?.expose()),
@@ -593,7 +593,7 @@ pub async fn build_vga1_archive_from_vault(
 
         let tags_raw = client
             .store()
-            .list_item_tags(tenant_id, vault_id, item.id)
+            .list_secret_tags(tenant_id, vault_id, item.id)
             .await?;
         let tags = tags_raw
             .into_iter()
@@ -603,16 +603,16 @@ pub async fn build_vga1_archive_from_vault(
             })
             .collect();
 
-        let att_metas = client.list_attachment_meta(vault_id, item.id).await?;
+        let att_metas = client.list_secret_attachments(vault_id, item.id).await?;
         for am in att_metas {
             running_bytes = running_bytes
                 .checked_add(128 + usize::try_from(am.byte_len).unwrap_or(usize::MAX))
                 .filter(|&b| b <= MAX_ARCHIVE_BYTES)
                 .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
-            let (summary, data) = client.get_attachment(vault_id, am.id).await?;
+            let (summary, data) = client.get_secret_attachment(vault_id, am.id).await?;
             attachments.push(Vga1AttachmentRecord {
                 id: summary.id,
-                item_id: summary.item_id,
+                secret_id: summary.secret_id,
                 filename: summary.filename,
                 content_type: summary.content_type,
                 sha256: summary.sha256,
@@ -631,10 +631,10 @@ pub async fn build_vga1_archive_from_vault(
             .filter(|&b| b <= MAX_ARCHIVE_BYTES)
             .ok_or(ClientError::InvalidInput("archive exceeds 64 MiB limit"))?;
 
-        items.push(Vga1ItemRecord {
+        items.push(Vga1SecretRecord {
             id: item.id,
             folder_id: item.folder_id,
-            item_kind: item.item_kind,
+            secret_kind: item.secret_kind,
             path: item.path,
             icon_id: item.icon_id,
             title: meta_body.title,
@@ -936,12 +936,12 @@ pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<Zeroizing<Vec<u8>>, 
         push_u32_bytes(&mut out, label_bytes.expose())?;
     }
 
-    // 0x04 ItemRecord
+    // 0x04 SecretRecord
     for (it, rec_len) in archive.items.iter().zip(item_rec_lens) {
         push_record_header(&mut out, REC_ITEM, rec_len)?;
         out.extend_from_slice(it.id.as_bytes());
         push_opt_id(&mut out, it.folder_id);
-        out.push(it.item_kind.profile_tag());
+        out.push(it.secret_kind.profile_tag());
         push_u16_str(&mut out, it.path.as_str())?;
         push_opt_u16_str(&mut out, it.icon_id.as_deref())?;
         push_u16_bytes(&mut out, it.title.as_bytes())?;
@@ -1017,7 +1017,7 @@ pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<Zeroizing<Vec<u8>>, 
     for (att, rec_len) in archive.attachments.iter().zip(att_rec_lens) {
         push_record_header(&mut out, REC_ATTACHMENT, rec_len)?;
         out.extend_from_slice(att.id.as_bytes());
-        out.extend_from_slice(att.item_id.as_bytes());
+        out.extend_from_slice(att.secret_id.as_bytes());
         push_u16_bytes(&mut out, att.filename.as_bytes())?;
         let ct_len = u8::try_from(att.content_type.len())
             .map_err(|_| ClientError::InvalidInput("content_type too long"))?;
@@ -1032,9 +1032,9 @@ pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<Zeroizing<Vec<u8>>, 
     for l in &archive.links {
         push_record_header(&mut out, REC_LINK, 35)?;
         out.push(match l.link_kind {
-            ItemLinkKind::CertKey => 1,
-            ItemLinkKind::LoginSshKey => 2,
-            ItemLinkKind::RotatesWith => 3,
+            SecretLinkKind::CertKey => 1,
+            SecretLinkKind::LoginSshKey => 2,
+            SecretLinkKind::RotatesWith => 3,
         });
         out.extend_from_slice(l.source_id.as_bytes());
         out.push(l.source_kind.profile_tag());
@@ -1216,7 +1216,7 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 let mut r = SliceReader::new(rec);
                 let id = r.read_id()?;
                 let folder_id = r.read_opt_id()?;
-                let item_kind = u8_to_item_kind(r.read_u8()?)?;
+                let secret_kind = u8_to_secret_kind(r.read_u8()?)?;
                 let path = VaultPath::parse(&r.read_u16_str(1, 1024)?)?;
                 let icon_id = r.read_opt_u16_str(1, 64)?;
                 if let Some(ref ic) = icon_id {
@@ -1323,21 +1323,21 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 };
                 let raw_payload = r.read_u32_secret_bytes(65_536)?;
                 r.finish()?;
-                if key_meta.is_some() && item_kind != VaultItemKind::Key {
+                if key_meta.is_some() && secret_kind != VaultSecretKind::Key {
                     return Err(ClientError::Decode);
                 }
-                if cert_meta.is_some() && item_kind != VaultItemKind::Certificate {
+                if cert_meta.is_some() && secret_kind != VaultSecretKind::Certificate {
                     return Err(ClientError::Decode);
                 }
-                // Validate payload matches item_kind and canonical binary codec rules.
+                // Validate payload matches secret_kind and canonical binary codec rules.
                 let decoded_payload =
-                    PayloadCodec::decode_for_item_kind(raw_payload.expose(), item_kind)?;
+                    PayloadCodec::decode_for_secret_kind(raw_payload.expose(), secret_kind)?;
                 let canonical_payload = PayloadCodec::encode(&decoded_payload)?;
 
-                items.push(Vga1ItemRecord {
+                items.push(Vga1SecretRecord {
                     id,
                     folder_id,
-                    item_kind,
+                    secret_kind,
                     path,
                     icon_id,
                     title,
@@ -1359,7 +1359,7 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 }
                 let mut r = SliceReader::new(rec);
                 let id = r.read_id()?;
-                let item_id = r.read_id()?;
+                let secret_id = r.read_id()?;
                 let filename = r.read_u16_secret_text(1, 256)?;
                 let ct_len = usize::from(r.read_u8()?);
                 let content_type = r.read_str_len(ct_len, 1, 128)?;
@@ -1385,7 +1385,7 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
 
                 attachments.push(Vga1AttachmentRecord {
                     id,
-                    item_id,
+                    secret_id,
                     filename,
                     content_type,
                     sha256,
@@ -1399,15 +1399,15 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                 }
                 let mut r = SliceReader::new(rec);
                 let link_kind = match r.read_u8()? {
-                    1 => ItemLinkKind::CertKey,
-                    2 => ItemLinkKind::LoginSshKey,
-                    3 => ItemLinkKind::RotatesWith,
+                    1 => SecretLinkKind::CertKey,
+                    2 => SecretLinkKind::LoginSshKey,
+                    3 => SecretLinkKind::RotatesWith,
                     _ => return Err(ClientError::Decode),
                 };
                 let source_id = r.read_id()?;
-                let source_kind = u8_to_item_kind(r.read_u8()?)?;
+                let source_kind = u8_to_secret_kind(r.read_u8()?)?;
                 let target_id = r.read_id()?;
-                let target_kind = u8_to_item_kind(r.read_u8()?)?;
+                let target_kind = u8_to_secret_kind(r.read_u8()?)?;
                 r.finish()?;
                 links.push(Vga1LinkRecord {
                     link_kind,
@@ -2013,14 +2013,14 @@ fn u8_to_vault_kind(b: u8) -> Result<VaultKind, ClientError> {
     }
 }
 
-fn u8_to_item_kind(b: u8) -> Result<VaultItemKind, ClientError> {
+fn u8_to_secret_kind(b: u8) -> Result<VaultSecretKind, ClientError> {
     match b {
-        0x01 => Ok(VaultItemKind::Secret),
-        0x02 => Ok(VaultItemKind::Login),
-        0x03 => Ok(VaultItemKind::Certificate),
-        0x04 => Ok(VaultItemKind::Key),
-        0x05 => Ok(VaultItemKind::Note),
-        0x06 => Ok(VaultItemKind::Passkey),
+        0x01 => Ok(VaultSecretKind::Secret),
+        0x02 => Ok(VaultSecretKind::Login),
+        0x03 => Ok(VaultSecretKind::Certificate),
+        0x04 => Ok(VaultSecretKind::Key),
+        0x05 => Ok(VaultSecretKind::Note),
+        0x06 => Ok(VaultSecretKind::Passkey),
         _ => Err(ClientError::Decode),
     }
 }

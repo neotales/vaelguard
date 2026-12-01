@@ -1,7 +1,7 @@
 <script lang="ts">
 	/**
-	 * Item Detail Panel: metadata, cert expiry / key revocation badges,
-	 * item links (`cert_key`, etc.), masked Reveal backed by `SecretBuffer` with
+	 * Secret Detail Panel: metadata, cert expiry / key revocation badges,
+	 * secret links (`cert_key`, etc.), masked Reveal backed by `SecretBuffer` with
 	 * 30s auto-wipe, Copy, Hide & Wipe, Version History with per-version reveal,
 	 * and trash / restore / purge controls.
 	 */
@@ -19,31 +19,31 @@
 	import {
 		createLink,
 		deleteLink,
-		deleteTypedItem,
+		deleteTypedSecret,
 		describeVaultError,
-		getTypedItem,
+		getTypedSecret,
 		isLockedError,
 		isUnauthorizedError,
-		listTypedItemVersions,
-		restoreTypedItem,
-		revealTypedItem,
-		revealTypedItemVersion,
+		listTypedSecretVersions,
+		restoreTypedSecret,
+		revealTypedSecret,
+		revealTypedSecretVersion,
 		revokeKey,
-		type ItemDetailDto,
-		type ItemLinkDto,
-		type ItemLinkKind,
-		type ItemPayloadDto,
-		type ItemSummaryDto,
-		type ItemVersionMetaDto,
 		type KeyMetaDto,
-		type RevealItemResponseDto
+		type RevealSecretResponseDto,
+		type SecretDetailDto,
+		type SecretLinkDto,
+		type SecretLinkKind,
+		type SecretSummaryDto,
+		type SecretVersionMetaDto,
+		type VaultPayloadDto
 	} from '$lib/vault-api';
 
 	type Props = {
 		vaultId: string;
-		itemSummary: ItemSummaryDto;
-		vaultItems: ItemSummaryDto[];
-		onedit: (detail: ItemDetailDto) => void;
+		secretSummary: SecretSummaryDto;
+		vaultSecrets: SecretSummaryDto[];
+		onedit: (detail: SecretDetailDto) => void;
 		onannounce: (message: string) => void;
 		onmutated: (message: string) => void;
 		ondeleted: (message: string) => void;
@@ -84,8 +84,8 @@
 
 	let {
 		vaultId,
-		itemSummary,
-		vaultItems,
+		secretSummary,
+		vaultSecrets,
 		onedit,
 		onannounce,
 		onmutated,
@@ -94,8 +94,8 @@
 		onunauthorized
 	}: Props = $props();
 
-	let detail = $state<ItemDetailDto | null>(null);
-	let versions = $state<ItemVersionMetaDto[]>([]);
+	let detail = $state<SecretDetailDto | null>(null);
+	let versions = $state<SecretVersionMetaDto[]>([]);
 	let keyMetaById = $state<Record<string, KeyMetaDto>>({});
 	let loadingDetail = $state(true);
 	let detailRequestSeq = 0;
@@ -107,7 +107,7 @@
 
 	// Link creation state
 	let linkTargetId = $state('');
-	let linkKind = $state<ItemLinkKind>('cert_key');
+	let linkKind = $state<SecretLinkKind>('cert_key');
 
 	// Revealed payload state (held strictly in SecretBuffer instances, never persisted)
 	let revealedVersion = $state<number | null>(null);
@@ -142,7 +142,7 @@
 		return buf;
 	}
 
-	function buildRevealedView(res: RevealItemResponseDto): RevealedView {
+	function buildRevealedView(res: RevealSecretResponseDto): RevealedView {
 		if (res.encryption_mode === 'client_e2ee_double') {
 			return {
 				kind: 'e2ee_ciphertext',
@@ -152,7 +152,7 @@
 			};
 		}
 
-		const p: ItemPayloadDto = res.payload;
+		const p: VaultPayloadDto = res.payload;
 		switch (p.kind) {
 			case 'secret':
 				if (p.mode === 'opaque') {
@@ -243,39 +243,39 @@
 	async function loadDetailAndVersions() {
 		const seq = ++detailRequestSeq;
 		const targetVaultId = vaultId;
-		const targetKind = itemSummary.item_kind;
-		const targetId = itemSummary.id;
+		const targetKind = secretSummary.secret_kind;
+		const targetId = secretSummary.id;
 
 		loadingDetail = true;
 		errorMsg = null;
 		try {
 			const [d, v] = await Promise.all([
-				getTypedItem(targetVaultId, targetKind, targetId),
-				listTypedItemVersions(targetVaultId, targetKind, targetId)
+				getTypedSecret(targetVaultId, targetKind, targetId),
+				listTypedSecretVersions(targetVaultId, targetKind, targetId)
 			]);
 			if (seq !== detailRequestSeq) return;
 			detail = d;
 			versions = v;
 			linkKind =
-				d.item.item_kind === 'certificate'
+				d.secret.secret_kind === 'certificate'
 					? 'cert_key'
-					: d.item.item_kind === 'login'
+					: d.secret.secret_kind === 'login'
 						? 'login_ssh_key'
 						: 'rotates_with';
 			linkTargetId = '';
 
-			const activeKeys = vaultItems
-				.filter((i) => i.item_kind === 'key' && i.deleted_at === null && !i.disabled)
+			const activeKeys = vaultSecrets
+				.filter((i) => i.secret_kind === 'key' && i.deleted_at === null && !i.disabled)
 				.slice(0, 50);
 			if (activeKeys.length > 0) {
 				const keyDetails = await Promise.all(
-					activeKeys.map((k) => getTypedItem(targetVaultId, 'key', k.id).catch(() => null))
+					activeKeys.map((k) => getTypedSecret(targetVaultId, 'key', k.id).catch(() => null))
 				);
 				if (seq !== detailRequestSeq) return;
 				const nextMeta: Record<string, KeyMetaDto> = {};
 				for (const kd of keyDetails) {
 					if (kd?.key_meta) {
-						nextMeta[kd.item.id] = kd.key_meta;
+						nextMeta[kd.secret.id] = kd.key_meta;
 					}
 				}
 				keyMetaById = nextMeta;
@@ -301,8 +301,8 @@
 	}
 
 	$effect(() => {
-		const _currentId = itemSummary.id;
-		const _currentRowVer = itemSummary.row_version;
+		const _currentId = secretSummary.id;
+		const _currentRowVer = secretSummary.row_version;
 		void _currentId;
 		void _currentRowVer;
 		hideAndWipe();
@@ -324,8 +324,13 @@
 		try {
 			const res =
 				versionNum !== undefined
-					? await revealTypedItemVersion(vaultId, itemSummary.item_kind, itemSummary.id, versionNum)
-					: await revealTypedItem(vaultId, itemSummary.item_kind, itemSummary.id);
+					? await revealTypedSecretVersion(
+							vaultId,
+							secretSummary.secret_kind,
+							secretSummary.id,
+							versionNum
+						)
+					: await revealTypedSecret(vaultId, secretSummary.secret_kind, secretSummary.id);
 			revealedVersion = res.version_num;
 			revealedView = buildRevealedView(res);
 			wipeTimer.start();
@@ -357,15 +362,17 @@
 		busy = true;
 		errorMsg = null;
 		try {
-			await deleteTypedItem(
+			await deleteTypedSecret(
 				vaultId,
-				detail.item.item_kind,
-				detail.item.id,
-				detail.item.row_version,
+				detail.secret.secret_kind,
+				detail.secret.id,
+				detail.secret.row_version,
 				purge
 			);
 			hideAndWipe();
-			ondeleted(purge ? `Purged ${detail.item.path}.` : `Moved ${detail.item.path} to trash.`);
+			ondeleted(
+				purge ? `Purged ${detail.secret.path}.` : `Moved ${detail.secret.path} to trash.`
+			);
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
 				onunauthorized();
@@ -387,13 +394,13 @@
 		busy = true;
 		errorMsg = null;
 		try {
-			await restoreTypedItem(
+			await restoreTypedSecret(
 				vaultId,
-				detail.item.item_kind,
-				detail.item.id,
-				detail.item.row_version
+				detail.secret.secret_kind,
+				detail.secret.id,
+				detail.secret.row_version
 			);
-			onmutated(`Restored ${detail.item.path}.`);
+			onmutated(`Restored ${detail.secret.path}.`);
 			await loadDetailAndVersions();
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -415,10 +422,10 @@
 		busy = true;
 		errorMsg = null;
 		try {
-			await revokeKey(vaultId, detail.item.id, detail.key_meta.row_version);
+			await revokeKey(vaultId, detail.secret.id, detail.key_meta.row_version);
 			hideAndWipe();
 			confirmRevoke = false;
-			onmutated(`Revoked key ${detail.item.path}.`);
+			onmutated(`Revoked key ${detail.secret.path}.`);
 			await loadDetailAndVersions();
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -438,7 +445,7 @@
 	async function handleAddLink(event: SubmitEvent) {
 		event.preventDefault();
 		if (busy || !detail || linkTargetId === '') return;
-		const target = vaultItems.find((i) => i.id === linkTargetId);
+		const target = vaultSecrets.find((i) => i.id === linkTargetId);
 		if (!target) return;
 
 		busy = true;
@@ -446,10 +453,10 @@
 		try {
 			await createLink(vaultId, {
 				link_kind: linkKind,
-				source_id: detail.item.id,
-				source_kind: detail.item.item_kind,
+				source_id: detail.secret.id,
+				source_kind: detail.secret.secret_kind,
 				target_id: target.id,
-				target_kind: target.item_kind
+				target_kind: target.secret_kind
 			});
 			linkTargetId = '';
 			noticeMsg = `Linked to ${target.path}.`;
@@ -469,13 +476,13 @@
 		}
 	}
 
-	async function handleDeleteLink(link: ItemLinkDto) {
+	async function handleDeleteLink(link: SecretLinkDto) {
 		if (busy) return;
 		busy = true;
 		errorMsg = null;
 		try {
 			await deleteLink(vaultId, link);
-			noticeMsg = 'Removed item link.';
+			noticeMsg = 'Removed secret link.';
 			await loadDetailAndVersions();
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -505,20 +512,20 @@
 		return { label: 'Valid', variant: 'default' };
 	}
 
-	const linkableItems = $derived(
-		vaultItems.filter((i) => {
-			if (i.id === itemSummary.id || i.deleted_at !== null || i.disabled) return false;
+	const linkableSecrets = $derived(
+		vaultSecrets.filter((i) => {
+			if (i.id === secretSummary.id || i.deleted_at !== null || i.disabled) return false;
 			if (linkKind === 'cert_key') {
-				if (i.item_kind !== 'key') return false;
+				if (i.secret_kind !== 'key') return false;
 				const km = keyMetaById[i.id];
 				return km ? km.visibility === 'private' && !km.revoked_at : true;
 			}
 			if (linkKind === 'login_ssh_key') {
-				if (i.item_kind !== 'key') return false;
+				if (i.secret_kind !== 'key') return false;
 				const km = keyMetaById[i.id];
 				return km ? km.key_usage === 'ssh' && km.visibility === 'private' && !km.revoked_at : true;
 			}
-			if (i.item_kind === 'key') {
+			if (i.secret_kind === 'key') {
 				const km = keyMetaById[i.id];
 				if (km?.revoked_at) return false;
 			}
@@ -532,11 +539,11 @@
 		<div class="flex flex-wrap items-start justify-between gap-2">
 			<div class="flex min-w-0 flex-col gap-1">
 				<div class="flex flex-wrap items-center gap-2">
-					<Badge variant="outline">{itemSummary.item_kind}</Badge>
+					<Badge variant="outline">{secretSummary.secret_kind}</Badge>
 					<Card.Title class="min-w-0 text-base break-words">
-						{itemSummary.title ?? itemSummary.path}
+						{secretSummary.title ?? secretSummary.path}
 					</Card.Title>
-					{#if itemSummary.deleted_at}
+					{#if secretSummary.deleted_at}
 						<Badge variant="destructive">Trashed</Badge>
 					{/if}
 					{#if detail?.key_meta?.revoked_at}
@@ -547,11 +554,11 @@
 						<Badge variant={exp.variant}>{exp.label}</Badge>
 					{/if}
 				</div>
-				<code class="text-xs break-all text-muted-foreground">{itemSummary.path}</code>
+				<code class="text-xs break-all text-muted-foreground">{secretSummary.path}</code>
 			</div>
 
 			<div class="flex flex-wrap items-center gap-1.5">
-				{#if detail && !detail.item.deleted_at}
+				{#if detail && !detail.secret.deleted_at}
 					<Button
 						size="sm"
 						variant="outline"
@@ -561,7 +568,7 @@
 						New Version
 					</Button>
 				{/if}
-				{#if detail?.item.deleted_at}
+				{#if detail?.secret.deleted_at}
 					<Button size="sm" variant="outline" disabled={busy} onclick={() => void handleRestore()}>
 						Restore
 					</Button>
@@ -620,7 +627,7 @@
 		{/if}
 
 		{#if loadingDetail}
-			<p class="text-sm text-muted-foreground">Loading item metadata…</p>
+			<p class="text-sm text-muted-foreground">Loading secret metadata…</p>
 		{:else if detail}
 			<dl
 				class="grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs sm:grid-cols-2"
@@ -628,19 +635,19 @@
 				<div>
 					<dt class="text-muted-foreground">Version / Row</dt>
 					<dd class="font-mono">
-						v{detail.item.current_version_num} (row v{detail.item.row_version}, DEK epoch {detail
-							.item.dek_epoch})
+						v{detail.secret.current_version_num} (row v{detail.secret.row_version}, DEK epoch {detail
+							.secret.dek_epoch})
 					</dd>
 				</div>
 				<div>
 					<dt class="text-muted-foreground">Updated</dt>
-					<dd class="font-mono">{detail.item.updated_at}</dd>
+					<dd class="font-mono">{detail.secret.updated_at}</dd>
 				</div>
-				{#if detail.item.tags.length > 0}
+				{#if detail.secret.tags.length > 0}
 					<div class="sm:col-span-2">
 						<dt class="text-muted-foreground">Tags</dt>
 						<dd class="mt-1 flex flex-wrap gap-1">
-							{#each detail.item.tags as tag (tag)}
+							{#each detail.secret.tags as tag (tag)}
 								<Badge variant="secondary">{tag}</Badge>
 							{/each}
 						</dd>
@@ -789,7 +796,7 @@
 							<Button
 								size="sm"
 								disabled={busy ||
-									detail.item.deleted_at !== null ||
+									detail.secret.deleted_at !== null ||
 									Boolean(detail.key_meta?.revoked_at)}
 								onclick={() => void handleReveal()}
 							>
@@ -990,7 +997,7 @@
 						{:else}
 							<div class="flex flex-col gap-1.5">
 								<p class="text-muted-foreground">
-									Client E2EE vault item (inner DEK {revealedView.dekId}, epoch {revealedView.dekEpoch}).
+									Client E2EE vault secret (inner DEK {revealedView.dekId}, epoch {revealedView.dekEpoch}).
 									Unwrap inner VG01 ciphertext using CLI or desktop client.
 								</p>
 								<pre
@@ -1003,22 +1010,22 @@
 
 			<Separator />
 
-			<!-- Item Links -->
+			<!-- Secret Links -->
 			<div class="flex flex-col gap-2">
-				<span class="text-xs font-semibold">Item Links</span>
+				<span class="text-xs font-semibold">Secret Links</span>
 				{#if detail.links.length === 0}
-					<p class="text-xs text-muted-foreground">No linked items.</p>
+					<p class="text-xs text-muted-foreground">No linked secrets.</p>
 				{:else}
 					<ul class="flex flex-col gap-1.5">
 						{#each detail.links as link (`${link.link_kind}:${link.source_id}:${link.target_id}`)}
-							{@const otherId = link.source_id === detail.item.id ? link.target_id : link.source_id}
-							{@const otherItem = vaultItems.find((i) => i.id === otherId)}
+							{@const otherId = link.source_id === detail.secret.id ? link.target_id : link.source_id}
+							{@const otherSecret = vaultSecrets.find((i) => i.id === otherId)}
 							<li
 								class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-xs"
 							>
 								<div class="flex flex-wrap items-center gap-2">
 									<Badge variant="outline">{link.link_kind}</Badge>
-									<span class="font-mono">{otherItem?.path ?? otherId}</span>
+									<span class="font-mono">{otherSecret?.path ?? otherId}</span>
 								</div>
 								<Button
 									size="xs"
@@ -1034,7 +1041,7 @@
 					</ul>
 				{/if}
 
-				{#if !detail.item.deleted_at && !detail.item.disabled && !detail.key_meta?.revoked_at && linkableItems.length > 0}
+				{#if !detail.secret.deleted_at && !detail.secret.disabled && !detail.key_meta?.revoked_at && linkableSecrets.length > 0}
 					<form class="flex flex-wrap items-end gap-2 pt-1" onsubmit={handleAddLink}>
 						<div class="flex min-w-0 flex-col gap-1">
 							<label for="link-kind" class="text-[11px] text-muted-foreground">Link Type</label>
@@ -1053,17 +1060,19 @@
 							</select>
 						</div>
 						<div class="flex min-w-0 flex-1 flex-col gap-1">
-							<label for="link-target" class="text-[11px] text-muted-foreground">Target Item</label>
+							<label for="link-target" class="text-[11px] text-muted-foreground"
+								>Target Secret</label
+							>
 							<select
 								id="link-target"
 								bind:value={linkTargetId}
 								disabled={busy}
 								class="h-7 w-full max-w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
 							>
-								<option value="">Select item…</option>
-								{#each linkableItems as candidate (candidate.id)}
+								<option value="">Select secret…</option>
+								{#each linkableSecrets as candidate (candidate.id)}
 									<option value={candidate.id}>
-										[{candidate.item_kind}] {candidate.path}
+										[{candidate.secret_kind}] {candidate.path}
 									</option>
 								{/each}
 							</select>
@@ -1093,7 +1102,7 @@
 							<li class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
 								<div class="flex flex-wrap items-center gap-2">
 									<Badge
-										variant={ver.version_num === detail.item.current_version_num
+										variant={ver.version_num === detail.secret.current_version_num
 											? 'default'
 											: 'outline'}
 									>
@@ -1108,7 +1117,7 @@
 									size="xs"
 									variant="outline"
 									disabled={busy ||
-										detail.item.deleted_at !== null ||
+										detail.secret.deleted_at !== null ||
 										Boolean(detail.key_meta?.revoked_at)}
 									onclick={() => void handleReveal(ver.version_num)}
 								>

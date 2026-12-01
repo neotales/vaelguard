@@ -4,7 +4,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use vaelsguard_core::{
-    MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, VaultItemKind, VaultPath, VaultSlug, VgUri,
+    MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, VaultPath, VaultSecretKind, VaultSlug, VgUri,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -37,8 +37,10 @@ fuzz_target!(|data: &[u8]| {
 
     if let Ok(uri) = VgUri::parse(raw) {
         assert!(
-            !matches!(uri.kind, VaultItemKind::Key | VaultItemKind::Certificate)
-                || uri.field.is_none(),
+            !matches!(
+                uri.kind,
+                VaultSecretKind::Key | VaultSecretKind::Certificate
+            ) || uri.field.is_none(),
             "fragments on keys and certificates must always be rejected"
         );
         let formatted = uri.to_string();

@@ -16,9 +16,9 @@ use vaelsguard_client::{
     parse_exported_env_names, parse_shell_config_toml, read_bounded_shell_config_bytes,
     save_shell_trust_store, validate_shell_env_var,
 };
-use vaelsguard_core::api::ItemSummaryDto;
+use vaelsguard_core::api::SecretSummaryDto;
 use vaelsguard_core::{
-    PayloadCodec, SecretBytes, Timestamp, VaultItemKind, VaultPath, VgUri, floor_micros,
+    PayloadCodec, SecretBytes, Timestamp, VaultPath, VaultSecretKind, VgUri, floor_micros,
     parse_rfc3339_micros,
 };
 use vaelsguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse};
@@ -477,7 +477,8 @@ async fn resolve_shell_vg_via_daemon(
     let vault_slugs: HashSet<String> = vaults.into_iter().map(|v| v.slug).collect();
 
     let now = floor_micros(Timestamp::now_utc()).map_err(|_| "clock error")?;
-    let mut items_cache: HashMap<(String, VaultItemKind), Vec<ItemSummaryDto>> = HashMap::new();
+    let mut secrets_cache: HashMap<(String, VaultSecretKind), Vec<SecretSummaryDto>> =
+        HashMap::new();
     let mut out = Vec::with_capacity(vg_bindings.len());
 
     for (env_key, uri) in vg_bindings {
@@ -488,10 +489,10 @@ async fn resolve_shell_vg_via_daemon(
         }
 
         let cache_key = (vault_slug.clone(), uri.kind);
-        if !items_cache.contains_key(&cache_key) {
-            let DaemonResponse::Items(items) = client
+        if !secrets_cache.contains_key(&cache_key) {
+            let DaemonResponse::SecretsList(secrets) = client
                 .request_with_timeout(
-                    &DaemonRequest::ListItems {
+                    &DaemonRequest::ListSecrets {
                         db_path: canon_db.to_path_buf(),
                         vault_slug: vault_slug.clone(),
                         kind: Some(uri.kind),
@@ -501,49 +502,49 @@ async fn resolve_shell_vg_via_daemon(
                     SHELL_EXPORT_TIMEOUT,
                 )
                 .await
-                .map_err(|_| "daemon ListItems failed")?
+                .map_err(|_| "daemon ListSecrets failed")?
             else {
-                return Err("unexpected daemon ListItems response");
+                return Err("unexpected daemon ListSecrets response");
             };
-            items_cache.insert(cache_key.clone(), items);
+            secrets_cache.insert(cache_key.clone(), secrets);
         }
 
         let parsed_path = VaultPath::parse(uri.path.as_str()).map_err(|_| "invalid vault path")?;
-        let items = items_cache
+        let secrets = secrets_cache
             .get(&cache_key)
-            .ok_or("missing items cache entry")?;
-        let summary = items
+            .ok_or("missing secrets cache entry")?;
+        let summary = secrets
             .iter()
             .find(|it| it.path == parsed_path.as_str())
-            .ok_or("secret item not found")?;
+            .ok_or("secret not found")?;
         if summary.disabled {
-            return Err("referenced item is disabled");
+            return Err("referenced secret is disabled");
         }
         if let Some(ref exp_str) = summary.expires_at {
             let exp = parse_rfc3339_micros(exp_str).map_err(|_| "invalid expiry timestamp")?;
             if exp <= now {
-                return Err("referenced item is expired");
+                return Err("referenced secret is expired");
             }
         }
 
         let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
             .request_with_timeout(
-                &DaemonRequest::RevealItem {
+                &DaemonRequest::RevealSecret {
                     db_path: canon_db.to_path_buf(),
                     vault_slug,
-                    item_id: summary.id,
+                    secret_id: summary.id,
                     version_num: None,
                 },
                 SHELL_EXPORT_TIMEOUT,
             )
             .await
-            .map_err(|_| "daemon RevealItem failed")?
+            .map_err(|_| "daemon RevealSecret failed")?
         else {
-            return Err("unexpected daemon RevealItem response");
+            return Err("unexpected daemon RevealSecret response");
         };
 
         let payload = PayloadCodec::decode(payload_bytes.expose())
-            .map_err(|_| "failed decoding item payload")?;
+            .map_err(|_| "failed decoding secret payload")?;
         let secret = extract_vg_field_from_payload(payload, uri.field.as_deref())
             .map_err(|_| "secret field extraction failed")?;
         if secret.expose().contains(&0) || std::str::from_utf8(secret.expose()).is_err() {

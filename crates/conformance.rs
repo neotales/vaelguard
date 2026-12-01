@@ -9,16 +9,16 @@
 use time::Duration;
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CaLevel, CertEncoding, CertificateBody, ChangeEntityKind, ChangeOp,
-    CreateItemRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat,
-    KeyBytes, KeyStatus, KeyUsage, KeyVisibility, LoginBody, LoginMatchKind, ModePolicy, NoteBody,
-    Payload, PayloadCodec, PolicyScopeKind, PrincipalKind, PutItemVersionRequest,
-    RotateVaultDekRequest, SecretBody, SecretBytes, SecretField, SecretText, SlotLayer, SshKeyAlg,
+    CreateSecretRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody, GrantEffect,
+    GrantPrincipalKind, GrantScopeKind, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage,
+    KeyVisibility, LoginBody, LoginMatchKind, ModePolicy, NoteBody, Payload, PayloadCodec,
+    PolicyScopeKind, PrincipalKind, PutSecretVersionRequest, RotateVaultDekRequest, SecretBody,
+    SecretBytes, SecretField, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, SshKeyAlg,
     SshPrivateKey, StoreError, StoreKind, Timestamp, Vault, VaultAuditInput, VaultCapability,
-    VaultCertMeta, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultItem, VaultItemKind,
-    VaultItemLink, VaultItemVersion, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex,
-    VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPath, VaultPrincipalKey, VaultSlug, VaultStore,
-    WrappedDekBody, floor_micros,
+    VaultCertMeta, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot,
+    VaultKind, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPath,
+    VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretVersion,
+    VaultSlug, VaultStore, WrappedDekBody, floor_micros,
 };
 use vaelsguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
@@ -148,17 +148,17 @@ pub fn seal_vault_dek_slot(
     }
 }
 
-/// Seal a domain [`Payload`] into `VG01` (`vaelsguard-v1` AAD) for storing in `vault_item_version`.
-pub fn seal_item_payload(
+/// Seal a domain [`Payload`] into `VG01` (`vaelsguard-v1` AAD) for storing in `vault_secret_versions`.
+pub fn seal_secret_payload(
     ctx: &TestCtx,
-    item_kind: VaultItemKind,
-    item_id: Id,
+    secret_kind: VaultSecretKind,
+    secret_id: Id,
     version_id: Id,
     version_num: u64,
     payload: &Payload,
     cipher: CipherId,
 ) -> Vec<u8> {
-    let encoded = PayloadCodec::encode(payload).expect("encode item payload");
+    let encoded = PayloadCodec::encode(payload).expect("encode secret payload");
     let mut cfg = SealConfig::symmetric_default();
     cfg.cipher = cipher;
     let ext = HeaderExt {
@@ -166,17 +166,17 @@ pub fn seal_item_payload(
         dek_epoch: Some(ctx.dek_epoch),
         ..HeaderExt::default()
     };
-    let aad = ContextAad::item_version(
+    let aad = ContextAad::secret_version(
         ctx.tenant_id,
         ctx.vault_id,
-        item_kind,
-        item_id,
+        secret_kind,
+        secret_id,
         version_id,
         version_num,
         ctx.dek_id,
         ctx.dek_epoch,
     )
-    .expect("item aad");
+    .expect("secret aad");
     VgEnvelope::seal(
         &cfg,
         KeyMaterial::Symmetric(&ctx.dek),
@@ -184,22 +184,22 @@ pub fn seal_item_payload(
         &aad,
         encoded.expose(),
     )
-    .expect("seal item payload")
+    .expect("seal secret payload")
 }
 
-/// Open and decode a `VG01`-sealed `vault_item_version` payload.
-pub fn open_item_payload(ctx: &TestCtx, version: &VaultItemVersion) -> Payload {
-    let aad = ContextAad::item_version(
+/// Open and decode a `VG01`-sealed `vault_secret_versions` payload.
+pub fn open_secret_payload(ctx: &TestCtx, version: &VaultSecretVersion) -> Payload {
+    let aad = ContextAad::secret_version(
         ctx.tenant_id,
         ctx.vault_id,
-        version.item_kind,
-        version.item_id,
+        version.secret_kind,
+        version.secret_id,
         version.id,
         version.version_num,
         version.dek_id,
         version.dek_epoch,
     )
-    .expect("open item aad");
+    .expect("open secret aad");
     let (_hdr, pt) = VgEnvelope::open(
         KeyMaterial::Symmetric(&ctx.dek),
         KeyKind::SymmetricKey,
@@ -207,21 +207,21 @@ pub fn open_item_payload(ctx: &TestCtx, version: &VaultItemVersion) -> Payload {
         &aad,
         &version.ciphertext,
     )
-    .expect("open item envelope");
-    PayloadCodec::decode_for_item_kind(pt.expose(), version.item_kind).expect("decode payload")
+    .expect("open secret envelope");
+    PayloadCodec::decode_for_secret_kind(pt.expose(), version.secret_kind).expect("decode payload")
 }
 
-/// Seal encrypted item metadata (`0x10` `ItemMetadataBody`) with `vaelsguard-meta-v1` AAD.
-pub fn seal_item_metadata(
+/// Seal encrypted secret metadata (`0x10` `SecretMetadataBody`) with `vaelsguard-meta-v1` AAD.
+pub fn seal_secret_metadata(
     ctx: &TestCtx,
     folder_id: Option<Id>,
-    item_kind: VaultItemKind,
-    item_id: Id,
+    secret_kind: VaultSecretKind,
+    secret_id: Id,
     path: VaultPath,
     title: &str,
     row_version: u64,
 ) -> Vec<u8> {
-    let meta = Payload::ItemMetadata(ItemMetadataBody {
+    let meta = Payload::SecretMetadata(SecretMetadataBody {
         path,
         folder_id,
         title: SecretText::new(title),
@@ -229,12 +229,12 @@ pub fn seal_item_metadata(
         summary: SecretText::new("fixture"),
     });
     let encoded = PayloadCodec::encode(&meta).expect("encode metadata");
-    let aad = ContextAad::item_metadata(
+    let aad = ContextAad::secret_metadata(
         ctx.tenant_id,
         ctx.vault_id,
         folder_id,
-        item_kind,
-        item_id,
+        secret_kind,
+        secret_id,
         ctx.dek_epoch,
         row_version,
     )
@@ -303,32 +303,32 @@ pub fn make_vault(ctx: &TestCtx, slug: &str, mode: EncryptionMode) -> Vault {
     }
 }
 
-/// Build a baseline `VaultItem` header.
-pub fn make_item_header(
+/// Build a baseline `VaultSecret` header.
+pub fn make_secret_header(
     ctx: &TestCtx,
     folder_id: Option<Id>,
-    item_kind: VaultItemKind,
+    secret_kind: VaultSecretKind,
     path_str: &str,
     title: Option<&str>,
-) -> (VaultItem, Id) {
-    let item_id = Id::now_v7();
+) -> (VaultSecret, Id) {
+    let secret_id = Id::now_v7();
     let version_id = Id::now_v7();
     let path = VaultPath::parse(path_str).expect("valid path");
-    let meta_cipher = seal_item_metadata(
+    let meta_cipher = seal_secret_metadata(
         ctx,
         folder_id,
-        item_kind,
-        item_id,
+        secret_kind,
+        secret_id,
         path.clone(),
         title.unwrap_or("e2ee"),
         1,
     );
-    let item = VaultItem {
-        id: item_id,
+    let secret = VaultSecret {
+        id: secret_id,
         tenant_id: ctx.tenant_id,
         vault_id: ctx.vault_id,
         folder_id,
-        item_kind,
+        secret_kind,
         path,
         title: title.map(str::to_owned),
         icon_id: None,
@@ -348,33 +348,33 @@ pub fn make_item_header(
         updated_at: ctx.now,
         row_version: 1,
     };
-    (item, version_id)
+    (secret, version_id)
 }
 
-/// Build a `VaultItemVersion` sealing `payload`.
-pub fn make_item_version(
+/// Build a `VaultSecretVersion` sealing `payload`.
+pub fn make_secret_version(
     ctx: &TestCtx,
-    item: &VaultItem,
+    secret: &VaultSecret,
     version_id: Id,
     version_num: u64,
     payload: &Payload,
     cipher: CipherId,
-) -> VaultItemVersion {
-    VaultItemVersion {
+) -> VaultSecretVersion {
+    VaultSecretVersion {
         id: version_id,
         tenant_id: ctx.tenant_id,
         vault_id: ctx.vault_id,
-        item_id: item.id,
-        item_kind: item.item_kind,
+        secret_id: secret.id,
+        secret_kind: secret.secret_kind,
         version_num,
         dek_id: ctx.dek_id,
         dek_epoch: ctx.dek_epoch,
         outer_dek_id: None,
         outer_dek_epoch: None,
-        ciphertext: seal_item_payload(
+        ciphertext: seal_secret_payload(
             ctx,
-            item.item_kind,
-            item.id,
+            secret.secret_kind,
+            secret.id,
             version_id,
             version_num,
             payload,
@@ -421,10 +421,10 @@ pub async fn run_vault_store_conformance<S: VaultStore + Sync>(
 }
 
 async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id {
-    let (secret_item, sec_vid) = make_item_header(
+    let (secret_entry, sec_vid) = make_secret_header(
         ctx,
         None,
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         "infra/api-token",
         Some("API Token"),
     );
@@ -432,18 +432,18 @@ async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         name: "token".to_owned(),
         value: SecretBytes::from_slice(b"fixture-api-token-bytes"),
     }]));
-    let sec_ver = make_item_version(
+    let sec_ver = make_secret_version(
         ctx,
-        &secret_item,
+        &secret_entry,
         sec_vid,
         1,
         &sec_payload,
         CipherId::XChaCha20Poly1305,
     );
-    let secret_id = secret_item.id;
+    let secret_id = secret_entry.id;
     store
-        .create_item(CreateItemRequest {
-            item: secret_item,
+        .create_secret(CreateSecretRequest {
+            secret: secret_entry,
             version: sec_ver,
             key_meta: None,
             cert_meta: None,
@@ -453,10 +453,10 @@ async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         .await
         .expect("create secret");
 
-    let (login_item, login_vid) = make_item_header(
+    let (login_entry, login_vid) = make_secret_header(
         ctx,
         None,
-        VaultItemKind::Login,
+        VaultSecretKind::Login,
         "web/console",
         Some("Console Login"),
     );
@@ -469,9 +469,9 @@ async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         custom_fields: vec![],
         notes: SecretBytes::from_slice(b"prod console"),
     });
-    let login_ver = make_item_version(
+    let login_ver = make_secret_version(
         ctx,
-        &login_item,
+        &login_entry,
         login_vid,
         1,
         &login_payload,
@@ -479,15 +479,15 @@ async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
     );
     let hmac = [0xABu8; 32];
     store
-        .create_item(CreateItemRequest {
-            item: login_item.clone(),
+        .create_secret(CreateSecretRequest {
+            secret: login_entry.clone(),
             version: login_ver,
             key_meta: None,
             cert_meta: None,
             login_index: vec![VaultLoginIndex {
                 tenant_id: ctx.tenant_id,
                 vault_id: ctx.vault_id,
-                item_id: login_item.id,
+                secret_id: login_entry.id,
                 dek_epoch: ctx.dek_epoch,
                 match_kind: LoginMatchKind::Origin,
                 origin_hmac: hmac,
@@ -507,19 +507,19 @@ async fn create_secret_and_login<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         .await
         .expect("lookup login");
     assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].id, login_item.id);
+    assert_eq!(matches[0].id, login_entry.id);
     secret_id
 }
 
 async fn create_cert_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id {
-    let (cert_item, cert_ver_id) = make_item_header(
+    let (cert_entry, cert_ver_id) = make_secret_header(
         ctx,
         None,
-        VaultItemKind::Certificate,
+        VaultSecretKind::Certificate,
         "tls/wildcard",
         Some("Wildcard Cert"),
     );
-    let cert_id = cert_item.id;
+    let cert_id = cert_entry.id;
     let cert_payload = Payload::Certificate(CertificateBody {
         encoding: CertEncoding::Der,
         leaf: vec![
@@ -527,21 +527,21 @@ async fn create_cert_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id 
         ],
         chain: vec![],
     });
-    let cert_ver = make_item_version(
+    let cert_ver = make_secret_version(
         ctx,
-        &cert_item,
+        &cert_entry,
         cert_ver_id,
         1,
         &cert_payload,
         CipherId::XChaCha20Poly1305,
     );
     store
-        .create_item(CreateItemRequest {
-            item: cert_item,
+        .create_secret(CreateSecretRequest {
+            secret: cert_entry,
             version: cert_ver,
             key_meta: None,
             cert_meta: Some(VaultCertMeta {
-                item_id: cert_id,
+                secret_id: cert_id,
                 tenant_id: ctx.tenant_id,
                 vault_id: ctx.vault_id,
                 encoding: CertEncoding::Der,
@@ -592,7 +592,7 @@ async fn create_cert_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id 
     }))
     .expect("encode openssh cert wire");
     assert!(
-        PayloadCodec::decode_for_item_kind(ossh_encoded.expose(), VaultItemKind::Certificate)
+        PayloadCodec::decode_for_secret_kind(ossh_encoded.expose(), VaultSecretKind::Certificate)
             .is_ok()
     );
 
@@ -600,14 +600,14 @@ async fn create_cert_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id 
 }
 
 async fn create_ssh_key_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> Id {
-    let (key_item, key_vid) = make_item_header(
+    let (key_entry, key_vid) = make_secret_header(
         ctx,
         None,
-        VaultItemKind::Key,
+        VaultSecretKind::Key,
         "ssh/deploy",
         Some("Deploy SSH Key"),
     );
-    let ssh_key_id = key_item.id;
+    let ssh_key_id = key_entry.id;
     let ed_pub = [
         23u8, 203, 121, 251, 43, 65, 32, 242, 177, 236, 101, 228, 25, 141, 110, 8, 178, 142, 129,
         63, 235, 1, 228, 164, 0, 131, 155, 133, 225, 128, 128, 206,
@@ -631,20 +631,20 @@ async fn create_ssh_key_item<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -> 
             }),
         },
     });
-    let key_ver = make_item_version(
+    let key_ver = make_secret_version(
         ctx,
-        &key_item,
+        &key_entry,
         key_vid,
         1,
         &key_payload,
         CipherId::Aes256Gcm,
     );
     store
-        .create_item(CreateItemRequest {
-            item: key_item,
+        .create_secret(CreateSecretRequest {
+            secret: key_entry,
             version: key_ver,
             key_meta: Some(VaultKeyMeta {
-                item_id: ssh_key_id,
+                secret_id: ssh_key_id,
                 tenant_id: ctx.tenant_id,
                 vault_id: ctx.vault_id,
                 key_usage: KeyUsage::Ssh,
@@ -671,10 +671,10 @@ async fn test_all_five_item_kinds<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
     let cert_id = create_cert_item(store, ctx).await;
     let ssh_key_id = create_ssh_key_item(store, ctx).await;
 
-    let (note_item, note_ver_id) = make_item_header(
+    let (note_entry, note_ver_id) = make_secret_header(
         ctx,
         None,
-        VaultItemKind::Note,
+        VaultSecretKind::Note,
         "runbooks/bootstrap",
         Some("Bootstrap"),
     );
@@ -683,18 +683,18 @@ async fn test_all_five_item_kinds<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
         tags: vec![SecretText::new("ops")],
         custom_fields: vec![],
     });
-    let note_ver = make_item_version(
+    let note_ver = make_secret_version(
         ctx,
-        &note_item,
+        &note_entry,
         note_ver_id,
         1,
         &note_payload,
         CipherId::XChaCha20Poly1305,
     );
-    let note_id = note_item.id;
+    let note_id = note_entry.id;
     store
-        .create_item(CreateItemRequest {
-            item: note_item,
+        .create_secret(CreateSecretRequest {
+            secret: note_entry,
             version: note_ver,
             key_meta: None,
             cert_meta: None,
@@ -704,25 +704,25 @@ async fn test_all_five_item_kinds<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
         .await
         .expect("create note");
 
-    let items = store
-        .list_items(ctx.tenant_id, ctx.vault_id, false)
+    let secrets = store
+        .list_secrets(ctx.tenant_id, ctx.vault_id, false)
         .await
-        .expect("list items");
-    assert_eq!(items.len(), 5);
+        .expect("list secrets");
+    assert_eq!(secrets.len(), 5);
     let fetched_note = store
-        .get_item_version(ctx.tenant_id, ctx.vault_id, note_id, None)
+        .get_secret_version(ctx.tenant_id, ctx.vault_id, note_id, None)
         .await
         .expect("get note version");
     assert!(matches!(
-        open_item_payload(ctx, &fetched_note),
+        open_secret_payload(ctx, &fetched_note),
         Payload::Note(_)
     ));
     let fetched_key = store
-        .get_item_version(ctx.tenant_id, ctx.vault_id, ssh_key_id, None)
+        .get_secret_version(ctx.tenant_id, ctx.vault_id, ssh_key_id, None)
         .await
         .expect("get ssh key version");
     assert!(matches!(
-        open_item_payload(ctx, &fetched_key),
+        open_secret_payload(ctx, &fetched_key),
         Payload::Key(_)
     ));
     (ssh_key_id, cert_id, secret_id)
@@ -734,13 +734,13 @@ async fn test_versions_conflict_and_trash<S: VaultStore + Sync>(
     secret_id: Id,
 ) {
     let cur = store
-        .get_item(ctx.tenant_id, ctx.vault_id, secret_id)
+        .get_secret(ctx.tenant_id, ctx.vault_id, secret_id)
         .await
-        .expect("get item");
+        .expect("get secret");
     assert_eq!(cur.current_version_num, 1);
     let v2_id = Id::now_v7();
     let v2_payload = Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"v2-rotated")));
-    let v2 = make_item_version(
+    let v2 = make_secret_version(
         ctx,
         &cur,
         v2_id,
@@ -748,20 +748,20 @@ async fn test_versions_conflict_and_trash<S: VaultStore + Sync>(
         &v2_payload,
         CipherId::XChaCha20Poly1305,
     );
-    let new_meta = seal_item_metadata(
+    let new_meta = seal_secret_metadata(
         ctx,
         cur.folder_id,
-        cur.item_kind,
+        cur.secret_kind,
         cur.id,
         cur.path.clone(),
         "API Token v2",
         2,
     );
     store
-        .put_item_version(PutItemVersionRequest {
+        .put_secret_version(PutSecretVersionRequest {
             tenant_id: ctx.tenant_id,
             vault_id: ctx.vault_id,
-            item_id: cur.id,
+            secret_id: cur.id,
             new_version: v2.clone(),
             new_folder_id: cur.folder_id,
             new_path: cur.path.clone(),
@@ -777,15 +777,15 @@ async fn test_versions_conflict_and_trash<S: VaultStore + Sync>(
             audit: None,
         })
         .await
-        .expect("put item version 2");
+        .expect("put secret version 2");
 
     // Stale expected_row_version must return StoreError::Conflict.
     let err = store
-        .put_item_version(PutItemVersionRequest {
+        .put_secret_version(PutSecretVersionRequest {
             tenant_id: ctx.tenant_id,
             vault_id: ctx.vault_id,
-            item_id: cur.id,
-            new_version: make_item_version(
+            secret_id: cur.id,
+            new_version: make_secret_version(
                 ctx,
                 &cur,
                 Id::now_v7(),
@@ -811,7 +811,7 @@ async fn test_versions_conflict_and_trash<S: VaultStore + Sync>(
     assert_eq!(err, StoreError::Conflict);
 
     let history = store
-        .list_item_versions(ctx.tenant_id, ctx.vault_id, secret_id)
+        .list_secret_versions(ctx.tenant_id, ctx.vault_id, secret_id)
         .await
         .expect("list versions");
     assert_eq!(
@@ -828,7 +828,7 @@ async fn test_trash_and_restore<S: VaultStore + Sync>(
     path: &VaultPath,
 ) {
     store
-        .trash_item(
+        .soft_delete_secret(
             ctx.tenant_id,
             ctx.vault_id,
             secret_id,
@@ -837,15 +837,15 @@ async fn test_trash_and_restore<S: VaultStore + Sync>(
             None,
         )
         .await
-        .expect("trash item");
+        .expect("trash secret");
     assert!(
         store
-            .get_item_by_path(ctx.tenant_id, ctx.vault_id, VaultItemKind::Secret, path)
+            .get_secret_by_path(ctx.tenant_id, ctx.vault_id, VaultSecretKind::Secret, path)
             .await
             .is_err()
     );
     store
-        .restore_item(
+        .restore_secret(
             ctx.tenant_id,
             ctx.vault_id,
             secret_id,
@@ -854,18 +854,18 @@ async fn test_trash_and_restore<S: VaultStore + Sync>(
             None,
         )
         .await
-        .expect("restore item");
+        .expect("restore secret");
     let restored = store
-        .get_item(ctx.tenant_id, ctx.vault_id, secret_id)
+        .get_secret(ctx.tenant_id, ctx.vault_id, secret_id)
         .await
-        .expect("restored item");
+        .expect("restored secret");
     assert!(restored.deleted_at.is_none());
     assert_eq!(restored.row_version, 2);
-    let meta_aad = ContextAad::item_metadata(
+    let meta_aad = ContextAad::secret_metadata(
         ctx.tenant_id,
         ctx.vault_id,
         restored.folder_id,
-        restored.item_kind,
+        restored.secret_kind,
         restored.id,
         restored.dek_epoch,
         restored.row_version,
@@ -889,23 +889,23 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
     cert_id: Id,
     ssh_key_id: Id,
 ) {
-    let link = VaultItemLink {
+    let link = VaultSecretLink {
         tenant_id: ctx.tenant_id,
         vault_id: ctx.vault_id,
-        link_kind: ItemLinkKind::CertKey,
+        link_kind: SecretLinkKind::CertKey,
         source_id: cert_id,
-        source_kind: VaultItemKind::Certificate,
+        source_kind: VaultSecretKind::Certificate,
         target_id: ssh_key_id,
-        target_kind: VaultItemKind::Key,
+        target_kind: VaultSecretKind::Key,
         created_at: ctx.now,
     };
     store
-        .create_item_link(&link, None)
+        .create_secret_link(&link, None)
         .await
         .expect("create cert_key link");
     assert_eq!(
         store
-            .list_item_links(ctx.tenant_id, ctx.vault_id, cert_id)
+            .list_secret_links(ctx.tenant_id, ctx.vault_id, cert_id)
             .await
             .expect("list links")
             .len(),
@@ -913,7 +913,7 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
     );
 
     let purge_err = store
-        .purge_item(
+        .purge_secret(
             ctx.tenant_id,
             ctx.vault_id,
             ssh_key_id,
@@ -922,14 +922,14 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
             None,
         )
         .await
-        .expect_err("purge linked item must return Conflict");
+        .expect_err("purge linked secret must return Conflict");
     assert_eq!(purge_err, StoreError::Conflict);
 
     store
-        .delete_item_link(
+        .delete_secret_link(
             ctx.tenant_id,
             ctx.vault_id,
-            ItemLinkKind::CertKey,
+            SecretLinkKind::CertKey,
             cert_id,
             ssh_key_id,
             ctx.now + Duration::seconds(21),
@@ -952,7 +952,7 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
         .await
         .expect("revoke key");
     let read_err = store
-        .get_item_version(ctx.tenant_id, ctx.vault_id, ssh_key_id, None)
+        .get_secret_version(ctx.tenant_id, ctx.vault_id, ssh_key_id, None)
         .await
         .expect_err("revoked key private read must refuse");
     assert_eq!(read_err, StoreError::Revoked);
@@ -961,19 +961,19 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
         .await
         .expect("key meta remains readable");
     assert!(meta.revoked_at.is_some());
-    let key_item = store
-        .get_item(ctx.tenant_id, ctx.vault_id, ssh_key_id)
+    let key_entry = store
+        .get_secret(ctx.tenant_id, ctx.vault_id, ssh_key_id)
         .await
-        .expect("get revoked key item");
-    assert_eq!(key_item.row_version, 1);
-    let key_meta_aad = ContextAad::item_metadata(
+        .expect("get revoked key secret");
+    assert_eq!(key_entry.row_version, 1);
+    let key_meta_aad = ContextAad::secret_metadata(
         ctx.tenant_id,
         ctx.vault_id,
-        key_item.folder_id,
-        key_item.item_kind,
-        key_item.id,
-        key_item.dek_epoch,
-        key_item.row_version,
+        key_entry.folder_id,
+        key_entry.secret_kind,
+        key_entry.id,
+        key_entry.dek_epoch,
+        key_entry.row_version,
     )
     .expect("key meta aad");
     assert!(
@@ -982,7 +982,7 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
             KeyKind::SymmetricKey,
             &OpenLimits::standard(),
             &key_meta_aad,
-            &key_item.metadata_cipher,
+            &key_entry.metadata_cipher,
         )
         .is_ok()
     );
@@ -1031,17 +1031,17 @@ async fn setup_grant_hierarchy<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -
         )
         .await
         .expect("create child folder");
-    let (child_item, child_vid) = make_item_header(
+    let (child_secret, child_vid) = make_secret_header(
         ctx,
         Some(f_child_id),
-        VaultItemKind::Note,
+        VaultSecretKind::Note,
         "infra/db/readme",
         None,
     );
-    let child_item_id = child_item.id;
-    let ver = make_item_version(
+    let child_secret_id = child_secret.id;
+    let ver = make_secret_version(
         ctx,
-        &child_item,
+        &child_secret,
         child_vid,
         1,
         &Payload::Note(NoteBody {
@@ -1052,8 +1052,8 @@ async fn setup_grant_hierarchy<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -
         CipherId::XChaCha20Poly1305,
     );
     store
-        .create_item(CreateItemRequest {
-            item: child_item,
+        .create_secret(CreateSecretRequest {
+            secret: child_secret,
             version: ver,
             key_meta: None,
             cert_meta: None,
@@ -1061,12 +1061,12 @@ async fn setup_grant_hierarchy<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) -
             audit: None,
         })
         .await
-        .expect("create item in child folder");
-    (f_parent_id, child_item_id)
+        .expect("create secret in child folder");
+    (f_parent_id, child_secret_id)
 }
 
 async fn test_grants_and_ancestors<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
-    let (f_parent_id, child_item_id) = setup_grant_hierarchy(store, ctx).await;
+    let (f_parent_id, child_secret_id) = setup_grant_hierarchy(store, ctx).await;
 
     // Vault-level Allow(ReadSecret, Write) for user; parent-folder Deny(Write) for group.
     store
@@ -1077,7 +1077,7 @@ async fn test_grants_and_ancestors<S: VaultStore + Sync>(store: &S, ctx: &TestCt
                 vault_id: ctx.vault_id,
                 scope_kind: GrantScopeKind::Vault,
                 folder_id: None,
-                item_id: None,
+                secret_id: None,
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: ctx.user_id,
                 effect: GrantEffect::Allow,
@@ -1101,7 +1101,7 @@ async fn test_grants_and_ancestors<S: VaultStore + Sync>(store: &S, ctx: &TestCt
                 vault_id: ctx.vault_id,
                 scope_kind: GrantScopeKind::Folder,
                 folder_id: Some(f_parent_id),
-                item_id: None,
+                secret_id: None,
                 principal_kind: GrantPrincipalKind::Group,
                 principal_id: ctx.group_id,
                 effect: GrantEffect::Deny,
@@ -1126,7 +1126,7 @@ async fn test_grants_and_ancestors<S: VaultStore + Sync>(store: &S, ctx: &TestCt
                 vault_id: ctx.vault_id,
                 scope_kind: GrantScopeKind::Item,
                 folder_id: None,
-                item_id: Some(child_item_id),
+                secret_id: Some(child_secret_id),
                 principal_kind: GrantPrincipalKind::User,
                 principal_id: ctx.user_id,
                 effect: GrantEffect::Allow,
@@ -1148,7 +1148,7 @@ async fn test_grants_and_ancestors<S: VaultStore + Sync>(store: &S, ctx: &TestCt
             tenant_id: ctx.tenant_id,
             vault_id: ctx.vault_id,
             folder_id: None,
-            item_id: Some(child_item_id),
+            secret_id: Some(child_secret_id),
             principal_kind: ActorKind::User,
             principal_id: ctx.user_id,
             group_ids: vec![ctx.group_id],
@@ -1246,9 +1246,9 @@ async fn test_sentinel_redaction<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
     assert!(!format!("{path_err}").contains(SENTINEL));
 
     let miss_err = store
-        .get_item(ctx.tenant_id, ctx.vault_id, Id::now_v7())
+        .get_secret(ctx.tenant_id, ctx.vault_id, Id::now_v7())
         .await
-        .expect_err("missing item");
+        .expect_err("missing secret");
     assert!(!format!("{miss_err:?}").contains(SENTINEL));
     assert!(!format!("{miss_err}").contains(SENTINEL));
 }
@@ -1279,10 +1279,10 @@ async fn test_cross_tenant_isolation_and_missing_item_eval<S: VaultStore + Sync>
     );
 
     // Cross-tenant write_aux_meta mismatch must fail with Invalid (and revoked key refuses put).
-    let (other_item, other_vid) = make_item_header(
+    let (other_secret, other_vid) = make_secret_header(
         ctx,
         None,
-        VaultItemKind::Key,
+        VaultSecretKind::Key,
         "ssh/aux-isolation",
         Some("Aux Isolation"),
     );
@@ -1295,9 +1295,9 @@ async fn test_cross_tenant_isolation_and_missing_item_eval<S: VaultStore + Sync>
     pub_blob.extend_from_slice(b"ssh-ed25519");
     pub_blob.extend_from_slice(&32u32.to_be_bytes());
     pub_blob.extend_from_slice(&ed_pub);
-    let key_ver = make_item_version(
+    let key_ver = make_secret_version(
         ctx,
-        &other_item,
+        &other_secret,
         other_vid,
         1,
         &Payload::Key(KeyBody {
@@ -1314,11 +1314,11 @@ async fn test_cross_tenant_isolation_and_missing_item_eval<S: VaultStore + Sync>
         CipherId::XChaCha20Poly1305,
     );
     let bad_aux_err = store
-        .create_item(CreateItemRequest {
-            item: other_item.clone(),
+        .create_secret(CreateSecretRequest {
+            secret: other_secret.clone(),
             version: key_ver,
             key_meta: Some(VaultKeyMeta {
-                item_id: other_item.id,
+                secret_id: other_secret.id,
                 tenant_id: Id::now_v7(),
                 vault_id: ctx.vault_id,
                 key_usage: KeyUsage::Ssh,
@@ -1339,23 +1339,23 @@ async fn test_cross_tenant_isolation_and_missing_item_eval<S: VaultStore + Sync>
         .expect_err("mismatched key_meta.tenant_id must fail");
     assert_eq!(bad_aux_err, StoreError::Invalid);
 
-    // Revoked key item refuses appending new version.
-    assert_revoked_key_refuses_new_version(store, ctx, ssh_key_id, &other_item).await;
+    // Revoked key refuses appending new version.
+    assert_revoked_key_refuses_new_version(store, ctx, ssh_key_id, &other_secret).await;
 
-    // eval_grants with missing item_id must return NotFound.
+    // eval_grants with missing secret_id must return NotFound.
     let missing_eval = store
         .evaluate_permissions(&EvalGrantRequest {
             tenant_id: ctx.tenant_id,
             vault_id: ctx.vault_id,
             folder_id: None,
-            item_id: Some(Id::now_v7()),
+            secret_id: Some(Id::now_v7()),
             principal_kind: ActorKind::User,
             principal_id: ctx.user_id,
             group_ids: vec![],
             now: ctx.now,
         })
         .await
-        .expect_err("missing item_id in eval_grants must return NotFound");
+        .expect_err("missing secret_id in eval_grants must return NotFound");
     assert_eq!(missing_eval, StoreError::NotFound);
 }
 
@@ -1363,16 +1363,16 @@ async fn assert_revoked_key_refuses_new_version<S: VaultStore + Sync>(
     store: &S,
     ctx: &TestCtx,
     ssh_key_id: Id,
-    other_item: &VaultItem,
+    other_secret: &VaultSecret,
 ) {
     let revoked_put_err = store
-        .put_item_version(PutItemVersionRequest {
+        .put_secret_version(PutSecretVersionRequest {
             tenant_id: ctx.tenant_id,
             vault_id: ctx.vault_id,
-            item_id: ssh_key_id,
-            new_version: make_item_version(
+            secret_id: ssh_key_id,
+            new_version: make_secret_version(
                 ctx,
-                other_item,
+                other_secret,
                 Id::now_v7(),
                 2,
                 &Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"x"))),
@@ -1381,7 +1381,7 @@ async fn assert_revoked_key_refuses_new_version<S: VaultStore + Sync>(
             new_folder_id: None,
             new_path: VaultPath::parse("ssh/deploy").expect("path"),
             new_title: Some("x".to_owned()),
-            new_metadata_cipher: other_item.metadata_cipher.clone(),
+            new_metadata_cipher: other_secret.metadata_cipher.clone(),
             key_meta: None,
             cert_meta: None,
             login_index: vec![],

@@ -19,7 +19,7 @@ use vaelsguard_client::{
 use vaelsguard_core::{
     Id, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LocalFactorKind, LoginBody,
     PasskeyAlg, PasskeyBody, Payload, SecretBody, SecretBytes, SecretText, SshKeyAlg,
-    SshPrivateKey, Timestamp, TotpAlg, TotpConfig, VaultItemKind, VaultKind, floor_micros,
+    SshPrivateKey, Timestamp, TotpAlg, TotpConfig, VaultKind, VaultSecretKind, floor_micros,
 };
 use vaelsguard_seal::{
     LocalFactorInput, LocalPasswordParams, OtpAuthUri, SealConfig, SealError, VGDB1_FLAG_FIPS_MODE,
@@ -51,7 +51,7 @@ async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
         .await
         .expect("create vault");
     let item = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "db/password",
@@ -89,7 +89,7 @@ async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
     assert!(reopened.is_vgdb1_container());
     assert!(!reopened.is_fips_mode());
     let revealed = reopened
-        .reveal_item_payload(vault.id, item.id, None)
+        .reveal_secret_payload(vault.id, item.id, None)
         .await
         .expect("reveal");
     match revealed {
@@ -198,7 +198,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
 
     // 2. Disallow SHA-1 TOTP creation (and omitted-algorithm otpauth:// URI) & evaluation.
     let sha1_login_err = fips_client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "auth/sha1-totp",
@@ -243,7 +243,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
 
     // SHA-256 TOTP succeeds in FIPS mode.
     let sha256_item = fips_client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "auth/sha256-totp",
@@ -273,7 +273,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
         .await
         .expect("SHA-256 TOTP must succeed in FIPS mode");
     let code = fips_client
-        .compute_item_totp(vault.id, sha256_item.id, 60)
+        .compute_secret_totp(vault.id, sha256_item.id, 60)
         .await
         .expect("compute SHA-256 TOTP");
     assert_eq!(code.code.as_str().len(), 6);
@@ -311,7 +311,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
 
     // 4. Disallow Ed25519 SSH key and KeyUsage::Age.
     let ssh_ed_err = fips_client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "keys/ssh-ed",
@@ -342,7 +342,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
     assert!(matches!(ssh_ed_err, ClientError::FipsDisallowed(_)));
 
     let age_key_err = fips_client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "keys/age-key",
@@ -499,7 +499,7 @@ async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_ite
         .await
         .expect("create vault");
     let item1 = c1
-        .create_item_payload(
+        .create_secret_payload(
             v1.id,
             None,
             "api/token",
@@ -528,7 +528,7 @@ async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_ite
     assert!(upgraded.is_vgdb1_container());
     assert!(upgraded.is_fips_mode());
     let revealed = upgraded
-        .reveal_item_payload(v1.id, item1.id, None)
+        .reveal_secret_payload(v1.id, item1.id, None)
         .await
         .expect("reveal after upgrade");
     match revealed {
@@ -629,7 +629,7 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
 
     // Writer 1 mutates first (generation increments on disk).
     writer1
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "w1/secret",
@@ -648,7 +648,7 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
 
     // Writer 2 holds stale loaded_generation and MUST fail with ClientError::Conflict!
     let err = writer2
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "w2/secret",
@@ -681,7 +681,7 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
         .await
         .expect("verifier unlock");
     let items = verifier
-        .list_items(vault.id, Some(VaultItemKind::Secret), false, None)
+        .list_secrets(vault.id, Some(VaultSecretKind::Secret), false, None)
         .await
         .expect("list");
     assert_eq!(items.len(), 1);
@@ -1080,7 +1080,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         .await
         .expect("vault");
     let p256_item = c_plain
-        .create_item_payload(
+        .create_secret_payload(
             v_plain.id,
             None,
             "keys/revoked-p256",
@@ -1102,7 +1102,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         .await
         .expect("create p256 key");
     c_plain
-        .revoke_key_item(v_plain.id, p256_item.id, p256_item.row_version)
+        .revoke_key_secret(v_plain.id, p256_item.id, p256_item.row_version)
         .await
         .expect("revoke p256 key");
     drop(c_plain);

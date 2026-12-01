@@ -241,7 +241,7 @@
 			await createGrant(grantVaultId, {
 				scope_kind: scopeKind,
 				folder_id: scopeKind === 'folder' ? scopeTargetId.trim() : undefined,
-				item_id: scopeKind === 'item' ? scopeTargetId.trim() : undefined,
+				secret_id: scopeKind === 'item' ? scopeTargetId.trim() : undefined,
 				principal_kind: principalKind,
 				principal_id: principalId.trim(),
 				effect: grantEffect,
@@ -583,7 +583,7 @@
 						{#if scopeKind !== 'vault'}
 							<div class="flex flex-col gap-1">
 								<label for="grant-scope-id" class="text-xs font-medium">
-									{scopeKind === 'folder' ? 'Folder UUID' : 'Item UUID'}
+									{scopeKind === 'folder' ? 'Folder UUID' : 'Secret UUID'}
 								</label>
 								<Input
 									id="grant-scope-id"
@@ -652,8 +652,8 @@
 											{g.scope_kind}
 											{#if g.folder_id}
 												({g.folder_id.slice(0, 8)})
-											{:else if g.item_id}
-												({g.item_id.slice(0, 8)})
+											{:else if g.secret_id}
+												({g.secret_id.slice(0, 8)})
 											{/if}
 										</td>
 										<td class="py-2 pr-3">

@@ -18,8 +18,8 @@ use crate::codec::{
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
 use crate::types::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, KeyUsage, KeyVisibility, LoginMatchKind,
-    VaultCapability, VaultItemKind, VaultKind, VaultOwnerKind,
+    GrantPrincipalKind, GrantScopeKind, Id, KeyUsage, KeyVisibility, LoginMatchKind,
+    SecretLinkKind, VaultCapability, VaultKind, VaultOwnerKind, VaultSecretKind,
 };
 
 /// Maximum decoded byte length accepted by [`WireSecretBytes`] and [`Base64Bytes`] (`256 KiB`).
@@ -492,7 +492,7 @@ pub struct AssignMemberRoleRequestDto {
 }
 
 // ---------------------------------------------------------------------------
-// Vault, Folder, Item, Payload, Link, Grant, Sync, Audit DTOs
+// Vault, Folder, Secret, Payload, Link, Grant, Sync, Audit DTOs
 // ---------------------------------------------------------------------------
 
 /// Summary of a vault returned by vault endpoints.
@@ -731,24 +731,24 @@ pub struct LoginIndexInputDto {
     pub origin_hmac: Base64Bytes,
 }
 
-/// Directional link DTO (`vault_item_link`).
+/// Directional link DTO (`vault_secret_links`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemLinkDto {
+pub struct SecretLinkDto {
     /// Relationship kind.
-    pub link_kind: ItemLinkKind,
-    /// Source item UUID.
+    pub link_kind: SecretLinkKind,
+    /// Source secret UUID.
     pub source_id: Id,
-    /// Source item kind.
-    pub source_kind: VaultItemKind,
-    /// Target item UUID.
+    /// Source secret kind.
+    pub source_kind: VaultSecretKind,
+    /// Target secret UUID.
     pub target_id: Id,
-    /// Target item kind.
-    pub target_kind: VaultItemKind,
+    /// Target secret kind.
+    pub target_kind: VaultSecretKind,
     /// Creation timestamp (RFC3339).
     pub created_at: String,
 }
 
-impl ItemLinkDto {
+impl SecretLinkDto {
     /// Canonical composite identifier `<link_kind>:<source_id>:<target_id>` for `DELETE .../links/{link_id}`.
     #[must_use]
     pub fn composite_id(&self) -> String {
@@ -761,17 +761,17 @@ impl ItemLinkDto {
     }
 }
 
-/// Item metadata projection (NEVER carries secret payload plaintext).
+/// Secret metadata projection (NEVER carries secret payload plaintext).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemSummaryDto {
-    /// Item UUID.
+pub struct SecretSummaryDto {
+    /// Secret UUID.
     pub id: Id,
     /// Vault UUID.
     pub vault_id: Id,
     /// Optional parent folder UUID.
     pub folder_id: Option<Id>,
-    /// Item kind.
-    pub item_kind: VaultItemKind,
+    /// Secret kind.
+    pub secret_kind: VaultSecretKind,
     /// Validated hierarchical path.
     pub path: String,
     /// Title (`None` in `client_e2ee_double`).
@@ -791,7 +791,7 @@ pub struct ItemSummaryDto {
     pub current_version_num: u64,
     /// Inner DEK epoch.
     pub dek_epoch: u32,
-    /// Whether item is disabled.
+    /// Whether secret is disabled.
     pub disabled: bool,
     /// Optional expiry timestamp (RFC3339).
     pub expires_at: Option<String>,
@@ -805,39 +805,39 @@ pub struct ItemSummaryDto {
     pub row_version: u64,
 }
 
-/// Detailed metadata response for `GET /api/v1/vaults/{vault_id}/items/{item_id}` (NEVER plaintext).
+/// Detailed metadata response for typed `GET /api/v1/vaults/{vault_id}/{kind}/{name_or_id}` (NEVER plaintext).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemDetailDto {
-    /// Item header metadata.
-    pub item: ItemSummaryDto,
+pub struct SecretDetailDto {
+    /// Secret header metadata.
+    pub secret: SecretSummaryDto,
     /// Optional field names manifest (`server_sealed` KV secrets only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_manifest: Option<Vec<String>>,
-    /// Key metadata when `item_kind == key`.
+    /// Key metadata when `secret_kind == key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_meta: Option<KeyMetaDto>,
-    /// Certificate metadata when `item_kind == certificate`.
+    /// Certificate metadata when `secret_kind == certificate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_meta: Option<CertMetaDto>,
-    /// Links involving this item.
+    /// Links involving this secret.
     #[serde(default)]
-    pub links: Vec<ItemLinkDto>,
+    pub links: Vec<SecretLinkDto>,
 }
 
-/// `GET /api/v1/vaults/{vault_id}/items` response.
+/// `GET /api/v1/vaults/{vault_id}/items` (generic cross-kind list) and typed list response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListItemsResponseDto {
-    /// Matching items (metadata only).
-    pub items: Vec<ItemSummaryDto>,
+    /// Matching entries (metadata only).
+    pub items: Vec<SecretSummaryDto>,
 }
 
 /// Non-ciphertext version history entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ItemVersionMetaDto {
+pub struct SecretVersionMetaDto {
     /// Version UUID.
     pub id: Id,
-    /// Item UUID.
-    pub item_id: Id,
+    /// Secret UUID.
+    pub secret_id: Id,
     /// Version number (`>= 1`).
     pub version_num: u64,
     /// Inner DEK UUID.
@@ -850,11 +850,11 @@ pub struct ItemVersionMetaDto {
     pub created_at: String,
 }
 
-/// `GET /api/v1/vaults/{vault_id}/items/{item_id}/versions` response.
+/// `GET /api/v1/vaults/{vault_id}/{kind}/{name_or_id}/versions` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListItemVersionsResponseDto {
+pub struct ListSecretVersionsResponseDto {
     /// Version history entries, newest first.
-    pub versions: Vec<ItemVersionMetaDto>,
+    pub versions: Vec<SecretVersionMetaDto>,
 }
 
 /// Named KV secret field DTO.
@@ -1156,10 +1156,10 @@ impl fmt::Debug for NotePayloadDto {
     }
 }
 
-/// Tagged union of all 5 domain item payload DTOs.
+/// Tagged union of all 5 domain vault payload DTOs.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ItemPayloadDto {
+pub enum VaultPayloadDto {
     /// Secret (`0x01`).
     Secret(SecretPayloadDto),
     /// Login (`0x02`).
@@ -1172,31 +1172,31 @@ pub enum ItemPayloadDto {
     Note(NotePayloadDto),
 }
 
-impl fmt::Debug for ItemPayloadDto {
+impl fmt::Debug for VaultPayloadDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Secret(b) => f.debug_tuple("ItemPayloadDto::Secret").field(b).finish(),
-            Self::Login(b) => f.debug_tuple("ItemPayloadDto::Login").field(b).finish(),
+            Self::Secret(b) => f.debug_tuple("VaultPayloadDto::Secret").field(b).finish(),
+            Self::Login(b) => f.debug_tuple("VaultPayloadDto::Login").field(b).finish(),
             Self::Certificate(b) => f
-                .debug_tuple("ItemPayloadDto::Certificate")
+                .debug_tuple("VaultPayloadDto::Certificate")
                 .field(b)
                 .finish(),
-            Self::Key(b) => f.debug_tuple("ItemPayloadDto::Key").field(b).finish(),
-            Self::Note(b) => f.debug_tuple("ItemPayloadDto::Note").field(b).finish(),
+            Self::Key(b) => f.debug_tuple("VaultPayloadDto::Key").field(b).finish(),
+            Self::Note(b) => f.debug_tuple("VaultPayloadDto::Note").field(b).finish(),
         }
     }
 }
 
-impl ItemPayloadDto {
-    /// Corresponding [`VaultItemKind`].
+impl VaultPayloadDto {
+    /// Corresponding [`VaultSecretKind`].
     #[must_use]
-    pub const fn item_kind(&self) -> VaultItemKind {
+    pub const fn secret_kind(&self) -> VaultSecretKind {
         match self {
-            Self::Secret(_) => VaultItemKind::Secret,
-            Self::Login(_) => VaultItemKind::Login,
-            Self::Certificate(_) => VaultItemKind::Certificate,
-            Self::Key(_) => VaultItemKind::Key,
-            Self::Note(_) => VaultItemKind::Note,
+            Self::Secret(_) => VaultSecretKind::Secret,
+            Self::Login(_) => VaultSecretKind::Login,
+            Self::Certificate(_) => VaultSecretKind::Certificate,
+            Self::Key(_) => VaultSecretKind::Key,
+            Self::Note(_) => VaultSecretKind::Note,
         }
     }
 
@@ -1292,7 +1292,7 @@ impl ItemPayloadDto {
         }
     }
 
-    /// Convert a decoded domain [`Payload`] into an [`ItemPayloadDto`].
+    /// Convert a decoded domain [`Payload`] into a [`VaultPayloadDto`].
     ///
     /// # Errors
     /// Returns [`CodecError::Refused`] if text fields are invalid UTF-8 or payload is an internal
@@ -1393,7 +1393,7 @@ impl ItemPayloadDto {
                 tags: n.tags.into_iter().map(WireSecretText::new).collect(),
                 custom_fields: convert_custom_fields_out(n.custom_fields),
             })),
-            Payload::ItemMetadata(_)
+            Payload::SecretMetadata(_)
             | Payload::FolderLabel(_)
             | Payload::WrappedDek(_)
             | Payload::PrincipalKeyBackup(_)
@@ -1453,18 +1453,18 @@ pub struct KeyMetaInputDto {
     pub comment: Option<String>,
 }
 
-/// `POST /api/v1/vaults/{vault_id}/items` request.
+/// `POST /api/v1/vaults/{vault_id}/{kind}` request.
 #[derive(Serialize, Deserialize)]
-pub struct CreateItemRequestDto {
-    /// Optional item UUID (generated if omitted).
+pub struct CreateSecretRequestDto {
+    /// Optional secret UUID (generated if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Id>,
     /// Optional version UUID (generated if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_id: Option<Id>,
-    /// Item kind.
-    pub item_kind: VaultItemKind,
-    /// Validated hierarchical item path.
+    /// Secret kind.
+    pub secret_kind: VaultSecretKind,
+    /// Validated hierarchical secret path.
     pub path: String,
     /// Optional parent folder UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1478,7 +1478,7 @@ pub struct CreateItemRequestDto {
     /// Optional metadata summary (`server_sealed` / local only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Whether item starts disabled.
+    /// Whether secret starts disabled.
     #[serde(default)]
     pub disabled: bool,
     /// Optional expiry timestamp (RFC3339).
@@ -1486,11 +1486,11 @@ pub struct CreateItemRequestDto {
     pub expires_at: Option<String>,
     /// Plaintext payload DTO (`server_sealed` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<ItemPayloadDto>,
-    /// Pre-sealed inner `VG01` item payload envelope (`client_e2ee_double` mode).
+    pub payload: Option<VaultPayloadDto>,
+    /// Pre-sealed inner `VG01` secret payload envelope (`client_e2ee_double` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_ciphertext: Option<Base64Bytes>,
-    /// Pre-sealed inner `VG01` `ItemMetadataBody` envelope (`client_e2ee_double` mode).
+    /// Pre-sealed inner `VG01` `SecretMetadataBody` envelope (`client_e2ee_double` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_metadata_cipher: Option<Base64Bytes>,
     /// Inner DEK UUID (`client_e2ee_double` mode; defaults to vault `current_dek_id`).
@@ -1502,18 +1502,18 @@ pub struct CreateItemRequestDto {
     /// Key metadata (required for `Key` in `client_e2ee_double`, optional override otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_meta: Option<KeyMetaInputDto>,
-    /// Certificate metadata (required for `Certificate` items).
+    /// Certificate metadata (required for `Certificate` entries).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_meta: Option<CertMetaInputDto>,
-    /// Optional blind origin HMAC rows for `Login` items.
+    /// Optional blind origin HMAC rows for `Login` entries.
     #[serde(default)]
     pub login_index: Vec<LoginIndexInputDto>,
 }
 
-impl fmt::Debug for CreateItemRequestDto {
+impl fmt::Debug for CreateSecretRequestDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CreateItemRequestDto")
-            .field("item_kind", &self.item_kind)
+        f.debug_struct("CreateSecretRequestDto")
+            .field("secret_kind", &self.secret_kind)
             .field("path", &self.path)
             .field("folder_id", &self.folder_id)
             .field("has_payload", &self.payload.is_some())
@@ -1522,10 +1522,10 @@ impl fmt::Debug for CreateItemRequestDto {
     }
 }
 
-/// `PUT /api/v1/vaults/{vault_id}/items/{item_id}` request.
+/// `PUT /api/v1/vaults/{vault_id}/{kind}/{name_or_id}` request.
 #[derive(Serialize, Deserialize)]
-pub struct UpdateItemRequestDto {
-    /// Expected `vault_item.row_version` for optimistic concurrency.
+pub struct UpdateSecretRequestDto {
+    /// Expected `vault_secrets.row_version` for optimistic concurrency.
     pub expected_row_version: u64,
     /// Optional new version UUID (generated if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1546,7 +1546,7 @@ pub struct UpdateItemRequestDto {
     pub summary: Option<String>,
     /// Plaintext payload DTO (`server_sealed` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<ItemPayloadDto>,
+    pub payload: Option<VaultPayloadDto>,
     /// Pre-sealed inner `VG01` payload envelope (`client_e2ee_double` mode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_ciphertext: Option<Base64Bytes>,
@@ -1570,9 +1570,9 @@ pub struct UpdateItemRequestDto {
     pub login_index: Vec<LoginIndexInputDto>,
 }
 
-impl fmt::Debug for UpdateItemRequestDto {
+impl fmt::Debug for UpdateSecretRequestDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpdateItemRequestDto")
+        f.debug_struct("UpdateSecretRequestDto")
             .field("expected_row_version", &self.expected_row_version)
             .field("path", &self.path)
             .field("has_payload", &self.payload.is_some())
@@ -1581,39 +1581,39 @@ impl fmt::Debug for UpdateItemRequestDto {
     }
 }
 
-/// Optional request body for `POST /api/v1/vaults/{vault_id}/items/{item_id}/reveal`.
+/// Optional request body for `POST /api/v1/vaults/{vault_id}/{kind}/{name_or_id}/reveal`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevealItemRequestDto {
+pub struct RevealSecretRequestDto {
     /// Optional specific version number (defaults to current version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_num: Option<u64>,
 }
 
-/// Response from `POST /api/v1/vaults/{vault_id}/items/{item_id}/reveal`.
+/// Response from `POST /api/v1/vaults/{vault_id}/{kind}/{name_or_id}/reveal`.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "encryption_mode", rename_all = "snake_case")]
-pub enum RevealItemResponseDto {
-    /// Server-sealed item decrypted to domain payload DTO.
+pub enum RevealSecretResponseDto {
+    /// Server-sealed secret decrypted to domain payload DTO.
     ServerSealed {
-        /// Item UUID.
-        item_id: Id,
+        /// Secret UUID.
+        secret_id: Id,
         /// Revealed version UUID.
         version_id: Id,
         /// Revealed version number.
         version_num: u64,
         /// Decrypted domain payload.
-        payload: ItemPayloadDto,
+        payload: VaultPayloadDto,
     },
-    /// Client E2EE item with outer layer unwrapped, returning inner `VG01` envelope.
+    /// Client E2EE secret with outer layer unwrapped, returning inner `VG01` envelope.
     ClientE2eeDouble {
-        /// Item UUID.
-        item_id: Id,
+        /// Secret UUID.
+        secret_id: Id,
         /// Revealed version UUID.
         version_id: Id,
         /// Revealed version number.
         version_num: u64,
-        /// Item kind.
-        item_kind: VaultItemKind,
+        /// Secret kind.
+        secret_kind: VaultSecretKind,
         /// Inner DEK UUID.
         dek_id: Id,
         /// Inner DEK epoch.
@@ -1623,28 +1623,28 @@ pub enum RevealItemResponseDto {
     },
 }
 
-impl fmt::Debug for RevealItemResponseDto {
+impl fmt::Debug for RevealSecretResponseDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ServerSealed {
-                item_id,
+                secret_id,
                 version_num,
                 ..
             } => f
-                .debug_struct("RevealItemResponseDto::ServerSealed")
-                .field("item_id", item_id)
+                .debug_struct("RevealSecretResponseDto::ServerSealed")
+                .field("secret_id", secret_id)
                 .field("version_num", version_num)
                 .field("payload", &"[redacted]")
                 .finish(),
             Self::ClientE2eeDouble {
-                item_id,
+                secret_id,
                 version_num,
                 dek_id,
                 dek_epoch,
                 ..
             } => f
-                .debug_struct("RevealItemResponseDto::ClientE2eeDouble")
-                .field("item_id", item_id)
+                .debug_struct("RevealSecretResponseDto::ClientE2eeDouble")
+                .field("secret_id", secret_id)
                 .field("version_num", version_num)
                 .field("dek_id", dek_id)
                 .field("dek_epoch", dek_epoch)
@@ -1669,24 +1669,24 @@ pub struct SyncSeqResponseDto {
 
 /// `POST /api/v1/vaults/{vault_id}/links` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateItemLinkRequestDto {
+pub struct CreateSecretLinkRequestDto {
     /// Link kind (`cert_key`, `login_ssh_key`, `rotates_with`).
-    pub link_kind: ItemLinkKind,
-    /// Source item UUID.
+    pub link_kind: SecretLinkKind,
+    /// Source secret UUID.
     pub source_id: Id,
-    /// Source item kind.
-    pub source_kind: VaultItemKind,
-    /// Target item UUID.
+    /// Source secret kind.
+    pub source_kind: VaultSecretKind,
+    /// Target secret UUID.
     pub target_id: Id,
-    /// Target item kind.
-    pub target_kind: VaultItemKind,
+    /// Target secret kind.
+    pub target_kind: VaultSecretKind,
 }
 
 /// `GET /api/v1/vaults/{vault_id}/links` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListLinksResponseDto {
-    /// Item links.
-    pub links: Vec<ItemLinkDto>,
+    /// Secret links.
+    pub links: Vec<SecretLinkDto>,
 }
 
 /// Grant DTO (`vault_grant`).
@@ -1700,8 +1700,8 @@ pub struct GrantDto {
     pub scope_kind: GrantScopeKind,
     /// Folder UUID when `scope_kind == folder`.
     pub folder_id: Option<Id>,
-    /// Item UUID when `scope_kind == item`.
-    pub item_id: Option<Id>,
+    /// Secret UUID when `scope_kind == item`.
+    pub secret_id: Option<Id>,
     /// Principal kind (`user`, `group`, `service_account`).
     pub principal_kind: GrantPrincipalKind,
     /// Principal UUID.
@@ -1733,9 +1733,9 @@ pub struct CreateGrantRequestDto {
     /// Folder UUID when `scope_kind == folder`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_id: Option<Id>,
-    /// Item UUID when `scope_kind == item`.
+    /// Secret UUID when `scope_kind == item`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item_id: Option<Id>,
+    pub secret_id: Option<Id>,
     /// Principal kind (`user`, `group`, `service_account`).
     pub principal_kind: GrantPrincipalKind,
     /// Principal UUID.
@@ -1760,8 +1760,8 @@ pub struct ChangeLogEntryDto {
     pub entity_kind: ChangeEntityKind,
     /// Mutated entity UUID.
     pub entity_id: Id,
-    /// Optional item kind.
-    pub item_kind: Option<VaultItemKind>,
+    /// Optional secret kind.
+    pub secret_kind: Option<VaultSecretKind>,
     /// Operation (`upsert`, `trash`, `restore`, `delete`).
     pub op: ChangeOp,
     /// Timestamp (RFC3339).
