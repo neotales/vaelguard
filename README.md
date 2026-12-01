@@ -71,6 +71,36 @@ bun eng/test.ts --offline
 bun eng/demo.ts --offline --split-db
 ```
 
+## Cross-Compilation & Release Matrix
+
+Local cross-compilation runs via [`eng/cross.ts`](eng/cross.ts) into local
+`target/<triple>/<profile>/` and `desktop/target/<triple>/<profile>/`
+directories (never `/mnt/stash`):
+
+```sh
+# Inspect installed rustup targets and cross-linkers for all 6 platforms
+pnpm run cross:check
+
+# Cross-compile CLI and Rune desktop for Linux arm64 and Windows amd64, collecting binaries + SHA256SUMS.txt
+pnpm run cross -- --target linux-arm64,windows-amd64 --only cli,gui --out-dir dist
+```
+
+Supported targets: `linux-amd64` (`x86_64-unknown-linux-gnu`), `linux-arm64`
+(`aarch64-unknown-linux-gnu`), `windows-amd64` (`x86_64-pc-windows-msvc`, or
+`x86_64-pc-windows-gnu` with `--windows-gnu`), `windows-arm64`
+(`aarch64-pc-windows-msvc`), `macos-amd64` (`x86_64-apple-darwin`), and
+`macos-arm64` (`aarch64-apple-darwin`). Cross-compiling Windows MSVC from
+Linux/macOS uses `cargo-xwin`; Linux `arm64` uses `cargo-zigbuild` or
+`aarch64-linux-gnu-gcc`; macOS from Linux requires an Apple SDK (`SDKROOT` or
+`OSX_SDK`, needed for Metal/AppKit/Apple frameworks) with `osxcross` or
+`cargo-zigbuild`.
+
+CI builds native release archives (`.tar.gz` on Linux/macOS, `.zip` on Windows)
+plus `SHA256SUMS.txt` across all 6 targets in
+[`.github/workflows/release-artifacts.yml`](.github/workflows/release-artifacts.yml),
+including `vaelsguard-server --features embed-ui` on Linux and the static web UI
+bundle.
+
 ## Server Bootstrap & Configuration
 
 - **`VAELSGUARD_ADMIN_EMAIL` / `VAELSGUARD_ADMIN_PASSWORD`**: Required on first
