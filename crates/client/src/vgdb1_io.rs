@@ -178,11 +178,29 @@ pub(crate) fn ensure_vgdb_parent_dir(path: &Path) -> Result<(), ClientError> {
     }
     #[cfg(not(unix))]
     {
-        if !parent.exists() {
-            std::fs::create_dir_all(parent)
-                .map_err(|_| ClientError::Io("failed creating vault parent directory"))?;
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput(
+                        "vault parent path is not a directory",
+                    ));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| ClientError::Io("failed creating vault parent directory"))?;
+                let meta = std::fs::symlink_metadata(parent)
+                    .map_err(|_| ClientError::Io("failed stating vault parent directory"))?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput(
+                        "vault parent path is not a directory",
+                    ));
+                }
+                Ok(())
+            }
+            Err(_) => Err(ClientError::Io("failed inspecting vault parent directory")),
         }
-        Ok(())
     }
 }
 

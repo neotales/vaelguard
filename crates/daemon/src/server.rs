@@ -9,6 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use subtle::ConstantTimeEq;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -105,16 +108,59 @@ pub fn default_runtime_dir() -> Result<PathBuf, DaemonError> {
     Ok(p)
 }
 
-/// Canonical path to `daemon.sock` inside `runtime_dir`.
-#[must_use]
-pub fn human_socket_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("daemon.sock")
+#[cfg(any(windows, test))]
+fn windows_pipe_tag_from_canon_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"vaelsguard-winpipe-v1\0");
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
 }
 
-/// Canonical path to `agent.sock` inside `runtime_dir`.
+#[cfg(windows)]
+fn windows_pipe_tag(runtime_dir: &Path) -> String {
+    let canon = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    windows_pipe_tag_from_canon_bytes(canon.as_os_str().as_encoded_bytes())
+}
+
+/// Canonical IPC endpoint path for the human/CLI/GUI channel (`daemon.sock` on Unix,
+/// deterministic local-only `\\.\pipe\vaelsguard-daemon-<hex32>` Named Pipe on Windows).
+#[must_use]
+pub fn human_socket_path(runtime_dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        runtime_dir.join("daemon.sock")
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(
+            r"\\.\pipe\vaelsguard-daemon-{}",
+            windows_pipe_tag(runtime_dir)
+        ))
+    }
+}
+
+/// Canonical IPC endpoint path for the agent channel (`agent.sock` on Unix,
+/// deterministic local-only `\\.\pipe\vaelsguard-agent-<hex32>` Named Pipe on Windows).
 #[must_use]
 pub fn agent_socket_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("agent.sock")
+    #[cfg(unix)]
+    {
+        runtime_dir.join("agent.sock")
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(
+            r"\\.\pipe\vaelsguard-agent-{}",
+            windows_pipe_tag(runtime_dir)
+        ))
+    }
 }
 
 /// Canonical path to `daemon.token` inside `runtime_dir`.
@@ -218,11 +264,17 @@ impl DaemonServer {
         let tok_path = daemon_token_path(&config.runtime_dir);
         write_token_0600(&tok_path, &daemon_token)?;
 
-        // 3. Bind daemon.sock and agent.sock inside 0700 runtime_dir with 0600 permissions.
+        // 3. Bind daemon.sock and agent.sock (or local-only Named Pipes on Windows).
         let human_sock = human_socket_path(&config.runtime_dir);
         let agent_sock = agent_socket_path(&config.runtime_dir);
+        #[cfg(unix)]
         let human_listener = bind_secure_unix_socket(&human_sock)?;
+        #[cfg(unix)]
         let agent_listener = bind_secure_unix_socket(&agent_sock)?;
+        #[cfg(windows)]
+        let human_listener = bind_secure_windows_pipe(&human_sock)?;
+        #[cfg(windows)]
+        let agent_listener = bind_secure_windows_pipe(&agent_sock)?;
 
         let clipboard = TimedClipboard::new_fips(clipboard_backend)?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -237,20 +289,41 @@ impl DaemonServer {
             conn_tasks: Mutex::new(tokio::task::JoinSet::new()),
         });
 
-        let expected_uid = current_unix_uid()?;
+        #[cfg(unix)]
+        let tasks = {
+            let expected_uid = current_unix_uid()?;
+            vec![
+                spawn_accept_loop(
+                    human_listener,
+                    Arc::clone(&state),
+                    SocketRole::Human,
+                    expected_uid,
+                    shutdown_rx.clone(),
+                ),
+                spawn_accept_loop(
+                    agent_listener,
+                    Arc::clone(&state),
+                    SocketRole::Agent,
+                    expected_uid,
+                    shutdown_rx.clone(),
+                ),
+                spawn_idle_reaper(Arc::clone(&state), shutdown_rx),
+            ]
+        };
+        #[cfg(windows)]
         let tasks = vec![
-            spawn_accept_loop(
+            spawn_accept_loop_windows(
                 human_listener,
+                human_sock,
                 Arc::clone(&state),
                 SocketRole::Human,
-                expected_uid,
                 shutdown_rx.clone(),
             ),
-            spawn_accept_loop(
+            spawn_accept_loop_windows(
                 agent_listener,
+                agent_sock,
                 Arc::clone(&state),
                 SocketRole::Agent,
-                expected_uid,
                 shutdown_rx.clone(),
             ),
             spawn_idle_reaper(Arc::clone(&state), shutdown_rx),
@@ -357,8 +430,11 @@ impl Drop for DaemonServer {
 }
 
 fn cleanup_runtime_artifacts(runtime_dir: &Path) {
-    let _ = std::fs::remove_file(human_socket_path(runtime_dir));
-    let _ = std::fs::remove_file(agent_socket_path(runtime_dir));
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(human_socket_path(runtime_dir));
+        let _ = std::fs::remove_file(agent_socket_path(runtime_dir));
+    }
     let _ = std::fs::remove_file(daemon_token_path(runtime_dir));
 }
 
@@ -368,6 +444,7 @@ enum SocketRole {
     Agent,
 }
 
+#[cfg(unix)]
 fn spawn_accept_loop(
     listener: UnixListener,
     state: Arc<DaemonState>,
@@ -415,6 +492,55 @@ fn spawn_accept_loop(
     })
 }
 
+#[cfg(windows)]
+fn spawn_accept_loop_windows(
+    mut server: NamedPipeServer,
+    pipe_path: PathBuf,
+    state: Arc<DaemonState>,
+    role: SocketRole,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = server.connect() => {
+                    if res.is_err() {
+                        continue;
+                    }
+                    let connected = server;
+                    // Create the next pipe instance BEFORE dispatching the connected handle so
+                    // clients do not hit ERROR_FILE_NOT_FOUND between connections.
+                    let mut next_opts = ServerOptions::new();
+                    next_opts.reject_remote_clients(true);
+                    server = match next_opts.create(&pipe_path) {
+                        Ok(next) => next,
+                        Err(_) => break,
+                    };
+                    let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                        drop(connected);
+                        continue;
+                    };
+                    let state_c = Arc::clone(&state);
+                    let conn_shutdown = shutdown_rx.clone();
+                    let mut conns = state.conn_tasks.lock().await;
+                    while conns.try_join_next().is_some() {}
+                    conns.spawn(async move {
+                        let _permit = permit;
+                        Box::pin(handle_connection(connected, state_c, role, conn_shutdown)).await;
+                    });
+                }
+            }
+        }
+    })
+}
+
 async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     loop {
         if *shutdown_rx.borrow() {
@@ -435,8 +561,8 @@ fn encode_error_frame(req_id: u64, err: &DaemonError) -> Option<Zeroizing<Vec<u8
     encode_frame(Opcode::ResponseErr as u16, 0, req_id, None, &json).ok()
 }
 
-async fn handle_connection(
-    mut stream: UnixStream,
+async fn handle_connection<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
     state: Arc<DaemonState>,
     role: SocketRole,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1382,6 +1508,14 @@ fn write_token_0600(tok_path: &Path, token: &KeyBytes) -> Result<(), DaemonError
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    if let Ok(meta) = std::fs::symlink_metadata(tok_path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(DaemonError::InvalidInput(
+            "refusing symlinked or non-regular daemon.token target",
+        ));
+    }
     if std::fs::rename(&tmp, tok_path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return Err(DaemonError::Io("failed renaming daemon.token"));
@@ -1394,6 +1528,7 @@ fn write_token_0600(tok_path: &Path, token: &KeyBytes) -> Result<(), DaemonError
     Ok(())
 }
 
+#[cfg(unix)]
 fn bind_secure_unix_socket(sock_path: &Path) -> Result<UnixListener, DaemonError> {
     if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
         if meta.file_type().is_symlink() {
@@ -1404,13 +1539,27 @@ fn bind_secure_unix_socket(sock_path: &Path) -> Result<UnixListener, DaemonError
     }
     let listener =
         UnixListener::bind(sock_path).map_err(|_| DaemonError::Io("failed binding unix socket"))?;
-    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600))
             .map_err(|_| DaemonError::Io("failed setting 0600 on unix socket"))?;
     }
     Ok(listener)
+}
+
+#[cfg(windows)]
+fn bind_secure_windows_pipe(pipe_path: &Path) -> Result<NamedPipeServer, DaemonError> {
+    let mut opts = ServerOptions::new();
+    opts.first_pipe_instance(true).reject_remote_clients(true);
+    opts.create(pipe_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied
+            || e.kind() == std::io::ErrorKind::AddrInUse
+        {
+            DaemonError::AlreadyRunning
+        } else {
+            DaemonError::Io("failed binding windows named pipe")
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -1440,4 +1589,27 @@ pub(crate) fn current_unix_uid() -> Result<u32, DaemonError> {
             .map_err(|_| DaemonError::Io("failed reading peer_cred for uid check"))?;
         Ok(cred.uid())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_pipe_tag_is_deterministic_hex32() {
+        let tag_a =
+            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\dev\AppData\Local\vaelsguard\run");
+        let tag_a2 =
+            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\dev\AppData\Local\vaelsguard\run");
+        let tag_b =
+            windows_pipe_tag_from_canon_bytes(br"\\?\C:\Users\other\AppData\Local\vaelsguard\run");
+        assert_eq!(tag_a, tag_a2);
+        assert_ne!(tag_a, tag_b);
+        assert_eq!(tag_a.len(), 32);
+        assert!(
+            tag_a
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+    }
 }

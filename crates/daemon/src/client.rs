@@ -7,7 +7,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use vaelsguard_core::KeyBytes;
 use zeroize::Zeroizing;
 
@@ -16,9 +19,9 @@ use crate::protocol::{
     DaemonRequest, DaemonResponse, ErrorBody, FLAG_DAEMON_TOKEN, Opcode, OwnedFrame, encode_frame,
     read_frame, write_frame,
 };
-use crate::server::{
-    agent_socket_path, current_unix_uid, daemon_token_path, default_runtime_dir, human_socket_path,
-};
+#[cfg(unix)]
+use crate::server::current_unix_uid;
+use crate::server::{agent_socket_path, daemon_token_path, default_runtime_dir, human_socket_path};
 
 const CLIENT_IO_TIMEOUT: Duration = Duration::from_secs(320);
 
@@ -33,7 +36,10 @@ enum ClientRole {
 /// Verifies `peer_cred().uid() == current_unix_uid()` on Unix before sending any credential,
 /// `daemon.token`, or `vgc_*` token over the wire.
 pub struct DaemonClient {
+    #[cfg(unix)]
     stream: UnixStream,
+    #[cfg(windows)]
+    stream: NamedPipeClient,
     role: ClientRole,
     daemon_token: Option<KeyBytes>,
     next_req_id: AtomicU64,
@@ -295,23 +301,51 @@ fn map_error_code(code: u16, _msg: &str) -> DaemonError {
     }
 }
 
+#[cfg(unix)]
 async fn connect_and_verify_peer(socket_path: &Path) -> Result<UnixStream, DaemonError> {
     let stream = UnixStream::connect(socket_path)
         .await
         .map_err(|_| DaemonError::Unavailable("failed connecting to daemon unix socket"))?;
-    #[cfg(unix)]
-    {
-        let cred = stream
-            .peer_cred()
-            .map_err(|_| DaemonError::Unauthorized("failed reading daemon socket peer_cred"))?;
-        if cred.uid() != current_unix_uid()? {
-            return Err(DaemonError::Unauthorized("daemon socket peer UID mismatch"));
-        }
+    let cred = stream
+        .peer_cred()
+        .map_err(|_| DaemonError::Unauthorized("failed reading daemon socket peer_cred"))?;
+    if cred.uid() != current_unix_uid()? {
+        return Err(DaemonError::Unauthorized("daemon socket peer UID mismatch"));
     }
     Ok(stream)
 }
 
+#[cfg(windows)]
+async fn connect_and_verify_peer(pipe_path: &Path) -> Result<NamedPipeClient, DaemonError> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let opts = ClientOptions::new();
+    for _ in 0..40 {
+        match opts.open(pipe_path) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(_) => {
+                return Err(DaemonError::Unavailable(
+                    "failed connecting to daemon named pipe",
+                ));
+            }
+        }
+    }
+    Err(DaemonError::Timeout("daemon named pipe busy"))
+}
+
 fn read_daemon_token_file(path: &Path) -> Result<KeyBytes, DaemonError> {
+    #[cfg(not(unix))]
+    {
+        let sym_meta = std::fs::symlink_metadata(path)
+            .map_err(|_| DaemonError::Unauthorized("failed stating daemon.token"))?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return Err(DaemonError::Unauthorized(
+                "daemon.token is not a regular non-symlink file",
+            ));
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]

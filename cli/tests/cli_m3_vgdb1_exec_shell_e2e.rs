@@ -384,7 +384,11 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
 
     // Compile allowlisted probe binary for AgentExec tests
     let probe_src = dir.path().join("probe_m3.rs");
-    let probe_bin = dir.path().join("probe_m3");
+    let probe_bin = dir.path().join(if cfg!(windows) {
+        "probe_m3.exe"
+    } else {
+        "probe_m3"
+    });
     std::fs::write(
         &probe_src,
         r#"
@@ -920,40 +924,43 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         "trust quote_dir",
     );
 
-    let vg_dir = Path::new(vg_bin()).parent().unwrap();
-    let path_with_vg = format!(
-        "{}:{}",
-        vg_dir.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    for sh_bin in ["bash", "sh"] {
-        let script = format!(
-            "set -eu\n\
-             eval \"$(vaelsguard shell hook {sh_bin})\"\n\
-             cd \"{}\"\n\
-             _fail42() {{ return 42; }}\n\
-             set +e\n\
-             _fail42\n\
-             _vaelsguard_hook\n\
-             rc=$?\n\
-             set -e\n\
-             printf '%s|%s' \"$rc\" \"$QUOTE_VAR\"\n",
-            quote_dir.display()
+    #[cfg(unix)]
+    {
+        let vg_dir = Path::new(vg_bin()).parent().unwrap();
+        let path_with_vg = format!(
+            "{}:{}",
+            vg_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
         );
-        let sh_out = Command::new(sh_bin)
-            .args(["-c", &script])
-            .env("PATH", &path_with_vg)
-            .env("VAELSGUARD_CONFIG_DIR", &cfg_dir)
-            .env("VAELSGUARD_DATA_DIR", &data_dir)
-            .env("VAELSGUARD_RUNTIME_DIR", rt_str)
-            .output()
-            .expect("run live shell hook");
-        assert_ok(&sh_out, &format!("live {sh_bin} hook"));
-        assert_eq!(
-            String::from_utf8_lossy(&sh_out.stdout),
-            "42|it's\nline2",
-            "{sh_bin} hook must preserve exit code 42 and single-quote/newline value"
-        );
+        for sh_bin in ["bash", "sh"] {
+            let script = format!(
+                "set -eu\n\
+                 eval \"$(vaelsguard shell hook {sh_bin})\"\n\
+                 cd \"{}\"\n\
+                 _fail42() {{ return 42; }}\n\
+                 set +e\n\
+                 _fail42\n\
+                 _vaelsguard_hook\n\
+                 rc=$?\n\
+                 set -e\n\
+                 printf '%s|%s' \"$rc\" \"$QUOTE_VAR\"\n",
+                quote_dir.display()
+            );
+            let sh_out = Command::new(sh_bin)
+                .args(["-c", &script])
+                .env("PATH", &path_with_vg)
+                .env("VAELSGUARD_CONFIG_DIR", &cfg_dir)
+                .env("VAELSGUARD_DATA_DIR", &data_dir)
+                .env("VAELSGUARD_RUNTIME_DIR", rt_str)
+                .output()
+                .expect("run live shell hook");
+            assert_ok(&sh_out, &format!("live {sh_bin} hook"));
+            assert_eq!(
+                String::from_utf8_lossy(&sh_out.stdout),
+                "42|it's\nline2",
+                "{sh_bin} hook must preserve exit code 42 and single-quote/newline value"
+            );
+        }
     }
 
     rt_tokio.block_on(server.shutdown());
@@ -1569,7 +1576,11 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
 
     // (d) `vg x` scrubs variables listed in inherited `__VAELSGUARD_EXPORTED` and `PSModulePath`.
     let probe_src = dir.path().join("probe_m6.rs");
-    let probe_bin = dir.path().join("probe_m6");
+    let probe_bin = dir.path().join(if cfg!(windows) {
+        "probe_m6.exe"
+    } else {
+        "probe_m6"
+    });
     std::fs::write(
         &probe_src,
         r#"
