@@ -1609,6 +1609,7 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(backend.agent_policies()[0].revoked_at.is_some());
 
     // 7. age Export / Import + .vgdb Merge into personal.vgdb.
+    #[allow(deprecated)]
     let age_id = age::x25519::Identity::generate();
     let age_recip = age_id.to_public().to_string();
     let age_sec = SecretText::new(age_id.to_string().expose_secret());

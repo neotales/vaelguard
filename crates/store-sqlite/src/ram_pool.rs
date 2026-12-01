@@ -1182,7 +1182,7 @@ fn ram_worker_loop(
             RamCommand::Snapshot { reply } => {
                 let res = state
                     .conn
-                    .as_ref()
+                    .as_mut()
                     .ok_or(StoreError::Store)
                     .and_then(serialize_conn_zeroizing);
                 let _ = reply.send(res);
@@ -1190,7 +1190,7 @@ fn ram_worker_loop(
             RamCommand::SnapshotFull { reply } => {
                 let res = state
                     .conn
-                    .as_ref()
+                    .as_mut()
                     .ok_or(StoreError::Store)
                     .and_then(build_full_snapshot);
                 let _ = reply.send(res);
@@ -1204,8 +1204,8 @@ fn ram_worker_loop(
 }
 
 fn handle_worker_roundtrip(state: &mut WorkerState) -> Result<(), StoreError> {
-    let old_conn = state.conn.take().ok_or(StoreError::Store)?;
-    let bytes = serialize_conn_zeroizing(&old_conn)?;
+    let mut old_conn = state.conn.take().ok_or(StoreError::Store)?;
+    let bytes = serialize_conn_zeroizing(&mut old_conn)?;
     drop(old_conn);
     let new_conn = init_deserialized_connection(bytes).map_err(|_| StoreError::Corrupt)?;
     state.last_total_changes = new_conn.total_changes();
@@ -1228,7 +1228,7 @@ fn handle_worker_execute(
     }
     let conn = state
         .conn
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| DbError::new(ErrorKind::Connection))?;
     let changed = if parameters.is_empty() && is_busy_timeout_assignment(sql) {
         conn.execute_batch(sql).map_err(|e| map_write_error(&e))?;
@@ -1276,15 +1276,14 @@ fn handle_worker_fetch(
         .ok_or_else(|| DbError::new(ErrorKind::Connection))?;
     let mut stmt = conn.prepare_cached(sql).map_err(|e| map_write_error(&e))?;
     bind_parameters(&mut stmt, parameters)?;
-    let borrowed_columns = stmt.columns();
-    let column_name_bytes = borrowed_columns
-        .iter()
-        .try_fold(0usize, |total, col| total.checked_add(col.name().len()))
-        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
-    let columns: Vec<(String, DbType)> = borrowed_columns
-        .into_iter()
+    let columns: Vec<(String, DbType)> = stmt
+        .columns()
         .map(|col| (col.name().to_owned(), null_type(col.decl_type())))
         .collect();
+    let column_name_bytes = columns
+        .iter()
+        .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
+        .ok_or_else(|| DbError::new(ErrorKind::Overflow))?;
 
     let mut rows = stmt.raw_query();
     let mut result = Vec::new();
@@ -1317,16 +1316,18 @@ fn handle_worker_script(
     }
     let conn = state
         .conn
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| DbError::new(ErrorKind::Connection))?;
-    let mut batch = Batch::new(conn, sql);
-    while let Some(mut stmt) = batch
-        .next()
-        .map_err(|_| DbError::new(ErrorKind::WriteOutcomeUnknown))?
     {
-        stmt.raw_query()
+        let mut batch = Batch::new(conn, sql);
+        while let Some(mut stmt) = batch
             .next()
-            .map_err(|_| DbError::new(ErrorKind::WriteOutcomeUnknown))?;
+            .map_err(|_| DbError::new(ErrorKind::WriteOutcomeUnknown))?
+        {
+            stmt.raw_query()
+                .next()
+                .map_err(|_| DbError::new(ErrorKind::WriteOutcomeUnknown))?;
+        }
     }
 
     if in_tx {
@@ -1373,7 +1374,7 @@ fn handle_worker_commit(
 ) -> Result<(bool, Option<RamSnapshot>), DbError> {
     let conn = state
         .conn
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| DbError::new(ErrorKind::Connection))?;
     let tx_dirty = (conn.total_changes() != state.last_total_changes) || state.tx_wrote_ddl;
 
@@ -1428,7 +1429,7 @@ fn handle_worker_rollback(state: &mut WorkerState) -> Result<(), DbError> {
     res
 }
 
-fn serialize_conn_zeroizing(conn: &Connection) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+fn serialize_conn_zeroizing(conn: &mut Connection) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     let data = conn.serialize(MAIN_DB).map_err(|_| StoreError::Store)?;
     let mut out = Zeroizing::new(Vec::with_capacity(data.len()));
     out.extend_from_slice(&data);
@@ -1486,7 +1487,7 @@ fn read_slots_and_hints(
     Ok((slots, hints))
 }
 
-fn build_full_snapshot(conn: &Connection) -> Result<RamSnapshot, StoreError> {
+fn build_full_snapshot(conn: &mut Connection) -> Result<RamSnapshot, StoreError> {
     let sqlite_bytes = serialize_conn_zeroizing(conn)?;
     let (slots, hints) = read_slots_and_hints(conn)?;
     Ok(RamSnapshot {
@@ -1511,15 +1512,14 @@ pub(crate) fn query_rusqlite_rows(
     limit: RowLimit,
 ) -> Result<Vec<Row>, StoreError> {
     let mut stmt = conn.prepare_cached(sql).map_err(|_| StoreError::Store)?;
-    let borrowed_columns = stmt.columns();
-    let column_name_bytes = borrowed_columns
-        .iter()
-        .try_fold(0usize, |total, col| total.checked_add(col.name().len()))
-        .ok_or(StoreError::Store)?;
-    let columns: Vec<(String, DbType)> = borrowed_columns
-        .into_iter()
+    let columns: Vec<(String, DbType)> = stmt
+        .columns()
         .map(|col| (col.name().to_owned(), null_type(col.decl_type())))
         .collect();
+    let column_name_bytes = columns
+        .iter()
+        .try_fold(0usize, |total, (name, _)| total.checked_add(name.len()))
+        .ok_or(StoreError::Store)?;
     let mut rows = stmt.query(params).map_err(|_| StoreError::Store)?;
     let mut result = Vec::new();
     let mut bytes = 0usize;

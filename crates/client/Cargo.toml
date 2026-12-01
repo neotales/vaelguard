@@ -9,7 +9,7 @@ authors.workspace = true
 description = "Unified client SDK for remote vaelsguard-server HTTP API, local single-user SQLite vaults, and bidirectional sync."
 
 [dependencies]
-age = { version = "0.12.1", default-features = false, features = ["armor", "ssh"] }
+age = { version = "0.13.0", default-features = false, features = ["armor", "legacy", "ssh"] }
 arboard = { version = "3.7.0", default-features = false, features = ["wayland-data-control"] }
 async-trait = "0.1.92"
 base64.workspace = true
