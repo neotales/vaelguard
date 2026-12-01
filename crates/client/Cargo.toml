@@ -43,9 +43,6 @@ zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7.0"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Security_Credentials"] }
-
 [dev-dependencies]
 axum = "0.8.9"
 ed25519-dalek = "3.0.0"

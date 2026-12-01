@@ -208,6 +208,14 @@ impl DaemonState {
 }
 
 /// Running split-socket local daemon handle (`daemon.sock` + `agent.sock`).
+///
+/// # Security Boundary (Windows Named Pipes)
+///
+/// On Windows, Named Pipes enforce `reject_remote_clients(true)` and require the per-instance
+/// 32-byte `daemon.token` on the human pipe (and `vgc_*` tokens on the agent pipe). Because
+/// `vaelsguard-daemon` operates under `#![forbid(unsafe_code)]`, this provides a single-user local
+/// security boundary; multi-user SID/DACL enforcement requires a dedicated audited Win32 FFI
+/// wrapper.
 pub struct DaemonServer {
     runtime_dir: PathBuf,
     daemon_token: KeyBytes,
@@ -512,6 +520,18 @@ fn spawn_accept_loop_windows(
                 }
                 res = server.connect() => {
                     if res.is_err() {
+                        let _ = server.disconnect();
+                        drop(server);
+                        tokio::select! {
+                            () = wait_for_shutdown(&mut shutdown_rx) => break,
+                            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                        }
+                        let mut next_opts = ServerOptions::new();
+                        next_opts.reject_remote_clients(true);
+                        server = match next_opts.create(&pipe_path) {
+                            Ok(next) => next,
+                            Err(_) => break,
+                        };
                         continue;
                     }
                     let connected = server;

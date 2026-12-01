@@ -38,15 +38,18 @@ const BANNED_SHELLS_AND_INTERPRETERS: &[&str] = &[
     "busybox",
     "cmd",
     "powershell",
+    "powershell_ise",
     "pwsh",
     "wscript",
     "cscript",
     "mshta",
     "env",
     "printenv",
+    "py",
     "python",
     "python2",
     "python3",
+    "wsl",
     "node",
     "nodejs",
     "perl",
@@ -199,7 +202,7 @@ fn validate_windows_command_path(cmd: &str) -> Result<&str, StoreError> {
         return Err(StoreError::Invalid);
     }
     for seg in tail.split('\\') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
             return Err(StoreError::Invalid);
         }
     }
@@ -615,6 +618,16 @@ fn resolve_bound_policies<'a>(
     Ok(bound)
 }
 
+fn command_paths_match(policy_cmd: &str, runtime_cmd: &str) -> bool {
+    #[cfg(any(windows, test))]
+    if !policy_cmd.starts_with('/') && !runtime_cmd.starts_with('/') {
+        let a = policy_cmd.strip_prefix(r"\\?\").unwrap_or(policy_cmd);
+        let b = runtime_cmd.strip_prefix(r"\\?\").unwrap_or(runtime_cmd);
+        return a.eq_ignore_ascii_case(b);
+    }
+    policy_cmd == runtime_cmd
+}
+
 fn find_matching_deny(
     policies: &[VaultAgentPolicy],
     ctx: &AgentPolicyEvalContext<'_>,
@@ -651,7 +664,10 @@ fn find_matching_deny(
                 let cmd_denied = match ctx.command {
                     Some(cmd) => {
                         pol.allowed_commands.is_empty()
-                            || pol.allowed_commands.iter().any(|c| c == cmd)
+                            || pol
+                                .allowed_commands
+                                .iter()
+                                .any(|c| command_paths_match(c, cmd))
                     }
                     None => true,
                 };
@@ -683,9 +699,11 @@ fn find_matching_allow<'a>(
         let permitted = match ctx.capability {
             AgentCapability::UseSecret => {
                 AgentPolicyMatcher::allows_field(&pol.allowed_fields, ctx.field_name)
-                    && ctx
-                        .command
-                        .is_some_and(|cmd| pol.allowed_commands.iter().any(|c| c == cmd))
+                    && ctx.command.is_some_and(|cmd| {
+                        pol.allowed_commands
+                            .iter()
+                            .any(|c| command_paths_match(c, cmd))
+                    })
             }
             AgentCapability::ReadSecret => {
                 AgentPolicyMatcher::allows_field(&pol.allowed_fields, ctx.field_name)
@@ -741,6 +759,9 @@ mod tests {
             r"C:\foo\..\bar.exe",
             r"C:\foo\*.exe",
             r"C:\foo\bar.exe ",
+            r"C:\Windows\System32\cmd.exe.",
+            r"C:\Program Files \App\tool.exe",
+            r"C:\dir.\App\tool.exe",
             r"C:/foo/bar.exe",
             r"relative\tool.exe",
             r"C:tool.exe",
@@ -754,8 +775,12 @@ mod tests {
             "cmd.exe",
             "CMD.EXE",
             "powershell.exe",
+            "powershell_ise.exe",
             "pwsh.exe",
             "pwsh7.exe",
+            "py.exe",
+            "wsl.exe",
+            "WSL.EXE",
             "wscript.exe",
             "cscript.exe",
             "mshta.exe",
@@ -768,5 +793,155 @@ mod tests {
         }
         assert!(!is_banned_command_basename("psql.exe"));
         assert!(!is_banned_command_basename("db-probe.exe"));
+    }
+
+    #[test]
+    fn windows_verbatim_and_case_insensitive_command_matching() {
+        assert!(command_paths_match(
+            r"C:\Program Files\App\tool.exe",
+            r"\\?\C:\program files\app\tool.exe"
+        ));
+        assert!(command_paths_match(
+            r"\\?\C:\Program Files\App\tool.exe",
+            r"C:\program files\app\tool.exe"
+        ));
+        assert!(!command_paths_match(
+            r"C:\Program Files\App\tool.exe",
+            r"\\?\C:\program files\app\other.exe"
+        ));
+        assert!(!command_paths_match("/usr/bin/tool", "/usr/bin/Tool"));
+
+        let now = crate::Timestamp::from_unix_timestamp(1_700_000_000).unwrap();
+        let tenant_id = Id::from_u128(1);
+        let vault_id = Id::from_u128(2);
+        let item_id = Id::from_u128(3);
+        let path = VaultPath::parse("app/db").unwrap();
+        let allow = VaultAgentPolicy {
+            id: Id::from_u128(10),
+            tenant_id,
+            vault_id,
+            name: "allow-win".to_owned(),
+            description: None,
+            effect: GrantEffect::Allow,
+            priority: 1,
+            item_id: None,
+            folder_id: None,
+            include_subfolders: false,
+            path_pattern: Some("**".to_owned()),
+            tag_key: None,
+            tag_value: None,
+            can_use: true,
+            can_read_meta: false,
+            can_reveal: false,
+            can_write: false,
+            allowed_fields: vec!["password".to_owned()],
+            allowed_commands: vec![r"C:\Program Files\App\tool.exe".to_owned()],
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 0,
+        };
+        let ctx = AgentPolicyEvalContext {
+            tenant_id,
+            vault_id,
+            item_id: Some(item_id),
+            item_path: Some(&path),
+            folder_ancestors: &[],
+            tags: &[],
+            capability: AgentCapability::UseSecret,
+            field_name: Some("password"),
+            command: Some(r"\\?\C:\program files\app\tool.exe"),
+        };
+        assert_eq!(
+            find_matching_allow(&[&allow], &ctx).map(|p| p.id),
+            Some(allow.id)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn evaluate_agent_policies_matches_windows_verbatim_and_case() {
+        let now = crate::Timestamp::from_unix_timestamp(1_700_000_000).unwrap();
+        let tenant_id = Id::from_u128(1);
+        let vault_id = Id::from_u128(2);
+        let item_id = Id::from_u128(3);
+        let policy_id = Id::from_u128(10);
+        let deny_id = Id::from_u128(11);
+        let path = VaultPath::parse("app/db").unwrap();
+        let allow = VaultAgentPolicy {
+            id: policy_id,
+            tenant_id,
+            vault_id,
+            name: "allow-win".to_owned(),
+            description: None,
+            effect: GrantEffect::Allow,
+            priority: 1,
+            item_id: None,
+            folder_id: None,
+            include_subfolders: false,
+            path_pattern: Some("**".to_owned()),
+            tag_key: None,
+            tag_value: None,
+            can_use: true,
+            can_read_meta: false,
+            can_reveal: false,
+            can_write: false,
+            allowed_fields: vec!["password".to_owned()],
+            allowed_commands: vec![r"C:\Program Files\App\tool.exe".to_owned()],
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 0,
+        };
+        let deny = VaultAgentPolicy {
+            id: deny_id,
+            name: "deny-win".to_owned(),
+            effect: GrantEffect::Deny,
+            allowed_commands: vec![r"C:\PROGRAM FILES\APP\TOOL.EXE".to_owned()],
+            ..allow.clone()
+        };
+        let token = VaultAgentToken {
+            id: Id::from_u128(20),
+            tenant_id,
+            vault_id,
+            label: "tok".to_owned(),
+            token_prefix: "vgc_test".to_owned(),
+            token_hash: crate::KeyBytes::new([0u8; 32]),
+            policy_ids: vec![policy_id],
+            expires_at: None,
+            max_uses: None,
+            used_count: 0,
+            last_used_at: None,
+            created_at: now,
+            revoked_at: None,
+            row_version: 0,
+        };
+        let ctx = AgentPolicyEvalContext {
+            tenant_id,
+            vault_id,
+            item_id: Some(item_id),
+            item_path: Some(&path),
+            folder_ancestors: &[],
+            tags: &[],
+            capability: AgentCapability::UseSecret,
+            field_name: Some("password"),
+            command: Some(r"\\?\C:\program files\app\tool.exe"),
+        };
+        assert_eq!(
+            evaluate_agent_policies(&token, std::slice::from_ref(&allow), &ctx),
+            AgentPolicyDecision {
+                effect: GrantEffect::Allow,
+                matched_policy_id: Some(policy_id),
+            }
+        );
+        assert_eq!(
+            evaluate_agent_policies(&token, &[allow, deny], &ctx),
+            AgentPolicyDecision {
+                effect: GrantEffect::Deny,
+                matched_policy_id: Some(deny_id),
+            }
+        );
     }
 }
