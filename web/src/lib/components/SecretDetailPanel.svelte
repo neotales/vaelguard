@@ -370,9 +370,7 @@
 				purge
 			);
 			hideAndWipe();
-			ondeleted(
-				purge ? `Purged ${detail.secret.path}.` : `Moved ${detail.secret.path} to trash.`
-			);
+			ondeleted(purge ? `Purged ${detail.secret.path}.` : `Moved ${detail.secret.path} to trash.`);
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
 				onunauthorized();
@@ -1018,7 +1016,8 @@
 				{:else}
 					<ul class="flex flex-col gap-1.5">
 						{#each detail.links as link (`${link.link_kind}:${link.source_id}:${link.target_id}`)}
-							{@const otherId = link.source_id === detail.secret.id ? link.target_id : link.source_id}
+							{@const otherId =
+								link.source_id === detail.secret.id ? link.target_id : link.source_id}
 							{@const otherSecret = vaultSecrets.find((i) => i.id === otherId)}
 							<li
 								class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border px-2.5 py-1.5 text-xs"
@@ -1060,9 +1059,9 @@
 							</select>
 						</div>
 						<div class="flex min-w-0 flex-1 flex-col gap-1">
-							<label for="link-target" class="text-[11px] text-muted-foreground"
-								>Target Secret</label
-							>
+							<label for="link-target" class="text-[11px] text-muted-foreground">
+								Target Secret
+							</label>
 							<select
 								id="link-target"
 								bind:value={linkTargetId}
