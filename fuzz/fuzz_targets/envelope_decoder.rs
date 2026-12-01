@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{Id, KeyBytes, SecretBytes, VaultItemKind};
+use vaelsguard_core::{Id, KeyBytes, SecretBytes, VaultSecretKind};
 use vaelsguard_seal::{
     AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, MAX_DECODED_INNER_BYTES,
     OpenLimits, SealConfig, VgEnvelope, WriteKdfConfig, parse_header,
@@ -119,10 +119,10 @@ fuzz_target!(|data: &[u8]| {
                 Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 5]);
             let outer_dek_id =
                 Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 6]);
-            let outer_aad = ContextAad::outer_item_version(
+            let outer_aad = ContextAad::outer_secret_version(
                 tid,
                 vid,
-                VaultItemKind::Secret,
+                VaultSecretKind::Secret,
                 iid,
                 ver_id,
                 1,
@@ -132,10 +132,10 @@ fuzz_target!(|data: &[u8]| {
                 1,
             )
             .expect("outer aad");
-            let swapped_outer_aad = ContextAad::outer_item_version(
+            let swapped_outer_aad = ContextAad::outer_secret_version(
                 tid,
                 vid,
-                VaultItemKind::Secret,
+                VaultSecretKind::Secret,
                 iid,
                 ver_id,
                 2,

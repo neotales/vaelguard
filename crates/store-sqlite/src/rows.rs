@@ -3,15 +3,16 @@
 use neotales_dbapi::Row;
 use vaelsguard_core::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, ItemLinkKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
-    LocalFactorKind, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SlotLayer,
-    StoreError, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta,
-    VaultAudit, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant,
-    VaultIcon, VaultIconKind, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion,
-    VaultItemVersionMeta, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint,
-    VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecretTag, VaultSlug,
-    VaultSyncCursor, VaultSyncRemote, parse_agent_allowed_commands, parse_agent_allowed_fields,
-    parse_agent_policy_ids, parse_canonical_permissions, validate_agent_policy,
+    GrantPrincipalKind, GrantScopeKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
+    LocalFactorKind, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SecretLinkKind,
+    SlotLayer, StoreError, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment,
+    VaultAttachmentMeta, VaultAudit, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy,
+    VaultFolder, VaultGrant, VaultIcon, VaultIconKind, VaultKeyMeta, VaultKeySlot, VaultKind,
+    VaultLocalFactorHint, VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex, VaultPath,
+    VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretTag, VaultSecretVersion,
+    VaultSecretVersionMeta, VaultSlug, VaultSyncCursor, VaultSyncRemote,
+    parse_agent_allowed_commands, parse_agent_allowed_fields, parse_agent_policy_ids,
+    parse_canonical_permissions, validate_agent_policy,
 };
 
 use crate::params::{
@@ -93,17 +94,17 @@ pub fn row_to_folder(row: &Row) -> Result<VaultFolder, StoreError> {
     })
 }
 
-pub fn row_to_item(row: &Row) -> Result<VaultItem, StoreError> {
-    let item_kind: String = row.read("item_kind").map_err(map_db_error)?;
+pub fn row_to_secret(row: &Row) -> Result<VaultSecret, StoreError> {
+    let secret_kind: String = row.read("item_kind").map_err(map_db_error)?;
     let path: String = row.read("path").map_err(map_db_error)?;
     let created_by_kind: String = row.read("created_by_kind").map_err(map_db_error)?;
     let updated_by_kind: String = row.read("updated_by_kind").map_err(map_db_error)?;
-    Ok(VaultItem {
+    Ok(VaultSecret {
         id: read_id(row, "id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         folder_id: read_opt_id(row, "folder_id")?,
-        item_kind: VaultItemKind::parse(&item_kind)?,
+        secret_kind: VaultSecretKind::parse(&secret_kind)?,
         path: VaultPath::parse(&path).map_err(|_| StoreError::Corrupt)?,
         title: row.read("title").map_err(map_db_error)?,
         icon_id: row.read("icon_id").map_err(map_db_error)?,
@@ -130,16 +131,16 @@ pub fn parse_field_manifest(raw: Option<String>) -> Result<Option<Vec<String>>, 
         .transpose()
 }
 
-pub fn row_to_item_version(row: &Row) -> Result<VaultItemVersion, StoreError> {
-    let item_kind: String = row.read("item_kind").map_err(map_db_error)?;
+pub fn row_to_secret_version(row: &Row) -> Result<VaultSecretVersion, StoreError> {
+    let secret_kind: String = row.read("item_kind").map_err(map_db_error)?;
     let created_by_kind: String = row.read("created_by_kind").map_err(map_db_error)?;
     let manifest_raw: Option<String> = row.read("field_manifest").map_err(map_db_error)?;
-    Ok(VaultItemVersion {
+    Ok(VaultSecretVersion {
         id: read_id(row, "id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
-        item_id: read_id(row, "item_id")?,
-        item_kind: VaultItemKind::parse(&item_kind)?,
+        secret_id: read_id(row, "item_id")?,
+        secret_kind: VaultSecretKind::parse(&secret_kind)?,
         version_num: read_u64(row, "version_num")?,
         dek_id: read_id(row, "dek_id")?,
         dek_epoch: read_u32(row, "dek_epoch")?,
@@ -153,12 +154,12 @@ pub fn row_to_item_version(row: &Row) -> Result<VaultItemVersion, StoreError> {
     })
 }
 
-pub fn row_to_item_version_meta(row: &Row) -> Result<VaultItemVersionMeta, StoreError> {
+pub fn row_to_secret_version_meta(row: &Row) -> Result<VaultSecretVersionMeta, StoreError> {
     let created_by_kind: String = row.read("created_by_kind").map_err(map_db_error)?;
     let manifest_raw: Option<String> = row.read("field_manifest").map_err(map_db_error)?;
-    Ok(VaultItemVersionMeta {
+    Ok(VaultSecretVersionMeta {
         id: read_id(row, "id")?,
-        item_id: read_id(row, "item_id")?,
+        secret_id: read_id(row, "item_id")?,
         version_num: read_u64(row, "version_num")?,
         dek_id: read_id(row, "dek_id")?,
         dek_epoch: read_u32(row, "dek_epoch")?,
@@ -175,7 +176,7 @@ pub fn row_to_key_meta(row: &Row) -> Result<VaultKeyMeta, StoreError> {
     let usage: String = row.read("key_usage").map_err(map_db_error)?;
     let visibility: String = row.read("visibility").map_err(map_db_error)?;
     Ok(VaultKeyMeta {
-        item_id: read_id(row, "item_id")?,
+        secret_id: read_id(row, "item_id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         key_usage: KeyUsage::parse(&usage)?,
@@ -193,7 +194,7 @@ pub fn row_to_key_meta(row: &Row) -> Result<VaultKeyMeta, StoreError> {
 pub fn row_to_cert_meta(row: &Row) -> Result<VaultCertMeta, StoreError> {
     let encoding: String = row.read("encoding").map_err(map_db_error)?;
     Ok(VaultCertMeta {
-        item_id: read_id(row, "item_id")?,
+        secret_id: read_id(row, "item_id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         encoding: CertEncoding::parse(&encoding)?,
@@ -207,18 +208,18 @@ pub fn row_to_cert_meta(row: &Row) -> Result<VaultCertMeta, StoreError> {
     })
 }
 
-pub fn row_to_item_link(row: &Row) -> Result<VaultItemLink, StoreError> {
+pub fn row_to_secret_link(row: &Row) -> Result<VaultSecretLink, StoreError> {
     let link_kind: String = row.read("link_kind").map_err(map_db_error)?;
     let source_kind: String = row.read("source_kind").map_err(map_db_error)?;
     let target_kind: String = row.read("target_kind").map_err(map_db_error)?;
-    Ok(VaultItemLink {
+    Ok(VaultSecretLink {
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
-        link_kind: ItemLinkKind::parse(&link_kind)?,
+        link_kind: SecretLinkKind::parse(&link_kind)?,
         source_id: read_id(row, "source_id")?,
-        source_kind: VaultItemKind::parse(&source_kind)?,
+        source_kind: VaultSecretKind::parse(&source_kind)?,
         target_id: read_id(row, "target_id")?,
-        target_kind: VaultItemKind::parse(&target_kind)?,
+        target_kind: VaultSecretKind::parse(&target_kind)?,
         created_at: read_ts(row, "created_at")?,
     })
 }
@@ -283,7 +284,10 @@ pub fn row_to_change_log(row: &Row) -> Result<VaultChangeLog, StoreError> {
         folder_id: read_opt_id(row, "folder_id")?,
         entity_kind: ChangeEntityKind::parse(&entity_kind)?,
         entity_id: read_id(row, "entity_id")?,
-        item_kind: item_kind.as_deref().map(VaultItemKind::parse).transpose()?,
+        secret_kind: item_kind
+            .as_deref()
+            .map(VaultSecretKind::parse)
+            .transpose()?,
         op: ChangeOp::parse(&op)?,
         created_at: read_ts(row, "created_at")?,
     })
@@ -348,7 +352,7 @@ pub fn row_to_grant(row: &Row) -> Result<VaultGrant, StoreError> {
         vault_id: read_id(row, "vault_id")?,
         scope_kind: GrantScopeKind::parse(&scope_kind)?,
         folder_id: read_opt_id(row, "folder_id")?,
-        item_id: read_opt_id(row, "item_id")?,
+        secret_id: read_opt_id(row, "item_id")?,
         principal_kind: GrantPrincipalKind::parse(&principal_kind)?,
         principal_id: read_id(row, "principal_id")?,
         effect: GrantEffect::parse(&effect)?,
@@ -412,7 +416,7 @@ pub fn row_to_tag(row: &Row) -> Result<VaultSecretTag, StoreError> {
     let tag = VaultSecretTag {
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
-        item_id: read_id(row, "item_id")?,
+        secret_id: read_id(row, "item_id")?,
         tag_key: row.read("tag_key").map_err(map_db_error)?,
         tag_value,
         created_at: read_ts(row, "created_at")?,
@@ -427,7 +431,7 @@ pub fn row_to_attachment_meta(row: &Row) -> Result<VaultAttachmentMeta, StoreErr
         id: read_id(row, "id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
-        item_id: read_id(row, "item_id")?,
+        secret_id: read_id(row, "item_id")?,
         dek_id: read_id(row, "dek_id")?,
         dek_epoch: read_u32(row, "dek_epoch")?,
         outer_dek_id: read_opt_id(row, "outer_dek_id")?,
@@ -450,7 +454,7 @@ pub fn row_to_attachment(row: &Row) -> Result<VaultAttachment, StoreError> {
 #[allow(dead_code)]
 pub fn row_to_passkey_index(row: &Row) -> Result<VaultPasskeyIndex, StoreError> {
     Ok(VaultPasskeyIndex {
-        item_id: read_id(row, "item_id")?,
+        secret_id: read_id(row, "item_id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         dek_epoch: read_u32(row, "dek_epoch")?,
@@ -474,7 +478,7 @@ pub fn row_to_agent_policy(row: &Row) -> Result<VaultAgentPolicy, StoreError> {
         effect: GrantEffect::parse(&effect_str)?,
         folder_id: read_opt_id(row, "folder_id")?,
         include_subfolders: read_bool(row, "include_subfolders")?,
-        item_id: read_opt_id(row, "item_id")?,
+        secret_id: read_opt_id(row, "item_id")?,
         path_pattern: row.read("path_pattern").map_err(map_db_error)?,
         tag_key: row.read("tag_key").map_err(map_db_error)?,
         tag_value: row.read("tag_value").map_err(map_db_error)?,

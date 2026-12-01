@@ -105,13 +105,13 @@ interface VaultInfo {
 	name: string;
 }
 
-interface ItemSummary {
+interface SecretSummary {
 	id: string;
 	path: string;
-	item_kind: string;
+	secret_kind: string;
 }
 
-interface ItemLinkInfo {
+interface SecretLinkInfo {
 	link_kind: string;
 	source_id: string;
 	target_id: string;
@@ -603,14 +603,14 @@ async function cliJson<T>(
 	return JSON.parse(res.stdout) as T;
 }
 
-async function cliItemExists(
+async function cliSecretExists(
 	cliBin: string,
 	globalArgs: readonly string[],
 	kindCmd: string,
-	itemPath: string,
+	secretPath: string,
 	env?: Record<string, string | undefined>
 ): Promise<boolean> {
-	const res = await runCapture(cliBin, ['--json', ...globalArgs, kindCmd, 'get', itemPath], {
+	const res = await runCapture(cliBin, ['--json', ...globalArgs, kindCmd, 'get', secretPath], {
 		env,
 		allowFailure: true
 	});
@@ -1074,12 +1074,12 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		throw new Error('Failed to create or locate prod/db group');
 	}
 
-	const localItems = await cliJson<ItemSummary[]>(
+	const localSecrets = await cliJson<SecretSummary[]>(
 		cliBin,
 		['--password-env', 'DEMO_PERSONAL_VGDB_PASS', 'ls'],
 		personalPassEnv
 	);
-	if (!localItems.some((i) => i.path === 'prod/db/primary')) {
+	if (!localSecrets.some((i) => i.path === 'prod/db/primary')) {
 		await runCapture(
 			cliBin,
 			[
@@ -1207,7 +1207,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	}
 
 	// TOTP login seeding (verified passwordlessly via daemon `vaelsguard otp` in step 4)
-	if (!localItems.some((i) => i.path === 'logins/demo-totp')) {
+	if (!localSecrets.some((i) => i.path === 'logins/demo-totp')) {
 		await runCapture(
 			cliBin,
 			[
@@ -1236,7 +1236,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	}
 
 	// Offline HIBP breach check (`leak --all --hashlist`)
-	if (!localItems.some((i) => i.path === 'logins/leaked-sample')) {
+	if (!localSecrets.some((i) => i.path === 'logins/leaked-sample')) {
 		await runCapture(
 			cliBin,
 			[
@@ -1424,15 +1424,15 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		}
 
 		// 4. Passwordless daemon-backed operations while the daemon owns personal.vgdb
-		const daemonItems = await cliJson<ItemSummary[]>(
+		const daemonSecrets = await cliJson<SecretSummary[]>(
 			cliBin,
 			['ls', '--socket-dir', LOCAL_V2_SOCK_DIR],
 			buildLocalV2Env()
 		);
-		if (!daemonItems.some((i) => i.path === 'prod/db/primary')) {
-			throw new Error('Daemon `ls` missing seeded item prod/db/primary');
+		if (!daemonSecrets.some((i) => i.path === 'prod/db/primary')) {
+			throw new Error('Daemon `ls` missing seeded secret prod/db/primary');
 		}
-		if (!daemonItems.some((i) => i.path === 'ops/daemon-note')) {
+		if (!daemonSecrets.some((i) => i.path === 'ops/daemon-note')) {
 			await runCapture(
 				cliBin,
 				[
@@ -1694,7 +1694,7 @@ async function runSmokeChecks(
 			`Smoke check GET /api/v1/vaults/prod-infra/secrets failed (${secretsResp.status})`
 		);
 	}
-	const secretsList = (await secretsResp.json()) as { items: ItemSummary[] };
+	const secretsList = (await secretsResp.json()) as { items: SecretSummary[] };
 	const paths = new Set(secretsList.items.map((i) => i.path));
 	if (!paths.has('db/postgres') || !paths.has('stripe/webhook-secret')) {
 		throw new Error(`Smoke check missing expected secrets in prod-infra: ${[...paths].join(', ')}`);
@@ -1722,7 +1722,7 @@ async function runSmokeChecks(
 	}
 
 	// Verify local VACUUM INTO backup opens cleanly with 2FA factors.
-	const backupItems = await cliJson<{ items?: ItemSummary[] } | ItemSummary[]>(
+	const backupItems = await cliJson<{ items?: SecretSummary[] } | SecretSummary[]>(
 		cliBin,
 		[
 			'--local-db',
@@ -1748,12 +1748,12 @@ async function runSmokeChecks(
 	if (!ageText.includes('-----BEGIN AGE ENCRYPTED FILE-----')) {
 		throw new Error('Smoke check failed: personal-backup.age missing armored age header');
 	}
-	const workItems = await cliJson<ItemSummary[]>(
+	const workSecrets = await cliJson<SecretSummary[]>(
 		cliBin,
 		['--local-db', WORK_VGDB, '--password-env', 'DEMO_WORK_VGDB_PASS', '--vault', 'default', 'ls'],
 		buildLocalV2Env({ DEMO_WORK_VGDB_PASS: WORK_VGDB_PASS })
 	);
-	if (!workItems.some((i) => i.path === 'prod/db/primary')) {
+	if (!workSecrets.some((i) => i.path === 'prod/db/primary')) {
 		throw new Error('Smoke check failed: work.vgdb missing imported/merged prod/db/primary');
 	}
 
@@ -2049,7 +2049,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			);
 		}
 
-		if (!(await cliItemExists(cliBin, prodArgs, 'secret', 'stripe/webhook-secret', remoteEnv))) {
+		if (!(await cliSecretExists(cliBin, prodArgs, 'secret', 'stripe/webhook-secret', remoteEnv))) {
 			await runCapture(
 				cliBin,
 				[
@@ -2072,7 +2072,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		}
 
 		// 2. Certificate: tls/api-gateway
-		if (!(await cliItemExists(cliBin, prodArgs, 'cert', 'tls/api-gateway', remoteEnv))) {
+		if (!(await cliSecretExists(cliBin, prodArgs, 'cert', 'tls/api-gateway', remoteEnv))) {
 			await runCapture(
 				cliBin,
 				[
@@ -2102,7 +2102,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		}
 
 		// 3. Keys: ssh/deploy-prod & tls/api-gateway-key linked via cert_key
-		if (!(await cliItemExists(cliBin, prodArgs, 'key', 'ssh/deploy-prod', remoteEnv))) {
+		if (!(await cliSecretExists(cliBin, prodArgs, 'key', 'ssh/deploy-prod', remoteEnv))) {
 			await runCapture(
 				cliBin,
 				[
@@ -2127,7 +2127,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			);
 		}
 
-		if (!(await cliItemExists(cliBin, prodArgs, 'key', 'tls/api-gateway-key', remoteEnv))) {
+		if (!(await cliSecretExists(cliBin, prodArgs, 'key', 'tls/api-gateway-key', remoteEnv))) {
 			await runCapture(
 				cliBin,
 				[
@@ -2150,25 +2150,25 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			);
 		}
 
-		const certItem = await cliJson<{ item: ItemSummary }>(
+		const certSecret = await cliJson<{ secret: SecretSummary }>(
 			cliBin,
 			[...prodArgs, 'cert', 'get', 'tls/api-gateway'],
 			remoteEnv
 		);
-		const tlsKeyItem = await cliJson<{ item: ItemSummary }>(
+		const tlsKeySecret = await cliJson<{ secret: SecretSummary }>(
 			cliBin,
 			[...prodArgs, 'key', 'get', 'tls/api-gateway-key'],
 			remoteEnv
 		);
-		const linksResp = await session.json<{ links: ItemLinkInfo[] }>(
+		const linksResp = await session.json<{ links: SecretLinkInfo[] }>(
 			'GET',
 			`/api/v1/vaults/${prodVault.id}/links`
 		);
 		const alreadyLinked = linksResp.links.some(
 			(l) =>
 				l.link_kind === 'cert_key' &&
-				l.source_id === certItem.item.id &&
-				l.target_id === tlsKeyItem.item.id
+				l.source_id === certSecret.secret.id &&
+				l.target_id === tlsKeySecret.secret.id
 		);
 		if (!alreadyLinked) {
 			await runCapture(
@@ -2179,7 +2179,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		}
 
 		// 4. Login: ops/grafana-admin
-		if (!(await cliItemExists(cliBin, prodArgs, 'login', 'ops/grafana-admin', remoteEnv))) {
+		if (!(await cliSecretExists(cliBin, prodArgs, 'login', 'ops/grafana-admin', remoteEnv))) {
 			await runCapture(
 				cliBin,
 				[
@@ -2208,7 +2208,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		}
 
 		// 5. Note: runbooks/incident-recovery
-		if (!(await cliItemExists(cliBin, prodArgs, 'note', 'runbooks/incident-recovery', remoteEnv))) {
+		if (!(await cliSecretExists(cliBin, prodArgs, 'note', 'runbooks/incident-recovery', remoteEnv))) {
 			await runCapture(
 				cliBin,
 				[
@@ -2279,7 +2279,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		}
 
 		const localVaultArgs = [...localGlobal, '--vault', 'personal-laptop'];
-		if (!(await cliItemExists(cliBin, localVaultArgs, 'secret', 'laptop/wifi-recovery', localEnv))) {
+		if (!(await cliSecretExists(cliBin, localVaultArgs, 'secret', 'laptop/wifi-recovery', localEnv))) {
 			await runCapture(
 				cliBin,
 				[

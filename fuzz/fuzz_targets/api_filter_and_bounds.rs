@@ -1,7 +1,7 @@
 //! Fuzz `vaelsguard_server::parse_auth_channel` (dual-channel auth, mixed-auth rejection,
 //! exact redacted `Debug`), `/api/v1/**` query/filter parsers (`parse_items_query`,
 //! `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_row_version_query`,
-//! `parse_delete_item_query`, `parse_optional_item_id_query`), `parse_composite_link_id`,
+//! `parse_delete_secret_query`, `parse_optional_secret_id_query`), `parse_composite_link_id`,
 //! `decode_key_hex`, and `WireSecretBytes`/`Base64Bytes` JSON deserialization.
 
 #![no_main]
@@ -13,8 +13,8 @@ use vaelsguard_core::api::{Base64Bytes, MAX_WIRE_BYTES, WireSecretBytes};
 use vaelsguard_server::{
     AuthChannel, AuthChannelError, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, VersionSelector,
     decode_key_hex, parse_audit_query, parse_auth_channel, parse_changes_query,
-    parse_composite_link_id, parse_delete_item_query, parse_items_query,
-    parse_optional_item_id_query, parse_purge_query, parse_row_version_query,
+    parse_composite_link_id, parse_delete_secret_query, parse_items_query,
+    parse_optional_secret_id_query, parse_purge_query, parse_row_version_query,
     parse_version_selector,
 };
 
@@ -129,8 +129,8 @@ fuzz_target!(|data: &[u8]| {
 
         let _ = parse_purge_query(text);
         let _ = parse_row_version_query(text);
-        let _ = parse_delete_item_query(text);
-        let _ = parse_optional_item_id_query(text);
+        let _ = parse_delete_secret_query(text);
+        let _ = parse_optional_secret_id_query(text);
         let _ = parse_composite_link_id(text);
         match parse_version_selector(text) {
             Ok(VersionSelector::Latest) => assert_eq!(text, "latest"),

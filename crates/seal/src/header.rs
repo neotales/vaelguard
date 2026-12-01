@@ -416,11 +416,11 @@ impl HeaderExt {
         Ok(ext)
     }
 
-    /// Cross-check TLVs for a `vault_item_version.ciphertext` envelope (inner/single or outer).
+    /// Cross-check TLVs for a `vault_secret_versions.ciphertext` envelope (inner/single or outer).
     ///
     /// # Errors
     /// Returns [`SealError::Corrupt`] if `dek_epoch`/`dek_id` mismatch or slot-only TLVs appear.
-    pub fn validate_item_version(
+    pub fn validate_secret_version(
         &self,
         expected_dek_id: Id,
         expected_epoch: u32,

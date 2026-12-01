@@ -759,7 +759,7 @@ async fn handle_policy_add(
         }
         None => (None, None),
     };
-    let (item_id, path_pattern) = match entry_arg {
+    let (secret_id, path_pattern) = match entry_arg {
         Some(raw) => {
             if let Ok(id) = Id::parse_str(raw) {
                 (Some(id), None)
@@ -796,7 +796,7 @@ async fn handle_policy_add(
                             effect,
                             folder_id,
                             include_subfolders,
-                            item_id,
+                            secret_id,
                             path_pattern,
                             tag_key,
                             tag_value,
@@ -855,7 +855,7 @@ async fn handle_policy_add(
         effect,
         folder_id,
         include_subfolders,
-        item_id,
+        secret_id,
         path_pattern,
         tag_key,
         tag_value,

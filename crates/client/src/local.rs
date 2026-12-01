@@ -15,22 +15,22 @@ use sha2::{Digest, Sha256};
 use time::Duration;
 use url::Url;
 use vaelsguard_core::api::{
-    CertMetaDto, CertMetaInputDto, CreateItemRequestDto, FolderDto, ItemDetailDto, ItemLinkDto,
-    ItemPayloadDto, ItemSummaryDto, KeyMetaDto, KeyMetaInputDto, UpdateItemRequestDto,
+    CertMetaDto, CertMetaInputDto, CreateSecretRequestDto, FolderDto, KeyMetaDto, KeyMetaInputDto,
+    SecretDetailDto, SecretLinkDto, SecretSummaryDto, UpdateSecretRequestDto, VaultPayloadDto,
 };
 use vaelsguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AgentTokenConsumeResult,
-    AttachmentMetaBody, AuditOutcome, CreateItemRequest, CustomField, EncryptionMode,
-    FolderLabelBody, Id, ItemLinkKind, ItemMetadataBody, KeyBody, KeyBodyFormat, KeyBytes,
-    KeyStatus, KeyUsage, KeyVisibility, LocalFactorKind, MAX_ATTACHMENT_BYTES, PasskeyAlg,
-    PasskeyBody, Payload, PayloadCodec, PrincipalKind, PutItemVersionRequest, SecretBytes,
+    AttachmentMetaBody, AuditOutcome, CreateSecretRequest, CustomField, EncryptionMode,
+    FolderLabelBody, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
+    LocalFactorKind, MAX_ATTACHMENT_BYTES, PasskeyAlg, PasskeyBody, Payload, PayloadCodec,
+    PrincipalKind, PutSecretVersionRequest, SecretBytes, SecretLinkKind, SecretMetadataBody,
     SecretText, SlotLayer, SshKeyAlg, StoreError, StoreKind, Timestamp, Vault, VaultAgentPolicy,
     VaultAgentToken, VaultAttachment, VaultAudit, VaultAuditInput, VaultCertMeta, VaultFolder,
-    VaultIcon, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta,
-    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultOwnerKind, VaultPasskeyIndex,
-    VaultPath, VaultSecretTag, VaultSlug, VaultStore, VgUri, WrappedDekBody, floor_micros,
-    format_rfc3339_micros, parse_rfc3339_micros, validate_and_normalize_icon, validate_icon_id,
-    validate_rp_id,
+    VaultIcon, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultOwnerKind,
+    VaultPasskeyIndex, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretTag,
+    VaultSecretVersion, VaultSecretVersionMeta, VaultSlug, VaultStore, VgUri, WrappedDekBody,
+    floor_micros, format_rfc3339_micros, parse_rfc3339_micros, validate_and_normalize_icon,
+    validate_icon_id, validate_rp_id,
 };
 use vaelsguard_seal::{
     BreachResult, CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE,
@@ -43,7 +43,7 @@ use vaelsguard_seal::{
 };
 use vaelsguard_store_sqlite::{
     BatchPersistGuard, FipsResealBatch, OpenOptions, RamSqlitePool, SqliteVaultStore,
-    VaultSqlitePool, Vgdb1Persister, apply_fips_reseal_batch, list_raw_item_versions_for_reseal,
+    VaultSqlitePool, Vgdb1Persister, apply_fips_reseal_batch, list_raw_secret_versions_for_reseal,
     open_with_options, open_with_pool, verify_store_integrity_and_audit,
 };
 use zeroize::Zeroizing;
@@ -66,8 +66,8 @@ pub(crate) const MAX_UNPINNED_KDF_TRIALS: usize = 8;
 pub struct AttachmentMetaSummary {
     /// Attachment `UUIDv7` identifier.
     pub id: Id,
-    /// Owning item ID.
-    pub item_id: Id,
+    /// Owning secret ID.
+    pub secret_id: Id,
     /// Decrypted attachment filename (`SecretText`, redacted in `Debug`).
     pub filename: SecretText,
     /// Decrypted MIME content type.
@@ -84,7 +84,7 @@ impl fmt::Debug for AttachmentMetaSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AttachmentMetaSummary")
             .field("id", &self.id)
-            .field("item_id", &self.item_id)
+            .field("secret_id", &self.secret_id)
             .field("filename", &"[redacted]")
             .field("content_type", &self.content_type)
             .field("byte_len", &self.byte_len)
@@ -1252,7 +1252,7 @@ impl LocalVaultClient {
         let vaults = self.list_vaults().await?;
         let mut key_slot_updates: Vec<(Id, Vec<u8>)> = Vec::new();
         let mut folder_updates: Vec<(Id, Vec<u8>)> = Vec::new();
-        let mut item_meta_updates: Vec<(Id, Vec<u8>)> = Vec::new();
+        let mut secret_meta_updates: Vec<(Id, Vec<u8>)> = Vec::new();
         let mut version_updates: Vec<(Id, Vec<u8>)> = Vec::new();
         let mut attachment_updates: Vec<(Id, Vec<u8>, Vec<u8>)> = Vec::new();
 
@@ -1334,10 +1334,10 @@ impl LocalVaultClient {
 
             let items = self
                 .store
-                .list_items(self.local_tenant_id, vault.id, true)
+                .list_secrets(self.local_tenant_id, vault.id, true)
                 .await?;
             for item in items {
-                if item.item_kind == VaultItemKind::Key
+                if item.secret_kind == VaultSecretKind::Key
                     && let Ok(km) = self
                         .store
                         .read_key_meta(self.local_tenant_id, vault.id, item.id)
@@ -1357,11 +1357,11 @@ impl LocalVaultClient {
 
                 let meta_dek =
                     self.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, item.dek_epoch)?;
-                let meta_aad = ContextAad::item_metadata(
+                let meta_aad = ContextAad::secret_metadata(
                     item.tenant_id,
                     item.vault_id,
                     item.folder_id,
-                    item.item_kind,
+                    item.secret_kind,
                     item.id,
                     item.dek_epoch,
                     item.row_version,
@@ -1380,9 +1380,9 @@ impl LocalVaultClient {
                     &meta_aad,
                     meta_pt.expose(),
                 )?;
-                item_meta_updates.push((item.id, re_sealed_meta));
+                secret_meta_updates.push((item.id, re_sealed_meta));
 
-                let raw_versions = list_raw_item_versions_for_reseal(
+                let raw_versions = list_raw_secret_versions_for_reseal(
                     self.store.provider(),
                     self.local_tenant_id,
                     vault.id,
@@ -1392,11 +1392,11 @@ impl LocalVaultClient {
                 for ver in raw_versions {
                     let ver_dek =
                         self.unwrap_vault_dek_cached(&key_slots, &mut dek_cache, ver.dek_epoch)?;
-                    let ver_aad = ContextAad::item_version(
+                    let ver_aad = ContextAad::secret_version(
                         ver.tenant_id,
                         ver.vault_id,
-                        ver.item_kind,
-                        ver.item_id,
+                        ver.secret_kind,
+                        ver.secret_id,
                         ver.id,
                         ver.version_num,
                         ver.dek_id,
@@ -1410,7 +1410,7 @@ impl LocalVaultClient {
                         &ver.ciphertext,
                     )?;
                     let decoded_payload =
-                        PayloadCodec::decode_for_item_kind(ver_pt.expose(), ver.item_kind)?;
+                        PayloadCodec::decode_for_secret_kind(ver_pt.expose(), ver.secret_kind)?;
                     validate_payload_fips_flag(&decoded_payload, true)?;
 
                     let re_sealed_ver = VgEnvelope::seal(
@@ -1429,12 +1429,12 @@ impl LocalVaultClient {
 
                 let att_metas = self
                     .store
-                    .list_attachment_meta(self.local_tenant_id, vault.id, item.id)
+                    .list_secret_attachments(self.local_tenant_id, vault.id, item.id)
                     .await?;
                 for am in att_metas {
                     let att = self
                         .store
-                        .get_attachment(self.local_tenant_id, vault.id, am.id)
+                        .get_secret_attachment(self.local_tenant_id, vault.id, am.id)
                         .await?;
                     let att_dek = self.unwrap_vault_dek_cached(
                         &key_slots,
@@ -1444,7 +1444,7 @@ impl LocalVaultClient {
                     let m_aad = ContextAad::attachment_meta(
                         att.meta.tenant_id,
                         att.meta.vault_id,
-                        att.meta.item_id,
+                        att.meta.secret_id,
                         att.meta.id,
                         att.meta.dek_id,
                         att.meta.dek_epoch,
@@ -1467,7 +1467,7 @@ impl LocalVaultClient {
                     let d_aad = ContextAad::attachment(
                         att.meta.tenant_id,
                         att.meta.vault_id,
-                        att.meta.item_id,
+                        att.meta.secret_id,
                         att.meta.id,
                         att.meta.dek_id,
                         att.meta.dek_epoch,
@@ -1502,7 +1502,7 @@ impl LocalVaultClient {
                 active_slot_seal: new_active_slot_seal,
                 key_slot_updates,
                 folder_updates,
-                item_meta_updates,
+                secret_meta_updates,
                 version_updates,
                 attachment_updates,
             },
@@ -2092,11 +2092,11 @@ impl LocalVaultClient {
     /// # Errors
     /// Returns [`ClientError`] on lock, validation, encryption, or DB failure.
     #[allow(clippy::too_many_lines)]
-    pub async fn create_item(
+    pub async fn create_secret(
         &self,
         vault_id: Id,
-        req: CreateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
+        req: CreateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
         let vault = self.get_vault(vault_id).await?;
         let dek = self
             .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
@@ -2108,14 +2108,14 @@ impl LocalVaultClient {
             .map(parse_rfc3339_micros)
             .transpose()?;
         let now = floor_micros(Timestamp::now_utc())?;
-        let item_id = req.id.unwrap_or_else(Id::now_v7);
+        let secret_id = req.id.unwrap_or_else(Id::now_v7);
         let version_id = req.version_id.unwrap_or_else(Id::now_v7);
 
         let payload_dto = req
             .payload
             .ok_or(ClientError::InvalidInput("missing payload"))?;
-        if payload_dto.item_kind() != req.item_kind {
-            return Err(ClientError::InvalidInput("item_kind mismatch"));
+        if payload_dto.secret_kind() != req.secret_kind {
+            return Err(ClientError::InvalidInput("secret_kind mismatch"));
         }
         let payload = payload_dto.into_payload()?;
         self.validate_payload_for_fips(&payload)?;
@@ -2124,8 +2124,8 @@ impl LocalVaultClient {
         let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
-            item_id,
-            req.item_kind,
+            secret_id,
+            req.secret_kind,
             &payload,
             req.key_meta.as_ref(),
             req.cert_meta.as_ref(),
@@ -2134,11 +2134,11 @@ impl LocalVaultClient {
             self.fips_mode,
         )?;
 
-        let ver_aad = ContextAad::item_version(
+        let ver_aad = ContextAad::secret_version(
             self.local_tenant_id,
             vault_id,
-            req.item_kind,
-            item_id,
+            req.secret_kind,
+            secret_id,
             version_id,
             1,
             vault.current_dek_id,
@@ -2156,7 +2156,7 @@ impl LocalVaultClient {
             encoded_payload.expose(),
         )?;
 
-        let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
             path: path.clone(),
             folder_id: req.folder_id,
             title: SecretText::new(req.title.as_deref().unwrap_or("")),
@@ -2164,12 +2164,12 @@ impl LocalVaultClient {
             summary: SecretText::new(req.summary.as_deref().unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
-        let meta_aad = ContextAad::item_metadata(
+        let meta_aad = ContextAad::secret_metadata(
             self.local_tenant_id,
             vault_id,
             req.folder_id,
-            req.item_kind,
-            item_id,
+            req.secret_kind,
+            secret_id,
             vault.current_dek_epoch,
             1,
         )?;
@@ -2181,12 +2181,12 @@ impl LocalVaultClient {
             encoded_meta.expose(),
         )?;
 
-        let item = VaultItem {
-            id: item_id,
+        let secret = VaultSecret {
+            id: secret_id,
             tenant_id: self.local_tenant_id,
             vault_id,
             folder_id: req.folder_id,
-            item_kind: req.item_kind,
+            secret_kind: req.secret_kind,
             path,
             title: None, // LocalSingleUser uses ClientE2eeDouble -> plaintext title column stays NULL.
             icon_id: None,
@@ -2206,12 +2206,12 @@ impl LocalVaultClient {
             updated_at: now,
             row_version: 1,
         };
-        let version = VaultItemVersion {
+        let version = VaultSecretVersion {
             id: version_id,
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
-            item_kind: req.item_kind,
+            secret_id,
+            secret_kind: req.secret_kind,
             version_num: 1,
             dek_id: vault.current_dek_id,
             dek_epoch: vault.current_dek_epoch,
@@ -2227,13 +2227,13 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.create",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
 
         self.store
-            .create_item(CreateItemRequest {
-                item: item.clone(),
+            .create_secret(CreateSecretRequest {
+                secret: secret.clone(),
                 version,
                 key_meta,
                 cert_meta,
@@ -2242,24 +2242,24 @@ impl LocalVaultClient {
             })
             .await?;
 
-        Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())
+        Self::secret_to_summary_with_limits(&secret, &dek, &self.open_limits())
     }
 
-    /// Update an item in a local vault (appends a new version and re-seals metadata).
+    /// Update a secret in a local vault (appends a new version and re-seals metadata).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, optimistic conflict, validation, or DB failure.
     #[allow(clippy::too_many_lines)]
-    pub async fn update_item(
+    pub async fn update_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
-        req: UpdateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
+        secret_id: Id,
+        req: UpdateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
         let vault = self.get_vault(vault_id).await?;
         let existing = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let dek = self
             .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
@@ -2282,16 +2282,16 @@ impl LocalVaultClient {
         let payload_dto = req
             .payload
             .ok_or(ClientError::InvalidInput("missing payload"))?;
-        if payload_dto.item_kind() != existing.item_kind {
-            return Err(ClientError::InvalidInput("item_kind mismatch"));
+        if payload_dto.secret_kind() != existing.secret_kind {
+            return Err(ClientError::InvalidInput("secret_kind mismatch"));
         }
         let payload = payload_dto.into_payload()?;
         let encoded_payload = PayloadCodec::encode(&payload)?;
         let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
-            item_id,
-            existing.item_kind,
+            secret_id,
+            existing.secret_kind,
             &payload,
             req.key_meta.as_ref(),
             req.cert_meta.as_ref(),
@@ -2300,11 +2300,11 @@ impl LocalVaultClient {
             self.fips_mode,
         )?;
 
-        let ver_aad = ContextAad::item_version(
+        let ver_aad = ContextAad::secret_version(
             self.local_tenant_id,
             vault_id,
-            existing.item_kind,
-            item_id,
+            existing.secret_kind,
+            secret_id,
             version_id,
             next_ver_num,
             vault.current_dek_id,
@@ -2322,7 +2322,7 @@ impl LocalVaultClient {
             encoded_payload.expose(),
         )?;
 
-        let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
             path: new_path.clone(),
             folder_id: req.folder_id,
             title: SecretText::new(req.title.as_deref().unwrap_or("")),
@@ -2330,12 +2330,12 @@ impl LocalVaultClient {
             summary: SecretText::new(req.summary.as_deref().unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
-        let meta_aad = ContextAad::item_metadata(
+        let meta_aad = ContextAad::secret_metadata(
             self.local_tenant_id,
             vault_id,
             req.folder_id,
-            existing.item_kind,
-            item_id,
+            existing.secret_kind,
+            secret_id,
             vault.current_dek_epoch,
             next_row_ver,
         )?;
@@ -2347,12 +2347,12 @@ impl LocalVaultClient {
             encoded_meta.expose(),
         )?;
 
-        let new_version = VaultItemVersion {
+        let new_version = VaultSecretVersion {
             id: version_id,
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
-            item_kind: existing.item_kind,
+            secret_id,
+            secret_kind: existing.secret_kind,
             version_num: next_ver_num,
             dek_id: vault.current_dek_id,
             dek_epoch: vault.current_dek_epoch,
@@ -2368,14 +2368,14 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.update",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         self.store
-            .put_item_version(PutItemVersionRequest {
+            .put_secret_version(PutSecretVersionRequest {
                 tenant_id: self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 new_version,
                 new_folder_id: req.folder_id,
                 new_path,
@@ -2394,26 +2394,26 @@ impl LocalVaultClient {
 
         let updated = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
-        Self::item_to_summary_with_limits(&updated, &dek, &self.open_limits())
+        Self::secret_to_summary_with_limits(&updated, &dek, &self.open_limits())
     }
 
-    /// List item metadata in a local vault (decrypting `metadata_cipher` only, never secret payload).
+    /// List secret metadata in a local vault (decrypting `metadata_cipher` only, never secret payload).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, decryption, or DB failure.
-    pub async fn list_items(
+    pub async fn list_secrets(
         &self,
         vault_id: Id,
-        kind: Option<VaultItemKind>,
+        kind: Option<VaultSecretKind>,
         include_deleted: bool,
         query: Option<&str>,
-    ) -> Result<Vec<ItemSummaryDto>, ClientError> {
+    ) -> Result<Vec<SecretSummaryDto>, ClientError> {
         let _ = self.require_mk()?;
         let items = self
             .store
-            .list_items(self.local_tenant_id, vault_id, include_deleted)
+            .list_secrets(self.local_tenant_id, vault_id, include_deleted)
             .await?;
         if items.is_empty() {
             return Ok(Vec::new());
@@ -2424,7 +2424,7 @@ impl LocalVaultClient {
         let mut out = Vec::new();
         for item in items {
             if let Some(k) = kind
-                && item.item_kind != k
+                && item.secret_kind != k
             {
                 continue;
             }
@@ -2438,7 +2438,7 @@ impl LocalVaultClient {
                 slots.insert(loaded).as_slice()
             };
             let dek = self.unwrap_vault_dek_cached(slots_ref, &mut dek_cache, item.dek_epoch)?;
-            let dto = Self::item_to_summary_with_limits(&item, dek, &self.open_limits())?;
+            let dto = Self::secret_to_summary_with_limits(&item, dek, &self.open_limits())?;
             if let Some(q) = &q_lower {
                 let path_match = dto.path.to_ascii_lowercase().contains(q);
                 let title_match = dto
@@ -2454,23 +2454,27 @@ impl LocalVaultClient {
         Ok(out)
     }
 
-    /// Fetch item metadata + aux metadata + links (never secret payload).
+    /// Fetch secret metadata + aux metadata + links (never secret payload).
     ///
     /// # Errors
-    /// Returns [`ClientError`] on lock, missing item, or DB failure.
-    pub async fn get_item(&self, vault_id: Id, item_id: Id) -> Result<ItemDetailDto, ClientError> {
+    /// Returns [`ClientError`] on lock, missing secret, or DB failure.
+    pub async fn get_secret(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+    ) -> Result<SecretDetailDto, ClientError> {
         let _ = self.require_mk()?;
         let item = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())?;
+        let summary = Self::secret_to_summary_with_limits(&item, &dek, &self.open_limits())?;
 
-        let key_meta = if item.item_kind == VaultItemKind::Key {
+        let key_meta = if item.secret_kind == VaultSecretKind::Key {
             match self
                 .store
-                .read_key_meta(self.local_tenant_id, vault_id, item_id)
+                .read_key_meta(self.local_tenant_id, vault_id, secret_id)
                 .await
             {
                 Ok(km) => Some(KeyMetaDto {
@@ -2490,10 +2494,10 @@ impl LocalVaultClient {
             None
         };
 
-        let cert_meta = if item.item_kind == VaultItemKind::Certificate {
+        let cert_meta = if item.secret_kind == VaultSecretKind::Certificate {
             match self
                 .store
-                .read_cert_meta(self.local_tenant_id, vault_id, item_id)
+                .read_cert_meta(self.local_tenant_id, vault_id, secret_id)
                 .await
             {
                 Ok(cm) => Some(CertMetaDto {
@@ -2514,11 +2518,11 @@ impl LocalVaultClient {
 
         let links_raw = self
             .store
-            .list_item_links(self.local_tenant_id, vault_id, item_id)
+            .list_secret_links(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let mut links = Vec::with_capacity(links_raw.len());
         for l in links_raw {
-            links.push(ItemLinkDto {
+            links.push(SecretLinkDto {
                 link_kind: l.link_kind,
                 source_id: l.source_id,
                 source_kind: l.source_kind,
@@ -2528,8 +2532,8 @@ impl LocalVaultClient {
             });
         }
 
-        Ok(ItemDetailDto {
-            item: summary,
+        Ok(SecretDetailDto {
+            secret: summary,
             field_manifest: None,
             key_meta,
             cert_meta,
@@ -2537,37 +2541,37 @@ impl LocalVaultClient {
         })
     }
 
-    /// Decrypt and return an item's payload as an API DTO, appending a `vault_audit` `item.reveal` entry.
+    /// Decrypt and return a secret's payload as an API DTO, appending a `vault_audit` `item.reveal` entry.
     ///
     /// # Errors
     /// Returns [`ClientError::KeyRevoked`] if the key is revoked, [`ClientError::Locked`] if
     /// locked, or [`ClientError`] on decryption/DB failure.
-    pub async fn reveal_item(
+    pub async fn reveal_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         version_num: Option<u64>,
-    ) -> Result<ItemPayloadDto, ClientError> {
+    ) -> Result<VaultPayloadDto, ClientError> {
         let payload = self
-            .reveal_item_payload(vault_id, item_id, version_num)
+            .reveal_secret_payload(vault_id, secret_id, version_num)
             .await?;
-        Ok(ItemPayloadDto::from_payload(payload)?)
+        Ok(VaultPayloadDto::from_payload(payload)?)
     }
 
-    /// Decrypt and return a domain [`Payload`] (supporting all 6 item kinds including `Passkey` and
+    /// Decrypt and return a domain [`Payload`] (supporting all 6 secret kinds including `Passkey` and
     /// `CODEC_VERSION = 2` [`Payload::Extended`]), appending a `vault_audit` `item.reveal` entry.
     ///
     /// # Errors
     /// Returns [`ClientError::KeyRevoked`] if the key is revoked, [`ClientError::Locked`] if
     /// locked, or [`ClientError`] on decryption/DB failure.
-    pub async fn reveal_item_payload(
+    pub async fn reveal_secret_payload(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         version_num: Option<u64>,
     ) -> Result<Payload, ClientError> {
         let payload = self
-            .reveal_item_payload_raw(vault_id, item_id, version_num, true)
+            .reveal_secret_payload_raw(vault_id, secret_id, version_num, true)
             .await?;
         let now = floor_micros(Timestamp::now_utc())?;
         self.store
@@ -2575,38 +2579,38 @@ impl LocalVaultClient {
                 Some(vault_id),
                 "item.reveal",
                 Some("item"),
-                Some(item_id),
+                Some(secret_id),
                 now,
             ))
             .await?;
         Ok(payload)
     }
 
-    /// Decrypt an item's [`Payload`] for an already-audited service-account / daemon operation.
+    /// Decrypt a secret's [`Payload`] for an already-audited service-account / daemon operation.
     ///
     /// # Errors
     /// Returns [`ClientError::KeyRevoked`] if revoked, [`ClientError::Locked`] if locked, or
     /// [`ClientError`] on decryption/DB failure.
-    pub async fn reveal_item_payload_for_agent(
+    pub async fn reveal_secret_payload_for_agent(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<Payload, ClientError> {
-        self.reveal_item_payload_raw(vault_id, item_id, None, false)
+        self.reveal_secret_payload_raw(vault_id, secret_id, None, false)
             .await
     }
 
-    pub(crate) async fn reveal_item_payload_raw(
+    pub(crate) async fn reveal_secret_payload_raw(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         version_num: Option<u64>,
         audit_denied_on_revoked: bool,
     ) -> Result<Payload, ClientError> {
         let _ = self.require_mk()?;
         let version = match self
             .store
-            .get_item_version(self.local_tenant_id, vault_id, item_id, version_num)
+            .get_secret_version(self.local_tenant_id, vault_id, secret_id, version_num)
             .await
         {
             Ok(v) => v,
@@ -2623,7 +2627,7 @@ impl LocalVaultClient {
                             token_id: None,
                             action: "item.reveal".to_owned(),
                             subject_kind: Some("item".to_owned()),
-                            subject_id: Some(item_id),
+                            subject_id: Some(secret_id),
                             outcome: AuditOutcome::Denied,
                             ip: None,
                             user_agent: None,
@@ -2638,11 +2642,11 @@ impl LocalVaultClient {
         };
 
         let dek = self.unwrap_vault_dek(vault_id, version.dek_epoch).await?;
-        let aad = ContextAad::item_version(
+        let aad = ContextAad::secret_version(
             version.tenant_id,
             version.vault_id,
-            version.item_kind,
-            version.item_id,
+            version.secret_kind,
+            version.secret_id,
             version.id,
             version.version_num,
             version.dek_id,
@@ -2655,36 +2659,36 @@ impl LocalVaultClient {
             &aad,
             &version.ciphertext,
         )?;
-        Ok(PayloadCodec::decode_for_item_kind(
+        Ok(PayloadCodec::decode_for_secret_kind(
             pt.expose(),
-            version.item_kind,
+            version.secret_kind,
         )?)
     }
 
-    /// List version metadata history for a local item.
+    /// List version metadata history for a local secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock or DB failure.
-    pub async fn list_item_versions(
+    pub async fn list_secret_versions(
         &self,
         vault_id: Id,
-        item_id: Id,
-    ) -> Result<Vec<VaultItemVersionMeta>, ClientError> {
+        secret_id: Id,
+    ) -> Result<Vec<VaultSecretVersionMeta>, ClientError> {
         let _ = self.require_mk()?;
         Ok(self
             .store
-            .list_item_versions(self.local_tenant_id, vault_id, item_id)
+            .list_secret_versions(self.local_tenant_id, vault_id, secret_id)
             .await?)
     }
 
-    /// Soft-delete (Trash) a local item.
+    /// Soft-delete (Trash) a local secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, or DB failure.
-    pub async fn trash_item(
+    pub async fn trash_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
     ) -> Result<u64, ClientError> {
         let _ = self.require_mk()?;
@@ -2693,15 +2697,15 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.trash",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         Ok(self
             .store
-            .trash_item(
+            .soft_delete_secret(
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 expected_row_version,
                 now,
                 Some(audit),
@@ -2709,14 +2713,14 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Restore a trashed local item.
+    /// Restore a trashed local secret.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, or DB failure.
-    pub async fn restore_item(
+    pub async fn restore_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
     ) -> Result<u64, ClientError> {
         let _ = self.require_mk()?;
@@ -2725,15 +2729,15 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.restore",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         Ok(self
             .store
-            .restore_item(
+            .restore_secret(
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 expected_row_version,
                 now,
                 Some(audit),
@@ -2741,14 +2745,14 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Hard-purge a local item and its ciphertext versions.
+    /// Hard-purge a local secret and its ciphertext versions.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, link conflict, or DB failure.
-    pub async fn purge_item(
+    pub async fn purge_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_row_version: u64,
     ) -> Result<u64, ClientError> {
         let _ = self.require_mk()?;
@@ -2757,15 +2761,15 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.purge",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         Ok(self
             .store
-            .purge_item(
+            .purge_secret(
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 expected_row_version,
                 now,
                 Some(audit),
@@ -2773,14 +2777,14 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Revoke a `Key` item inside a local vault.
+    /// Revoke a `Key` secret inside a local vault.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, or DB failure.
-    pub async fn revoke_key_item(
+    pub async fn revoke_key_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         expected_key_row_version: u64,
     ) -> Result<u64, ClientError> {
         let _ = self.require_mk()?;
@@ -2789,7 +2793,7 @@ impl LocalVaultClient {
             Some(vault_id),
             "key.revoke",
             Some("key"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         Ok(self
@@ -2797,7 +2801,7 @@ impl LocalVaultClient {
             .revoke_key(
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 expected_key_row_version,
                 ActorKind::User,
                 Some(self.local_tenant_id),
@@ -2807,22 +2811,22 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Create a directional link between two items in a local vault.
+    /// Create a directional link between two secrets in a local vault.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, kind mismatch, or DB failure.
     pub async fn create_link(
         &self,
         vault_id: Id,
-        link_kind: ItemLinkKind,
+        link_kind: SecretLinkKind,
         source_id: Id,
-        source_kind: VaultItemKind,
+        source_kind: VaultSecretKind,
         target_id: Id,
-        target_kind: VaultItemKind,
-    ) -> Result<VaultItemLink, ClientError> {
+        target_kind: VaultSecretKind,
+    ) -> Result<VaultSecretLink, ClientError> {
         let _ = self.require_mk()?;
         let now = floor_micros(Timestamp::now_utc())?;
-        let link = VaultItemLink {
+        let link = VaultSecretLink {
             tenant_id: self.local_tenant_id,
             vault_id,
             link_kind,
@@ -2839,18 +2843,18 @@ impl LocalVaultClient {
             Some(source_id),
             now,
         );
-        self.store.create_item_link(&link, Some(audit)).await?;
+        self.store.create_secret_link(&link, Some(audit)).await?;
         Ok(link)
     }
 
-    /// Delete an item link in a local vault.
+    /// Delete a secret link in a local vault.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, missing link, or DB failure.
     pub async fn delete_link(
         &self,
         vault_id: Id,
-        link_kind: ItemLinkKind,
+        link_kind: SecretLinkKind,
         source_id: Id,
         target_id: Id,
     ) -> Result<u64, ClientError> {
@@ -2865,7 +2869,7 @@ impl LocalVaultClient {
         );
         Ok(self
             .store
-            .delete_item_link(
+            .delete_secret_link(
                 self.local_tenant_id,
                 vault_id,
                 link_kind,
@@ -2877,20 +2881,20 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// List links in a local vault (optionally filtered to `item_id`).
+    /// List links in a local vault (optionally filtered to `secret_id`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock or DB failure.
     pub async fn list_links(
         &self,
         vault_id: Id,
-        item_id: Option<Id>,
-    ) -> Result<Vec<VaultItemLink>, ClientError> {
+        secret_id: Option<Id>,
+    ) -> Result<Vec<VaultSecretLink>, ClientError> {
         let _ = self.require_mk()?;
-        match item_id {
+        match secret_id {
             Some(id) => Ok(self
                 .store
-                .list_item_links(self.local_tenant_id, vault_id, id)
+                .list_secret_links(self.local_tenant_id, vault_id, id)
                 .await?),
             None => Ok(self
                 .store
@@ -2924,7 +2928,7 @@ impl LocalVaultClient {
         let vault = self.get_vault_by_slug(uri.vault_slug.as_str()).await?;
         let item = self
             .store
-            .get_item_by_path(self.local_tenant_id, vault.id, uri.kind, &uri.path)
+            .get_secret_by_path(self.local_tenant_id, vault.id, uri.kind, &uri.path)
             .await?;
         if item.disabled {
             return Err(ClientError::Forbidden);
@@ -2935,7 +2939,7 @@ impl LocalVaultClient {
                 return Err(ClientError::Forbidden);
             }
         }
-        let payload = self.reveal_item_payload(vault.id, item.id, None).await?;
+        let payload = self.reveal_secret_payload(vault.id, item.id, None).await?;
         extract_vg_field_from_payload(payload, uri.field.as_deref())
     }
 
@@ -3202,14 +3206,14 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Replace all KV/plain tags (`<= 32`) on an item (`vault_secret_tags`).
+    /// Replace all KV/plain tags (`<= 32`) on a secret (`vault_secret_tags`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, validation failure, or DB failure.
-    pub async fn set_item_tags(
+    pub async fn set_secret_tags(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         tags: &[(&str, Option<&str>)],
     ) -> Result<u64, ClientError> {
         let _ = self.require_mk()?;
@@ -3219,7 +3223,7 @@ impl LocalVaultClient {
             let tag = VaultSecretTag {
                 tenant_id: self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 tag_key: k.to_owned(),
                 tag_value: v.map(str::to_owned),
                 created_at: now,
@@ -3229,31 +3233,31 @@ impl LocalVaultClient {
         }
         Ok(self
             .store
-            .set_item_tags(self.local_tenant_id, vault_id, item_id, &rows, now)
+            .set_secret_tags(self.local_tenant_id, vault_id, secret_id, &rows, now)
             .await?)
     }
 
-    /// List KV/plain tags for an item (`vault_secret_tags`).
+    /// List KV/plain tags for a secret (`vault_secret_tags`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock or DB failure.
-    pub async fn list_item_tags(
+    pub async fn list_secret_tags(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<Vec<VaultSecretTag>, ClientError> {
         let _ = self.require_mk()?;
         Ok(self
             .store
-            .list_item_tags(self.local_tenant_id, vault_id, item_id)
+            .list_secret_tags(self.local_tenant_id, vault_id, secret_id)
             .await?)
     }
 
-    /// Find live item IDs matching `(tag_key, optional tag_value)`.
+    /// Find live secret IDs matching `(tag_key, optional tag_value)`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, invalid tag syntax, or DB failure.
-    pub async fn find_item_ids_by_tag(
+    pub async fn find_secret_ids_by_tag(
         &self,
         vault_id: Id,
         tag_key: &str,
@@ -3262,7 +3266,7 @@ impl LocalVaultClient {
         let _ = self.require_mk()?;
         Ok(self
             .store
-            .find_item_ids_by_tag(self.local_tenant_id, vault_id, tag_key, tag_value)
+            .find_secret_ids_by_tag(self.local_tenant_id, vault_id, tag_key, tag_value)
             .await?)
     }
 
@@ -3328,14 +3332,14 @@ impl LocalVaultClient {
         Ok(())
     }
 
-    /// Set or clear an item's `icon_id`, re-sealing `metadata_cipher` for `row_version + 1`.
+    /// Set or clear a secret's `icon_id`, re-sealing `metadata_cipher` for `row_version + 1`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, invalid icon ID, conflict, or DB failure.
-    pub async fn set_item_icon(
+    pub async fn set_secret_icon(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         icon_id: Option<&str>,
         expected_row_version: u64,
     ) -> Result<u64, ClientError> {
@@ -3345,7 +3349,7 @@ impl LocalVaultClient {
         }
         let item = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         if item.row_version != expected_row_version {
             return Err(ClientError::Conflict);
@@ -3355,11 +3359,11 @@ impl LocalVaultClient {
             .checked_add(1)
             .ok_or(ClientError::Conflict)?;
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let old_aad = ContextAad::item_metadata(
+        let old_aad = ContextAad::secret_metadata(
             item.tenant_id,
             item.vault_id,
             item.folder_id,
-            item.item_kind,
+            item.secret_kind,
             item.id,
             item.dek_epoch,
             item.row_version,
@@ -3371,11 +3375,11 @@ impl LocalVaultClient {
             &old_aad,
             &item.metadata_cipher,
         )?;
-        let new_aad = ContextAad::item_metadata(
+        let new_aad = ContextAad::secret_metadata(
             item.tenant_id,
             item.vault_id,
             item.folder_id,
-            item.item_kind,
+            item.secret_kind,
             item.id,
             item.dek_epoch,
             next_row_ver,
@@ -3392,15 +3396,15 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.icon",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         Ok(self
             .store
-            .set_item_icon(
+            .set_secret_icon(
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 icon_id,
                 &new_metadata_cipher,
                 expected_row_version,
@@ -3410,15 +3414,15 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Seal and store an encrypted attachment (`<= 16 MiB`) on an item using
+    /// Seal and store an encrypted attachment (`<= 16 MiB`) on a secret using
     /// [`SealConfig::attachment_default`] and [`ContextAad::attachment`] / [`ContextAad::attachment_meta`].
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, oversized payload, unsafe filename, or DB failure.
-    pub async fn put_attachment(
+    pub async fn put_secret_attachment(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         filename: &str,
         content_type: &str,
         plaintext: &SecretBytes,
@@ -3447,7 +3451,7 @@ impl LocalVaultClient {
         let meta_aad = ContextAad::attachment_meta(
             self.local_tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             attachment_id,
             vault.current_dek_id,
             vault.current_dek_epoch,
@@ -3463,7 +3467,7 @@ impl LocalVaultClient {
         let data_aad = ContextAad::attachment(
             self.local_tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             attachment_id,
             vault.current_dek_id,
             vault.current_dek_epoch,
@@ -3484,7 +3488,7 @@ impl LocalVaultClient {
             id: attachment_id,
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             dek_id: vault.current_dek_id,
             dek_epoch: vault.current_dek_epoch,
             outer_dek_id: None,
@@ -3503,7 +3507,7 @@ impl LocalVaultClient {
             now,
         );
         self.store
-            .put_attachment(
+            .put_secret_attachment(
                 &VaultAttachment {
                     meta: meta_row,
                     ciphertext,
@@ -3514,7 +3518,7 @@ impl LocalVaultClient {
 
         Ok(AttachmentMetaSummary {
             id: attachment_id,
-            item_id,
+            secret_id,
             filename: SecretText::new(filename),
             content_type: content_type.to_owned(),
             byte_len,
@@ -3523,19 +3527,19 @@ impl LocalVaultClient {
         })
     }
 
-    /// List and decrypt attachment metadata for `item_id` (without loading attachment ciphertexts).
+    /// List and decrypt attachment metadata for `secret_id` (without loading attachment ciphertexts).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, decryption, or DB failure.
-    pub async fn list_attachment_meta(
+    pub async fn list_secret_attachments(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<Vec<AttachmentMetaSummary>, ClientError> {
         let _ = self.require_mk()?;
         let metas = self
             .store
-            .list_attachment_meta(self.local_tenant_id, vault_id, item_id)
+            .list_secret_attachments(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let mut out = Vec::with_capacity(metas.len());
         for m in metas {
@@ -3553,7 +3557,7 @@ impl LocalVaultClient {
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, decryption, SHA-256 mismatch, or DB failure.
-    pub async fn get_attachment(
+    pub async fn get_secret_attachment(
         &self,
         vault_id: Id,
         attachment_id: Id,
@@ -3561,14 +3565,14 @@ impl LocalVaultClient {
         let _ = self.require_mk()?;
         let att = self
             .store
-            .get_attachment(self.local_tenant_id, vault_id, attachment_id)
+            .get_secret_attachment(self.local_tenant_id, vault_id, attachment_id)
             .await?;
         let dek = self.unwrap_vault_dek(vault_id, att.meta.dek_epoch).await?;
         let summary = Self::decrypt_attachment_meta(&att.meta, &dek, &self.open_limits())?;
         let data_aad = ContextAad::attachment(
             att.meta.tenant_id,
             att.meta.vault_id,
-            att.meta.item_id,
+            att.meta.secret_id,
             att.meta.id,
             att.meta.dek_id,
             att.meta.dek_epoch,
@@ -3591,7 +3595,7 @@ impl LocalVaultClient {
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, missing attachment, or DB failure.
-    pub async fn delete_attachment(
+    pub async fn delete_secret_attachment(
         &self,
         vault_id: Id,
         attachment_id: Id,
@@ -3607,7 +3611,7 @@ impl LocalVaultClient {
         );
         Ok(self
             .store
-            .delete_attachment(
+            .delete_secret_attachment(
                 self.local_tenant_id,
                 vault_id,
                 attachment_id,
@@ -3625,7 +3629,7 @@ impl LocalVaultClient {
         let aad = ContextAad::attachment_meta(
             m.tenant_id,
             m.vault_id,
-            m.item_id,
+            m.secret_id,
             m.id,
             m.dek_id,
             m.dek_epoch,
@@ -3642,7 +3646,7 @@ impl LocalVaultClient {
         };
         Ok(AttachmentMetaSummary {
             id: m.id,
-            item_id: m.item_id,
+            secret_id: m.secret_id,
             filename: body.filename,
             content_type: body.content_type,
             byte_len: body.byte_len,
@@ -3651,13 +3655,13 @@ impl LocalVaultClient {
         })
     }
 
-    /// Create an item directly from a domain [`Payload`] (supporting all 6 item kinds including
-    /// [`VaultItemKind::Passkey`] and `CODEC_VERSION = 2` [`Payload::Extended`]).
+    /// Create a secret directly from a domain [`Payload`] (supporting all 6 secret kinds including
+    /// [`VaultSecretKind::Passkey`] and `CODEC_VERSION = 2` [`Payload::Extended`]).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, codec/validation failure, or DB failure.
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_item_payload(
+    pub async fn create_secret_payload(
         &self,
         vault_id: Id,
         folder_id: Option<Id>,
@@ -3671,9 +3675,9 @@ impl LocalVaultClient {
         payload: Payload,
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
-    ) -> Result<VaultItem, ClientError> {
+    ) -> Result<VaultSecret, ClientError> {
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-        self.create_item_payload_with_revoked_at(
+        self.create_secret_payload_with_revoked_at(
             vault_id,
             folder_id,
             path,
@@ -3693,7 +3697,7 @@ impl LocalVaultClient {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn create_item_payload_with_revoked_at(
+    pub(crate) async fn create_secret_payload_with_revoked_at(
         &self,
         vault_id: Id,
         folder_id: Option<Id>,
@@ -3708,18 +3712,18 @@ impl LocalVaultClient {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
         key_revoked_at: Option<Timestamp>,
-    ) -> Result<VaultItem, ClientError> {
+    ) -> Result<VaultSecret, ClientError> {
         let vault = self.get_vault(vault_id).await?;
         let dek = self
             .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
             .await?;
-        let item_kind = item_kind_for_payload(&payload)?;
+        let secret_kind = secret_kind_for_payload(&payload)?;
         let parsed_path = VaultPath::parse(path)?;
         if let Some(ic) = icon_id {
             validate_icon_id(ic)?;
         }
         let now = floor_micros(Timestamp::now_utc())?;
-        let item_id = Id::now_v7();
+        let secret_id = Id::now_v7();
         let version_id = Id::now_v7();
 
         self.validate_payload_for_fips(&payload)?;
@@ -3727,8 +3731,8 @@ impl LocalVaultClient {
         let (mut key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
-            item_id,
-            item_kind,
+            secret_id,
+            secret_kind,
             &payload,
             key_meta_in,
             cert_meta_in,
@@ -3740,11 +3744,11 @@ impl LocalVaultClient {
             km.revoked_at = Some(rev);
         }
 
-        let ver_aad = ContextAad::item_version(
+        let ver_aad = ContextAad::secret_version(
             self.local_tenant_id,
             vault_id,
-            item_kind,
-            item_id,
+            secret_kind,
+            secret_id,
             version_id,
             1,
             vault.current_dek_id,
@@ -3762,7 +3766,7 @@ impl LocalVaultClient {
             encoded_payload.expose(),
         )?;
 
-        let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
             path: parsed_path.clone(),
             folder_id,
             title: SecretText::new(title.unwrap_or("")),
@@ -3770,12 +3774,12 @@ impl LocalVaultClient {
             summary: SecretText::new(summary.unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
-        let meta_aad = ContextAad::item_metadata(
+        let meta_aad = ContextAad::secret_metadata(
             self.local_tenant_id,
             vault_id,
             folder_id,
-            item_kind,
-            item_id,
+            secret_kind,
+            secret_id,
             vault.current_dek_epoch,
             1,
         )?;
@@ -3787,12 +3791,12 @@ impl LocalVaultClient {
             encoded_meta.expose(),
         )?;
 
-        let item = VaultItem {
-            id: item_id,
+        let secret = VaultSecret {
+            id: secret_id,
             tenant_id: self.local_tenant_id,
             vault_id,
             folder_id,
-            item_kind,
+            secret_kind,
             path: parsed_path,
             title: None,
             icon_id: icon_id.map(str::to_owned),
@@ -3812,12 +3816,12 @@ impl LocalVaultClient {
             updated_at: now,
             row_version: 1,
         };
-        let version = VaultItemVersion {
+        let version = VaultSecretVersion {
             id: version_id,
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
-            item_kind,
+            secret_id,
+            secret_kind,
             version_num: 1,
             dek_id: vault.current_dek_id,
             dek_epoch: vault.current_dek_epoch,
@@ -3833,12 +3837,12 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.create",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         self.store
-            .create_item(CreateItemRequest {
-                item: item.clone(),
+            .create_secret(CreateSecretRequest {
+                secret: secret.clone(),
                 version,
                 key_meta,
                 cert_meta,
@@ -3852,26 +3856,26 @@ impl LocalVaultClient {
                 &dek,
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 vault.current_dek_epoch,
                 pk,
             )?;
             self.store.upsert_passkey_index(&pk_idx).await?;
         }
 
-        Ok(item)
+        Ok(secret)
     }
 
-    /// Update an item directly with a domain [`Payload`] (supporting all 6 item kinds and
+    /// Update a secret directly with a domain [`Payload`] (supporting all 6 secret kinds and
     /// `CODEC_VERSION = 2` [`Payload::Extended`]).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, optimistic conflict, codec error, or DB failure.
     #[allow(clippy::too_many_arguments)]
-    pub async fn update_item_payload(
+    pub async fn update_secret_payload(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         folder_id: Option<Id>,
         path: &str,
         title: Option<&str>,
@@ -3881,11 +3885,11 @@ impl LocalVaultClient {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
         expected_row_version: u64,
-    ) -> Result<VaultItem, ClientError> {
+    ) -> Result<VaultSecret, ClientError> {
         let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
-        self.update_item_payload_with_tags(
+        self.update_secret_payload_with_tags(
             vault_id,
-            item_id,
+            secret_id,
             folder_id,
             path,
             title,
@@ -3901,10 +3905,10 @@ impl LocalVaultClient {
 
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_lines)]
-    pub(crate) async fn update_item_payload_with_tags(
+    pub(crate) async fn update_secret_payload_with_tags(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         folder_id: Option<Id>,
         path: &str,
         title: Option<&str>,
@@ -3914,11 +3918,11 @@ impl LocalVaultClient {
         key_meta_in: Option<&KeyMetaInputDto>,
         cert_meta_in: Option<&CertMetaInputDto>,
         expected_row_version: u64,
-    ) -> Result<VaultItem, ClientError> {
+    ) -> Result<VaultSecret, ClientError> {
         let vault = self.get_vault(vault_id).await?;
         let existing = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let dek = self
             .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
@@ -3926,8 +3930,8 @@ impl LocalVaultClient {
         if existing.row_version != expected_row_version {
             return Err(ClientError::Conflict);
         }
-        if item_kind_for_payload(&payload)? != existing.item_kind {
-            return Err(ClientError::InvalidInput("item_kind mismatch"));
+        if secret_kind_for_payload(&payload)? != existing.secret_kind {
+            return Err(ClientError::InvalidInput("secret_kind mismatch"));
         }
         let new_path = VaultPath::parse(path)?;
         let next_ver_num = existing
@@ -3946,8 +3950,8 @@ impl LocalVaultClient {
         let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
             self.local_tenant_id,
             vault_id,
-            item_id,
-            existing.item_kind,
+            secret_id,
+            existing.secret_kind,
             &payload,
             key_meta_in,
             cert_meta_in,
@@ -3956,11 +3960,11 @@ impl LocalVaultClient {
             self.fips_mode,
         )?;
 
-        let ver_aad = ContextAad::item_version(
+        let ver_aad = ContextAad::secret_version(
             self.local_tenant_id,
             vault_id,
-            existing.item_kind,
-            item_id,
+            existing.secret_kind,
+            secret_id,
             version_id,
             next_ver_num,
             vault.current_dek_id,
@@ -3978,7 +3982,7 @@ impl LocalVaultClient {
             encoded_payload.expose(),
         )?;
 
-        let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
             path: new_path.clone(),
             folder_id,
             title: SecretText::new(title.unwrap_or("")),
@@ -3986,12 +3990,12 @@ impl LocalVaultClient {
             summary: SecretText::new(summary.unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
-        let meta_aad = ContextAad::item_metadata(
+        let meta_aad = ContextAad::secret_metadata(
             self.local_tenant_id,
             vault_id,
             folder_id,
-            existing.item_kind,
-            item_id,
+            existing.secret_kind,
+            secret_id,
             vault.current_dek_epoch,
             next_row_ver,
         )?;
@@ -4003,12 +4007,12 @@ impl LocalVaultClient {
             encoded_meta.expose(),
         )?;
 
-        let new_version = VaultItemVersion {
+        let new_version = VaultSecretVersion {
             id: version_id,
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
-            item_kind: existing.item_kind,
+            secret_id,
+            secret_kind: existing.secret_kind,
             version_num: next_ver_num,
             dek_id: vault.current_dek_id,
             dek_epoch: vault.current_dek_epoch,
@@ -4024,14 +4028,14 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.update",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         self.store
-            .put_item_version(PutItemVersionRequest {
+            .put_secret_version(PutSecretVersionRequest {
                 tenant_id: self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 new_version,
                 new_folder_id: folder_id,
                 new_path,
@@ -4053,7 +4057,7 @@ impl LocalVaultClient {
                 &dek,
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 vault.current_dek_epoch,
                 pk,
             )?;
@@ -4062,7 +4066,7 @@ impl LocalVaultClient {
 
         Ok(self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?)
     }
 
@@ -4072,25 +4076,25 @@ impl LocalVaultClient {
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, codec limit violation, or DB failure.
     #[allow(clippy::too_many_lines)]
-    pub async fn set_item_custom_fields(
+    pub async fn set_secret_custom_fields(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         custom_fields: Vec<CustomField>,
         expected_row_version: u64,
-    ) -> Result<VaultItem, ClientError> {
+    ) -> Result<VaultSecret, ClientError> {
         let _ = self.require_mk()?;
         let item = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         if item.row_version != expected_row_version {
             return Err(ClientError::Conflict);
         }
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())?;
+        let summary = Self::secret_to_summary_with_limits(&item, &dek, &self.open_limits())?;
         let current = self
-            .reveal_item_payload_raw(vault_id, item_id, None, true)
+            .reveal_secret_payload_raw(vault_id, secret_id, None, true)
             .await?;
 
         let updated_payload = match current {
@@ -4151,10 +4155,10 @@ impl LocalVaultClient {
             _ => return Err(ClientError::Decode),
         };
 
-        let key_meta_in = if item.item_kind == VaultItemKind::Key {
+        let key_meta_in = if item.secret_kind == VaultSecretKind::Key {
             let km = self
                 .store
-                .read_key_meta(self.local_tenant_id, vault_id, item_id)
+                .read_key_meta(self.local_tenant_id, vault_id, secret_id)
                 .await?;
             Some(KeyMetaInputDto {
                 key_usage: km.key_usage,
@@ -4167,10 +4171,10 @@ impl LocalVaultClient {
         } else {
             None
         };
-        let cert_meta_in = if item.item_kind == VaultItemKind::Certificate {
+        let cert_meta_in = if item.secret_kind == VaultSecretKind::Certificate {
             let cm = self
                 .store
-                .read_cert_meta(self.local_tenant_id, vault_id, item_id)
+                .read_cert_meta(self.local_tenant_id, vault_id, secret_id)
                 .await?;
             Some(CertMetaInputDto {
                 encoding: Some(cm.encoding),
@@ -4185,9 +4189,9 @@ impl LocalVaultClient {
             None
         };
 
-        self.update_item_payload(
+        self.update_secret_payload(
             vault_id,
-            item_id,
+            secret_id,
             item.folder_id,
             &summary.path,
             summary.title.as_deref(),
@@ -4206,12 +4210,14 @@ impl LocalVaultClient {
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, key revocation, decryption, or DB failure.
-    pub async fn get_item_custom_fields(
+    pub async fn get_secret_custom_fields(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<Vec<CustomField>, ClientError> {
-        let payload = self.reveal_item_payload(vault_id, item_id, None).await?;
+        let payload = self
+            .reveal_secret_payload(vault_id, secret_id, None)
+            .await?;
         Ok(match payload {
             Payload::Login(l) => l.custom_fields,
             Payload::Note(n) => n.custom_fields,
@@ -4228,15 +4234,15 @@ impl LocalVaultClient {
         })
     }
 
-    /// Update an item's `disabled` flag and `expires_at` timestamp, re-sealing `metadata_cipher`
+    /// Update a secret's `disabled` flag and `expires_at` timestamp, re-sealing `metadata_cipher`
     /// for `row_version + 1`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, conflict, or DB failure.
-    pub async fn set_item_status(
+    pub async fn set_secret_status(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         disabled: bool,
         expires_at: Option<Timestamp>,
         expected_row_version: u64,
@@ -4244,7 +4250,7 @@ impl LocalVaultClient {
         let _ = self.require_mk()?;
         let item = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         if item.row_version != expected_row_version {
             return Err(ClientError::Conflict);
@@ -4254,11 +4260,11 @@ impl LocalVaultClient {
             .checked_add(1)
             .ok_or(ClientError::Conflict)?;
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let old_aad = ContextAad::item_metadata(
+        let old_aad = ContextAad::secret_metadata(
             item.tenant_id,
             item.vault_id,
             item.folder_id,
-            item.item_kind,
+            item.secret_kind,
             item.id,
             item.dek_epoch,
             item.row_version,
@@ -4270,11 +4276,11 @@ impl LocalVaultClient {
             &old_aad,
             &item.metadata_cipher,
         )?;
-        let new_aad = ContextAad::item_metadata(
+        let new_aad = ContextAad::secret_metadata(
             item.tenant_id,
             item.vault_id,
             item.folder_id,
-            item.item_kind,
+            item.secret_kind,
             item.id,
             item.dek_epoch,
             next_row_ver,
@@ -4291,15 +4297,15 @@ impl LocalVaultClient {
             Some(vault_id),
             "item.status",
             Some("item"),
-            Some(item_id),
+            Some(secret_id),
             now,
         );
         Ok(self
             .store
-            .set_item_status(
+            .set_secret_status(
                 self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 disabled,
                 expires_at,
                 &new_metadata_cipher,
@@ -4310,7 +4316,7 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Create a WebAuthn/FIDO2 passkey item (`VaultItemKind::Passkey`) and populate `vault_passkey_index`.
+    /// Create a WebAuthn/FIDO2 passkey secret (`VaultSecretKind::Passkey`) and populate `vault_passkey_index`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, key/RP validation failure, or DB failure.
@@ -4321,8 +4327,8 @@ impl LocalVaultClient {
         path: &str,
         title: Option<&str>,
         body: PasskeyBody,
-    ) -> Result<VaultItem, ClientError> {
-        self.create_item_payload(
+    ) -> Result<VaultSecret, ClientError> {
+        self.create_secret_payload(
             vault_id,
             folder_id,
             path,
@@ -4347,7 +4353,7 @@ impl LocalVaultClient {
         &self,
         vault_id: Id,
         rp_id: &str,
-    ) -> Result<Vec<VaultItem>, ClientError> {
+    ) -> Result<Vec<VaultSecret>, ClientError> {
         let _ = self.require_mk()?;
         validate_rp_id(rp_id).map_err(|_| ClientError::InvalidInput("invalid rp_id"))?;
         let vault = self.get_vault(vault_id).await?;
@@ -4362,26 +4368,26 @@ impl LocalVaultClient {
             .await?)
     }
 
-    /// Compute the RFC 6238 TOTP code for a `Login` item at `unix_secs`.
+    /// Compute the RFC 6238 TOTP code for a `Login` secret at `unix_secs`.
     ///
     /// # Errors
     /// Returns [`ClientError`] if locked, missing TOTP config, or OTP computation fails.
-    pub async fn compute_item_totp(
+    pub async fn compute_secret_totp(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         unix_secs: u64,
     ) -> Result<TotpCode, ClientError> {
         let payload = self
-            .reveal_item_payload_raw(vault_id, item_id, None, true)
+            .reveal_secret_payload_raw(vault_id, secret_id, None, true)
             .await?;
         let totp = match payload {
             Payload::Login(l) => l.totp,
             Payload::Extended { inner, .. } => match *inner {
                 Payload::Login(l) => l.totp,
-                _ => return Err(ClientError::InvalidInput("item is not a login")),
+                _ => return Err(ClientError::InvalidInput("secret is not a login")),
             },
-            _ => return Err(ClientError::InvalidInput("item is not a login")),
+            _ => return Err(ClientError::InvalidInput("secret is not a login")),
         }
         .ok_or(ClientError::NotFound)?;
         Ok(compute_totp_fips(
@@ -4394,30 +4400,30 @@ impl LocalVaultClient {
         )?)
     }
 
-    /// Atomically persist `hotp.counter.checked_add(1)` via `put_item_version` **BEFORE** computing
+    /// Atomically persist `hotp.counter.checked_add(1)` via `put_secret_version` **BEFORE** computing
     /// and returning the RFC 4226 HOTP code (preventing counter reuse on concurrent calls or crash).
     ///
     /// # Errors
     /// Returns [`ClientError::Conflict`] on counter overflow or optimistic concurrency race,
-    /// [`ClientError::NotFound`] if the item lacks HOTP config, or [`ClientError`] on DB/seal error.
+    /// [`ClientError::NotFound`] if the secret lacks HOTP config, or [`ClientError`] on DB/seal error.
     #[allow(clippy::too_many_lines)]
-    pub async fn compute_and_advance_item_hotp(
+    pub async fn compute_and_advance_secret_hotp(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
     ) -> Result<SecretText, ClientError> {
         let vault = self.get_vault(vault_id).await?;
         let item = self
             .store
-            .get_item(self.local_tenant_id, vault_id, item_id)
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
-        if item.item_kind != VaultItemKind::Login {
-            return Err(ClientError::InvalidInput("item is not a login"));
+        if item.secret_kind != VaultSecretKind::Login {
+            return Err(ClientError::InvalidInput("secret is not a login"));
         }
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::item_to_summary_with_limits(&item, &dek, &self.open_limits())?;
+        let summary = Self::secret_to_summary_with_limits(&item, &dek, &self.open_limits())?;
         let payload = self
-            .reveal_item_payload_raw(vault_id, item_id, None, true)
+            .reveal_secret_payload_raw(vault_id, secret_id, None, true)
             .await?;
 
         let (login_body, custom_fields, mut hotp) = match payload {
@@ -4427,7 +4433,7 @@ impl LocalVaultClient {
                 hotp: Some(h),
             } => match *inner {
                 Payload::Login(l) => (l, custom_fields, h),
-                _ => return Err(ClientError::InvalidInput("item is not a login")),
+                _ => return Err(ClientError::InvalidInput("secret is not a login")),
             },
             _ => return Err(ClientError::NotFound),
         };
@@ -4462,11 +4468,11 @@ impl LocalVaultClient {
         let version_id = Id::now_v7();
 
         let encoded_payload = PayloadCodec::encode(&updated_payload)?;
-        let ver_aad = ContextAad::item_version(
+        let ver_aad = ContextAad::secret_version(
             self.local_tenant_id,
             vault_id,
-            VaultItemKind::Login,
-            item_id,
+            VaultSecretKind::Login,
+            secret_id,
             version_id,
             next_ver_num,
             vault.current_dek_id,
@@ -4485,7 +4491,7 @@ impl LocalVaultClient {
         )?;
 
         let path = VaultPath::parse(&summary.path)?;
-        let meta_body = Payload::ItemMetadata(ItemMetadataBody {
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
             path: path.clone(),
             folder_id: item.folder_id,
             title: SecretText::new(summary.title.as_deref().unwrap_or("")),
@@ -4493,12 +4499,12 @@ impl LocalVaultClient {
             summary: SecretText::new(summary.summary.as_deref().unwrap_or("")),
         });
         let encoded_meta = PayloadCodec::encode(&meta_body)?;
-        let meta_aad = ContextAad::item_metadata(
+        let meta_aad = ContextAad::secret_metadata(
             self.local_tenant_id,
             vault_id,
             item.folder_id,
-            VaultItemKind::Login,
-            item_id,
+            VaultSecretKind::Login,
+            secret_id,
             vault.current_dek_epoch,
             next_row_ver,
         )?;
@@ -4510,12 +4516,12 @@ impl LocalVaultClient {
             encoded_meta.expose(),
         )?;
 
-        let new_version = VaultItemVersion {
+        let new_version = VaultSecretVersion {
             id: version_id,
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
-            item_kind: VaultItemKind::Login,
+            secret_id,
+            secret_kind: VaultSecretKind::Login,
             version_num: next_ver_num,
             dek_id: vault.current_dek_id,
             dek_epoch: vault.current_dek_epoch,
@@ -4527,12 +4533,18 @@ impl LocalVaultClient {
             created_by_id: Some(self.local_tenant_id),
             created_at: now,
         };
-        let audit = self.make_audit(Some(vault_id), "otp.hotp", Some("item"), Some(item_id), now);
+        let audit = self.make_audit(
+            Some(vault_id),
+            "otp.hotp",
+            Some("item"),
+            Some(secret_id),
+            now,
+        );
         self.store
-            .put_item_version(PutItemVersionRequest {
+            .put_secret_version(PutSecretVersionRequest {
                 tenant_id: self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 new_version,
                 new_folder_id: item.folder_id,
                 new_path: path,
@@ -4843,7 +4855,7 @@ impl LocalVaultClient {
     pub async fn verify_and_consume_agent_token(
         &self,
         vault_id: Id,
-        item_id: Id,
+        secret_id: Id,
         raw_token: &SecretText,
         capability: AgentCapability,
         field_name: Option<&str>,
@@ -4855,7 +4867,7 @@ impl LocalVaultClient {
         let req = AgentTokenConsumeRequest {
             tenant_id: self.local_tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             token_prefix,
             presented_token_hash,
             capability,
@@ -4872,7 +4884,7 @@ impl LocalVaultClient {
             })
     }
 
-    /// Atomically verify and consume a `vgc_*` token across multiple item/field requests in a
+    /// Atomically verify and consume a `vgc_*` token across multiple secret/field requests in a
     /// single transaction, incrementing `used_count` ONCE for the entire invocation.
     ///
     /// # Errors
@@ -4891,11 +4903,11 @@ impl LocalVaultClient {
         let (token_prefix, presented_token_hash) = parse_and_hash_agent_token(raw_token)?;
         let now = floor_micros(Timestamp::now_utc())?;
         let mut reqs = Vec::with_capacity(checks.len());
-        for &(item_id, capability, field_name, command) in checks {
+        for &(secret_id, capability, field_name, command) in checks {
             reqs.push(AgentTokenConsumeRequest {
                 tenant_id: self.local_tenant_id,
                 vault_id,
-                item_id,
+                secret_id,
                 token_prefix: token_prefix.clone(),
                 presented_token_hash: KeyBytes::new(*presented_token_hash.expose()),
                 capability,
@@ -4951,16 +4963,16 @@ impl LocalVaultClient {
         })
     }
 
-    pub(crate) fn item_to_summary_with_limits(
-        item: &VaultItem,
+    pub(crate) fn secret_to_summary_with_limits(
+        item: &VaultSecret,
         dek: &KeyBytes,
         limits: &OpenLimits,
-    ) -> Result<ItemSummaryDto, ClientError> {
-        let aad = ContextAad::item_metadata(
+    ) -> Result<SecretSummaryDto, ClientError> {
+        let aad = ContextAad::secret_metadata(
             item.tenant_id,
             item.vault_id,
             item.folder_id,
-            item.item_kind,
+            item.secret_kind,
             item.id,
             item.dek_epoch,
             item.row_version,
@@ -4972,7 +4984,7 @@ impl LocalVaultClient {
             &aad,
             &item.metadata_cipher,
         )?;
-        let Payload::ItemMetadata(meta) = PayloadCodec::decode(pt.expose())? else {
+        let Payload::SecretMetadata(meta) = PayloadCodec::decode(pt.expose())? else {
             return Err(ClientError::Store(StoreError::Corrupt));
         };
         let title = (!meta.title.is_empty()).then(|| meta.title.as_str().to_owned());
@@ -4982,11 +4994,11 @@ impl LocalVaultClient {
             .map(|t| t.as_str().to_owned())
             .collect();
         let summary = (!meta.summary.is_empty()).then(|| meta.summary.as_str().to_owned());
-        Ok(ItemSummaryDto {
+        Ok(SecretSummaryDto {
             id: item.id,
             vault_id: item.vault_id,
             folder_id: item.folder_id,
-            item_kind: item.item_kind,
+            secret_kind: item.secret_kind,
             path: item.path.as_str().to_owned(),
             title,
             tags,
@@ -5063,15 +5075,15 @@ pub fn parse_and_hash_agent_token(
     Ok((prefix, hash))
 }
 
-fn item_kind_for_payload(payload: &Payload) -> Result<VaultItemKind, ClientError> {
+fn secret_kind_for_payload(payload: &Payload) -> Result<VaultSecretKind, ClientError> {
     match payload.profile_tag() {
-        0x01 => Ok(VaultItemKind::Secret),
-        0x02 => Ok(VaultItemKind::Login),
-        0x03 => Ok(VaultItemKind::Certificate),
-        0x04 => Ok(VaultItemKind::Key),
-        0x05 => Ok(VaultItemKind::Note),
-        0x06 => Ok(VaultItemKind::Passkey),
-        _ => Err(ClientError::InvalidInput("unsupported item payload kind")),
+        0x01 => Ok(VaultSecretKind::Secret),
+        0x02 => Ok(VaultSecretKind::Login),
+        0x03 => Ok(VaultSecretKind::Certificate),
+        0x04 => Ok(VaultSecretKind::Key),
+        0x05 => Ok(VaultSecretKind::Note),
+        0x06 => Ok(VaultSecretKind::Passkey),
+        _ => Err(ClientError::InvalidInput("unsupported secret payload kind")),
     }
 }
 
@@ -5093,14 +5105,14 @@ pub(crate) fn build_passkey_index(
     dek: &KeyBytes,
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     dek_epoch: u32,
     pk: &PasskeyBody,
 ) -> Result<VaultPasskeyIndex, ClientError> {
     let rp_id_hmac = compute_passkey_blind_hmac(dek, pk.rp_id.as_bytes())?;
     let cred_id_hmac = compute_passkey_blind_hmac(dek, pk.credential_id.expose())?;
     Ok(VaultPasskeyIndex {
-        item_id,
+        secret_id,
         tenant_id,
         vault_id,
         dek_epoch,
@@ -5213,7 +5225,7 @@ pub(crate) fn validate_payload_fips_flag(
         | Payload::Note(_)
         | Payload::Certificate(_)
         | Payload::FolderLabel(_)
-        | Payload::ItemMetadata(_)
+        | Payload::SecretMetadata(_)
         | Payload::AttachmentMeta(_)
         | Payload::WrappedDek(_)
         | Payload::PrincipalKeyBackup(_)
@@ -5252,8 +5264,8 @@ fn validate_key_body_fips(kb: &KeyBody) -> Result<(), ClientError> {
 pub(crate) fn build_local_aux_meta_for_mode(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
-    item_kind: VaultItemKind,
+    secret_id: Id,
+    secret_kind: VaultSecretKind,
     payload: &Payload,
     key_meta_in: Option<&KeyMetaInputDto>,
     cert_meta_in: Option<&CertMetaInputDto>,
@@ -5275,11 +5287,11 @@ pub(crate) fn build_local_aux_meta_for_mode(
         }
     }
     let inner_payload = unwrap_extended_inner(payload);
-    let key_meta = if item_kind == VaultItemKind::Key {
+    let key_meta = if secret_kind == VaultSecretKind::Key {
         Some(build_local_key_meta(
             tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             inner_payload,
             key_meta_in,
             now,
@@ -5289,11 +5301,11 @@ pub(crate) fn build_local_aux_meta_for_mode(
         None
     };
 
-    let cert_meta = if item_kind == VaultItemKind::Certificate {
+    let cert_meta = if secret_kind == VaultSecretKind::Certificate {
         Some(build_local_cert_meta(
             tenant_id,
             vault_id,
-            item_id,
+            secret_id,
             inner_payload,
             cert_meta_in,
             now,
@@ -5308,7 +5320,7 @@ pub(crate) fn build_local_aux_meta_for_mode(
 fn build_local_key_meta(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     inner_payload: &Payload,
     key_meta_in: Option<&KeyMetaInputDto>,
     now: Timestamp,
@@ -5351,7 +5363,7 @@ fn build_local_key_meta(
             return Err(ClientError::InvalidInput("invalid key_meta fingerprint"));
         }
         return Ok(VaultKeyMeta {
-            item_id,
+            secret_id,
             tenant_id,
             vault_id,
             key_usage: km.key_usage,
@@ -5380,7 +5392,7 @@ fn build_local_key_meta(
         KeyBodyFormat::GenericRaw(_) => ("0".repeat(64), None, None),
     };
     Ok(VaultKeyMeta {
-        item_id,
+        secret_id,
         tenant_id,
         vault_id,
         key_usage: *key_usage,
@@ -5398,7 +5410,7 @@ fn build_local_key_meta(
 fn build_local_cert_meta(
     tenant_id: Id,
     vault_id: Id,
-    item_id: Id,
+    secret_id: Id,
     inner_payload: &Payload,
     cert_meta_in: Option<&CertMetaInputDto>,
     now: Timestamp,
@@ -5415,7 +5427,7 @@ fn build_local_cert_meta(
     let not_before = parse_rfc3339_micros(&cm.not_before)?;
     let not_after = parse_rfc3339_micros(&cm.not_after)?;
     Ok(VaultCertMeta {
-        item_id,
+        secret_id,
         tenant_id,
         vault_id,
         encoding,

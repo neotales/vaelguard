@@ -9,7 +9,7 @@
 5. `vg_uri_and_path` — `VaultSlug`, `VaultPath` (including `.`/`..` traversal rejection), and `VgUri` parsing and key/certificate fragment refusal.
 6. `local_unlock_slot_codec` — `FactorManifest::decode` and pre-KDF `unlock_local_mk` rejection.
 7. `grant_permissions_and_manifest` — `parse_canonical_permissions`, `parse_field_manifest`, RFC3339 microsecond timestamp parsing, and `validate_sqlite_open_path` (including arbitrary non-UTF-8 `OsStr` bytes on Unix).
-8. `api_filter_and_bounds` — `vaelsguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_optional_item_id_query`).
+8. `api_filter_and_bounds` — `vaelsguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_delete_secret_query`, `parse_optional_secret_id_query`).
 9. `key_import_parsers` — `vaelsguard::key_import` certificate and SSH key untrusted byte parsers (`detect_cert_encoding`, `split_pem_cert_blocks`, `decode_openssh_cert_bytes`, `parse_openssh_public_blob`, `parse_openssh_private_key`).
 10. `otpauth_uri_parser` — strict `&str`-slicing `OtpAuthUri::parse`, Base32 secret/period/counter bounds, and `[redacted]` `Debug`.
 11. `icon_image_validator` — `validate_and_normalize_icon` (PNG `zTXt` bomb / JPEG dimension bounds, RGBA8 canonical PNG re-encode stability).

@@ -16,12 +16,12 @@ use sha2::{Digest, Sha256};
 use vaelsguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
 use vaelsguard_core::{
     Id, KeyBytes, MAX_VAULT_PATH_BYTES, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
-    VaultIconKind, VaultItem, VaultItemKind, VaultPath, VaultSlug, VaultStore, floor_micros,
+    VaultIconKind, VaultPath, VaultSecret, VaultSecretKind, VaultSlug, VaultStore, floor_micros,
     format_rfc3339_micros, is_builtin_icon,
 };
 
 use crate::archive::{
-    Vga1Archive, Vga1FolderRecord, Vga1ItemRecord, build_vga1_archive_from_vault,
+    Vga1Archive, Vga1FolderRecord, Vga1SecretRecord, build_vga1_archive_from_vault,
 };
 use crate::error::ClientError;
 use crate::local::LocalVaultClient;
@@ -201,17 +201,17 @@ async fn merge_vga1_archive_inner(
     // 2. Folders (segmented path matching, topological parent-first order).
     let folder_map = merge_folders(dst, dst_vault.id, archive, &icon_map, &mut report).await?;
 
-    // 3. Items (dedup, conflict resolution, monotonic key revocation, monotonic HOTP counter).
+    // 3. Secrets (dedup, conflict resolution, monotonic key revocation, monotonic HOTP counter).
     let mut item_id_map: HashMap<Id, Id> = HashMap::new();
     let dst_items = dst
         .store()
-        .list_items(dst.tenant_id(), dst_vault.id, false)
+        .list_secrets(dst.tenant_id(), dst_vault.id, false)
         .await?;
-    let mut by_kind_path: HashMap<(VaultItemKind, String), VaultItem> = HashMap::new();
+    let mut by_kind_path: HashMap<(VaultSecretKind, String), VaultSecret> = HashMap::new();
     let mut existing_paths: HashSet<String> = HashSet::new();
     for it in dst_items {
         existing_paths.insert(it.path.as_str().to_owned());
-        by_kind_path.insert((it.item_kind, it.path.as_str().to_owned()), it);
+        by_kind_path.insert((it.secret_kind, it.path.as_str().to_owned()), it);
     }
 
     let now = floor_micros(Timestamp::now_utc())?;
@@ -222,9 +222,9 @@ async fn merge_vga1_archive_inner(
             .folder_id
             .and_then(|fid| folder_map.get(&fid).copied());
         let mapped_icon_id = map_icon_ref(src_item.icon_id.as_deref(), &icon_map);
-        let src_payload = PayloadCodec::decode_for_item_kind(
+        let src_payload = PayloadCodec::decode_for_secret_kind(
             src_item.payload_bytes.expose(),
-            src_item.item_kind,
+            src_item.secret_kind,
         )?;
         dst.validate_payload_for_fips(&src_payload)?;
         let src_revoked = src_item
@@ -233,9 +233,9 @@ async fn merge_vga1_archive_inner(
             .and_then(|km| km.revoked_at)
             .is_some();
 
-        let key = (src_item.item_kind, src_item.path.as_str().to_owned());
+        let key = (src_item.secret_kind, src_item.path.as_str().to_owned());
         let Some(dst_item) = by_kind_path.get(&key).cloned() else {
-            let created = create_merged_item(
+            let created = create_merged_secret(
                 dst,
                 dst_vault.id,
                 mapped_folder_id,
@@ -252,15 +252,18 @@ async fn merge_vga1_archive_inner(
             continue;
         };
 
-        // Destination item exists at (item_kind, path).
+        // Destination secret exists at (secret_kind, path).
         let dst_dek = dst
             .unwrap_vault_dek(dst_vault.id, dst_item.dek_epoch)
             .await?;
-        let dst_summary =
-            LocalVaultClient::item_to_summary_with_limits(&dst_item, &dst_dek, &dst.open_limits())?;
-        let dst_tags = dst.list_item_tags(dst_vault.id, dst_item.id).await?;
+        let dst_summary = LocalVaultClient::secret_to_summary_with_limits(
+            &dst_item,
+            &dst_dek,
+            &dst.open_limits(),
+        )?;
+        let dst_tags = dst.list_secret_tags(dst_vault.id, dst_item.id).await?;
 
-        let (dst_key_meta, dst_revoked) = if dst_item.item_kind == VaultItemKind::Key {
+        let (dst_key_meta, dst_revoked) = if dst_item.secret_kind == VaultSecretKind::Key {
             match dst
                 .store()
                 .read_key_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
@@ -281,13 +284,13 @@ async fn merge_vga1_archive_inner(
         if src_revoked && !dst_revoked {
             let km_ver = dst_key_meta.as_ref().map_or(1, |km| km.row_version);
             let _ = dst
-                .revoke_key_item(dst_vault.id, dst_item.id, km_ver)
+                .revoke_key_secret(dst_vault.id, dst_item.id, km_ver)
                 .await?;
         }
         let effectively_revoked = dst_revoked || src_revoked;
 
         let dst_payload_opt = match dst
-            .reveal_item_payload_raw(dst_vault.id, dst_item.id, None, false)
+            .reveal_secret_payload_raw(dst_vault.id, dst_item.id, None, false)
             .await
         {
             Ok(p) => Some(p),
@@ -311,10 +314,10 @@ async fn merge_vga1_archive_inner(
                 Sha256::digest(dst_bytes.expose())
                     == Sha256::digest(src_item.payload_bytes.expose())
             }
-            None => effectively_revoked && dst_item.item_kind == VaultItemKind::Key,
+            None => effectively_revoked && dst_item.secret_kind == VaultSecretKind::Key,
         };
 
-        let dst_cert_meta = if dst_item.item_kind == VaultItemKind::Certificate {
+        let dst_cert_meta = if dst_item.secret_kind == VaultSecretKind::Certificate {
             match dst
                 .store()
                 .read_cert_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
@@ -328,7 +331,7 @@ async fn merge_vga1_archive_inner(
             None
         };
 
-        let same_meta = items_metadata_equal(
+        let same_meta = secrets_metadata_equal(
             &dst_item,
             &dst_summary,
             &dst_tags,
@@ -350,7 +353,7 @@ async fn merge_vga1_archive_inner(
         }
 
         // If destination key is already revoked, NEVER overwrite/unrevoke it; record conflict or skip.
-        if effectively_revoked && dst_item.item_kind == VaultItemKind::Key {
+        if effectively_revoked && dst_item.secret_kind == VaultSecretKind::Key {
             if src_revoked && !dst_revoked {
                 report.updated += 1;
             } else {
@@ -380,7 +383,7 @@ async fn merge_vga1_archive_inner(
                     comment: km.comment.clone(),
                 });
                 let mut dst_cert_in = None;
-                if dst_item.item_kind == VaultItemKind::Certificate
+                if dst_item.secret_kind == VaultSecretKind::Certificate
                     && let Ok(cm) = dst
                         .store()
                         .read_cert_meta(dst.tenant_id(), dst_vault.id, dst_item.id)
@@ -399,7 +402,7 @@ async fn merge_vga1_archive_inner(
                 let _ = dst_key_in.as_mut();
                 let snap_payload = apply_hotp_counter(dp, max_hotp);
                 let snap = dst
-                    .create_item_payload(
+                    .create_secret_payload(
                         dst_vault.id,
                         dst_item.folder_id,
                         &conflict_path,
@@ -419,11 +422,13 @@ async fn merge_vga1_archive_inner(
                         .iter()
                         .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
                         .collect();
-                    let _ = dst.set_item_tags(dst_vault.id, snap.id, &tag_pairs).await?;
+                    let _ = dst
+                        .set_secret_tags(dst_vault.id, snap.id, &tag_pairs)
+                        .await?;
                 }
                 existing_paths.insert(conflict_path.clone());
                 report.conflicts.push(SyncConflict {
-                    item_kind: dst_item.item_kind,
+                    secret_kind: dst_item.secret_kind,
                     path: dst_item.path.as_str().to_owned(),
                     conflict_path,
                 });
@@ -434,7 +439,7 @@ async fn merge_vga1_archive_inner(
             let key_meta_in = src_item.key_meta_input();
             let cert_meta_in = src_item.cert_meta_input()?;
             let mut updated_item = dst
-                .update_item_payload_with_tags(
+                .update_secret_payload_with_tags(
                     dst_vault.id,
                     dst_item.id,
                     mapped_folder_id,
@@ -450,7 +455,7 @@ async fn merge_vga1_archive_inner(
                 .await?;
             if updated_item.icon_id.as_deref() != mapped_icon_id {
                 let _ = dst
-                    .set_item_icon(
+                    .set_secret_icon(
                         dst_vault.id,
                         updated_item.id,
                         mapped_icon_id,
@@ -463,7 +468,7 @@ async fn merge_vga1_archive_inner(
                 || updated_item.expires_at != src_item.expires_at
             {
                 let _ = dst
-                    .set_item_status(
+                    .set_secret_status(
                         dst_vault.id,
                         updated_item.id,
                         src_item.disabled,
@@ -478,7 +483,7 @@ async fn merge_vga1_archive_inner(
                 .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
                 .collect();
             let _ = dst
-                .set_item_tags(dst_vault.id, dst_item.id, &tag_pairs)
+                .set_secret_tags(dst_vault.id, dst_item.id, &tag_pairs)
                 .await?;
             item_id_map.insert(src_item.id, dst_item.id);
             report.updated += 1;
@@ -491,7 +496,7 @@ async fn merge_vga1_archive_inner(
             {
                 let advanced = apply_hotp_counter(dp, Some(max_c));
                 let _ = dst
-                    .update_item_payload(
+                    .update_secret_payload(
                         dst_vault.id,
                         dst_item.id,
                         dst_item.folder_id,
@@ -510,7 +515,7 @@ async fn merge_vga1_archive_inner(
             let conflict_path =
                 build_conflict_path(src_item.path.as_str(), ts_secs, &existing_paths)?;
             let incoming_payload = apply_hotp_counter(src_payload, max_hotp);
-            let created_conflict = create_merged_item(
+            let created_conflict = create_merged_secret(
                 dst,
                 dst_vault.id,
                 mapped_folder_id,
@@ -523,7 +528,7 @@ async fn merge_vga1_archive_inner(
             existing_paths.insert(conflict_path.clone());
             item_id_map.insert(src_item.id, created_conflict.id);
             report.conflicts.push(SyncConflict {
-                item_kind: src_item.item_kind,
+                secret_kind: src_item.secret_kind,
                 path: src_item.path.as_str().to_owned(),
                 conflict_path,
             });
@@ -533,13 +538,15 @@ async fn merge_vga1_archive_inner(
     // 4. Attachments (re-seal with fresh IDs and ContextAad::attachment; deduplicate by filename+sha256).
     let mut att_cache: AttCache<'_> = HashMap::new();
     for att in &archive.attachments {
-        let Some(&dst_item_id) = item_id_map.get(&att.item_id) else {
+        let Some(&dst_item_id) = item_id_map.get(&att.secret_id) else {
             continue;
         };
         let cached = match att_cache.entry(dst_item_id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let metas = dst.list_attachment_meta(dst_vault.id, dst_item_id).await?;
+                let metas = dst
+                    .list_secret_attachments(dst_vault.id, dst_item_id)
+                    .await?;
                 let list = metas
                     .into_iter()
                     .map(|ea| {
@@ -561,7 +568,7 @@ async fn merge_vga1_archive_inner(
             continue;
         }
         let _ = dst
-            .put_attachment(
+            .put_secret_attachment(
                 dst_vault.id,
                 dst_item_id,
                 att.filename.as_str(),
@@ -813,21 +820,21 @@ fn folder_segments_src<'a>(
     Ok(segs)
 }
 
-async fn create_merged_item(
+async fn create_merged_secret(
     dst: &LocalVaultClient,
     dst_vault_id: Id,
     folder_id: Option<Id>,
     path: &str,
     icon_id: Option<&str>,
-    src_item: &Vga1ItemRecord,
+    src_item: &Vga1SecretRecord,
     payload: Payload,
-) -> Result<VaultItem, ClientError> {
+) -> Result<VaultSecret, ClientError> {
     let meta_tags: Vec<&str> = src_item.meta_tags.iter().map(SecretText::as_str).collect();
     let key_meta_in = src_item.key_meta_input();
     let cert_meta_in = src_item.cert_meta_input()?;
     let key_revoked_at = src_item.key_meta.as_ref().and_then(|km| km.revoked_at);
     let created = dst
-        .create_item_payload_with_revoked_at(
+        .create_secret_payload_with_revoked_at(
             dst_vault_id,
             folder_id,
             path,
@@ -850,20 +857,20 @@ async fn create_merged_item(
             .map(|t| (t.tag_key.as_str(), t.tag_value.as_deref()))
             .collect();
         let _ = dst
-            .set_item_tags(dst_vault_id, created.id, &tag_pairs)
+            .set_secret_tags(dst_vault_id, created.id, &tag_pairs)
             .await?;
     }
     Ok(created)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn items_metadata_equal(
-    dst_item: &VaultItem,
-    dst_summary: &vaelsguard_core::api::ItemSummaryDto,
+fn secrets_metadata_equal(
+    dst_item: &VaultSecret,
+    dst_summary: &vaelsguard_core::api::SecretSummaryDto,
     dst_tags: &[vaelsguard_core::VaultSecretTag],
     dst_key_meta: Option<&vaelsguard_core::VaultKeyMeta>,
     dst_cert_meta: Option<&vaelsguard_core::VaultCertMeta>,
-    src_item: &Vga1ItemRecord,
+    src_item: &Vga1SecretRecord,
     mapped_folder_id: Option<Id>,
     mapped_icon_id: Option<&str>,
 ) -> bool {

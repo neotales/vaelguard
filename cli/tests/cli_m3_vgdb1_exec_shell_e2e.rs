@@ -23,9 +23,9 @@ use tempfile::tempdir;
 use vaelsguard::cli::try_parse_cli_from;
 use vaelsguard_client::{InMemoryClipboard, LocalVaultClient};
 use vaelsguard_core::api::{
-    CreateItemRequestDto, ItemPayloadDto, SecretPayloadDto, WireSecretBytes,
+    CreateSecretRequestDto, SecretPayloadDto, VaultPayloadDto, WireSecretBytes,
 };
-use vaelsguard_core::{SecretBytes, VaultItemKind};
+use vaelsguard_core::{SecretBytes, VaultSecretKind};
 use vaelsguard_daemon::{DaemonConfig, DaemonServer};
 use vaelsguard_seal::{LocalFactorInput, is_sqlite3_magic, is_vgdb1_magic, sha1_prefix_and_suffix};
 
@@ -309,12 +309,12 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
         .expect("unlock local");
         let vault = local.get_vault_by_slug("default").await.expect("vault");
         local
-            .create_item(
+            .create_secret(
                 vault.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: VaultItemKind::Secret,
+                    secret_kind: VaultSecretKind::Secret,
                     path: "app/expired".to_owned(),
                     folder_id: None,
                     title: None,
@@ -322,7 +322,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                     summary: None,
                     disabled: false,
                     expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
-                    payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"should-not-reveal")),
                     })),
                     inner_ciphertext: None,
@@ -335,7 +335,7 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                 },
             )
             .await
-            .expect("create expired item");
+            .expect("create expired secret");
     });
 
     let clipboard = Arc::new(InMemoryClipboard::new());
@@ -797,12 +797,12 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         .expect("unlock local");
         let vault = local.get_vault_by_slug("default").await.expect("vault");
         local
-            .create_item(
+            .create_secret(
                 vault.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: VaultItemKind::Secret,
+                    secret_kind: VaultSecretKind::Secret,
                     path: "app/disabled".to_owned(),
                     folder_id: None,
                     title: None,
@@ -810,7 +810,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                     summary: None,
                     disabled: true,
                     expires_at: None,
-                    payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"disabled-secret")),
                     })),
                     inner_ciphertext: None,
@@ -823,14 +823,14 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                 },
             )
             .await
-            .expect("create disabled item");
+            .expect("create disabled secret");
         local
-            .create_item(
+            .create_secret(
                 vault.id,
-                CreateItemRequestDto {
+                CreateSecretRequestDto {
                     id: None,
                     version_id: None,
-                    item_kind: VaultItemKind::Secret,
+                    secret_kind: VaultSecretKind::Secret,
                     path: "app/expired".to_owned(),
                     folder_id: None,
                     title: None,
@@ -838,7 +838,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                     summary: None,
                     disabled: false,
                     expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
-                    payload: Some(ItemPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"expired-secret")),
                     })),
                     inner_ciphertext: None,
@@ -851,7 +851,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                 },
             )
             .await
-            .expect("create expired item");
+            .expect("create expired secret");
     });
     assert_ok(
         &run_vg(

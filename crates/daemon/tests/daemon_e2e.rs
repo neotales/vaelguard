@@ -247,10 +247,10 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     )))
     .expect("encode payload");
     let created_item = match human
-        .request(&DaemonRequest::PutItem {
+        .request(&DaemonRequest::PutSecret {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            item_id: None,
+            secret_id: None,
             folder_id: None,
             path: "prod/postgres/pass".to_owned(),
             title: Some("Prod PG".to_owned()),
@@ -267,7 +267,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .await
         .expect("PutItem")
     {
-        DaemonResponse::PutItemResult(it) => it,
+        DaemonResponse::PutSecretResult(it) => it,
         other => panic!("unexpected PutItem response: {other:?}"),
     };
     assert_eq!(created_item.path.as_str(), "prod/postgres/pass");
@@ -299,7 +299,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
                 effect: GrantEffect::Allow,
                 folder_id: None,
                 include_subfolders: true,
-                item_id: None,
+                secret_id: None,
                 path_pattern: Some("prod/postgres/*".to_owned()),
                 tag_key: None,
                 tag_value: None,
@@ -369,10 +369,10 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         DaemonRequest::LockAll,
         DaemonRequest::Shutdown,
         DaemonRequest::ClipboardClear,
-        DaemonRequest::RevealItem {
+        DaemonRequest::RevealSecret {
             db_path: db1_path.clone(),
             vault_slug: "default".to_owned(),
-            item_id: created_item.id,
+            secret_id: created_item.id,
             version_num: None,
         },
         DaemonRequest::LockDb {
@@ -409,8 +409,8 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .await
         .expect("AgentReadMeta")
     {
-        DaemonResponse::ItemDetail(detail) => {
-            assert_eq!(detail.item.path.as_str(), "prod/postgres/pass");
+        DaemonResponse::SecretDetail(detail) => {
+            assert_eq!(detail.secret.path.as_str(), "prod/postgres/pass");
         }
         other => panic!("unexpected AgentReadMeta: {other:?}"),
     }
@@ -636,10 +636,10 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
     )))
     .expect("encode secret");
     let created_sec = match human
-        .request(&DaemonRequest::PutItem {
+        .request(&DaemonRequest::PutSecret {
             db_path: db_path.clone(),
             vault_slug: "default".to_owned(),
-            item_id: None,
+            secret_id: None,
             folder_id: None,
             path: "app/db_pass".to_owned(),
             title: Some("DB Pass".to_owned()),
@@ -656,7 +656,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         .await
         .expect("PutItem secret")
     {
-        DaemonResponse::PutItemResult(it) => it,
+        DaemonResponse::PutSecretResult(it) => it,
         other => panic!("unexpected PutItem: {other:?}"),
     };
 
@@ -665,10 +665,10 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
     )
     .expect("exp_ts");
     let put_toggle = match human
-        .request(&DaemonRequest::PutItem {
+        .request(&DaemonRequest::PutSecret {
             db_path: db_path.clone(),
             vault_slug: "default".to_owned(),
-            item_id: Some(created_sec.id),
+            secret_id: Some(created_sec.id),
             folder_id: None,
             path: "app/db_pass".to_owned(),
             title: Some("DB Pass".to_owned()),
@@ -685,7 +685,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         .await
         .expect("PutItem update disabled+icon")
     {
-        DaemonResponse::PutItemResult(it) => it,
+        DaemonResponse::PutSecretResult(it) => it,
         other => panic!("unexpected PutItem update: {other:?}"),
     };
     assert!(put_toggle.disabled);
@@ -699,9 +699,9 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         let v = checker.get_vault_by_slug("default").await.expect("v");
         let raw_it = checker
             .store()
-            .get_item(checker.tenant_id(), v.id, created_sec.id)
+            .get_secret(checker.tenant_id(), v.id, created_sec.id)
             .await
-            .expect("raw get_item");
+            .expect("raw get_secret");
         assert_eq!(raw_it.icon_id.as_deref(), Some("key"));
         assert!(raw_it.disabled);
         assert_eq!(raw_it.expires_at, Some(exp_ts));
@@ -709,10 +709,10 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
 
     // Re-enable for AgentExec tests.
     human
-        .request(&DaemonRequest::PutItem {
+        .request(&DaemonRequest::PutSecret {
             db_path: db_path.clone(),
             vault_slug: "default".to_owned(),
-            item_id: Some(created_sec.id),
+            secret_id: Some(created_sec.id),
             folder_id: None,
             path: "app/db_pass".to_owned(),
             title: Some("DB Pass".to_owned()),
@@ -738,10 +738,10 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
     }))
     .expect("encode key");
     human
-        .request(&DaemonRequest::PutItem {
+        .request(&DaemonRequest::PutSecret {
             db_path: db_path.clone(),
             vault_slug: "default".to_owned(),
-            item_id: None,
+            secret_id: None,
             folder_id: None,
             path: "app/priv_key".to_owned(),
             title: Some("Priv Key".to_owned()),
@@ -777,7 +777,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
                 effect: GrantEffect::Allow,
                 folder_id: None,
                 include_subfolders: true,
-                item_id: None,
+                secret_id: None,
                 path_pattern: Some("app/**".to_owned()),
                 tag_key: None,
                 tag_value: None,
@@ -1033,7 +1033,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         .expect("default vault");
 
     let _key_item = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "app/priv",
@@ -1068,7 +1068,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
             effect: GrantEffect::Allow,
             folder_id: None,
             include_subfolders: true,
-            item_id: None,
+            secret_id: None,
             path_pattern: Some("app/**".to_owned()),
             tag_key: None,
             tag_value: None,
@@ -1169,7 +1169,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         .await
         .expect("get default vault");
     let _sec_item = c_fips
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "app/api_key",
@@ -1199,7 +1199,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
             effect: GrantEffect::Allow,
             folder_id: None,
             include_subfolders: true,
-            item_id: None,
+            secret_id: None,
             path_pattern: Some("app/**".to_owned()),
             tag_key: None,
             tag_value: None,

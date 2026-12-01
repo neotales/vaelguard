@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use vaelsguard_core::api::{
-    CertMetaInputDto, ItemDetailDto, ItemSummaryDto, KeyMetaInputDto, VaultDto,
+    CertMetaInputDto, KeyMetaInputDto, SecretDetailDto, SecretSummaryDto, VaultDto,
 };
 use vaelsguard_core::{
     GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, SecretText, Timestamp,
-    VaultAgentPolicy, VaultItemKind, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
+    VaultAgentPolicy, VaultSecretKind, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
     timestamp_to_unix_micros,
 };
 use vaelsguard_seal::YubiKeyResponse;
@@ -58,16 +58,16 @@ pub enum Opcode {
     Shutdown = 0x0006,
     /// List vaults in an unlocked `.vgdb`.
     ListVaults = 0x0010,
-    /// List item metadata in a vault.
-    ListItems = 0x0011,
-    /// Fetch item detail metadata.
-    GetItem = 0x0012,
-    /// Decrypt and return an item payload (`SecretBytes` canonical codec bytes).
-    RevealItem = 0x0013,
-    /// Create or update an item (`SecretBytes` canonical codec bytes).
-    PutItem = 0x0014,
-    /// Trash or hard-purge an item.
-    DeleteItem = 0x0015,
+    /// List secret metadata in a vault.
+    ListSecrets = 0x0011,
+    /// Fetch secret detail metadata.
+    GetSecret = 0x0012,
+    /// Decrypt and return a secret payload (`SecretBytes` canonical codec bytes).
+    RevealSecret = 0x0013,
+    /// Create or update a secret (`SecretBytes` canonical codec bytes).
+    PutSecret = 0x0014,
+    /// Trash or hard-purge a secret.
+    DeleteSecret = 0x0015,
     /// Compute TOTP or atomically advance + compute HOTP.
     ComputeOtp = 0x0016,
     /// Copy a secret to the timed clipboard with keyed-BLAKE3 verification.
@@ -106,11 +106,11 @@ impl Opcode {
             0x0005 => Some(Self::LockAll),
             0x0006 => Some(Self::Shutdown),
             0x0010 => Some(Self::ListVaults),
-            0x0011 => Some(Self::ListItems),
-            0x0012 => Some(Self::GetItem),
-            0x0013 => Some(Self::RevealItem),
-            0x0014 => Some(Self::PutItem),
-            0x0015 => Some(Self::DeleteItem),
+            0x0011 => Some(Self::ListSecrets),
+            0x0012 => Some(Self::GetSecret),
+            0x0013 => Some(Self::RevealSecret),
+            0x0014 => Some(Self::PutSecret),
+            0x0015 => Some(Self::DeleteSecret),
             0x0016 => Some(Self::ComputeOtp),
             0x0020 => Some(Self::ClipboardSet),
             0x0021 => Some(Self::ClipboardClear),
@@ -390,8 +390,8 @@ pub struct PolicyUpsertInput {
     pub folder_id: Option<Id>,
     /// Include descendant folders.
     pub include_subfolders: bool,
-    /// Optional specific item scope.
-    pub item_id: Option<Id>,
+    /// Optional specific secret scope.
+    pub secret_id: Option<Id>,
     /// Optional non-regex path pattern.
     pub path_pattern: Option<String>,
     /// Optional tag key scope.
@@ -457,56 +457,56 @@ pub enum DaemonRequest {
         /// `.vgdb` path.
         db_path: PathBuf,
     },
-    /// `0x0011 ListItems`.
-    ListItems {
+    /// `0x0011 ListSecrets`.
+    ListSecrets {
         /// `.vgdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
         /// Optional kind filter.
-        kind: Option<VaultItemKind>,
-        /// Include trashed items.
+        kind: Option<VaultSecretKind>,
+        /// Include trashed secrets.
         include_deleted: bool,
         /// Optional substring query.
         query: Option<String>,
     },
-    /// `0x0012 GetItem`.
-    GetItem {
+    /// `0x0012 GetSecret`.
+    GetSecret {
         /// `.vgdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Target item ID.
-        item_id: Id,
+        /// Target secret ID.
+        secret_id: Id,
     },
-    /// `0x0013 RevealItem`.
-    RevealItem {
+    /// `0x0013 RevealSecret`.
+    RevealSecret {
         /// `.vgdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Target item ID.
-        item_id: Id,
+        /// Target secret ID.
+        secret_id: Id,
         /// Optional specific version number.
         version_num: Option<u64>,
     },
-    /// `0x0014 PutItem` (create when `item_id == None`, update when `Some`).
-    PutItem {
+    /// `0x0014 PutSecret` (create when `secret_id == None`, update when `Some`).
+    PutSecret {
         /// `.vgdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Existing item ID for updates, or `None` for create.
-        item_id: Option<Id>,
+        /// Existing secret ID for updates, or `None` for create.
+        secret_id: Option<Id>,
         /// Optional folder ID.
         folder_id: Option<Id>,
-        /// Item path.
+        /// Secret path.
         path: String,
-        /// Optional item title.
+        /// Optional secret title.
         title: Option<String>,
-        /// Item metadata tags.
+        /// Secret metadata tags.
         tags: Vec<String>,
-        /// Optional item summary.
+        /// Optional secret summary.
         summary: Option<String>,
         /// Optional icon ID.
         icon_id: Option<String>,
@@ -523,14 +523,14 @@ pub enum DaemonRequest {
         /// Optional cert metadata.
         cert_meta: Option<CertMetaInputDto>,
     },
-    /// `0x0015 DeleteItem`.
-    DeleteItem {
+    /// `0x0015 DeleteSecret`.
+    DeleteSecret {
         /// `.vgdb` path.
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Target item ID.
-        item_id: Id,
+        /// Target secret ID.
+        secret_id: Id,
         /// Expected optimistic row version.
         expected_row_version: u64,
         /// Hard-purge if `true`, soft-trash if `false`.
@@ -542,8 +542,8 @@ pub enum DaemonRequest {
         db_path: PathBuf,
         /// Target vault slug.
         vault_slug: String,
-        /// Target `Login` item ID.
-        item_id: Id,
+        /// Target `Login` secret ID.
+        secret_id: Id,
         /// `true` for HOTP (advances counter before returning), `false` for TOTP.
         is_hotp: bool,
         /// Unix timestamp seconds for TOTP.
@@ -689,80 +689,80 @@ impl fmt::Debug for DaemonRequest {
                 .debug_struct("DaemonRequest::ListVaults")
                 .field("db_path", db_path)
                 .finish(),
-            Self::ListItems {
+            Self::ListSecrets {
                 db_path,
                 vault_slug,
                 kind,
                 include_deleted,
                 ..
             } => f
-                .debug_struct("DaemonRequest::ListItems")
+                .debug_struct("DaemonRequest::ListSecrets")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
                 .field("kind", kind)
                 .field("include_deleted", include_deleted)
                 .finish(),
-            Self::GetItem {
+            Self::GetSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
             } => f
-                .debug_struct("DaemonRequest::GetItem")
+                .debug_struct("DaemonRequest::GetSecret")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("item_id", item_id)
+                .field("secret_id", secret_id)
                 .finish(),
-            Self::RevealItem {
+            Self::RevealSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 version_num,
             } => f
-                .debug_struct("DaemonRequest::RevealItem")
+                .debug_struct("DaemonRequest::RevealSecret")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("item_id", item_id)
+                .field("secret_id", secret_id)
                 .field("version_num", version_num)
                 .finish(),
-            Self::PutItem {
+            Self::PutSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 path,
                 ..
             } => f
-                .debug_struct("DaemonRequest::PutItem")
+                .debug_struct("DaemonRequest::PutSecret")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("item_id", item_id)
+                .field("secret_id", secret_id)
                 .field("path", path)
                 .field("payload_bytes", &"[redacted]")
                 .finish(),
-            Self::DeleteItem {
+            Self::DeleteSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 expected_row_version,
                 purge,
             } => f
-                .debug_struct("DaemonRequest::DeleteItem")
+                .debug_struct("DaemonRequest::DeleteSecret")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("item_id", item_id)
+                .field("secret_id", secret_id)
                 .field("expected_row_version", expected_row_version)
                 .field("purge", purge)
                 .finish(),
             Self::ComputeOtp {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 is_hotp,
                 ..
             } => f
                 .debug_struct("DaemonRequest::ComputeOtp")
                 .field("db_path", db_path)
                 .field("vault_slug", vault_slug)
-                .field("item_id", item_id)
+                .field("secret_id", secret_id)
                 .field("is_hotp", is_hotp)
                 .finish(),
             Self::ClipboardSet { ttl_secs, .. } => f
@@ -1021,7 +1021,7 @@ pub struct ErrorBody {
 /// Typed response returned by `DaemonClient` calls and `DaemonServer` handlers.
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonResponse {
-    /// Empty acknowledgment (`LockDb`, `LockAll`, `Shutdown`, `DeleteItem`, `ClipboardSet`, `ClipboardClear`, `PolicyRevoke`, `PolicyUpsert`).
+    /// Empty acknowledgment (`LockDb`, `LockAll`, `Shutdown`, `DeleteSecret`, `ClipboardSet`, `ClipboardClear`, `PolicyRevoke`, `PolicyUpsert`).
     Ack,
     /// `Ping` status.
     Ping(PingStatus),
@@ -1034,19 +1034,19 @@ pub enum DaemonResponse {
     },
     /// `ListVaults` result.
     Vaults(Vec<VaultDto>),
-    /// `ListItems` result.
-    Items(Vec<ItemSummaryDto>),
-    /// `GetItem` / `AgentReadMeta` result.
-    ItemDetail(ItemDetailDto),
-    /// `RevealItem` result (`SecretBytes` canonical payload).
+    /// `ListSecrets` result.
+    SecretsList(Vec<SecretSummaryDto>),
+    /// `GetSecret` / `AgentReadMeta` result.
+    SecretDetail(SecretDetailDto),
+    /// `RevealSecret` result (`SecretBytes` canonical payload).
     RevealedPayload {
-        /// Item kind.
-        item_kind: VaultItemKind,
+        /// Secret kind.
+        secret_kind: VaultSecretKind,
         /// Canonical `PayloadCodec::encode` bytes (`SecretBytes`).
         payload_bytes: SecretBytes,
     },
-    /// `PutItem` result.
-    PutItemResult(ItemSummaryDto),
+    /// `PutSecret` result.
+    PutSecretResult(SecretSummaryDto),
     /// `ComputeOtp` result (`SecretText`).
     Otp {
         /// 6- or 8-digit OTP code (`SecretText`).
@@ -1087,22 +1087,22 @@ impl fmt::Debug for DaemonResponse {
                 .debug_struct("DaemonResponse::Vaults")
                 .field("count", &v.len())
                 .finish(),
-            Self::Items(i) => f
-                .debug_struct("DaemonResponse::Items")
+            Self::SecretsList(i) => f
+                .debug_struct("DaemonResponse::SecretsList")
                 .field("count", &i.len())
                 .finish(),
-            Self::ItemDetail(d) => f
-                .debug_struct("DaemonResponse::ItemDetail")
-                .field("item_id", &d.item.id)
+            Self::SecretDetail(d) => f
+                .debug_struct("DaemonResponse::SecretDetail")
+                .field("secret_id", &d.secret.id)
                 .finish(),
-            Self::RevealedPayload { item_kind, .. } => f
+            Self::RevealedPayload { secret_kind, .. } => f
                 .debug_struct("DaemonResponse::RevealedPayload")
-                .field("item_kind", item_kind)
+                .field("secret_kind", secret_kind)
                 .field("payload_bytes", &"[redacted]")
                 .finish(),
-            Self::PutItemResult(s) => f
-                .debug_struct("DaemonResponse::PutItemResult")
-                .field("item_id", &s.id)
+            Self::PutSecretResult(s) => f
+                .debug_struct("DaemonResponse::PutSecretResult")
+                .field("secret_id", &s.id)
                 .finish(),
             Self::Otp {
                 remaining_secs,
@@ -1156,11 +1156,11 @@ impl DaemonRequest {
             Self::LockAll => Opcode::LockAll,
             Self::Shutdown => Opcode::Shutdown,
             Self::ListVaults { .. } => Opcode::ListVaults,
-            Self::ListItems { .. } => Opcode::ListItems,
-            Self::GetItem { .. } => Opcode::GetItem,
-            Self::RevealItem { .. } => Opcode::RevealItem,
-            Self::PutItem { .. } => Opcode::PutItem,
-            Self::DeleteItem { .. } => Opcode::DeleteItem,
+            Self::ListSecrets { .. } => Opcode::ListSecrets,
+            Self::GetSecret { .. } => Opcode::GetSecret,
+            Self::RevealSecret { .. } => Opcode::RevealSecret,
+            Self::PutSecret { .. } => Opcode::PutSecret,
+            Self::DeleteSecret { .. } => Opcode::DeleteSecret,
             Self::ComputeOtp { .. } => Opcode::ComputeOtp,
             Self::ClipboardSet { .. } => Opcode::ClipboardSet,
             Self::ClipboardClear => Opcode::ClipboardClear,
@@ -1307,7 +1307,7 @@ impl DaemonRequest {
                 let _ = checked_total(json.len())?;
                 Ok(Zeroizing::new(json))
             }
-            Self::ListItems {
+            Self::ListSecrets {
                 db_path,
                 vault_slug,
                 kind,
@@ -1319,31 +1319,31 @@ impl DaemonRequest {
                 let _ = checked_total(json.len())?;
                 Ok(Zeroizing::new(json))
             }
-            Self::GetItem {
+            Self::GetSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
             } => {
-                let json = serde_json::to_vec(&(db_path, vault_slug, item_id))
+                let json = serde_json::to_vec(&(db_path, vault_slug, secret_id))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
                 let _ = checked_total(json.len())?;
                 Ok(Zeroizing::new(json))
             }
-            Self::RevealItem {
+            Self::RevealSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 version_num,
             } => {
-                let json = serde_json::to_vec(&(db_path, vault_slug, item_id, version_num))
+                let json = serde_json::to_vec(&(db_path, vault_slug, secret_id, version_num))
                     .map_err(|_| DaemonError::Protocol("encode failed"))?;
                 let _ = checked_total(json.len())?;
                 Ok(Zeroizing::new(json))
             }
-            Self::PutItem {
+            Self::PutSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 folder_id,
                 path,
                 title,
@@ -1360,7 +1360,7 @@ impl DaemonRequest {
                 let meta_json = serde_json::to_vec(&(
                     db_path,
                     vault_slug,
-                    item_id,
+                    secret_id,
                     folder_id,
                     path,
                     title,
@@ -1389,17 +1389,17 @@ impl DaemonRequest {
                 debug_assert_eq!(out.len(), total);
                 Ok(out)
             }
-            Self::DeleteItem {
+            Self::DeleteSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 expected_row_version,
                 purge,
             } => {
                 let json = serde_json::to_vec(&(
                     db_path,
                     vault_slug,
-                    item_id,
+                    secret_id,
                     expected_row_version,
                     purge,
                 ))
@@ -1410,12 +1410,13 @@ impl DaemonRequest {
             Self::ComputeOtp {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 is_hotp,
                 unix_secs,
             } => {
-                let json = serde_json::to_vec(&(db_path, vault_slug, item_id, is_hotp, unix_secs))
-                    .map_err(|_| DaemonError::Protocol("encode failed"))?;
+                let json =
+                    serde_json::to_vec(&(db_path, vault_slug, secret_id, is_hotp, unix_secs))
+                        .map_err(|_| DaemonError::Protocol("encode failed"))?;
                 let _ = checked_total(json.len())?;
                 Ok(Zeroizing::new(json))
             }
@@ -1675,15 +1676,15 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
             Ok(DaemonRequest::ListVaults { db_path })
         }
-        Opcode::ListItems => {
+        Opcode::ListSecrets => {
             let (db_path, vault_slug, kind, include_deleted, query): (
                 PathBuf,
                 String,
-                Option<VaultItemKind>,
+                Option<VaultSecretKind>,
                 bool,
                 Option<String>,
             ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
-            Ok(DaemonRequest::ListItems {
+            Ok(DaemonRequest::ListSecrets {
                 db_path,
                 vault_slug,
                 kind,
@@ -1691,26 +1692,26 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 query,
             })
         }
-        Opcode::GetItem => {
-            let (db_path, vault_slug, item_id): (PathBuf, String, Id) =
+        Opcode::GetSecret => {
+            let (db_path, vault_slug, secret_id): (PathBuf, String, Id) =
                 serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
-            Ok(DaemonRequest::GetItem {
+            Ok(DaemonRequest::GetSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
             })
         }
-        Opcode::RevealItem => {
-            let (db_path, vault_slug, item_id, version_num): (PathBuf, String, Id, Option<u64>) =
+        Opcode::RevealSecret => {
+            let (db_path, vault_slug, secret_id, version_num): (PathBuf, String, Id, Option<u64>) =
                 serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
-            Ok(DaemonRequest::RevealItem {
+            Ok(DaemonRequest::RevealSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 version_num,
             })
         }
-        Opcode::PutItem => {
+        Opcode::PutSecret => {
             let mut r = BinReader::new(body);
             let meta_bytes = r.read_u32_slice(MAX_FRAME_PAYLOAD_BYTES)?;
             let payload_bytes = r.read_u32_secret_bytes(65_536)?;
@@ -1719,7 +1720,7 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             let (
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 folder_id,
                 path,
                 title,
@@ -1747,16 +1748,16 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 Option<KeyMetaInputDto>,
                 Option<CertMetaInputDto>,
             ) = serde_json::from_slice(meta_bytes)
-                .map_err(|_| DaemonError::Protocol("invalid PutItem JSON"))?;
+                .map_err(|_| DaemonError::Protocol("invalid PutSecret JSON"))?;
             let expires_at = expires_str
                 .as_deref()
                 .map(parse_rfc3339_micros)
                 .transpose()
                 .map_err(|_| DaemonError::Protocol("invalid expires_at"))?;
-            Ok(DaemonRequest::PutItem {
+            Ok(DaemonRequest::PutSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 folder_id,
                 path,
                 title,
@@ -1771,24 +1772,24 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
                 cert_meta,
             })
         }
-        Opcode::DeleteItem => {
-            let (db_path, vault_slug, item_id, expected_row_version, purge): (
+        Opcode::DeleteSecret => {
+            let (db_path, vault_slug, secret_id, expected_row_version, purge): (
                 PathBuf,
                 String,
                 Id,
                 u64,
                 bool,
             ) = serde_json::from_slice(body).map_err(|_| DaemonError::Protocol("invalid JSON"))?;
-            Ok(DaemonRequest::DeleteItem {
+            Ok(DaemonRequest::DeleteSecret {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 expected_row_version,
                 purge,
             })
         }
         Opcode::ComputeOtp => {
-            let (db_path, vault_slug, item_id, is_hotp, unix_secs): (
+            let (db_path, vault_slug, secret_id, is_hotp, unix_secs): (
                 PathBuf,
                 String,
                 Id,
@@ -1798,7 +1799,7 @@ pub fn decode_request(opcode: u16, body: &[u8]) -> Result<DaemonRequest, DaemonE
             Ok(DaemonRequest::ComputeOtp {
                 db_path,
                 vault_slug,
-                item_id,
+                secret_id,
                 is_hotp,
                 unix_secs,
             })
@@ -2071,16 +2072,16 @@ impl DaemonResponse {
                 RESP_VAULTS,
                 serde_json::to_vec(v).map_err(|_| DaemonError::Protocol("encode failed"))?,
             ),
-            Self::Items(items) => encode_tagged_json(
+            Self::SecretsList(items) => encode_tagged_json(
                 RESP_ITEMS,
                 serde_json::to_vec(items).map_err(|_| DaemonError::Protocol("encode failed"))?,
             ),
-            Self::ItemDetail(d) => encode_tagged_json(
+            Self::SecretDetail(d) => encode_tagged_json(
                 RESP_ITEM_DETAIL,
                 serde_json::to_vec(d).map_err(|_| DaemonError::Protocol("encode failed"))?,
             ),
             Self::RevealedPayload {
-                item_kind,
+                secret_kind,
                 payload_bytes,
             } => {
                 let payload_len = check_u32(payload_bytes.expose().len())?;
@@ -2091,12 +2092,12 @@ impl DaemonResponse {
                     .ok_or(DaemonError::Protocol("response body exceeds 256 KiB"))?;
                 let mut out = Zeroizing::new(Vec::with_capacity(total));
                 out.push(RESP_REVEALED_PAYLOAD);
-                out.push(item_kind.profile_tag());
+                out.push(secret_kind.profile_tag());
                 push_u32_bytes(&mut out, payload_bytes.expose())?;
                 debug_assert_eq!(out.len(), total);
                 Ok(out)
             }
-            Self::PutItemResult(s) => encode_tagged_json(
+            Self::PutSecretResult(s) => encode_tagged_json(
                 RESP_PUT_ITEM,
                 serde_json::to_vec(s).map_err(|_| DaemonError::Protocol("encode failed"))?,
             ),
@@ -2227,26 +2228,27 @@ impl DaemonResponse {
             RESP_VAULTS => Ok(Self::Vaults(
                 serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Vaults"))?,
             )),
-            RESP_ITEMS => Ok(Self::Items(
-                serde_json::from_slice(rest).map_err(|_| DaemonError::Protocol("bad Items"))?,
-            )),
-            RESP_ITEM_DETAIL => Ok(Self::ItemDetail(
+            RESP_ITEMS => Ok(Self::SecretsList(
                 serde_json::from_slice(rest)
-                    .map_err(|_| DaemonError::Protocol("bad ItemDetail"))?,
+                    .map_err(|_| DaemonError::Protocol("bad SecretsList"))?,
+            )),
+            RESP_ITEM_DETAIL => Ok(Self::SecretDetail(
+                serde_json::from_slice(rest)
+                    .map_err(|_| DaemonError::Protocol("bad SecretDetail"))?,
             )),
             RESP_REVEALED_PAYLOAD => {
                 let mut r = BinReader::new(rest);
-                let kind = item_kind_from_tag(r.read_u8()?)?;
+                let kind = secret_kind_from_tag(r.read_u8()?)?;
                 let payload_bytes = r.read_u32_secret_bytes(65_536)?;
                 r.finish()?;
                 Ok(Self::RevealedPayload {
-                    item_kind: kind,
+                    secret_kind: kind,
                     payload_bytes,
                 })
             }
-            RESP_PUT_ITEM => Ok(Self::PutItemResult(
+            RESP_PUT_ITEM => Ok(Self::PutSecretResult(
                 serde_json::from_slice(rest)
-                    .map_err(|_| DaemonError::Protocol("bad PutItemResult"))?,
+                    .map_err(|_| DaemonError::Protocol("bad PutSecretResult"))?,
             )),
             RESP_OTP => {
                 let mut r = BinReader::new(rest);
@@ -2338,7 +2340,7 @@ pub fn policy_from_upsert_input(
         effect: input.effect,
         folder_id: input.folder_id,
         include_subfolders: input.include_subfolders,
-        item_id: input.item_id,
+        secret_id: input.secret_id,
         path_pattern: input.path_pattern,
         tag_key: input.tag_key,
         tag_value: input.tag_value,
@@ -2363,15 +2365,15 @@ fn _ts_helper(ts: Timestamp) -> Result<i64, DaemonError> {
     Ok(timestamp_to_unix_micros(ts)?)
 }
 
-fn item_kind_from_tag(tag: u8) -> Result<VaultItemKind, DaemonError> {
+fn secret_kind_from_tag(tag: u8) -> Result<VaultSecretKind, DaemonError> {
     match tag {
-        0x01 => Ok(VaultItemKind::Secret),
-        0x02 => Ok(VaultItemKind::Login),
-        0x03 => Ok(VaultItemKind::Certificate),
-        0x04 => Ok(VaultItemKind::Key),
-        0x05 => Ok(VaultItemKind::Note),
-        0x06 => Ok(VaultItemKind::Passkey),
-        _ => Err(DaemonError::Protocol("unknown item_kind tag")),
+        0x01 => Ok(VaultSecretKind::Secret),
+        0x02 => Ok(VaultSecretKind::Login),
+        0x03 => Ok(VaultSecretKind::Certificate),
+        0x04 => Ok(VaultSecretKind::Key),
+        0x05 => Ok(VaultSecretKind::Note),
+        0x06 => Ok(VaultSecretKind::Passkey),
+        _ => Err(DaemonError::Protocol("unknown secret_kind tag")),
     }
 }
 

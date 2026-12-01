@@ -1,7 +1,7 @@
 //! Comprehensive integration tests for `VGDB1` container framing, tamper rejection, and
 //! strict `FIPS_MODE` algorithm/KDF gating in `vaelsguard-seal`.
 
-use vaelsguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, TotpAlg, VaultItemKind};
+use vaelsguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, TotpAlg, VaultSecretKind};
 use vaelsguard_seal::{
     CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest,
     HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
@@ -766,10 +766,10 @@ fn fips_mode_vg01_roundtrips() {
     let local_mk = KeyBytes::new([0x77; 32]);
     let dek = KeyBytes::new([0x51; 32]);
 
-    let aad = ContextAad::item_version(
+    let aad = ContextAad::secret_version(
         Id::now_v7(),
         Id::now_v7(),
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         Id::now_v7(),
         Id::now_v7(),
         1,
@@ -858,10 +858,10 @@ fn fips_mode_vg01_otp_and_breach_rejections() {
     let pwd = SecretBytes::from_slice(b"correct-horse-battery-staple-fips");
     let local_mk = KeyBytes::new([0x77; 32]);
     let dek = KeyBytes::new([0x51; 32]);
-    let aad = ContextAad::item_version(
+    let aad = ContextAad::secret_version(
         Id::now_v7(),
         Id::now_v7(),
-        VaultItemKind::Secret,
+        VaultSecretKind::Secret,
         Id::now_v7(),
         Id::now_v7(),
         1,

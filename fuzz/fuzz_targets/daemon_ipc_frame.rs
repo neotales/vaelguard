@@ -14,7 +14,7 @@ fuzz_target!(|data: &[u8]| {
             if matches!(
                 req,
                 DaemonRequest::UnlockDb { .. }
-                    | DaemonRequest::PutItem { .. }
+                    | DaemonRequest::PutSecret { .. }
                     | DaemonRequest::ClipboardSet { .. }
                     | DaemonRequest::AgentExec { .. }
                     | DaemonRequest::AgentReadMeta { .. }

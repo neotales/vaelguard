@@ -6,7 +6,7 @@
 //! # Example
 //! ```
 //! use vaelsguard_core::{
-//!     Payload, PayloadCodec, SecretBody, SecretBytes, VaultItemKind, VaultPath, VgUri,
+//!     Payload, PayloadCodec, SecretBody, SecretBytes, VaultPath, VaultSecretKind, VgUri,
 //! };
 //!
 //! let uri = VgUri::parse("vg://prod-infra/secrets/db/password#token").unwrap();
@@ -16,7 +16,7 @@
 //!     SecretBytes::from_slice(b"example-secret"),
 //! )))
 //! .unwrap();
-//! assert!(PayloadCodec::decode_for_item_kind(encoded.expose(), VaultItemKind::Secret).is_ok());
+//! assert!(PayloadCodec::decode_for_secret_kind(encoded.expose(), VaultSecretKind::Secret).is_ok());
 //! ```
 
 pub mod api;
@@ -30,11 +30,11 @@ pub mod uri;
 
 pub use codec::{
     AttachmentMetaBody, CODEC_VERSION, CODEC_VERSION_V2, CertificateBody, CodecError, CustomField,
-    CustomFieldKind, FolderLabelBody, HotpConfig, ItemMetadataBody, KeyBody, KeyBodyFormat,
-    LoginBody, MAX_ATTACHMENT_BYTES, MAX_COLLECTION_ITEMS, MAX_FIELD_NAME_BYTES, MAX_PAYLOAD_BYTES,
+    CustomFieldKind, FolderLabelBody, HotpConfig, KeyBody, KeyBodyFormat, LoginBody,
+    MAX_ATTACHMENT_BYTES, MAX_COLLECTION_ITEMS, MAX_FIELD_NAME_BYTES, MAX_PAYLOAD_BYTES,
     MAX_RSA_PRIVATE_BYTES, NoteBody, PasskeyAlg, PasskeyBody, Payload, PayloadCodec,
-    PrincipalKeyBackupBody, SecretBody, SecretField, SshKeyAlg, SshPrivateKey, TotpAlg, TotpConfig,
-    WrappedDekBody, WrappedLocalMkBody, profile_tag,
+    PrincipalKeyBackupBody, SecretBody, SecretField, SecretMetadataBody, SshKeyAlg, SshPrivateKey,
+    TotpAlg, TotpConfig, WrappedDekBody, WrappedLocalMkBody, profile_tag,
 };
 pub use icon::{
     BUILTIN_ICONS, IconError, MAX_ICON_BYTES, MAX_ICON_DIMENSION, NormalizedIcon, is_builtin_icon,
@@ -50,25 +50,25 @@ pub use policy::{
 };
 pub use secret::{KeyBytes, SecretBytes, SecretText};
 pub use store::{
-    AgentTokenConsumeRequest, AgentTokenConsumeResult, CreateItemRequest, EvalGrantRequest,
-    PutItemVersionRequest, RotateVaultDekRequest, StoreError, VaultStore,
+    AgentTokenConsumeRequest, AgentTokenConsumeResult, CreateSecretRequest, EvalGrantRequest,
+    PutSecretVersionRequest, RotateVaultDekRequest, StoreError, VaultStore,
 };
 pub use types::{
     ActorKind, AuditOutcome, CaLevel, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode,
-    GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, ItemLinkKind, KeyStatus, KeyUsage,
-    KeyVisibility, LocalFactorKind, LoginMatchKind, ModePolicy, PolicyError, PolicyScopeKind,
-    PrincipalKind, SlotLayer, StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken,
+    GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyStatus, KeyUsage, KeyVisibility,
+    LocalFactorKind, LoginMatchKind, ModePolicy, PolicyError, PolicyScopeKind, PrincipalKind,
+    SecretLinkKind, SlotLayer, StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken,
     VaultAttachment, VaultAttachmentMeta, VaultAudit, VaultAuditInput, VaultCapability,
     VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon,
-    VaultIconKind, VaultItem, VaultItemKind, VaultItemLink, VaultItemVersion, VaultItemVersionMeta,
-    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint, VaultLocalUnlockSlot,
-    VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind, VaultPasskeyIndex,
-    VaultPrincipalKey, VaultSecretTag, VaultSyncCursor, VaultSyncRemote, encode_agent_policy_ids,
-    encode_canonical_permissions, encode_field_manifest, floor_micros, format_rfc3339_micros,
-    parse_agent_policy_ids, parse_canonical_permissions, parse_field_manifest,
-    parse_rfc3339_micros, resolve_mode, timestamp_to_unix_micros, validate_field_manifest,
-    validate_icon_id, validate_local_factor_hint_json, validate_rp_id, validate_tag_key,
-    validate_tag_value, validate_token_prefix, validate_uuid_v7,
+    VaultIconKind, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint,
+    VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind,
+    VaultPasskeyIndex, VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink,
+    VaultSecretTag, VaultSecretVersion, VaultSecretVersionMeta, VaultSyncCursor, VaultSyncRemote,
+    encode_agent_policy_ids, encode_canonical_permissions, encode_field_manifest, floor_micros,
+    format_rfc3339_micros, parse_agent_policy_ids, parse_canonical_permissions,
+    parse_field_manifest, parse_rfc3339_micros, resolve_mode, timestamp_to_unix_micros,
+    validate_field_manifest, validate_icon_id, validate_local_factor_hint_json, validate_rp_id,
+    validate_tag_key, validate_tag_value, validate_token_prefix, validate_uuid_v7,
 };
 pub use uri::{
     MAX_URI_FRAGMENT_BYTES, MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, UriError, VaultPath,

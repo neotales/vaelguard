@@ -3,16 +3,16 @@
 //!
 //! # Example
 //! ```
-//! use vaelsguard_core::{Id, KeyBytes, VaultItemKind};
+//! use vaelsguard_core::{Id, KeyBytes, VaultSecretKind};
 //! use vaelsguard_seal::{
 //!     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 //! };
 //!
 //! let dek = KeyBytes::new([0x42; 32]);
-//! let aad = ContextAad::item_version(
+//! let aad = ContextAad::secret_version(
 //!     Id::now_v7(),
 //!     Id::now_v7(),
-//!     VaultItemKind::Secret,
+//!     VaultSecretKind::Secret,
 //!     Id::now_v7(),
 //!     Id::now_v7(),
 //!     1,

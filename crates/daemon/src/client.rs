@@ -38,7 +38,7 @@ enum ClientRole {
 ///
 /// # Security Boundary (Windows Named Pipes)
 ///
-/// On Windows, [`DaemonServer`] binds local Named Pipes with `reject_remote_clients(true)` and
+/// On Windows, [`crate::DaemonServer`] binds local Named Pipes with `reject_remote_clients(true)` and
 /// authenticates human channel requests with the per-instance 32-byte `daemon.token` (and agent
 /// channel requests with `vgc_*` tokens). Because `vaelsguard-daemon` operates under
 /// `#![forbid(unsafe_code)]`, this forms a single-user local security boundary; multi-user

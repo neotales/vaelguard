@@ -236,7 +236,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     // 2. Custom fields (CODEC_VERSION = 2) on Login + Secret + TOTP/HOTP.
     let totp_secret_raw = b"12345678901234567890";
     let item = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             Some(child_grp.id),
             "work/prod/db",
@@ -281,13 +281,13 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     assert_eq!(item.icon_id.as_deref(), Some(icon.id.as_str()));
 
     let fields = client
-        .get_item_custom_fields(vault.id, item.id)
+        .get_secret_custom_fields(vault.id, item.id)
         .await
         .expect("get custom fields");
     assert!(!fields.is_empty());
 
     let secret_item = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "api/stripe",
@@ -306,7 +306,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect("create secret");
     let updated_secret = client
-        .set_item_custom_fields(
+        .set_secret_custom_fields(
             vault.id,
             secret_item.id,
             vec![CustomField {
@@ -320,7 +320,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .expect("set custom fields on Secret");
     assert_eq!(updated_secret.row_version, secret_item.row_version + 1);
     let sec_fields = client
-        .get_item_custom_fields(vault.id, secret_item.id)
+        .get_secret_custom_fields(vault.id, secret_item.id)
         .await
         .expect("get secret custom fields");
     assert_eq!(sec_fields.len(), 1);
@@ -328,7 +328,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
 
     // 3. KV tags.
     client
-        .set_item_tags(
+        .set_secret_tags(
             vault.id,
             item.id,
             &[("env", Some("prod")), ("team", Some("core"))],
@@ -336,19 +336,19 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect("set_item_tags");
     let item_tags = client
-        .list_item_tags(vault.id, item.id)
+        .list_secret_tags(vault.id, item.id)
         .await
         .expect("list_item_tags");
     assert_eq!(item_tags.len(), 2);
     let matched_ids = client
-        .find_item_ids_by_tag(vault.id, "env", Some("prod"))
+        .find_secret_ids_by_tag(vault.id, "env", Some("prod"))
         .await
         .expect("find_item_ids_by_tag");
     assert_eq!(matched_ids, vec![item.id]);
 
     // 4. TOTP + HOTP counter persistence BEFORE returning code.
     let totp = client
-        .compute_item_totp(vault.id, item.id, 1_700_000_010)
+        .compute_secret_totp(vault.id, item.id, 1_700_000_010)
         .await
         .expect("compute_item_totp");
     let expected_totp = compute_totp(
@@ -362,7 +362,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     assert_eq!(totp.code.as_str(), expected_totp.code.as_str());
 
     let hotp_code = client
-        .compute_and_advance_item_hotp(vault.id, item.id)
+        .compute_and_advance_secret_hotp(vault.id, item.id)
         .await
         .expect("compute_and_advance_item_hotp");
     let expected_hotp_code = compute_hotp(
@@ -374,7 +374,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     .expect("seal hotp");
     assert_eq!(hotp_code.as_str(), expected_hotp_code.as_str());
     let revealed_after_hotp = client
-        .reveal_item_payload(vault.id, item.id, None)
+        .reveal_secret_payload(vault.id, item.id, None)
         .await
         .expect("reveal after hotp");
     match revealed_after_hotp {
@@ -385,7 +385,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
     // 5. Encrypted attachments (>130 KiB to exercise SealConfig::attachment_default + OpenLimits::for_attachment).
     let large_payload = vec![0xA5u8; 160 * 1024];
     let att_meta = client
-        .put_attachment(
+        .put_secret_attachment(
             vault.id,
             item.id,
             "client.p12",
@@ -395,13 +395,13 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect("put_attachment");
     let metas = client
-        .list_attachment_meta(vault.id, item.id)
+        .list_secret_attachments(vault.id, item.id)
         .await
         .expect("list_attachment_meta");
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].id, att_meta.id);
     let (_meta2, att_plain) = client
-        .get_attachment(vault.id, att_meta.id)
+        .get_secret_attachment(vault.id, att_meta.id)
         .await
         .expect("get_attachment");
     assert_eq!(att_plain.expose(), large_payload.as_slice());
@@ -442,21 +442,24 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
 
     // 7. Delete attachment and icon.
     let del_seq = client
-        .delete_attachment(vault.id, att_meta.id)
+        .delete_secret_attachment(vault.id, att_meta.id)
         .await
         .expect("delete_attachment");
     assert!(del_seq > 0);
     assert_eq!(
         client
-            .list_attachment_meta(vault.id, item.id)
+            .list_secret_attachments(vault.id, item.id)
             .await
             .expect("list attachment meta after delete")
             .len(),
         0
     );
-    let clear_icon = client.get_item(vault.id, item.id).await.expect("get item");
+    let clear_icon = client
+        .get_secret(vault.id, item.id)
+        .await
+        .expect("get item");
     let _ = client
-        .set_item_icon(vault.id, item.id, None, clear_icon.item.row_version)
+        .set_secret_icon(vault.id, item.id, None, clear_icon.secret.row_version)
         .await
         .expect("clear item icon");
     let _ = client
@@ -479,7 +482,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         effect: GrantEffect::Allow,
         folder_id: None,
         include_subfolders: true,
-        item_id: None,
+        secret_id: None,
         path_pattern: Some("api/*".to_owned()),
         tag_key: None,
         tag_value: None,
@@ -658,7 +661,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
 
     let vault = client.get_vault_by_slug("default").await.expect("default");
     client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "notes/hw",
@@ -722,7 +725,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
     .expect("unlock pw-only via keyring");
     assert_eq!(
         reopened_pw
-            .list_items(vault.id, None, false, None)
+            .list_secrets(vault.id, None, false, None)
             .await
             .expect("list")
             .len(),
@@ -778,7 +781,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     let key_seed = [0x61u8; 32];
     let (ssh_pub, ssh_priv, pub_blob) = make_openssh_ed25519_keypair(key_seed);
     let key_item = src
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             Some(folder.id),
             "infra/edge/ssh-host",
@@ -814,14 +817,14 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
         .await
         .expect("create key");
     let _revoked_key = src
-        .revoke_key_item(vault.id, key_item.id, key_item.row_version)
+        .revoke_key_secret(vault.id, key_item.id, key_item.row_version)
         .await
         .expect("revoke key");
 
-    src.set_item_tags(vault.id, key_item.id, &[("tier", Some("edge"))])
+    src.set_secret_tags(vault.id, key_item.id, &[("tier", Some("edge"))])
         .await
         .expect("set tags");
-    src.put_attachment(
+    src.put_secret_attachment(
         vault.id,
         key_item.id,
         "id_ed25519.pub",
@@ -909,14 +912,14 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
 
         let dst_vault = dst.get_vault_by_slug("default").await.expect("dst vault");
         let dst_items = dst
-            .list_items(dst_vault.id, None, false, None)
+            .list_secrets(dst_vault.id, None, false, None)
             .await
             .expect("dst items");
         assert_eq!(dst_items.len(), 1);
         assert_eq!(dst_items[0].path.as_str(), "infra/edge/ssh-host");
 
         let detail = dst
-            .get_item(dst_vault.id, dst_items[0].id)
+            .get_secret(dst_vault.id, dst_items[0].id)
             .await
             .expect("get imported key");
         assert!(
@@ -928,7 +931,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
         );
 
         let tags = dst
-            .list_item_tags(dst_vault.id, dst_items[0].id)
+            .list_secret_tags(dst_vault.id, dst_items[0].id)
             .await
             .expect("dst tags");
         assert_eq!(tags.len(), 1);
@@ -936,12 +939,12 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
         assert_eq!(tags[0].tag_value.as_deref(), Some("edge"));
 
         let atts = dst
-            .list_attachment_meta(dst_vault.id, dst_items[0].id)
+            .list_secret_attachments(dst_vault.id, dst_items[0].id)
             .await
             .expect("dst atts");
         assert_eq!(atts.len(), 1);
         let (_m, att_data) = dst
-            .get_attachment(dst_vault.id, atts[0].id)
+            .get_secret_attachment(dst_vault.id, atts[0].id)
             .await
             .expect("dst att payload");
         assert_eq!(att_data.expose(), ssh_pub.as_bytes());
@@ -1003,7 +1006,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
 
         let secret_raw = b"hotp-shared-secret-20";
         local
-            .create_item_payload(
+            .create_secret_payload(
                 lv.id,
                 None,
                 "shared/login",
@@ -1039,7 +1042,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
 
         tokio::time::sleep(Duration::from_millis(5)).await;
         incoming
-            .create_item_payload(
+            .create_secret_payload(
                 iv.id,
                 None,
                 "shared/login",
@@ -1074,7 +1077,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
             .expect("create incoming login");
 
         let lk = local
-            .create_item_payload(
+            .create_secret_payload(
                 lv.id,
                 None,
                 "shared/key",
@@ -1105,13 +1108,13 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
             .await
             .expect("local key");
         local
-            .revoke_key_item(lv.id, lk.id, lk.row_version)
+            .revoke_key_secret(lv.id, lk.id, lk.row_version)
             .await
             .expect("revoke local key");
 
         tokio::time::sleep(Duration::from_millis(5)).await;
         incoming
-            .create_item_payload(
+            .create_secret_payload(
                 iv.id,
                 None,
                 "shared/key",
@@ -1169,7 +1172,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
         assert_ne!(report.conflicts.len(), 0);
 
         let items = local
-            .list_items(lv.id, None, false, None)
+            .list_secrets(lv.id, None, false, None)
             .await
             .expect("list merged");
         let primary_key = items
@@ -1177,7 +1180,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
             .find(|i| i.path.as_str() == "shared/key")
             .expect("primary key");
         let detail = local
-            .get_item(lv.id, primary_key.id)
+            .get_secret(lv.id, primary_key.id)
             .await
             .expect("key detail");
         assert!(
@@ -1193,7 +1196,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
             .find(|i| i.path.as_str() == "shared/login")
             .expect("primary login");
         let login_pl = local
-            .reveal_item_payload(lv.id, primary_login.id, None)
+            .reveal_secret_payload(lv.id, primary_login.id, None)
             .await
             .expect("reveal primary login");
         match login_pl {
@@ -1349,7 +1352,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
     let sv = src.get_vault_by_slug("default").await.expect("sv");
 
     let rev_key = src
-        .create_item_payload(
+        .create_secret_payload(
             sv.id,
             None,
             "keys/new-revoked",
@@ -1377,12 +1380,12 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
         )
         .await
         .expect("create src key");
-    src.revoke_key_item(sv.id, rev_key.id, rev_key.row_version)
+    src.revoke_key_secret(sv.id, rev_key.id, rev_key.row_version)
         .await
         .expect("revoke src key");
 
     let hotp_secret = b"hotp-snap-secret-123";
-    src.create_item_payload(
+    src.create_secret_payload(
         sv.id,
         None,
         "otp/shared",
@@ -1461,7 +1464,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
     .await
     .expect("init dst");
     let dv = dst.get_vault_by_slug("default").await.expect("dv");
-    dst.create_item_payload(
+    dst.create_secret_payload(
         dv.id,
         None,
         "otp/shared",
@@ -1508,7 +1511,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
     assert_eq!(report.conflicts.len(), 1);
 
     let dst_items = dst
-        .list_items(dv.id, None, false, None)
+        .list_secrets(dv.id, None, false, None)
         .await
         .expect("list dst items");
     let merged_rev_key = dst_items
@@ -1516,7 +1519,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
         .find(|i| i.path.as_str() == "keys/new-revoked")
         .expect("merged revoked key");
     let key_detail = dst
-        .get_item(dv.id, merged_rev_key.id)
+        .get_secret(dv.id, merged_rev_key.id)
         .await
         .expect("key detail");
     assert!(
@@ -1527,7 +1530,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
             .is_some()
     );
     assert!(matches!(
-        dst.reveal_item_payload(dv.id, merged_rev_key.id, None)
+        dst.reveal_secret_payload(dv.id, merged_rev_key.id, None)
             .await,
         Err(vaelsguard_client::ClientError::KeyRevoked)
     ));
@@ -1537,7 +1540,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
         .find(|i| i.path.as_str() == report.conflicts[0].conflict_path)
         .expect("conflict snapshot item");
     let conflict_payload = dst
-        .reveal_item_payload(dv.id, conflict_item.id, None)
+        .reveal_secret_payload(dv.id, conflict_item.id, None)
         .await
         .expect("reveal conflict snapshot");
     match conflict_payload {
@@ -1724,7 +1727,7 @@ async fn milestone_l4_5a_client_hardening_regressions() {
         let _ = write!(&mut priv_hex, "{b:02x}");
     }
     let priv_item = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "keys/raw-priv",
@@ -1746,7 +1749,7 @@ async fn milestone_l4_5a_client_hardening_regressions() {
         .await
         .expect("create GenericRaw private key");
     let priv_detail = client
-        .get_item(vault.id, priv_item.id)
+        .get_secret(vault.id, priv_item.id)
         .await
         .expect("get raw priv detail");
     let priv_km = priv_detail.key_meta.expect("key_meta");
@@ -1764,7 +1767,7 @@ async fn milestone_l4_5a_client_hardening_regressions() {
         let _ = write!(&mut pub_hex, "{b:02x}");
     }
     let pub_item = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "keys/raw-pub",
@@ -1786,14 +1789,14 @@ async fn milestone_l4_5a_client_hardening_regressions() {
         .await
         .expect("create GenericRaw public key");
     let pub_detail = client
-        .get_item(vault.id, pub_item.id)
+        .get_secret(vault.id, pub_item.id)
         .await
         .expect("get raw pub detail");
     assert_eq!(pub_detail.key_meta.expect("pub km").fingerprint, pub_hex);
 
     // Mismatched KeyMetaInputDto.visibility (`Public` on `Private` key) must fail!
     let mismatch_err = client
-        .create_item_payload(
+        .create_secret_payload(
             vault.id,
             None,
             "keys/mismatch",
@@ -1838,7 +1841,7 @@ async fn milestone_l4_5a_client_hardening_regressions() {
     );
     assert_eq!(
         client
-            .list_items(vault.id, None, false, None)
+            .list_secrets(vault.id, None, false, None)
             .await
             .expect("list items")
             .len(),

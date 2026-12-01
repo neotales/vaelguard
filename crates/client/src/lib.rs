@@ -33,7 +33,7 @@ pub mod vgdb1_io;
 pub use archive::{
     AgeExportTarget, AgeImportIdentity, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ITEMS,
     MAX_SCRYPT_WORK_FACTOR, Vga1Archive, Vga1AttachmentRecord, Vga1CertMeta, Vga1FolderRecord,
-    Vga1IconRecord, Vga1ItemRecord, Vga1KeyMeta, Vga1LinkRecord, Vga1Tag, Vga1VaultHeader,
+    Vga1IconRecord, Vga1KeyMeta, Vga1LinkRecord, Vga1SecretRecord, Vga1Tag, Vga1VaultHeader,
     build_vga1_archive_from_vault, decode_vga1_archive, decrypt_age_bytes, encode_vga1_archive,
     encrypt_age_bytes, export_vault_age, import_vault_age,
 };

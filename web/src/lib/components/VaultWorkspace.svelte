@@ -1,7 +1,7 @@
 <script lang="ts">
 	/**
 	 * Vaults & Entries workspace: responsive sidebar + kind filter tabs +
-	 * search + create/new-version form + item list + item detail panel.
+	 * search + create/new-version form + secret list + secret detail panel.
 	 */
 	import { Badge } from '$lib/components/ui/badge/index.js';
 	import { Button } from '$lib/components/ui/button/index.js';
@@ -13,17 +13,17 @@
 		isLockedError,
 		isUnauthorizedError,
 		listAllItems,
-		listTypedItems,
-		type ItemDetailDto,
-		type ItemSummaryDto,
+		listTypedSecrets,
+		type SecretDetailDto,
+		type SecretSummaryDto,
 		type VaultDto,
-		type VaultItemKind
+		type VaultSecretKind
 	} from '$lib/vault-api';
-	import ItemDetailPanel from './ItemDetailPanel.svelte';
-	import ItemForm from './ItemForm.svelte';
+	import SecretDetailPanel from './SecretDetailPanel.svelte';
+	import SecretForm from './SecretForm.svelte';
 	import VaultSidebar from './VaultSidebar.svelte';
 
-	type KindFilter = 'all' | VaultItemKind;
+	type KindFilter = 'all' | VaultSecretKind;
 
 	type Props = {
 		vaults: VaultDto[];
@@ -64,29 +64,29 @@
 	let searchQuery = $state('');
 	let includeDeleted = $state(false);
 
-	let items = $state<ItemSummaryDto[]>([]);
-	let allVaultItems = $state<ItemSummaryDto[]>([]);
-	let loadingItems = $state(false);
-	let itemsError = $state<string | null>(null);
+	let secrets = $state<SecretSummaryDto[]>([]);
+	let allVaultSecrets = $state<SecretSummaryDto[]>([]);
+	let loadingSecrets = $state(false);
+	let secretsError = $state<string | null>(null);
 
-	let selectedItemId = $state<string | null>(null);
+	let selectedSecretId = $state<string | null>(null);
 	let formMode = $state<'closed' | 'create' | 'edit'>('closed');
-	let editDetail = $state<ItemDetailDto | null>(null);
+	let editDetail = $state<SecretDetailDto | null>(null);
 
 	const selectedVault = $derived(vaults.find((v) => v.id === selectedVaultId) ?? null);
-	const selectedItem = $derived(items.find((i) => i.id === selectedItemId) ?? null);
+	const selectedSecret = $derived(secrets.find((i) => i.id === selectedSecretId) ?? null);
 	const availableKeys = $derived(
-		allVaultItems.filter((i) => i.item_kind === 'key' && i.deleted_at === null)
+		allVaultSecrets.filter((i) => i.secret_kind === 'key' && i.deleted_at === null)
 	);
 
-	async function loadItems() {
+	async function loadSecrets() {
 		if (!selectedVault || locked) {
-			items = [];
-			allVaultItems = [];
+			secrets = [];
+			allVaultSecrets = [];
 			return;
 		}
-		loadingItems = true;
-		itemsError = null;
+		loadingSecrets = true;
+		secretsError = null;
 		try {
 			const opts = {
 				q: searchQuery.trim() === '' ? undefined : searchQuery.trim(),
@@ -95,15 +95,15 @@
 			const [filtered, full] = await Promise.all([
 				kindFilter === 'all'
 					? listAllItems(selectedVault.id, opts)
-					: listTypedItems(selectedVault.id, kindFilter, opts),
+					: listTypedSecrets(selectedVault.id, kindFilter, opts),
 				listAllItems(selectedVault.id, { include_deleted: false })
 			]);
-			items = filtered;
-			allVaultItems = full;
-			if (selectedItemId && !filtered.some((i) => i.id === selectedItemId)) {
-				selectedItemId = filtered[0]?.id ?? null;
-			} else if (!selectedItemId && filtered.length > 0) {
-				selectedItemId = filtered[0].id;
+			secrets = filtered;
+			allVaultSecrets = full;
+			if (selectedSecretId && !filtered.some((i) => i.id === selectedSecretId)) {
+				selectedSecretId = filtered[0]?.id ?? null;
+			} else if (!selectedSecretId && filtered.length > 0) {
+				selectedSecretId = filtered[0].id;
 			}
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -114,9 +114,9 @@
 				onlocked();
 				return;
 			}
-			itemsError = describeVaultError(error);
+			secretsError = describeVaultError(error);
 		} finally {
-			loadingItems = false;
+			loadingSecrets = false;
 		}
 	}
 
@@ -131,12 +131,12 @@
 		void _locked;
 		formMode = 'closed';
 		editDetail = null;
-		void loadItems();
+		void loadSecrets();
 	});
 
 	function handleSearchSubmit(event: SubmitEvent) {
 		event.preventDefault();
-		void loadItems();
+		void loadSecrets();
 	}
 
 	function openCreateForm() {
@@ -144,17 +144,17 @@
 		formMode = 'create';
 	}
 
-	function openEditForm(detail: ItemDetailDto) {
+	function openEditForm(detail: SecretDetailDto) {
 		editDetail = detail;
 		formMode = 'edit';
 	}
 
-	async function handleItemSaved(saved: ItemSummaryDto, isNew: boolean) {
+	async function handleSecretSaved(saved: SecretSummaryDto, isNew: boolean) {
 		formMode = 'closed';
 		editDetail = null;
-		selectedItemId = saved.id;
+		selectedSecretId = saved.id;
 		onannounce(isNew ? `Created ${saved.path}.` : `Saved new version for ${saved.path}.`);
-		await loadItems();
+		await loadSecrets();
 	}
 </script>
 
@@ -166,7 +166,7 @@
 		{locked}
 		{isAdmin}
 		onselect={(v: VaultDto) => {
-			selectedItemId = null;
+			selectedSecretId = null;
 			onselectvault(v.id);
 		}}
 		oncreated={(v: VaultDto) => {
@@ -227,8 +227,8 @@
 							<Button
 								size="sm"
 								variant="outline"
-								disabled={loadingItems}
-								onclick={() => void loadItems()}
+								disabled={loadingSecrets}
+								onclick={() => void loadSecrets()}
 							>
 								Refresh
 							</Button>
@@ -249,7 +249,7 @@
 							class="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
 						>
 							This vault uses <code>client_e2ee_double</code>. Server-side plaintext creation is
-							disabled; you can browse item metadata or unwrap ciphertext via CLI/desktop.
+							disabled; you can browse secret metadata or unwrap ciphertext via CLI/desktop.
 						</p>
 					{/if}
 
@@ -271,9 +271,9 @@
 
 					<form class="flex flex-wrap items-center gap-2" onsubmit={handleSearchSubmit}>
 						<div class="min-w-0 flex-1 sm:min-w-48">
-							<label for="item-search" class="sr-only">Search items by path or title</label>
+							<label for="secret-search" class="sr-only">Search secrets by path or title</label>
 							<Input
-								id="item-search"
+								id="secret-search"
 								bind:value={searchQuery}
 								placeholder="Filter by path or title…"
 							/>
@@ -285,15 +285,15 @@
 						</label>
 					</form>
 
-					{#if itemsError}
-						<p class="text-sm text-destructive" role="alert">{itemsError}</p>
+					{#if secretsError}
+						<p class="text-sm text-destructive" role="alert">{secretsError}</p>
 					{/if}
 				</Card.Content>
 			</Card.Root>
 
 			{#if formMode !== 'closed'}
-				{#key formMode === 'edit' ? `edit-${editDetail?.item.id}-${editDetail?.item.row_version}` : `create-${selectedVault.id}-${kindFilter}`}
-					<ItemForm
+				{#key formMode === 'edit' ? `edit-${editDetail?.secret.id}-${editDetail?.secret.row_version}` : `create-${selectedVault.id}-${kindFilter}`}
+					<SecretForm
 						vaultId={selectedVault.id}
 						defaultKind={kindFilter === 'all' ? 'secret' : kindFilter}
 						editDetail={formMode === 'edit' ? editDetail : null}
@@ -302,7 +302,8 @@
 							formMode = 'closed';
 							editDetail = null;
 						}}
-						onsaved={(saved: ItemSummaryDto, isNew: boolean) => void handleItemSaved(saved, isNew)}
+						onsaved={(saved: SecretSummaryDto, isNew: boolean) =>
+							void handleSecretSaved(saved, isNew)}
 						{onlocked}
 						{onunauthorized}
 					/>
@@ -312,17 +313,17 @@
 			<div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(240px,340px)_1fr]">
 				<Card.Root class="h-fit min-w-0">
 					<Card.Header class="pb-2">
-						<Card.Title class="text-sm">Entries ({items.length})</Card.Title>
+						<Card.Title class="text-sm">Entries ({secrets.length})</Card.Title>
 					</Card.Header>
 					<Card.Content class="min-w-0">
-						{#if loadingItems}
+						{#if loadingSecrets}
 							<p class="text-xs text-muted-foreground">Loading entries…</p>
-						{:else if items.length === 0}
+						{:else if secrets.length === 0}
 							<p class="text-xs text-muted-foreground">No matching entries in this vault.</p>
 						{:else}
 							<ul class="flex min-w-0 flex-col gap-1.5">
-								{#each items as item (item.id)}
-									{@const active = item.id === selectedItemId}
+								{#each secrets as secret (secret.id)}
+									{@const active = secret.id === selectedSecretId}
 									<li class="min-w-0">
 										<button
 											type="button"
@@ -332,25 +333,25 @@
 												? 'border-primary/60 bg-primary/5'
 												: 'border-border hover:bg-muted/40'}"
 											onclick={() => {
-												selectedItemId = item.id;
+												selectedSecretId = secret.id;
 												formMode = 'closed';
 											}}
 										>
 											<div class="flex items-center justify-between gap-2">
 												<span class="truncate text-sm font-medium">
-													{item.title ?? item.path}
+													{secret.title ?? secret.path}
 												</span>
 												<Badge variant="outline" class="text-[10px]">
-													{item.item_kind}
+													{secret.secret_kind}
 												</Badge>
 											</div>
 											<div
 												class="flex items-center justify-between gap-2 text-[11px] text-muted-foreground"
 											>
-												<code class="truncate">{item.path}</code>
+												<code class="truncate">{secret.path}</code>
 												<span class="shrink-0 font-mono">
-													v{item.current_version_num}
-													{#if item.deleted_at}
+													v{secret.current_version_num}
+													{#if secret.deleted_at}
 														· trashed
 													{/if}
 												</span>
@@ -363,21 +364,21 @@
 					</Card.Content>
 				</Card.Root>
 
-				{#if selectedItem}
-					<ItemDetailPanel
+				{#if selectedSecret}
+					<SecretDetailPanel
 						vaultId={selectedVault.id}
-						itemSummary={selectedItem}
-						vaultItems={allVaultItems}
+						secretSummary={selectedSecret}
+						vaultSecrets={allVaultSecrets}
 						onedit={openEditForm}
 						{onannounce}
 						onmutated={(msg: string) => {
 							onannounce(msg);
-							void loadItems();
+							void loadSecrets();
 						}}
 						ondeleted={(msg: string) => {
 							onannounce(msg);
-							selectedItemId = null;
-							void loadItems();
+							selectedSecretId = null;
+							void loadSecrets();
 						}}
 						{onlocked}
 						{onunauthorized}
@@ -387,7 +388,7 @@
 						<Empty.Header>
 							<Empty.Title>Select an entry</Empty.Title>
 							<Empty.Description>
-								Choose an item on the left to view metadata, reveal secret values, inspect version
+								Choose a secret on the left to view metadata, reveal secret values, inspect version
 								history, or manage links.
 							</Empty.Description>
 						</Empty.Header>

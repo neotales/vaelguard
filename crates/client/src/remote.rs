@@ -10,17 +10,17 @@ use serde::de::DeserializeOwned;
 use url::{Host, Url};
 use vaelsguard_core::api::{
     AssignMemberRoleRequestDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateItemLinkRequestDto, CreateItemRequestDto,
-    CreateVaultRequestDto, FolderDto, GrantDto, ItemDetailDto, ItemLinkDto, ItemSummaryDto,
-    ItemVersionMetaDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemVersionsResponseDto,
+    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
+    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, ListApiKeysResponseDto,
+    ListAuditResponseDto, ListChangesResponseDto, ListFoldersResponseDto, ListGrantsResponseDto,
     ListItemsResponseDto, ListLinksResponseDto, ListMembersResponseDto, ListRolesResponseDto,
-    ListVaultsResponseDto, MeResponseDto, RevealItemRequestDto, RevealItemResponseDto,
-    RowVersionRequestDto, SyncSeqResponseDto, SystemStatusDto, UnlockRequestDto,
-    UpdateItemRequestDto, VaultDto, VaultHealthDto, WireSecretText,
+    ListSecretVersionsResponseDto, ListVaultsResponseDto, MeResponseDto, RevealSecretRequestDto,
+    RevealSecretResponseDto, RowVersionRequestDto, SecretDetailDto, SecretLinkDto,
+    SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto, SystemStatusDto, UnlockRequestDto,
+    UpdateSecretRequestDto, VaultDto, VaultHealthDto, WireSecretText,
 };
 use vaelsguard_core::{
-    Id, SecretBytes, SecretText, Timestamp, VaultItemKind, VgUri, floor_micros,
+    Id, SecretBytes, SecretText, Timestamp, VaultSecretKind, VgUri, floor_micros,
     parse_rfc3339_micros,
 };
 use zeroize::Zeroizing;
@@ -457,17 +457,17 @@ impl RemoteClient {
         .await
     }
 
-    /// List item metadata in a vault (`GET /api/v1/vaults/{vault_id}/items`).
+    /// List generic vault entries across all kinds (`GET /api/v1/vaults/{vault_id}/items`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
     pub async fn list_items(
         &self,
         vault_id: Id,
-        kind: Option<VaultItemKind>,
+        kind: Option<VaultSecretKind>,
         include_deleted: bool,
         query: Option<&str>,
-    ) -> Result<Vec<ItemSummaryDto>, ClientError> {
+    ) -> Result<Vec<SecretSummaryDto>, ClientError> {
         let path_and_query = self.build_items_list_path(
             &format!("/api/v1/vaults/{vault_id}/items"),
             kind,
@@ -483,7 +483,7 @@ impl RemoteClient {
     fn build_items_list_path(
         &self,
         api_path: &str,
-        kind: Option<VaultItemKind>,
+        kind: Option<VaultSecretKind>,
         include_deleted: bool,
         query: Option<&str>,
     ) -> Result<String, ClientError> {
@@ -507,7 +507,7 @@ impl RemoteClient {
         })
     }
 
-    /// List items of a single kind via the typed resource route
+    /// List secrets of a single kind via the typed resource route
     /// (`GET /api/v1/vaults/{vault}/{kind_segment}`).
     ///
     /// `vault` may be a vault UUID or slug.
@@ -517,10 +517,10 @@ impl RemoteClient {
     pub async fn list_by_kind(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         include_deleted: bool,
         query: Option<&str>,
-    ) -> Result<Vec<ItemSummaryDto>, ClientError> {
+    ) -> Result<Vec<SecretSummaryDto>, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
         let base_path = format!("/api/v1/vaults/{vault_seg}/{}", kind.uri_segment());
         let path_and_query =
@@ -531,22 +531,22 @@ impl RemoteClient {
         Ok(resp.items)
     }
 
-    /// Create an item via the typed resource route
+    /// Create a secret via the typed resource route
     /// (`POST /api/v1/vaults/{vault}/{kind_segment}`).
     ///
     /// `vault` may be a vault UUID or slug.
     ///
     /// # Errors
-    /// Returns [`ClientError::InvalidInput`] if `req.item_kind != kind` or `vault` is empty,
+    /// Returns [`ClientError::InvalidInput`] if `req.secret_kind != kind` or `vault` is empty,
     /// or [`ClientError`] on HTTP failure.
     pub async fn create_by_kind(
         &self,
         vault: &str,
-        kind: VaultItemKind,
-        req: &CreateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
-        if req.item_kind != kind {
-            return Err(ClientError::InvalidInput("item_kind mismatch"));
+        kind: VaultSecretKind,
+        req: &CreateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        if req.secret_kind != kind {
+            return Err(ClientError::InvalidInput("secret_kind mismatch"));
         }
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
         self.request_json(
@@ -557,25 +557,25 @@ impl RemoteClient {
         .await
     }
 
-    /// Fetch item metadata + aux metadata + links via the typed resource route
+    /// Fetch secret metadata + aux metadata + links via the typed resource route
     /// (`GET /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}`).
     ///
-    /// `vault` may be a vault UUID or slug; `name_or_id` may be a path or item UUID.
+    /// `vault` may be a vault UUID or slug; `name_or_id` may be a path or secret UUID.
     ///
     /// # Errors
     /// Returns [`ClientError`] on invalid input or HTTP failure.
     pub async fn get_by_name_or_id(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
-    ) -> Result<ItemDetailDto, ClientError> {
+    ) -> Result<SecretDetailDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         self.request_json(
             Method::GET,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}",
                 kind.uri_segment()
             ),
             Option::<&()>::None,
@@ -583,7 +583,7 @@ impl RemoteClient {
         .await
     }
 
-    /// Update an item via the typed resource route
+    /// Update a secret via the typed resource route
     /// (`PUT /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}`).
     ///
     /// # Errors
@@ -591,16 +591,16 @@ impl RemoteClient {
     pub async fn update_by_name_or_id(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
-        req: &UpdateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
+        req: &UpdateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         self.request_json(
             Method::PUT,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}",
                 kind.uri_segment()
             ),
             Some(req),
@@ -608,7 +608,7 @@ impl RemoteClient {
         .await
     }
 
-    /// Trash or purge an item via the typed resource route
+    /// Trash or purge a secret via the typed resource route
     /// (`DELETE /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}[?purge=true]`).
     ///
     /// # Errors
@@ -616,21 +616,21 @@ impl RemoteClient {
     pub async fn delete_by_name_or_id(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
         purge: bool,
         expected_row_version: Option<u64>,
     ) -> Result<SyncSeqResponseDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         let path = if purge {
             format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}?purge=true",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}?purge=true",
                 kind.uri_segment()
             )
         } else {
             format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}",
                 kind.uri_segment()
             )
         };
@@ -641,7 +641,7 @@ impl RemoteClient {
             .await
     }
 
-    /// Restore a trashed item via the typed resource route
+    /// Restore a trashed secret via the typed resource route
     /// (`POST /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}/restore`).
     ///
     /// # Errors
@@ -649,19 +649,19 @@ impl RemoteClient {
     pub async fn restore_by_name_or_id(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
         expected_row_version: Option<u64>,
     ) -> Result<SyncSeqResponseDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         let body = expected_row_version.map(|v| RowVersionRequestDto {
             expected_row_version: v,
         });
         self.request_json(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}/restore",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}/restore",
                 kind.uri_segment()
             ),
             body.as_ref(),
@@ -677,15 +677,15 @@ impl RemoteClient {
     pub async fn list_versions_by_name_or_id(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
-    ) -> Result<ListItemVersionsResponseDto, ClientError> {
+    ) -> Result<ListSecretVersionsResponseDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         self.request_json(
             Method::GET,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}/versions",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}/versions",
                 kind.uri_segment()
             ),
             Option::<&()>::None,
@@ -703,17 +703,17 @@ impl RemoteClient {
     pub async fn get_version(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
         version: &str,
-    ) -> Result<ItemVersionMetaDto, ClientError> {
+    ) -> Result<SecretVersionMetaDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         let ver_seg = encode_non_empty_segment(version, "version cannot be empty")?;
         self.request_json(
             Method::GET,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}/{ver_seg}",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}/{ver_seg}",
                 kind.uri_segment()
             ),
             Option::<&()>::None,
@@ -721,7 +721,7 @@ impl RemoteClient {
         .await
     }
 
-    /// Reveal an item payload via the typed resource route
+    /// Reveal a secret payload via the typed resource route
     /// (`POST /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}/reveal`).
     ///
     /// # Errors
@@ -729,17 +729,17 @@ impl RemoteClient {
     pub async fn reveal_by_name_or_id(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
         version_num: Option<u64>,
-    ) -> Result<RevealItemResponseDto, ClientError> {
+    ) -> Result<RevealSecretResponseDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
-        let req = RevealItemRequestDto { version_num };
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let req = RevealSecretRequestDto { version_num };
         self.request_json(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}/reveal",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}/reveal",
                 kind.uri_segment()
             ),
             Some(&req),
@@ -747,7 +747,7 @@ impl RemoteClient {
         .await
     }
 
-    /// Reveal a specific item version via the typed resource route
+    /// Reveal a specific secret version via the typed resource route
     /// (`POST /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}/{version}/reveal`).
     ///
     /// `version` may be `"latest"`, a positive version number (`"1"`, `"2"`), or a `version_id` UUID.
@@ -757,17 +757,17 @@ impl RemoteClient {
     pub async fn reveal_version(
         &self,
         vault: &str,
-        kind: VaultItemKind,
+        kind: VaultSecretKind,
         name_or_id: &str,
         version: &str,
-    ) -> Result<RevealItemResponseDto, ClientError> {
+    ) -> Result<RevealSecretResponseDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         let ver_seg = encode_non_empty_segment(version, "version cannot be empty")?;
         self.request_json(
             Method::POST,
             &format!(
-                "/api/v1/vaults/{vault_seg}/{}/{item_seg}/{ver_seg}/reveal",
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}/{ver_seg}/reveal",
                 kind.uri_segment()
             ),
             Option::<&()>::None,
@@ -775,7 +775,7 @@ impl RemoteClient {
         .await
     }
 
-    /// Revoke a `Key` item via the typed resource route
+    /// Revoke a `Key` secret via the typed resource route
     /// (`POST /api/v1/vaults/{vault}/keys/{name_or_id}/revoke`).
     ///
     /// # Errors
@@ -787,163 +787,154 @@ impl RemoteClient {
         expected_key_row_version: Option<u64>,
     ) -> Result<SyncSeqResponseDto, ClientError> {
         let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
-        let item_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
         let body = expected_key_row_version.map(|v| RowVersionRequestDto {
             expected_row_version: v,
         });
         self.request_json(
             Method::POST,
-            &format!("/api/v1/vaults/{vault_seg}/keys/{item_seg}/revoke"),
+            &format!("/api/v1/vaults/{vault_seg}/keys/{secret_seg}/revoke"),
             body.as_ref(),
         )
         .await
     }
 
-    /// Create an item (`POST /api/v1/vaults/{vault_id}/items`).
+    /// Create a secret (`POST /api/v1/vaults/{vault_id}/{kind_segment}`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
-    pub async fn create_item(
+    pub async fn create_secret(
         &self,
         vault_id: Id,
-        req: &CreateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
-        self.request_json(
-            Method::POST,
-            &format!("/api/v1/vaults/{vault_id}/items"),
-            Some(req),
-        )
-        .await
-    }
-
-    /// Fetch item metadata + aux metadata + links (`GET /api/v1/vaults/{vault_id}/items/{item_id}`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on HTTP failure.
-    pub async fn get_item(&self, vault_id: Id, item_id: Id) -> Result<ItemDetailDto, ClientError> {
-        self.request_json(
-            Method::GET,
-            &format!("/api/v1/vaults/{vault_id}/items/{item_id}"),
-            Option::<&()>::None,
-        )
-        .await
-    }
-
-    /// Update an item (`PUT /api/v1/vaults/{vault_id}/items/{item_id}`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on HTTP failure.
-    pub async fn update_item(
-        &self,
-        vault_id: Id,
-        item_id: Id,
-        req: &UpdateItemRequestDto,
-    ) -> Result<ItemSummaryDto, ClientError> {
-        self.request_json(
-            Method::PUT,
-            &format!("/api/v1/vaults/{vault_id}/items/{item_id}"),
-            Some(req),
-        )
-        .await
-    }
-
-    /// Reveal an item payload (`POST /api/v1/vaults/{vault_id}/items/{item_id}/reveal`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on HTTP failure.
-    pub async fn reveal_item(
-        &self,
-        vault_id: Id,
-        item_id: Id,
-        version_num: Option<u64>,
-    ) -> Result<RevealItemResponseDto, ClientError> {
-        let req = RevealItemRequestDto { version_num };
-        self.request_json(
-            Method::POST,
-            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/reveal"),
-            Some(&req),
-        )
-        .await
-    }
-
-    /// List item version metadata (`GET /api/v1/vaults/{vault_id}/items/{item_id}/versions`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on HTTP failure.
-    pub async fn list_item_versions(
-        &self,
-        vault_id: Id,
-        item_id: Id,
-    ) -> Result<ListItemVersionsResponseDto, ClientError> {
-        self.request_json(
-            Method::GET,
-            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/versions"),
-            Option::<&()>::None,
-        )
-        .await
-    }
-
-    /// Trash or hard-purge an item (`DELETE /api/v1/vaults/{vault_id}/items/{item_id}[?purge=true]`).
-    ///
-    /// # Errors
-    /// Returns [`ClientError`] on HTTP failure.
-    pub async fn delete_item(
-        &self,
-        vault_id: Id,
-        item_id: Id,
-        purge: bool,
-        expected_row_version: Option<u64>,
-    ) -> Result<SyncSeqResponseDto, ClientError> {
-        let path = if purge {
-            format!("/api/v1/vaults/{vault_id}/items/{item_id}?purge=true")
-        } else {
-            format!("/api/v1/vaults/{vault_id}/items/{item_id}")
-        };
-        let body = expected_row_version.map(|v| RowVersionRequestDto {
-            expected_row_version: v,
-        });
-        self.request_json(Method::DELETE, &path, body.as_ref())
+        req: &CreateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        self.create_by_kind(&vault_id.to_string(), req.secret_kind, req)
             .await
     }
 
-    /// Restore a trashed item (`POST /api/v1/vaults/{vault_id}/items/{item_id}/restore`).
+    /// Fetch secret metadata + aux metadata + links
+    /// (`GET /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
-    pub async fn restore_item(
+    pub async fn get_secret(
         &self,
         vault_id: Id,
-        item_id: Id,
-        expected_row_version: Option<u64>,
-    ) -> Result<SyncSeqResponseDto, ClientError> {
-        let body = expected_row_version.map(|v| RowVersionRequestDto {
-            expected_row_version: v,
-        });
-        self.request_json(
-            Method::POST,
-            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/restore"),
-            body.as_ref(),
+        kind: VaultSecretKind,
+        secret_id: Id,
+    ) -> Result<SecretDetailDto, ClientError> {
+        self.get_by_name_or_id(&vault_id.to_string(), kind, &secret_id.to_string())
+            .await
+    }
+
+    /// Update a secret (`PUT /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn update_secret(
+        &self,
+        vault_id: Id,
+        kind: VaultSecretKind,
+        secret_id: Id,
+        req: &UpdateSecretRequestDto,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        self.update_by_name_or_id(&vault_id.to_string(), kind, &secret_id.to_string(), req)
+            .await
+    }
+
+    /// Reveal a secret payload (`POST /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}/reveal`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn reveal_secret(
+        &self,
+        vault_id: Id,
+        kind: VaultSecretKind,
+        secret_id: Id,
+        version_num: Option<u64>,
+    ) -> Result<RevealSecretResponseDto, ClientError> {
+        self.reveal_by_name_or_id(
+            &vault_id.to_string(),
+            kind,
+            &secret_id.to_string(),
+            version_num,
         )
         .await
     }
 
-    /// Revoke a `Key` item (`POST /api/v1/vaults/{vault_id}/items/{item_id}/revoke`).
+    /// List secret version metadata
+    /// (`GET /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}/versions`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
-    pub async fn revoke_key_item(
+    pub async fn list_secret_versions(
         &self,
         vault_id: Id,
-        item_id: Id,
+        kind: VaultSecretKind,
+        secret_id: Id,
+    ) -> Result<ListSecretVersionsResponseDto, ClientError> {
+        self.list_versions_by_name_or_id(&vault_id.to_string(), kind, &secret_id.to_string())
+            .await
+    }
+
+    /// Trash or hard-purge a secret
+    /// (`DELETE /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}[?purge=true]`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn delete_secret(
+        &self,
+        vault_id: Id,
+        kind: VaultSecretKind,
+        secret_id: Id,
+        purge: bool,
+        expected_row_version: Option<u64>,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        self.delete_by_name_or_id(
+            &vault_id.to_string(),
+            kind,
+            &secret_id.to_string(),
+            purge,
+            expected_row_version,
+        )
+        .await
+    }
+
+    /// Restore a trashed secret
+    /// (`POST /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}/restore`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn restore_secret(
+        &self,
+        vault_id: Id,
+        kind: VaultSecretKind,
+        secret_id: Id,
+        expected_row_version: Option<u64>,
+    ) -> Result<SyncSeqResponseDto, ClientError> {
+        self.restore_by_name_or_id(
+            &vault_id.to_string(),
+            kind,
+            &secret_id.to_string(),
+            expected_row_version,
+        )
+        .await
+    }
+
+    /// Revoke a `Key` secret (`POST /api/v1/vaults/{vault_id}/keys/{secret_id}/revoke`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn revoke_key_secret(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
         expected_key_row_version: Option<u64>,
     ) -> Result<SyncSeqResponseDto, ClientError> {
-        let body = expected_key_row_version.map(|v| RowVersionRequestDto {
-            expected_row_version: v,
-        });
-        self.request_json(
-            Method::POST,
-            &format!("/api/v1/vaults/{vault_id}/items/{item_id}/revoke"),
-            body.as_ref(),
+        self.revoke_key_by_name_or_id(
+            &vault_id.to_string(),
+            &secret_id.to_string(),
+            expected_key_row_version,
         )
         .await
     }
@@ -955,10 +946,10 @@ impl RemoteClient {
     pub async fn list_links(
         &self,
         vault_id: Id,
-        item_id: Option<Id>,
-    ) -> Result<Vec<ItemLinkDto>, ClientError> {
-        let path = match item_id {
-            Some(id) => format!("/api/v1/vaults/{vault_id}/links?item_id={id}"),
+        secret_id: Option<Id>,
+    ) -> Result<Vec<SecretLinkDto>, ClientError> {
+        let path = match secret_id {
+            Some(id) => format!("/api/v1/vaults/{vault_id}/links?secret_id={id}"),
             None => format!("/api/v1/vaults/{vault_id}/links"),
         };
         let resp: ListLinksResponseDto = self
@@ -967,15 +958,15 @@ impl RemoteClient {
         Ok(resp.links)
     }
 
-    /// Create an item link (`POST /api/v1/vaults/{vault_id}/links`).
+    /// Create a secret link (`POST /api/v1/vaults/{vault_id}/links`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
     pub async fn create_link(
         &self,
         vault_id: Id,
-        req: &CreateItemLinkRequestDto,
-    ) -> Result<ItemLinkDto, ClientError> {
+        req: &CreateSecretLinkRequestDto,
+    ) -> Result<SecretLinkDto, ClientError> {
         self.request_json(
             Method::POST,
             &format!("/api/v1/vaults/{vault_id}/links"),
@@ -984,14 +975,14 @@ impl RemoteClient {
         .await
     }
 
-    /// Delete an item link (`DELETE /api/v1/vaults/{vault_id}/links/{composite_id}`).
+    /// Delete a secret link (`DELETE /api/v1/vaults/{vault_id}/links/{composite_id}`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on HTTP failure.
     pub async fn delete_link(
         &self,
         vault_id: Id,
-        link: &ItemLinkDto,
+        link: &SecretLinkDto,
     ) -> Result<SyncSeqResponseDto, ClientError> {
         self.request_json(
             Method::DELETE,
@@ -1097,10 +1088,10 @@ impl RemoteClient {
         let detail = self
             .get_by_name_or_id(uri.vault_slug.as_str(), uri.kind, uri.path.as_str())
             .await?;
-        if detail.item.disabled {
+        if detail.secret.disabled {
             return Err(ClientError::Forbidden);
         }
-        if let Some(exp_str) = &detail.item.expires_at {
+        if let Some(exp_str) = &detail.secret.expires_at {
             let exp = parse_rfc3339_micros(exp_str)?;
             let now = floor_micros(Timestamp::now_utc())?;
             if exp <= now {
@@ -1111,10 +1102,10 @@ impl RemoteClient {
             .reveal_by_name_or_id(uri.vault_slug.as_str(), uri.kind, uri.path.as_str(), None)
             .await?
         {
-            RevealItemResponseDto::ServerSealed { payload, .. } => {
+            RevealSecretResponseDto::ServerSealed { payload, .. } => {
                 extract_vg_field(payload, uri.field.as_deref())
             }
-            RevealItemResponseDto::ClientE2eeDouble { .. } => Err(ClientError::InvalidInput(
+            RevealSecretResponseDto::ClientE2eeDouble { .. } => Err(ClientError::InvalidInput(
                 "cannot resolve client_e2ee_double URI without local vault DEK",
             )),
         }
