@@ -42,6 +42,17 @@ fn main() {
         let ms: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
+    if args.get(1).map(String::as_str) == Some("--wait-file") {
+        let ready_path = args.get(2).expect("missing ready_path");
+        let release_path = args.get(3).expect("missing release_path");
+        std::fs::write(ready_path, b"ready").expect("write ready_path");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !std::path::Path::new(release_path).exists()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     if args.get(1).map(String::as_str) == Some("--emit-bytes") {
         let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
         use std::io::Write;
@@ -892,7 +903,11 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         ));
     }
 
-    // 6. Concurrent daemon.sock request succeeds quickly while AgentExec child sleeps 500ms!
+    // 6. Concurrent daemon.sock request succeeds while AgentExec child is blocked waiting on release file!
+    let ready_path = dir.path().join("exec-ready");
+    let release_path = dir.path().join("exec-release");
+    let ready_arg = ready_path.to_str().expect("utf8 ready_path").to_owned();
+    let release_arg = release_path.to_str().expect("utf8 release_path").to_owned();
     let db_path_c = db_path.clone();
     let tok_c = wildcard_tok.clone();
     let prog_c = probe_bin_str.clone();
@@ -910,7 +925,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
                 vg_uri: "vg://default/secrets/app/db_pass".to_owned(),
             }],
             program: prog_c,
-            args: vec!["--sleep-ms".to_owned(), "450".to_owned()],
+            args: vec!["--wait-file".to_owned(), ready_arg, release_arg],
             extra_env: vec![],
             cwd: None,
             timeout_secs: 10,
@@ -918,22 +933,36 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         })
         .await
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let start = tokio::time::Instant::now();
-    let list_res = human2
-        .request(&DaemonRequest::ListVaults {
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ready_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out waiting for AgentExec child ready file at {}",
+            ready_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !exec_fut.is_finished(),
+        "AgentExec finished before ListVaults check could run"
+    );
+    let list_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        human2.request(&DaemonRequest::ListVaults {
             db_path: db_path.clone(),
-        })
-        .await
-        .expect("concurrent ListVaults while AgentExec sleeps must succeed");
+        }),
+    )
+    .await
+    .expect("concurrent ListVaults timed out; state.unlocked lock was held across AgentExec child")
+    .expect("concurrent ListVaults while AgentExec waits must succeed");
     assert!(matches!(list_res, DaemonResponse::Vaults(_)));
     assert!(
-        start.elapsed() < Duration::from_millis(250),
-        "state.unlocked lock was held across child sleep: {:?}",
-        start.elapsed()
+        !exec_fut.is_finished(),
+        "AgentExec finished before release file was written"
     );
-    let exec_sleep_res = exec_fut.await.expect("join").expect("exec sleep ok");
-    assert!(matches!(exec_sleep_res, DaemonResponse::ExecOutput(_)));
+    std::fs::write(&release_path, b"go").expect("write release_path");
+    let exec_wait_res = exec_fut.await.expect("join").expect("exec wait ok");
+    assert!(matches!(exec_wait_res, DaemonResponse::ExecOutput(_)));
 
     // 7. >64 KiB (90 KiB) binary AgentExecOutput framing roundtrip!
     let big_out = match agent
