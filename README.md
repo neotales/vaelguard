@@ -6,10 +6,10 @@ MIT.
 
 ## Components
 
-- **`vaelsguard-server`** (`server/`): Loopback Axum HTTP API (`127.0.0.1:8787`)
+- [**`vaelsguard-server`**](server/README.md) (`server/`): Loopback Axum HTTP API (`127.0.0.1:8787`)
   with envelope-encrypted vault storage, tenant RBAC, API keys, audit logging,
   and an optional embedded SvelteKit web client (`--features embed-ui`).
-- **`vaelsguard`** (`cli/`): Standalone CLI binary (users may symlink or rename
+- [**`vaelsguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
   it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
   (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
   nested groups, KV tags, custom fields, encrypted attachments, icons, passkeys,
@@ -19,14 +19,30 @@ MIT.
   scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), remote
   `vaelsguard-server` access (`--server`), `vg://` URI resolution,
   `vaelsguard sync`, `VACUUM INTO` backups, and Litestream config generation.
-- **`vaelsguard-daemon`** (`crates/daemon/`): Split-socket local session daemon
+- [**`vaelsguard-daemon`**](crates/daemon/README.md) (`crates/daemon/`): Split-socket local session daemon
   (`daemon.sock` for unlocked human sessions + timed clipboard, `agent.sock`
   for `vgc_*` scoped `AgentExec` without revealing raw secrets to agents).
-- **`web/`**: SvelteKit + Tailwind CSS + shadcn-svelte web client (built
+- [**`web/`**](web/README.md): SvelteKit + Tailwind CSS + shadcn-svelte web client (built
   statically via `VAELSGUARD_UI=static` for embedding in `vaelsguard-server` or
   run via Vite dev/preview).
-- **`vaelsguard-desktop`** (`desktop/`): Standalone native Rust desktop client
+- [**`vaelsguard-desktop`**](desktop/README.md) (`desktop/`): Standalone native Rust desktop client
   built with Rune.
+
+### Crates & Fuzzing
+
+- **Workspace libraries (`crates/`)**:
+  [`vaelsguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
+  [`vaelsguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
+  [`vaelsguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
+  [`vaelsguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
+  [`vaelsguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
+- **Vendored auth (`auth/`, `publish = false`)**:
+  [`neotales-x-auth-core`](auth/core/README.md),
+  [`neotales-x-auth`](auth/auth/README.md),
+  [`neotales-x-auth-axum`](auth/axum/README.md),
+  [`neotales-x-auth-email`](auth/email/README.md),
+  [`neotales-x-auth-store-sqlite`](auth/store-sqlite/README.md).
+- **Fuzz targets**: [`fuzz/README.md`](fuzz/README.md) (`cargo-fuzz` targets for all untrusted byte parsers).
 
 Typed vault items cover five resource kinds: **Secret** (opaque or KV fields
 with version history), **Certificate** (PEM/DER/OpenSSH with `cert_key` links),
