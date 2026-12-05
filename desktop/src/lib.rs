@@ -11,17 +11,24 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod state;
 pub mod theme;
 pub mod ui;
 
 pub use backend::{
     AgentPolicySummary, AgentTokenSummary, AuditSummary, BackendMode, ContainerProbe,
-    CreatedApiKey, DesktopBackend, ExpiryState, IssuedAgentToken, RevealedCustomField,
-    RevealedPayload, RevealedSecret, RevealedSecretField, VaultSummary, classify_expiry,
-    generate_passkey_body, generate_ssh_key_body,
+    CreatedApiKey, DesktopBackend, EntryFilterChip, ExpiryState, FolderScope, ImportFilePreview,
+    IssuedAgentToken, RevealedCustomField, RevealedPayload, RevealedSecret, RevealedSecretField,
+    VaultSummary, classify_expiry, format_public_key_bytes, generate_passkey_body,
+    generate_ssh_key_body,
+};
+pub use state::{
+    ActiveModal, CustomFieldDraft, DesktopApp, EntryEditorMode, EntryEditorState, ImportModalKind,
+    KvFieldDraft, OpenDropdown, PwGenTarget, RightPaneView, TagRowDraft, compatible_key_kinds,
+    default_key_kind_for_usage, key_kind_label, parse_key_kind_label,
 };
 pub use theme::{
     DesktopTheme, MAX_THEME_JSON_BYTES, OklchSpec, ThemeLoadError, ThemePreset, ThemeState,
     load_theme_json, preset_theme_json,
 };
-pub use ui::{DesktopApp, RightPaneView, app_spec, view};
+pub use ui::{app_spec, view};
