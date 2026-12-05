@@ -5,11 +5,19 @@
 use libfuzzer_sys::fuzz_target;
 use vaelguard_core::CertEncoding;
 use vaelguard_seal::{
-    detect_cert_encoding, extract_leaf_spki_der, parse_cert_metadata, spki_matches_private_key_der,
+    decode_cert_pem_to_der, detect_cert_encoding, extract_leaf_spki_der, extract_pem_cert_chain,
+    parse_cert_metadata, spki_matches_private_key_der,
 };
 
 fuzz_target!(|data: &[u8]| {
     let _ = detect_cert_encoding(data);
+    if let Ok(der) = decode_cert_pem_to_der(data) {
+        assert!(!der.is_empty());
+    }
+    if let Ok((leaf, chain)) = extract_pem_cert_chain(data) {
+        assert!(!leaf.is_empty());
+        assert!(chain.len() <= 16);
+    }
 
     for hint in [
         None,

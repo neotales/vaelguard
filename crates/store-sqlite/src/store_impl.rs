@@ -670,6 +670,31 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         Ok(sync_seq)
     }
 
+    async fn create_secret_with_passkey_index(
+        &self,
+        req: CreateSecretRequest,
+        passkey_index: Option<&VaultPasskeyIndex>,
+    ) -> Result<u64, StoreError> {
+        if let Some(pk_idx) = passkey_index
+            && (pk_idx.tenant_id != req.secret.tenant_id
+                || pk_idx.vault_id != req.secret.vault_id
+                || pk_idx.secret_id != req.secret.id)
+        {
+            return Err(StoreError::Invalid);
+        }
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = create_secret_tx(&mut *tx, req).await?;
+        if let Some(pk_idx) = passkey_index {
+            upsert_passkey_index_tx(&mut *tx, pk_idx).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
     async fn get_secret(
         &self,
         tenant_id: Id,
@@ -754,6 +779,31 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
         Ok(sync_seq)
     }
 
+    async fn put_secret_version_with_passkey_index(
+        &self,
+        req: PutSecretVersionRequest,
+        passkey_index: Option<&VaultPasskeyIndex>,
+    ) -> Result<u64, StoreError> {
+        if let Some(pk_idx) = passkey_index
+            && (pk_idx.tenant_id != req.tenant_id
+                || pk_idx.vault_id != req.vault_id
+                || pk_idx.secret_id != req.secret_id)
+        {
+            return Err(StoreError::Invalid);
+        }
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = put_secret_version_tx(&mut *tx, req).await?;
+        if let Some(pk_idx) = passkey_index {
+            upsert_passkey_index_tx(&mut *tx, pk_idx).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
     async fn get_secret_version(
         &self,
         tenant_id: Id,
@@ -785,10 +835,9 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
                         .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
                 )
                 .await
-                .map_err(map_db_error)?;
-            if let Some(m) = meta_row
-                && read_opt_ts(&m, "revoked_at")?.is_some()
-            {
+                .map_err(map_db_error)?
+                .ok_or(StoreError::Corrupt)?;
+            if read_opt_ts(&meta_row, "revoked_at")?.is_some() {
                 return Err(StoreError::Revoked);
             }
         }
@@ -2372,44 +2421,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .begin_immediate_async()
             .await
             .map_err(map_db_error)?;
-        let params = [
-            id(index.secret_id),
-            id(index.tenant_id),
-            id(index.vault_id),
-            i64_p(i64::from(index.dek_epoch)),
-            bytes(&index.rp_id_hmac),
-            bytes(&index.cred_id_hmac),
-        ];
-        let affected = tx
-            .execute_async(
-                "INSERT INTO vault_passkey_index \
-                 (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
-                 VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
-                 ON CONFLICT(tenant_id, vault_id, item_id, cred_id_hmac) DO UPDATE SET \
-                  dek_epoch = excluded.dek_epoch, \
-                  rp_id_hmac = excluded.rp_id_hmac \
-                 WHERE vault_passkey_index.tenant_id = excluded.tenant_id \
-                   AND vault_passkey_index.vault_id = excluded.vault_id",
-                QueryOptions::new().bind_all(&params),
-            )
-            .await
-            .map_err(map_db_error)?;
-        if affected != 1 {
-            return Err(StoreError::Conflict);
-        }
-        let prune_params = [
-            id(index.tenant_id),
-            id(index.vault_id),
-            id(index.secret_id),
-            i64_p(i64::from(index.dek_epoch)),
-        ];
-        tx.execute_async(
-            "DELETE FROM vault_passkey_index \
-             WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND dek_epoch < ?",
-            QueryOptions::new().bind_all(&prune_params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        upsert_passkey_index_tx(&mut *tx, index).await?;
         tx.commit_async().await.map_err(map_db_error)
     }
 
@@ -3628,6 +3640,51 @@ async fn create_secret_tx(
     Ok(sync_seq)
 }
 
+async fn upsert_passkey_index_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    index: &VaultPasskeyIndex,
+) -> Result<(), StoreError> {
+    let params = [
+        id(index.secret_id),
+        id(index.tenant_id),
+        id(index.vault_id),
+        i64_p(i64::from(index.dek_epoch)),
+        bytes(&index.rp_id_hmac),
+        bytes(&index.cred_id_hmac),
+    ];
+    let affected = tx
+        .execute_async(
+            "INSERT INTO vault_passkey_index \
+             (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
+             VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
+             ON CONFLICT(tenant_id, vault_id, item_id, cred_id_hmac) DO UPDATE SET \
+              dek_epoch = excluded.dek_epoch, \
+              rp_id_hmac = excluded.rp_id_hmac \
+             WHERE vault_passkey_index.tenant_id = excluded.tenant_id \
+               AND vault_passkey_index.vault_id = excluded.vault_id",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if affected != 1 {
+        return Err(StoreError::Conflict);
+    }
+    let prune_params = [
+        id(index.tenant_id),
+        id(index.vault_id),
+        id(index.secret_id),
+        i64_p(i64::from(index.dek_epoch)),
+    ];
+    tx.execute_async(
+        "DELETE FROM vault_passkey_index \
+         WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND dek_epoch < ?",
+        QueryOptions::new().bind_all(&prune_params),
+    )
+    .await
+    .map_err(map_db_error)?;
+    Ok(())
+}
+
 async fn ensure_key_secret_not_revoked_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     tenant_id: Id,
@@ -3643,10 +3700,9 @@ async fn ensure_key_secret_not_revoked_tx(
                 .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
         )
         .await
-        .map_err(map_db_error)?;
-    if let Some(m) = km_row
-        && read_opt_ts(&m, "revoked_at")?.is_some()
-    {
+        .map_err(map_db_error)?
+        .ok_or(StoreError::Corrupt)?;
+    if read_opt_ts(&km_row, "revoked_at")?.is_some() {
         return Err(StoreError::Revoked);
     }
     Ok(())
@@ -3805,6 +3861,45 @@ async fn upsert_key_meta_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     km: &VaultKeyMeta,
 ) -> Result<(), StoreError> {
+    if km.visibility != KeyVisibility::Private {
+        let vis_params = [
+            id(km.tenant_id),
+            id(km.vault_id),
+            id(km.secret_id),
+            id(km.secret_id),
+        ];
+        let blocking = tx
+            .fetch_first_async(
+                "SELECT 1 FROM vault_secret_links \
+                 WHERE tenant_id = ? AND vault_id = ? \
+                   AND ((source_id = ? AND link_kind = 'passphrase') \
+                     OR (target_id = ? AND link_kind IN ('cert_key', 'login_ssh_key')))",
+                QueryOptions::new()
+                    .bind_all(&vis_params)
+                    .limit(RowLimit::new(1, 64).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if blocking.is_some() {
+            return Err(StoreError::Conflict);
+        }
+    }
+    if km.key_usage != KeyUsage::Ssh {
+        let ssh_params = [id(km.tenant_id), id(km.vault_id), id(km.secret_id)];
+        let blocking = tx
+            .fetch_first_async(
+                "SELECT 1 FROM vault_secret_links \
+                 WHERE tenant_id = ? AND vault_id = ? AND target_id = ? AND link_kind = 'login_ssh_key'",
+                QueryOptions::new()
+                    .bind_all(&ssh_params)
+                    .limit(RowLimit::new(1, 64).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if blocking.is_some() {
+            return Err(StoreError::Conflict);
+        }
+    }
     let params = [
         id(km.secret_id),
         id(km.tenant_id),
@@ -5002,6 +5097,31 @@ async fn update_folder_and_cascade_paths_tx(
         req.now,
     )
     .await?;
+
+    if req.descendant_items.len() > 1 {
+        let staging_nonce = Id::now_v7();
+        for item in &req.descendant_items {
+            let tmp_path = format!("__vg_cascade_tmp/{staging_nonce}/{}", item.secret_id);
+            let tmp_params = [
+                text(&tmp_path),
+                id(req.tenant_id),
+                id(req.vault_id),
+                id(item.secret_id),
+                u64_p(item.expected_row_version)?,
+            ];
+            let affected = tx
+                .execute_async(
+                    "UPDATE vault_secrets SET path = ? \
+                     WHERE tenant_id = ? AND vault_id = ? AND id = ? AND row_version = ?",
+                    QueryOptions::new().bind_all(&tmp_params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected == 0 {
+                return Err(StoreError::Conflict);
+            }
+        }
+    }
 
     for CascadeItemPathUpdate {
         secret_id,

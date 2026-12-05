@@ -19,6 +19,7 @@ use subtle::ConstantTimeEq;
 use vaelguard_core::{CertEncoding, Timestamp, floor_micros};
 use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer as _};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::error::SealError;
 use crate::pkcs12::MAX_CRYPTO_FILE_BYTES;
@@ -209,10 +210,11 @@ pub fn spki_matches_private_key_der(
             }
             let seed_octets = <&OctetStringRef>::from_der(priv_pki.private_key.as_bytes())
                 .map_err(|_| SealError::Corrupt)?;
-            let seed: [u8; 32] = seed_octets
-                .as_bytes()
-                .try_into()
-                .map_err(|_| SealError::Corrupt)?;
+            if seed_octets.as_bytes().len() != 32 {
+                return Err(SealError::Corrupt);
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(seed_octets.as_bytes());
             let sk = SigningKey::from_bytes(&seed);
             let cert_pub: [u8; 32] = cert_spki
                 .subject_public_key
@@ -227,11 +229,12 @@ pub fn spki_matches_private_key_der(
             }
             let sk_octets = <&OctetStringRef>::from_der(priv_pki.private_key.as_bytes())
                 .map_err(|_| SealError::Corrupt)?;
-            let sk_arr: [u8; 32] = sk_octets
-                .as_bytes()
-                .try_into()
-                .map_err(|_| SealError::Corrupt)?;
-            let derived = X25519PublicKey::from(&X25519StaticSecret::from(sk_arr));
+            if sk_octets.as_bytes().len() != 32 {
+                return Err(SealError::Corrupt);
+            }
+            let mut sk_arr = Zeroizing::new([0u8; 32]);
+            sk_arr.copy_from_slice(sk_octets.as_bytes());
+            let derived = X25519PublicKey::from(&X25519StaticSecret::from(*sk_arr));
             let cert_pub: [u8; 32] = cert_spki
                 .subject_public_key
                 .raw_bytes()

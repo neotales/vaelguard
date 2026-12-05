@@ -3,12 +3,44 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_seal::{decrypt_pkcs8_encrypted_der, decrypt_pkcs8_encrypted_pem, open_pfx};
+use vaelguard_core::KeyUsage;
+use vaelguard_seal::{
+    decode_plain_private_key_pem, decrypt_pkcs8_encrypted_der, decrypt_pkcs8_encrypted_pem,
+    is_pfx_der, open_pfx, unified_key_from_pkcs8_der,
+};
 
 fuzz_target!(|data: &[u8]| {
+    let _ = is_pfx_der(data);
     let _ = decrypt_pkcs8_encrypted_pem(data, b"fuzz-pass", false);
     let _ = decrypt_pkcs8_encrypted_pem(data, b"fuzz-pass", true);
     let _ = decrypt_pkcs8_encrypted_der(data, b"fuzz-pass", false);
+
+    for fips in [false, true] {
+        if let Ok(pkcs8_der) = decode_plain_private_key_pem(data, fips) {
+            for usage in [
+                KeyUsage::Tls,
+                KeyUsage::Signing,
+                KeyUsage::Ssh,
+                KeyUsage::Pgp,
+                KeyUsage::Age,
+            ] {
+                if let Ok(mat) = unified_key_from_pkcs8_der(&pkcs8_der, usage, "", fips) {
+                    assert!(format!("{mat:?}").contains("[redacted]"));
+                }
+            }
+        }
+        for usage in [
+            KeyUsage::Tls,
+            KeyUsage::Signing,
+            KeyUsage::Ssh,
+            KeyUsage::Pgp,
+            KeyUsage::Age,
+        ] {
+            if let Ok(mat) = unified_key_from_pkcs8_der(data, usage, "", fips) {
+                assert!(format!("{mat:?}").contains("[redacted]"));
+            }
+        }
+    }
 
     if let Ok(pfx) = open_pfx(data, b"fuzz-pass", false) {
         let dbg = format!("{pfx:?}");

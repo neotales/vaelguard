@@ -403,6 +403,20 @@ pub trait VaultStore: Send + Sync {
     /// `vault_change_log`, and optional `vault_audit`; returns `sync_seq`.
     async fn create_secret(&self, req: CreateSecretRequest) -> Result<u64, StoreError>;
 
+    /// Atomically create a secret and optionally insert a `vault_passkey_index` entry in the same
+    /// transaction; returns `sync_seq`.
+    async fn create_secret_with_passkey_index(
+        &self,
+        req: CreateSecretRequest,
+        passkey_index: Option<&VaultPasskeyIndex>,
+    ) -> Result<u64, StoreError> {
+        let sync_seq = self.create_secret(req).await?;
+        if let Some(pk_idx) = passkey_index {
+            self.upsert_passkey_index(pk_idx).await?;
+        }
+        Ok(sync_seq)
+    }
+
     /// Fetch a secret header by ID.
     async fn get_secret(
         &self,
@@ -430,6 +444,20 @@ pub trait VaultStore: Send + Sync {
 
     /// Atomically write a new secret version and update secret header/metadata; returns `sync_seq`.
     async fn put_secret_version(&self, req: PutSecretVersionRequest) -> Result<u64, StoreError>;
+
+    /// Atomically write a new secret version, update header/metadata, and optionally upsert a
+    /// `vault_passkey_index` entry in the same transaction; returns `sync_seq`.
+    async fn put_secret_version_with_passkey_index(
+        &self,
+        req: PutSecretVersionRequest,
+        passkey_index: Option<&VaultPasskeyIndex>,
+    ) -> Result<u64, StoreError> {
+        let sync_seq = self.put_secret_version(req).await?;
+        if let Some(pk_idx) = passkey_index {
+            self.upsert_passkey_index(pk_idx).await?;
+        }
+        Ok(sync_seq)
+    }
 
     /// Fetch a specific or current secret version.
     ///

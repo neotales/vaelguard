@@ -878,10 +878,21 @@ fn validate_rsa_component(bytes: &[u8], min_gt_one: bool) -> Result<(), CodecErr
 }
 
 fn contains_private_key_markers(bytes: &[u8]) -> bool {
-    const MARKERS: [&[u8]; 3] = [b"PRIVATE KEY", b"openssh-key-v1", b"OPENSSH PRIVATE KEY"];
-    MARKERS
-        .iter()
-        .any(|marker| bytes.windows(marker.len()).any(|w| w == *marker))
+    const PRIVATE_KEY_MARKER: &[u8] = b"PRIVATE KEY";
+    const OPENSSH_V1_MARKER: &[u8] = b"openssh-key-v1";
+    bytes
+        .windows(PRIVATE_KEY_MARKER.len())
+        .any(|w| w.eq_ignore_ascii_case(PRIVATE_KEY_MARKER))
+        || bytes
+            .windows(OPENSSH_V1_MARKER.len())
+            .any(|w| w == OPENSSH_V1_MARKER)
+}
+
+fn contains_openpgp_secret_packet_header(bytes: &[u8]) -> bool {
+    // OpenPGP Secret-Key (tag 5) and Secret-Subkey (tag 7) packet headers:
+    // - Old format (bit 7 = 1, bit 6 = 0): (tag << 2) | len_type => 0x94..=0x97, 0x9C..=0x9F
+    // - New format (bit 7 = 1, bit 6 = 1): 0xC0 | tag => 0xC5, 0xC7
+    matches!(bytes.first(), Some(0x94..=0x97 | 0x9C..=0x9F | 0xC5 | 0xC7))
 }
 
 fn read_der_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), CodecError> {
@@ -1589,10 +1600,11 @@ fn derive_public_from_pkcs8(kind: KeyKind, priv_der: &[u8]) -> Result<ParsedPubl
             }
             let seed_octets = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
                 .map_err(|_| CodecError::Refused)?;
-            let seed: [u8; 32] = seed_octets
-                .as_bytes()
-                .try_into()
-                .map_err(|_| CodecError::Refused)?;
+            if seed_octets.as_bytes().len() != 32 {
+                return Err(CodecError::Refused);
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(seed_octets.as_bytes());
             let sk = SigningKey::from_bytes(&seed);
             Ok(ParsedPublicKey::Ed25519(sk.verifying_key().to_bytes()))
         }
@@ -1704,11 +1716,14 @@ fn validate_unified_key(
         KeyUsage::Symmetric => Err(CodecError::Refused),
         KeyUsage::Age => validate_age_unified(u),
         KeyUsage::Pgp => {
-            if visibility == KeyVisibility::Public {
-                let pub_bytes = u.public_key.as_deref().ok_or(CodecError::Refused)?;
-                if contains_private_key_markers(pub_bytes) {
-                    return Err(CodecError::Refused);
-                }
+            if visibility == KeyVisibility::Public && u.public_key.is_none() {
+                return Err(CodecError::Refused);
+            }
+            if let Some(pub_bytes) = u.public_key.as_deref()
+                && (contains_private_key_markers(pub_bytes)
+                    || contains_openpgp_secret_packet_header(pub_bytes))
+            {
+                return Err(CodecError::Refused);
             }
             Ok(())
         }

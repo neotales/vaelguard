@@ -1273,3 +1273,51 @@ fn openssh_comment_injection_wire_validation_and_rsa_kind_mismatch() {
         SealError::InvalidInput
     );
 }
+
+#[test]
+fn encode_pkcs8_plain_pem_enforces_fips_and_openssh_pub_to_spki_checks_oid() {
+    use vaelguard_seal::{encode_pkcs8_plain_pem, openssh_pub_to_spki};
+
+    let into_unified = |kb: KeyBody| match kb.format {
+        KeyBodyFormat::Unified(u) => u,
+        other => panic!("expected Unified KeyBodyFormat, got {other:?}"),
+    };
+
+    // Ed25519, X25519, and RSA-1024 must be rejected by encode_pkcs8_plain_pem when fips_mode == true.
+    for (kind, usage) in [
+        (KeyKind::Ed25519, KeyUsage::Ssh),
+        (KeyKind::X25519, KeyUsage::Pgp),
+    ] {
+        let u = into_unified(generate_key(kind, usage, "", false).expect("non-fips keygen"));
+        let der = u.private_key.as_ref().unwrap().expose();
+        assert!(matches!(
+            encode_pkcs8_plain_pem(der, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+        assert!(encode_pkcs8_plain_pem(der, false).is_ok());
+    }
+    let rsa1024_der = make_synthetic_rsa_pkcs8_der(128);
+    assert!(matches!(
+        encode_pkcs8_plain_pem(&rsa1024_der, true),
+        Err(SealError::FipsDisallowed(_))
+    ));
+    assert!(encode_pkcs8_plain_pem(&rsa1024_der, false).is_ok());
+
+    // FIPS P-256 succeeds when fips_mode == true.
+    let p256_u =
+        into_unified(generate_key(KeyKind::EcP256, KeyUsage::Tls, "", true).expect("p256"));
+    let p256_der = p256_u.private_key.as_ref().unwrap().expose();
+    let p256_pem = encode_pkcs8_plain_pem(p256_der, true).expect("fips p256 plain pem");
+    assert!(p256_pem.contains("-----BEGIN PRIVATE KEY-----"));
+
+    // openssh_pub_to_spki rejects mismatched SPKI curve OID.
+    let p256_spki = p256_u.public_key.as_deref().unwrap();
+    assert_eq!(
+        openssh_pub_to_spki(KeyKind::EcP384, p256_spki).unwrap_err(),
+        SealError::Corrupt
+    );
+    assert_eq!(
+        openssh_pub_to_spki(KeyKind::EcP256, p256_spki).expect("matching p256 spki"),
+        p256_spki
+    );
+}
