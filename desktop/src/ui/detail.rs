@@ -995,9 +995,8 @@ fn build_login_passkeys_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) 
                     text("Passkeys Linked to This Login")
                         .font(k.ty.ui_medium)
                         .color(c.text_base)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
+                        .wrap()
+                        .grow(1.0),
                 )
                 .child(
                     Button::new("+ Create & Link Passkey")
@@ -1325,6 +1324,7 @@ fn render_revealed_payload_card(
                         .w_full()
                         .gap(8.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
                             text("Username:")
                                 .font(k.ty.small_medium)
@@ -1338,7 +1338,9 @@ fn render_revealed_payload_card(
                                 k.ty.body.mono(),
                                 c.text_base,
                             )
-                            .grow(1.0),
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
                         )
                         .child(
                             Button::new("Copy User")
@@ -1360,6 +1362,7 @@ fn render_revealed_payload_card(
                         .w_full()
                         .gap(8.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
                             text("Password:")
                                 .font(k.ty.small_medium)
@@ -1373,7 +1376,9 @@ fn render_revealed_payload_card(
                                 k.ty.body.mono(),
                                 c.text_base,
                             )
-                            .grow(1.0),
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
                         )
                         .child(
                             Button::new("Copy Password")
@@ -1643,8 +1648,6 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
                             .font(k.ty.small.mono())
                             .color(c.text_muted)
                             .grow(1.0)
-                            .shrink()
-                            .min_w(0.0)
                     });
                 if is_hidden {
                     let toggle_name = cf.name.clone();

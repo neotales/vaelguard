@@ -290,6 +290,8 @@ pub(crate) fn secure_revealed_text(
         .color(color)
         .wrap()
         .w_full()
+        .shrink()
+        .min_w(0.0)
 }
 
 pub(crate) fn meta_row(k: &Kit, label_str: &str, value_str: &str) -> El {
