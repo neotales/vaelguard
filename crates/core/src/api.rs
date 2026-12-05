@@ -1561,7 +1561,16 @@ impl VaultPayloadDto {
                     }
                     Ok(Self::Login(login_body_to_dto(l, hotp)?))
                 }
-                other @ (Payload::Certificate(_) | Payload::Key(_)) => Self::from_payload(other),
+                other @ (Payload::Certificate(_) | Payload::Key(_)) => {
+                    if !custom_fields.is_empty()
+                        || hotp.is_some()
+                        || !urls.is_empty()
+                        || !notes.is_empty()
+                    {
+                        return Err(CodecError::Refused);
+                    }
+                    Self::from_payload(other)
+                }
                 _ => Err(CodecError::UnsupportedVersionOrTag),
             },
             Payload::SecretMetadata(_)

@@ -161,6 +161,33 @@ pub fn spki_matches_private_key_der(
             if cert_spki.algorithm.oid != pkcs1::ALGORITHM_OID {
                 return Ok(false);
             }
+            let rsa_priv = pkcs1::RsaPrivateKeyRef::from_der(priv_pki.private_key.as_bytes())
+                .map_err(|_| SealError::Corrupt)?;
+            let priv_bits = unsigned_be_bit_width(rsa_priv.modulus.as_bytes());
+            if priv_bits == 0
+                || priv_bits > 8192
+                || rsa_priv.public_exponent.as_bytes().is_empty()
+                || rsa_priv.public_exponent.as_bytes().len() > 8
+                || rsa_priv.private_exponent.as_bytes().len() > 1024
+                || rsa_priv.prime1.as_bytes().len() > 1024
+                || rsa_priv.prime2.as_bytes().len() > 1024
+            {
+                return Err(SealError::Corrupt);
+            }
+            let rsa_pub =
+                pkcs1::RsaPublicKeyRef::from_der(cert_spki.subject_public_key.raw_bytes())
+                    .map_err(|_| SealError::Corrupt)?;
+            let pub_bits = unsigned_be_bit_width(rsa_pub.modulus.as_bytes());
+            if pub_bits == 0
+                || pub_bits > 8192
+                || rsa_pub.public_exponent.as_bytes().is_empty()
+                || rsa_pub.public_exponent.as_bytes().len() > 8
+            {
+                return Err(SealError::Corrupt);
+            }
+            if priv_bits != pub_bits {
+                return Ok(false);
+            }
             let sk = RsaPrivateKey::from_pkcs8_der(private_key_pkcs8_der)
                 .map_err(|_| SealError::Corrupt)?;
             let derived = sk.to_public_key();
@@ -307,8 +334,8 @@ fn parse_x509_der_metadata(
     }
 
     let fingerprint = sha256_hex_lower(der);
-    let subject = truncate_utf8(&cert.subject().to_string(), 512);
-    let issuer = truncate_utf8(&cert.issuer().to_string(), 512);
+    let subject = sanitize_metadata_text(&cert.subject().to_string(), 512);
+    let issuer = sanitize_metadata_text(&cert.issuer().to_string(), 512);
     let raw_serial = cert.tbs_certificate.raw_serial();
     let serial = if raw_serial.is_empty() {
         "00".to_owned()
@@ -333,7 +360,7 @@ fn parse_x509_der_metadata(
             }
             match name {
                 GeneralName::DNSName(s) | GeneralName::RFC822Name(s) | GeneralName::URI(s) => {
-                    sans.push((*s).to_owned());
+                    sans.push(sanitize_metadata_text(s, 512));
                 }
                 GeneralName::IPAddress(bytes) => {
                     if let Ok(arr) = <[u8; 4]>::try_from(*bytes) {
@@ -409,13 +436,13 @@ fn parse_openssh_cert_metadata(raw: &[u8]) -> Result<ParsedCertMetadata, SealErr
         if principals.len() >= 128 {
             break;
         }
-        principals.push(pr.read_utf8()?.to_owned());
+        principals.push(sanitize_metadata_text(pr.read_utf8()?, 512));
     }
 
     let subject = if key_id.is_empty() {
-        truncate_utf8(key_type, 512)
+        sanitize_metadata_text(key_type, 512)
     } else {
-        truncate_utf8(key_id, 512)
+        sanitize_metadata_text(key_id, 512)
     };
     let ca_fp = sha256_hex_lower(signature_key);
     let issuer = format!("openssh-ca:{}", &ca_fp[..16]);
@@ -500,6 +527,24 @@ fn unix_secs_to_clamped_timestamp(secs: u64) -> Result<Timestamp, SealError> {
         .min(MAX_RFC3339_UNIX);
     let dt = Timestamp::from_unix_timestamp(clamped).map_err(|_| SealError::Corrupt)?;
     floor_micros(dt).map_err(|_| SealError::Corrupt)
+}
+
+fn unsigned_be_bit_width(mut bytes: &[u8]) -> usize {
+    while let Some((&0, rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
+    (bytes.len() - 1) * 8 + (8 - bytes[0].leading_zeros() as usize)
+}
+
+fn sanitize_metadata_text(s: &str, max_bytes: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| !c.is_control() && (c as u32) >= 0x20 && (c as u32) != 0x7F)
+        .collect();
+    truncate_utf8(&cleaned, max_bytes)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {

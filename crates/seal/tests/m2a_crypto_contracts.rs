@@ -297,16 +297,30 @@ fn pkcs8_pbes2_pem_roundtrip_and_tamper_rejection() {
             panic!("expected unified");
         };
         let priv_der = u.private_key.expect("priv");
-        let pem = encrypt_pkcs8_pem_with_iterations(priv_der.expose(), TEST_PASS, 1000, true)
+        let fips = kind.is_fips_allowed();
+        if !fips {
+            assert!(matches!(
+                encrypt_pkcs8_pem_with_iterations(priv_der.expose(), TEST_PASS, 1000, true),
+                Err(SealError::FipsDisallowed(_))
+            ));
+        }
+        let pem = encrypt_pkcs8_pem_with_iterations(priv_der.expose(), TEST_PASS, 1000, fips)
             .expect("encrypt pkcs8 pem");
         assert!(pem.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
 
-        let dec = decrypt_pkcs8_encrypted_pem(pem.as_bytes(), TEST_PASS, true)
+        let dec = decrypt_pkcs8_encrypted_pem(pem.as_bytes(), TEST_PASS, fips)
             .expect("decrypt pkcs8 pem");
         assert_eq!(dec.as_slice(), priv_der.expose());
 
+        if !fips {
+            assert!(matches!(
+                decrypt_pkcs8_encrypted_pem(pem.as_bytes(), TEST_PASS, true),
+                Err(SealError::FipsDisallowed(_))
+            ));
+        }
+
         assert_eq!(
-            decrypt_pkcs8_encrypted_pem(pem.as_bytes(), b"wrong-pass", true).unwrap_err(),
+            decrypt_pkcs8_encrypted_pem(pem.as_bytes(), b"wrong-pass", fips).unwrap_err(),
             SealError::AuthenticationFailed
         );
     }
@@ -650,4 +664,612 @@ fn redacted_debug_on_pfx_and_unified_material() {
     let u_dbg = format!("{u:?}");
     assert!(!u_dbg.contains("SECRET_COMMENT"));
     assert!(u_dbg.contains("[redacted]"));
+}
+
+fn encode_der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = body.len();
+    if len < 128 {
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(len as u8);
+    } else if len <= 0xFFFF {
+        out.push(0x82);
+        #[allow(clippy::cast_possible_truncation)]
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(0x83);
+        let b = u32::try_from(len).expect("len fits u32").to_be_bytes();
+        out.extend_from_slice(&b[1..4]);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn encode_der_uint_positive(val: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(val.len() + 1);
+    if val.is_empty() || (val[0] & 0x80) != 0 {
+        body.push(0x00);
+    }
+    body.extend_from_slice(val);
+    encode_der_tlv(0x02, &body)
+}
+
+fn make_synthetic_rsa_pkcs8_der(modulus_bytes: usize) -> Vec<u8> {
+    let mut modulus = vec![0x01; modulus_bytes];
+    modulus[0] = 0x81;
+    let e = [0x01, 0x00, 0x01];
+    let zero = [0x00];
+    let half = (modulus_bytes / 2).max(16);
+    let prime = vec![0x81; half];
+
+    let mut rsa_inner = Vec::new();
+    rsa_inner.extend_from_slice(&encode_der_tlv(0x02, &zero)); // version = 0
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&modulus)); // n
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&e)); // e
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&modulus)); // d
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&prime)); // p
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&prime)); // q
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&prime)); // dp
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&prime)); // dq
+    rsa_inner.extend_from_slice(&encode_der_uint_positive(&prime)); // qi
+    let rsa_priv_der = encode_der_tlv(0x30, &rsa_inner);
+
+    // AlgorithmIdentifier: rsaEncryption (1.2.840.113549.1.1.1) + NULL
+    let rsa_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1")
+        .to_der()
+        .expect("oid der");
+    let mut alg_inner = Vec::new();
+    alg_inner.extend_from_slice(&rsa_oid);
+    alg_inner.extend_from_slice(&[0x05, 0x00]); // NULL
+    let alg_der = encode_der_tlv(0x30, &alg_inner);
+
+    let mut pki_inner = Vec::new();
+    pki_inner.extend_from_slice(&encode_der_tlv(0x02, &zero));
+    pki_inner.extend_from_slice(&alg_der);
+    pki_inner.extend_from_slice(&encode_der_tlv(0x04, &rsa_priv_der));
+    encode_der_tlv(0x30, &pki_inner)
+}
+
+fn make_synthetic_rsa_spki_der(modulus_bytes: usize) -> Vec<u8> {
+    let mut modulus = vec![0x01; modulus_bytes];
+    modulus[0] = 0x81;
+    let e = [0x01, 0x00, 0x01];
+    let mut rsa_pub_inner = Vec::new();
+    rsa_pub_inner.extend_from_slice(&encode_der_uint_positive(&modulus));
+    rsa_pub_inner.extend_from_slice(&encode_der_uint_positive(&e));
+    let rsa_pub_der = encode_der_tlv(0x30, &rsa_pub_inner);
+
+    let rsa_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1")
+        .to_der()
+        .expect("oid der");
+    let mut alg_inner = Vec::new();
+    alg_inner.extend_from_slice(&rsa_oid);
+    alg_inner.extend_from_slice(&[0x05, 0x00]);
+    let alg_der = encode_der_tlv(0x30, &alg_inner);
+
+    let mut bit_string_body = Vec::with_capacity(1 + rsa_pub_der.len());
+    bit_string_body.push(0x00); // unused_bits = 0
+    bit_string_body.extend_from_slice(&rsa_pub_der);
+
+    let mut spki_inner = Vec::new();
+    spki_inner.extend_from_slice(&alg_der);
+    spki_inner.extend_from_slice(&encode_der_tlv(0x03, &bit_string_body));
+    encode_der_tlv(0x30, &spki_inner)
+}
+
+fn make_ed25519_pkcs8_with_seed(seed_bytes: &[u8]) -> Vec<u8> {
+    let oid = ObjectIdentifier::new_unwrap("1.3.101.112")
+        .to_der()
+        .expect("ed25519 oid");
+    let alg_der = encode_der_tlv(0x30, &oid);
+    let inner_oct = encode_der_tlv(0x04, seed_bytes);
+    let outer_oct = encode_der_tlv(0x04, &inner_oct);
+    let mut pki_inner = Vec::new();
+    pki_inner.extend_from_slice(&encode_der_tlv(0x02, &[0x00]));
+    pki_inner.extend_from_slice(&alg_der);
+    pki_inner.extend_from_slice(&outer_oct);
+    encode_der_tlv(0x30, &pki_inner)
+}
+
+fn build_signed_pfx_from_auth_safe_items(
+    content_infos_der: Vec<Vec<u8>>,
+    passphrase: &[u8],
+    mac_iterations: u32,
+) -> Vec<u8> {
+    use hmac::{Hmac, KeyInit, Mac};
+
+    let mut seq_body = Vec::new();
+    for ci in content_infos_der {
+        seq_body.extend_from_slice(&ci);
+    }
+    let auth_safe_bytes = encode_der_tlv(0x30, &seq_body);
+    let auth_safe_octets = encode_der_tlv(0x04, &auth_safe_bytes);
+    let oid_data = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1")
+        .to_der()
+        .expect("pkcs7-data oid");
+    let mut auth_safe_ci_body = Vec::new();
+    auth_safe_ci_body.extend_from_slice(&oid_data);
+    auth_safe_ci_body.extend_from_slice(&encode_der_tlv(0xA0, &auth_safe_octets));
+    let auth_safe_ci = encode_der_tlv(0x30, &auth_safe_ci_body);
+
+    let salt = [0x11u8; 16];
+    // Encode BMP password
+    let text = String::from_utf8_lossy(passphrase);
+    let mut bmp_pass = Vec::with_capacity(text.len() * 2 + 2);
+    for unit in text.encode_utf16() {
+        bmp_pass.extend_from_slice(&unit.to_be_bytes());
+    }
+    bmp_pass.extend_from_slice(&[0x00, 0x00]);
+
+    // RFC 7292 Appendix B.2 SHA-256 MAC key (u=32, v=64, ID=3)
+    let (u, v) = (32usize, 64usize);
+    let diversifier = vec![3u8; v];
+    let s_len = salt.len().div_ceil(v) * v;
+    let p_len = bmp_pass.len().div_ceil(v) * v;
+    let mut i_buf = Vec::with_capacity(s_len + p_len);
+    for idx in 0..s_len {
+        i_buf.push(salt[idx % salt.len()]);
+    }
+    for idx in 0..p_len {
+        i_buf.push(bmp_pass[idx % bmp_pass.len()]);
+    }
+    let mut a = {
+        let mut h = Sha256::new();
+        h.update(&diversifier);
+        h.update(&i_buf);
+        h.finalize().to_vec()
+    };
+    for _ in 1..mac_iterations {
+        a = Sha256::digest(&a).to_vec();
+    }
+    let mac_key = &a[..u];
+    let mut hmac = <Hmac<Sha256> as KeyInit>::new_from_slice(mac_key).expect("hmac key");
+    hmac.update(&auth_safe_bytes);
+    let mac_digest = hmac.finalize().into_bytes();
+
+    // DigestInfo
+    let oid_sha256 = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1")
+        .to_der()
+        .expect("sha256 oid");
+    let mut sha256_alg_body = Vec::new();
+    sha256_alg_body.extend_from_slice(&oid_sha256);
+    sha256_alg_body.extend_from_slice(&[0x05, 0x00]);
+    let sha256_alg = encode_der_tlv(0x30, &sha256_alg_body);
+
+    let mut digest_info_body = Vec::new();
+    digest_info_body.extend_from_slice(&sha256_alg);
+    digest_info_body.extend_from_slice(&encode_der_tlv(0x04, &mac_digest));
+    let digest_info = encode_der_tlv(0x30, &digest_info_body);
+
+    let mut mac_data_body = Vec::new();
+    mac_data_body.extend_from_slice(&digest_info);
+    mac_data_body.extend_from_slice(&encode_der_tlv(0x04, &salt));
+    mac_data_body.extend_from_slice(&mac_iterations.to_der().expect("iter der"));
+    let mac_data = encode_der_tlv(0x30, &mac_data_body);
+
+    let mut pfx_body = Vec::new();
+    pfx_body.extend_from_slice(&encode_der_tlv(0x02, &[0x03]));
+    pfx_body.extend_from_slice(&auth_safe_ci);
+    pfx_body.extend_from_slice(&mac_data);
+    encode_der_tlv(0x30, &pfx_body)
+}
+
+#[test]
+fn fips_enforcement_pkcs8_and_pfx_import_export() {
+    use vaelguard_seal::{decrypt_pkcs8_encrypted_der, validate_pkcs8_fips};
+
+    // Valid FIPS keys pass validate_pkcs8_fips
+    for (kind, usage) in [
+        (KeyKind::EcP256, KeyUsage::Tls),
+        (KeyKind::EcP384, KeyUsage::Tls),
+        (KeyKind::EcP521, KeyUsage::Signing),
+        (KeyKind::Rsa2048, KeyUsage::Tls),
+    ] {
+        let kb = generate_key(kind, usage, "", true).expect("fips keygen");
+        let KeyBodyFormat::Unified(u) = kb.format else {
+            panic!("expected unified");
+        };
+        let priv_der = u.private_key.expect("priv");
+        validate_pkcs8_fips(priv_der.expose()).expect("fips key passes validate_pkcs8_fips");
+    }
+
+    // Ed25519 and X25519 rejected on validate_pkcs8_fips, PKCS#8 export/import, and PFX export/import
+    for (kind, usage) in [
+        (KeyKind::Ed25519, KeyUsage::Signing),
+        (KeyKind::X25519, KeyUsage::Pgp),
+    ] {
+        let kb = generate_key(kind, usage, "", false).expect("non-fips keygen");
+        let KeyBodyFormat::Unified(u) = kb.format else {
+            panic!("expected unified");
+        };
+        let priv_der = u.private_key.expect("priv");
+        let spki_der = u.public_key.expect("spki");
+
+        assert!(matches!(
+            validate_pkcs8_fips(priv_der.expose()),
+            Err(SealError::FipsDisallowed(_))
+        ));
+        assert!(matches!(
+            encrypt_pkcs8_pem_with_iterations(priv_der.expose(), TEST_PASS, 100, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+
+        let pem_non_fips =
+            encrypt_pkcs8_pem_with_iterations(priv_der.expose(), TEST_PASS, 100, false)
+                .expect("non-fips encrypt");
+        assert!(matches!(
+            decrypt_pkcs8_encrypted_pem(pem_non_fips.as_bytes(), TEST_PASS, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+        let mut der_buf = vec![0u8; pem_non_fips.len()];
+        let (_, epki_der) =
+            pem_rfc7468::decode(pem_non_fips.as_bytes(), &mut der_buf).expect("pem decode");
+        assert!(matches!(
+            decrypt_pkcs8_encrypted_der(epki_der, TEST_PASS, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+
+        let cert_der = make_minimal_x509_cert_der(&spki_der, "nonfips.internal", None, 0x07);
+        assert!(matches!(
+            create_pfx_with_iterations(priv_der.expose(), &cert_der, &[], TEST_PASS, 100, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+
+        let pfx_non_fips =
+            create_pfx_with_iterations(priv_der.expose(), &cert_der, &[], TEST_PASS, 100, false)
+                .expect("non-fips create_pfx");
+        assert!(matches!(
+            open_pfx(&pfx_non_fips, TEST_PASS, true),
+            Err(SealError::FipsDisallowed(_))
+        ));
+        assert!(open_pfx(&pfx_non_fips, TEST_PASS, false).is_ok());
+    }
+}
+
+#[test]
+fn fips_enforcement_unencrypted_keybag_rsa1024_and_unknown_oid() {
+    use vaelguard_seal::validate_pkcs8_fips;
+
+    // Unencrypted PKCS12 KeyBag (OID 1.2.840.113549.1.12.10.1.1) with Ed25519 is rejected in FIPS mode
+    let kb = generate_key(KeyKind::Ed25519, KeyUsage::Signing, "", false).expect("ed25519 keygen");
+    let KeyBodyFormat::Unified(u) = kb.format else {
+        panic!("expected unified");
+    };
+    let priv_der = u.private_key.expect("priv");
+    let oid_key_bag = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.1")
+        .to_der()
+        .expect("key bag oid");
+    let mut bag_body = Vec::new();
+    bag_body.extend_from_slice(&oid_key_bag);
+    bag_body.extend_from_slice(&encode_der_tlv(0xA0, priv_der.expose()));
+    let key_bag = encode_der_tlv(0x30, &bag_body);
+    let safe_contents = encode_der_tlv(0x30, &key_bag);
+    let safe_octets = encode_der_tlv(0x04, &safe_contents);
+    let oid_data = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1")
+        .to_der()
+        .expect("data oid");
+    let mut ci_body = Vec::new();
+    ci_body.extend_from_slice(&oid_data);
+    ci_body.extend_from_slice(&encode_der_tlv(0xA0, &safe_octets));
+    let ci = encode_der_tlv(0x30, &ci_body);
+    let pfx_unencrypted_bag = build_signed_pfx_from_auth_safe_items(vec![ci], TEST_PASS, 100);
+    assert!(matches!(
+        open_pfx(&pfx_unencrypted_bag, TEST_PASS, true),
+        Err(SealError::FipsDisallowed(_))
+    ));
+    assert!(open_pfx(&pfx_unencrypted_bag, TEST_PASS, false).is_ok());
+
+    // RSA-1024 rejected by validate_pkcs8_fips and PKCS#8 export/import
+    let rsa1024_der = make_synthetic_rsa_pkcs8_der(128);
+    assert!(matches!(
+        validate_pkcs8_fips(&rsa1024_der),
+        Err(SealError::FipsDisallowed(_))
+    ));
+    assert!(matches!(
+        encrypt_pkcs8_pem_with_iterations(&rsa1024_der, TEST_PASS, 100, true),
+        Err(SealError::FipsDisallowed(_))
+    ));
+    let rsa1024_pem = encrypt_pkcs8_pem_with_iterations(&rsa1024_der, TEST_PASS, 100, false)
+        .expect("non-fips rsa1024 encrypt");
+    assert!(matches!(
+        decrypt_pkcs8_encrypted_pem(rsa1024_pem.as_bytes(), TEST_PASS, true),
+        Err(SealError::FipsDisallowed(_))
+    ));
+
+    // Unknown OID rejected by validate_pkcs8_fips
+    let unknown_oid = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.99")
+        .to_der()
+        .expect("oid");
+    let alg_der = encode_der_tlv(0x30, &unknown_oid);
+    let mut pki_inner = Vec::new();
+    pki_inner.extend_from_slice(&encode_der_tlv(0x02, &[0x00]));
+    pki_inner.extend_from_slice(&alg_der);
+    pki_inner.extend_from_slice(&encode_der_tlv(0x04, &[0x01, 0x02]));
+    let unknown_pki = encode_der_tlv(0x30, &pki_inner);
+    assert!(matches!(
+        validate_pkcs8_fips(&unknown_pki),
+        Err(SealError::FipsDisallowed(_))
+    ));
+}
+
+fn make_pbes2_alg_der_for_test(iters: u32) -> Vec<u8> {
+    let oid_pbes2 = ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.13")
+        .to_der()
+        .expect("pbes2");
+    let oid_pbkdf2 = ObjectIdentifier::new_unwrap("1.2.840.113549.1.5.12")
+        .to_der()
+        .expect("pbkdf2");
+    let oid_hmac_sha256 = ObjectIdentifier::new_unwrap("1.2.840.113549.2.9")
+        .to_der()
+        .expect("hmac-sha256");
+    let oid_aes256_cbc = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.42")
+        .to_der()
+        .expect("aes256-cbc");
+
+    let mut prf_body = Vec::new();
+    prf_body.extend_from_slice(&oid_hmac_sha256);
+    prf_body.extend_from_slice(&[0x05, 0x00]);
+    let prf_seq = encode_der_tlv(0x30, &prf_body);
+
+    let mut pbkdf2_params = Vec::new();
+    pbkdf2_params.extend_from_slice(&encode_der_tlv(0x04, &[0x22; 16]));
+    pbkdf2_params.extend_from_slice(&iters.to_der().expect("iter"));
+    pbkdf2_params.extend_from_slice(&prf_seq);
+    let pbkdf2_params_seq = encode_der_tlv(0x30, &pbkdf2_params);
+
+    let mut kdf_seq = Vec::new();
+    kdf_seq.extend_from_slice(&oid_pbkdf2);
+    kdf_seq.extend_from_slice(&pbkdf2_params_seq);
+    let kdf_alg = encode_der_tlv(0x30, &kdf_seq);
+
+    let mut scheme_seq = Vec::new();
+    scheme_seq.extend_from_slice(&oid_aes256_cbc);
+    scheme_seq.extend_from_slice(&encode_der_tlv(0x04, &[0x33; 16]));
+    let scheme_alg = encode_der_tlv(0x30, &scheme_seq);
+
+    let mut pbes2_params = Vec::new();
+    pbes2_params.extend_from_slice(&kdf_alg);
+    pbes2_params.extend_from_slice(&scheme_alg);
+    let pbes2_params_seq = encode_der_tlv(0x30, &pbes2_params);
+
+    let mut pbes2_alg = Vec::new();
+    pbes2_alg.extend_from_slice(&oid_pbes2);
+    pbes2_alg.extend_from_slice(&pbes2_params_seq);
+    encode_der_tlv(0x30, &pbes2_alg)
+}
+
+#[test]
+fn pfx_rejects_excessive_content_info_and_cumulative_pbkdf2_budget() {
+    use aes::{
+        Aes256,
+        cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7},
+    };
+
+    // 1. > MAX_SAFE_BAGS (33) empty ContentInfo items -> Oversized before processing bags
+    let oid_data = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1")
+        .to_der()
+        .expect("data oid");
+    let empty_safe = encode_der_tlv(0x30, &[]);
+    let empty_octets = encode_der_tlv(0x04, &empty_safe);
+    let mut ci_body = Vec::new();
+    ci_body.extend_from_slice(&oid_data);
+    ci_body.extend_from_slice(&encode_der_tlv(0xA0, &empty_octets));
+    let empty_ci = encode_der_tlv(0x30, &ci_body);
+
+    let many_cis = vec![empty_ci; 33];
+    let oversized_ci_pfx = build_signed_pfx_from_auth_safe_items(many_cis, TEST_PASS, 100);
+    assert_eq!(
+        open_pfx(&oversized_ci_pfx, TEST_PASS, true).unwrap_err(),
+        SealError::Oversized
+    );
+
+    // 2. Cumulative PBKDF2 budget across EncryptedData + EncryptedData / ShroudedKeyBag exceeds
+    //    MAX_PBKDF2_ITERATIONS (5_000_000): 1 + 5_000_000 = 5_000_001 > 5_000_000.
+    let mut k1 = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(TEST_PASS, &[0x22; 16], 1, &mut k1);
+    let ct1 = cbc::Encryptor::<Aes256>::new((&k1).into(), (&[0x33; 16]).into())
+        .encrypt_padded_vec::<Pkcs7>(&empty_safe);
+
+    let oid_enc_data = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.6")
+        .to_der()
+        .expect("encData oid");
+    let make_enc_data_ci_with_ct = |iters: u32, ct: &[u8]| -> Vec<u8> {
+        let alg_seq = make_pbes2_alg_der_for_test(iters);
+        let mut eci_body = Vec::new();
+        eci_body.extend_from_slice(&oid_data);
+        eci_body.extend_from_slice(&alg_seq);
+        eci_body.extend_from_slice(&encode_der_tlv(0x80, ct));
+        let eci_seq = encode_der_tlv(0x30, &eci_body);
+
+        let mut enc_data_body = Vec::new();
+        enc_data_body.extend_from_slice(&encode_der_tlv(0x02, &[0x00]));
+        enc_data_body.extend_from_slice(&eci_seq);
+        let enc_data_seq = encode_der_tlv(0x30, &enc_data_body);
+
+        let mut ci_b = Vec::new();
+        ci_b.extend_from_slice(&oid_enc_data);
+        ci_b.extend_from_slice(&encode_der_tlv(0xA0, &enc_data_seq));
+        encode_der_tlv(0x30, &ci_b)
+    };
+
+    let ci_first = make_enc_data_ci_with_ct(1, &ct1);
+    let ci_second = make_enc_data_ci_with_ct(5_000_000, &[0x55; 16]);
+    let budget_pfx =
+        build_signed_pfx_from_auth_safe_items(vec![ci_first.clone(), ci_second], TEST_PASS, 100);
+    assert_eq!(
+        open_pfx(&budget_pfx, TEST_PASS, true).unwrap_err(),
+        SealError::Oversized
+    );
+
+    // 3. Cumulative PBKDF2 budget also spans EncryptedData (1 iter) -> ShroudedKeyBag (5_000_000 iters)
+    let oid_shrouded_bag = ObjectIdentifier::new_unwrap("1.2.840.113549.1.12.10.1.2")
+        .to_der()
+        .expect("shrouded bag oid");
+    let mut epki_body = Vec::new();
+    epki_body.extend_from_slice(&make_pbes2_alg_der_for_test(5_000_000));
+    epki_body.extend_from_slice(&encode_der_tlv(0x04, &[0x55; 16]));
+    let epki_der = encode_der_tlv(0x30, &epki_body);
+    let mut bag_body = Vec::new();
+    bag_body.extend_from_slice(&oid_shrouded_bag);
+    bag_body.extend_from_slice(&encode_der_tlv(0xA0, &epki_der));
+    let shrouded_bag = encode_der_tlv(0x30, &bag_body);
+    let safe_contents = encode_der_tlv(0x30, &shrouded_bag);
+    let safe_octets = encode_der_tlv(0x04, &safe_contents);
+    let mut key_ci_body = Vec::new();
+    key_ci_body.extend_from_slice(&oid_data);
+    key_ci_body.extend_from_slice(&encode_der_tlv(0xA0, &safe_octets));
+    let key_ci = encode_der_tlv(0x30, &key_ci_body);
+
+    let budget_shrouded_pfx =
+        build_signed_pfx_from_auth_safe_items(vec![ci_first, key_ci], TEST_PASS, 100);
+    assert_eq!(
+        open_pfx(&budget_shrouded_pfx, TEST_PASS, true).unwrap_err(),
+        SealError::Oversized
+    );
+}
+
+#[test]
+fn oversized_rsa_modulus_pre_rejected_without_dos() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+
+    // 1. Oversized RSA PKCS#8 (16,384-bit modulus = 2048 bytes) rejected in spki_matches_private_key_der,
+    //    PayloadCodec::encode, and encrypt_openssh_private_key_with_rounds before RsaPrivateKey construction.
+    let big_priv_der = make_synthetic_rsa_pkcs8_der(2048);
+    let big_spki_der = make_synthetic_rsa_spki_der(2048);
+
+    assert_eq!(
+        spki_matches_private_key_der(&big_spki_der, &big_priv_der).unwrap_err(),
+        SealError::Corrupt
+    );
+
+    let bad_unified = KeyBody {
+        key_usage: KeyUsage::Tls,
+        visibility: vaelguard_core::KeyVisibility::Private,
+        algorithm: KeyKind::Rsa4096.as_str().to_owned(),
+        format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+            key_kind: KeyKind::Rsa4096,
+            public_key: Some(big_spki_der.clone()),
+            private_key: Some(SecretBytes::from_slice(&big_priv_der)),
+            comment: String::new(),
+        }),
+    };
+    assert!(PayloadCodec::encode(&Payload::Key(bad_unified)).is_err());
+
+    let bad_ssh_mat = UnifiedKeyMaterial {
+        key_kind: KeyKind::Rsa4096,
+        public_key: Some(big_spki_der),
+        private_key: Some(SecretBytes::from_slice(&big_priv_der)),
+        comment: String::new(),
+    };
+    assert!(encrypt_openssh_private_key_with_rounds(&bad_ssh_mat, None, 4, true).is_err());
+    assert!(format_openssh_public_key(&bad_ssh_mat).is_err());
+
+    // 2. Oversized OpenSSH ssh-rsa private key (16,384-bit modulus) rejected before RsaPrivateKey::from_components
+    let push_str = |buf: &mut Vec<u8>, s: &[u8]| {
+        #[allow(clippy::cast_possible_truncation)]
+        buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        buf.extend_from_slice(s);
+    };
+    let big_n = vec![0x01; 2048];
+    let big_prime = vec![0x01; 1024];
+    let mut pub_blob = Vec::new();
+    push_str(&mut pub_blob, b"ssh-rsa");
+    push_str(&mut pub_blob, &[0x01, 0x00, 0x01]);
+    push_str(&mut pub_blob, &big_n);
+
+    let mut priv_sec = Vec::new();
+    priv_sec.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    priv_sec.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    push_str(&mut priv_sec, b"ssh-rsa");
+    push_str(&mut priv_sec, &big_n);
+    push_str(&mut priv_sec, &[0x01, 0x00, 0x01]);
+    push_str(&mut priv_sec, &big_n);
+    push_str(&mut priv_sec, &big_prime);
+    push_str(&mut priv_sec, &big_prime);
+    push_str(&mut priv_sec, &big_prime);
+    push_str(&mut priv_sec, b"oversized");
+    while !priv_sec.len().is_multiple_of(8) {
+        let pad = (priv_sec.len() % 8) + 1;
+        #[allow(clippy::cast_possible_truncation)]
+        priv_sec.push(pad as u8);
+    }
+    let mut wire = Vec::from(*b"openssh-key-v1\0");
+    push_str(&mut wire, b"none");
+    push_str(&mut wire, b"none");
+    push_str(&mut wire, b"");
+    wire.extend_from_slice(&1u32.to_be_bytes());
+    push_str(&mut wire, &pub_blob);
+    push_str(&mut wire, &priv_sec);
+    let b64 = B64.encode(&wire);
+    let pem =
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{b64}\n-----END OPENSSH PRIVATE KEY-----\n");
+    assert_eq!(
+        decrypt_openssh_private_key(pem.as_bytes(), None, false).unwrap_err(),
+        SealError::UnsupportedFormat
+    );
+}
+
+#[test]
+fn ed25519_pkcs8_malformed_seed_length_returns_err_without_panic() {
+    for bad_len in [0usize, 16, 31, 33, 64] {
+        let bad_pkcs8 = make_ed25519_pkcs8_with_seed(&vec![0xAA; bad_len]);
+        let mat = UnifiedKeyMaterial {
+            key_kind: KeyKind::Ed25519,
+            public_key: None,
+            private_key: Some(SecretBytes::from_slice(&bad_pkcs8)),
+            comment: "bad-seed".to_owned(),
+        };
+        assert_eq!(
+            encrypt_openssh_private_key_with_rounds(&mat, None, 4, false).unwrap_err(),
+            SealError::Corrupt
+        );
+    }
+}
+
+#[test]
+fn openssh_comment_injection_wire_validation_and_rsa_kind_mismatch() {
+    let kb = generate_key(KeyKind::EcP256, KeyUsage::Ssh, "ok@host", true).expect("p256 keygen");
+    let KeyBodyFormat::Unified(mut u) = kb.format else {
+        panic!("expected unified");
+    };
+
+    // Control characters (LF, CR, NUL) in comment rejected by format_openssh_public_key
+    for bad_comment in ["user@host\nssh-ed25519 AAAA", "user@host\r", "user@host\0"] {
+        u.comment = bad_comment.to_owned();
+        assert_eq!(
+            format_openssh_public_key(&u).unwrap_err(),
+            SealError::InvalidInput
+        );
+    }
+    u.comment = "ok@host".to_owned();
+
+    // Malformed SSH wire blob with trailing garbage rejected
+    let mut bad_pub = u.public_key.clone().expect("pub");
+    bad_pub.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0xFF]);
+    u.public_key = Some(bad_pub);
+    assert_eq!(
+        format_openssh_public_key(&u).unwrap_err(),
+        SealError::Corrupt
+    );
+
+    // RSA-1024 PKCS#8 passed under KeyKind::Rsa2048 rejected by encrypt_openssh_private_key_with_rounds
+    let rsa1024_der = make_synthetic_rsa_pkcs8_der(128);
+    let rsa_mismatch = UnifiedKeyMaterial {
+        key_kind: KeyKind::Rsa2048,
+        public_key: None,
+        private_key: Some(SecretBytes::from_slice(&rsa1024_der)),
+        comment: String::new(),
+    };
+    assert!(matches!(
+        encrypt_openssh_private_key_with_rounds(&rsa_mismatch, None, 4, true),
+        Err(SealError::FipsDisallowed(_))
+    ));
+    assert_eq!(
+        encrypt_openssh_private_key_with_rounds(&rsa_mismatch, None, 4, false).unwrap_err(),
+        SealError::InvalidInput
+    );
 }
