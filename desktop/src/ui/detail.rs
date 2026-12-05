@@ -25,8 +25,8 @@ use crate::backend::{
     ExpiryState, RevealedPayload, RevealedSecret, classify_expiry, format_public_key_bytes,
 };
 use crate::state::{
-    ActiveModal, DesktopApp, DetailMoveState, OpenDropdown, PasskeyLinkModalState,
-    parse_key_kind_label,
+    ActiveModal, DesktopApp, DestructiveAction, DetailMoveState, OpenDropdown,
+    PasskeyLinkModalState, parse_key_kind_label,
 };
 use crate::ui::{
     heading_style, key_usage_label, kind_icon_slug, kind_label, meta_row, render_entry_icon,
@@ -68,6 +68,7 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
                         Button::new("Import Key / Cert / PFX…")
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Regular)
+                            .disabled(!s.backend.has_direct_local_client())
                             .on_press(|s: &mut DesktopApp| {
                                 s.open_import_modal(
                                     crate::state::ImportModalKind::CertificateOrPfx,
@@ -100,7 +101,7 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
     let icon_id = s.backend.selected_secret_icon_id();
 
     // Header & primary actions
-    let mut header_badges = row().gap(6.0).center_y();
+    let mut header_badges = row().gap(6.0).center_y().flex_wrap();
     let kind_badge_label = match (kind, detail.key_meta.as_ref().map(|km| km.key_usage)) {
         (VaultSecretKind::Key, Some(u)) => format!("Key · {}", key_usage_label(u)),
         _ => kind_label(kind).to_owned(),
@@ -153,7 +154,7 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
         );
     }
 
-    let mut actions = row().w_full().gap(6.0).center_y();
+    let mut actions = row().w_full().gap(6.0).center_y().flex_wrap();
     actions = actions
         .child(
             Button::new(if is_revealed { "Hide" } else { "Reveal Secret" })
@@ -207,36 +208,65 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
             })
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
-            .disabled(is_revoked_key)
+            .disabled(is_revoked_key || !s.backend.has_direct_local_client())
             .on_press(move |s: &mut DesktopApp| s.open_export_modal(secret_id, is_cert))
             .build(k)
             .key("detail-export-btn"),
         );
     }
 
-    if detail.key_meta.is_some() && !is_revoked_key {
+    if let Some(ref km) = detail.key_meta
+        && !is_revoked_key
+    {
+        let vid = detail.secret.vault_id;
+        let key_rv = km.row_version;
+        let lbl = title_str.to_owned();
         actions = actions.child(
             Button::new("Revoke Key")
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut DesktopApp| s.revoke_selected_key())
+                .on_press(move |s: &mut DesktopApp| {
+                    s.active_modal =
+                        ActiveModal::ConfirmDestructive(DestructiveAction::RevokeKey {
+                            vault_id: vid,
+                            secret_id,
+                            expected_key_row_version: key_rv,
+                            label: lbl.clone(),
+                        });
+                })
                 .build(k)
                 .key("revoke-key-btn"),
         );
     }
 
-    actions = actions.child(
-        Button::new("Trash")
-            .variant(ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut DesktopApp| s.trash_selected_entry())
-            .build(k)
-            .key("trash-entry-btn"),
-    );
+    {
+        let vid = detail.secret.vault_id;
+        let rv = detail.secret.row_version;
+        let lbl = title_str.to_owned();
+        actions = actions.child(
+            Button::new("Trash")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut DesktopApp| {
+                    s.active_modal =
+                        ActiveModal::ConfirmDestructive(DestructiveAction::TrashSecret {
+                            vault_id: vid,
+                            secret_id,
+                            expected_row_version: rv,
+                            label: lbl.clone(),
+                        });
+                })
+                .build(k)
+                .key("trash-entry-btn"),
+        );
+    }
 
     let mut body = col()
         .key("detail-body")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -317,6 +347,9 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
     if kind == VaultSecretKind::Login {
         body = body.child(build_login_otp_card(s, k));
         body = body.child(build_login_passkeys_card(s, k, detail));
+    }
+    if kind == VaultSecretKind::Passkey {
+        body = body.child(build_passkey_linked_logins_card(s, k, detail));
     }
 
     // Revealed or Masked Secret Payload box
@@ -406,6 +439,7 @@ fn build_detail_move_card(
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     Select::new("detail-move-group-select", &label_refs)
                         .label("Target Group")
@@ -443,7 +477,9 @@ fn build_detail_move_card(
                         .on_edit(|s: &mut DesktopApp| &mut s.detail_move.title_edit)
                         .build(k)
                         .key("detail-move-title-input")
-                        .grow(1.0),
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(120.0),
                 )
                 .child(
                     Button::new("Apply Move/Rename")
@@ -568,6 +604,45 @@ fn build_key_inspector_card(
                 .key("revoked-key-notice")
                 .font(k.ty.small_medium)
                 .color(c.danger.fg),
+        );
+    }
+
+    for cert_id in s.backend.linked_key_cert_ids(detail) {
+        let cert_summary = s
+            .backend
+            .all_vault_secrets()
+            .iter()
+            .find(|item| item.id == cert_id);
+        let cert_label = cert_summary
+            .and_then(|item| item.title.as_deref().or(Some(item.path.as_str())))
+            .unwrap_or("Linked Certificate");
+        card = card.child(
+            row()
+                .key(format!("key-linked-cert-{cert_id}"))
+                .w_full()
+                .padding(8.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(1.0, c.border_base)
+                .child(
+                    text(format!("Linked Certificate: {cert_label}"))
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    Button::new("Open Certificate")
+                        .variant(ButtonVariant::Contrast)
+                        .control_size(ControlSize::Mini)
+                        .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, cert_id))
+                        .build(k)
+                        .key(format!("open-linked-cert-{cert_id}")),
+                ),
         );
     }
 
@@ -700,7 +775,7 @@ fn build_passphrase_link_row(
     let labels_for_choose = labels.clone();
     let ids_for_choose = ids.clone();
 
-    let mut r = row().w_full().gap(8.0).center_y().child(
+    let mut r = row().w_full().gap(8.0).items_end().flex_wrap().child(
         Field::new()
             .label("Linked Passphrase Secret")
             .control(
@@ -733,7 +808,8 @@ fn build_passphrase_link_row(
                     })
                     .build(k, overlays),
             )
-            .build(k),
+            .build(k)
+            .w(260.0),
     );
 
     if let Some(pid) = linked_id {
@@ -751,6 +827,7 @@ fn build_passphrase_link_row(
 
 fn build_login_otp_card(s: &DesktopApp, k: &Kit) -> El {
     let c = &k.c;
+    let is_remote = s.backend.is_remote_mode();
     let mut otp_panel = col()
         .key("otp-panel")
         .w_full()
@@ -764,6 +841,7 @@ fn build_login_otp_card(s: &DesktopApp, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     text("One-Time Passwords (TOTP / HOTP)")
                         .font(k.ty.ui_medium)
@@ -774,6 +852,7 @@ fn build_login_otp_card(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Compute TOTP")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(is_remote)
                         .on_press(|s: &mut DesktopApp| s.compute_selected_totp())
                         .build(k)
                         .key("compute-totp-btn"),
@@ -782,11 +861,19 @@ fn build_login_otp_card(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Next HOTP")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(is_remote)
                         .on_press(|s: &mut DesktopApp| s.advance_selected_hotp())
                         .build(k)
                         .key("advance-hotp-btn"),
                 ),
         );
+    if is_remote {
+        otp_panel = otp_panel.child(
+            text("Live TOTP/HOTP computation requires Local/Daemon mode (click Reveal Secret to inspect OTP parameters).")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
 
     if let Some(totp) = s.backend.totp_code() {
         otp_panel = otp_panel.child(
@@ -889,6 +976,7 @@ fn build_login_passkeys_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) 
     let login_id = detail.secret.id;
     let linked_ids = s.backend.linked_login_passkey_ids(detail);
 
+    let is_remote = s.backend.is_remote_mode();
     let mut card = col()
         .key("login-passkeys-card")
         .w_full()
@@ -902,16 +990,20 @@ fn build_login_passkeys_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) 
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     text("Passkeys Linked to This Login")
                         .font(k.ty.ui_medium)
                         .color(c.text_base)
-                        .grow(1.0),
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(
                     Button::new("+ Create & Link Passkey")
                         .variant(ButtonVariant::Contrast)
                         .control_size(ControlSize::Mini)
+                        .disabled(is_remote)
                         .on_press(move |s: &mut DesktopApp| {
                             s.passkey_modal = PasskeyLinkModalState::default();
                             s.active_modal = ActiveModal::CreateAndLinkPasskey { login_id };
@@ -923,6 +1015,7 @@ fn build_login_passkeys_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) 
                     Button::new("Link Existing Passkey")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Mini)
+                        .disabled(is_remote)
                         .on_press(move |s: &mut DesktopApp| {
                             s.passkey_modal = PasskeyLinkModalState::default();
                             s.active_modal = ActiveModal::LinkExistingPasskey { login_id };
@@ -1003,6 +1096,100 @@ fn build_login_passkeys_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) 
     card
 }
 
+fn build_passkey_linked_logins_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto) -> El {
+    let c = &k.c;
+    let vault_id = detail.secret.vault_id;
+    let passkey_id = detail.secret.id;
+    let linked_ids = s.backend.linked_passkey_login_ids(detail);
+
+    let mut card = col()
+        .key("passkey-linked-logins-card")
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            text("Logins Linked to This Passkey")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        );
+
+    if linked_ids.is_empty() {
+        card = card.child(
+            text("No logins linked to this passkey yet.")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    } else {
+        for login_id in linked_ids {
+            let login_summary = s
+                .backend
+                .all_vault_secrets()
+                .iter()
+                .find(|item| item.id == login_id);
+            let label = login_summary
+                .and_then(|item| item.title.as_deref().or(Some(item.path.as_str())))
+                .unwrap_or("Login");
+            let path = login_summary.map(|item| item.path.as_str()).unwrap_or("");
+            card = card.child(
+                row()
+                    .key(format!("linked-login-{login_id}"))
+                    .w_full()
+                    .padding(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .radius(k.radius.sm)
+                    .fill(c.layer_02)
+                    .border(1.0, c.border_base)
+                    .child(render_entry_icon(
+                        s,
+                        Some("login"),
+                        "login",
+                        14.0,
+                        c.text_base,
+                    ))
+                    .child(
+                        text(format!("{label} ({path})"))
+                            .font(k.ty.small_medium)
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        Button::new("Open")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Mini)
+                            .on_press(move |s: &mut DesktopApp| s.select_secret(vault_id, login_id))
+                            .build(k)
+                            .key(format!("open-linked-login-{login_id}")),
+                    )
+                    .child(
+                        Button::new("Unlink")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .on_press(move |s: &mut DesktopApp| {
+                                s.unlink_secret_link_action(
+                                    vault_id,
+                                    login_id,
+                                    passkey_id,
+                                    SecretLinkKind::LoginPasskey,
+                                );
+                            })
+                            .build(k)
+                            .key(format!("unlink-login-passkey-{login_id}")),
+                    ),
+            );
+        }
+    }
+
+    card
+}
+
 fn render_revealed_payload_card(
     _s: &DesktopApp,
     k: &Kit,
@@ -1075,25 +1262,39 @@ fn render_revealed_payload_card(
                 ));
             }
             for (idx, u) in revealed.secret_urls.iter().enumerate() {
-                let u_copy = u.as_str().to_owned();
+                let u_copy = u.clone();
                 box_col = box_col.child(
                     row()
                         .w_full()
                         .gap(6.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
-                            text(format!("URL {}: {}", idx + 1, u.as_str()))
-                                .font(k.ty.small)
-                                .color(c.text_base)
-                                .grow(1.0)
-                                .truncate(),
+                            text(format!("URL {}:", idx + 1))
+                                .font(k.ty.small_medium)
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            secure_revealed_text(
+                                u.as_str(),
+                                &format!("URL {}", idx + 1),
+                                k.ty.small,
+                                c.text_base,
+                            )
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
                         )
                         .child(
                             Button::new("Copy URL")
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Mini)
                                 .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_non_secret_with_ttl(tx, &u_copy, "URL copied.");
+                                    s.copy_secret_with_ttl(
+                                        tx,
+                                        &u_copy,
+                                        "URL copied to clipboard (30s).",
+                                    );
                                 })
                                 .build(k)
                                 .key(format!("copy-secret-url-{idx}")),
@@ -1186,25 +1387,39 @@ fn render_revealed_payload_card(
                         ),
                 );
             for (idx, u) in urls.iter().enumerate() {
-                let u_copy = u.as_str().to_owned();
+                let u_copy = u.clone();
                 box_col = box_col.child(
                     row()
                         .w_full()
                         .gap(6.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
-                            text(format!("Website {}: {}", idx + 1, u.as_str()))
-                                .font(k.ty.small)
-                                .color(c.text_base)
-                                .grow(1.0)
-                                .truncate(),
+                            text(format!("Website {}:", idx + 1))
+                                .font(k.ty.small_medium)
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            secure_revealed_text(
+                                u.as_str(),
+                                &format!("Website {}", idx + 1),
+                                k.ty.small,
+                                c.text_base,
+                            )
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
                         )
                         .child(
                             Button::new("Copy URL")
                                 .variant(ButtonVariant::GhostMuted)
                                 .control_size(ControlSize::Mini)
                                 .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                    s.copy_non_secret_with_ttl(tx, &u_copy, "URL copied.");
+                                    s.copy_secret_with_ttl(
+                                        tx,
+                                        &u_copy,
+                                        "URL copied to clipboard (30s).",
+                                    );
                                 })
                                 .build(k)
                                 .key(format!("copy-login-url-{idx}")),
@@ -1286,7 +1501,8 @@ fn render_revealed_payload_card(
 
 fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
     let c = &k.c;
-    let mut tags_row = row().w_full().gap(6.0).center_y();
+    let is_remote = s.backend.is_remote_mode();
+    let mut tags_row = row().w_full().gap(6.0).center_y().flex_wrap();
     if s.backend.selected_secret_tags().is_empty() {
         tags_row = tags_row.child(text("No KV tags").font(k.ty.small).color(c.text_faint));
     } else {
@@ -1300,6 +1516,7 @@ fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
                 Button::new(format!("{label} ×"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Mini)
+                    .disabled(is_remote)
                     .on_press(move |s: &mut DesktopApp| {
                         s.remove_kv_tag_from_selected_secret(&tk);
                     })
@@ -1309,7 +1526,7 @@ fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
         }
     }
 
-    col()
+    let mut card = col()
         .key("detail-tags-card")
         .w_full()
         .padding(12.0)
@@ -1324,6 +1541,7 @@ fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
                 .w_full()
                 .gap(6.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     TextInput::new(&s.detail_tag_key_edit)
                         .placeholder("Tag key")
@@ -1339,21 +1557,33 @@ fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
                         .on_edit(|s: &mut DesktopApp| &mut s.detail_tag_value_edit)
                         .build(k)
                         .key("detail-tag-value-input")
-                        .grow(1.0),
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(100.0),
                 )
                 .child(
                     Button::new("Add Tag")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(is_remote)
                         .on_press(|s: &mut DesktopApp| s.add_kv_tag_to_selected_secret())
                         .build(k)
                         .key("add-kv-tag-btn"),
                 ),
-        )
+        );
+    if is_remote {
+        card = card.child(
+            text("KV tag edits require local mode.")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    card
 }
 
 fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
     let c = &k.c;
+    let is_remote = s.backend.is_remote_mode();
     let mut card = col()
         .key("detail-custom-fields-card")
         .w_full()
@@ -1379,19 +1609,18 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
             for cf in &rev.custom_fields {
                 let name_owned = cf.name.clone();
                 let copy_txt = cf.copyable_text();
+                let is_hidden = cf.kind == CustomFieldKind::Hidden;
+                let show_plain = !is_hidden || s.revealed_hidden_fields.contains(&cf.name);
                 let mut r = row()
                     .key(format!("custom-field-{}", cf.name))
                     .w_full()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
-                        Badge::new(if cf.kind == CustomFieldKind::Hidden {
-                            "Hidden"
-                        } else {
-                            "Text"
-                        })
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
+                        Badge::new(if is_hidden { "Hidden" } else { "Text" })
+                            .variant(BadgeVariant::Subtle)
+                            .build(k),
                     )
                     .child(
                         text(format!("{}:", cf.name))
@@ -1399,15 +1628,39 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
                             .color(c.text_muted)
                             .w(110.0),
                     )
-                    .child(
+                    .child(if show_plain {
                         secure_revealed_text(
                             cf.as_display_text(),
                             &cf.name,
                             k.ty.small.mono(),
                             c.text_base,
                         )
-                        .grow(1.0),
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                    } else {
+                        text("••••••••••••")
+                            .font(k.ty.small.mono())
+                            .color(c.text_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                    });
+                if is_hidden {
+                    let toggle_name = cf.name.clone();
+                    r = r.child(
+                        Button::new(if show_plain { "Hide" } else { "Show" })
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Mini)
+                            .on_press(move |s: &mut DesktopApp| {
+                                if !s.revealed_hidden_fields.remove(&toggle_name) {
+                                    s.revealed_hidden_fields.insert(toggle_name.clone());
+                                }
+                            })
+                            .build(k)
+                            .key(format!("toggle-cf-{}", cf.name)),
                     );
+                }
                 if let Some(sec) = copy_txt {
                     let lbl = cf.name.clone();
                     r = r.child(
@@ -1429,6 +1682,7 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
                     Button::new("Remove")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
+                        .disabled(is_remote)
                         .on_press(move |s: &mut DesktopApp| {
                             s.remove_custom_field_from_selected_secret(&name_owned);
                         })
@@ -1446,11 +1700,12 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
         );
     }
 
-    card.child(
+    card = card.child(
         row()
             .w_full()
             .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(
                 TextInput::new(&s.custom_field_name_edit)
                     .placeholder("Field name")
@@ -1467,7 +1722,9 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
                     .on_edit(|s: &mut DesktopApp| &mut s.custom_field_value_edit)
                     .build(k)
                     .key("custom-field-value-input")
-                    .grow(1.0),
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(100.0),
             )
             .child(
                 Checkbox::new(s.custom_field_hidden)
@@ -1482,16 +1739,26 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
                 Button::new("Add Field")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
+                    .disabled(is_remote)
                     .on_press(|s: &mut DesktopApp| s.add_custom_field_to_selected_secret())
                     .build(k)
                     .key("add-custom-field-btn"),
             ),
-    )
+    );
+    if is_remote {
+        card = card.child(
+            text("In-place custom field edits require local mode (use New Version to update payload).")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    card
 }
 
 fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> El {
     let c = &k.c;
-    let mut icon_row = row().w_full().gap(4.0).center_y();
+    let has_local = s.backend.has_direct_local_client();
+    let mut icon_row = row().w_full().gap(4.0).center_y().flex_wrap();
     for slug in BUILTIN_ICONS.iter().take(8) {
         let slug_owned = (*slug).to_owned();
         let active = active_icon == Some(*slug);
@@ -1503,6 +1770,7 @@ fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> 
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
+                .disabled(!has_local)
                 .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(&slug_owned)))
                 .build(k)
                 .key(format!("entry-icon-{slug}")),
@@ -1524,13 +1792,14 @@ fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> 
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Mini)
+                .disabled(!has_local)
                 .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(&id_owned)))
                 .build(k)
                 .key(format!("entry-custom-icon-{}", ic.id)),
         );
     }
 
-    col()
+    let mut card = col()
         .w_full()
         .padding(10.0)
         .gap(6.0)
@@ -1542,7 +1811,15 @@ fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> 
                 .font(k.ty.small_medium)
                 .color(c.text_muted),
         )
-        .child(icon_row)
+        .child(icon_row);
+    if !has_local {
+        card = card.child(
+            text("Entry icon updates require direct local unlock.")
+                .font(k.ty.small)
+                .color(c.text_faint),
+        );
+    }
+    card
 }
 
 fn build_attachments_card(s: &DesktopApp, k: &Kit) -> El {
@@ -1604,6 +1881,7 @@ fn build_attachments_card(s: &DesktopApp, k: &Kit) -> El {
             .w_full()
             .gap(6.0)
             .center_y()
+            .flex_wrap()
             .child(
                 TextInput::new(&s.attachment_src_path_edit)
                     .placeholder("File path to attach…")
@@ -1611,7 +1889,9 @@ fn build_attachments_card(s: &DesktopApp, k: &Kit) -> El {
                     .on_edit(|s: &mut DesktopApp| &mut s.attachment_src_path_edit)
                     .build(k)
                     .key("attachment-src-input")
-                    .grow(1.0),
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(120.0),
             )
             .child(
                 TextInput::new(&s.attachment_export_path_edit)
@@ -1620,7 +1900,9 @@ fn build_attachments_card(s: &DesktopApp, k: &Kit) -> El {
                     .on_edit(|s: &mut DesktopApp| &mut s.attachment_export_path_edit)
                     .build(k)
                     .key("attachment-export-input")
-                    .grow(1.0),
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(120.0),
             )
             .child(
                 Button::new("Attach File")
@@ -1677,6 +1959,7 @@ fn build_version_history_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto)
                 .padding(6.0)
                 .gap(6.0)
                 .center_y()
+                .flex_wrap()
                 .radius(k.radius.sm)
                 .fill(c.layer_02)
                 .border(1.0, c.border_base)
@@ -1698,6 +1981,8 @@ fn build_version_history_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto)
                         .font(k.ty.small.mono())
                         .color(c.text_muted)
                         .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .truncate(),
                 )
                 .child(
@@ -2135,38 +2420,6 @@ impl DesktopApp {
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.advance_hotp(vault_id, secret_id)) {
             Ok(_) => self.set_info("Generated next HOTP code (counter persisted)."),
-            Err(e) => self.set_error(e),
-        }
-    }
-
-    pub(crate) fn revoke_selected_key(&mut self) {
-        let Some(detail) = self.backend.selected_detail() else {
-            return;
-        };
-        let Some(km) = detail.key_meta.as_ref() else {
-            return;
-        };
-        let (vault_id, secret_id, key_rv) =
-            (detail.secret.vault_id, detail.secret.id, km.row_version);
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.revoke_key(vault_id, secret_id, key_rv)) {
-            Ok(()) => self.set_info("Key revoked."),
-            Err(e) => self.set_error(e),
-        }
-    }
-
-    pub(crate) fn trash_selected_entry(&mut self) {
-        let Some(detail) = self.backend.selected_detail() else {
-            return;
-        };
-        let (vault_id, secret_id, rv) = (
-            detail.secret.vault_id,
-            detail.secret.id,
-            detail.secret.row_version,
-        );
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.trash_secret(vault_id, secret_id, rv)) {
-            Ok(()) => self.set_info("Entry moved to trash."),
             Err(e) => self.set_error(e),
         }
     }

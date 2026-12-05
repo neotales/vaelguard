@@ -223,7 +223,10 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Import…")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(s.backend.selected_vault_id().is_none())
+                        .disabled(
+                            s.backend.selected_vault_id().is_none()
+                                || !s.backend.has_direct_local_client(),
+                        )
                         .on_press(|s: &mut DesktopApp| {
                             s.open_import_modal(ImportModalKind::CertificateOrPfx);
                         })

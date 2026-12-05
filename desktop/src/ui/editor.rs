@@ -23,25 +23,24 @@ use rune_kit::{
 };
 use vaelguard_client::ClientError;
 use vaelguard_core::api::{
-    Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateSecretRequestDto, CustomFieldDto,
-    CustomFieldKindDto, KeyFormatDto, KeyMetaInputDto, KeyPayloadDto, LoginPayloadDto,
-    NotePayloadDto, SecretFieldDto, SecretPayloadDto, UpdateSecretRequestDto, VaultPayloadDto,
-    WireSecretBytes, WireSecretText,
+    Base64Bytes, CertMetaInputDto, CreateSecretRequestDto, KeyMetaInputDto, UpdateSecretRequestDto,
+    VaultPayloadDto,
 };
 use vaelguard_core::{
     CertEncoding, CertificateBody, CustomField, CustomFieldKind, HotpConfig, Id, KeyBody,
-    KeyBodyFormat, KeyUsage, KeyVisibility, LoginBody, MAX_COLLECTION_ITEMS, NoteBody, PasskeyAlg,
-    Payload, SecretBody, SecretBytes, SecretField, SecretText, TotpAlg, TotpConfig,
-    VaultSecretKind, parse_rfc3339_micros, validate_tag_key, validate_tag_value,
+    KeyBodyFormat, KeyKind as CoreKeyKind, KeyUsage, KeyVisibility, LoginBody,
+    MAX_COLLECTION_ITEMS, NoteBody, PasskeyAlg, Payload, SecretBody, SecretBytes, SecretField,
+    SecretText, SshKeyAlg, TotpAlg, TotpConfig, UnifiedKeyMaterial, VaultSecretKind,
+    parse_rfc3339_micros, validate_tag_key, validate_tag_value,
 };
 use vaelguard_seal::{OtpAuthUri, OtpKind, validate_totp_alg_fips};
 
-use crate::backend::{BackendMode, generate_passkey_body};
+use crate::backend::{BackendMode, RevealedKeyFormatKind, generate_passkey_body};
 use crate::state::{
     ActiveModal, CustomFieldDraft, DesktopApp, EntryEditorMode, ImportModalKind, KvFieldDraft,
     OpenDropdown, PasskeyLinkModalState, PwGenTarget, RightPaneView, TagRowDraft,
-    compatible_key_kinds, decode_base32_secret, default_key_kind_for_usage, key_kind_label,
-    parse_key_kind_label,
+    clone_ssh_private, compatible_key_kinds, decode_base32_secret, default_key_kind_for_usage,
+    key_kind_label, parse_key_kind_label,
 };
 use crate::ui::{heading_style, key_usage_label, kind_label, meta_row, parse_key_usage_label};
 
@@ -77,6 +76,9 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
     let mut form = col()
         .key("entry-editor-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -91,7 +93,9 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                     text(heading_txt)
                         .font(heading_style())
                         .color(c.text_base)
-                        .grow(1.0),
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                 )
                 .child(
                     Badge::new(kind_label(s.editor.kind))
@@ -99,6 +103,46 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                         .build(k),
                 ),
         );
+
+    if s.pending_editor_nav.is_some() {
+        form = form.child(
+            row()
+                .key("editor-dirty-confirm-banner")
+                .role("alert")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(1.0, c.warning.border)
+                .child(
+                    text("You have unsaved draft changes. Discard changes and leave editor?")
+                        .font(k.ty.small_medium)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(160.0),
+                )
+                .child(
+                    Button::new("Keep Editing")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut DesktopApp| s.cancel_discard_editor_nav())
+                        .build(k)
+                        .key("editor-keep-editing-btn"),
+                )
+                .child(
+                    Button::new("Discard & Continue")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Mini)
+                        .on_press(|s: &mut DesktopApp| s.confirm_discard_editor_and_navigate())
+                        .build(k)
+                        .key("editor-discard-continue-btn"),
+                ),
+        );
+    }
 
     if let Some(ref err_msg) = s.editor.validation_error {
         form = form.child(
@@ -185,6 +229,7 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             row()
                 .w_full()
                 .gap(10.0)
+                .flex_wrap()
                 .child(
                     Field::new()
                         .label("Group")
@@ -218,7 +263,8 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                                 })
                                 .build(k, overlays),
                         )
-                        .build(k),
+                        .build(k)
+                        .w(240.0),
                 )
                 .child(
                     Field::new()
@@ -233,7 +279,10 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                                 .key("entry-title-input"),
                         )
                         .build(k)
-                        .grow(1.0),
+                        .w_fit()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(160.0),
                 ),
         )
         .child(
@@ -306,9 +355,12 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
     }
 
     // 6. Submit / Cancel buttons
+    let disable_submit = s.bg_busy_label.is_some()
+        || (s.backend.is_remote_mode() && s.editor.kind == VaultSecretKind::Passkey);
     let mut action_row = row()
         .w_full()
         .gap(8.0)
+        .flex_wrap()
         .child(
             Button::new(if is_new_version {
                 "Save New Version"
@@ -317,6 +369,7 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
             })
             .variant(ButtonVariant::Contrast)
             .control_size(ControlSize::Regular)
+            .disabled(disable_submit)
             .on_press(move |s: &mut DesktopApp| s.submit_entry_editor(is_new_version))
             .build(k)
             .key("submit-entry-btn"),
@@ -326,7 +379,9 @@ pub(crate) fn build_entry_editor_panel(s: &DesktopApp, k: &Kit, overlays: &mut V
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Regular)
                 .on_press(|s: &mut DesktopApp| {
-                    s.editor.wipe_secrets();
+                    let fips_now = s.backend.has_active_fips_session();
+                    s.editor.reset_clean(fips_now);
+                    s.pending_editor_nav = None;
                     s.switch_pane(RightPaneView::Detail);
                 })
                 .build(k)
@@ -372,7 +427,9 @@ fn build_secret_section(s: &DesktopApp, k: &Kit, mut form: El) -> El {
                                 .on_edit(|s: &mut DesktopApp| &mut s.editor.secret_value_edit)
                                 .build(k)
                                 .key("entry-secret-input")
-                                .grow(1.0),
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
                         )
                         .child(
                             Button::new("Generate")
@@ -529,7 +586,9 @@ fn build_login_section(
                                 .on_edit(|s: &mut DesktopApp| &mut s.editor.login_password_edit)
                                 .build(k)
                                 .key("editor-login-password-input")
-                                .grow(1.0),
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
                         )
                         .child(
                             Button::new("Generate")
@@ -870,11 +929,13 @@ fn build_key_section(
     let kind_labels: Vec<&str> = compat_kinds.iter().map(|kk| key_kind_label(*kk)).collect();
     let current_kind_lbl = key_kind_label(s.editor.key_kind);
 
+    let has_local = s.backend.has_direct_local_client();
     form = form
         .child(
             row()
                 .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .child(
                     Field::new()
                         .label("Key Usage")
@@ -909,7 +970,8 @@ fn build_key_section(
                                 })
                                 .build(k, overlays),
                         )
-                        .build(k),
+                        .build(k)
+                        .w(170.0),
                 )
                 .child(
                     Field::new()
@@ -942,13 +1004,15 @@ fn build_key_section(
                                 })
                                 .build(k, overlays),
                         )
-                        .build(k),
+                        .build(k)
+                        .w(200.0),
                 ),
         )
         .child(
             row()
                 .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .child(
                     Button::new("Generate Key…")
                         .icon(&glyphs::SPARKLE)
@@ -962,6 +1026,7 @@ fn build_key_section(
                     Button::new("Import Key File…")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(!has_local)
                         .on_press(|s: &mut DesktopApp| {
                             s.open_import_modal(ImportModalKind::Key);
                         })
@@ -1012,12 +1077,14 @@ fn build_key_section(
 
 fn build_cert_section(s: &DesktopApp, k: &Kit, mut form: El, overlays: &mut Vec<El>) -> El {
     let c = &k.c;
+    let has_local = s.backend.has_direct_local_client();
     form = form
         .child(
-            row().w_full().gap(8.0).child(
+            row().w_full().gap(8.0).flex_wrap().child(
                 Button::new("Upload / Import Certificate (.pem / .der / .pfx)…")
                     .variant(ButtonVariant::Contrast)
                     .control_size(ControlSize::Small)
+                    .disabled(!has_local)
                     .on_press(|s: &mut DesktopApp| {
                         s.open_import_modal(ImportModalKind::CertificateOrPfx);
                     })
@@ -1031,7 +1098,6 @@ fn build_cert_section(s: &DesktopApp, k: &Kit, mut form: El, overlays: &mut Vec<
                 .control(
                     TextArea::new(&s.editor.cert_material_edit)
                         .placeholder("-----BEGIN CERTIFICATE----- … or upload above")
-                        .secure()
                         .rows(4)
                         .width(None)
                         .on_edit(|s: &mut DesktopApp| &mut s.editor.cert_material_edit)
@@ -1171,7 +1237,16 @@ fn build_passkey_section(s: &DesktopApp, k: &Kit, form: El, fips: bool) -> El {
     } else {
         &["ES256 (P-256)", "Ed25519"]
     };
-    let mut out = form
+    let mut out = form;
+    if s.backend.is_remote_mode() {
+        out = out.child(
+            text("Passkeys require local mode and cannot be saved in remote mode.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("passkey-remote-disabled-notice"),
+        );
+    }
+    out = out
         .child(
             Field::new()
                 .label("Relying Party ID (rp_id) *")
@@ -1623,15 +1698,22 @@ impl DesktopApp {
                     return;
                 };
                 let existing_meta = self.backend.selected_detail().map(|d| {
+                    let old_exp = d
+                        .secret
+                        .expires_at
+                        .as_deref()
+                        .and_then(|ts| parse_rfc3339_micros(ts).ok());
                     (
                         d.secret.folder_id,
                         d.secret.path.clone(),
                         d.secret.title.clone().unwrap_or_default(),
+                        d.secret.disabled,
+                        old_exp,
                     )
                 });
                 let current_path = existing_meta
                     .as_ref()
-                    .map(|(_, p, _)| p.clone())
+                    .map(|(_, p, _, _, _)| p.clone())
                     .unwrap_or_else(|| self.backend.preview_canonical_path(folder_id, &title));
                 let passphrase_link = match kind {
                     VaultSecretKind::Key => Some(self.editor.key_passphrase_secret_id),
@@ -1651,6 +1733,7 @@ impl DesktopApp {
                     expected_row_version,
                 )) {
                     Ok(updated) => {
+                        let mut current_rv = updated.row_version;
                         let _ = rt
                             .block_on(self.backend.set_secret_tags(vault_id, secret_id, &kv_pairs));
                         if let Some(pp_opt) = passphrase_link {
@@ -1659,18 +1742,29 @@ impl DesktopApp {
                                     .link_passphrase_secret(vault_id, secret_id, pp_opt),
                             );
                         }
-                        if let Some((old_fid, _, old_title)) = existing_meta
+                        if let Some((_, _, _, old_disabled, old_exp)) = existing_meta
+                            && old_exp != expires_at
+                            && self.backend.has_direct_local_client()
+                            && let Ok(exp_updated) = rt.block_on(self.backend.set_secret_expiry(
+                                vault_id,
+                                secret_id,
+                                old_disabled,
+                                expires_at,
+                                current_rv,
+                            ))
+                        {
+                            current_rv = exp_updated;
+                        }
+                        if let Some((old_fid, _, old_title, _, _)) = existing_meta
                             && (old_fid != folder_id || old_title != title)
                         {
                             let _ = rt.block_on(self.backend.move_or_rename_secret(
-                                vault_id,
-                                secret_id,
-                                folder_id,
-                                &title,
-                                updated.row_version,
+                                vault_id, secret_id, folder_id, &title, current_rv,
                             ));
                         }
-                        self.editor.wipe_secrets();
+                        let fips_now = self.backend.has_active_fips_session();
+                        self.editor.reset_clean(fips_now);
+                        self.pending_editor_nav = None;
                         self.switch_pane(RightPaneView::Detail);
                         self.set_info(format!("Saved new version of '{}'.", updated.path));
                     }
@@ -1724,7 +1818,9 @@ impl DesktopApp {
                                 Some(pp_id),
                             ));
                         }
-                        self.editor.wipe_secrets();
+                        let fips_now = self.backend.has_active_fips_session();
+                        self.editor.reset_clean(fips_now);
+                        self.pending_editor_nav = None;
                         self.switch_pane(RightPaneView::Detail);
                         self.set_info(format!("Created entry '{}'.", created.path));
                     }
@@ -1736,13 +1832,28 @@ impl DesktopApp {
                 }
             }
         } else {
-            let (payload_dto, cert_meta) = match self.build_remote_dto_from_editor(&custom_fields) {
-                Ok(res) => res,
-                Err(msg) => {
+            let (local_payload, key_meta, cert_meta) =
+                match self.build_local_payload_from_editor(&custom_fields) {
+                    Ok(res) => res,
+                    Err(msg) => {
+                        self.editor.validation_error = Some(msg.clone());
+                        self.set_error(msg);
+                        return;
+                    }
+                };
+            let payload_dto = match VaultPayloadDto::from_payload(local_payload) {
+                Ok(dto) => dto,
+                Err(e) => {
+                    let msg = e.to_string();
                     self.editor.validation_error = Some(msg.clone());
                     self.set_error(msg);
                     return;
                 }
+            };
+            let passphrase_link = match kind {
+                VaultSecretKind::Key => Some(self.editor.key_passphrase_secret_id),
+                VaultSecretKind::Certificate => Some(self.editor.cert_passphrase_secret_id),
+                _ => None,
             };
             if is_new_version {
                 let Some(detail) = self.backend.selected_detail() else {
@@ -1766,13 +1877,21 @@ impl DesktopApp {
                     inner_metadata_cipher: None,
                     dek_id: None,
                     dek_epoch: None,
-                    key_meta: None,
+                    key_meta,
                     cert_meta,
                     login_index: Vec::new(),
                 };
                 match rt.block_on(self.backend.update_secret(vault_id, secret_id, req)) {
                     Ok(s) => {
-                        self.editor.wipe_secrets();
+                        if let Some(pp_opt) = passphrase_link {
+                            let _ = rt.block_on(
+                                self.backend
+                                    .link_passphrase_secret(vault_id, secret_id, pp_opt),
+                            );
+                        }
+                        let fips_now = self.backend.has_active_fips_session();
+                        self.editor.reset_clean(fips_now);
+                        self.pending_editor_nav = None;
                         self.switch_pane(RightPaneView::Detail);
                         self.set_info(format!("Saved new version of '{}'.", s.path));
                     }
@@ -1812,13 +1931,22 @@ impl DesktopApp {
                     inner_metadata_cipher: None,
                     dek_id: None,
                     dek_epoch: None,
-                    key_meta: None,
+                    key_meta,
                     cert_meta,
                     login_index: Vec::new(),
                 };
                 match rt.block_on(self.backend.create_secret(vault_id, req)) {
                     Ok(s) => {
-                        self.editor.wipe_secrets();
+                        if let Some(Some(pp_id)) = passphrase_link {
+                            let _ = rt.block_on(self.backend.link_passphrase_secret(
+                                vault_id,
+                                s.id,
+                                Some(pp_id),
+                            ));
+                        }
+                        let fips_now = self.backend.has_active_fips_session();
+                        self.editor.reset_clean(fips_now);
+                        self.pending_editor_nav = None;
                         self.switch_pane(RightPaneView::Detail);
                         self.set_info(format!("Created entry '{}'.", s.path));
                     }
@@ -1993,7 +2121,12 @@ impl DesktopApp {
                     password,
                     totp,
                     urls,
-                    recovery_codes: Vec::new(),
+                    recovery_codes: self
+                        .editor
+                        .login_recovery_codes
+                        .iter()
+                        .map(|rc| SecretBytes::from_slice(rc.expose()))
+                        .collect(),
                     custom_fields: cloned_cf,
                     notes,
                 });
@@ -2018,28 +2151,135 @@ impl DesktopApp {
                     .key_kind
                     .validate_for_usage(self.editor.key_usage, fips)
                     .map_err(|e| e.to_string())?;
-                if self.editor.key_material_edit.text.is_empty() {
-                    return Err(
-                        "Key material is required for symmetric/imported keys (or choose an asymmetric key type with empty material to generate)."
-                            .to_owned(),
-                    );
-                }
+                let material_unchanged = self.editor.key_origin.is_some()
+                    && self.editor.key_material_edit.text.as_str()
+                        == self.editor.key_initial_material_text.as_str();
+                let comment = self.editor.key_comment_edit.text.trim();
+                let (visibility, format, fingerprint, public_blob) = if material_unchanged {
+                    match self.editor.key_origin {
+                        Some(RevealedKeyFormatKind::Unified)
+                            if self.editor.key_binary_private.is_some()
+                                || (self.editor.key_visibility == KeyVisibility::Public
+                                    && self.editor.key_public_blob.is_some()) =>
+                        {
+                            (
+                                self.editor.key_visibility,
+                                KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                                    key_kind: self.editor.key_kind,
+                                    public_key: self.editor.key_public_blob.clone(),
+                                    private_key: self
+                                        .editor
+                                        .key_binary_private
+                                        .as_ref()
+                                        .map(|b| SecretBytes::from_slice(b.expose())),
+                                    comment: comment.to_owned(),
+                                }),
+                                self.editor.key_fingerprint.clone(),
+                                self.editor.key_public_blob.clone(),
+                            )
+                        }
+                        Some(RevealedKeyFormatKind::SshParsed(alg))
+                            if (self.editor.key_ssh_private.is_some()
+                                || self.editor.key_visibility == KeyVisibility::Public)
+                                && self.editor.key_public_blob.is_some() =>
+                        {
+                            (
+                                self.editor.key_visibility,
+                                KeyBodyFormat::SshParsed {
+                                    alg,
+                                    pub_blob: self
+                                        .editor
+                                        .key_public_blob
+                                        .clone()
+                                        .unwrap_or_default(),
+                                    comment: comment.to_owned(),
+                                    private: self
+                                        .editor
+                                        .key_ssh_private
+                                        .as_ref()
+                                        .map(clone_ssh_private),
+                                },
+                                self.editor.key_fingerprint.clone(),
+                                self.editor.key_public_blob.clone(),
+                            )
+                        }
+                        _ => {
+                            if self.editor.key_material_edit.text.is_empty() {
+                                return Err(
+                                    "Key material is required for symmetric/imported keys (or choose an asymmetric key type with empty material to generate)."
+                                        .to_owned(),
+                                );
+                            }
+                            if self.editor.key_usage == KeyUsage::Ssh {
+                                return Err(
+                                    "For SSH keys, use [Generate Key…] or [Import Key File…] so SSH key components are structured cleanly."
+                                        .to_owned(),
+                                );
+                            }
+                            (
+                                KeyVisibility::Private,
+                                KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
+                                    self.editor.key_material_edit.text.as_bytes(),
+                                )),
+                                String::new(),
+                                None,
+                            )
+                        }
+                    }
+                } else {
+                    if self.editor.key_material_edit.text.is_empty() {
+                        return Err(
+                            "Key material is required for symmetric/imported keys (or choose an asymmetric key type with empty material to generate)."
+                                .to_owned(),
+                        );
+                    }
+                    if self.editor.key_usage == KeyUsage::Ssh {
+                        return Err(
+                            "For SSH keys, use [Generate Key…] or [Import Key File…] so SSH key components are structured cleanly."
+                                .to_owned(),
+                        );
+                    }
+                    (
+                        KeyVisibility::Private,
+                        KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
+                            self.editor.key_material_edit.text.as_bytes(),
+                        )),
+                        String::new(),
+                        None,
+                    )
+                };
+                let algorithm = match &format {
+                    KeyBodyFormat::Unified(u) => u.key_kind.as_str().to_owned(),
+                    _ => key_kind_label(self.editor.key_kind).to_owned(),
+                };
+                let km_key_kind = match &format {
+                    KeyBodyFormat::Unified(u) => Some(u.key_kind),
+                    KeyBodyFormat::SshParsed { alg, .. } => match alg {
+                        SshKeyAlg::Ed25519 => Some(CoreKeyKind::Ed25519),
+                        SshKeyAlg::EcdsaNistP256 => Some(CoreKeyKind::EcP256),
+                        SshKeyAlg::Rsa => None,
+                    },
+                    KeyBodyFormat::GenericRaw(_) => Some(self.editor.key_kind),
+                };
+                let fp_or_zero = if fingerprint.is_empty() {
+                    "0".repeat(64)
+                } else {
+                    fingerprint
+                };
                 let body = KeyBody {
                     key_usage: self.editor.key_usage,
-                    visibility: KeyVisibility::Private,
-                    algorithm: key_kind_label(self.editor.key_kind).to_owned(),
-                    format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
-                        self.editor.key_material_edit.text.as_bytes(),
-                    )),
+                    visibility,
+                    algorithm: algorithm.clone(),
+                    format,
                 };
                 let inner = Payload::Key(body);
-                let comment = self.editor.key_comment_edit.text.trim();
                 let km = KeyMetaInputDto {
                     key_usage: self.editor.key_usage,
-                    visibility: KeyVisibility::Private,
-                    algorithm: key_kind_label(self.editor.key_kind).to_owned(),
-                    fingerprint: String::new(),
-                    public_blob: None,
+                    key_kind: km_key_kind,
+                    visibility,
+                    algorithm,
+                    fingerprint: fp_or_zero,
+                    public_blob: public_blob.map(Base64Bytes),
                     comment: (!comment.is_empty()).then(|| comment.to_owned()),
                 };
                 if !cloned_cf.is_empty() {
@@ -2072,6 +2312,14 @@ impl DesktopApp {
                         CertEncoding::Der
                     }
                 });
+                let der_unchanged = encoding == CertEncoding::Der
+                    && self.editor.cert_der_bytes.is_some()
+                    && raw_str == self.editor.cert_initial_material_text;
+                let leaf = if der_unchanged {
+                    self.editor.cert_der_bytes.clone().unwrap_or_default()
+                } else {
+                    raw_str.as_bytes().to_vec()
+                };
                 let cert_meta = CertMetaInputDto {
                     encoding: Some(encoding),
                     fingerprint: None,
@@ -2083,7 +2331,7 @@ impl DesktopApp {
                 };
                 let inner = Payload::Certificate(CertificateBody {
                     encoding,
-                    leaf: raw_str.as_bytes().to_vec(),
+                    leaf,
                     chain: self.editor.cert_chain_pems.clone(),
                 });
                 if !cloned_cf.is_empty() {
@@ -2143,163 +2391,6 @@ impl DesktopApp {
                     .map_err(|e| e.to_string())?;
                 Ok((Payload::Passkey(body), None, None))
             }
-        }
-    }
-
-    fn build_remote_dto_from_editor(
-        &self,
-        custom_fields: &[CustomField],
-    ) -> Result<(VaultPayloadDto, Option<CertMetaInputDto>), String> {
-        let cf_dtos: Vec<CustomFieldDto> = custom_fields
-            .iter()
-            .map(|cf| CustomFieldDto {
-                name: cf.name.clone(),
-                kind: match cf.kind {
-                    CustomFieldKind::Text => CustomFieldKindDto::Text,
-                    CustomFieldKind::Hidden => CustomFieldKindDto::Hidden,
-                },
-                value: WireSecretBytes::new(SecretBytes::from_slice(cf.value.expose())),
-            })
-            .collect();
-
-        match self.editor.kind {
-            VaultSecretKind::Secret => {
-                let urls: Vec<WireSecretText> = self
-                    .editor
-                    .secret_urls
-                    .iter()
-                    .map(|u| u.text.trim())
-                    .filter(|u| !u.is_empty())
-                    .map(|u| WireSecretText::new(SecretText::new(u)))
-                    .collect();
-                let notes = WireSecretText::new(SecretText::new(
-                    self.editor.secret_notes_edit.text.as_str(),
-                ));
-                if self.editor.secret_is_kv {
-                    let mut fields = Vec::new();
-                    for row_draft in &self.editor.secret_kv_fields {
-                        let name = row_draft.name.text.trim().to_owned();
-                        if name.is_empty() {
-                            return Err("KV field name cannot be empty.".to_owned());
-                        }
-                        fields.push(SecretFieldDto {
-                            name,
-                            value: WireSecretBytes::new(SecretBytes::from_slice(
-                                row_draft.value.text.as_bytes(),
-                            )),
-                        });
-                    }
-                    Ok((
-                        VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
-                            fields,
-                            urls,
-                            notes,
-                            custom_fields: cf_dtos,
-                        }),
-                        None,
-                    ))
-                } else {
-                    if self.editor.secret_value_edit.text.is_empty() {
-                        return Err("Secret value cannot be empty.".to_owned());
-                    }
-                    Ok((
-                        VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                            value: WireSecretBytes::new(SecretBytes::from_slice(
-                                self.editor.secret_value_edit.text.as_bytes(),
-                            )),
-                            urls,
-                            notes,
-                            custom_fields: cf_dtos,
-                        }),
-                        None,
-                    ))
-                }
-            }
-            VaultSecretKind::Login => {
-                let username = self.editor.login_username_edit.text.trim().to_owned();
-                if username.is_empty() {
-                    return Err("Login username / email is required.".to_owned());
-                }
-                let urls: Vec<WireSecretText> = self
-                    .editor
-                    .login_urls
-                    .iter()
-                    .map(|u| u.text.trim())
-                    .filter(|u| !u.is_empty())
-                    .map(|u| WireSecretText::new(SecretText::new(u)))
-                    .collect();
-                Ok((
-                    VaultPayloadDto::Login(LoginPayloadDto {
-                        username: WireSecretText::new(SecretText::new(username)),
-                        password: WireSecretText::new(SecretText::new(
-                            self.editor.login_password_edit.text.as_str(),
-                        )),
-                        totp: None,
-                        hotp: None,
-                        urls,
-                        recovery_codes: Vec::new(),
-                        custom_fields: cf_dtos,
-                        notes: WireSecretText::new(SecretText::new(
-                            self.editor.login_notes_edit.text.as_str(),
-                        )),
-                    }),
-                    None,
-                ))
-            }
-            VaultSecretKind::Certificate => {
-                let raw = self.editor.cert_material_edit.text.as_str();
-                if raw.trim().is_empty() {
-                    return Err("Certificate material is required.".to_owned());
-                }
-                let encoding = self.editor.cert_encoding.unwrap_or(CertEncoding::Pem);
-                let cert_meta = CertMetaInputDto {
-                    encoding: Some(encoding),
-                    fingerprint: None,
-                    subject: self.editor.cert_subject_edit.text.trim().to_owned(),
-                    issuer: self.editor.cert_issuer_edit.text.trim().to_owned(),
-                    serial: self.editor.cert_serial_edit.text.trim().to_owned(),
-                    not_before: self.editor.cert_not_before_edit.text.trim().to_owned(),
-                    not_after: self.editor.cert_not_after_edit.text.trim().to_owned(),
-                };
-                Ok((
-                    VaultPayloadDto::Certificate(CertificatePayloadDto {
-                        encoding,
-                        leaf: Base64Bytes(raw.as_bytes().to_vec()),
-                        chain: self
-                            .editor
-                            .cert_chain_pems
-                            .iter()
-                            .cloned()
-                            .map(Base64Bytes)
-                            .collect(),
-                    }),
-                    Some(cert_meta),
-                ))
-            }
-            VaultSecretKind::Key => Ok((
-                VaultPayloadDto::Key(KeyPayloadDto {
-                    key_usage: self.editor.key_usage,
-                    visibility: KeyVisibility::Private,
-                    algorithm: key_kind_label(self.editor.key_kind).to_owned(),
-                    body: KeyFormatDto::GenericRaw {
-                        bytes: WireSecretBytes::new(SecretBytes::from_slice(
-                            self.editor.key_material_edit.text.as_bytes(),
-                        )),
-                    },
-                }),
-                None,
-            )),
-            VaultSecretKind::Note => Ok((
-                VaultPayloadDto::Note(NotePayloadDto {
-                    body: WireSecretText::new(SecretText::new(
-                        self.editor.note_body_edit.text.as_str(),
-                    )),
-                    tags: Vec::new(),
-                    custom_fields: cf_dtos,
-                }),
-                None,
-            )),
-            VaultSecretKind::Passkey => Err("Passkeys are local-first in this release.".to_owned()),
         }
     }
 }

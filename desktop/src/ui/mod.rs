@@ -5,7 +5,7 @@
 //!
 //! Security & Rune hygiene (`INV-UI-01`):
 //! - Zero bare `String` allocations on secret values; all revealed secrets, OTP codes, generated
-//!   secrets, and show-once tokens render via [`secure_revealed_text`].
+//!   secrets, and show-once tokens render via `secure_revealed_text`.
 //! - Opening modals never clears or resets `EntryEditorState`.
 //! - Validation errors preserve all inputs in `EntryEditorState` and display inline errors.
 //! - `lock()`, `Drop`, and mode switch wipe all transient secret state and clipboard handles.
@@ -139,7 +139,7 @@ pub fn render_entry_icon(
 #[must_use]
 pub fn app_spec() -> AppSpec<DesktopApp> {
     AppSpec {
-        min_size: Some((900.0, 620.0)),
+        min_size: Some((980.0, 620.0)),
         setup: Some(setup_app),
         poll: Some(poll_app),
         on_key: Some(handle_global_key),
@@ -152,7 +152,11 @@ fn setup_app(s: &mut DesktopApp, waker: Waker) {
 }
 
 fn poll_app(s: &mut DesktopApp, _elapsed: f64, _tx: &mut Tx) -> bool {
-    s.backend.expire_stale_totp()
+    let mut changed = s.poll_bg_task();
+    if s.backend.expire_stale_totp() {
+        changed = true;
+    }
+    changed
 }
 
 fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -166,7 +170,7 @@ fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.active_modal != ActiveModal::None && s.bg_busy_label.is_none() {
-            s.active_modal = ActiveModal::None;
+            s.dismiss_active_modal();
             return true;
         }
     }
@@ -261,6 +265,7 @@ fn build_right_pane(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
         .grow(1.0)
         .shrink()
         .min_w(360.0)
+        .min_h(0.0)
         .h_full()
         .fill(k.c.page)
         .child(content)

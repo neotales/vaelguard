@@ -8,7 +8,7 @@ use std::sync::Arc;
 use age::secrecy::ExposeSecret as _;
 use rune::accesskit::Action as Ak;
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::Value;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -26,13 +26,15 @@ use vaelguard_core::api::{
 use vaelguard_core::{
     BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, KeyBody,
     KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, PasskeyAlg, Payload, SecretBody,
-    SecretBytes, SecretText, SshKeyAlg, TotpAlg, TotpConfig, VaultKind, VaultSecretKind,
+    SecretBytes, SecretText, SshKeyAlg, TotpAlg, TotpConfig, UnifiedKeyMaterial, VaultKind,
+    VaultSecretKind,
 };
 use vaelguard_daemon::{DaemonConfig, DaemonServer};
 use vaelguard_desktop::{
-    BackendMode, DesktopApp, DesktopBackend, ExpiryState, MAX_THEME_JSON_BYTES, RevealedPayload,
-    ThemeLoadError, ThemePreset, ThemeState, app_spec, classify_expiry, generate_passkey_body,
-    generate_ssh_key_body, load_theme_json, preset_theme_json, view,
+    ActiveModal, BackendMode, DesktopApp, DesktopBackend, ExpiryState, MAX_THEME_JSON_BYTES,
+    OpenDropdown, RevealedPayload, RightPaneView, ThemeLoadError, ThemePreset, ThemeState,
+    app_spec, classify_expiry, generate_passkey_body, generate_ssh_key_body, load_theme_json,
+    preset_theme_json, view,
 };
 use vaelguard_seal::{
     LocalPasswordParams, OtpAuthUri, PassphraseGenConfig, PasswordGenConfig, SealError,
@@ -4170,6 +4172,9 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         );
     assert!(matches!(remote_mode_ls, ClientError::FipsDisallowed(_)));
     click_tools_item(&mut rt, "generator-btn");
+    // Dirty draft guard protects the failed FIPS Login draft until explicitly discarded.
+    assert!(rt.accessibility_action("editor-discard-continue-btn", Ak::Click, None));
+    rt.frame(0.0);
     let remote_gen_tree = rt.accessibility_json();
     assert_eq!(
         find_a11y_node(&remote_gen_tree, "fips-badge").unwrap()["name"],
@@ -4672,6 +4677,11 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
                     } else {
                         KeyUsage::Ssh
                     },
+                    key_kind: match alg {
+                        "Ed25519" => Some(vaelguard_core::KeyKind::Ed25519),
+                        "X25519" | "age" => Some(vaelguard_core::KeyKind::X25519),
+                        _ => None,
+                    },
                     visibility: KeyVisibility::Private,
                     algorithm: alg.to_owned(),
                     fingerprint: "0".repeat(64),
@@ -4705,6 +4715,11 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
                         KeyUsage::Age
                     } else {
                         KeyUsage::Ssh
+                    },
+                    key_kind: match alg {
+                        "Ed25519" => Some(vaelguard_core::KeyKind::Ed25519),
+                        "X25519" | "age" => Some(vaelguard_core::KeyKind::X25519),
+                        _ => None,
                     },
                     visibility: KeyVisibility::Private,
                     algorithm: alg.to_owned(),
@@ -5627,5 +5642,947 @@ fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
     assert!(
         vaelguard_desktop::compatible_key_kinds(KeyUsage::Ssh, true)
             .contains(&vaelguard_core::KeyKind::EcP256)
+    );
+}
+
+#[test]
+fn m4_ui_review_layout_scroll_modals_new_version_and_ux_fixes() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("ui-review.vgdb");
+    let rt_tokio = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let pw = SecretBytes::from_slice(b"review-master-pass-2026");
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("cfg").join("config.json"))
+        .unwrap();
+
+    let (vid, infra_id, key_id, cert_id, login_id, passkey_id, unified_seed_bytes, der_bytes) =
+        rt_tokio.block_on(async {
+            backend
+                .init_vgdb_with_factors_and_options(
+                    Some("ui-review-vault-with-very-long-name-for-truncation-check"),
+                    &db_path,
+                    "primary",
+                    Some(&pw),
+                    None,
+                    None,
+                    false,
+                    false,
+                    None,
+                    TEST_PASS_PARAMS,
+                    false,
+                    false,
+                    1,
+                    false,
+                    None,
+                    VgdbContainerMode::Vgdb1Default,
+                )
+                .await
+                .unwrap();
+            let vid = backend.selected_vault_id().unwrap();
+            let infra = backend
+                .create_group(vid, None, "Infra", None, None)
+                .await
+                .unwrap();
+
+            // 1. Unified Ed25519 SSH key with 2 versions + custom fields + tags for scroll & NewVersion tests.
+            let (key_sum, _) = backend
+                .generate_and_store_key(
+                    vid,
+                    Some(infra.id),
+                    "Unified Deploy Key",
+                    vaelguard_core::KeyKind::Ed25519,
+                    KeyUsage::Ssh,
+                    "deploy@prod",
+                    None,
+                    vec!["env=prod".to_owned(), "team=core".to_owned()],
+                    None,
+                )
+                .await
+                .unwrap();
+            let (orig_kk, orig_pub, orig_priv_vec, orig_comment_str) = {
+                let key_rev = backend.reveal_secret(vid, key_sum.id, None).await.unwrap();
+                let orig_kk = key_rev.key_kind.expect("expected Unified KeyKind");
+                let RevealedPayload::Key {
+                    public_blob: Some(ref orig_pub),
+                    private_material: Some(ref orig_priv),
+                    comment: ref orig_comment,
+                    ..
+                } = key_rev.payload
+                else {
+                    panic!("expected Unified Key payload");
+                };
+                (
+                    orig_kk,
+                    orig_pub.clone(),
+                    orig_priv.expose().to_vec(),
+                    orig_comment.clone().unwrap_or_default(),
+                )
+            };
+            let key_detail = backend.selected_detail().unwrap().clone();
+            backend
+                .update_secret_payload(
+                    vid,
+                    key_sum.id,
+                    key_detail.secret.folder_id,
+                    &key_detail.secret.path,
+                    key_detail.secret.title.as_deref(),
+                    vec!["env=prod".to_owned()],
+                    Payload::Extended {
+                        inner: Box::new(Payload::Key(KeyBody {
+                            key_usage: KeyUsage::Ssh,
+                            visibility: KeyVisibility::Private,
+                            algorithm: orig_kk.as_str().to_owned(),
+                            format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                                key_kind: orig_kk,
+                                public_key: Some(orig_pub),
+                                private_key: Some(SecretBytes::from_slice(&orig_priv_vec)),
+                                comment: orig_comment_str,
+                            }),
+                        })),
+                        custom_fields: vec![
+                            CustomField {
+                                name: "api_pin".to_owned(),
+                                kind: CustomFieldKind::Hidden,
+                                value: SecretBytes::from_slice(b"9944"),
+                            },
+                            CustomField {
+                                name: "owner".to_owned(),
+                                kind: CustomFieldKind::Text,
+                                value: SecretBytes::from_slice(b"platform-sre"),
+                            },
+                        ],
+                        hotp: None,
+                        urls: Vec::new(),
+                        notes: SecretBytes::new(Vec::new()),
+                    },
+                    None,
+                    None,
+                    key_detail.secret.row_version,
+                )
+                .await
+                .unwrap();
+
+            // 2. Binary DER certificate linked via CertKey to `key_sum.id`.
+            let gen_ec_body = vaelguard_seal::generate_key(
+                vaelguard_core::KeyKind::EcP256,
+                KeyUsage::Tls,
+                "",
+                false,
+            )
+            .unwrap();
+            let KeyBodyFormat::Unified(ref ec_u) = gen_ec_body.format else {
+                panic!("expected Unified EC key");
+            };
+            let der_bytes = build_test_x509_cert_der(
+                ec_u.public_key.as_deref().unwrap(),
+                "der-svc.internal",
+                &[0x0A, 0x0B],
+            );
+            let cert_sum = backend
+                .create_secret_payload(
+                    vid,
+                    Some(infra.id),
+                    "infra/der-svc",
+                    Some("DER Service Cert"),
+                    Vec::new(),
+                    None,
+                    None,
+                    Payload::Certificate(vaelguard_core::CertificateBody {
+                        encoding: CertEncoding::Der,
+                        leaf: der_bytes.clone(),
+                        chain: Vec::new(),
+                    }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            backend
+                .link_cert_key(vid, cert_sum.id, key_sum.id)
+                .await
+                .unwrap();
+
+            // 3. Login inside `Infra` folder with recovery codes + URL + notes, plus linked Passkey!
+            let login_sum = backend
+                .create_secret_payload(
+                    vid,
+                    Some(infra.id),
+                    "infra/github-login",
+                    Some("GitHub Admin"),
+                    Vec::new(),
+                    None,
+                    None,
+                    Payload::Login(LoginBody {
+                        username: SecretBytes::from_slice(b"alice@example.com"),
+                        password: SecretBytes::from_slice(b"InitialPass#99"),
+                        totp: None,
+                        urls: vec![SecretText::new("https://github.com")],
+                        recovery_codes: vec![
+                            SecretBytes::from_slice(b"RC-1111"),
+                            SecretBytes::from_slice(b"RC-2222"),
+                        ],
+                        custom_fields: Vec::new(),
+                        notes: SecretBytes::from_slice(b"Org admin login"),
+                    }),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let pk_sum = backend
+                .create_and_link_passkey_to_login(
+                    vid,
+                    login_sum.id,
+                    Some(infra.id),
+                    "github.com",
+                    "GitHub",
+                    "alice@example.com",
+                    PasskeyAlg::Es256,
+                )
+                .await
+                .unwrap();
+
+            (
+                vid,
+                infra.id,
+                key_sum.id,
+                cert_sum.id,
+                login_sum.id,
+                pk_sum.id,
+                orig_priv_vec,
+                der_bytes,
+            )
+        });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    // H4: mount at minimum window size (980x620) and verify zero horizontal overflow.
+    let mut rt = Runtime::new(app, view, (980.0, 620.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // M4: Active Vault badge is truncated within <= 180px width.
+    let (vault_badge_rect, _) = rt.presented("active-vault-badge").unwrap();
+    assert!(
+        vault_badge_rect[2] <= 180.5,
+        "active-vault-badge width {} exceeded 180px",
+        vault_badge_rect[2]
+    );
+
+    // H4: 3-pane widths fit within 980px window without clipping.
+    let (sb_rect, _) = rt.presented("sidebar").unwrap();
+    let (list_rect, _) = rt.presented("entry-list-pane").unwrap();
+    let (dp_rect, _) = rt.presented("detail-pane").unwrap();
+    assert!(sb_rect[0] >= 0.0);
+    assert!(list_rect[0] >= sb_rect[0] + sb_rect[2] - 0.5);
+    assert!(
+        dp_rect[0] + dp_rect[2] <= 980.5,
+        "detail-pane right edge {} overflowed 980px window",
+        dp_rect[0] + dp_rect[2]
+    );
+
+    // Select Unified Deploy Key, reveal it, and test H2 scrolling + H4 button wrapping + M5 reverse link!
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, key_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // M1: Hidden custom field defaults masked until explicit Show click!
+    assert!(find_a11y_node(&rt.accessibility_json(), "toggle-cf-api_pin").is_some());
+    assert!(rt.accessibility_action("toggle-cf-api_pin", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.revealed_hidden_fields.contains("api_pin"));
+
+    // H4: Key action buttons (Revoke Key / Trash) stay inside detail-pane bounds.
+    let (revoke_rect, _) = rt.presented("revoke-key-btn").unwrap();
+    let (trash_rect, _) = rt.presented("trash-entry-btn").unwrap();
+    assert!(
+        revoke_rect[0] + revoke_rect[2] <= dp_rect[0] + dp_rect[2] + 0.5,
+        "revoke-key-btn clipped right edge: {:?} vs detail-pane {:?}",
+        revoke_rect,
+        dp_rect
+    );
+    assert!(
+        trash_rect[0] + trash_rect[2] <= dp_rect[0] + dp_rect[2] + 0.5,
+        "trash-entry-btn clipped right edge: {:?} vs detail-pane {:?}",
+        trash_rect,
+        dp_rect
+    );
+
+    // M5: Key shows reverse jump card to linked Cert (`open-linked-cert-{cert_id}`).
+    assert!(
+        find_a11y_node(
+            &rt.accessibility_json(),
+            &format!("open-linked-cert-{cert_id}")
+        )
+        .is_some(),
+        "Key detail must show reverse Linked Certificate jump card"
+    );
+
+    // H2: `detail-body` height fits inside `detail-pane` and mouse wheel scrolls down to Version History!
+    let (body_rect, _) = rt.presented("detail-body").unwrap();
+    assert!(
+        body_rect[3] <= dp_rect[3] + 0.5,
+        "detail-body height {} exceeded detail-pane height {}",
+        body_rect[3],
+        dp_rect[3]
+    );
+    let initial_vh_y = rt.presented("version-history-card").map(|(r, _)| r[1]);
+    rt.wheel(
+        dp_rect[0] + dp_rect[2] * 0.5,
+        dp_rect[1] + dp_rect[3] * 0.5,
+        -1200.0,
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (scrolled_vh_rect, _) = rt
+        .presented("version-history-card")
+        .expect("version-history-card must be reachable by scrolling detail-body");
+    if let Some(prev_y) = initial_vh_y {
+        assert!(
+            scrolled_vh_rect[1] < prev_y,
+            "wheel scroll must move version-history-card upward ({} -> {})",
+            prev_y,
+            scrolled_vh_rect[1]
+        );
+    }
+    assert!(
+        scrolled_vh_rect[1] < dp_rect[1] + dp_rect[3],
+        "version-history-card must scroll into detail-pane viewport"
+    );
+
+    // M5: Passkey detail shows linked Logins jump card, and Create & Link Passkey defaults to Login's folder!
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, passkey_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(
+        find_a11y_node(
+            &rt.accessibility_json(),
+            &format!("open-linked-login-{login_id}")
+        )
+        .is_some(),
+        "Passkey detail must show reverse Logins Linked card"
+    );
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, login_id))
+            .unwrap();
+        // Reset sidebar folder filter to None so Passkey folder default MUST come from Login's folder!
+        s.backend
+            .set_folder_scope(vaelguard_desktop::FolderScope::All);
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("create-link-passkey-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.passkey_modal
+            .rp_id_edit
+            .replace_text("gitlab.example.com");
+        s.passkey_modal
+            .user_name_edit
+            .replace_text("alice@example.com");
+    });
+    assert!(rt.accessibility_action("modal-create-passkey-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let new_pk = rt
+        .state
+        .backend
+        .all_vault_secrets()
+        .iter()
+        .find(|s| s.path.contains("gitlab"))
+        .expect("newly created passkey should exist")
+        .clone();
+    assert_eq!(
+        new_pk.folder_id,
+        Some(infra_id),
+        "new passkey linked from Login must default to Login's folder_id"
+    );
+
+    // H1 & H2 & M1: Entry editor side-by-side Group/Title & KeyKind bounds + Cert TextArea NOT `.secure()`!
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (ed_panel, _) = rt.presented("entry-editor-panel").unwrap();
+    let (title_rect, _) = rt.presented("entry-title-input").unwrap();
+    assert!(
+        title_rect[0] + title_rect[2] <= ed_panel[0] + ed_panel[2] + 0.5,
+        "entry-title-input overflowed entry-editor-panel: {:?} vs {:?}",
+        title_rect,
+        ed_panel
+    );
+    rt.update(|s, _| {
+        s.editor.kind = VaultSecretKind::Certificate;
+    });
+    rt.frame(0.0);
+    assert!(!rt.state.editor.cert_material_edit.is_secure());
+    let cert_tree = rt.accessibility_json();
+    let cert_input_node = find_a11y_node(&cert_tree, "editor-cert-material-input").unwrap();
+    assert!(!has_a11y_state(cert_input_node, "protected"));
+
+    // H7: Dirty editor guard preserves draft on Keep Editing & discards on Discard & Continue!
+    rt.update(|s, _| {
+        s.editor.kind = VaultSecretKind::Secret;
+        s.editor.title_edit.replace_text("Unsaved Draft Secret");
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("sidebar-new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "editor-dirty-confirm-banner").is_some());
+    assert_eq!(rt.state.editor.title_edit.text, "Unsaved Draft Secret");
+    assert!(rt.accessibility_action("editor-keep-editing-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "editor-dirty-confirm-banner").is_none());
+    assert_eq!(rt.state.editor.title_edit.text, "Unsaved Draft Secret");
+
+    // H7 & M2: `fill_generated_into_entry_form` populates active Login password without clobbering draft,
+    // and `check_breach_offline` inspects `login_password_edit`!
+    rt.update(|s, _| {
+        s.editor.kind = VaultSecretKind::Login;
+        s.editor.title_edit.replace_text("Portal Login");
+        s.editor.login_username_edit.replace_text("alice");
+        s.editor
+            .login_urls
+            .push(rune::TextEdit::new("https://portal.internal"));
+        s.backend
+            .generate_password(&PasswordGenConfig::default())
+            .unwrap();
+        s.fill_generated_into_entry_form();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.editor.title_edit.text, "Portal Login");
+    assert_eq!(rt.state.editor.login_username_edit.text, "alice");
+    assert_eq!(
+        rt.state.editor.login_urls[0].text,
+        "https://portal.internal"
+    );
+    assert!(!rt.state.editor.login_password_edit.text.is_empty());
+
+    let breach_split = sha1_prefix_and_suffix(&SecretBytes::from_slice(
+        rt.state.editor.login_password_edit.text.as_bytes(),
+    ));
+    let hibp_path = dir.path().join("hibp-login.txt");
+    std::fs::write(
+        &hibp_path,
+        format!("{}{}:3\n", breach_split.prefix(), breach_split.suffix_str()),
+    )
+    .unwrap();
+    rt.update(|s, _| {
+        s.backend.clear_generated_secret();
+        s.breach_hashlist_path_edit
+            .replace_text(hibp_path.to_str().unwrap());
+        s.check_breach_offline();
+    });
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .status_banner
+            .as_ref()
+            .is_some_and(|(is_err, msg)| *is_err && msg.contains("COMPROMISED")),
+        "check_breach_offline must check login_password_edit"
+    );
+    assert!(rt.accessibility_action("cancel-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    // M2 + H3 + H6: PwGen modal auto-populates on open, footer inside bounds, Escape wipes!
+    rt.update(|s, _| {
+        s.backend.clear_generated_secret();
+    });
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-generate-secret-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.state.backend.generated_secret().is_some(),
+        "PwGen modal must auto-generate preview on open"
+    );
+    assert!(find_a11y_node(&rt.accessibility_json(), "modal-pwgen-preview-box").is_some());
+    let (pwgen_dlg, _) = rt.presented("pwgen-dialog-dialog").unwrap();
+    let (pwgen_copy_btn, _) = rt.presented("modal-pwgen-copy-btn").unwrap();
+    assert!(pwgen_copy_btn[1] + pwgen_copy_btn[3] <= pwgen_dlg[1] + pwgen_dlg[3] + 0.5);
+
+    let on_key = app_spec().on_key.expect("app_spec must register on_key");
+    let esc_ev = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    rt.update(|s, tx| {
+        assert!(on_key(s, &esc_ev, tx));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(
+        rt.state.backend.generated_secret().is_none(),
+        "Escape dismissing PwGen modal must wipe generated_secret"
+    );
+
+    assert!(rt.accessibility_action("cancel-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    // H1 + H3 + H6: KeyGen modal Select bounds, footer bounds, and Escape closes dropdown BEFORE modal & wipes passphrase!
+    click_tools_item(&mut rt, "header-keygen-btn");
+    rt.settle_all();
+    rt.frame(0.0);
+    let (kg_dlg, _) = rt.presented("keygen-dialog-dialog").unwrap();
+    let (kg_kind_trig, _) = rt.presented("modal-keygen-kind-select-trigger").unwrap();
+    let (kg_submit, _) = rt.presented("modal-keygen-submit-btn").unwrap();
+    assert!(
+        kg_kind_trig[0] + kg_kind_trig[2] <= kg_dlg[0] + kg_dlg[2] + 0.5,
+        "modal-keygen-kind-select-trigger overflowed keygen dialog: {:?} vs {:?}",
+        kg_kind_trig,
+        kg_dlg
+    );
+    assert!(
+        kg_submit[1] + kg_submit[3] <= kg_dlg[1] + kg_dlg[3] + 0.5,
+        "modal-keygen-submit-btn clipped outside keygen dialog: {:?} vs {:?}",
+        kg_submit,
+        kg_dlg
+    );
+    rt.update(|s, _| {
+        s.keygen_modal
+            .passphrase_edit
+            .replace_text("modal-secret-pp");
+        s.open_dropdown = OpenDropdown::KeyGenKind;
+    });
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        assert!(on_key(s, &esc_ev, tx));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown, OpenDropdown::None);
+    assert!(
+        matches!(rt.state.active_modal, ActiveModal::KeyGen { .. }),
+        "first Escape must close Select dropdown while keeping KeyGen dialog open"
+    );
+    assert_eq!(
+        rt.state.keygen_modal.passphrase_edit.text,
+        "modal-secret-pp"
+    );
+    rt.update(|s, tx| {
+        assert!(on_key(s, &esc_ev, tx));
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.active_modal, ActiveModal::None);
+    assert!(
+        rt.state.keygen_modal.passphrase_edit.text.is_empty(),
+        "second Escape must dismiss modal and wipe modal passphrase secret"
+    );
+
+    // H3: Import + Export dialog footer buttons stay strictly inside dialog frames!
+    click_tools_item(&mut rt, "header-import-btn");
+    rt.settle_all();
+    rt.frame(0.0);
+    let (imp_dlg, _) = rt.presented("import-dialog-dialog").unwrap();
+    let (imp_submit, _) = rt.presented("modal-import-submit-btn").unwrap();
+    assert!(imp_submit[1] + imp_submit[3] <= imp_dlg[1] + imp_dlg[3] + 0.5);
+    rt.update(|s, tx| {
+        assert!(on_key(s, &esc_ev, tx));
+    });
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, key_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("detail-export-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (exp_dlg, _) = rt.presented("export-dialog-dialog").unwrap();
+    let (exp_submit, _) = rt.presented("modal-export-submit-btn").unwrap();
+    assert!(exp_submit[1] + exp_submit[3] <= exp_dlg[1] + exp_dlg[3] + 0.5);
+    rt.update(|s, tx| {
+        assert!(on_key(s, &esc_ev, tx));
+    });
+    rt.frame(0.0);
+
+    // H8: `NewVersion` preserves `Unified` Ed25519 key, `CertEncoding::Der`, Login `recovery_codes`, AND updates `expires_at`!
+    assert!(rt.accessibility_action("new-version-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.editor.key_comment_edit.replace_text("deploy@prod-v3");
+        s.editor.expires_edit.replace_text("2030-01-01T00:00:00Z");
+    });
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pane, RightPaneView::Detail);
+    let key_v3_rev = rt_tokio
+        .block_on(rt.state.backend.reveal_secret(vid, key_id, None))
+        .unwrap();
+    assert_eq!(
+        key_v3_rev.key_format_kind,
+        Some(vaelguard_desktop::backend::RevealedKeyFormatKind::Unified)
+    );
+    match &key_v3_rev.payload {
+        RevealedPayload::Key {
+            private_material: Some(pk),
+            comment,
+            ..
+        } => {
+            assert_eq!(pk.expose(), unified_seed_bytes.as_slice());
+            assert_eq!(comment.as_deref(), Some("deploy@prod-v3"));
+        }
+        other => panic!("expected Unified Key after NewVersion, got {other:?}"),
+    }
+    assert!(
+        rt.state
+            .backend
+            .selected_detail()
+            .unwrap()
+            .secret
+            .expires_at
+            .as_deref()
+            .is_some_and(|s| s.starts_with("2030-01-01"))
+    );
+
+    // `NewVersion` of DER certificate preserves `CertEncoding::Der` raw bytes!
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, cert_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("new-version-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| s.editor.title_edit.replace_text("DER Service Cert v2"));
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.pane, RightPaneView::Detail);
+    let cert_v2_rev = rt_tokio
+        .block_on(rt.state.backend.reveal_secret(vid, cert_id, None))
+        .unwrap();
+    match &cert_v2_rev.payload {
+        RevealedPayload::Certificate { encoding, leaf, .. } => {
+            assert_eq!(*encoding, CertEncoding::Der);
+            assert_eq!(leaf, &der_bytes);
+        }
+        other => panic!("expected Certificate payload, got {other:?}"),
+    }
+
+    // `NewVersion` of Login preserves `recovery_codes` AND updates `expires_at`!
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, login_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("new-version-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.editor
+            .login_password_edit
+            .replace_text("RotatedPass#2027");
+        s.editor.expires_edit.replace_text("2031-06-01T00:00:00Z");
+    });
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let login_v2_rev = rt_tokio
+        .block_on(rt.state.backend.reveal_secret(vid, login_id, None))
+        .unwrap();
+    assert_eq!(login_v2_rev.recovery_codes.len(), 2);
+    assert_eq!(login_v2_rev.recovery_codes[0].expose(), b"RC-1111");
+    assert_eq!(login_v2_rev.recovery_codes[1].expose(), b"RC-2222");
+    match &login_v2_rev.payload {
+        RevealedPayload::Login { password, .. } => {
+            assert_eq!(password.as_str(), "RotatedPass#2027");
+        }
+        other => panic!("expected Login payload, got {other:?}"),
+    }
+    assert!(
+        rt.state
+            .backend
+            .selected_detail()
+            .unwrap()
+            .secret
+            .expires_at
+            .as_deref()
+            .is_some_and(|s| s.starts_with("2031-06-01"))
+    );
+
+    // M3: Destructive confirmation required for Revoke Key, Trash Entry, and Trash Group!
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, key_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("revoke-key-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.active_modal,
+        ActiveModal::ConfirmDestructive(
+            vaelguard_desktop::state::DestructiveAction::RevokeKey { .. }
+        )
+    ));
+    assert!(rt.accessibility_action("modal-cancel-destructive-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .selected_detail()
+            .unwrap()
+            .key_meta
+            .as_ref()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
+    assert!(rt.accessibility_action("revoke-key-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .selected_detail()
+            .unwrap()
+            .key_meta
+            .as_ref()
+            .unwrap()
+            .revoked_at
+            .is_some()
+    );
+
+    assert!(rt.accessibility_action("trash-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.active_modal,
+        ActiveModal::ConfirmDestructive(
+            vaelguard_desktop::state::DestructiveAction::TrashSecret { .. }
+        )
+    ));
+    assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .all_vault_secrets()
+            .iter()
+            .all(|s| s.id != key_id)
+    );
+
+    // M6: `policy-include-subfolders-chk` + `custom-icon-slug-input` + M3 `trash-group-btn`!
+    click_tools_item(&mut rt, "agent-policies-btn");
+    let before_sub = rt.state.policy_include_subfolders;
+    assert!(rt.accessibility_action("policy-include-subfolders-chk", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.policy_include_subfolders, !before_sub);
+
+    click_tools_item(&mut rt, "groups-icons-btn");
+    assert!(find_a11y_node(&rt.accessibility_json(), "custom-icon-slug-input").is_some());
+    let mut temp_gid = None;
+    rt.update(|s, _| {
+        temp_gid = Some(
+            rt_tokio
+                .block_on(
+                    s.backend
+                        .create_group(vid, None, "TempTrashGroup", None, None),
+                )
+                .unwrap()
+                .id,
+        );
+    });
+    let temp_gid = temp_gid.unwrap();
+    rt.frame(0.0);
+    assert!(rt.accessibility_action(&format!("group-{temp_gid}"), Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("trash-group-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(matches!(
+        rt.state.active_modal,
+        ActiveModal::ConfirmDestructive(
+            vaelguard_desktop::state::DestructiveAction::TrashGroup { .. }
+        )
+    ));
+    assert!(rt.accessibility_action("modal-confirm-destructive-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.backend.folders().iter().all(|f| f.id != temp_gid));
+    let _ = infra_id;
+}
+
+#[test]
+fn m4_remote_mode_payload_keygen_passphrase_and_bg_busy_offload() {
+    let dir = tempdir().unwrap();
+    let rt_tokio = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let (base_url, _kek, _server_task) = rt_tokio.block_on(spawn_live_server(dir.path()));
+
+    let mut backend = DesktopBackend::new();
+    backend.set_mode(BackendMode::Remote);
+    let vid = rt_tokio.block_on(async {
+        backend
+            .connect_remote_password(
+                &base_url,
+                "owner@example.com",
+                &SecretText::new("OwnerPassword#2026!"),
+            )
+            .await
+            .unwrap();
+        backend
+            .create_vault("remote-v", "Remote Vault", None, VaultKind::Personal)
+            .await
+            .unwrap()
+            .id
+    });
+
+    // Reviewer fix: Remote `generate_and_store_key` with `passphrase: Some(...)` creates & links `<title>-secret`,
+    // and rejects empty passphrase `Some("")` instead of discarding it!
+    let empty_pp_err = rt_tokio
+        .block_on(backend.generate_and_store_key(
+            vid,
+            None,
+            "Bad Key",
+            vaelguard_core::KeyKind::Ed25519,
+            KeyUsage::Ssh,
+            "",
+            Some(&SecretText::new("")),
+            Vec::new(),
+            None,
+        ))
+        .expect_err("empty passphrase must be rejected in Remote mode");
+    assert!(matches!(empty_pp_err, ClientError::InvalidInput(_)));
+
+    let (remote_key, remote_pp) = rt_tokio
+        .block_on(backend.generate_and_store_key(
+            vid,
+            None,
+            "Remote Deploy Key",
+            vaelguard_core::KeyKind::Ed25519,
+            KeyUsage::Ssh,
+            "ops@remote",
+            Some(&SecretText::new("remote-passphrase-2026")),
+            vec!["env=remote".to_owned()],
+            None,
+        ))
+        .unwrap();
+    let remote_pp = remote_pp.expect("Remote generate_and_store_key must create <title>-secret");
+    assert_eq!(remote_pp.title.as_deref(), Some("Remote Deploy Key-secret"));
+    rt_tokio
+        .block_on(backend.select_secret(vid, remote_key.id))
+        .unwrap();
+    assert_eq!(
+        backend.linked_passphrase_secret_id(backend.selected_detail().unwrap()),
+        Some(remote_pp.id)
+    );
+
+    // UI in Remote mode: H8 verifies TOTP Login + Key metadata forwarding AND local-only control gating!
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("tools-menu-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let menu_tree = rt.accessibility_json();
+    assert!(has_a11y_state(
+        find_a11y_node(&menu_tree, "header-import-btn").unwrap(),
+        "disabled"
+    ));
+    let on_key = app_spec().on_key.expect("app_spec must register on_key");
+    let esc_ev = KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    };
+    rt.update(|s, tx| {
+        assert!(on_key(s, &esc_ev, tx));
+    });
+    rt.frame(0.0);
+
+    let remote_tree = rt.accessibility_json();
+    assert!(has_a11y_state(
+        find_a11y_node(&remote_tree, "detail-export-btn").unwrap(),
+        "disabled"
+    ));
+    assert!(has_a11y_state(
+        find_a11y_node(&remote_tree, "add-kv-tag-btn").unwrap(),
+        "disabled"
+    ));
+    assert!(has_a11y_state(
+        find_a11y_node(&remote_tree, "add-custom-field-btn").unwrap(),
+        "disabled"
+    ));
+
+    // Create Remote Login with TOTP via editor (`VaultPayloadDto::from_payload`) -> TOTP survives!
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.editor.kind = VaultSecretKind::Login;
+        s.editor.title_edit.replace_text("Remote SSO");
+        s.editor.login_username_edit.replace_text("ops@remote.test");
+        s.editor.login_password_edit.replace_text("RemotePw#42");
+        s.editor.login_otp_use_uri = false;
+        s.editor
+            .login_otp_secret_edit
+            .replace_text("JBSWY3DPEHPK3PXP");
+    });
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let sso_id = rt.state.backend.selected_detail().unwrap().secret.id;
+    let sso_rev = rt_tokio
+        .block_on(rt.state.backend.reveal_secret(vid, sso_id, None))
+        .unwrap();
+    assert!(sso_rev.has_totp);
+    assert!(matches!(sso_rev.payload, RevealedPayload::Login { .. }));
+
+    // M7: Verify `app_spec().setup` waker + `bg_busy_label` + `app_spec().poll` non-blocking KeyGen!
+    let spec = app_spec();
+    let setup = spec.setup.expect("app_spec must register setup");
+    let poll = spec.poll.expect("app_spec must register poll");
+    let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let woken_flag = Arc::clone(&woken);
+    rt.update(|s, _| {
+        setup(
+            s,
+            Arc::new(move || {
+                woken_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        );
+    });
+    click_tools_item(&mut rt, "header-keygen-btn");
+    rt.update(|s, _| {
+        s.keygen_modal.title_edit.replace_text("Async Waker Key");
+        s.keygen_modal.usage = KeyUsage::Ssh;
+        s.keygen_modal.key_kind = vaelguard_core::KeyKind::Ed25519;
+    });
+    assert!(rt.accessibility_action("modal-keygen-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+    // When `waker` is present, submit returns immediately with `bg_busy_label` set (`bg-busy-badge` + `modal-busy-banner` rendered)!
+    assert!(
+        rt.state.bg_busy_label.is_some(),
+        "bg_busy_label must be active while background keygen task is running"
+    );
+    assert!(rt.presented("bg-busy-badge").is_some());
+    assert!(find_a11y_node(&rt.accessibility_json(), "modal-busy-banner").is_some());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !woken.load(std::sync::atomic::Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst));
+    rt.update(|s, tx| {
+        assert!(poll(s, 0.016, tx));
+    });
+    rt.frame(0.0);
+    assert!(rt.state.bg_busy_label.is_none());
+    assert!(
+        rt.state
+            .backend
+            .all_vault_secrets()
+            .iter()
+            .any(|s| s.title.as_deref() == Some("Async Waker Key"))
     );
 }

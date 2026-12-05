@@ -1,7 +1,7 @@
 //! Slim top header bar (`vaelguard`, mode switch, status/DB/FIPS badges, compact Tools menu,
 //! Theme selector, and Lock/Unlock).
 
-use rune::{El, Tx, el, row, text};
+use rune::{El, TextStyle, Tx, el, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement,
     SegmentedControl, Select, SelectAppearance, glyphs,
@@ -94,7 +94,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         .item(
             MenuItem::new("Import Key / Cert / PFX…")
                 .key("header-import-btn")
-                .disabled(!s.backend.is_active_ready())
+                .disabled(!s.backend.has_direct_local_client())
                 .on_select(|s: &mut DesktopApp| {
                     s.open_import_modal(ImportModalKind::CertificateOrPfx);
                 }),
@@ -237,11 +237,40 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         );
 
     if let Some(vault) = s.backend.selected_vault() {
+        let vault_label = format!("Vault: {}", vault.name);
         bar = bar.child(
-            Badge::new(format!("Vault: {}", vault.name))
-                .variant(BadgeVariant::Subtle)
+            row()
+                .key("active-vault-badge")
+                .role("status")
+                .label(vault_label.clone())
+                .center()
+                .gap(4.0)
+                .h(16.0)
+                .px(4.0)
+                .radius(2.0)
+                .fill(c.layer_03)
+                .max_w(180.0)
+                .shrink()
+                .child(
+                    text(vault_label)
+                        .font(TextStyle {
+                            line_height: 11.0,
+                            ..k.ty.small_medium
+                        })
+                        .color(c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    if let Some(ref busy) = s.bg_busy_label {
+        bar = bar.child(
+            Badge::new(busy.as_str())
+                .variant(BadgeVariant::Accent)
                 .build(k)
-                .key("active-vault-badge"),
+                .key("bg-busy-badge"),
         );
     }
     if s.backend.is_vgdb1_container() {
