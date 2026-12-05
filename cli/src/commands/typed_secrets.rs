@@ -108,10 +108,16 @@ async fn handle_secret_set(
     let secret_payload = if let Some(var) = value_env {
         SecretPayloadDto::Opaque {
             value: WireSecretBytes::new(read_env_secret_bytes(var)?),
+            urls: Vec::new(),
+            notes: WireSecretText::default(),
+            custom_fields: Vec::new(),
         }
     } else if value_stdin {
         SecretPayloadDto::Opaque {
             value: WireSecretBytes::new(read_stdin_bytes(false, MAX_SECRET_STDIN_BYTES)?),
+            urls: Vec::new(),
+            notes: WireSecretText::default(),
+            custom_fields: Vec::new(),
         }
     } else {
         let mut fields = Vec::with_capacity(kv_args.len());
@@ -129,7 +135,12 @@ async fn handle_secret_set(
                 value: WireSecretBytes::new(vaelguard_core::SecretBytes::from_slice(v.as_bytes())),
             });
         }
-        SecretPayloadDto::KvFields { fields }
+        SecretPayloadDto::KvFields {
+            fields,
+            urls: Vec::new(),
+            notes: WireSecretText::default(),
+            custom_fields: Vec::new(),
+        }
     };
 
     let summary = upsert_secret(
@@ -164,15 +175,28 @@ async fn handle_secret_reveal(
         (SecretPayloadDto::Opaque { .. }, Some(_)) => Err(CliError::InvalidArgs(
             "opaque secret does not support --field".to_owned(),
         )),
-        (SecretPayloadDto::Opaque { value }, None) => {
+        (
+            SecretPayloadDto::Opaque {
+                value,
+                urls,
+                notes,
+                custom_fields,
+            },
+            None,
+        ) => {
             if json {
-                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value });
+                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value,
+                    urls,
+                    notes,
+                    custom_fields,
+                });
                 emit(true, &wrap, |_| {})
             } else {
                 write_raw_stdout(value.as_secret().expose())
             }
         }
-        (SecretPayloadDto::KvFields { fields }, Some(target_field)) => {
+        (SecretPayloadDto::KvFields { fields, .. }, Some(target_field)) => {
             let found = fields
                 .into_iter()
                 .find(|f| f.name == target_field)
@@ -195,9 +219,22 @@ async fn handle_secret_reveal(
                 write_raw_stdout(found.value.as_secret().expose())
             }
         }
-        (SecretPayloadDto::KvFields { fields }, None) => {
+        (
+            SecretPayloadDto::KvFields {
+                fields,
+                urls,
+                notes,
+                custom_fields,
+            },
+            None,
+        ) => {
             if json {
-                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields });
+                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
+                    fields,
+                    urls,
+                    notes,
+                    custom_fields,
+                });
                 emit(true, &wrap, |_| {})
             } else {
                 let mut stdout = std::io::stdout().lock();
@@ -583,7 +620,8 @@ async fn handle_key_reveal(
             vaelguard_core::api::KeyFormatDto::GenericRaw { bytes } => {
                 write_raw_stdout(bytes.as_secret().expose())
             }
-            other @ vaelguard_core::api::KeyFormatDto::SshParsed { .. } => {
+            other @ (vaelguard_core::api::KeyFormatDto::SshParsed { .. }
+            | vaelguard_core::api::KeyFormatDto::Unified { .. }) => {
                 let wrap = vaelguard_core::api::KeyPayloadDto {
                     key_usage: key.key_usage,
                     visibility: key.visibility,
@@ -677,6 +715,7 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
                 username: WireSecretText::from_str_slice(username),
                 password: WireSecretText::new(secret_password),
                 totp: None,
+                hotp: None,
                 urls,
                 recovery_codes: Vec::new(),
                 custom_fields: Vec::new(),

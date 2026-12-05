@@ -2377,6 +2377,8 @@ async fn secret_to_summary_dto(
                 vault_id: secret.vault_id,
                 folder_id: secret.folder_id,
                 secret_kind: secret.secret_kind,
+                key_usage: None,
+                key_kind: None,
                 path: secret.path.as_str().to_owned(),
                 title,
                 tags,
@@ -2430,6 +2432,8 @@ async fn secret_to_summary_dto(
                 vault_id: secret.vault_id,
                 folder_id: secret.folder_id,
                 secret_kind: secret.secret_kind,
+                key_usage: None,
+                key_kind: None,
                 path: secret.path.as_str().to_owned(),
                 title: None,
                 tags: Vec::new(),
@@ -2685,12 +2689,20 @@ fn build_key_meta(
     key_meta_in: Option<&vaelguard_core::api::KeyMetaInputDto>,
     now: Timestamp,
 ) -> Result<VaultKeyMeta, Response> {
+    let derived_key_kind = match payload {
+        Some(Payload::Key(KeyBody {
+            format: KeyBodyFormat::Unified(u),
+            ..
+        })) => Some(u.key_kind),
+        _ => None,
+    };
     if let Some(km) = key_meta_in {
         return Ok(VaultKeyMeta {
             secret_id,
             tenant_id,
             vault_id,
             key_usage: km.key_usage,
+            key_kind: derived_key_kind,
             visibility: km.visibility,
             algorithm: km.algorithm.clone(),
             fingerprint: km.fingerprint.clone(),
@@ -2719,12 +2731,25 @@ fn build_key_meta(
             (!comment.is_empty()).then(|| comment.clone()),
         ),
         KeyBodyFormat::GenericRaw(raw) => (sha256_hex_lower(raw.expose()), None, None),
+        KeyBodyFormat::Unified(u) => {
+            let comment = (!u.comment.is_empty()).then(|| u.comment.clone());
+            if u.key_kind.is_symmetric() {
+                ("0".repeat(64), None, comment)
+            } else {
+                let fp = u
+                    .public_key
+                    .as_deref()
+                    .map_or_else(|| "0".repeat(64), sha256_hex_lower);
+                (fp, u.public_key.clone(), comment)
+            }
+        }
     };
     Ok(VaultKeyMeta {
         secret_id,
         tenant_id,
         vault_id,
         key_usage: *key_usage,
+        key_kind: derived_key_kind,
         visibility: *visibility,
         algorithm: algorithm.clone(),
         fingerprint,

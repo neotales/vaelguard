@@ -4114,6 +4114,8 @@ impl LocalVaultClient {
                 inner,
                 custom_fields: _,
                 hotp,
+                urls,
+                notes,
             } => match *inner {
                 Payload::Login(mut l) => {
                     l.custom_fields = custom_fields;
@@ -4123,19 +4125,23 @@ impl LocalVaultClient {
                             inner: Box::new(inner_login),
                             custom_fields: Vec::new(),
                             hotp: Some(h),
+                            urls: Vec::new(),
+                            notes: vaelguard_core::SecretBytes::new(Vec::new()),
                         }
                     } else {
                         inner_login
                     }
                 }
                 other @ (Payload::Secret(_) | Payload::Certificate(_) | Payload::Key(_)) => {
-                    if custom_fields.is_empty() {
+                    if custom_fields.is_empty() && urls.is_empty() && notes.is_empty() {
                         other
                     } else {
                         Payload::Extended {
                             inner: Box::new(other),
                             custom_fields,
                             hotp: None,
+                            urls,
+                            notes,
                         }
                     }
                 }
@@ -4149,6 +4155,8 @@ impl LocalVaultClient {
                         inner: Box::new(other),
                         custom_fields,
                         hotp: None,
+                        urls: Vec::new(),
+                        notes: vaelguard_core::SecretBytes::new(Vec::new()),
                     }
                 }
             }
@@ -4426,13 +4434,15 @@ impl LocalVaultClient {
             .reveal_secret_payload_raw(vault_id, secret_id, None, true)
             .await?;
 
-        let (login_body, custom_fields, mut hotp) = match payload {
+        let (login_body, custom_fields, mut hotp, urls, notes) = match payload {
             Payload::Extended {
                 inner,
                 custom_fields,
                 hotp: Some(h),
+                urls,
+                notes,
             } => match *inner {
-                Payload::Login(l) => (l, custom_fields, h),
+                Payload::Login(l) => (l, custom_fields, h, urls, notes),
                 _ => return Err(ClientError::InvalidInput("secret is not a login")),
             },
             _ => return Err(ClientError::NotFound),
@@ -4451,6 +4461,8 @@ impl LocalVaultClient {
                 counter: hotp.counter,
                 secret: SecretBytes::from_slice(hotp.secret.expose()),
             }),
+            urls,
+            notes,
         };
 
         let cur_dek = self
@@ -4999,6 +5011,8 @@ impl LocalVaultClient {
             vault_id: item.vault_id,
             folder_id: item.folder_id,
             secret_kind: item.secret_kind,
+            key_usage: None,
+            key_kind: None,
             path: item.path.as_str().to_owned(),
             title,
             tags,
@@ -5251,6 +5265,13 @@ fn validate_key_body_fips(kb: &KeyBody) -> Result<(), ClientError> {
             "Ed25519 SSH keys are disallowed in FIPS mode",
         ));
     }
+    if let KeyBodyFormat::Unified(ref u) = kb.format
+        && !u.key_kind.is_fips_allowed()
+    {
+        return Err(ClientError::FipsDisallowed(
+            "Ed25519/X25519 keys are disallowed in FIPS mode",
+        ));
+    }
     let alg_lower = kb.algorithm.to_ascii_lowercase();
     if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
         return Err(ClientError::FipsDisallowed(
@@ -5335,6 +5356,10 @@ fn build_local_key_meta(
     else {
         return Err(ClientError::InvalidInput("payload must be key"));
     };
+    let derived_key_kind = match format {
+        KeyBodyFormat::Unified(u) => Some(u.key_kind),
+        _ => None,
+    };
     if let Some(km) = key_meta_in {
         let has_private_material = *visibility == KeyVisibility::Private
             || matches!(
@@ -5343,6 +5368,10 @@ fn build_local_key_meta(
                     private: Some(_),
                     ..
                 }
+            )
+            || matches!(
+                format,
+                KeyBodyFormat::Unified(u) if u.private_key.is_some()
             );
         if has_private_material && km.visibility != KeyVisibility::Private {
             return Err(ClientError::InvalidInput(
@@ -5367,6 +5396,7 @@ fn build_local_key_meta(
             tenant_id,
             vault_id,
             key_usage: km.key_usage,
+            key_kind: derived_key_kind,
             visibility: km.visibility,
             algorithm: km.algorithm.clone(),
             fingerprint: km.fingerprint.clone(),
@@ -5390,12 +5420,25 @@ fn build_local_key_meta(
             (sha256_hex_lower(raw.expose()), None, None)
         }
         KeyBodyFormat::GenericRaw(_) => ("0".repeat(64), None, None),
+        KeyBodyFormat::Unified(u) => {
+            let comment = (!u.comment.is_empty()).then(|| u.comment.clone());
+            if u.key_kind.is_symmetric() {
+                ("0".repeat(64), None, comment)
+            } else {
+                let fp = u
+                    .public_key
+                    .as_deref()
+                    .map_or_else(|| "0".repeat(64), sha256_hex_lower);
+                (fp, u.public_key.clone(), comment)
+            }
+        }
     };
     Ok(VaultKeyMeta {
         secret_id,
         tenant_id,
         vault_id,
         key_usage: *key_usage,
+        key_kind: derived_key_kind,
         visibility: *visibility,
         algorithm: algorithm.clone(),
         fingerprint,

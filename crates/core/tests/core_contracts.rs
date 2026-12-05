@@ -6,18 +6,19 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use vaelguard_core::{
     ActorKind, AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, AttachmentMetaBody,
-    AuditOutcome, BUILTIN_ICONS, CODEC_VERSION, CODEC_VERSION_V2, CertEncoding, CertificateBody,
-    CodecError, CustomField, CustomFieldKind, EncryptionMode, FolderLabelBody, GrantEffect,
-    HotpConfig, IconError, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility,
-    LoginBody, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody, PasskeyAlg, PasskeyBody, Payload,
-    PayloadCodec, PolicyError, PolicyScopeKind, PrincipalKeyBackupBody, SecretBody, SecretBytes,
-    SecretField, SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg,
-    TotpConfig, UriError, VaultAgentPolicy, VaultAgentToken, VaultAudit, VaultAuditInput,
+    AuditOutcome, BUILTIN_ICONS, CODEC_VERSION, CODEC_VERSION_V2, CODEC_VERSION_V3, CertEncoding,
+    CertificateBody, CodecError, CustomField, CustomFieldKind, EncryptionMode, FolderLabelBody,
+    GrantEffect, HotpConfig, IconError, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyKind, KeyUsage,
+    KeyVisibility, LoginBody, MAX_FOLDER_DEPTH, MAX_PAYLOAD_BYTES, ModePolicy, NoteBody,
+    PasskeyAlg, PasskeyBody, Payload, PayloadCodec, PolicyError, PolicyScopeKind,
+    PrincipalKeyBackupBody, SecretBody, SecretBytes, SecretField, SecretLinkKind,
+    SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, StoreError, TotpAlg, TotpConfig,
+    UnifiedKeyMaterial, UriError, VaultAgentPolicy, VaultAgentToken, VaultAudit, VaultAuditInput,
     VaultCapability, VaultEncryptionPolicy, VaultIcon, VaultIconKind, VaultOwnerKind, VaultPath,
-    VaultSecretKind, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody,
+    VaultSecretKind, VaultSlug, VgUri, WrappedDekBody, WrappedLocalMkBody, derive_canonical_path,
     encode_canonical_permissions, evaluate_agent_policies, format_rfc3339_micros, is_builtin_icon,
     parse_canonical_permissions, parse_field_manifest, parse_rfc3339_micros, profile_tag,
-    resolve_mode, validate_and_normalize_icon, validate_rp_id, validate_uuid_v7,
+    resolve_mode, slugify_segment, validate_and_normalize_icon, validate_rp_id, validate_uuid_v7,
 };
 
 const SENTINEL: &str = "VAELGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
@@ -750,6 +751,8 @@ fn codec_v2_extended_whitelist_and_rejections() {
             value: SecretBytes::from_slice(b"tok_123"),
         }],
         hotp: None,
+        urls: Vec::new(),
+        notes: SecretBytes::new(Vec::new()),
     };
     let enc_ext = PayloadCodec::encode(&ext_secret).expect("encode v2 secret");
     assert_eq!(enc_ext.expose()[0], CODEC_VERSION_V2);
@@ -778,6 +781,8 @@ fn codec_v2_extended_whitelist_and_rejections() {
             counter: 42,
             secret: SecretBytes::from_slice(b"12345678901234567890"),
         }),
+        urls: Vec::new(),
+        notes: SecretBytes::new(Vec::new()),
     };
     let enc_hotp = PayloadCodec::encode(&ext_login).expect("encode v2 login hotp");
     assert_eq!(enc_hotp.expose()[0], CODEC_VERSION_V2);
@@ -801,6 +806,8 @@ fn codec_v2_extended_whitelist_and_rejections() {
             value: SecretBytes::from_slice(b"b"),
         }],
         hotp: None,
+        urls: Vec::new(),
+        notes: SecretBytes::new(Vec::new()),
     };
     assert!(PayloadCodec::encode(&bad_note).is_err());
 
@@ -815,6 +822,8 @@ fn codec_v2_extended_whitelist_and_rejections() {
             counter: 0,
             secret: SecretBytes::from_slice(b"12345678901234567890"),
         }),
+        urls: Vec::new(),
+        notes: SecretBytes::new(Vec::new()),
     };
     assert!(PayloadCodec::encode(&bad_hotp_on_secret).is_err());
 
@@ -826,6 +835,8 @@ fn codec_v2_extended_whitelist_and_rejections() {
             value: SecretBytes::from_slice(b"x"),
         }],
         hotp: None,
+        urls: Vec::new(),
+        notes: SecretBytes::new(Vec::new()),
     };
     assert!(PayloadCodec::encode(&nested).is_err());
 }
@@ -1250,5 +1261,280 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     assert_eq!(
         evaluate_agent_policies(&token, &[allow, corrupt_deny], &ctx_ok).effect,
         GrantEffect::Deny
+    );
+}
+
+#[test]
+fn key_kind_and_secret_link_kind_contracts() {
+    let all = [
+        KeyKind::Rsa2048,
+        KeyKind::Rsa3072,
+        KeyKind::Rsa4096,
+        KeyKind::EcP256,
+        KeyKind::EcP384,
+        KeyKind::EcP521,
+        KeyKind::Ed25519,
+        KeyKind::X25519,
+        KeyKind::Symmetric128,
+        KeyKind::Symmetric192,
+        KeyKind::Symmetric256,
+    ];
+    for (idx, kind) in all.iter().enumerate() {
+        let byte = kind.to_byte();
+        assert_eq!(usize::from(byte), idx + 1);
+        assert_eq!(KeyKind::from_byte(byte), Some(*kind));
+        assert_eq!(KeyKind::parse(kind.as_str()), Ok(*kind));
+    }
+    assert_eq!(KeyKind::from_byte(0), None);
+    assert_eq!(KeyKind::from_byte(12), None);
+    assert!(KeyKind::parse("rsa-1024").is_err());
+
+    assert!(!KeyKind::Ed25519.is_fips_allowed());
+    assert!(!KeyKind::X25519.is_fips_allowed());
+    assert!(KeyKind::Rsa2048.is_fips_allowed());
+    assert!(KeyKind::EcP384.is_fips_allowed());
+    assert!(KeyKind::Symmetric256.is_fips_allowed());
+    assert_eq!(KeyKind::Symmetric128.symmetric_byte_len(), Some(16));
+    assert_eq!(KeyKind::Symmetric192.symmetric_byte_len(), Some(24));
+    assert_eq!(KeyKind::Symmetric256.symmetric_byte_len(), Some(32));
+    assert_eq!(KeyKind::EcP256.symmetric_byte_len(), None);
+
+    assert!(
+        KeyKind::Ed25519
+            .validate_for_usage(KeyUsage::Ssh, false)
+            .is_ok()
+    );
+    assert!(
+        KeyKind::Ed25519
+            .validate_for_usage(KeyUsage::Ssh, true)
+            .is_err()
+    );
+    assert!(
+        KeyKind::X25519
+            .validate_for_usage(KeyUsage::Age, false)
+            .is_ok()
+    );
+    assert!(
+        KeyKind::X25519
+            .validate_for_usage(KeyUsage::Age, true)
+            .is_err()
+    );
+    assert!(
+        KeyKind::EcP256
+            .validate_for_usage(KeyUsage::Age, false)
+            .is_err()
+    );
+    assert!(
+        KeyKind::Symmetric256
+            .validate_for_usage(KeyUsage::Symmetric, true)
+            .is_ok()
+    );
+    assert!(
+        KeyKind::Symmetric256
+            .validate_for_usage(KeyUsage::Tls, true)
+            .is_err()
+    );
+
+    assert_eq!(SecretLinkKind::Passphrase.as_str(), "passphrase");
+    assert_eq!(
+        SecretLinkKind::parse("passphrase"),
+        Ok(SecretLinkKind::Passphrase)
+    );
+    assert_eq!(SecretLinkKind::LoginPasskey.as_str(), "login_passkey");
+    assert_eq!(
+        SecretLinkKind::parse("login_passkey"),
+        Ok(SecretLinkKind::LoginPasskey)
+    );
+}
+
+#[test]
+fn slugify_segment_and_canonical_path_rules() {
+    assert_eq!(
+        slugify_segment("  Prod US (East)! ").unwrap(),
+        "prod-us-east"
+    );
+    assert_eq!(slugify_segment("..hidden..").unwrap(), "hidden");
+    assert!(slugify_segment("").is_err());
+    assert!(slugify_segment(".").is_err());
+    assert!(slugify_segment("..").is_err());
+    assert!(slugify_segment("///...---").is_err());
+    assert!(slugify_segment("\x00\x01").is_err());
+
+    let long = "a".repeat(200);
+    let slug = slugify_segment(&long).unwrap();
+    assert_eq!(slug.len(), 128);
+
+    let p = derive_canonical_path(&["Infra", "Prod US"], "DB Root Password").unwrap();
+    assert_eq!(p.as_str(), "infra/prod-us/db-root-password");
+
+    let root_p = derive_canonical_path(&[], "My API Key").unwrap();
+    assert_eq!(root_p.as_str(), "my-api-key");
+
+    let max_folders = ["f"; MAX_FOLDER_DEPTH];
+    assert!(derive_canonical_path(&max_folders, "item").is_ok());
+    let too_deep = ["f"; MAX_FOLDER_DEPTH + 1];
+    assert_eq!(
+        derive_canonical_path(&too_deep, "item"),
+        Err(UriError::InvalidPath)
+    );
+}
+
+#[test]
+fn codec_v3_secret_urls_notes_login_username_and_dto_roundtrip() {
+    use vaelguard_core::api::{VaultPayloadDto, WireSecretText};
+
+    // v3 Secret with urls + notes + empty custom_fields
+    let v3_secret = Payload::Extended {
+        inner: Box::new(Payload::Secret(SecretBody::Opaque(
+            SecretBytes::from_slice(SENTINEL.as_bytes()),
+        ))),
+        custom_fields: vec![],
+        hotp: None,
+        urls: vec![SecretText::new(format!("https://{SENTINEL}.example"))],
+        notes: SecretBytes::from_slice(format!("note-{SENTINEL}").as_bytes()),
+    };
+    let dbg = format!("{v3_secret:?}");
+    assert!(dbg.contains("[redacted]"));
+    assert!(!dbg.contains(SENTINEL));
+
+    let enc = PayloadCodec::encode(&v3_secret).expect("encode v3");
+    assert_eq!(enc.expose()[0], CODEC_VERSION_V3);
+    let dec = PayloadCodec::decode_for_secret_kind(enc.expose(), VaultSecretKind::Secret)
+        .expect("decode v3");
+    assert_eq!(
+        PayloadCodec::encode(&dec).expect("reencode v3").expose(),
+        enc.expose()
+    );
+
+    // DTO round-trip through from_payload and into_payload
+    let dto = VaultPayloadDto::from_payload(dec).expect("from_payload v3");
+    let dto_json = serde_json::to_string(&dto).expect("serialize v3 dto");
+    let dto_back: VaultPayloadDto = serde_json::from_str(&dto_json).expect("deserialize v3 dto");
+    let payload_back = dto_back.into_payload().expect("into_payload v3");
+    assert_eq!(
+        PayloadCodec::encode(&payload_back).unwrap().expose(),
+        enc.expose()
+    );
+
+    // v3 wire bytes with empty urls && empty notes MUST be rejected
+    let mut bad_v3 = vec![
+        CODEC_VERSION_V3,
+        profile_tag::SECRET,
+        0x00,
+        1,
+        0,
+        0,
+        0,
+        b'x', // Opaque("x")
+        0,    // 0 custom fields
+        0,    // 0 urls
+        0,
+        0,
+        0,
+        0, // empty notes
+    ];
+    assert_eq!(
+        PayloadCodec::decode(&bad_v3).unwrap_err(),
+        CodecError::Refused
+    );
+    bad_v3[1] = profile_tag::LOGIN;
+    assert_eq!(
+        PayloadCodec::decode(&bad_v3).unwrap_err(),
+        CodecError::Refused
+    );
+
+    // Empty LoginBody.username is rejected on both encode & decode & DTO
+    let empty_login = Payload::Login(LoginBody {
+        username: SecretBytes::from_slice(b""),
+        password: SecretBytes::from_slice(b"pw"),
+        totp: None,
+        urls: vec![],
+        recovery_codes: vec![],
+        custom_fields: vec![],
+        notes: SecretBytes::from_slice(b""),
+    });
+    assert_eq!(PayloadCodec::encode(&empty_login), Err(CodecError::Refused));
+
+    let ws_dto = VaultPayloadDto::Login(vaelguard_core::api::LoginPayloadDto {
+        username: WireSecretText::from_str_slice("   "),
+        password: WireSecretText::from_str_slice("pw"),
+        totp: None,
+        hotp: None,
+        urls: vec![],
+        recovery_codes: vec![],
+        custom_fields: vec![],
+        notes: WireSecretText::default(),
+    });
+    assert_eq!(ws_dto.into_payload().unwrap_err(), CodecError::Refused);
+}
+
+#[test]
+fn unified_key_material_codec_and_redaction() {
+    use pkcs8::EncodePublicKey;
+
+    // Symmetric256
+    let sym = Payload::Key(KeyBody {
+        key_usage: KeyUsage::Symmetric,
+        visibility: KeyVisibility::Private,
+        algorithm: KeyKind::Symmetric256.as_str().to_owned(),
+        format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+            key_kind: KeyKind::Symmetric256,
+            public_key: None,
+            private_key: Some(SecretBytes::from_slice(&[0xAB; 32])),
+            comment: SENTINEL.to_owned(),
+        }),
+    });
+    let sym_dbg = format!("{sym:?}");
+    assert!(sym_dbg.contains("[redacted]"));
+    assert!(!sym_dbg.contains(SENTINEL));
+    let sym_enc = PayloadCodec::encode(&sym).expect("encode symmetric unified");
+    let sym_dec = PayloadCodec::decode(sym_enc.expose()).expect("decode symmetric unified");
+    assert_eq!(
+        PayloadCodec::encode(&sym_dec).unwrap().expose(),
+        sym_enc.expose()
+    );
+
+    // P-256 TLS keypair (SPKI + PKCS#8)
+    let p256_sk = P256SecretKey::from_slice(&[0x11; 32]).unwrap();
+    let p256_spki = p256_sk.public_key().to_public_key_der().unwrap();
+    let p256_pkcs8 = pkcs8::EncodePrivateKey::to_pkcs8_der(&p256_sk).unwrap();
+    let tls_key = Payload::Key(KeyBody {
+        key_usage: KeyUsage::Tls,
+        visibility: KeyVisibility::Private,
+        algorithm: KeyKind::EcP256.as_str().to_owned(),
+        format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+            key_kind: KeyKind::EcP256,
+            public_key: Some(p256_spki.as_bytes().to_vec()),
+            private_key: Some(SecretBytes::from_slice(p256_pkcs8.as_bytes())),
+            comment: "tls".to_owned(),
+        }),
+    });
+    let tls_enc = PayloadCodec::encode(&tls_key).expect("encode tls p256");
+    let tls_dec = PayloadCodec::decode(tls_enc.expose()).expect("decode tls p256");
+    assert_eq!(
+        PayloadCodec::encode(&tls_dec).unwrap().expose(),
+        tls_enc.expose()
+    );
+
+    // Mismatched P-256 SPKI vs PKCS#8 fails with CodecError::Refused
+    let other_spki = P256SecretKey::from_slice(&[0x22; 32])
+        .unwrap()
+        .public_key()
+        .to_public_key_der()
+        .unwrap();
+    let bad_tls = Payload::Key(KeyBody {
+        key_usage: KeyUsage::Tls,
+        visibility: KeyVisibility::Private,
+        algorithm: KeyKind::EcP256.as_str().to_owned(),
+        format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+            key_kind: KeyKind::EcP256,
+            public_key: Some(other_spki.as_bytes().to_vec()),
+            private_key: Some(SecretBytes::from_slice(p256_pkcs8.as_bytes())),
+            comment: String::new(),
+        }),
+    });
+    assert_eq!(
+        PayloadCodec::encode(&bad_tls).unwrap_err(),
+        CodecError::Refused
     );
 }

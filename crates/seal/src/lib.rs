@@ -41,10 +41,14 @@
 
 pub mod aad;
 pub mod breach;
+pub mod cert;
 pub mod envelope;
 pub mod error;
 pub mod header;
+pub mod keygen;
+pub mod openssh_key;
 pub mod otp;
+pub mod pkcs12;
 pub mod pwgen;
 pub mod unlock;
 pub mod vgdb1;
@@ -57,6 +61,10 @@ pub use breach::{
     check_password_offline_fips, ensure_breach_check_allowed, parse_hibp_range_response,
     sha1_prefix_and_suffix, sha1_prefix_and_suffix_fips,
 };
+pub use cert::{
+    ParsedCertMetadata, detect_cert_encoding, extract_leaf_spki_der, parse_cert_metadata,
+    spki_matches_private_key_der,
+};
 pub use envelope::{KeyMaterial, SealConfig, VgEnvelope, WriteKdfConfig};
 pub use error::SealError;
 pub use header::{
@@ -67,10 +75,22 @@ pub use header::{
     TLV_DEK_ID, TLV_KEK_ID, TLV_KEY_HINT, TLV_RECIPIENT_KEY_ID, TLV_SLOT_ID, VG01_FORMAT_VER,
     VG01_MAGIC, parse_header,
 };
+pub use keygen::generate_key;
+pub use openssh_key::{
+    DEFAULT_OPENSSH_BCRYPT_ROUNDS, MAX_OPENSSH_BCRYPT_ROUNDS, decrypt_openssh_private_key,
+    encrypt_openssh_private_key, encrypt_openssh_private_key_with_rounds,
+    format_openssh_public_key,
+};
 pub use otp::{
     MAX_OTP_SECRET_BYTES, MAX_OTPAUTH_URI_BYTES, MIN_OTP_SECRET_BYTES, OtpAlgorithm, OtpAuthUri,
     OtpKind, TotpCode, compute_hotp, compute_hotp_fips, compute_totp, compute_totp_fips,
     validate_otp_fips, validate_totp_alg_fips,
+};
+pub use pkcs12::{
+    DEFAULT_PKCS8_PBKDF2_ITERATIONS, MAX_CRYPTO_FILE_BYTES, MAX_KDF_SALT_BYTES,
+    MAX_PBKDF2_ITERATIONS, MAX_SAFE_BAGS, PfxContents, create_pfx, create_pfx_with_iterations,
+    decrypt_pkcs8_encrypted_der, decrypt_pkcs8_encrypted_pem, encrypt_pkcs8_pem,
+    encrypt_pkcs8_pem_with_iterations, open_pfx,
 };
 pub use pwgen::{
     GeneratedSecret, PassphraseGenConfig, PasswordGenConfig, WORDLIST, generate_passphrase,

@@ -345,6 +345,7 @@ impl RevealedSecret {
                 inner,
                 custom_fields,
                 hotp,
+                ..
             } => {
                 custom_fields_raw = custom_fields;
                 hotp_cfg = hotp;
@@ -434,6 +435,14 @@ impl RevealedSecret {
                             private_material,
                         }
                     }
+                    vaelguard_core::KeyBodyFormat::Unified(u) => RevealedPayload::Key {
+                        key_usage: k.key_usage,
+                        visibility: k.visibility,
+                        algorithm: k.algorithm,
+                        public_blob: u.public_key,
+                        comment: (!u.comment.is_empty()).then_some(u.comment),
+                        private_material: u.private_key,
+                    },
                 };
                 (VaultSecretKind::Key, revealed_key)
             }
@@ -500,12 +509,12 @@ impl RevealedSecret {
         let mut custom_fields_raw: Vec<RevealedCustomField> = Vec::new();
         let payload = match dto {
             VaultPayloadDto::Secret(s) => match s {
-                vaelguard_core::api::SecretPayloadDto::Opaque { value } => {
+                vaelguard_core::api::SecretPayloadDto::Opaque { value, .. } => {
                     RevealedPayload::SecretOpaque {
                         value: value.into_inner(),
                     }
                 }
-                vaelguard_core::api::SecretPayloadDto::KvFields { fields } => {
+                vaelguard_core::api::SecretPayloadDto::KvFields { fields, .. } => {
                     RevealedPayload::SecretKv {
                         fields: fields
                             .into_iter()
@@ -583,6 +592,20 @@ impl RevealedSecret {
                         private_material,
                     }
                 }
+                KeyFormatDto::Unified {
+                    public_key,
+                    private_key,
+                    comment,
+                    ..
+                } => RevealedPayload::Key {
+                    key_usage: k.key_usage,
+                    visibility: k.visibility,
+                    algorithm: k.algorithm,
+                    public_blob: public_key.map(|b| b.0),
+                    comment: (!comment.is_empty()).then_some(comment),
+                    private_material: private_key
+                        .map(vaelguard_core::api::WireSecretBytes::into_inner),
+                },
             },
             VaultPayloadDto::Note(n) => {
                 custom_fields_raw = n
@@ -1221,6 +1244,13 @@ fn validate_desktop_payload_fips(
             ) {
                 return Err(ClientError::FipsDisallowed(
                     "Ed25519 SSH keys are disallowed in FIPS mode",
+                ));
+            }
+            if let KeyBodyFormat::Unified(ref u) = kb.format
+                && !u.key_kind.is_fips_allowed()
+            {
+                return Err(ClientError::FipsDisallowed(
+                    "Ed25519/X25519 keys are disallowed in FIPS mode",
                 ));
             }
             validate_key_algorithm_fips(kb.key_usage, &kb.algorithm)?;

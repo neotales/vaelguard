@@ -434,6 +434,7 @@ fn populate_redacted_payload_meta(out: &mut ShowMetadataOut, payload: Payload) {
             inner,
             custom_fields,
             hotp,
+            ..
         } => {
             out.has_hotp = hotp.is_some();
             for cf in custom_fields {
@@ -956,6 +957,8 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     inner: Box::new(login_payload),
                     custom_fields: Vec::new(),
                     hotp: Some(h),
+                    urls: Vec::new(),
+                    notes: SecretBytes::new(Vec::new()),
                 }
             } else {
                 login_payload

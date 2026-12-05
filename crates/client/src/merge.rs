@@ -962,12 +962,16 @@ fn apply_hotp_counter(payload: Payload, counter: Option<u64>) -> Payload {
             inner,
             custom_fields,
             hotp: Some(mut h),
+            urls,
+            notes,
         } => {
             h.counter = c;
             Payload::Extended {
                 inner,
                 custom_fields,
                 hotp: Some(h),
+                urls,
+                notes,
             }
         }
         other => other,

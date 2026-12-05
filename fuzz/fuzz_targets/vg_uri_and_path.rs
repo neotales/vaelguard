@@ -4,7 +4,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use vaelguard_core::{
-    MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, VaultPath, VaultSecretKind, VaultSlug, VgUri,
+    MAX_FOLDER_DEPTH, MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, VaultPath, VaultSecretKind,
+    VaultSlug, VgUri, derive_canonical_path, slugify_segment,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -46,5 +47,21 @@ fuzz_target!(|data: &[u8]| {
         let formatted = uri.to_string();
         let reparsed = VgUri::parse(&formatted).expect("formatted VgUri re-parses identically");
         assert_eq!(reparsed, uri);
+    }
+
+    if let Ok(seg) = slugify_segment(raw) {
+        assert!(!seg.is_empty() && seg.len() <= 128);
+        assert!(seg != "." && seg != "..");
+        assert!(!seg.chars().any(char::is_control));
+    }
+
+    let parts: Vec<&str> = raw.split('\n').collect();
+    if let Some((&title, folders)) = parts.split_last() {
+        let derived = derive_canonical_path(folders, title);
+        if folders.len() > MAX_FOLDER_DEPTH {
+            assert!(derived.is_err());
+        } else if let Ok(vp) = derived {
+            assert_eq!(VaultPath::parse(vp.as_str()), Ok(vp));
+        }
     }
 });

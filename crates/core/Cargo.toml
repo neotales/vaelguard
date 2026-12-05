@@ -11,16 +11,27 @@ description = "Pure domain types, secret wrappers, URI/path validation, binary p
 [dependencies]
 async-trait = "0.1.92"
 base64.workspace = true
+bech32 = "0.12.0"
+const-oid = "0.10.3"
+der = { version = "0.8.3", features = ["alloc", "zeroize"] }
 ed25519-dalek = "3.0.0"
 p256.workspace = true
+p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
+p521 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
 pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
+pkcs1 = { version = "0.8.0", features = ["alloc"] }
+pkcs8 = { version = "0.11.0", features = ["alloc", "std"] }
 png = "0.18.1"
+rsa = "0.10.0"
+sec1 = { version = "0.8.1", features = ["alloc", "zeroize"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11"
+spki = { version = "0.8.1", features = ["alloc"] }
 subtle = "2.6.1"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize.workspace = true
 zune-core = "0.5.3"
 zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }

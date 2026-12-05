@@ -1,4 +1,4 @@
-//! Versioned, length-prefixed binary payload codec (`0x01`..=`0x06`, `0x10`..=`0x15`, `v1` & `v2`).
+//! Versioned, length-prefixed binary payload codec (`0x01`..=`0x06`, `0x10`..=`0x15`, `v1`, `v2`, & `v3`).
 //!
 //! All integers are unsigned little-endian. Encoders compute exact output size up front and
 //! allocate a single pre-sized [`Zeroizing<Vec<u8>>`] buffer without `Vec` reallocations.
@@ -7,13 +7,24 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use ed25519_dalek::SigningKey;
-use p256::SecretKey as P256SecretKey;
+use const_oid::ObjectIdentifier;
+use der::{Decode, asn1::OctetStringRef};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use p256::{PublicKey as P256PublicKey, SecretKey as P256SecretKey};
+use p384::{PublicKey as P384PublicKey, SecretKey as P384SecretKey};
+use p521::{PublicKey as P521PublicKey, SecretKey as P521SecretKey};
+use pkcs8::{DecodePrivateKey, DecodePublicKey, PrivateKeyInfoRef};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey, traits::PublicKeyParts};
+use sec1::EcPrivateKey;
+use spki::SubjectPublicKeyInfoRef;
 use subtle::ConstantTimeEq;
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
-use crate::types::{CertEncoding, Id, KeyUsage, KeyVisibility, VaultSecretKind, validate_rp_id};
+use crate::types::{
+    CertEncoding, Id, KeyKind, KeyUsage, KeyVisibility, VaultSecretKind, validate_rp_id,
+};
 use crate::uri::VaultPath;
 
 /// Binary codec format version 1.
@@ -21,6 +32,8 @@ pub const CODEC_VERSION: u8 = 1;
 /// Binary codec format version 2 (`Payload::Extended` for custom fields on Secret/Certificate/Key
 /// and HOTP on Login).
 pub const CODEC_VERSION_V2: u8 = 2;
+/// Binary codec format version 3 (`Payload::Extended` carrying `urls` and/or `notes` on `Secret`).
+pub const CODEC_VERSION_V3: u8 = 3;
 /// Hard 64 KiB plaintext ceiling across all payload profiles.
 pub const MAX_PAYLOAD_BYTES: usize = 65_536;
 /// Maximum number of KV fields, URLs, recovery codes, custom fields, or tags per body.
@@ -220,7 +233,7 @@ impl fmt::Debug for CustomField {
 
 /// Login credential payload (`profile_tag = 0x02`).
 pub struct LoginBody {
-    /// UTF-8 username (`0..=1024` bytes).
+    /// Non-empty UTF-8 username (`1..=1024` bytes).
     pub username: SecretBytes,
     /// Password bytes (`0..=16384` bytes).
     pub password: SecretBytes,
@@ -326,6 +339,29 @@ impl fmt::Debug for SshPrivateKey {
     }
 }
 
+/// Unified explicit public + private key material (`body_format = 0x03`).
+pub struct UnifiedKeyMaterial {
+    /// Concrete algorithm and bit-width (`1..=11`).
+    pub key_kind: KeyKind,
+    /// Canonical public key bytes (`1..=8192` bytes when `Some`; `None` for symmetric keys).
+    pub public_key: Option<Vec<u8>>,
+    /// Canonical unencrypted private or symmetric key material (`1..=32_768` bytes when `Some`).
+    pub private_key: Option<SecretBytes>,
+    /// Optional non-secret UTF-8 comment (`0..=256` bytes, no NUL).
+    pub comment: String,
+}
+
+impl fmt::Debug for UnifiedKeyMaterial {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnifiedKeyMaterial")
+            .field("key_kind", &self.key_kind)
+            .field("public_key_len", &self.public_key.as_ref().map(Vec::len))
+            .field("private_key", &"[redacted]")
+            .field("comment", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Key material representation inside [`KeyBody`].
 pub enum KeyBodyFormat {
     /// Generic raw key bytes (`0x01`; forbidden when `key_usage == KeyUsage::Ssh`).
@@ -341,6 +377,8 @@ pub enum KeyBodyFormat {
         /// Private component (`Some` iff `visibility == KeyVisibility::Private`).
         private: Option<SshPrivateKey>,
     },
+    /// Unified explicit public + private key material (`0x03`).
+    Unified(UnifiedKeyMaterial),
 }
 
 impl fmt::Debug for KeyBodyFormat {
@@ -359,6 +397,7 @@ impl fmt::Debug for KeyBodyFormat {
                 .field("comment", &"[redacted]")
                 .field("has_private", &private.is_some())
                 .finish(),
+            Self::Unified(u) => f.debug_tuple("KeyBodyFormat::Unified").field(u).finish(),
         }
     }
 }
@@ -630,15 +669,19 @@ pub enum Payload {
     WrappedLocalMk(WrappedLocalMkBody),
     /// `0x15` attachment metadata body.
     AttachmentMeta(AttachmentMetaBody),
-    /// `CODEC_VERSION = 2` extension wrapper for custom fields on `Secret`/`Certificate`/`Key`
-    /// and `HotpConfig` on `Login`.
+    /// `CODEC_VERSION = 2` / `CODEC_VERSION_V3 = 3` extension wrapper for custom fields,
+    /// `HotpConfig` on `Login`, and `urls`/`notes` on `Secret`.
     Extended {
         /// Inner v1 payload (`Secret`, `Certificate`, `Key`, or `Login`).
         inner: Box<Payload>,
-        /// Encrypted custom fields (`1..=32` for `Secret`/`Certificate`/`Key`, empty for `Login`).
+        /// Encrypted custom fields (`0..=32`; `1..=32` in v2 for `Secret`/`Certificate`/`Key`, empty for `Login`).
         custom_fields: Vec<CustomField>,
         /// Optional HOTP configuration (`Some` for `Login` only).
         hotp: Option<HotpConfig>,
+        /// Optional associated URLs (`0..=32`, each `1..=2048` UTF-8 bytes, `Secret` only -> triggers v3).
+        urls: Vec<SecretText>,
+        /// Optional UTF-8 notes (`0..=MAX_PAYLOAD_BYTES`, `Secret` only -> triggers v3).
+        notes: SecretBytes,
     },
 }
 
@@ -686,11 +729,15 @@ impl fmt::Debug for Payload {
                 inner,
                 custom_fields,
                 hotp,
+                urls,
+                notes: _,
             } => f
                 .debug_struct("Payload::Extended")
                 .field("inner", inner)
                 .field("custom_count", &custom_fields.len())
                 .field("has_hotp", &hotp.is_some())
+                .field("url_count", &urls.len())
+                .field("notes", &"[redacted]")
                 .finish(),
         }
     }
@@ -738,6 +785,7 @@ impl PayloadCodec {
                 decode_v1_tag(tag, &mut r)?
             }
             CODEC_VERSION_V2 => decode_extended(&mut r)?,
+            CODEC_VERSION_V3 => decode_v3(&mut r)?,
             _ => return Err(CodecError::UnsupportedVersionOrTag),
         };
         if r.remaining() != 0 {
@@ -1096,7 +1144,9 @@ fn validate_and_measure(payload: &Payload) -> Result<usize, CodecError> {
             inner,
             custom_fields,
             hotp,
-        } => measure_extended(inner, custom_fields, hotp.as_ref())?,
+            urls,
+            notes,
+        } => measure_extended(inner, custom_fields, hotp.as_ref(), urls, notes)?,
     };
     2usize.checked_add(body_len).ok_or(CodecError::TooLarge)
 }
@@ -1129,6 +1179,7 @@ fn measure_secret(body: &SecretBody) -> Result<usize, CodecError> {
 fn measure_login(body: &LoginBody) -> Result<usize, CodecError> {
     if std::str::from_utf8(body.username.expose()).is_err()
         || std::str::from_utf8(body.notes.expose()).is_err()
+        || body.username.is_empty()
         || body.username.len() > 1024
         || body.password.len() > 16_384
         || body.urls.len() > MAX_COLLECTION_ITEMS
@@ -1264,6 +1315,384 @@ fn validate_ssh_parsed(
     }
 }
 
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const OID_SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+
+fn ssh_mpint_bit_width(trimmed_positive: &[u8]) -> usize {
+    if trimmed_positive.is_empty() || trimmed_positive[0] == 0 {
+        return 0;
+    }
+    (trimmed_positive.len() - 1) * 8 + (8 - trimmed_positive[0].leading_zeros() as usize)
+}
+
+const fn expected_rsa_bits(kind: KeyKind) -> Option<usize> {
+    match kind {
+        KeyKind::Rsa2048 => Some(2048),
+        KeyKind::Rsa3072 => Some(3072),
+        KeyKind::Rsa4096 => Some(4096),
+        _ => None,
+    }
+}
+
+enum ParsedPublicKey {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    EcSec1(Vec<u8>),
+    Ed25519([u8; 32]),
+}
+
+fn parse_spki_public_key(kind: KeyKind, spki_der: &[u8]) -> Result<ParsedPublicKey, CodecError> {
+    match kind {
+        KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
+            let expected = expected_rsa_bits(kind).ok_or(CodecError::Refused)?;
+            let pk =
+                RsaPublicKey::from_public_key_der(spki_der).map_err(|_| CodecError::Refused)?;
+            if pk.n().bit_width() as usize != expected {
+                return Err(CodecError::Refused);
+            }
+            Ok(ParsedPublicKey::Rsa {
+                n: pk.n_bytes().into_vec(),
+                e: pk.e_bytes().into_vec(),
+            })
+        }
+        KeyKind::EcP256 => {
+            let pk =
+                P256PublicKey::from_public_key_der(spki_der).map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::EcSec1(pk.to_sec1_bytes().into_vec()))
+        }
+        KeyKind::EcP384 => {
+            let spki =
+                SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|_| CodecError::Refused)?;
+            if spki.algorithm.oid != OID_EC_PUBLIC_KEY
+                || spki.algorithm.parameters_oid() != Ok(OID_SECP384R1)
+                || spki.subject_public_key.unused_bits() != 0
+            {
+                return Err(CodecError::Refused);
+            }
+            let pk = P384PublicKey::from_sec1_bytes(spki.subject_public_key.raw_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::EcSec1(pk.to_sec1_bytes().into_vec()))
+        }
+        KeyKind::EcP521 => {
+            let spki =
+                SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|_| CodecError::Refused)?;
+            if spki.algorithm.oid != OID_EC_PUBLIC_KEY
+                || spki.algorithm.parameters_oid() != Ok(OID_SECP521R1)
+                || spki.subject_public_key.unused_bits() != 0
+            {
+                return Err(CodecError::Refused);
+            }
+            let pk = P521PublicKey::from_sec1_bytes(spki.subject_public_key.raw_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::EcSec1(pk.to_sec1_bytes().into_vec()))
+        }
+        KeyKind::Ed25519 => {
+            let spki =
+                SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|_| CodecError::Refused)?;
+            if spki.algorithm.oid != OID_ED25519
+                || spki.algorithm.parameters.is_some()
+                || spki.subject_public_key.unused_bits() != 0
+            {
+                return Err(CodecError::Refused);
+            }
+            let raw: [u8; 32] = spki
+                .subject_public_key
+                .raw_bytes()
+                .try_into()
+                .map_err(|_| CodecError::Refused)?;
+            let vk = VerifyingKey::from_bytes(&raw).map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::Ed25519(vk.to_bytes()))
+        }
+        _ => Err(CodecError::Refused),
+    }
+}
+
+fn parse_ssh_wire_public_key(
+    kind: KeyKind,
+    pub_blob: &[u8],
+) -> Result<ParsedPublicKey, CodecError> {
+    let mut r = SshWireReader::new(pub_blob);
+    let key_type = r.read_utf8_string()?;
+    let parsed = match kind {
+        KeyKind::Ed25519 => {
+            if key_type != "ssh-ed25519" {
+                return Err(CodecError::Refused);
+            }
+            let raw: [u8; 32] = r
+                .read_string()?
+                .try_into()
+                .map_err(|_| CodecError::Refused)?;
+            let vk = VerifyingKey::from_bytes(&raw).map_err(|_| CodecError::Refused)?;
+            ParsedPublicKey::Ed25519(vk.to_bytes())
+        }
+        KeyKind::EcP256 => {
+            if key_type != "ecdsa-sha2-nistp256" || r.read_utf8_string()? != "nistp256" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 65 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+            let pk = P256PublicKey::from_sec1_bytes(q).map_err(|_| CodecError::Refused)?;
+            ParsedPublicKey::EcSec1(pk.to_sec1_bytes().into_vec())
+        }
+        KeyKind::EcP384 => {
+            if key_type != "ecdsa-sha2-nistp384" || r.read_utf8_string()? != "nistp384" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 97 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+            let pk = P384PublicKey::from_sec1_bytes(q).map_err(|_| CodecError::Refused)?;
+            ParsedPublicKey::EcSec1(pk.to_sec1_bytes().into_vec())
+        }
+        KeyKind::EcP521 => {
+            if key_type != "ecdsa-sha2-nistp521" || r.read_utf8_string()? != "nistp521" {
+                return Err(CodecError::Refused);
+            }
+            let q = r.read_string()?;
+            if q.len() != 133 || q[0] != 0x04 {
+                return Err(CodecError::Refused);
+            }
+            let pk = P521PublicKey::from_sec1_bytes(q).map_err(|_| CodecError::Refused)?;
+            ParsedPublicKey::EcSec1(pk.to_sec1_bytes().into_vec())
+        }
+        KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
+            if key_type != "ssh-rsa" {
+                return Err(CodecError::Refused);
+            }
+            let expected = expected_rsa_bits(kind).ok_or(CodecError::Refused)?;
+            let pub_e = validate_positive_ssh_mpint(r.read_string()?)?;
+            let pub_n = validate_positive_ssh_mpint(r.read_string()?)?;
+            if ssh_mpint_bit_width(pub_n) != expected {
+                return Err(CodecError::Refused);
+            }
+            ParsedPublicKey::Rsa {
+                n: pub_n.to_vec(),
+                e: pub_e.to_vec(),
+            }
+        }
+        _ => return Err(CodecError::Refused),
+    };
+    if r.remaining() != 0 {
+        return Err(CodecError::Refused);
+    }
+    Ok(parsed)
+}
+
+fn derive_public_from_pkcs8(kind: KeyKind, priv_der: &[u8]) -> Result<ParsedPublicKey, CodecError> {
+    match kind {
+        KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
+            let expected = expected_rsa_bits(kind).ok_or(CodecError::Refused)?;
+            let sk = RsaPrivateKey::from_pkcs8_der(priv_der).map_err(|_| CodecError::Refused)?;
+            if sk.n().bit_width() as usize != expected {
+                return Err(CodecError::Refused);
+            }
+            let pk = sk.to_public_key();
+            Ok(ParsedPublicKey::Rsa {
+                n: pk.n_bytes().into_vec(),
+                e: pk.e_bytes().into_vec(),
+            })
+        }
+        KeyKind::EcP256 => {
+            let sk = P256SecretKey::from_pkcs8_der(priv_der).map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::EcSec1(
+                sk.public_key().to_sec1_bytes().into_vec(),
+            ))
+        }
+        KeyKind::EcP384 => {
+            let pki = PrivateKeyInfoRef::from_der(priv_der).map_err(|_| CodecError::Refused)?;
+            if pki.algorithm.oid != OID_EC_PUBLIC_KEY
+                || pki.algorithm.parameters_oid() != Ok(OID_SECP384R1)
+            {
+                return Err(CodecError::Refused);
+            }
+            let ec_priv = EcPrivateKey::from_der(pki.private_key.as_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            if let Some(params) = ec_priv.parameters
+                && params.named_curve() != Some(OID_SECP384R1)
+            {
+                return Err(CodecError::Refused);
+            }
+            let sk =
+                P384SecretKey::from_slice(ec_priv.private_key).map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::EcSec1(
+                sk.public_key().to_sec1_bytes().into_vec(),
+            ))
+        }
+        KeyKind::EcP521 => {
+            let pki = PrivateKeyInfoRef::from_der(priv_der).map_err(|_| CodecError::Refused)?;
+            if pki.algorithm.oid != OID_EC_PUBLIC_KEY
+                || pki.algorithm.parameters_oid() != Ok(OID_SECP521R1)
+            {
+                return Err(CodecError::Refused);
+            }
+            let ec_priv = EcPrivateKey::from_der(pki.private_key.as_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            if let Some(params) = ec_priv.parameters
+                && params.named_curve() != Some(OID_SECP521R1)
+            {
+                return Err(CodecError::Refused);
+            }
+            let sk =
+                P521SecretKey::from_slice(ec_priv.private_key).map_err(|_| CodecError::Refused)?;
+            Ok(ParsedPublicKey::EcSec1(
+                sk.public_key().to_sec1_bytes().into_vec(),
+            ))
+        }
+        KeyKind::Ed25519 => {
+            let pki = PrivateKeyInfoRef::from_der(priv_der).map_err(|_| CodecError::Refused)?;
+            if pki.algorithm.oid != OID_ED25519 || pki.algorithm.parameters.is_some() {
+                return Err(CodecError::Refused);
+            }
+            let seed_octets = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            let seed: [u8; 32] = seed_octets
+                .as_bytes()
+                .try_into()
+                .map_err(|_| CodecError::Refused)?;
+            let sk = SigningKey::from_bytes(&seed);
+            Ok(ParsedPublicKey::Ed25519(sk.verifying_key().to_bytes()))
+        }
+        _ => Err(CodecError::Refused),
+    }
+}
+
+fn public_keys_ct_eq(a: &ParsedPublicKey, b: &ParsedPublicKey) -> bool {
+    match (a, b) {
+        (ParsedPublicKey::Rsa { n: n1, e: e1 }, ParsedPublicKey::Rsa { n: n2, e: e2 }) => {
+            n1.len() == n2.len()
+                && e1.len() == e2.len()
+                && bool::from(n1.ct_eq(n2))
+                && bool::from(e1.ct_eq(e2))
+        }
+        (ParsedPublicKey::EcSec1(p1), ParsedPublicKey::EcSec1(p2)) => {
+            p1.len() == p2.len() && bool::from(p1.ct_eq(p2))
+        }
+        (ParsedPublicKey::Ed25519(k1), ParsedPublicKey::Ed25519(k2)) => bool::from(k1.ct_eq(k2)),
+        _ => false,
+    }
+}
+
+fn validate_age_unified(u: &UnifiedKeyMaterial) -> Result<(), CodecError> {
+    let pub_bytes = u.public_key.as_deref().ok_or(CodecError::Refused)?;
+    let pub_str = std::str::from_utf8(pub_bytes).map_err(|_| CodecError::Refused)?;
+    if !pub_str.starts_with("age1")
+        || !pub_str
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Err(CodecError::Refused);
+    }
+    let (hrp, data) = bech32::decode(pub_str).map_err(|_| CodecError::Refused)?;
+    if hrp.as_str() != "age" || data.len() != 32 {
+        return Err(CodecError::Refused);
+    }
+    let pub_arr: [u8; 32] = data.try_into().map_err(|_| CodecError::Refused)?;
+    if bool::from(pub_arr.ct_eq(&[0u8; 32])) {
+        return Err(CodecError::Refused);
+    }
+    let probe = X25519StaticSecret::from([0x09; 32]);
+    if !probe
+        .diffie_hellman(&X25519PublicKey::from(pub_arr))
+        .was_contributory()
+    {
+        return Err(CodecError::Refused);
+    }
+
+    if let Some(priv_bytes) = &u.private_key {
+        let priv_str = std::str::from_utf8(priv_bytes.expose()).map_err(|_| CodecError::Refused)?;
+        if !priv_str.starts_with("AGE-SECRET-KEY-1")
+            || !priv_str
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(CodecError::Refused);
+        }
+        let (sk_hrp, sk_data) = bech32::decode(priv_str).map_err(|_| CodecError::Refused)?;
+        if sk_hrp.as_str() != "AGE-SECRET-KEY-" || sk_data.len() != 32 {
+            return Err(CodecError::Refused);
+        }
+        let mut sk_arr = Zeroizing::new([0u8; 32]);
+        sk_arr.copy_from_slice(&sk_data);
+        let derived = X25519PublicKey::from(&X25519StaticSecret::from(*sk_arr));
+        if !bool::from(derived.as_bytes().ct_eq(&pub_arr)) {
+            return Err(CodecError::Refused);
+        }
+    }
+    Ok(())
+}
+
+fn validate_unified_key(
+    key_usage: KeyUsage,
+    visibility: KeyVisibility,
+    u: &UnifiedKeyMaterial,
+) -> Result<(), CodecError> {
+    u.key_kind.validate_for_usage(key_usage, false)?;
+    if u.comment.len() > 256 || u.comment.bytes().any(|b| b == 0) {
+        return Err(CodecError::Refused);
+    }
+    if (visibility == KeyVisibility::Private) != u.private_key.is_some() {
+        return Err(CodecError::Refused);
+    }
+    if let Some(pub_bytes) = &u.public_key
+        && (pub_bytes.is_empty() || pub_bytes.len() > 8192)
+    {
+        return Err(CodecError::Refused);
+    }
+    if let Some(priv_bytes) = &u.private_key
+        && (priv_bytes.is_empty() || priv_bytes.len() > 32_768)
+    {
+        return Err(CodecError::Refused);
+    }
+
+    if let Some(sym_len) = u.key_kind.symmetric_byte_len() {
+        if u.public_key.is_some() {
+            return Err(CodecError::Refused);
+        }
+        let priv_bytes = u.private_key.as_ref().ok_or(CodecError::Refused)?;
+        if priv_bytes.len() != sym_len {
+            return Err(CodecError::Refused);
+        }
+        return Ok(());
+    }
+
+    match key_usage {
+        KeyUsage::Symmetric => Err(CodecError::Refused),
+        KeyUsage::Age => validate_age_unified(u),
+        KeyUsage::Pgp => {
+            if visibility == KeyVisibility::Public && u.public_key.is_none() {
+                return Err(CodecError::Refused);
+            }
+            Ok(())
+        }
+        KeyUsage::Tls | KeyUsage::Signing => {
+            let pub_bytes = u.public_key.as_deref().ok_or(CodecError::Refused)?;
+            let parsed_pub = parse_spki_public_key(u.key_kind, pub_bytes)?;
+            if let Some(priv_bytes) = &u.private_key {
+                let derived_pub = derive_public_from_pkcs8(u.key_kind, priv_bytes.expose())?;
+                if !public_keys_ct_eq(&parsed_pub, &derived_pub) {
+                    return Err(CodecError::Refused);
+                }
+            }
+            Ok(())
+        }
+        KeyUsage::Ssh => {
+            let pub_bytes = u.public_key.as_deref().ok_or(CodecError::Refused)?;
+            let parsed_pub = parse_ssh_wire_public_key(u.key_kind, pub_bytes)?;
+            if let Some(priv_bytes) = &u.private_key {
+                let derived_pub = derive_public_from_pkcs8(u.key_kind, priv_bytes.expose())?;
+                if !public_keys_ct_eq(&parsed_pub, &derived_pub) {
+                    return Err(CodecError::Refused);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn measure_key(body: &KeyBody) -> Result<usize, CodecError> {
     if body.algorithm.is_empty()
         || body.algorithm.len() > 64
@@ -1302,6 +1731,20 @@ fn measure_key(body: &KeyBody) -> Result<usize, CodecError> {
                     .checked_add(2 + e_be.len() + 2 + p_be.len() + 2 + q_be.len())
                     .ok_or(CodecError::TooLarge),
             }
+        }
+        KeyBodyFormat::Unified(u) => {
+            validate_unified_key(body.key_usage, body.visibility, u)?;
+            len = len
+                .checked_add(
+                    1 + 1
+                        + u.public_key.as_ref().map_or(0, |p| 2 + p.len())
+                        + 1
+                        + u.private_key.as_ref().map_or(0, |s| 2 + s.len())
+                        + 2
+                        + u.comment.len(),
+                )
+                .ok_or(CodecError::TooLarge)?;
+            Ok(len)
         }
     }
 }
@@ -1349,8 +1792,25 @@ fn write_payload(payload: &Payload, buf: &mut [u8], pos: &mut usize) -> Result<(
         inner,
         custom_fields,
         hotp,
+        urls,
+        notes,
     } = payload
     {
+        if !urls.is_empty() || !notes.is_empty() {
+            write_u8(buf, pos, CODEC_VERSION_V3)?;
+            write_u8(buf, pos, profile_tag::SECRET)?;
+            write_inner_body(inner, buf, pos)?;
+            write_custom_fields(buf, pos, custom_fields)?;
+            write_u8(
+                buf,
+                pos,
+                u8::try_from(urls.len()).map_err(|_| CodecError::TooLarge)?,
+            )?;
+            for u in urls {
+                write_u16_bytes(buf, pos, u.as_bytes())?;
+            }
+            return write_u32_bytes(buf, pos, notes.expose());
+        }
         write_u8(buf, pos, CODEC_VERSION_V2)?;
         write_u8(buf, pos, inner.profile_tag())?;
         write_inner_body(inner, buf, pos)?;
@@ -1525,6 +1985,23 @@ fn write_key(body: &KeyBody, buf: &mut [u8], pos: &mut usize) -> Result<(), Code
                 }
             }
             Ok(())
+        }
+        KeyBodyFormat::Unified(u) => {
+            write_u8(buf, pos, 0x03)?;
+            write_u8(buf, pos, u.key_kind.to_byte())?;
+            if let Some(pk) = &u.public_key {
+                write_u8(buf, pos, 1)?;
+                write_u16_bytes(buf, pos, pk)?;
+            } else {
+                write_u8(buf, pos, 0)?;
+            }
+            if let Some(sk) = &u.private_key {
+                write_u8(buf, pos, 1)?;
+                write_u16_bytes(buf, pos, sk.expose())?;
+            } else {
+                write_u8(buf, pos, 0)?;
+            }
+            write_u16_bytes(buf, pos, u.comment.as_bytes())
         }
     }
 }
@@ -1724,7 +2201,7 @@ fn decode_custom_fields(r: &mut Reader<'_>) -> Result<Vec<CustomField>, CodecErr
 }
 
 fn decode_login(r: &mut Reader<'_>) -> Result<LoginBody, CodecError> {
-    let username = r.read_u16_secret(0, 1024)?;
+    let username = r.read_u16_secret(1, 1024)?;
     if std::str::from_utf8(username.expose()).is_err() {
         return Err(CodecError::Refused);
     }
@@ -1893,6 +2370,7 @@ fn decode_key(r: &mut Reader<'_>) -> Result<KeyBody, CodecError> {
                 private,
             }
         }
+        0x03 => decode_unified_key(r, key_usage, visibility)?,
         _ => return Err(CodecError::UnsupportedVersionOrTag),
     };
     Ok(KeyBody {
@@ -1901,6 +2379,39 @@ fn decode_key(r: &mut Reader<'_>) -> Result<KeyBody, CodecError> {
         algorithm,
         format,
     })
+}
+
+fn decode_unified_key(
+    r: &mut Reader<'_>,
+    key_usage: KeyUsage,
+    visibility: KeyVisibility,
+) -> Result<KeyBodyFormat, CodecError> {
+    let key_kind = KeyKind::from_byte(r.read_u8()?).ok_or(CodecError::Refused)?;
+    let public_key = match r.read_u8()? {
+        0 => None,
+        1 => {
+            let pub_len = usize::from(r.read_u16()?);
+            if pub_len == 0 || pub_len > 8192 {
+                return Err(CodecError::Refused);
+            }
+            Some(r.take(pub_len)?.to_vec())
+        }
+        _ => return Err(CodecError::Refused),
+    };
+    let private_key = match r.read_u8()? {
+        0 => None,
+        1 => Some(r.read_u16_secret(1, 32_768)?),
+        _ => return Err(CodecError::Refused),
+    };
+    let comment = r.read_u16_str(0, 256)?;
+    let unified = UnifiedKeyMaterial {
+        key_kind,
+        public_key,
+        private_key,
+        comment,
+    };
+    validate_unified_key(key_usage, visibility, &unified)?;
+    Ok(KeyBodyFormat::Unified(unified))
 }
 
 fn decode_note(r: &mut Reader<'_>) -> Result<NoteBody, CodecError> {
@@ -2257,23 +2768,54 @@ fn measure_extended(
     inner: &Payload,
     custom_fields: &[CustomField],
     hotp: Option<&HotpConfig>,
+    urls: &[SecretText],
+    notes: &SecretBytes,
 ) -> Result<usize, CodecError> {
-    validate_extended_combination(inner, custom_fields, hotp)?;
-    let inner_body_len = match inner {
-        Payload::Secret(b) => measure_secret(b)?,
-        Payload::Certificate(b) => measure_certificate(b)?,
-        Payload::Key(b) => measure_key(b)?,
-        Payload::Login(b) => measure_login(b)?,
-        _ => return Err(CodecError::Refused),
+    if urls.is_empty() && notes.is_empty() {
+        validate_extended_combination(inner, custom_fields, hotp)?;
+        let inner_body_len = match inner {
+            Payload::Secret(b) => measure_secret(b)?,
+            Payload::Certificate(b) => measure_certificate(b)?,
+            Payload::Key(b) => measure_key(b)?,
+            Payload::Login(b) => measure_login(b)?,
+            _ => return Err(CodecError::Refused),
+        };
+        let cf_len = validate_custom_fields(custom_fields)?;
+        let hotp_len = match hotp {
+            Some(h) => 1 + validate_hotp_config(h)?,
+            None => 1,
+        };
+        return inner_body_len
+            .checked_add(cf_len)
+            .and_then(|n| n.checked_add(hotp_len))
+            .ok_or(CodecError::TooLarge);
+    }
+
+    let Payload::Secret(secret_body) = inner else {
+        return Err(CodecError::Refused);
     };
+    if hotp.is_some()
+        || urls.len() > MAX_COLLECTION_ITEMS
+        || std::str::from_utf8(notes.expose()).is_err()
+        || notes.len() > MAX_PAYLOAD_BYTES
+    {
+        return Err(CodecError::Refused);
+    }
+    let inner_body_len = measure_secret(secret_body)?;
     let cf_len = validate_custom_fields(custom_fields)?;
-    let hotp_len = match hotp {
-        Some(h) => 1 + validate_hotp_config(h)?,
-        None => 1,
-    };
+    let mut url_bytes = 1usize;
+    for u in urls {
+        if u.is_empty() || u.len() > 2048 || u.as_bytes().contains(&0) {
+            return Err(CodecError::Refused);
+        }
+        url_bytes = url_bytes
+            .checked_add(2 + u.len())
+            .ok_or(CodecError::TooLarge)?;
+    }
     inner_body_len
         .checked_add(cf_len)
-        .and_then(|n| n.checked_add(hotp_len))
+        .and_then(|n| n.checked_add(url_bytes))
+        .and_then(|n| n.checked_add(4 + notes.len()))
         .ok_or(CodecError::TooLarge)
 }
 
@@ -2320,5 +2862,53 @@ fn decode_extended(r: &mut Reader<'_>) -> Result<Payload, CodecError> {
         inner: Box::new(inner),
         custom_fields,
         hotp,
+        urls: Vec::new(),
+        notes: SecretBytes::new(Vec::new()),
+    })
+}
+
+fn decode_v3(r: &mut Reader<'_>) -> Result<Payload, CodecError> {
+    let inner_tag = r.read_u8()?;
+    let secret = match inner_tag {
+        profile_tag::SECRET => decode_secret(r)?,
+        profile_tag::LOGIN
+        | profile_tag::CERTIFICATE
+        | profile_tag::KEY
+        | profile_tag::NOTE
+        | profile_tag::PASSKEY
+        | profile_tag::SECRET_METADATA
+        | profile_tag::FOLDER_LABEL
+        | profile_tag::WRAPPED_DEK
+        | profile_tag::PRINCIPAL_KEY_BACKUP
+        | profile_tag::WRAPPED_LOCAL_MK
+        | profile_tag::ATTACHMENT_META => return Err(CodecError::Refused),
+        _ => return Err(CodecError::UnsupportedVersionOrTag),
+    };
+    let custom_fields = decode_custom_fields(r)?;
+    let url_count = usize::from(r.read_u8()?);
+    if url_count > MAX_COLLECTION_ITEMS {
+        return Err(CodecError::TooLarge);
+    }
+    let mut urls = Vec::with_capacity(url_count);
+    for _ in 0..url_count {
+        let u = r.read_u16_secret_text(1, 2048)?;
+        if u.as_bytes().contains(&0) {
+            return Err(CodecError::Refused);
+        }
+        urls.push(u);
+    }
+    let notes = r.read_u32_secret(0, MAX_PAYLOAD_BYTES)?;
+    if std::str::from_utf8(notes.expose()).is_err() {
+        return Err(CodecError::Refused);
+    }
+    if urls.is_empty() && notes.is_empty() {
+        return Err(CodecError::Refused);
+    }
+    Ok(Payload::Extended {
+        inner: Box::new(Payload::Secret(secret)),
+        custom_fields,
+        hotp: None,
+        urls,
+        notes,
     })
 }
