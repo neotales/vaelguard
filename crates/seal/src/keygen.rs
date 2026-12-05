@@ -528,11 +528,11 @@ pub fn unified_key_from_pkcs8_der(
             }
             let octets = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
                 .map_err(|_| SealError::Corrupt)?;
-            let seed_arr: [u8; 32] = octets
-                .as_bytes()
-                .try_into()
-                .map_err(|_| SealError::Corrupt)?;
-            let seed = Zeroizing::new(seed_arr);
+            if octets.as_bytes().len() != 32 {
+                return Err(SealError::Corrupt);
+            }
+            let mut seed = Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(octets.as_bytes());
             let sk = SigningKey::from_bytes(&seed);
             let vk_bytes = sk.verifying_key().to_bytes();
             let spki = encode_rfc8410_spki(OID_ED25519, &vk_bytes)?;
@@ -545,11 +545,11 @@ pub fn unified_key_from_pkcs8_der(
             }
             let octets = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
                 .map_err(|_| SealError::Corrupt)?;
-            let raw_arr: [u8; 32] = octets
-                .as_bytes()
-                .try_into()
-                .map_err(|_| SealError::Corrupt)?;
-            let raw_sk = Zeroizing::new(raw_arr);
+            if octets.as_bytes().len() != 32 {
+                return Err(SealError::Corrupt);
+            }
+            let mut raw_sk = Zeroizing::new([0u8; 32]);
+            raw_sk.copy_from_slice(octets.as_bytes());
             let sk = X25519StaticSecret::from(*raw_sk);
             let pk = X25519PublicKey::from(&sk);
             if bool::from(pk.as_bytes().ct_eq(&[0u8; 32])) {
@@ -699,9 +699,15 @@ pub fn decode_plain_private_key_pem(
 
 /// Encode PKCS#8 `PrivateKeyInfo` DER as an unencrypted `PRIVATE KEY` PEM inside [`Zeroizing`].
 ///
+/// Enforces [`validate_pkcs8_fips`] when `fips_mode == true`.
+///
 /// # Errors
-/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], or [`SealError::Corrupt`].
-pub fn encode_pkcs8_plain_pem(pkcs8_der: &[u8]) -> Result<Zeroizing<String>, SealError> {
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], [`SealError::FipsDisallowed`],
+/// or [`SealError::Corrupt`].
+pub fn encode_pkcs8_plain_pem(
+    pkcs8_der: &[u8],
+    fips_mode: bool,
+) -> Result<Zeroizing<String>, SealError> {
     if pkcs8_der.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -709,6 +715,9 @@ pub fn encode_pkcs8_plain_pem(pkcs8_der: &[u8]) -> Result<Zeroizing<String>, Sea
         return Err(SealError::Oversized);
     }
     PrivateKeyInfoRef::from_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
+    if fips_mode {
+        validate_pkcs8_fips(pkcs8_der)?;
+    }
     let pem = pem_rfc7468::encode_string("PRIVATE KEY", pem_rfc7468::LineEnding::LF, pkcs8_der)
         .map_err(|_| SealError::Corrupt)?;
     Ok(Zeroizing::new(pem))

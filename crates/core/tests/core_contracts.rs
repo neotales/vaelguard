@@ -1538,3 +1538,58 @@ fn unified_key_material_codec_and_redaction() {
         CodecError::Refused
     );
 }
+
+#[test]
+fn pgp_public_blob_rejects_private_key_markers_for_both_visibilities() {
+    let valid_pub =
+        b"-----BEGIN PGP PUBLIC KEY BLOCK-----\nmQENBF...\n-----END PGP PUBLIC KEY BLOCK-----";
+    let priv_markers: [&[u8]; 6] = [
+        b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBF...\n-----END PGP PRIVATE KEY BLOCK-----",
+        b"-----begin pgp private key block-----\nlQOYBF...\n-----end pgp private key block-----",
+        b"openssh-key-v1\0bad",
+        &[0x95, 0x01, 0x04, 0x00],
+        &[0xC5, 0x01, 0x04, 0x00],
+        &[0xC7, 0x01, 0x04, 0x00],
+    ];
+
+    for visibility in [KeyVisibility::Public, KeyVisibility::Private] {
+        let make_priv = || {
+            (visibility == KeyVisibility::Private)
+                .then(|| SecretBytes::from_slice(b"pgp-secret-material"))
+        };
+
+        // Valid PGP public key block succeeds for both Public and Private visibility.
+        let ok_payload = Payload::Key(KeyBody {
+            key_usage: KeyUsage::Pgp,
+            visibility,
+            algorithm: KeyKind::Rsa4096.as_str().to_owned(),
+            format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                key_kind: KeyKind::Rsa4096,
+                public_key: Some(valid_pub.to_vec()),
+                private_key: make_priv(),
+                comment: String::new(),
+            }),
+        });
+        let encoded = PayloadCodec::encode(&ok_payload).expect("valid PGP public key encodes");
+        assert!(PayloadCodec::decode(encoded.expose()).is_ok());
+
+        for bad_pub in priv_markers {
+            let bad_payload = Payload::Key(KeyBody {
+                key_usage: KeyUsage::Pgp,
+                visibility,
+                algorithm: KeyKind::Rsa4096.as_str().to_owned(),
+                format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                    key_kind: KeyKind::Rsa4096,
+                    public_key: Some(bad_pub.to_vec()),
+                    private_key: make_priv(),
+                    comment: String::new(),
+                }),
+            });
+            assert_eq!(
+                PayloadCodec::encode(&bad_payload).unwrap_err(),
+                CodecError::Refused,
+                "PGP {visibility:?} must refuse private marker in public_key"
+            );
+        }
+    }
+}

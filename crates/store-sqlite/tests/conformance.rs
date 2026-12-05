@@ -3545,4 +3545,250 @@ async fn migration_v2_to_v3_and_m2b_store_contracts() {
         Err(StoreError::NotFound),
         "rolled-back bundle must leave zero orphan passphrase secret"
     );
+
+    // LOW-05: Downgrading a linked key's visibility or changing SSH usage while active links exist
+    // must be rejected by upsert_key_meta_tx with StoreError::Conflict.
+    let (ssh_key_sec, ssh_ver_id) =
+        shared::make_secret_header(&ctx, None, VaultSecretKind::Key, "keys/linked-ssh", None);
+    let ssh_key_id = ssh_key_sec.id;
+    let ssh_payload = Payload::Key(vaelguard_core::KeyBody {
+        key_usage: vaelguard_core::KeyUsage::Tls,
+        visibility: vaelguard_core::KeyVisibility::Private,
+        algorithm: "ec-p256".to_owned(),
+        format: vaelguard_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"ssh-priv")),
+    });
+    let ssh_cipher = shared::seal_secret_payload(
+        &ctx,
+        VaultSecretKind::Key,
+        ssh_key_id,
+        ssh_ver_id,
+        1,
+        &ssh_payload,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_secret(CreateSecretRequest {
+            secret: ssh_key_sec,
+            version: VaultSecretVersion {
+                id: ssh_ver_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: ssh_key_id,
+                secret_kind: VaultSecretKind::Key,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: ssh_cipher.clone(),
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: Some(vaelguard_core::VaultKeyMeta {
+                secret_id: ssh_key_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                key_usage: vaelguard_core::KeyUsage::Ssh,
+                key_kind: Some(vaelguard_core::KeyKind::EcP256),
+                visibility: vaelguard_core::KeyVisibility::Private,
+                algorithm: "ec-p256".to_owned(),
+                fingerprint: "e".repeat(64),
+                public_blob: Some(vec![0x11u8; 32]),
+                comment: None,
+                revoked_at: None,
+                updated_at: ctx.now,
+                row_version: 1,
+            }),
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create ssh key");
+    let (login_sec, login_ver_id) = shared::make_secret_header(
+        &ctx,
+        None,
+        VaultSecretKind::Login,
+        "logins/uses-ssh-key",
+        None,
+    );
+    let login_id = login_sec.id;
+    let login_cipher = shared::seal_secret_payload(
+        &ctx,
+        VaultSecretKind::Login,
+        login_id,
+        login_ver_id,
+        1,
+        &Payload::Login(vaelguard_core::LoginBody {
+            username: SecretBytes::from_slice(b"ssh-user"),
+            password: SecretBytes::from_slice(b"pw"),
+            totp: None,
+            urls: vec![],
+            recovery_codes: vec![],
+            custom_fields: vec![],
+            notes: SecretBytes::from_slice(b""),
+        }),
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_secret(CreateSecretRequest {
+            secret: login_sec,
+            version: VaultSecretVersion {
+                id: login_ver_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: login_id,
+                secret_kind: VaultSecretKind::Login,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: login_cipher,
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create login");
+    store
+        .create_secret_link(
+            &vaelguard_core::VaultSecretLink {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                link_kind: vaelguard_core::SecretLinkKind::LoginSshKey,
+                source_id: login_id,
+                source_kind: VaultSecretKind::Login,
+                target_id: ssh_key_id,
+                target_kind: VaultSecretKind::Key,
+                created_at: ctx.now,
+            },
+            None,
+        )
+        .await
+        .expect("link login -> ssh key");
+
+    let ssh_header = store
+        .get_secret(ctx.tenant_id, ctx.vault_id, ssh_key_id)
+        .await
+        .expect("ssh header");
+    let v2_id = Id::now_v7();
+    // Downgrade Private -> Public while linked: Conflict.
+    assert_eq!(
+        store
+            .put_secret_version(vaelguard_core::PutSecretVersionRequest {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: ssh_key_id,
+                new_version: VaultSecretVersion {
+                    id: v2_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    secret_id: ssh_key_id,
+                    secret_kind: VaultSecretKind::Key,
+                    version_num: 2,
+                    dek_id: ctx.dek_id,
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_id: None,
+                    outer_dek_epoch: None,
+                    ciphertext: ssh_cipher.clone(),
+                    field_manifest: None,
+                    created_by_kind: ActorKind::User,
+                    created_by_id: Some(tid),
+                    created_at: ctx.now,
+                },
+                new_folder_id: None,
+                new_path: ssh_header.path.clone(),
+                new_title: None,
+                new_metadata_cipher: ssh_header.metadata_cipher.clone(),
+                key_meta: Some(vaelguard_core::VaultKeyMeta {
+                    secret_id: ssh_key_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    key_usage: vaelguard_core::KeyUsage::Ssh,
+                    key_kind: Some(vaelguard_core::KeyKind::EcP256),
+                    visibility: vaelguard_core::KeyVisibility::Public,
+                    algorithm: "ec-p256".to_owned(),
+                    fingerprint: "e".repeat(64),
+                    public_blob: Some(vec![0x11u8; 32]),
+                    comment: None,
+                    revoked_at: None,
+                    updated_at: ctx.now,
+                    row_version: 2,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+                updated_by_kind: ActorKind::User,
+                updated_by_id: Some(tid),
+                expected_row_version: ssh_header.row_version,
+                now: ctx.now,
+                audit: None,
+            })
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+    // Change usage Ssh -> Tls while login_ssh_key link exists: Conflict.
+    assert_eq!(
+        store
+            .put_secret_version(vaelguard_core::PutSecretVersionRequest {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: ssh_key_id,
+                new_version: VaultSecretVersion {
+                    id: Id::now_v7(),
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    secret_id: ssh_key_id,
+                    secret_kind: VaultSecretKind::Key,
+                    version_num: 2,
+                    dek_id: ctx.dek_id,
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_id: None,
+                    outer_dek_epoch: None,
+                    ciphertext: ssh_cipher,
+                    field_manifest: None,
+                    created_by_kind: ActorKind::User,
+                    created_by_id: Some(tid),
+                    created_at: ctx.now,
+                },
+                new_folder_id: None,
+                new_path: ssh_header.path.clone(),
+                new_title: None,
+                new_metadata_cipher: ssh_header.metadata_cipher.clone(),
+                key_meta: Some(vaelguard_core::VaultKeyMeta {
+                    secret_id: ssh_key_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    key_usage: vaelguard_core::KeyUsage::Tls,
+                    key_kind: Some(vaelguard_core::KeyKind::EcP256),
+                    visibility: vaelguard_core::KeyVisibility::Private,
+                    algorithm: "ec-p256".to_owned(),
+                    fingerprint: "e".repeat(64),
+                    public_blob: Some(vec![0x11u8; 32]),
+                    comment: None,
+                    revoked_at: None,
+                    updated_at: ctx.now,
+                    row_version: 2,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+                updated_by_kind: ActorKind::User,
+                updated_by_id: Some(tid),
+                expected_row_version: ssh_header.row_version,
+                now: ctx.now,
+                audit: None,
+            })
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
 }

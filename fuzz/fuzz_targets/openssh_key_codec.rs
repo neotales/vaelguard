@@ -3,17 +3,34 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use vaelguard_core::{KeyKind, KeyUsage};
 use vaelguard_seal::{
-    decrypt_openssh_private_key, encrypt_openssh_private_key_with_rounds, format_openssh_public_key,
+    convert_unified_public_key_for_usage, decrypt_openssh_private_key,
+    encrypt_openssh_private_key_with_rounds, format_openssh_public_key,
+    is_openssh_private_key_encrypted, openssh_pub_to_spki,
 };
 
 fuzz_target!(|data: &[u8]| {
+    let _ = is_openssh_private_key_encrypted(data);
+    for kind in [
+        KeyKind::Ed25519,
+        KeyKind::X25519,
+        KeyKind::EcP256,
+        KeyKind::EcP384,
+        KeyKind::EcP521,
+        KeyKind::Rsa2048,
+        KeyKind::Rsa3072,
+        KeyKind::Rsa4096,
+    ] {
+        let _ = openssh_pub_to_spki(kind, data);
+    }
+
     for (pass, fips) in [
         (None, false),
         (Some(b"fuzz-pass".as_slice()), false),
         (Some(b"fuzz-pass".as_slice()), true),
     ] {
-        if let Ok(mat) = decrypt_openssh_private_key(data, pass, fips) {
+        if let Ok(mut mat) = decrypt_openssh_private_key(data, pass, fips) {
             assert!(mat.private_key.is_some());
             assert!(mat.public_key.is_some());
             let dbg = format!("{mat:?}");
@@ -26,6 +43,7 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(reparsed.public_key, mat.public_key);
                 assert_eq!(reparsed.comment, mat.comment);
             }
+            let _ = convert_unified_public_key_for_usage(&mut mat, KeyUsage::Tls, fips);
         }
     }
 });

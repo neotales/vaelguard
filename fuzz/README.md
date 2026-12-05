@@ -10,7 +10,7 @@
 6. `local_unlock_slot_codec` — `FactorManifest::decode` and pre-KDF `unlock_local_mk` rejection.
 7. `grant_permissions_and_manifest` — `parse_canonical_permissions`, `parse_field_manifest`, RFC3339 microsecond timestamp parsing, and `validate_sqlite_open_path` (including arbitrary non-UTF-8 `OsStr` bytes on Unix).
 8. `api_filter_and_bounds` — `vaelguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_delete_secret_query`, `parse_optional_secret_id_query`).
-9. `key_import_parsers` — `vaelguard::key_import` certificate and SSH key untrusted byte parsers (`detect_cert_encoding`, `split_pem_cert_blocks`, `decode_openssh_cert_bytes`, `parse_openssh_public_blob`, `parse_openssh_private_key`).
+9. `key_import_parsers` — `vaelguard::key_import` and `vaelguard_seal` untrusted byte parsers (`detect_cert_encoding`, `split_pem_cert_blocks`, `decode_openssh_cert_bytes`, `parse_openssh_public_blob`, `parse_openssh_private_key`, `parse_age_secret_key`, `decode_plain_private_key_pem`, `unified_key_from_pkcs8_der`, `is_openssh_private_key_encrypted`, `openssh_pub_to_spki`, `is_pfx_der`, `decode_cert_pem_to_der`, `extract_pem_cert_chain`).
 10. `otpauth_uri_parser` — strict `&str`-slicing `OtpAuthUri::parse`, Base32 secret/period/counter bounds, and `[redacted]` `Debug`.
 11. `icon_image_validator` — `validate_and_normalize_icon` (PNG `zTXt` bomb / JPEG dimension bounds, RGBA8 canonical PNG re-encode stability).
 12. `agent_policy_matcher` — `parse_agent_allowed_fields`, `parse_agent_allowed_commands`, `parse_agent_policy_ids`, `validate_local_factor_hint_json`, and `evaluate_agent_policies` invariants.
@@ -21,9 +21,9 @@
 17. `vgdb1_container_parser` — `VGDB1` container header parsing (`verify_vgdb1_header_only`, `Vgdb1Header::decode_unverified`), `FIPS_MODE` gating, `FactorManifest` FIPS descriptors (`PasswordPbkdf2` / `KeyFileSha256`, `password_count <= 1`), and Suite 1/2/3 round-trips & tamper rejection.
 18. `dotenv_parser` — pure byte-cursor `.env` parser (`parse_dotenv_bytes`), variable key validation (`validate_dotenv_key`), size/entry/value bounds, and redacted `Debug` sentinel checks.
 19. `shell_config_parser` — `.vaelguard.toml` parser (`parse_shell_config_toml`), `shell_trust.json` parser (`parse_shell_trust_json`), `__VAELGUARD_EXPORTED` parser (`parse_exported_env_names`), and unified `validate_shell_env_var` blocklist enforcement.
-20. `pkcs12_parser` — bounded PBES2 PKCS#8 PEM/DER and RFC 7292 PKCS#12/PFX parsers (`decrypt_pkcs8_encrypted_pem`, `decrypt_pkcs8_encrypted_der`, `open_pfx`).
-21. `openssh_key_codec` — bounded `openssh-key-v1` parser/decryptor and encryptor/formatter (`decrypt_openssh_private_key`, `encrypt_openssh_private_key_with_rounds`, `format_openssh_public_key`).
-22. `x509_cert_inspector` — bounded X.509 PEM/DER and OpenSSH certificate metadata inspector and SPKI matcher (`detect_cert_encoding`, `parse_cert_metadata`, `extract_leaf_spki_der`, `spki_matches_private_key_der`).
+20. `pkcs12_parser` — bounded PBES2/plain PKCS#8 PEM/DER, `unified_key_from_pkcs8_der`, and RFC 7292 PKCS#12/PFX parsers (`is_pfx_der`, `decode_plain_private_key_pem`, `unified_key_from_pkcs8_der`, `decrypt_pkcs8_encrypted_pem`, `decrypt_pkcs8_encrypted_der`, `open_pfx`).
+21. `openssh_key_codec` — bounded `openssh-key-v1` header/decryptor and encryptor/SPKI formatter (`is_openssh_private_key_encrypted`, `openssh_pub_to_spki`, `decrypt_openssh_private_key`, `encrypt_openssh_private_key_with_rounds`, `format_openssh_public_key`, `convert_unified_public_key_for_usage`).
+22. `x509_cert_inspector` — bounded X.509 PEM/DER and OpenSSH certificate metadata inspector, PEM chain extractor, and SPKI matcher (`detect_cert_encoding`, `decode_cert_pem_to_der`, `extract_pem_cert_chain`, `parse_cert_metadata`, `extract_leaf_spki_der`, `spki_matches_private_key_der`).
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

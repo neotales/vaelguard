@@ -632,6 +632,11 @@ fn parse_safe_contents(
             let cert_bag =
                 CertBagRef::from_der(&bag.bag_value_der).map_err(|_| SealError::Corrupt)?;
             if cert_bag.cert_id == OID_PKCS9_X509_CERT {
+                let (rem, _) = x509_parser::parse_x509_certificate(cert_bag.cert_value)
+                    .map_err(|_| SealError::Corrupt)?;
+                if !rem.is_empty() {
+                    return Err(SealError::Corrupt);
+                }
                 certs.push(cert_bag.cert_value.to_vec());
             }
         }

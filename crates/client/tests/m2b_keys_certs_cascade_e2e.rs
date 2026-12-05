@@ -1212,3 +1212,325 @@ async fn folder_path_cascade_and_full_version_history_parity() {
         .fingerprint;
     assert_eq!(key_v3_fp, key_v1_fp);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey_restore() {
+    use ed25519_dalek::SigningKey;
+    use vaelguard_core::{KeyBytes, PasskeyAlg, PasskeyBody, Timestamp};
+    use vaelguard_seal::encode_pkcs8_plain_pem;
+
+    let dir = TempDir::new().expect("tempdir");
+    let db_path = dir.path().join("m2b-lows.vgdb");
+    let pass = SecretBytes::from_slice(b"correct horse battery staple");
+
+    let client = LocalVaultClient::init_vgdb(
+        &db_path,
+        "primary",
+        &[LocalFactorInput::Password(&pass)],
+        TEST_PASS_PARAMS,
+        false,
+    )
+    .await
+    .expect("init_vgdb");
+    let vault = client
+        .get_vault_by_slug("default")
+        .await
+        .expect("default vault");
+
+    // LOW-03: X25519 PKCS#8 plain PEM import succeeds (both default Pgp and explicit Age).
+    let x25519_u =
+        into_unified(generate_key(KeyKind::X25519, KeyUsage::Pgp, "", false).expect("x25519"));
+    let x25519_pem = encode_pkcs8_plain_pem(x25519_u.private_key.as_ref().unwrap().expose(), false)
+        .expect("encode x25519 pkcs8 pem");
+    let out_x_pgp = client
+        .import_key_or_cert_bundle(
+            vault.id,
+            None,
+            "Imported X25519 PGP",
+            x25519_pem.as_bytes(),
+            None,
+            ImportPassphraseSource::None,
+            vec![],
+            None,
+        )
+        .await
+        .expect("LOW-03: X25519 PKCS#8 import with default usage succeeds");
+    let x_pgp = out_x_pgp.key.expect("key imported");
+    assert_eq!(x_pgp.key_usage, Some(KeyUsage::Pgp));
+    assert_eq!(x_pgp.key_kind, Some(KeyKind::X25519));
+
+    let out_x_age = client
+        .import_key_or_cert_bundle(
+            vault.id,
+            None,
+            "Imported X25519 Age",
+            x25519_pem.as_bytes(),
+            Some(KeyUsage::Age),
+            ImportPassphraseSource::None,
+            vec![],
+            None,
+        )
+        .await
+        .expect("LOW-03: X25519 PKCS#8 import as Age succeeds");
+    assert_eq!(out_x_age.key.expect("age").key_usage, Some(KeyUsage::Age));
+
+    // LOW-05: LinkedSecretWithOverride rejects expired passphrase secrets.
+    let expired_pp = client
+        .create_secret_payload(
+            vault.id,
+            None,
+            "secrets/expired-pp",
+            Some("Expired Passphrase"),
+            vec![],
+            None,
+            None,
+            false,
+            Some(Timestamp::from_unix_timestamp(1_000_000_000).expect("past ts")),
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"old-pass"))),
+            None,
+            None,
+        )
+        .await
+        .expect("create expired pp");
+    let p256_u =
+        into_unified(generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).expect("p256"));
+    let enc_p256_pem = encrypt_pkcs8_pem_with_iterations(
+        p256_u.private_key.as_ref().unwrap().expose(),
+        b"override-pass",
+        10,
+        false,
+    )
+    .expect("enc p256");
+    let exp_err = client
+        .import_key_or_cert_bundle(
+            vault.id,
+            None,
+            "Should Fail Expired PP",
+            enc_p256_pem.as_bytes(),
+            Some(KeyUsage::Tls),
+            ImportPassphraseSource::LinkedSecretWithOverride {
+                secret_id: expired_pp.id,
+                override_passphrase: SecretText::new("override-pass"),
+            },
+            vec![],
+            None,
+        )
+        .await
+        .expect_err("LOW-05: expired passphrase secret must be rejected");
+    assert!(matches!(exp_err, ClientError::Conflict));
+
+    // LOW-06: Same-slug folder cascade with shifted `-2` path succeeds atomically.
+    let folder = client
+        .create_group(vault.id, None, "SwapFolder", None, None)
+        .await
+        .expect("create SwapFolder");
+    let item_first = client
+        .create_secret_payload(
+            vault.id,
+            Some(folder.id),
+            "swapfolder/doc",
+            Some("Doc"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"first"))),
+            None,
+            None,
+        )
+        .await
+        .expect("item first");
+    let item_second = client
+        .create_secret_payload(
+            vault.id,
+            Some(folder.id),
+            "swapfolder/doc-2",
+            Some("Doc"),
+            vec![],
+            None,
+            None,
+            false,
+            None,
+            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"second"))),
+            None,
+            None,
+        )
+        .await
+        .expect("item second");
+    // Swap their paths via move_or_rename_secret so the older item holds `-2` and the newer holds `doc`,
+    // then rename the folder to trigger a same-slug cascade path swap!
+    let item_first_tmp = client
+        .move_or_rename_secret(
+            vault.id,
+            item_first.id,
+            Some(folder.id),
+            "Doc-Tmp",
+            item_first.row_version,
+        )
+        .await
+        .expect("move first to tmp");
+    let item_second_main = client
+        .move_or_rename_secret(
+            vault.id,
+            item_second.id,
+            Some(folder.id),
+            "Doc",
+            item_second.row_version,
+        )
+        .await
+        .expect("move second to Doc");
+    let _item_first_two = client
+        .move_or_rename_secret(
+            vault.id,
+            item_first.id,
+            Some(folder.id),
+            "Doc",
+            item_first_tmp.row_version,
+        )
+        .await
+        .expect("move first to Doc-2");
+    assert_eq!(item_second_main.path.as_str(), "swapfolder/doc");
+    let sync_seq = client
+        .rename_or_move_folder(
+            vault.id,
+            folder.id,
+            None,
+            "SwapFolder",
+            None,
+            None,
+            folder.row_version,
+        )
+        .await
+        .expect("LOW-06: same-slug cascade path swap must not hit UNIQUE conflict");
+    assert!(sync_seq > 0);
+
+    // LOW-01: Passkey create/update/restore atomically keeps vault_passkey_index synced.
+    let pk_seed_1 = [0x51u8; 32];
+    let pk_pub_1 = SigningKey::from_bytes(&pk_seed_1)
+        .verifying_key()
+        .to_bytes()
+        .to_vec();
+    let pk_v1 = client
+        .create_passkey(
+            vault.id,
+            None,
+            "auth/restore-pk",
+            Some("Restore Passkey"),
+            PasskeyBody {
+                rp_id: SecretText::new("v1.rp.example"),
+                rp_name: SecretText::new("V1 RP"),
+                user_name: SecretText::new("alice"),
+                user_handle: SecretBytes::from_slice(b"u1"),
+                credential_id: SecretBytes::from_slice(b"cred-v1"),
+                alg: PasskeyAlg::Ed25519,
+                private_key: KeyBytes::new(pk_seed_1),
+                public_key: pk_pub_1,
+                sign_count: 0,
+                backup_eligible: false,
+                backup_state: false,
+                custom_fields: vec![],
+            },
+        )
+        .await
+        .expect("create passkey v1");
+    let pk_seed_2 = [0x52u8; 32];
+    let pk_pub_2 = SigningKey::from_bytes(&pk_seed_2)
+        .verifying_key()
+        .to_bytes()
+        .to_vec();
+    let pk_v2 = client
+        .update_secret_payload(
+            vault.id,
+            pk_v1.id,
+            None,
+            "auth/restore-pk",
+            Some("Restore Passkey"),
+            vec![],
+            None,
+            Payload::Passkey(PasskeyBody {
+                rp_id: SecretText::new("v2.rp.example"),
+                rp_name: SecretText::new("V2 RP"),
+                user_name: SecretText::new("alice"),
+                user_handle: SecretBytes::from_slice(b"u1"),
+                credential_id: SecretBytes::from_slice(b"cred-v2"),
+                alg: PasskeyAlg::Ed25519,
+                private_key: KeyBytes::new(pk_seed_2),
+                public_key: pk_pub_2,
+                sign_count: 1,
+                backup_eligible: false,
+                backup_state: false,
+                custom_fields: vec![],
+            }),
+            None,
+            None,
+            pk_v1.row_version,
+        )
+        .await
+        .expect("update passkey v2");
+    assert_eq!(
+        client
+            .list_passkeys_by_rp(vault.id, "v2.rp.example")
+            .await
+            .expect("lookup v2")
+            .len(),
+        1
+    );
+    let pk_v3 = client
+        .restore_secret_version(vault.id, pk_v1.id, 1, pk_v2.row_version)
+        .await
+        .expect("restore passkey v1");
+    assert_eq!(pk_v3.current_version_num, 3);
+    assert_eq!(
+        client
+            .list_passkeys_by_rp(vault.id, "v1.rp.example")
+            .await
+            .expect("lookup restored v1")
+            .len(),
+        1
+    );
+
+    // LOW-02: Export into a newly created nested directory verifies 0700 parent + 0600 file.
+    let nested_export = dir.path().join("nested_exports/p256.pem");
+    let (p256_dto, _) = client
+        .generate_and_store_key(
+            vault.id,
+            None,
+            "Export P256",
+            KeyKind::EcP256,
+            KeyUsage::Tls,
+            "",
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .expect("gen p256");
+    client
+        .export_key_or_cert(
+            vault.id,
+            p256_dto.id,
+            KeyOrCertExportFormat::Pkcs8PlainPem,
+            None,
+            &nested_export,
+        )
+        .await
+        .expect("LOW-02 export to nested dir");
+    assert_eq!(
+        std::fs::symlink_metadata(&nested_export)
+            .expect("stat file")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(nested_export.parent().unwrap())
+            .expect("stat parent")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}

@@ -83,7 +83,7 @@ pub use keygen::{
 pub use openssh_key::{
     DEFAULT_OPENSSH_BCRYPT_ROUNDS, MAX_OPENSSH_BCRYPT_ROUNDS, decrypt_openssh_private_key,
     encrypt_openssh_private_key, encrypt_openssh_private_key_with_rounds,
-    format_openssh_public_key, is_openssh_private_key_encrypted,
+    format_openssh_public_key, is_openssh_private_key_encrypted, openssh_pub_to_spki,
 };
 pub use otp::{
     MAX_OTP_SECRET_BYTES, MAX_OTPAUTH_URI_BYTES, MIN_OTP_SECRET_BYTES, OtpAlgorithm, OtpAuthUri,

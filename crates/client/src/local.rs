@@ -50,7 +50,7 @@ use vaelguard_seal::{
     format_openssh_public_key, generate_key, is_openssh_private_key_encrypted, is_pfx_der,
     open_pfx, open_vgdb1_container, parse_age_secret_key, parse_cert_metadata,
     seal_local_mk_with_manifest_fips, spki_matches_private_key_der, unified_key_from_pkcs8_der,
-    unlock_local_mk, validate_slot_label, validate_totp_alg_fips,
+    unlock_local_mk, validate_pkcs8_fips, validate_slot_label, validate_totp_alg_fips,
 };
 use vaelguard_store_sqlite::{
     BatchPersistGuard, FipsResealBatch, OpenOptions, RamSqlitePool, SqliteVaultStore,
@@ -1445,6 +1445,7 @@ impl LocalVaultClient {
                 {
                     let alg_lower = km.algorithm.to_ascii_lowercase();
                     if km.key_usage == KeyUsage::Age
+                        || km.key_kind.is_some_and(|k| !k.is_fips_allowed())
                         || alg_lower.contains("ed25519")
                         || alg_lower.contains("x25519")
                         || alg_lower == "age"
@@ -2921,23 +2922,9 @@ impl LocalVaultClient {
 
         let cert_meta_in = if existing.secret_kind == VaultSecretKind::Certificate {
             if let Payload::Certificate(cb) = unwrap_extended_inner(&restored_payload) {
-                if let Ok(parsed) = parse_cert_metadata(&cb.leaf, Some(cb.encoding)) {
-                    Some(cert_meta_input_from_parsed(&parsed)?)
-                } else {
-                    let prev = self
-                        .store
-                        .read_cert_meta(self.local_tenant_id, vault_id, secret_id)
-                        .await?;
-                    Some(CertMetaInputDto {
-                        encoding: Some(cb.encoding),
-                        fingerprint: Some(sha256_hex_lower(&cb.leaf)),
-                        subject: prev.subject,
-                        issuer: prev.issuer,
-                        serial: prev.serial,
-                        not_before: format_rfc3339_micros(prev.not_before)?,
-                        not_after: format_rfc3339_micros(prev.not_after)?,
-                    })
-                }
+                let parsed = parse_cert_metadata(&cb.leaf, Some(cb.encoding))
+                    .map_err(|_| ClientError::InvalidInput("restored certificate is invalid"))?;
+                Some(cert_meta_input_from_parsed(&parsed)?)
             } else {
                 None
             }
@@ -3044,38 +3031,42 @@ impl LocalVaultClient {
             Some(secret_id),
             now,
         );
+        let passkey_idx =
+            if let Payload::Passkey(ref pk) = *unwrap_extended_inner(&restored_payload) {
+                Some(build_passkey_index(
+                    &cur_dek,
+                    self.local_tenant_id,
+                    vault_id,
+                    secret_id,
+                    vault.current_dek_epoch,
+                    pk,
+                )?)
+            } else {
+                None
+            };
         self.store
-            .put_secret_version(PutSecretVersionRequest {
-                tenant_id: self.local_tenant_id,
-                vault_id,
-                secret_id,
-                new_version,
-                new_folder_id: existing.folder_id,
-                new_path: existing.path.clone(),
-                new_title: None,
-                new_metadata_cipher: metadata_cipher,
-                key_meta,
-                cert_meta,
-                login_index,
-                updated_by_kind: ActorKind::User,
-                updated_by_id: Some(self.local_tenant_id),
-                expected_row_version,
-                now,
-                audit: Some(audit),
-            })
+            .put_secret_version_with_passkey_index(
+                PutSecretVersionRequest {
+                    tenant_id: self.local_tenant_id,
+                    vault_id,
+                    secret_id,
+                    new_version,
+                    new_folder_id: existing.folder_id,
+                    new_path: existing.path.clone(),
+                    new_title: None,
+                    new_metadata_cipher: metadata_cipher,
+                    key_meta,
+                    cert_meta,
+                    login_index,
+                    updated_by_kind: ActorKind::User,
+                    updated_by_id: Some(self.local_tenant_id),
+                    expected_row_version,
+                    now,
+                    audit: Some(audit),
+                },
+                passkey_idx.as_ref(),
+            )
             .await?;
-
-        if let Payload::Passkey(ref pk) = *unwrap_extended_inner(&restored_payload) {
-            let pk_idx = build_passkey_index(
-                &cur_dek,
-                self.local_tenant_id,
-                vault_id,
-                secret_id,
-                vault.current_dek_epoch,
-                pk,
-            )?;
-            self.store.upsert_passkey_index(&pk_idx).await?;
-        }
 
         let updated = self
             .store
@@ -3747,8 +3738,8 @@ impl LocalVaultClient {
             }
         }
 
-        // Process live subtree items first so they reserve canonical paths ahead of trashed items.
-        subtree_items.sort_by_key(|item| item.deleted_at.is_some());
+        // Process live subtree items first in deterministic creation order so suffix allocation is stable.
+        subtree_items.sort_by_key(|item| (item.deleted_at.is_some(), item.created_at, item.id));
 
         let mut descendant_updates = Vec::with_capacity(subtree_items.len());
         for item in subtree_items {
@@ -4218,12 +4209,7 @@ impl LocalVaultClient {
                         .store
                         .get_secret(self.local_tenant_id, vault_id, secret_id)
                         .await?;
-                    if existing_pp.secret_kind != VaultSecretKind::Secret
-                        || existing_pp.deleted_at.is_some()
-                        || existing_pp.disabled
-                    {
-                        return Err(ClientError::Conflict);
-                    }
+                    ensure_passphrase_secret_eligible(&existing_pp, now)?;
                     let pp_dek = self
                         .unwrap_vault_dek(vault_id, existing_pp.dek_epoch)
                         .await?;
@@ -4655,6 +4641,12 @@ impl LocalVaultClient {
                         "key algorithm is not compatible with PKCS#12 PFX export",
                     ));
                 }
+                enforce_export_key_fips(
+                    self.is_fips_mode(),
+                    unified.key_kind,
+                    key_usage,
+                    Some(priv_der.expose()),
+                )?;
                 let fips = self.fips_mode;
                 let priv_der_copy = Zeroizing::new(priv_der.expose().to_vec());
                 let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
@@ -4745,6 +4737,12 @@ impl LocalVaultClient {
                     let kb = into_key_body(payload)?;
                     extract_unified_for_export(kb)?
                 };
+                enforce_export_key_fips(
+                    self.is_fips_mode(),
+                    unified.key_kind,
+                    km.key_usage,
+                    unified.private_key.as_ref().map(SecretBytes::expose),
+                )?;
                 match format {
                     KeyOrCertExportFormat::OpenSshPublicLine => {
                         let line = format_openssh_public_key(&unified)?;
@@ -4805,6 +4803,12 @@ impl LocalVaultClient {
                     .ok_or(ClientError::InvalidInput(
                         "public-only key has no private key",
                     ))?;
+                enforce_export_key_fips(
+                    self.is_fips_mode(),
+                    unified.key_kind,
+                    key_usage,
+                    Some(priv_bytes.expose()),
+                )?;
                 match format {
                     KeyOrCertExportFormat::AgeIdentity => {
                         if key_usage != KeyUsage::Age {
@@ -4822,7 +4826,7 @@ impl LocalVaultClient {
                                 "key cannot be exported as PKCS#8 PEM",
                             ));
                         }
-                        let pem = encode_pkcs8_plain_pem(priv_bytes.expose())?;
+                        let pem = encode_pkcs8_plain_pem(priv_bytes.expose(), self.is_fips_mode())?;
                         Zeroizing::new(pem.as_bytes().to_vec())
                     }
                     KeyOrCertExportFormat::Pkcs8EncryptedPem => {
@@ -5058,12 +5062,8 @@ impl LocalVaultClient {
                     .store
                     .get_secret(self.local_tenant_id, vault_id, *secret_id)
                     .await?;
-                if secret.secret_kind != VaultSecretKind::Secret
-                    || secret.deleted_at.is_some()
-                    || secret.disabled
-                {
-                    return Err(ClientError::Conflict);
-                }
+                let now = floor_micros(Timestamp::now_utc())?;
+                ensure_passphrase_secret_eligible(&secret, now)?;
                 Ok(override_passphrase.clone())
             }
             ImportPassphraseSource::LinkedSecret { secret_id } => {
@@ -5083,13 +5083,7 @@ impl LocalVaultClient {
             .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let now = floor_micros(Timestamp::now_utc())?;
-        if secret.secret_kind != VaultSecretKind::Secret
-            || secret.deleted_at.is_some()
-            || secret.disabled
-            || secret.expires_at.is_some_and(|exp| exp <= now)
-        {
-            return Err(ClientError::Conflict);
-        }
+        ensure_passphrase_secret_eligible(&secret, now)?;
         let payload = self
             .reveal_secret_payload_raw(vault_id, secret_id, None, true)
             .await?;
@@ -5168,17 +5162,14 @@ impl LocalVaultClient {
             let mut unified = tokio::task::spawn_blocking(
                 move || -> Result<(KeyUsage, UnifiedKeyMaterial), SealError> {
                     let pkcs8_der = decrypt_pkcs8_encrypted_pem(&raw_copy, &pp_bytes, fips)?;
-                    let mut u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Tls, "", fips)?;
-                    let usage = key_usage_hint.unwrap_or_else(|| {
-                        if u.key_kind == CoreKeyKind::X25519 {
-                            KeyUsage::Pgp
-                        } else {
-                            KeyUsage::Tls
-                        }
-                    });
-                    if usage == KeyUsage::Age && u.key_kind == CoreKeyKind::X25519 {
-                        u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Age, "", fips)?;
+                    let initial_usage = key_usage_hint.unwrap_or(KeyUsage::Pgp);
+                    let mut u = unified_key_from_pkcs8_der(&pkcs8_der, initial_usage, "", fips)?;
+                    let usage = key_usage_hint.unwrap_or(if u.key_kind == CoreKeyKind::X25519 {
+                        KeyUsage::Pgp
                     } else {
+                        KeyUsage::Tls
+                    });
+                    if key_usage_hint.is_none() {
                         convert_unified_public_key_for_usage(&mut u, usage, fips)?;
                     }
                     Ok((usage, u))
@@ -5204,17 +5195,14 @@ impl LocalVaultClient {
                 ));
             }
             let pkcs8_der = decode_plain_private_key_pem(raw_bytes, fips)?;
-            let mut u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Tls, "", fips)?;
-            let usage = key_usage_hint.unwrap_or_else(|| {
-                if u.key_kind == CoreKeyKind::X25519 {
-                    KeyUsage::Pgp
-                } else {
-                    KeyUsage::Tls
-                }
-            });
-            if usage == KeyUsage::Age && u.key_kind == CoreKeyKind::X25519 {
-                u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Age, "", fips)?;
+            let initial_usage = key_usage_hint.unwrap_or(KeyUsage::Pgp);
+            let mut u = unified_key_from_pkcs8_der(&pkcs8_der, initial_usage, "", fips)?;
+            let usage = key_usage_hint.unwrap_or(if u.key_kind == CoreKeyKind::X25519 {
+                KeyUsage::Pgp
             } else {
+                KeyUsage::Tls
+            });
+            if key_usage_hint.is_none() {
                 convert_unified_public_key_for_usage(&mut u, usage, fips)?;
             }
             return Ok(ParsedImportBundle {
@@ -6114,28 +6102,31 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
             &payload,
         )?;
-        self.store
-            .create_secret(CreateSecretRequest {
-                secret: secret.clone(),
-                version,
-                key_meta,
-                cert_meta,
-                login_index,
-                audit: Some(audit),
-            })
-            .await?;
-
-        if let Payload::Passkey(ref pk) = payload {
-            let pk_idx = build_passkey_index(
+        let passkey_idx = if let Payload::Passkey(ref pk) = payload {
+            Some(build_passkey_index(
                 &dek,
                 self.local_tenant_id,
                 vault_id,
                 secret_id,
                 vault.current_dek_epoch,
                 pk,
-            )?;
-            self.store.upsert_passkey_index(&pk_idx).await?;
-        }
+            )?)
+        } else {
+            None
+        };
+        self.store
+            .create_secret_with_passkey_index(
+                CreateSecretRequest {
+                    secret: secret.clone(),
+                    version,
+                    key_meta,
+                    cert_meta,
+                    login_index,
+                    audit: Some(audit),
+                },
+                passkey_idx.as_ref(),
+            )
+            .await?;
 
         Ok(secret)
     }
@@ -6313,38 +6304,41 @@ impl LocalVaultClient {
             vault.current_dek_epoch,
             &payload,
         )?;
-        self.store
-            .put_secret_version(PutSecretVersionRequest {
-                tenant_id: self.local_tenant_id,
-                vault_id,
-                secret_id,
-                new_version,
-                new_folder_id: folder_id,
-                new_path,
-                new_title: None,
-                new_metadata_cipher: metadata_cipher,
-                key_meta,
-                cert_meta,
-                login_index,
-                updated_by_kind: ActorKind::User,
-                updated_by_id: Some(self.local_tenant_id),
-                expected_row_version,
-                now,
-                audit: Some(audit),
-            })
-            .await?;
-
-        if let Payload::Passkey(ref pk) = payload {
-            let pk_idx = build_passkey_index(
+        let passkey_idx = if let Payload::Passkey(ref pk) = payload {
+            Some(build_passkey_index(
                 &dek,
                 self.local_tenant_id,
                 vault_id,
                 secret_id,
                 vault.current_dek_epoch,
                 pk,
-            )?;
-            self.store.upsert_passkey_index(&pk_idx).await?;
-        }
+            )?)
+        } else {
+            None
+        };
+        self.store
+            .put_secret_version_with_passkey_index(
+                PutSecretVersionRequest {
+                    tenant_id: self.local_tenant_id,
+                    vault_id,
+                    secret_id,
+                    new_version,
+                    new_folder_id: folder_id,
+                    new_path,
+                    new_title: None,
+                    new_metadata_cipher: metadata_cipher,
+                    key_meta,
+                    cert_meta,
+                    login_index,
+                    updated_by_kind: ActorKind::User,
+                    updated_by_id: Some(self.local_tenant_id),
+                    expected_row_version,
+                    now,
+                    audit: Some(audit),
+                },
+                passkey_idx.as_ref(),
+            )
+            .await?;
 
         Ok(self
             .store
@@ -7555,12 +7549,21 @@ fn validate_key_body_fips(kb: &KeyBody) -> Result<(), ClientError> {
             "Ed25519 SSH keys are disallowed in FIPS mode",
         ));
     }
-    if let KeyBodyFormat::Unified(ref u) = kb.format
-        && !u.key_kind.is_fips_allowed()
-    {
-        return Err(ClientError::FipsDisallowed(
-            "Ed25519/X25519 keys are disallowed in FIPS mode",
-        ));
+    if let KeyBodyFormat::Unified(ref u) = kb.format {
+        if !u.key_kind.is_fips_allowed()
+            || u.key_kind.validate_for_usage(kb.key_usage, true).is_err()
+        {
+            return Err(ClientError::FipsDisallowed(
+                "Ed25519/X25519 keys are disallowed in FIPS mode",
+            ));
+        }
+        if matches!(
+            kb.key_usage,
+            KeyUsage::Tls | KeyUsage::Signing | KeyUsage::Ssh
+        ) && let Some(ref priv_bytes) = u.private_key
+        {
+            validate_pkcs8_fips(priv_bytes.expose())?;
+        }
     }
     let alg_lower = kb.algorithm.to_ascii_lowercase();
     if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
@@ -7569,6 +7572,60 @@ fn validate_key_body_fips(kb: &KeyBody) -> Result<(), ClientError> {
         ));
     }
     Ok(())
+}
+
+fn ensure_passphrase_secret_eligible(
+    secret: &VaultSecret,
+    now: Timestamp,
+) -> Result<(), ClientError> {
+    if secret.secret_kind != VaultSecretKind::Secret
+        || secret.deleted_at.is_some()
+        || secret.disabled
+        || secret.expires_at.is_some_and(|exp| exp <= now)
+    {
+        return Err(ClientError::Conflict);
+    }
+    Ok(())
+}
+
+fn enforce_export_key_fips(
+    fips_mode: bool,
+    key_kind: CoreKeyKind,
+    key_usage: KeyUsage,
+    priv_pkcs8_opt: Option<&[u8]>,
+) -> Result<(), ClientError> {
+    if fips_mode
+        && (!key_kind.is_fips_allowed()
+            || key_usage == KeyUsage::Age
+            || key_kind.validate_for_usage(key_usage, true).is_err())
+    {
+        return Err(ClientError::FipsDisallowed(
+            "key algorithm or usage is disallowed in FIPS mode",
+        ));
+    }
+    key_kind.validate_for_usage(key_usage, fips_mode)?;
+    if fips_mode
+        && !key_kind.is_symmetric()
+        && matches!(key_usage, KeyUsage::Tls | KeyUsage::Signing | KeyUsage::Ssh)
+        && let Some(priv_bytes) = priv_pkcs8_opt
+    {
+        validate_pkcs8_fips(priv_bytes)?;
+    }
+    Ok(())
+}
+
+fn public_blob_has_private_markers(key_usage: KeyUsage, bytes: &[u8]) -> bool {
+    const PRIVATE_KEY_MARKER: &[u8] = b"PRIVATE KEY";
+    const OPENSSH_V1_MARKER: &[u8] = b"openssh-key-v1";
+    let has_text_marker = bytes
+        .windows(PRIVATE_KEY_MARKER.len())
+        .any(|w| w.eq_ignore_ascii_case(PRIVATE_KEY_MARKER))
+        || bytes
+            .windows(OPENSSH_V1_MARKER.len())
+            .any(|w| w == OPENSSH_V1_MARKER);
+    let has_pgp_secret_hdr = key_usage == KeyUsage::Pgp
+        && matches!(bytes.first(), Some(0x94..=0x97 | 0x9C..=0x9F | 0xC5 | 0xC7));
+    has_text_marker || has_pgp_secret_hdr
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7694,10 +7751,20 @@ fn build_local_key_meta(
                     (fp, u.public_key.clone())
                 }
             }
-            _ => (
-                km.fingerprint.clone(),
-                km.public_blob.as_ref().map(|b| b.0.clone()),
-            ),
+            _ => {
+                if *key_usage == KeyUsage::Symmetric {
+                    ("0".repeat(64), None)
+                } else if let Some(ref blob) = km.public_blob {
+                    if public_blob_has_private_markers(*key_usage, &blob.0) {
+                        return Err(ClientError::InvalidInput(
+                            "public_blob cannot contain private key material",
+                        ));
+                    }
+                    (km.fingerprint.clone(), Some(blob.0.clone()))
+                } else {
+                    (km.fingerprint.clone(), None)
+                }
+            }
         };
         return Ok(VaultKeyMeta {
             secret_id,
@@ -8056,6 +8123,75 @@ fn validate_export_dest_path(path: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn ensure_export_parent_dir(parent: &Path) -> Result<(), ClientError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = crate::config::current_uid()?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(ClientError::InvalidInput(
+                    "refusing symlink or non-directory export parent",
+                ));
+            }
+            if meta.uid() != uid {
+                return Err(ClientError::InvalidInput(
+                    "export parent directory owner mismatch",
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut missing = Vec::new();
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if dir.as_os_str().is_empty() {
+                    break;
+                }
+                match std::fs::symlink_metadata(dir) {
+                    Ok(_) => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        missing.push(dir.to_path_buf());
+                        cur = dir.parent();
+                    }
+                    Err(_) => {
+                        return Err(ClientError::Io(
+                            "failed inspecting missing export parent directory",
+                        ));
+                    }
+                }
+            }
+            for d in missing.into_iter().rev() {
+                match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => {
+                        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                            .map_err(|_| {
+                                ClientError::Io("failed setting 0700 on export directory")
+                            })?;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => {
+                        return Err(ClientError::Io("failed creating export directory"));
+                    }
+                }
+                let d_meta = std::fs::symlink_metadata(&d)
+                    .map_err(|_| ClientError::Io("failed stating created export directory"))?;
+                if d_meta.file_type().is_symlink()
+                    || !d_meta.file_type().is_dir()
+                    || d_meta.uid() != uid
+                    || (d_meta.mode() & 0o777) != 0o700
+                {
+                    return Err(ClientError::InvalidInput(
+                        "created export directory failed ownership or 0700 check",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(_) => Err(ClientError::Io("failed inspecting export parent directory")),
+    }
+}
+
 fn atomic_write_file_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
     validate_export_dest_path(dest_path)?;
     let parent = dest_path
@@ -8065,14 +8201,8 @@ fn atomic_write_file_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), ClientEr
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-        if std::fs::symlink_metadata(parent).is_err() {
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|_| ClientError::Io("failed creating export directory"))?;
-        }
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        ensure_export_parent_dir(parent)?;
         let tmp_path = parent.join(format!(".vaelguard-export-{}.tmp", Id::now_v7()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -8081,6 +8211,7 @@ fn atomic_write_file_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), ClientEr
             .open(&tmp_path)
             .map_err(|_| ClientError::Io("failed creating temporary export file"))?;
         let write_res = (|| -> std::io::Result<()> {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             file.write_all(bytes)?;
             file.flush()?;
             file.sync_all()?;
@@ -8095,7 +8226,6 @@ fn atomic_write_file_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), ClientEr
             let _ = std::fs::remove_file(&tmp_path);
             return Err(ClientError::Io("failed renaming export file"));
         }
-        let _ = std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600));
         if let Ok(dir) = std::fs::File::open(parent) {
             let _ = dir.sync_all();
         }
@@ -8187,4 +8317,149 @@ pub fn generate_litestream_config(
     Ok(format!(
         "dbs:\n  - path: {path_yaml}\n    replicas:\n      - url: {url_yaml}\n"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+    use vaelguard_core::api::KeyMetaInputDto;
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn med01_and_med02_fips_export_and_public_blob_marker_regressions() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("med01-med02.vgdb");
+        let pass = SecretBytes::from_slice(b"correct horse battery staple");
+        let params = LocalPasswordParams {
+            mem_kib: 19_456,
+            time: 1,
+            parallelism: 1,
+        };
+
+        let mut client = LocalVaultClient::init_vgdb(
+            &db_path,
+            "primary",
+            &[LocalFactorInput::Password(&pass)],
+            params,
+            false,
+        )
+        .await
+        .expect("init_vgdb");
+        let vault = client
+            .get_vault_by_slug("default")
+            .await
+            .expect("default vault");
+
+        // Store non-FIPS keys while non-FIPS (Ed25519 SSH, X25519 Age, revoked Ed25519 SSH).
+        let (ed_dto, _) = client
+            .generate_and_store_key(
+                vault.id,
+                None,
+                "Legacy Ed25519",
+                CoreKeyKind::Ed25519,
+                KeyUsage::Ssh,
+                "legacy@host",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .expect("store ed25519");
+        let (rev_ed_dto, _) = client
+            .generate_and_store_key(
+                vault.id,
+                None,
+                "Revoked Ed25519",
+                CoreKeyKind::Ed25519,
+                KeyUsage::Ssh,
+                "rev@host",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .expect("store revoked ed25519");
+        client
+            .revoke_key_secret(vault.id, rev_ed_dto.id, 1)
+            .await
+            .expect("revoke ed25519");
+        let (age_dto, _) = client
+            .generate_and_store_key(
+                vault.id,
+                None,
+                "Legacy Age",
+                CoreKeyKind::X25519,
+                KeyUsage::Age,
+                "",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .expect("store age");
+
+        // MED-02: build_local_key_meta must reject private markers in caller-supplied GenericRaw public_blob.
+        let now = floor_micros(Timestamp::now_utc()).expect("now");
+        let raw_payload = Payload::Key(KeyBody {
+            key_usage: KeyUsage::Pgp,
+            visibility: KeyVisibility::Public,
+            algorithm: "pgp".to_owned(),
+            format: KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"pgp-pub")),
+        });
+        let bad_km_in = KeyMetaInputDto {
+            key_usage: KeyUsage::Pgp,
+            visibility: KeyVisibility::Public,
+            algorithm: "pgp".to_owned(),
+            fingerprint: "a".repeat(64),
+            public_blob: Some(vaelguard_core::api::Base64Bytes(
+                b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nsecret".to_vec(),
+            )),
+            comment: None,
+        };
+        assert!(matches!(
+            build_local_key_meta(
+                client.local_tenant_id,
+                vault.id,
+                Id::now_v7(),
+                &raw_payload,
+                Some(&bad_km_in),
+                now,
+                false,
+            ),
+            Err(ClientError::InvalidInput(_))
+        ));
+
+        // Simulate FIPS mode enforcement on legacy keys in export_key_or_cert (MED-01).
+        client.fips_mode = true;
+        for (secret_id, fmt) in [
+            (ed_dto.id, KeyOrCertExportFormat::Pkcs8PlainPem),
+            (ed_dto.id, KeyOrCertExportFormat::OpenSshPublicLine),
+            (ed_dto.id, KeyOrCertExportFormat::SpkiPublicPem),
+            (ed_dto.id, KeyOrCertExportFormat::Pkcs8EncryptedPem),
+            (ed_dto.id, KeyOrCertExportFormat::OpenSshPlainPem),
+            (rev_ed_dto.id, KeyOrCertExportFormat::OpenSshPublicLine),
+            (rev_ed_dto.id, KeyOrCertExportFormat::SpkiPublicPem),
+            (age_dto.id, KeyOrCertExportFormat::AgeIdentity),
+            (age_dto.id, KeyOrCertExportFormat::AgeRecipient),
+            (age_dto.id, KeyOrCertExportFormat::SpkiPublicPem),
+        ] {
+            let out_path = dir.path().join("should-not-write.out");
+            let err = client
+                .export_key_or_cert(
+                    vault.id,
+                    secret_id,
+                    fmt,
+                    Some(&SecretText::new("export-pass")),
+                    &out_path,
+                )
+                .await
+                .expect_err("FIPS mode must refuse non-FIPS export");
+            assert!(
+                matches!(err, ClientError::FipsDisallowed(_)),
+                "expected FipsDisallowed for {fmt:?}, got {err:?}"
+            );
+            assert!(!out_path.exists());
+        }
+    }
 }
