@@ -181,6 +181,7 @@ pub async fn handle_group(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
         Some(("ls", args)) => handle_group_ls(&local, &vault, args, json).await,
         Some(("add", args)) => handle_group_add(&local, &vault, args, json).await,
         Some(("mv", args)) => handle_group_mv(&local, &vault, args, json).await,
+        Some(("rename", args)) => handle_group_rename(&local, &vault, args, json).await,
         Some(("rm", args)) => handle_group_rm(&local, &vault, args, json).await,
         _ => Err(CliError::InvalidArgs("unknown group subcommand".to_owned())),
     }
@@ -265,14 +266,24 @@ async fn handle_group_mv(
 ) -> Result<(), CliError> {
     let src_arg = required_str(args, "src")?;
     let dst_arg = required_str(args, "dst-parent")?;
+    let new_name_opt = args.get_one::<String>("name").map(String::as_str);
     let src = resolve_local_group(local, vault.id, src_arg).await?;
     let dst_id = if dst_arg == "/" || dst_arg.eq_ignore_ascii_case("root") {
         None
     } else {
         Some(resolve_local_group(local, vault.id, dst_arg).await?.id)
     };
+    let final_name = new_name_opt.or(src.name.as_deref()).unwrap_or("group");
     let seq = local
-        .move_group(vault.id, src.id, dst_id, src.row_version)
+        .rename_or_move_folder(
+            vault.id,
+            src.id,
+            dst_id,
+            final_name,
+            src.icon.as_deref(),
+            src.notes.as_deref(),
+            src.row_version,
+        )
         .await?;
     emit(
         json,
@@ -282,6 +293,37 @@ async fn handle_group_mv(
             sync_seq: seq,
         },
         |v| println!("Moved group {} (sync_seq={})", v.group_id, v.sync_seq),
+    )
+}
+
+async fn handle_group_rename(
+    local: &LocalVaultClient,
+    vault: &Vault,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let src_arg = required_str(args, "src")?;
+    let new_name = required_str(args, "name")?;
+    let src = resolve_local_group(local, vault.id, src_arg).await?;
+    let seq = local
+        .rename_or_move_folder(
+            vault.id,
+            src.id,
+            src.parent_id,
+            new_name,
+            src.icon.as_deref(),
+            src.notes.as_deref(),
+            src.row_version,
+        )
+        .await?;
+    emit(
+        json,
+        &MvGroupOut {
+            group_id: src.id,
+            new_parent_id: src.parent_id,
+            sync_seq: seq,
+        },
+        |v| println!("Renamed group {} (sync_seq={})", v.group_id, v.sync_seq),
     )
 }
 

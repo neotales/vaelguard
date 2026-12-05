@@ -16,9 +16,9 @@ use age::secrecy::ExposeSecret as _;
 use serde_json::Value;
 use tempfile::tempdir;
 use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
-use vaelguard_core::SecretBytes;
+use vaelguard_core::{KeyBodyFormat, KeyKind, KeyUsage, SecretBytes};
 use vaelguard_daemon::{DaemonConfig, DaemonServer};
-use vaelguard_seal::sha1_prefix_and_suffix;
+use vaelguard_seal::{create_pfx_with_iterations, generate_key, open_pfx, sha1_prefix_and_suffix};
 
 fn vg_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vaelguard")
@@ -1562,4 +1562,678 @@ fn main() {
         "daemon stop",
     );
     drop(server);
+}
+
+fn der_tlv_test(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = content.len();
+    if let Ok(b) = u8::try_from(len) {
+        if b < 0x80 {
+            out.push(b);
+        } else {
+            out.push(0x81);
+            out.push(b);
+        }
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn build_x509_cert_der_test(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8> {
+    let sig_alg = [
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+    ];
+    let mut atv = Vec::new();
+    atv.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03]);
+    atv.extend_from_slice(&der_tlv_test(0x0c, cn.as_bytes()));
+    let name = der_tlv_test(0x30, &der_tlv_test(0x31, &der_tlv_test(0x30, &atv)));
+
+    let mut validity_inner = Vec::new();
+    validity_inner.extend_from_slice(&der_tlv_test(0x17, b"260101000000Z"));
+    validity_inner.extend_from_slice(&der_tlv_test(0x17, b"360101000000Z"));
+    let validity = der_tlv_test(0x30, &validity_inner);
+
+    let mut tbs_inner = Vec::new();
+    tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
+    tbs_inner.extend_from_slice(&der_tlv_test(0x02, serial_bytes));
+    tbs_inner.extend_from_slice(&sig_alg);
+    tbs_inner.extend_from_slice(&name);
+    tbs_inner.extend_from_slice(&validity);
+    tbs_inner.extend_from_slice(&name);
+    tbs_inner.extend_from_slice(spki_der);
+    let tbs = der_tlv_test(0x30, &tbs_inner);
+
+    let mut sig_bits = vec![0x00u8];
+    sig_bits.extend_from_slice(&[0x30u8; 64]);
+    let sig_val = der_tlv_test(0x03, &sig_bits);
+
+    let mut cert_inner = Vec::new();
+    cert_inner.extend_from_slice(&tbs);
+    cert_inner.extend_from_slice(&sig_alg);
+    cert_inner.extend_from_slice(&sig_val);
+    der_tlv_test(0x30, &cert_inner)
+}
+
+#[test]
+fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
+    let dir = tempdir().unwrap();
+    let cfg_dir = dir.path().join("cfg");
+    let data_dir = dir.path().join("data");
+    let env = IsolatedEnv {
+        cfg_dir: &cfg_dir,
+        data_dir: &data_dir,
+    };
+    let pw = "m3-cli-master-pass";
+
+    assert_ok(
+        &run_vg(&env, &["init", "--password-env", "PW"], &[("PW", pw)], None),
+        "init",
+    );
+
+    // 1. Nested group + canonical path derivation + Secret urls/notes
+    assert_ok(
+        &run_vg(
+            &env,
+            &["--password-env", "PW", "group", "add", "infra/prod"],
+            &[("PW", pw)],
+            None,
+        ),
+        "group add infra/prod",
+    );
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "set",
+            "--title",
+            "Stripe API Key",
+            "-g",
+            "infra/prod",
+            "--value-env",
+            "SEC_V1",
+            "--url",
+            "https://dashboard.stripe.com",
+            "--note",
+            "primary prod key",
+            "--json",
+        ],
+        &[("PW", pw), ("SEC_V1", "sk_live_v1")],
+        None,
+    );
+    assert_ok(&out, "secret set derived path");
+    let sec_v1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sec_v1["path"], "infra/prod/stripe-api-key");
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/prod/stripe-api-key",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret reveal v1");
+    let sec_rev: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sec_rev["urls"][0], "https://dashboard.stripe.com");
+    assert_eq!(sec_rev["notes"], "primary prod key");
+
+    // 2. Secret version history & restore
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "secret",
+                "set",
+                "infra/prod/stripe-api-key",
+                "--value-env",
+                "SEC_V2",
+                "--note",
+                "rotated v2",
+            ],
+            &[("PW", pw), ("SEC_V2", "sk_live_v2")],
+            None,
+        ),
+        "secret set v2",
+    );
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "versions",
+            "infra/prod/stripe-api-key",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret versions");
+    let sec_vers: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(sec_vers.len(), 2);
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "version-get",
+            "infra/prod/stripe-api-key",
+            "1",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret version-get 1");
+    let ver1_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ver1_json["notes"], "primary prod key");
+
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "secret",
+                "version-restore",
+                "infra/prod/stripe-api-key",
+                "1",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "secret version-restore 1",
+    );
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/prod/stripe-api-key",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "secret reveal after restore");
+    assert_eq!(out.stdout, b"sk_live_v1");
+
+    // 3. Login non-empty username validation + derived path + version restore
+    let bad_login = run_vg(
+        &env,
+        &[
+            "--unlock-password-env",
+            "PW",
+            "login",
+            "set",
+            "--title",
+            "Empty User",
+            "-g",
+            "infra/prod",
+            "--username",
+            "   ",
+            "--password-env",
+            "LPW",
+        ],
+        &[("PW", pw), ("LPW", "pw1")],
+        None,
+    );
+    assert!(
+        !bad_login.status.success(),
+        "blank login username must be rejected"
+    );
+
+    let out = run_vg(
+        &env,
+        &[
+            "--unlock-password-env",
+            "PW",
+            "login",
+            "set",
+            "--title",
+            "Deploy Account",
+            "-g",
+            "infra/prod",
+            "--username",
+            "deploy-v1",
+            "--password-env",
+            "LPW",
+            "--json",
+        ],
+        &[("PW", pw), ("LPW", "login-pw-1")],
+        None,
+    );
+    assert_ok(&out, "login set v1");
+    let login_v1: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(login_v1["path"], "infra/prod/deploy-account");
+
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--unlock-password-env",
+                "PW",
+                "login",
+                "set",
+                "infra/prod/deploy-account",
+                "--username",
+                "deploy-v2",
+                "--password-env",
+                "LPW2",
+            ],
+            &[("PW", pw), ("LPW2", "login-pw-2")],
+            None,
+        ),
+        "login set v2",
+    );
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "login",
+                "version-restore",
+                "infra/prod/deploy-account",
+                "1",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "login version-restore 1",
+    );
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "login",
+            "reveal",
+            "infra/prod/deploy-account",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "login reveal restored");
+    let login_rev: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(login_rev["username"], "deploy-v1");
+
+    // 4. Local keygen (`key generate` & `key import --generate`) + auto `<title>-secret` + `key export`
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "key",
+            "generate",
+            "--title",
+            "Deploy SSH",
+            "-g",
+            "infra/prod",
+            "--key-kind",
+            "ed25519",
+            "--usage",
+            "ssh",
+            "--comment",
+            "ops@prod",
+            "--passphrase",
+            "ssh-pp-1",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "key generate ed25519");
+    let kg_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(kg_json["key"]["path"], "infra/prod/deploy-ssh");
+    assert_eq!(kg_json["key"]["key_kind"], "ed25519");
+    assert_eq!(
+        kg_json["passphrase_secret"]["path"],
+        "infra/prod/deploy-ssh-secret"
+    );
+
+    let ssh_pub_path = dir.path().join("deploy.pub");
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "key",
+                "export",
+                "infra/prod/deploy-ssh",
+                "--export-file",
+                ssh_pub_path.to_str().unwrap(),
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "key export openssh pub",
+    );
+    let ssh_pub_text = std::fs::read_to_string(&ssh_pub_path).unwrap();
+    assert!(ssh_pub_text.starts_with("ssh-ed25519 "));
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "key",
+            "import",
+            "--generate",
+            "--title",
+            "Backup Age",
+            "-g",
+            "infra/prod",
+            "--key-kind",
+            "x25519",
+            "--usage",
+            "age",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "key import --generate x25519");
+    let age_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(age_json["key"]["path"], "infra/prod/backup-age");
+    assert_eq!(age_json["key"]["key_usage"], "age");
+
+    // 5. PFX import/export with auto `<title>-secret` and `--passphrase-secret`
+    let ec_body = generate_key(KeyKind::EcP256, KeyUsage::Tls, "", false).unwrap();
+    let KeyBodyFormat::Unified(ec_u) = ec_body.format else {
+        panic!("expected unified EC key");
+    };
+    let cert_der = build_x509_cert_der_test(
+        ec_u.public_key.as_deref().unwrap(),
+        "edge.example.com",
+        &[0x01, 0x23, 0x45],
+    );
+    let pfx_bytes = create_pfx_with_iterations(
+        ec_u.private_key.as_ref().unwrap().expose(),
+        &cert_der,
+        &[],
+        b"pfx-pass-1",
+        2048,
+        false,
+    )
+    .unwrap();
+    let pfx_path = dir.path().join("edge.pfx");
+    std::fs::write(&pfx_path, pfx_bytes.as_slice()).unwrap();
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "cert",
+            "import",
+            "--import-file",
+            pfx_path.to_str().unwrap(),
+            "--title",
+            "Edge TLS",
+            "-g",
+            "infra/prod",
+            "--passphrase",
+            "pfx-pass-1",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "cert import pfx");
+    let pfx_imp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pfx_imp["certificate"]["path"], "infra/prod/edge-tls");
+    assert_eq!(pfx_imp["key"]["path"], "infra/prod/edge-tls-key");
+    assert_eq!(
+        pfx_imp["passphrase_secret"]["path"],
+        "infra/prod/edge-tls-secret"
+    );
+
+    let reexported_pfx = dir.path().join("edge-out.pfx");
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "cert",
+                "export",
+                "infra/prod/edge-tls",
+                "--export-file",
+                reexported_pfx.to_str().unwrap(),
+                "--format",
+                "pfx",
+                "--passphrase",
+                "pfx-pass-2",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "cert export pfx",
+    );
+    let reexported_bytes = std::fs::read(&reexported_pfx).unwrap();
+    let opened = open_pfx(&reexported_bytes, b"pfx-pass-2", false).unwrap();
+    assert_eq!(opened.leaf_cert_der, Some(cert_der));
+
+    let cert_pem_out = dir.path().join("edge.pem");
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "cert",
+                "export",
+                "infra/prod/edge-tls",
+                "--export-file",
+                cert_pem_out.to_str().unwrap(),
+                "--format",
+                "pem",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "cert export pem",
+    );
+    let cert_pem_txt = std::fs::read_to_string(&cert_pem_out).unwrap();
+    assert!(cert_pem_txt.contains("-----BEGIN CERTIFICATE-----"));
+
+    // `--passphrase-secret` override on PFX import
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "set",
+            "infra/prod/custom-pp",
+            "--value-env",
+            "CPP",
+            "--json",
+        ],
+        &[("PW", pw), ("CPP", "stale-pp")],
+        None,
+    );
+    assert_ok(&out, "create custom-pp");
+    let custom_pp: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let custom_pp_id = custom_pp["id"].as_str().unwrap();
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "cert",
+            "import",
+            "--import-file",
+            reexported_pfx.to_str().unwrap(),
+            "--title",
+            "Edge TLS Custom",
+            "-g",
+            "infra/prod",
+            "--passphrase-secret",
+            "infra/prod/custom-pp",
+            "--passphrase",
+            "pfx-pass-2",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "cert import --passphrase-secret");
+    let pfx_custom: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pfx_custom["linked_passphrase_secret_id"], custom_pp_id);
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/prod/custom-pp",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "reveal updated custom-pp");
+    assert_eq!(out.stdout, b"pfx-pass-2");
+
+    // 6. `link add passphrase` + `link add login-passkey` + `group rename` cascade
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "passkey",
+                "add",
+                "infra/prod/example-pk",
+                "--rp",
+                "example.com",
+                "--user",
+                "deploy-v1",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "passkey add",
+    );
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "link",
+                "add",
+                "login-passkey",
+                "infra/prod/deploy-account",
+                "infra/prod/example-pk",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "link add login-passkey",
+    );
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "link",
+            "ls",
+            "infra/prod/deploy-account",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "link ls");
+    let links_json: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(links_json.iter().any(|l| l["link_kind"] == "login_passkey"));
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "cert",
+            "versions",
+            "infra/prod/edge-tls",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "cert versions");
+    let cert_vers: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(cert_vers.len(), 1);
+
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "key",
+            "version-restore",
+            "infra/prod/deploy-ssh",
+            "1",
+            "--json",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "key version-restore 1");
+    let key_restored: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(key_restored["current_version_num"], 2);
+
+    assert_ok(
+        &run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "group",
+                "rename",
+                "infra/prod",
+                "staging",
+            ],
+            &[("PW", pw)],
+            None,
+        ),
+        "group rename cascade",
+    );
+    let out = run_vg(
+        &env,
+        &[
+            "--password-env",
+            "PW",
+            "secret",
+            "reveal",
+            "infra/staging/stripe-api-key",
+        ],
+        &[("PW", pw)],
+        None,
+    );
+    assert_ok(&out, "reveal cascaded secret path");
+    assert_eq!(out.stdout, b"sk_live_v1");
 }

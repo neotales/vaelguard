@@ -18,6 +18,7 @@
 		isUnauthorizedError,
 		updateTypedSecret,
 		type CertEncoding,
+		type CustomFieldDto,
 		type KeyUsage,
 		type KeyVisibility,
 		type SecretDetailDto,
@@ -29,6 +30,7 @@
 	} from '$lib/vault-api';
 
 	type KvRow = { id: number; name: string; value: string };
+	type CustomFieldRow = { id: number; name: string; kind: 'text' | 'hidden'; value: string };
 
 	type Props = {
 		vaultId: string;
@@ -64,8 +66,11 @@
 	// Secret fields
 	let secretMode = $state<'opaque' | 'kv_fields'>('opaque');
 	let secretOpaque = $state('');
+	let secretUrls = $state('');
+	let secretNotes = $state('');
 	let nextRowId = 1;
 	let kvRows = $state<KvRow[]>([{ id: 0, name: '', value: '' }]);
+	let secretCustomFields = $state<CustomFieldRow[]>([]);
 
 	// Certificate fields
 	let certEncoding = $state<CertEncoding>('pem');
@@ -145,7 +150,10 @@
 
 	function clearSensitiveInputs() {
 		secretOpaque = '';
+		secretUrls = '';
+		secretNotes = '';
 		kvRows = [{ id: nextRowId++, name: '', value: '' }];
+		secretCustomFields = [];
 		certLeaf = '';
 		keyRawText = '';
 		sshPrivateSeedOrScalar = '';
@@ -166,6 +174,18 @@
 	function addKvRow() {
 		if (kvRows.length >= 32) return;
 		kvRows = [...kvRows, { id: nextRowId++, name: '', value: '' }];
+	}
+
+	function addSecretCustomField() {
+		if (secretCustomFields.length >= 32) return;
+		secretCustomFields = [
+			...secretCustomFields,
+			{ id: nextRowId++, name: '', kind: 'text', value: '' }
+		];
+	}
+
+	function removeSecretCustomField(id: number) {
+		secretCustomFields = secretCustomFields.filter((r) => r.id !== id);
 	}
 
 	function removeKvRow(rowId: number) {
@@ -208,6 +228,24 @@
 			.filter((t) => t !== '');
 
 		if (kind === 'secret') {
+			const urls = secretUrls
+				.split('\n')
+				.map((u) => u.trim())
+				.filter((u) => u !== '');
+			const notes = secretNotes;
+			const rawCustom = secretCustomFields
+				.map((r) => ({ name: r.name.trim(), kind: r.kind, value: r.value }))
+				.filter((r) => r.name !== '' || r.value !== '');
+			const seenCf: Record<string, true> = Object.create(null) as Record<string, true>;
+			const custom_fields: CustomFieldDto[] = [];
+			for (const cf of rawCustom) {
+				if (cf.name === '') throw new Error('Every custom field must have a name.');
+				if (Object.hasOwn(seenCf, cf.name))
+					throw new Error(`Duplicate custom field name: ${cf.name}`);
+				seenCf[cf.name] = true;
+				custom_fields.push(cf);
+			}
+
 			if (secretMode === 'opaque') {
 				if (secretOpaque === '') {
 					throw new Error('Secret value is required.');
@@ -216,7 +254,10 @@
 					payload: {
 						kind: 'secret',
 						mode: 'opaque',
-						value: encodeUtf8ToBase64(secretOpaque)
+						value: encodeUtf8ToBase64(secretOpaque),
+						urls,
+						notes,
+						custom_fields
 					}
 				};
 			}
@@ -239,7 +280,10 @@
 					fields: fields.map((f) => ({
 						name: f.name,
 						value: encodeUtf8ToBase64(f.value)
-					}))
+					})),
+					urls,
+					notes,
+					custom_fields
 				}
 			};
 		}
@@ -346,6 +390,9 @@
 		}
 
 		if (kind === 'login') {
+			if (loginUsername.trim() === '') {
+				throw new Error('Username is required.');
+			}
 			const urls = loginUrls
 				.split('\n')
 				.map((u) => u.trim())
@@ -620,6 +667,84 @@
 							</div>
 						</div>
 					{/if}
+
+					<div class="flex flex-col gap-1.5">
+						<label for="secret-urls" class="text-xs font-medium">Website URLs (one per line)</label>
+						<textarea
+							id="secret-urls"
+							bind:value={secretUrls}
+							rows={2}
+							placeholder="https://api.example.com"
+							disabled={busy}
+							class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+						></textarea>
+					</div>
+
+					<div class="flex flex-col gap-1.5">
+						<label for="secret-notes" class="text-xs font-medium">Notes</label>
+						<textarea
+							id="secret-notes"
+							bind:value={secretNotes}
+							rows={2}
+							autocomplete="off"
+							spellcheck={false}
+							placeholder="Optional secret notes…"
+							disabled={busy}
+							class="w-full rounded-lg border border-input bg-transparent p-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+						></textarea>
+					</div>
+
+					<div class="flex flex-col gap-2">
+						<div class="flex items-center justify-between gap-2">
+							<span class="text-xs font-medium">Custom Fields</span>
+							<Button
+								type="button"
+								size="xs"
+								variant="outline"
+								disabled={busy || secretCustomFields.length >= 32}
+								onclick={addSecretCustomField}
+							>
+								+ Add custom field
+							</Button>
+						</div>
+						{#each secretCustomFields as cf, idx (cf.id)}
+							<div class="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_1fr_auto]">
+								<Input
+									bind:value={cf.name}
+									aria-label={`Custom field ${idx + 1} name`}
+									placeholder="Field name"
+									class="text-xs"
+									disabled={busy}
+								/>
+								<select
+									bind:value={cf.kind}
+									aria-label={`Custom field ${idx + 1} kind`}
+									disabled={busy}
+									class="h-8 rounded-lg border border-input bg-background px-2 text-xs"
+								>
+									<option value="text">Text</option>
+									<option value="hidden">Hidden</option>
+								</select>
+								<Input
+									bind:value={cf.value}
+									type={cf.kind === 'hidden' ? 'password' : 'text'}
+									aria-label={`Custom field ${idx + 1} value`}
+									placeholder="Value"
+									class="font-mono text-xs"
+									disabled={busy}
+								/>
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={busy}
+									onclick={() => removeSecretCustomField(cf.id)}
+								>
+									Remove
+								</Button>
+							</div>
+						{/each}
+					</div>
 				</div>
 			{:else if kind === 'certificate'}
 				<div class="flex flex-col gap-3 rounded-lg border border-border p-3">
@@ -917,6 +1042,7 @@
 							<Input
 								id="login-username"
 								bind:value={loginUsername}
+								required
 								autocomplete="off"
 								placeholder="ops@example.com"
 								disabled={busy}

@@ -23,7 +23,8 @@
 	import SecretForm from './SecretForm.svelte';
 	import VaultSidebar from './VaultSidebar.svelte';
 
-	type KindFilter = 'all' | VaultSecretKind;
+	type KindFilter =
+		'all' | 'secret' | 'login' | 'certificate' | 'ssh_keys' | 'age_keys' | 'other_keys' | 'note';
 
 	type Props = {
 		vaults: VaultDto[];
@@ -54,9 +55,11 @@
 	const KIND_TABS: Array<{ id: KindFilter; label: string }> = [
 		{ id: 'all', label: 'All' },
 		{ id: 'secret', label: 'Secrets' },
-		{ id: 'certificate', label: 'Certificates' },
-		{ id: 'key', label: 'Keys & SSH Keys' },
 		{ id: 'login', label: 'Logins' },
+		{ id: 'certificate', label: 'Certificates' },
+		{ id: 'ssh_keys', label: 'SSH Keys' },
+		{ id: 'age_keys', label: 'age Keys' },
+		{ id: 'other_keys', label: 'Other Keys' },
 		{ id: 'note', label: 'Notes' }
 	];
 
@@ -92,12 +95,26 @@
 				q: searchQuery.trim() === '' ? undefined : searchQuery.trim(),
 				include_deleted: includeDeleted
 			};
-			const [filtered, full] = await Promise.all([
+			const apiKind: VaultSecretKind | null =
 				kindFilter === 'all'
+					? null
+					: kindFilter === 'ssh_keys' || kindFilter === 'age_keys' || kindFilter === 'other_keys'
+						? 'key'
+						: kindFilter;
+			const [rawFiltered, full] = await Promise.all([
+				apiKind === null
 					? listAllItems(selectedVault.id, opts)
-					: listTypedSecrets(selectedVault.id, kindFilter, opts),
+					: listTypedSecrets(selectedVault.id, apiKind, opts),
 				listAllItems(selectedVault.id, { include_deleted: false })
 			]);
+			const filtered =
+				kindFilter === 'ssh_keys'
+					? rawFiltered.filter((s) => s.key_usage === 'ssh')
+					: kindFilter === 'age_keys'
+						? rawFiltered.filter((s) => s.key_usage === 'age')
+						: kindFilter === 'other_keys'
+							? rawFiltered.filter((s) => s.key_usage !== 'ssh' && s.key_usage !== 'age')
+							: rawFiltered;
 			secrets = filtered;
 			allVaultSecrets = full;
 			if (selectedSecretId && !filtered.some((i) => i.id === selectedSecretId)) {
@@ -295,7 +312,13 @@
 				{#key formMode === 'edit' ? `edit-${editDetail?.secret.id}-${editDetail?.secret.row_version}` : `create-${selectedVault.id}-${kindFilter}`}
 					<SecretForm
 						vaultId={selectedVault.id}
-						defaultKind={kindFilter === 'all' ? 'secret' : kindFilter}
+						defaultKind={kindFilter === 'all'
+							? 'secret'
+							: kindFilter === 'ssh_keys' ||
+								  kindFilter === 'age_keys' ||
+								  kindFilter === 'other_keys'
+								? 'key'
+								: kindFilter}
 						editDetail={formMode === 'edit' ? editDetail : null}
 						{availableKeys}
 						onclose={() => {
@@ -342,7 +365,11 @@
 													{secret.title ?? secret.path}
 												</span>
 												<Badge variant="outline" class="text-[10px]">
-													{secret.secret_kind}
+													{#if secret.secret_kind === 'key' && (secret.key_kind || secret.key_usage)}
+														key · {secret.key_kind ?? secret.key_usage}
+													{:else}
+														{secret.secret_kind}
+													{/if}
 												</Badge>
 											</div>
 											<div

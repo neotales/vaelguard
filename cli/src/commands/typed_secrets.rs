@@ -10,10 +10,13 @@ use serde::Serialize;
 use vaelguard::error::CliError;
 use vaelguard::fs_safe::read_bounded_regular_file;
 use vaelguard::key_import::{
-    load_certificate_payload, load_key_payload, parse_cert_encoding, parse_key_usage,
-    parse_key_visibility,
+    infer_cert_export_format, infer_key_export_format, load_certificate_payload, load_key_payload,
+    parse_cert_encoding, parse_cert_export_format, parse_key_export_format, parse_key_kind,
+    parse_key_usage, parse_key_visibility, parse_secret_link_kind,
 };
-use vaelguard_client::{ClientError, LocalVaultClient, RemoteClient};
+use vaelguard_client::{
+    ClientError, ImportBundleOutcome, ImportPassphraseSource, LocalVaultClient, RemoteClient,
+};
 use vaelguard_core::api::{
     CertMetaInputDto, CreateSecretLinkRequestDto, CreateSecretRequestDto, KeyMetaInputDto,
     LoginPayloadDto, NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretLinkDto,
@@ -21,14 +24,15 @@ use vaelguard_core::api::{
     UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    CertEncoding, Id, KeyUsage, SecretLinkKind, SecretText, StoreError, VaultPath, VaultSecretKind,
-    VaultStore as _, VgUri, format_rfc3339_micros,
+    CertEncoding, Id, KeyKind, KeyUsage, SecretLinkKind, SecretText, StoreError, VaultPath,
+    VaultSecretKind, VaultStore as _, VgUri, format_rfc3339_micros,
 };
+use vaelguard_seal::MAX_CRYPTO_FILE_BYTES;
 use zeroize::Zeroizing;
 
 use crate::commands::{
-    TargetClient, open_target, resolve_local_secret, resolve_local_vault, resolve_remote_vault,
-    resolve_remote_vault_ref,
+    TargetClient, ensure_local_only, open_target, resolve_any_local_secret, resolve_local_group,
+    resolve_local_secret, resolve_local_vault, resolve_remote_vault, resolve_remote_vault_ref,
 };
 use crate::factors::{
     MAX_PASSWORD_STDIN_BYTES, MAX_SECRET_STDIN_BYTES, PasswordSource, UnlockPasswordOverride,
@@ -49,6 +53,51 @@ struct DeleteSecretOut {
 struct RevokeKeyOut {
     secret_id: Id,
     revoked: bool,
+    sync_seq: u64,
+}
+
+#[derive(Serialize)]
+struct ImportBundleOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<SecretSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate: Option<SecretSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passphrase_secret: Option<SecretSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_passphrase_secret_id: Option<Id>,
+}
+
+impl From<ImportBundleOutcome> for ImportBundleOut {
+    fn from(o: ImportBundleOutcome) -> Self {
+        Self {
+            key: o.key,
+            certificate: o.certificate,
+            passphrase_secret: o.passphrase_secret,
+            linked_passphrase_secret_id: o.linked_passphrase_secret_id,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct KeyGenerateOut {
+    key: SecretSummaryDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    passphrase_secret: Option<SecretSummaryDto>,
+}
+
+#[derive(Serialize)]
+struct ExportOut {
+    secret_id: Id,
+    export_file: String,
+    format: String,
+}
+
+#[derive(Serialize)]
+struct DeleteLinkOut {
+    link_kind: SecretLinkKind,
+    source_id: Id,
+    target_id: Id,
     sync_seq: u64,
 }
 
@@ -74,7 +123,15 @@ pub async fn handle_secret(
         Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Secret, args, json).await,
         Some(("set", args)) => handle_secret_set(&target, root, args, json).await,
         Some(("reveal", args)) => handle_secret_reveal(&target, root, args, json).await,
-        Some(("versions", args)) => handle_secret_versions(&target, root, args, json).await,
+        Some(("versions", args)) => {
+            handle_versions(&target, root, VaultSecretKind::Secret, args, json).await
+        }
+        Some(("version-get", args)) => {
+            handle_version_get(&target, root, VaultSecretKind::Secret, args, json).await
+        }
+        Some(("version-restore", args)) => {
+            handle_version_restore(&target, root, VaultSecretKind::Secret, args, json).await
+        }
         Some(("delete", args)) => handle_secret_delete(&target, root, args, json).await,
         _ => Err(CliError::InvalidArgs(
             "unknown secret subcommand".to_owned(),
@@ -88,13 +145,22 @@ async fn handle_secret_set(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let path = required_str(args, "path")?;
+    let path_opt = args.get_one::<String>("path").map(String::as_str);
     let title = args.get_one::<String>("title").cloned();
+    let group_opt = args.get_one::<String>("group").map(String::as_str);
     let value_env = args.get_one::<String>("value-env");
     let value_stdin = args.get_flag("value-stdin");
     let kv_args: Vec<&String> = args
         .get_many::<String>("kv")
         .map_or_default(Iterator::collect);
+    let urls: Vec<WireSecretText> = args
+        .get_many::<String>("url")
+        .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
+    let notes = args
+        .get_one::<String>("note")
+        .map_or_else(WireSecretText::default, |n| {
+            WireSecretText::from_str_slice(n)
+        });
 
     let modes = usize::from(value_env.is_some())
         + usize::from(value_stdin)
@@ -108,15 +174,15 @@ async fn handle_secret_set(
     let secret_payload = if let Some(var) = value_env {
         SecretPayloadDto::Opaque {
             value: WireSecretBytes::new(read_env_secret_bytes(var)?),
-            urls: Vec::new(),
-            notes: WireSecretText::default(),
+            urls,
+            notes,
             custom_fields: Vec::new(),
         }
     } else if value_stdin {
         SecretPayloadDto::Opaque {
             value: WireSecretBytes::new(read_stdin_bytes(false, MAX_SECRET_STDIN_BYTES)?),
-            urls: Vec::new(),
-            notes: WireSecretText::default(),
+            urls,
+            notes,
             custom_fields: Vec::new(),
         }
     } else {
@@ -137,18 +203,29 @@ async fn handle_secret_set(
         }
         SecretPayloadDto::KvFields {
             fields,
-            urls: Vec::new(),
-            notes: WireSecretText::default(),
+            urls,
+            notes,
             custom_fields: Vec::new(),
         }
     };
+
+    let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
+        target,
+        root,
+        VaultSecretKind::Secret,
+        path_opt,
+        title,
+        group_opt,
+    )
+    .await?;
 
     let summary = upsert_secret(
         target,
         root,
         VaultSecretKind::Secret,
-        path,
-        title,
+        folder_id,
+        &resolved_path,
+        merged_title,
         VaultPayloadDto::Secret(secret_payload),
         None,
         None,
@@ -263,9 +340,10 @@ async fn handle_secret_reveal(
     }
 }
 
-async fn handle_secret_versions(
+async fn handle_versions(
     target: &TargetClient,
     root: &ArgMatches,
+    kind: VaultSecretKind,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
@@ -273,8 +351,7 @@ async fn handle_secret_versions(
     let versions = match target {
         TargetClient::Local(local) => {
             let vault = resolve_local_vault(root, local).await?;
-            let detail =
-                resolve_local_secret(local, vault.id, VaultSecretKind::Secret, name_or_id).await?;
+            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
             let metas = local
                 .list_secret_versions(vault.id, detail.secret.id)
                 .await?;
@@ -295,7 +372,7 @@ async fn handle_secret_versions(
         TargetClient::Remote(remote) => {
             let vault_ref = resolve_remote_vault_ref(root, remote).await?;
             remote
-                .list_versions_by_name_or_id(&vault_ref, VaultSecretKind::Secret, name_or_id)
+                .list_versions_by_name_or_id(&vault_ref, kind, name_or_id)
                 .await?
                 .versions
         }
@@ -305,6 +382,74 @@ async fn handle_secret_versions(
             println!("v{}\t{}\t{}", v.version_num, v.id, v.created_at);
         }
     })
+}
+
+async fn handle_version_get(
+    target: &TargetClient,
+    root: &ArgMatches,
+    kind: VaultSecretKind,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let name_or_id = required_str(args, "name-or-id")?;
+    let version_raw = required_str(args, "version")?;
+    let payload_dto = match target {
+        TargetClient::Local(local) => {
+            let vault = resolve_local_vault(root, local).await?;
+            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
+            let ver_num =
+                match parse_local_version(local, vault.id, detail.secret.id, Some(version_raw))
+                    .await?
+                {
+                    Some(n) => n,
+                    None => detail.secret.current_version_num,
+                };
+            let domain = local
+                .reveal_secret_version(vault.id, detail.secret.id, ver_num)
+                .await?;
+            VaultPayloadDto::from_payload(domain)?
+        }
+        TargetClient::Remote(_) => {
+            reveal_payload(target, root, kind, name_or_id, Some(version_raw)).await?
+        }
+    };
+    emit(json, &payload_dto, |dto| {
+        println!(
+            "Revealed {} version {}",
+            dto.secret_kind().as_str(),
+            version_raw
+        );
+    })
+}
+
+async fn handle_version_restore(
+    target: &TargetClient,
+    root: &ArgMatches,
+    kind: VaultSecretKind,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    ensure_local_only(root, "version-restore")?;
+    let TargetClient::Local(local) = target else {
+        return Err(CliError::InvalidArgs(
+            "version-restore operates on local .vgdb databases".to_owned(),
+        ));
+    };
+    let name_or_id = required_str(args, "name-or-id")?;
+    let version_raw = required_str(args, "version")?;
+    let expected = args.get_one::<u64>("expected-row-version").copied();
+    let vault = resolve_local_vault(root, local).await?;
+    let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
+    let ver_num =
+        match parse_local_version(local, vault.id, detail.secret.id, Some(version_raw)).await? {
+            Some(n) => n,
+            None => detail.secret.current_version_num,
+        };
+    let row_ver = expected.unwrap_or(detail.secret.row_version);
+    let restored = local
+        .restore_secret_version(vault.id, detail.secret.id, ver_num, row_ver)
+        .await?;
+    emit_secret_summary(json, &restored)
 }
 
 async fn handle_secret_delete(
@@ -378,6 +523,16 @@ pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
             handle_get(&target, root, VaultSecretKind::Certificate, args, json).await
         }
         Some(("import", args)) => handle_cert_import(&target, root, args, json).await,
+        Some(("export", args)) => handle_cert_export(&target, root, args, json).await,
+        Some(("versions", args)) => {
+            handle_versions(&target, root, VaultSecretKind::Certificate, args, json).await
+        }
+        Some(("version-get", args)) => {
+            handle_version_get(&target, root, VaultSecretKind::Certificate, args, json).await
+        }
+        Some(("version-restore", args)) => {
+            handle_version_restore(&target, root, VaultSecretKind::Certificate, args, json).await
+        }
         Some(("reveal", args)) => {
             let name_or_id = required_str(args, "name-or-id")?;
             let version = args.get_one::<String>("version").map(String::as_str);
@@ -432,10 +587,35 @@ async fn handle_cert_import(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let path = required_str(args, "path")?;
+    let path_opt = args.get_one::<String>("path").map(String::as_str);
+    let title = args.get_one::<String>("title").cloned();
+    let group_opt = args.get_one::<String>("group").map(String::as_str);
     let file = args
         .get_one::<PathBuf>("file")
-        .ok_or_else(|| CliError::InvalidArgs("--file is required".to_owned()))?;
+        .ok_or_else(|| CliError::InvalidArgs("--file / --import-file is required".to_owned()))?;
+
+    let has_all_legacy_meta = args.contains_id("subject")
+        && args.contains_id("issuer")
+        && args.contains_id("serial")
+        && args.contains_id("not-before")
+        && args.contains_id("not-after");
+    if let TargetClient::Local(local) = target
+        && (is_bundle_or_passphrase_import(file, args) || !has_all_legacy_meta)
+    {
+        return import_local_bundle(
+            local,
+            root,
+            args,
+            file,
+            path_opt,
+            title.as_deref(),
+            group_opt,
+            None,
+            json,
+        )
+        .await;
+    }
+
     let encoding_opt = args
         .get_one::<String>("encoding")
         .map(|raw| parse_cert_encoding(raw))
@@ -450,19 +630,74 @@ async fn handle_cert_import(
         not_before: required_str(args, "not-before")?.to_owned(),
         not_after: required_str(args, "not-after")?.to_owned(),
     };
-    let title = args.get_one::<String>("title").cloned();
+    let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
+        target,
+        root,
+        VaultSecretKind::Certificate,
+        path_opt,
+        title,
+        group_opt,
+    )
+    .await?;
     let summary = upsert_secret(
         target,
         root,
         VaultSecretKind::Certificate,
-        path,
-        title,
+        folder_id,
+        &resolved_path,
+        merged_title,
         VaultPayloadDto::Certificate(cert_payload),
         None,
         Some(cert_meta),
     )
     .await?;
     emit_secret_summary(json, &summary)
+}
+
+async fn handle_cert_export(
+    target: &TargetClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    ensure_local_only(root, "cert export")?;
+    let TargetClient::Local(local) = target else {
+        return Err(CliError::InvalidArgs(
+            "cert export operates on local .vgdb databases".to_owned(),
+        ));
+    };
+    let name_or_id = required_str(args, "name-or-id")?;
+    let dest = args
+        .get_one::<PathBuf>("export-file")
+        .ok_or_else(|| CliError::InvalidArgs("--export-file is required".to_owned()))?;
+    let format = match args.get_one::<String>("format").map(String::as_str) {
+        Some(raw) => parse_cert_export_format(raw)?,
+        None => infer_cert_export_format(dest),
+    };
+    let passphrase = read_optional_passphrase(args)?;
+    let vault = resolve_local_vault(root, local).await?;
+    let detail =
+        resolve_local_secret(local, vault.id, VaultSecretKind::Certificate, name_or_id).await?;
+    local
+        .export_key_or_cert(
+            vault.id,
+            detail.secret.id,
+            format,
+            passphrase.as_ref(),
+            dest,
+        )
+        .await?;
+    let out = ExportOut {
+        secret_id: detail.secret.id,
+        export_file: dest.display().to_string(),
+        format: format!("{format:?}"),
+    };
+    emit(json, &out, |v| {
+        println!(
+            "Exported certificate {} -> {} ({})",
+            v.secret_id, v.export_file, v.format
+        );
+    })
 }
 
 async fn handle_cert_link_key(
@@ -533,11 +768,99 @@ pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Resu
     match sub.subcommand() {
         Some(("list", args)) => handle_list(&target, root, VaultSecretKind::Key, args, json).await,
         Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Key, args, json).await,
+        Some(("generate", args)) => handle_key_generate(&target, root, args, json).await,
         Some(("import", args)) => handle_key_import(&target, root, args, json).await,
+        Some(("export", args)) => handle_key_export(&target, root, args, json).await,
         Some(("reveal", args)) => handle_key_reveal(&target, root, args, json).await,
+        Some(("versions", args)) => {
+            handle_versions(&target, root, VaultSecretKind::Key, args, json).await
+        }
+        Some(("version-get", args)) => {
+            handle_version_get(&target, root, VaultSecretKind::Key, args, json).await
+        }
+        Some(("version-restore", args)) => {
+            handle_version_restore(&target, root, VaultSecretKind::Key, args, json).await
+        }
         Some(("revoke", args)) => handle_key_revoke(&target, root, args, json).await,
         _ => Err(CliError::InvalidArgs("unknown key subcommand".to_owned())),
     }
+}
+
+fn default_usage_for_key_kind(key_kind: KeyKind) -> KeyUsage {
+    match key_kind {
+        KeyKind::Ed25519 => KeyUsage::Ssh,
+        KeyKind::X25519 => KeyUsage::Age,
+        KeyKind::Symmetric128 | KeyKind::Symmetric192 | KeyKind::Symmetric256 => {
+            KeyUsage::Symmetric
+        }
+        KeyKind::Rsa2048
+        | KeyKind::Rsa3072
+        | KeyKind::Rsa4096
+        | KeyKind::EcP256
+        | KeyKind::EcP384
+        | KeyKind::EcP521 => KeyUsage::Tls,
+    }
+}
+
+async fn handle_key_generate(
+    target: &TargetClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    ensure_local_only(root, "key generate")?;
+    let TargetClient::Local(local) = target else {
+        return Err(CliError::InvalidArgs(
+            "key generate operates on local .vgdb databases".to_owned(),
+        ));
+    };
+    let path_opt = args.get_one::<String>("path").map(String::as_str);
+    let title = args.get_one::<String>("title").map(String::as_str);
+    let entry_title = derive_entry_title_from_args(path_opt, title)?;
+    let key_kind_raw = required_str(args, "key-kind")?;
+    let key_kind = parse_key_kind(key_kind_raw)?;
+    let usage = match args.get_one::<String>("usage").map(String::as_str) {
+        Some(raw) => parse_key_usage(raw)?,
+        None => default_usage_for_key_kind(key_kind),
+    };
+    let comment = args.get_one::<String>("comment").map_or("", String::as_str);
+    let passphrase = read_optional_passphrase(args)?;
+    let vault = resolve_local_vault(root, local).await?;
+    let folder_id = if let Some(g_raw) = args.get_one::<String>("group").map(String::as_str) {
+        Some(resolve_local_group(local, vault.id, g_raw).await?.id)
+    } else {
+        None
+    };
+
+    let (key_summary, pp_summary) = local
+        .generate_and_store_key(
+            vault.id,
+            folder_id,
+            &entry_title,
+            key_kind,
+            usage,
+            comment,
+            passphrase.as_ref(),
+            Vec::new(),
+            None,
+        )
+        .await?;
+    let out = KeyGenerateOut {
+        key: key_summary,
+        passphrase_secret: pp_summary,
+    };
+    emit(json, &out, |v| {
+        println!(
+            "Generated key {} (path={}, kind={:?}, usage={})",
+            v.key.id,
+            v.key.path,
+            v.key.key_kind,
+            v.key.key_usage.map_or("unknown", |u| u.as_str())
+        );
+        if let Some(ref pp) = v.passphrase_secret {
+            println!("  passphrase secret: {} (path={})", pp.id, pp.path);
+        }
+    })
 }
 
 async fn handle_key_import(
@@ -546,16 +869,50 @@ async fn handle_key_import(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let path = required_str(args, "path")?;
+    if args.get_flag("generate") {
+        if args.get_one::<String>("key-kind").is_none() {
+            return Err(CliError::InvalidArgs(
+                "--key-kind is required when --generate is set".to_owned(),
+            ));
+        }
+        return handle_key_generate(target, root, args, json).await;
+    }
+
+    let path_opt = args.get_one::<String>("path").map(String::as_str);
+    let title = args.get_one::<String>("title").cloned();
+    let group_opt = args.get_one::<String>("group").map(String::as_str);
     let file = args
         .get_one::<PathBuf>("file")
-        .ok_or_else(|| CliError::InvalidArgs("--file is required".to_owned()))?;
-    let usage = parse_key_usage(required_str(args, "usage")?)?;
-    let algorithm = required_str(args, "algorithm")?;
+        .ok_or_else(|| CliError::InvalidArgs("--file / --import-file is required".to_owned()))?;
+    let usage_opt = args
+        .get_one::<String>("usage")
+        .map(|raw| parse_key_usage(raw))
+        .transpose()?;
+    let algorithm_opt = args.get_one::<String>("algorithm").map(String::as_str);
+
+    if let TargetClient::Local(local) = target
+        && (is_bundle_or_passphrase_import(file, args) || algorithm_opt.is_none())
+    {
+        return import_local_bundle(
+            local,
+            root,
+            args,
+            file,
+            path_opt,
+            title.as_deref(),
+            group_opt,
+            usage_opt,
+            json,
+        )
+        .await;
+    }
+
+    let usage = usage_opt.ok_or_else(|| CliError::InvalidArgs("--usage is required".to_owned()))?;
+    let algorithm =
+        algorithm_opt.ok_or_else(|| CliError::InvalidArgs("--algorithm is required".to_owned()))?;
     let visibility = parse_key_visibility(required_str(args, "visibility")?)?;
     let public_file = args.get_one::<PathBuf>("public-file").map(PathBuf::as_path);
     let comment = args.get_one::<String>("comment").map(String::as_str);
-    let title = args.get_one::<String>("title").cloned();
 
     let fips_active =
         root.get_flag("fips") || matches!(target, TargetClient::Local(l) if l.is_fips_mode());
@@ -587,18 +944,77 @@ async fn handle_key_import(
             "Ed25519 SSH keys are disallowed in FIPS mode",
         )));
     }
+    let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
+        target,
+        root,
+        VaultSecretKind::Key,
+        path_opt,
+        title,
+        group_opt,
+    )
+    .await?;
     let summary = upsert_secret(
         target,
         root,
         VaultSecretKind::Key,
-        path,
-        title,
+        folder_id,
+        &resolved_path,
+        merged_title,
         VaultPayloadDto::Key(key_payload),
         None,
         None,
     )
     .await?;
     emit_secret_summary(json, &summary)
+}
+
+async fn handle_key_export(
+    target: &TargetClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    ensure_local_only(root, "key export")?;
+    let TargetClient::Local(local) = target else {
+        return Err(CliError::InvalidArgs(
+            "key export operates on local .vgdb databases".to_owned(),
+        ));
+    };
+    let name_or_id = required_str(args, "name-or-id")?;
+    let dest = args
+        .get_one::<PathBuf>("export-file")
+        .ok_or_else(|| CliError::InvalidArgs("--export-file is required".to_owned()))?;
+    let passphrase = read_optional_passphrase(args)?;
+    let vault = resolve_local_vault(root, local).await?;
+    let detail = resolve_local_secret(local, vault.id, VaultSecretKind::Key, name_or_id).await?;
+    let format = match args.get_one::<String>("format").map(String::as_str) {
+        Some(raw) => parse_key_export_format(raw)?,
+        None => infer_key_export_format(
+            dest,
+            passphrase.is_some(),
+            detail.key_meta.as_ref().map(|km| km.key_usage),
+        ),
+    };
+    local
+        .export_key_or_cert(
+            vault.id,
+            detail.secret.id,
+            format,
+            passphrase.as_ref(),
+            dest,
+        )
+        .await?;
+    let out = ExportOut {
+        secret_id: detail.secret.id,
+        export_file: dest.display().to_string(),
+        format: format!("{format:?}"),
+    };
+    emit(json, &out, |v| {
+        println!(
+            "Exported key {} -> {} ({})",
+            v.secret_id, v.export_file, v.format
+        );
+    })
 }
 
 async fn handle_key_reveal(
@@ -694,13 +1110,31 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
             handle_get(&target, root, VaultSecretKind::Login, args, json).await
         }
+        Some(("versions", args)) => {
+            let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+            handle_versions(&target, root, VaultSecretKind::Login, args, json).await
+        }
+        Some(("version-get", args)) => {
+            let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+            handle_version_get(&target, root, VaultSecretKind::Login, args, json).await
+        }
+        Some(("version-restore", args)) => {
+            let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+            handle_version_restore(&target, root, VaultSecretKind::Login, args, json).await
+        }
         Some(("set", args)) => {
             let (unlock_pw_override, secret_pw_source) = split_login_set_passwords(root)?;
             let target = open_target(root, &unlock_pw_override).await?;
 
-            let path = required_str(args, "path")?;
+            let path_opt = args.get_one::<String>("path").map(String::as_str);
             let username = required_str(args, "username")?;
+            if username.trim().is_empty() {
+                return Err(CliError::InvalidArgs(
+                    "login --username cannot be empty or whitespace".to_owned(),
+                ));
+            }
             let title = args.get_one::<String>("title").cloned();
+            let group_opt = args.get_one::<String>("group").map(String::as_str);
             let urls: Vec<WireSecretText> = args
                 .get_many::<String>("url")
                 .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
@@ -721,12 +1155,22 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
                 custom_fields: Vec::new(),
                 notes: WireSecretText::from_str_slice(notes),
             };
+            let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
+                &target,
+                root,
+                VaultSecretKind::Login,
+                path_opt,
+                title,
+                group_opt,
+            )
+            .await?;
             let summary = upsert_secret(
                 &target,
                 root,
                 VaultSecretKind::Login,
-                path,
-                title,
+                folder_id,
+                &resolved_path,
+                merged_title,
                 VaultPayloadDto::Login(login_payload),
                 None,
                 None,
@@ -883,6 +1327,7 @@ pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
                 &target,
                 root,
                 VaultSecretKind::Note,
+                None,
                 path,
                 title,
                 VaultPayloadDto::Note(NotePayloadDto {
@@ -980,6 +1425,408 @@ async fn handle_list(
     })
 }
 
+fn is_bundle_or_passphrase_import(file: &std::path::Path, args: &ArgMatches) -> bool {
+    let has_pp_flags = args.contains_id("passphrase-secret")
+        || args.contains_id("passphrase")
+        || args.contains_id("passphrase-env")
+        || args.get_flag("passphrase-stdin");
+    let is_pfx_ext = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pfx") || e.eq_ignore_ascii_case("p12"));
+    has_pp_flags || is_pfx_ext
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_local_bundle(
+    local: &LocalVaultClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    file: &std::path::Path,
+    path_opt: Option<&str>,
+    title_opt: Option<&str>,
+    group_opt: Option<&str>,
+    usage_hint: Option<KeyUsage>,
+    json: bool,
+) -> Result<(), CliError> {
+    let raw = read_bounded_regular_file(file, MAX_CRYPTO_FILE_BYTES, "key/certificate bundle")?;
+    let vault = resolve_local_vault(root, local).await?;
+    let folder_id = if let Some(g_raw) = group_opt {
+        Some(resolve_local_group(local, vault.id, g_raw).await?.id)
+    } else {
+        None
+    };
+    let entry_title = derive_entry_title_from_args(path_opt, title_opt)?;
+    let pp_source = resolve_import_passphrase_source(local, vault.id, args).await?;
+    let outcome = local
+        .import_key_or_cert_bundle(
+            vault.id,
+            folder_id,
+            &entry_title,
+            &raw,
+            usage_hint,
+            pp_source,
+            Vec::new(),
+            None,
+        )
+        .await?;
+    let out = ImportBundleOut::from(outcome);
+    emit_import_bundle_out(json, &out)
+}
+
+/// Handle `vaelguard link <ls|add|rm>`.
+pub async fn handle_link(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
+    let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+    match sub.subcommand() {
+        Some(("ls", args)) => handle_link_ls(&target, root, args, json).await,
+        Some(("add", args)) => handle_link_add(&target, root, args, json).await,
+        Some(("rm", args)) => handle_link_rm(&target, root, args, json).await,
+        _ => Err(CliError::InvalidArgs("unknown link subcommand".to_owned())),
+    }
+}
+
+async fn handle_link_ls(
+    target: &TargetClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let entry_opt = args.get_one::<String>("entry").map(String::as_str);
+    let links: Vec<SecretLinkDto> = match target {
+        TargetClient::Local(local) => {
+            let vault = resolve_local_vault(root, local).await?;
+            let secret_id = match entry_opt {
+                Some(r) => Some(
+                    resolve_any_local_secret(local, vault.id, r, None)
+                        .await?
+                        .secret
+                        .id,
+                ),
+                None => None,
+            };
+            let rows = local.list_links(vault.id, secret_id).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for l in rows {
+                out.push(SecretLinkDto {
+                    link_kind: l.link_kind,
+                    source_id: l.source_id,
+                    source_kind: l.source_kind,
+                    target_id: l.target_id,
+                    target_kind: l.target_kind,
+                    created_at: format_rfc3339_micros(l.created_at)?,
+                });
+            }
+            out
+        }
+        TargetClient::Remote(remote) => {
+            let vault =
+                resolve_remote_vault(remote, root.get_one::<String>("vault").map(String::as_str))
+                    .await?;
+            let secret_id = match entry_opt {
+                Some(r) => {
+                    let items = remote.list_items(vault.id, None, false, Some(r)).await?;
+                    Some(find_remote_secret(&items, r)?.id)
+                }
+                None => None,
+            };
+            remote.list_links(vault.id, secret_id).await?
+        }
+    };
+    emit(json, &links, |list| {
+        if list.is_empty() {
+            println!("No secret links.");
+        } else {
+            for l in list {
+                println!(
+                    "{}\t{}:{}\t->\t{}:{}",
+                    l.link_kind.as_str(),
+                    l.source_kind.as_str(),
+                    l.source_id,
+                    l.target_kind.as_str(),
+                    l.target_id
+                );
+            }
+        }
+    })
+}
+
+async fn handle_link_add(
+    target: &TargetClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let link_kind = parse_secret_link_kind(required_str(args, "kind")?)?;
+    let src_ref = required_str(args, "source")?;
+    let dst_ref = required_str(args, "target")?;
+    let dto = match target {
+        TargetClient::Local(local) => {
+            let vault = resolve_local_vault(root, local).await?;
+            let src = resolve_any_local_secret(local, vault.id, src_ref, None).await?;
+            let dst = resolve_any_local_secret(local, vault.id, dst_ref, None).await?;
+            let l = local
+                .create_link(
+                    vault.id,
+                    link_kind,
+                    src.secret.id,
+                    src.secret.secret_kind,
+                    dst.secret.id,
+                    dst.secret.secret_kind,
+                )
+                .await?;
+            SecretLinkDto {
+                link_kind: l.link_kind,
+                source_id: l.source_id,
+                source_kind: l.source_kind,
+                target_id: l.target_id,
+                target_kind: l.target_kind,
+                created_at: format_rfc3339_micros(l.created_at)?,
+            }
+        }
+        TargetClient::Remote(remote) => {
+            let vault =
+                resolve_remote_vault(remote, root.get_one::<String>("vault").map(String::as_str))
+                    .await?;
+            let items = remote.list_items(vault.id, None, false, None).await?;
+            let src = find_remote_secret(&items, src_ref)?;
+            let dst = find_remote_secret(&items, dst_ref)?;
+            remote
+                .create_link(
+                    vault.id,
+                    &CreateSecretLinkRequestDto {
+                        link_kind,
+                        source_id: src.id,
+                        source_kind: src.secret_kind,
+                        target_id: dst.id,
+                        target_kind: dst.secret_kind,
+                    },
+                )
+                .await?
+        }
+    };
+    emit(json, &dto, |l| {
+        println!(
+            "Linked {} {} -> {}",
+            l.link_kind.as_str(),
+            l.source_id,
+            l.target_id
+        );
+    })
+}
+
+async fn handle_link_rm(
+    target: &TargetClient,
+    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let link_kind = parse_secret_link_kind(required_str(args, "kind")?)?;
+    let src_ref = required_str(args, "source")?;
+    let dst_ref = required_str(args, "target")?;
+    let out = match target {
+        TargetClient::Local(local) => {
+            let vault = resolve_local_vault(root, local).await?;
+            let src = resolve_any_local_secret(local, vault.id, src_ref, None).await?;
+            let dst = resolve_any_local_secret(local, vault.id, dst_ref, None).await?;
+            let sync_seq = local
+                .delete_link(vault.id, link_kind, src.secret.id, dst.secret.id)
+                .await?;
+            DeleteLinkOut {
+                link_kind,
+                source_id: src.secret.id,
+                target_id: dst.secret.id,
+                sync_seq,
+            }
+        }
+        TargetClient::Remote(remote) => {
+            let vault =
+                resolve_remote_vault(remote, root.get_one::<String>("vault").map(String::as_str))
+                    .await?;
+            let links = remote.list_links(vault.id, None).await?;
+            let items = remote.list_items(vault.id, None, false, None).await?;
+            let src_id = find_remote_secret(&items, src_ref)?.id;
+            let dst_id = find_remote_secret(&items, dst_ref)?.id;
+            let link_dto = links
+                .into_iter()
+                .find(|l| {
+                    l.link_kind == link_kind && l.source_id == src_id && l.target_id == dst_id
+                })
+                .ok_or(CliError::Client(ClientError::NotFound))?;
+            let SyncSeqResponseDto { sync_seq } = remote.delete_link(vault.id, &link_dto).await?;
+            DeleteLinkOut {
+                link_kind,
+                source_id: src_id,
+                target_id: dst_id,
+                sync_seq,
+            }
+        }
+    };
+    emit(json, &out, |v| {
+        println!(
+            "Removed link {} {} -> {} (sync_seq={})",
+            v.link_kind.as_str(),
+            v.source_id,
+            v.target_id,
+            v.sync_seq
+        );
+    })
+}
+
+fn find_remote_secret<'a>(
+    items: &'a [SecretSummaryDto],
+    target_ref: &str,
+) -> Result<&'a SecretSummaryDto, CliError> {
+    items
+        .iter()
+        .find(|s| s.path == target_ref || s.id.to_string() == target_ref)
+        .ok_or(CliError::Client(ClientError::NotFound))
+}
+
+async fn resolve_target_path_and_folder(
+    target: &TargetClient,
+    root: &ArgMatches,
+    kind: VaultSecretKind,
+    path_opt: Option<&str>,
+    title_opt: Option<String>,
+    group_opt: Option<&str>,
+) -> Result<(Option<Id>, String, Option<String>), CliError> {
+    match target {
+        TargetClient::Local(local) => {
+            let vault = resolve_local_vault(root, local).await?;
+            let folder_id = match group_opt {
+                Some(g) => Some(resolve_local_group(local, vault.id, g).await?.id),
+                None => None,
+            };
+            match (path_opt, title_opt) {
+                (Some(p), t) => {
+                    let parsed = VaultPath::parse(p)?;
+                    Ok((folder_id, parsed.as_str().to_owned(), t))
+                }
+                (None, Some(t)) => {
+                    let derived = local
+                        .derive_unique_path(vault.id, folder_id, kind, &t)
+                        .await?;
+                    Ok((folder_id, derived.as_str().to_owned(), Some(t)))
+                }
+                (None, None) => Err(CliError::InvalidArgs(
+                    "specify a PATH positional argument or --title".to_owned(),
+                )),
+            }
+        }
+        TargetClient::Remote(_) => {
+            if group_opt.is_some() {
+                return Err(CliError::InvalidArgs(
+                    "--group path derivation is supported in local mode; specify explicit PATH for remote"
+                        .to_owned(),
+                ));
+            }
+            let p = path_opt.ok_or_else(|| {
+                CliError::InvalidArgs(
+                    "PATH positional argument is required in remote mode".to_owned(),
+                )
+            })?;
+            Ok((None, p.to_owned(), title_opt))
+        }
+    }
+}
+
+fn derive_entry_title_from_args(
+    path_opt: Option<&str>,
+    title_opt: Option<&str>,
+) -> Result<String, CliError> {
+    if let Some(t) = title_opt
+        && !t.trim().is_empty()
+    {
+        return Ok(t.to_owned());
+    }
+    if let Some(p) = path_opt
+        && !p.trim().is_empty()
+    {
+        let last_seg = p.trim_matches('/').rsplit('/').next().unwrap_or(p);
+        if !last_seg.is_empty() {
+            return Ok(last_seg.to_owned());
+        }
+    }
+    Err(CliError::InvalidArgs(
+        "specify --title or a PATH positional argument".to_owned(),
+    ))
+}
+
+fn read_optional_passphrase(args: &ArgMatches) -> Result<Option<SecretText>, CliError> {
+    let pp_literal = args.get_one::<String>("passphrase");
+    let pp_env = args.get_one::<String>("passphrase-env");
+    let pp_stdin = args.get_flag("passphrase-stdin");
+    let count =
+        usize::from(pp_literal.is_some()) + usize::from(pp_env.is_some()) + usize::from(pp_stdin);
+    if count > 1 {
+        return Err(CliError::InvalidArgs(
+            "specify at most one of --passphrase, --passphrase-env, or --passphrase-stdin"
+                .to_owned(),
+        ));
+    }
+    if let Some(raw) = pp_literal {
+        if raw.is_empty() {
+            return Err(CliError::InvalidArgs(
+                "--passphrase cannot be empty".to_owned(),
+            ));
+        }
+        return Ok(Some(SecretText::new(raw.clone())));
+    }
+    if let Some(var) = pp_env {
+        return Ok(Some(read_env_secret_text(var)?));
+    }
+    if pp_stdin {
+        return Ok(Some(read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?));
+    }
+    Ok(None)
+}
+
+async fn resolve_import_passphrase_source(
+    local: &LocalVaultClient,
+    vault_id: Id,
+    args: &ArgMatches,
+) -> Result<ImportPassphraseSource, CliError> {
+    let secret_ref = args
+        .get_one::<String>("passphrase-secret")
+        .map(String::as_str);
+    let explicit = read_optional_passphrase(args)?;
+    match (secret_ref, explicit) {
+        (Some(sref), Some(override_pp)) => {
+            let detail =
+                resolve_local_secret(local, vault_id, VaultSecretKind::Secret, sref).await?;
+            Ok(ImportPassphraseSource::LinkedSecretWithOverride {
+                secret_id: detail.secret.id,
+                override_passphrase: override_pp,
+            })
+        }
+        (Some(sref), None) => {
+            let detail =
+                resolve_local_secret(local, vault_id, VaultSecretKind::Secret, sref).await?;
+            Ok(ImportPassphraseSource::LinkedSecret {
+                secret_id: detail.secret.id,
+            })
+        }
+        (None, Some(pp)) => Ok(ImportPassphraseSource::ExplicitNew { passphrase: pp }),
+        (None, None) => Ok(ImportPassphraseSource::None),
+    }
+}
+
+fn emit_import_bundle_out(json: bool, out: &ImportBundleOut) -> Result<(), CliError> {
+    emit(json, out, |v| {
+        if let Some(ref cert) = v.certificate {
+            println!("Imported cert {} (path={})", cert.id, cert.path);
+        }
+        if let Some(ref key) = v.key {
+            println!("Imported key {} (path={})", key.id, key.path);
+        }
+        if let Some(ref pp) = v.passphrase_secret {
+            println!("  passphrase secret: {} (path={})", pp.id, pp.path);
+        } else if let Some(pp_id) = v.linked_passphrase_secret_id {
+            println!("  linked passphrase secret: {pp_id}");
+        }
+    })
+}
+
 async fn handle_get(
     target: &TargetClient,
     root: &ArgMatches,
@@ -1011,8 +1858,9 @@ async fn handle_get(
         );
         if let Some(ref km) = d.key_meta {
             println!(
-                "key: usage={} visibility={} alg={} fp={} revoked={}",
+                "key: usage={} kind={} visibility={} alg={} fp={} revoked={}",
                 km.key_usage.as_str(),
+                d.secret.key_kind.map_or("legacy", |k| k.as_str()),
                 km.visibility.as_str(),
                 km.algorithm,
                 km.fingerprint,
@@ -1037,6 +1885,7 @@ async fn upsert_secret(
     target: &TargetClient,
     root: &ArgMatches,
     kind: VaultSecretKind,
+    folder_id: Option<Id>,
     path: &str,
     title: Option<String>,
     payload: VaultPayloadDto,
@@ -1045,7 +1894,10 @@ async fn upsert_secret(
 ) -> Result<SecretSummaryDto, CliError> {
     match target {
         TargetClient::Local(local) => {
-            upsert_local_secret(local, root, kind, path, title, payload, key_meta, cert_meta).await
+            upsert_local_secret(
+                local, root, kind, folder_id, path, title, payload, key_meta, cert_meta,
+            )
+            .await
         }
         TargetClient::Remote(remote) => {
             upsert_remote_secret(
@@ -1061,6 +1913,7 @@ async fn upsert_local_secret(
     local: &LocalVaultClient,
     root: &ArgMatches,
     kind: VaultSecretKind,
+    folder_id: Option<Id>,
     path: &str,
     title: Option<String>,
     payload: VaultPayloadDto,
@@ -1077,6 +1930,7 @@ async fn upsert_local_secret(
         Ok(existing) => {
             let detail = local.get_secret(vault.id, existing.id).await?;
             let merged_title = title.or(detail.secret.title);
+            let target_folder = folder_id.or(existing.folder_id);
             Ok(local
                 .update_secret(
                     vault.id,
@@ -1085,7 +1939,7 @@ async fn upsert_local_secret(
                         expected_row_version: existing.row_version,
                         version_id: None,
                         path: path.to_owned(),
-                        folder_id: existing.folder_id,
+                        folder_id: target_folder,
                         title: merged_title,
                         tags: detail.secret.tags,
                         summary: detail.secret.summary,
@@ -1109,7 +1963,7 @@ async fn upsert_local_secret(
                     version_id: None,
                     secret_kind: kind,
                     path: path.to_owned(),
-                    folder_id: None,
+                    folder_id,
                     title,
                     tags: Vec::new(),
                     summary: None,

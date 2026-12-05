@@ -91,6 +91,8 @@ struct ShowMetadataOut {
     has_totp: bool,
     has_hotp: bool,
     passkey: Option<ShowPasskeyMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_kind: Option<vaelguard_core::KeyKind>,
     key_meta: Option<KeyMetaDto>,
     cert_meta: Option<CertMetaDto>,
     links: Vec<SecretLinkDto>,
@@ -418,6 +420,7 @@ fn show_from_detail(
         has_totp: false,
         has_hotp: false,
         passkey: None,
+        key_kind: detail.secret.key_kind,
         key_meta: detail.key_meta.clone(),
         cert_meta: detail.cert_meta.clone(),
         links: detail.links.clone(),
@@ -554,8 +557,9 @@ fn emit_show_out(json: bool, out: &ShowMetadataOut) -> Result<(), CliError> {
         }
         if let Some(ref km) = v.key_meta {
             println!(
-                "key: usage={} alg={} fp={} revoked={}",
+                "key: usage={} kind={} alg={} fp={} revoked={}",
                 km.key_usage.as_str(),
+                v.key_kind.map_or("-", |kk| kk.as_str()),
                 km.algorithm,
                 km.fingerprint,
                 km.revoked_at.as_deref().unwrap_or("no")
@@ -779,13 +783,17 @@ async fn emit_revealed_payload(
     write_raw_stdout(bytes.expose())
 }
 
-/// Handle `vaelguard set <path>`.
+/// Handle `vaelguard set [path]`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "set")?;
-    let path = required_str(args, "path")?;
-    let parsed_path = VaultPath::parse(path)?;
+    let path_opt = args.get_one::<String>("path").map(String::as_str);
     let title = args.get_one::<String>("title").map(String::as_str);
+    if path_opt.is_none() && title.is_none() {
+        return Err(CliError::InvalidArgs(
+            "specify <PATH> or --title (to derive canonical path)".to_owned(),
+        ));
+    }
     let icon = args.get_one::<String>("icon").map(String::as_str);
     let group_arg = args.get_one::<String>("group").map(String::as_str);
     let kind = args
@@ -804,6 +812,10 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     let tag_args: Vec<&String> = args
         .get_many::<String>("tag")
         .map_or_default(Iterator::collect);
+    let url_args: Vec<SecretText> = args.get_many::<String>("url").map_or_else(Vec::new, |vs| {
+        vs.map(|u| SecretText::new(u.as_str())).collect()
+    });
+    let note_arg = args.get_one::<String>("note").map(String::as_str);
 
     let value_modes = usize::from(use_stdin)
         + usize::from(file_path.is_some())
@@ -818,21 +830,16 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
 
     let payload = match kind {
         VaultSecretKind::Secret => {
-            if let Some(var) = env_var {
-                Payload::Secret(SecretBody::Opaque(read_env_secret_bytes(var)?))
+            let inner_secret = if let Some(var) = env_var {
+                SecretBody::Opaque(read_env_secret_bytes(var)?)
             } else if use_stdin {
-                Payload::Secret(SecretBody::Opaque(read_stdin_bytes(
-                    false,
-                    MAX_SECRET_STDIN_BYTES,
-                )?))
+                SecretBody::Opaque(read_stdin_bytes(false, MAX_SECRET_STDIN_BYTES)?)
             } else if let Some(fp) = file_path {
                 let raw = read_bounded_regular_file(fp, MAX_PAYLOAD_BYTES, "secret file")?;
-                Payload::Secret(SecretBody::Opaque(SecretBytes::from_zeroizing(raw)))
+                SecretBody::Opaque(SecretBytes::from_zeroizing(raw))
             } else if use_gen {
                 let generated = generate_password(&PasswordGenConfig::default())?;
-                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
-                    generated.value.as_bytes(),
-                )))
+                SecretBody::Opaque(SecretBytes::from_slice(generated.value.as_bytes()))
             } else if !field_args.is_empty() {
                 let mut fields = Vec::with_capacity(field_args.len());
                 for raw in &field_args {
@@ -849,14 +856,26 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                         value: SecretBytes::from_slice(v.as_bytes()),
                     });
                 }
-                Payload::Secret(SecretBody::KvFields(fields))
+                SecretBody::KvFields(fields)
             } else if std::io::stdin().is_terminal() {
                 let pw = prompt_secret_bytes("Secret value: ")?;
-                Payload::Secret(SecretBody::Opaque(pw))
+                SecretBody::Opaque(pw)
             } else {
                 return Err(CliError::InvalidArgs(
                     "secret value required (--stdin, --file, --env, --gen, or -F k=v)".to_owned(),
                 ));
+            };
+            let notes_bytes = SecretBytes::from_slice(note_arg.unwrap_or("").as_bytes());
+            if url_args.is_empty() && notes_bytes.is_empty() {
+                Payload::Secret(inner_secret)
+            } else {
+                Payload::Extended {
+                    inner: Box::new(Payload::Secret(inner_secret)),
+                    custom_fields: Vec::new(),
+                    hotp: None,
+                    urls: url_args,
+                    notes: notes_bytes,
+                }
             }
         }
         VaultSecretKind::Note => {
@@ -895,7 +914,12 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
             }
             let username = args
                 .get_one::<String>("username")
-                .map_or_else(String::new, Clone::clone);
+                .map_or("", String::as_str);
+            if username.trim().is_empty() || username.len() > 1024 {
+                return Err(CliError::InvalidArgs(
+                    "login username is required and must be non-empty (1..=1024 bytes)".to_owned(),
+                ));
+            }
             let password = if let Some(var) = env_var {
                 read_env_secret_bytes(var)?
             } else if use_stdin {
@@ -916,9 +940,6 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     "login password required (--stdin, --file, --env, or --gen)".to_owned(),
                 ));
             };
-            let urls = args.get_many::<String>("url").map_or_else(Vec::new, |vs| {
-                vs.map(|u| SecretText::new(u.as_str())).collect()
-            });
             let mut totp_cfg = None;
             let mut hotp_cfg = None;
             if let Some(otp_var) = args.get_one::<String>("totp-uri") {
@@ -947,10 +968,10 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 username: SecretBytes::from_slice(username.as_bytes()),
                 password,
                 totp: totp_cfg,
-                urls,
+                urls: url_args,
                 recovery_codes: Vec::new(),
                 custom_fields: Vec::new(),
-                notes: SecretBytes::new(Vec::new()),
+                notes: SecretBytes::from_slice(note_arg.unwrap_or("").as_bytes()),
             });
             if let Some(h) = hotp_cfg {
                 Payload::Extended {
@@ -971,11 +992,14 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         }
     };
 
-    // Daemon fast path when no group-path lookup, KV tags, or custom icon slug resolution are needed.
-    let can_use_daemon =
-        tag_args.is_empty() && group_arg.is_none_or(|g| Id::parse_str(g).is_ok()) && icon.is_none();
+    // Daemon fast path when explicit path is given and no group-path lookup, KV tags, or custom icon slug resolution are needed.
+    let can_use_daemon = path_opt.is_some()
+        && tag_args.is_empty()
+        && group_arg.is_none_or(|g| Id::parse_str(g).is_ok())
+        && icon.is_none();
 
     let local = if can_use_daemon {
+        let explicit_path = VaultPath::parse(path_opt.expect("checked"))?;
         match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
             LocalOrDaemon::Daemon {
                 mut client,
@@ -1000,7 +1024,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 };
                 let existing = existing_list
                     .into_iter()
-                    .find(|i| i.path == parsed_path.as_str());
+                    .find(|i| i.path == explicit_path.as_str());
                 let expires_at = existing
                     .as_ref()
                     .and_then(|e| e.expires_at.as_deref())
@@ -1014,7 +1038,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                         secret_id: existing.as_ref().map(|e| e.id),
                         folder_id: folder_id
                             .or_else(|| existing.as_ref().and_then(|e| e.folder_id)),
-                        path: parsed_path.as_str().to_owned(),
+                        path: explicit_path.as_str().to_owned(),
                         title: title
                             .map(str::to_owned)
                             .or_else(|| existing.as_ref().and_then(|e| e.title.clone())),
@@ -1061,6 +1085,16 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
         Some(resolve_local_group(&local, vault.id, g_raw).await?.id)
     } else {
         None
+    };
+    let parsed_path = if let Some(p) = path_opt {
+        VaultPath::parse(p)?
+    } else {
+        let title_str = title.ok_or_else(|| {
+            CliError::InvalidArgs("--title is required when <PATH> is omitted".to_owned())
+        })?;
+        local
+            .derive_unique_path(vault.id, resolved_folder_id, kind, title_str)
+            .await?
     };
     let resolved_icon = if let Some(ic) = icon {
         Some(resolve_icon_ref(&local, vault.id, ic).await?)
@@ -1141,6 +1175,69 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
             s.id,
             s.path,
             s.current_version_num
+        );
+    })
+}
+
+/// Handle `vaelguard mv <path-or-id> [-g/--group <group>] [--title <title>]`.
+pub async fn handle_mv(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
+    ensure_local_only(root, "mv")?;
+    let secret_ref = required_str(args, "secret")?;
+    let group_arg = args.get_one::<String>("group").map(String::as_str);
+    let title_arg = args.get_one::<String>("title").map(String::as_str);
+    let kind_opt = args
+        .get_one::<String>("kind")
+        .map(|s| parse_secret_kind(s))
+        .transpose()?;
+    if group_arg.is_none() && title_arg.is_none() {
+        return Err(CliError::InvalidArgs(
+            "specify --group and/or --title to move or rename an entry".to_owned(),
+        ));
+    }
+
+    let local = open_local(
+        root,
+        None,
+        crate::commands::SlotOverride::FromGlobal,
+        &UnlockPasswordOverride::UseGlobalFlags,
+    )
+    .await?;
+    let vault = resolve_local_vault(root, &local).await?;
+    let detail = resolve_any_local_secret(&local, vault.id, secret_ref, kind_opt).await?;
+
+    let target_folder_id = match group_arg {
+        Some(raw) if raw == "/" || raw.eq_ignore_ascii_case("root") => None,
+        Some(raw) => Some(resolve_local_group(&local, vault.id, raw).await?.id),
+        None => detail.secret.folder_id,
+    };
+    let fallback_slug = detail
+        .secret
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or("item")
+        .to_owned();
+    let new_title = title_arg
+        .map(str::to_owned)
+        .or_else(|| detail.secret.title.clone().filter(|t| !t.trim().is_empty()))
+        .unwrap_or(fallback_slug);
+
+    let updated = local
+        .move_or_rename_secret(
+            vault.id,
+            detail.secret.id,
+            target_folder_id,
+            &new_title,
+            detail.secret.row_version,
+        )
+        .await?;
+    emit(json, &updated, |s| {
+        println!(
+            "Moved {} {} -> path={} (row_version={})",
+            s.secret_kind.as_str(),
+            s.id,
+            s.path,
+            s.row_version
         );
     })
 }

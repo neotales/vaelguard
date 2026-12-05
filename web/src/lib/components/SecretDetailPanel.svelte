@@ -51,9 +51,18 @@
 		onunauthorized: () => void;
 	};
 
+	type SecretExtrasView = {
+		urls: string[];
+		notes: SecretBuffer;
+		customFields: Array<{ name: string; kind: 'text' | 'hidden'; buffer: SecretBuffer }>;
+	};
+
 	type RevealedView =
-		| { kind: 'secret_opaque'; buffer: SecretBuffer }
-		| { kind: 'secret_kv'; fields: Array<{ name: string; buffer: SecretBuffer }> }
+		| ({ kind: 'secret_opaque'; buffer: SecretBuffer } & SecretExtrasView)
+		| ({
+				kind: 'secret_kv';
+				fields: Array<{ name: string; buffer: SecretBuffer }>;
+		  } & SecretExtrasView)
 		| {
 				kind: 'login';
 				username: SecretBuffer;
@@ -68,6 +77,16 @@
 				visibility: string;
 				algorithm: string;
 				material: SecretBuffer;
+		  }
+		| {
+				kind: 'key_unified';
+				usage: string;
+				keyKind: string;
+				visibility: string;
+				algorithm: string;
+				publicKey?: string;
+				privateKey?: SecretBuffer;
+				comment: string;
 		  }
 		| {
 				kind: 'key_ssh';
@@ -154,11 +173,21 @@
 
 		const p: VaultPayloadDto = res.payload;
 		switch (p.kind) {
-			case 'secret':
+			case 'secret': {
+				const extras: SecretExtrasView = {
+					urls: [...(p.urls ?? [])],
+					notes: trackBuffer(SecretBuffer.fromUtf8(p.notes ?? '')),
+					customFields: (p.custom_fields ?? []).map((cf) => ({
+						name: cf.name,
+						kind: cf.kind,
+						buffer: trackBuffer(SecretBuffer.fromUtf8(cf.value))
+					}))
+				};
 				if (p.mode === 'opaque') {
 					return {
 						kind: 'secret_opaque',
-						buffer: trackBuffer(SecretBuffer.fromBase64(p.value))
+						buffer: trackBuffer(SecretBuffer.fromBase64(p.value)),
+						...extras
 					};
 				}
 				return {
@@ -166,8 +195,10 @@
 					fields: p.fields.map((f) => ({
 						name: f.name,
 						buffer: trackBuffer(SecretBuffer.fromBase64(f.value))
-					}))
+					})),
+					...extras
 				};
+			}
 			case 'login':
 				return {
 					kind: 'login',
@@ -191,6 +222,19 @@
 						visibility: p.visibility,
 						algorithm: p.algorithm,
 						material: trackBuffer(SecretBuffer.fromBase64(p.body.bytes))
+					};
+				} else if (p.body.format === 'unified') {
+					return {
+						kind: 'key_unified',
+						usage: p.key_usage,
+						keyKind: p.body.key_kind,
+						visibility: p.visibility,
+						algorithm: p.algorithm,
+						publicKey: p.body.public_key,
+						privateKey: p.body.private_key
+							? trackBuffer(SecretBuffer.fromBase64(p.body.private_key))
+							: undefined,
+						comment: p.body.comment
 					};
 				} else {
 					const parts: Array<{ label: string; buffer: SecretBuffer }> = [];
@@ -523,6 +567,9 @@
 				const km = keyMetaById[i.id];
 				return km ? km.key_usage === 'ssh' && km.visibility === 'private' && !km.revoked_at : true;
 			}
+			if (linkKind === 'passphrase') {
+				return i.secret_kind === 'secret';
+			}
 			if (i.secret_kind === 'key') {
 				const km = keyMetaById[i.id];
 				if (km?.revoked_at) return false;
@@ -704,6 +751,9 @@
 						<span class="font-semibold">Key Metadata</span>
 						<div class="flex flex-wrap items-center gap-1.5">
 							<Badge variant="outline">{detail.key_meta.key_usage}</Badge>
+							{#if detail.secret.key_kind}
+								<Badge variant="outline">{detail.secret.key_kind}</Badge>
+							{/if}
 							<Badge variant="outline">{detail.key_meta.visibility}</Badge>
 							{#if !detail.key_meta.revoked_at}
 								{#if confirmRevoke}
@@ -816,7 +866,7 @@
 
 						{#if revealedView.kind === 'secret_opaque'}
 							{@const secretBuf = revealedView.buffer}
-							<div class="flex flex-col gap-1.5">
+							<div class="flex flex-col gap-2">
 								<pre
 									class="max-h-60 overflow-auto rounded-md border border-border bg-muted/40 p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{secretBuf.toUtf8()}</pre>
 								<div>
@@ -828,24 +878,100 @@
 										Copy Value
 									</Button>
 								</div>
+								{#if revealedView.urls.length > 0}
+									<div class="rounded-md border border-border p-2">
+										<div class="text-[11px] text-muted-foreground">Website URLs</div>
+										<ul class="mt-1 flex flex-col gap-0.5 font-mono">
+											{#each revealedView.urls as url (url)}
+												<li>{url}</li>
+											{/each}
+										</ul>
+									</div>
+								{/if}
+								{#if revealedView.notes.length > 0}
+									<div class="rounded-md border border-border p-2">
+										<div class="text-[11px] text-muted-foreground">Notes</div>
+										<p class="mt-1 whitespace-pre-wrap">{revealedView.notes.toUtf8()}</p>
+									</div>
+								{/if}
+								{#if revealedView.customFields.length > 0}
+									<div class="flex flex-col divide-y rounded-md border border-border">
+										{#each revealedView.customFields as cf (cf.name)}
+											<div class="flex flex-wrap items-center justify-between gap-2 p-2">
+												<div class="min-w-0 flex-1">
+													<div class="text-[11px] text-muted-foreground">
+														{cf.name} ({cf.kind})
+													</div>
+													<div class="font-mono break-all">{cf.buffer.toUtf8()}</div>
+												</div>
+												<Button
+													size="xs"
+													variant="outline"
+													onclick={() => void handleCopy(cf.name, cf.buffer)}
+												>
+													Copy
+												</Button>
+											</div>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						{:else if revealedView.kind === 'secret_kv'}
-							<div class="flex flex-col divide-y rounded-md border border-border">
-								{#each revealedView.fields as field (field.name)}
-									<div class="flex flex-wrap items-center justify-between gap-2 p-2">
-										<div class="min-w-0 flex-1">
-											<div class="font-mono text-[11px] text-muted-foreground">{field.name}</div>
-											<div class="font-mono break-all">{field.buffer.toUtf8()}</div>
+							<div class="flex flex-col gap-2">
+								<div class="flex flex-col divide-y rounded-md border border-border">
+									{#each revealedView.fields as field (field.name)}
+										<div class="flex flex-wrap items-center justify-between gap-2 p-2">
+											<div class="min-w-0 flex-1">
+												<div class="font-mono text-[11px] text-muted-foreground">{field.name}</div>
+												<div class="font-mono break-all">{field.buffer.toUtf8()}</div>
+											</div>
+											<Button
+												size="xs"
+												variant="outline"
+												onclick={() => void handleCopy(field.name, field.buffer)}
+											>
+												Copy
+											</Button>
 										</div>
-										<Button
-											size="xs"
-											variant="outline"
-											onclick={() => void handleCopy(field.name, field.buffer)}
-										>
-											Copy
-										</Button>
+									{/each}
+								</div>
+								{#if revealedView.urls.length > 0}
+									<div class="rounded-md border border-border p-2">
+										<div class="text-[11px] text-muted-foreground">Website URLs</div>
+										<ul class="mt-1 flex flex-col gap-0.5 font-mono">
+											{#each revealedView.urls as url (url)}
+												<li>{url}</li>
+											{/each}
+										</ul>
 									</div>
-								{/each}
+								{/if}
+								{#if revealedView.notes.length > 0}
+									<div class="rounded-md border border-border p-2">
+										<div class="text-[11px] text-muted-foreground">Notes</div>
+										<p class="mt-1 whitespace-pre-wrap">{revealedView.notes.toUtf8()}</p>
+									</div>
+								{/if}
+								{#if revealedView.customFields.length > 0}
+									<div class="flex flex-col divide-y rounded-md border border-border">
+										{#each revealedView.customFields as cf (cf.name)}
+											<div class="flex flex-wrap items-center justify-between gap-2 p-2">
+												<div class="min-w-0 flex-1">
+													<div class="text-[11px] text-muted-foreground">
+														{cf.name} ({cf.kind})
+													</div>
+													<div class="font-mono break-all">{cf.buffer.toUtf8()}</div>
+												</div>
+												<Button
+													size="xs"
+													variant="outline"
+													onclick={() => void handleCopy(cf.name, cf.buffer)}
+												>
+													Copy
+												</Button>
+											</div>
+										{/each}
+									</div>
+								{/if}
 							</div>
 						{:else if revealedView.kind === 'login'}
 							{@const loginUser = revealedView.username}
@@ -935,6 +1061,53 @@
 										Copy Key Material
 									</Button>
 								</div>
+							</div>
+						{:else if revealedView.kind === 'key_unified'}
+							<div class="flex flex-col gap-2">
+								<div class="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+									<span>Kind: <span class="font-mono">{revealedView.keyKind}</span></span>
+									{#if revealedView.comment}
+										<span>Comment: {revealedView.comment}</span>
+									{/if}
+								</div>
+								{#if revealedView.publicKey}
+									{@const pubB64 = revealedView.publicKey}
+									<div
+										class="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+									>
+										<div class="min-w-0 flex-1">
+											<div class="text-[11px] text-muted-foreground">Public Key (Base64)</div>
+											<div class="font-mono break-all">{pubB64}</div>
+										</div>
+										<Button
+											size="xs"
+											variant="outline"
+											onclick={() => void handleCopy('public key', pubB64)}
+										>
+											Copy
+										</Button>
+									</div>
+								{/if}
+								{#if revealedView.privateKey}
+									{@const privBuf = revealedView.privateKey}
+									<div
+										class="flex items-center justify-between gap-2 rounded-md border border-border p-2"
+									>
+										<div class="min-w-0 flex-1">
+											<div class="text-[11px] text-muted-foreground">
+												Private / Key Material (Base64)
+											</div>
+											<div class="font-mono break-all">{privBuf.toBase64()}</div>
+										</div>
+										<Button
+											size="xs"
+											variant="outline"
+											onclick={() => void handleCopy('private key', privBuf.toBase64())}
+										>
+											Copy
+										</Button>
+									</div>
+								{/if}
 							</div>
 						{:else if revealedView.kind === 'key_ssh'}
 							{@const sshPub = revealedView.pubBlob}
@@ -1055,6 +1228,8 @@
 							>
 								<option value="cert_key">cert_key</option>
 								<option value="login_ssh_key">login_ssh_key</option>
+								<option value="passphrase">passphrase</option>
+								<option value="login_passkey">login_passkey</option>
 								<option value="rotates_with">rotates_with</option>
 							</select>
 						</div>

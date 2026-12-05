@@ -2,14 +2,14 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use neotales_dbapi::{DbType, Parameter, Pool as _, QueryOptions, SqlitePool as _, Value};
 use neotales_x_auth::{ApiKeys, Auth, Policy, token_digest};
@@ -33,17 +33,20 @@ use vaelguard_core::api::{
     UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireSecretText,
 };
 use vaelguard_core::{
-    ActorKind, AuditOutcome, CreateSecretRequest, EncryptionMode, EvalGrantRequest,
-    FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyBody, KeyBodyFormat,
-    KeyBytes, KeyStatus, Payload, PayloadCodec, PrincipalKind, PutSecretVersionRequest, SecretBody,
-    SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, StoreError, Timestamp, Vault,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultFolder, VaultGrant,
-    VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret,
-    VaultSecretKind, VaultSecretLink, VaultSecretVersion, VaultSlug, VaultStore, floor_micros,
-    format_rfc3339_micros, parse_rfc3339_micros, validate_uuid_v7,
+    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
+    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
+    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, LoginMatchKind,
+    MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind, PutSecretVersionRequest, SecretBody,
+    SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, StoreError, Timestamp,
+    UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta,
+    VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLoginIndex,
+    VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretVersion,
+    VaultSlug, VaultStore, derive_canonical_path, floor_micros, format_rfc3339_micros,
+    parse_rfc3339_micros, slugify_segment, validate_icon_id, validate_uuid_v7,
 };
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+    parse_cert_metadata,
 };
 use zeroize::Zeroizing;
 
@@ -163,6 +166,12 @@ fn mount_typed_routes(mut router: Router<VaultServerState>) -> Router<VaultServe
                 post(move |s, c, Path((v, n, ver))| {
                     reveal_typed_secret_version(s, c, v, kind, n, ver)
                 }),
+            )
+            .route(
+                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/{{version}}/restore"),
+                post(move |s, c, Path((v, n, ver)), b| {
+                    restore_typed_secret_version(s, c, v, kind, n, ver, b)
+                }),
             );
         if kind == VaultSecretKind::Key {
             router = router.route(
@@ -185,7 +194,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         )
         .route(
             "/vaults/{vault_id}/folders/{folder_id}",
-            delete(delete_folder),
+            put(update_folder).delete(delete_folder),
         )
         .route("/vaults/{vault_id}/items", get(list_items))
         .route(
@@ -2216,6 +2225,673 @@ async fn create_folder(
     }
 }
 
+#[derive(Default)]
+enum ParentIdPatch {
+    #[default]
+    Keep,
+    Set(Option<Id>),
+}
+
+fn deserialize_parent_patch<'de, D>(deserializer: D) -> Result<ParentIdPatch, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Id>::deserialize(deserializer).map(ParentIdPatch::Set)
+}
+
+#[derive(Deserialize)]
+struct UpdateFolderCascadeItemBody {
+    secret_id: Id,
+    new_path: String,
+    inner_metadata_cipher: Base64Bytes,
+    expected_row_version: u64,
+}
+
+#[derive(Deserialize)]
+struct UpdateFolderBody {
+    #[serde(default)]
+    expected_row_version: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_parent_patch")]
+    parent_id: ParentIdPatch,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    inner_label_cipher: Option<Base64Bytes>,
+    #[serde(default)]
+    descendant_items: Vec<UpdateFolderCascadeItemBody>,
+}
+
+fn resolve_unique_cascade_path(
+    ancestors: &[&str],
+    title: &str,
+    taken: &HashSet<String>,
+) -> Result<VaultPath, Response> {
+    let base_path = derive_canonical_path(ancestors, title)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_path"))?;
+    if !taken.contains(base_path.as_str()) {
+        return Ok(base_path);
+    }
+    let base_slug =
+        slugify_segment(title).map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_path"))?;
+    let prefix = if ancestors.is_empty() {
+        String::new()
+    } else {
+        let mut p = Vec::with_capacity(ancestors.len());
+        for a in ancestors {
+            p.push(
+                slugify_segment(a)
+                    .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_folder_name"))?,
+            );
+        }
+        format!("{}/", p.join("/"))
+    };
+
+    let build_candidate = |suffix: &str| -> Result<Option<VaultPath>, Response> {
+        let max_seg_bytes = 128usize.saturating_sub(suffix.len());
+        let mut end = base_slug.len().min(max_seg_bytes);
+        while end > 0 && !base_slug.is_char_boundary(end) {
+            end -= 1;
+        }
+        let stem = base_slug[..end].trim_end_matches(['-', '.']);
+        if stem.is_empty() {
+            return Ok(None);
+        }
+        let seg = format!("{stem}{suffix}");
+        let full = format!("{prefix}{seg}");
+        if full.len() > vaelguard_core::MAX_VAULT_PATH_BYTES {
+            return Ok(None);
+        }
+        VaultPath::parse(&full)
+            .map(Some)
+            .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_path"))
+    };
+
+    for n in 2..=1000u32 {
+        let suffix = format!("-{n}");
+        if let Some(cand) = build_candidate(&suffix)?
+            && !taken.contains(cand.as_str())
+        {
+            return Ok(cand);
+        }
+    }
+    for _ in 0..8 {
+        let u_str = Id::now_v7().simple().to_string();
+        let suffix = format!("-{}", &u_str[..8]);
+        if let Some(cand) = build_candidate(&suffix)?
+            && !taken.contains(cand.as_str())
+        {
+            return Ok(cand);
+        }
+    }
+    Err(fail(StatusCode::CONFLICT, "conflict"))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn update_folder(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((vault_id, folder_id)): Path<(Id, Id)>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
+    let (_kek_id, server_kek) = match state.require_unlocked_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match state
+        .vault_store
+        .get_vault(caller.tenant_id, vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
+        Err(err) => return map_store_error(err),
+    };
+    let pre = match pre_authorize_vault_or_scoped(
+        &state,
+        &caller,
+        &vault,
+        VaultCapability::Write,
+        "folder.update",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let existing = match state
+        .vault_store
+        .get_folder(caller.tenant_id, vault_id, folder_id)
+        .await
+    {
+        Ok(f) => f,
+        Err(StoreError::NotFound) if !pre.has_vault_level => {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
+        Err(err) => return map_store_error(err),
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        Some(folder_id),
+        None,
+        VaultCapability::Write,
+        "folder.update",
+    )
+    .await
+    {
+        return resp;
+    }
+
+    let req: UpdateFolderBody = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let expected_folder_row_version = req.expected_row_version.unwrap_or(existing.row_version);
+    if existing.deleted_at.is_some() || expected_folder_row_version != existing.row_version {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
+    let new_parent_id = match req.parent_id {
+        ParentIdPatch::Keep => existing.parent_id,
+        ParentIdPatch::Set(p) => p,
+    };
+    if new_parent_id != existing.parent_id
+        && let Err(resp) = authorize_vault(
+            &state,
+            &caller,
+            &vault,
+            new_parent_id,
+            None,
+            VaultCapability::Write,
+            "folder.move",
+        )
+        .await
+    {
+        return resp;
+    }
+
+    let Some(next_folder_row_ver) = existing.row_version.checked_add(1) else {
+        return fail(StatusCode::CONFLICT, "version_overflow");
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
+
+    let cascade_req = match vault.encryption_mode {
+        EncryptionMode::ServerSealed => {
+            if req.inner_label_cipher.is_some() || !req.descendant_items.is_empty() {
+                return fail(StatusCode::BAD_REQUEST, "invalid_input");
+            }
+            let existing_dto =
+                match folder_to_dto(&state, &vault, &existing, &server_kek, &mut key_cache).await {
+                    Ok(d) => d,
+                    Err(r) => return r,
+                };
+            let final_name = req
+                .name
+                .unwrap_or_else(|| existing_dto.name.unwrap_or_default());
+            if slugify_segment(&final_name).is_err() {
+                return fail(StatusCode::BAD_REQUEST, "invalid_folder_name");
+            }
+            let final_icon = req.icon.or(existing_dto.icon);
+            if let Some(ref ic) = final_icon
+                && !ic.is_empty()
+                && validate_icon_id(ic).is_err()
+            {
+                return fail(StatusCode::BAD_REQUEST, "invalid_icon");
+            }
+            let final_icon_opt = final_icon.filter(|s| !s.is_empty());
+            let final_notes = req.notes.or(existing_dto.notes).unwrap_or_default();
+
+            let folders = match state
+                .vault_store
+                .list_folders(caller.tenant_id, vault_id, true)
+                .await
+            {
+                Ok(f) => f,
+                Err(err) => return map_store_error(err),
+            };
+            let folder_map: HashMap<Id, VaultFolder> =
+                folders.into_iter().map(|f| (f.id, f)).collect();
+
+            // Collect and validate ancestor chain above `new_parent_id`.
+            let mut parent_names = Vec::new();
+            let mut visited_ancestors = HashSet::from([folder_id]);
+            let mut cur_parent = new_parent_id;
+            while let Some(pid) = cur_parent {
+                if parent_names.len() >= MAX_FOLDER_DEPTH || !visited_ancestors.insert(pid) {
+                    return fail(StatusCode::CONFLICT, "conflict");
+                }
+                let Some(pf) = folder_map.get(&pid) else {
+                    return fail(StatusCode::CONFLICT, "conflict");
+                };
+                if pf.deleted_at.is_some() {
+                    return fail(StatusCode::CONFLICT, "conflict");
+                }
+                let dto = match folder_to_dto(&state, &vault, pf, &server_kek, &mut key_cache).await
+                {
+                    Ok(d) => d,
+                    Err(r) => return r,
+                };
+                let Some(pname) = dto.name.filter(|n| !n.trim().is_empty()) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_folder");
+                };
+                parent_names.push(pname);
+                cur_parent = pf.parent_id;
+            }
+            parent_names.reverse();
+
+            // Collect subtree folders rooted at `folder_id` and validate MAX_FOLDER_DEPTH = 8.
+            let mut children_map: HashMap<Option<Id>, Vec<Id>> = HashMap::new();
+            for f in folder_map.values() {
+                children_map.entry(f.parent_id).or_default().push(f.id);
+            }
+            let mut folder_ancestors: HashMap<Id, Vec<String>> = HashMap::new();
+            let mut root_names = parent_names;
+            root_names.push(final_name.clone());
+            if root_names.len() > MAX_FOLDER_DEPTH {
+                return fail(StatusCode::CONFLICT, "conflict");
+            }
+            folder_ancestors.insert(folder_id, root_names.clone());
+
+            let mut stack = vec![(folder_id, root_names)];
+            while let Some((fid, anc)) = stack.pop() {
+                if let Some(children) = children_map.get(&Some(fid)) {
+                    for &cid in children {
+                        if anc.len() >= MAX_FOLDER_DEPTH || folder_ancestors.contains_key(&cid) {
+                            return fail(StatusCode::CONFLICT, "conflict");
+                        }
+                        let Some(cf) = folder_map.get(&cid) else {
+                            return fail(StatusCode::CONFLICT, "conflict");
+                        };
+                        let dto =
+                            match folder_to_dto(&state, &vault, cf, &server_kek, &mut key_cache)
+                                .await
+                            {
+                                Ok(d) => d,
+                                Err(r) => return r,
+                            };
+                        let Some(cname) = dto.name.filter(|n| !n.trim().is_empty()) else {
+                            return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_folder");
+                        };
+                        let mut child_anc = anc.clone();
+                        child_anc.push(cname);
+                        folder_ancestors.insert(cid, child_anc.clone());
+                        stack.push((cid, child_anc));
+                    }
+                }
+            }
+
+            let folder_dek = match get_cached_key(
+                &state,
+                &vault,
+                &server_kek,
+                &mut key_cache,
+                SlotLayer::VaultDek,
+                existing.dek_epoch,
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let Ok(encoded_label) = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
+                name: SecretText::new(&final_name),
+                icon: SecretText::new(final_icon_opt.as_deref().unwrap_or("")),
+                notes: SecretText::new(&final_notes),
+            })) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid_folder_label");
+            };
+            let Ok(label_aad) = ContextAad::folder_label(
+                existing.tenant_id,
+                existing.vault_id,
+                existing.id,
+                existing.dek_epoch,
+                next_folder_row_ver,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let Ok(new_label_cipher) = VgEnvelope::seal(
+                &SealConfig::symmetric_default(),
+                KeyMaterial::Symmetric(&folder_dek),
+                &HeaderExt::default(),
+                &label_aad,
+                encoded_label.expose(),
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+
+            let all_items = match state
+                .vault_store
+                .list_secrets(caller.tenant_id, vault_id, true)
+                .await
+            {
+                Ok(i) => i,
+                Err(err) => return map_store_error(err),
+            };
+            let mut taken_by_kind: HashMap<VaultSecretKind, HashSet<String>> = HashMap::new();
+            let mut subtree_items = Vec::new();
+            for item in all_items {
+                let in_subtree = item
+                    .folder_id
+                    .is_some_and(|fid| folder_ancestors.contains_key(&fid));
+                if in_subtree {
+                    subtree_items.push(item);
+                } else if item.deleted_at.is_none() {
+                    taken_by_kind
+                        .entry(item.secret_kind)
+                        .or_default()
+                        .insert(item.path.as_str().to_owned());
+                }
+            }
+            subtree_items.sort_by_key(|item| item.deleted_at.is_some());
+
+            let mut descendant_updates = Vec::with_capacity(subtree_items.len());
+            for item in subtree_items {
+                let Some(fid) = item.folder_id else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata");
+                };
+                let Some(anc) = folder_ancestors.get(&fid) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata");
+                };
+                let anc_refs: Vec<&str> = anc.iter().map(String::as_str).collect();
+                let item_dek = match get_cached_key(
+                    &state,
+                    &vault,
+                    &server_kek,
+                    &mut key_cache,
+                    SlotLayer::VaultDek,
+                    item.dek_epoch,
+                )
+                .await
+                {
+                    Ok(k) => k,
+                    Err(r) => return r,
+                };
+                let Ok(old_aad) = ContextAad::secret_metadata(
+                    item.tenant_id,
+                    item.vault_id,
+                    item.folder_id,
+                    item.secret_kind,
+                    item.id,
+                    item.dek_epoch,
+                    item.row_version,
+                ) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let Ok((_hdr, pt)) = VgEnvelope::open(
+                    KeyMaterial::Symmetric(&item_dek),
+                    KeyKind::SymmetricKey,
+                    &OpenLimits::standard(),
+                    &old_aad,
+                    &item.metadata_cipher,
+                ) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata");
+                };
+                let Ok(Payload::SecretMetadata(meta)) = PayloadCodec::decode(pt.expose()) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_secret_metadata");
+                };
+                let fallback_slug = item
+                    .path
+                    .as_str()
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("item")
+                    .to_owned();
+                let item_title = if meta.title.is_empty() {
+                    fallback_slug
+                } else {
+                    meta.title.as_str().to_owned()
+                };
+                let taken = taken_by_kind.entry(item.secret_kind).or_default();
+                let new_path = match resolve_unique_cascade_path(&anc_refs, &item_title, taken) {
+                    Ok(p) => p,
+                    Err(r) => return r,
+                };
+                if item.deleted_at.is_none() {
+                    taken.insert(new_path.as_str().to_owned());
+                }
+                let Some(next_item_row_ver) = item.row_version.checked_add(1) else {
+                    return fail(StatusCode::CONFLICT, "version_overflow");
+                };
+                let new_meta = Payload::SecretMetadata(SecretMetadataBody {
+                    path: new_path.clone(),
+                    folder_id: item.folder_id,
+                    title: meta.title,
+                    tags: meta.tags,
+                    summary: meta.summary,
+                });
+                let Ok(encoded_meta) = PayloadCodec::encode(&new_meta) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let Ok(new_aad) = ContextAad::secret_metadata(
+                    item.tenant_id,
+                    item.vault_id,
+                    item.folder_id,
+                    item.secret_kind,
+                    item.id,
+                    item.dek_epoch,
+                    next_item_row_ver,
+                ) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let Ok(new_metadata_cipher) = VgEnvelope::seal(
+                    &SealConfig::symmetric_default(),
+                    KeyMaterial::Symmetric(&item_dek),
+                    &HeaderExt::default(),
+                    &new_aad,
+                    encoded_meta.expose(),
+                ) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                descendant_updates.push(CascadeItemPathUpdate {
+                    secret_id: item.id,
+                    new_path,
+                    new_metadata_cipher,
+                    expected_row_version: item.row_version,
+                });
+            }
+
+            let audit = make_audit_input(
+                &caller,
+                Some(vault_id),
+                "folder.cascade_update",
+                Some("folder"),
+                Some(folder_id),
+                AuditOutcome::Ok,
+                None,
+                now,
+            );
+            UpdateFolderCascadeRequest {
+                tenant_id: caller.tenant_id,
+                vault_id,
+                folder_id,
+                new_parent_id,
+                new_icon_id: final_icon_opt,
+                new_label_cipher,
+                expected_folder_row_version,
+                descendant_items: descendant_updates,
+                now,
+                audit: Some(audit),
+            }
+        }
+        EncryptionMode::ClientE2eeDouble => {
+            if req.name.is_some() || req.icon.is_some() || req.notes.is_some() {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "plaintext_forbidden_in_client_e2ee_double",
+                );
+            }
+            let Some(inner_label) = req.inner_label_cipher else {
+                return fail(StatusCode::BAD_REQUEST, "missing_inner_label_cipher");
+            };
+            let outer_epoch = existing
+                .outer_dek_epoch
+                .or(vault.outer_dek_epoch)
+                .unwrap_or(1);
+            let outer_id = vault.outer_dek_id;
+            let outer_dek = match get_cached_key(
+                &state,
+                &vault,
+                &server_kek,
+                &mut key_cache,
+                SlotLayer::OuterServerDek,
+                outer_epoch,
+            )
+            .await
+            {
+                Ok(k) => k,
+                Err(r) => return r,
+            };
+            let Ok(outer_label_aad) = ContextAad::outer_folder_label(
+                caller.tenant_id,
+                vault.id,
+                folder_id,
+                outer_epoch,
+                existing.dek_epoch,
+                next_folder_row_ver,
+            ) else {
+                return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let outer_ext = HeaderExt {
+                dek_id: outer_id,
+                dek_epoch: Some(outer_epoch),
+                ..HeaderExt::default()
+            };
+            let Ok(new_label_cipher) = VgEnvelope::seal_outer_envelope(
+                &SealConfig::outer_default(),
+                &outer_dek,
+                &outer_ext,
+                &outer_label_aad,
+                &inner_label.0,
+            ) else {
+                return fail(StatusCode::BAD_REQUEST, "invalid_inner_envelope");
+            };
+
+            let all_items = match state
+                .vault_store
+                .list_secrets(caller.tenant_id, vault_id, true)
+                .await
+            {
+                Ok(i) => i,
+                Err(err) => return map_store_error(err),
+            };
+            let item_map: HashMap<Id, VaultSecret> =
+                all_items.into_iter().map(|s| (s.id, s)).collect();
+            let mut descendant_updates = Vec::with_capacity(req.descendant_items.len());
+            for d in req.descendant_items {
+                let Ok(new_path) = VaultPath::parse(&d.new_path) else {
+                    return fail(StatusCode::BAD_REQUEST, "invalid_path");
+                };
+                let Some(item) = item_map.get(&d.secret_id) else {
+                    return fail(StatusCode::CONFLICT, "conflict");
+                };
+                let Some(next_item_row_ver) = d.expected_row_version.checked_add(1) else {
+                    return fail(StatusCode::CONFLICT, "version_overflow");
+                };
+                let item_outer_epoch = item.outer_dek_epoch.unwrap_or(outer_epoch);
+                let item_outer_dek = match get_cached_key(
+                    &state,
+                    &vault,
+                    &server_kek,
+                    &mut key_cache,
+                    SlotLayer::OuterServerDek,
+                    item_outer_epoch,
+                )
+                .await
+                {
+                    Ok(k) => k,
+                    Err(r) => return r,
+                };
+                let Ok(outer_meta_aad) = ContextAad::outer_secret_metadata(
+                    item.tenant_id,
+                    item.vault_id,
+                    item.folder_id,
+                    item.secret_kind,
+                    item.id,
+                    item_outer_epoch,
+                    item.dek_epoch,
+                    next_item_row_ver,
+                ) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let item_ext = HeaderExt {
+                    dek_id: outer_id,
+                    dek_epoch: Some(item_outer_epoch),
+                    ..HeaderExt::default()
+                };
+                let Ok(new_metadata_cipher) = VgEnvelope::seal_outer_envelope(
+                    &SealConfig::outer_default(),
+                    &item_outer_dek,
+                    &item_ext,
+                    &outer_meta_aad,
+                    &d.inner_metadata_cipher.0,
+                ) else {
+                    return fail(StatusCode::BAD_REQUEST, "invalid_inner_metadata_envelope");
+                };
+                descendant_updates.push(CascadeItemPathUpdate {
+                    secret_id: d.secret_id,
+                    new_path,
+                    new_metadata_cipher,
+                    expected_row_version: d.expected_row_version,
+                });
+            }
+
+            let audit = make_audit_input(
+                &caller,
+                Some(vault_id),
+                "folder.cascade_update",
+                Some("folder"),
+                Some(folder_id),
+                AuditOutcome::Ok,
+                None,
+                now,
+            );
+            UpdateFolderCascadeRequest {
+                tenant_id: caller.tenant_id,
+                vault_id,
+                folder_id,
+                new_parent_id,
+                new_icon_id: existing.icon_id.clone(),
+                new_label_cipher,
+                expected_folder_row_version,
+                descendant_items: descendant_updates,
+                now,
+                audit: Some(audit),
+            }
+        }
+    };
+
+    if let Err(err) = state
+        .vault_store
+        .update_folder_and_cascade_paths(cascade_req)
+        .await
+    {
+        return map_store_error(err);
+    }
+    let updated = match state
+        .vault_store
+        .get_folder(caller.tenant_id, vault_id, folder_id)
+        .await
+    {
+        Ok(f) => f,
+        Err(err) => return map_store_error(err),
+    };
+    match folder_to_dto(&state, &vault, &updated, &server_kek, &mut key_cache).await {
+        Ok(dto) => Json(dto).into_response(),
+        Err(r) => r,
+    }
+}
+
 async fn delete_folder(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
@@ -2526,6 +3202,22 @@ async fn list_secrets_with_vault(
         Ok(i) => i,
         Err(err) => return map_store_error(err),
     };
+    let key_meta_map: HashMap<Id, (KeyUsage, Option<CoreKeyKind>)> =
+        if filter.kind.is_none_or(|k| k == VaultSecretKind::Key) {
+            match state
+                .vault_store
+                .list_secret_key_meta(caller.tenant_id, vault.id)
+                .await
+            {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|(sid, usage, kind)| (sid, (usage, kind)))
+                    .collect(),
+                Err(err) => return map_store_error(err),
+            }
+        } else {
+            HashMap::new()
+        };
 
     let now = match now_micros() {
         Ok(t) => t,
@@ -2555,11 +3247,17 @@ async fn list_secrets_with_vault(
             Ok(false) => continue,
             Err(r) => return r,
         }
-        let dto =
+        let mut dto =
             match secret_to_summary_dto(state, vault, &secret, server_kek, &mut key_cache).await {
                 Ok(d) => d,
                 Err(r) => return r,
             };
+        if dto.secret_kind == VaultSecretKind::Key
+            && let Some(&(ku, kk)) = key_meta_map.get(&dto.id)
+        {
+            dto.key_usage = Some(ku);
+            dto.key_kind = kk;
+        }
         if let Some(q) = &q_lower {
             let path_match = dto.path.to_ascii_lowercase().contains(q);
             let title_match = dto
@@ -2649,12 +3347,131 @@ fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn unwrap_extended_inner(mut payload: &Payload) -> &Payload {
+    while let Payload::Extended { inner, .. } = payload {
+        payload = inner.as_ref();
+    }
+    payload
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = Zeroizing::new([0u8; 64]);
+    if key.len() > 64 {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_pad = Zeroizing::new([0x36u8; 64]);
+    let mut o_pad = Zeroizing::new([0x5cu8; 64]);
+    for i in 0..64 {
+        i_pad[i] ^= k_block[i];
+        o_pad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(*i_pad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(*o_pad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn extract_origin_from_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    if scheme_raw.is_empty()
+        || !scheme_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host_port.is_empty() {
+        return None;
+    }
+    let (host, port_opt) = if host_port.starts_with('[') {
+        let end = host_port.find(']')?;
+        let bracketed = host_port[..=end].to_ascii_lowercase();
+        let after = &host_port[end + 1..];
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            Some(p_str.parse::<u16>().ok()?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        (bracketed, port)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        if h.is_empty() {
+            return None;
+        }
+        (h.to_ascii_lowercase(), Some(p_str.parse::<u16>().ok()?))
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+    let effective_port = match (scheme.as_str(), port_opt) {
+        ("http", Some(80)) | ("https", Some(443)) => None,
+        _ => port_opt,
+    };
+    Some(match effective_port {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+fn build_server_login_index(
+    dek: &KeyBytes,
+    tenant_id: Id,
+    vault_id: Id,
+    secret_id: Id,
+    dek_epoch: u32,
+    payload: &Payload,
+) -> Vec<VaultLoginIndex> {
+    let Payload::Login(login) = unwrap_extended_inner(payload) else {
+        return Vec::new();
+    };
+    if login.urls.is_empty() {
+        return Vec::new();
+    }
+    let prk = Zeroizing::new(hmac_sha256(&[0u8; 32], dek.expose()));
+    let mut expand_input = Zeroizing::new(Vec::with_capacity(25));
+    expand_input.extend_from_slice(b"vaelguard-login-index-v1");
+    expand_input.push(0x01);
+    let index_key = Zeroizing::new(hmac_sha256(&*prk, &expand_input));
+
+    let mut origins = BTreeSet::new();
+    for raw_url in &login.urls {
+        if let Some(origin) = extract_origin_from_url(raw_url.as_str()) {
+            origins.insert(origin);
+        }
+    }
+    let mut out = Vec::with_capacity(origins.len());
+    for origin in origins {
+        let origin_hmac = hmac_sha256(&*index_key, origin.as_bytes());
+        out.push(VaultLoginIndex {
+            tenant_id,
+            vault_id,
+            secret_id,
+            dek_epoch,
+            match_kind: LoginMatchKind::Origin,
+            origin_hmac,
+        });
+    }
+    out
+}
+
 fn validate_key_meta_bounds(km: &VaultKeyMeta) -> Result<(), Response> {
     if km.algorithm.is_empty()
         || km.algorithm.len() > 64
         || has_control_or_nul(&km.algorithm)
         || !is_lower_hex_64(&km.fingerprint)
-        || km.public_blob.as_ref().is_some_and(|b| b.len() > 4096)
+        || km.public_blob.as_ref().is_some_and(|b| b.len() > 8192)
         || km
             .comment
             .as_deref()
@@ -2689,7 +3506,8 @@ fn build_key_meta(
     key_meta_in: Option<&vaelguard_core::api::KeyMetaInputDto>,
     now: Timestamp,
 ) -> Result<VaultKeyMeta, Response> {
-    let derived_key_kind = match payload {
+    let inner_payload = payload.map(unwrap_extended_inner);
+    let derived_key_kind = match inner_payload {
         Some(Payload::Key(KeyBody {
             format: KeyBodyFormat::Unified(u),
             ..
@@ -2697,6 +3515,7 @@ fn build_key_meta(
         _ => None,
     };
     if let Some(km) = key_meta_in {
+        let is_sym = derived_key_kind.is_some_and(CoreKeyKind::is_symmetric);
         return Ok(VaultKeyMeta {
             secret_id,
             tenant_id,
@@ -2705,8 +3524,16 @@ fn build_key_meta(
             key_kind: derived_key_kind,
             visibility: km.visibility,
             algorithm: km.algorithm.clone(),
-            fingerprint: km.fingerprint.clone(),
-            public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
+            fingerprint: if is_sym {
+                "0".repeat(64)
+            } else {
+                km.fingerprint.clone()
+            },
+            public_blob: if is_sym {
+                None
+            } else {
+                km.public_blob.as_ref().map(|b| b.0.clone())
+            },
             comment: km.comment.clone(),
             revoked_at: None,
             updated_at: now,
@@ -2718,7 +3545,7 @@ fn build_key_meta(
         visibility,
         algorithm,
         format,
-    })) = payload
+    })) = inner_payload
     else {
         return Err(fail(StatusCode::BAD_REQUEST, "missing_key_meta"));
     };
@@ -2882,6 +3709,7 @@ struct SealedSecretParts {
     field_manifest: Option<Vec<String>>,
     key_meta: Option<VaultKeyMeta>,
     cert_meta: Option<VaultCertMeta>,
+    derived_login_index: Vec<VaultLoginIndex>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2992,6 +3820,19 @@ async fn prepare_secret_crypto(
             )
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
+            let derived_login_index = if secret_kind == VaultSecretKind::Login {
+                build_server_login_index(
+                    &dek,
+                    vault.tenant_id,
+                    vault.id,
+                    secret_id,
+                    dek_epoch,
+                    &payload,
+                )
+            } else {
+                Vec::new()
+            };
+
             Ok(SealedSecretParts {
                 title,
                 metadata_cipher,
@@ -3003,6 +3844,7 @@ async fn prepare_secret_crypto(
                 field_manifest,
                 key_meta,
                 cert_meta,
+                derived_login_index,
             })
         }
         EncryptionMode::ClientE2eeDouble => {
@@ -3106,6 +3948,7 @@ async fn prepare_secret_crypto(
                 field_manifest: None,
                 key_meta,
                 cert_meta,
+                derived_login_index: Vec::new(),
             })
         }
     }
@@ -3309,6 +4152,17 @@ async fn create_secret_with_vault(
         now,
     );
 
+    let login_index = if login_index.is_empty() {
+        parts.derived_login_index
+    } else {
+        login_index
+    };
+
+    let created_key_meta_summary = parts
+        .key_meta
+        .as_ref()
+        .map(|km| (km.key_usage, km.key_kind));
+
     if let Err(err) = state
         .vault_store
         .create_secret(CreateSecretRequest {
@@ -3326,7 +4180,13 @@ async fn create_secret_with_vault(
 
     let mut cache = HashMap::new();
     match secret_to_summary_dto(state, vault, &secret, server_kek, &mut cache).await {
-        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Ok(mut dto) => {
+            if let Some((ku, kk)) = created_key_meta_summary {
+                dto.key_usage = Some(ku);
+                dto.key_kind = kk;
+            }
+            (StatusCode::CREATED, Json(dto)).into_response()
+        }
         Err(r) => r,
     }
 }
@@ -3466,10 +4326,11 @@ async fn get_secret_detail_with_loaded(
     secret: &VaultSecret,
 ) -> Response {
     let mut cache = HashMap::new();
-    let summary = match secret_to_summary_dto(state, vault, secret, server_kek, &mut cache).await {
-        Ok(s) => s,
-        Err(r) => return r,
-    };
+    let mut summary =
+        match secret_to_summary_dto(state, vault, secret, server_kek, &mut cache).await {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
 
     let field_manifest = if vault.encryption_mode == EncryptionMode::ServerSealed {
         state
@@ -3488,10 +4349,14 @@ async fn get_secret_detail_with_loaded(
             .read_key_meta(caller.tenant_id, vault.id, secret.id)
             .await
         {
-            Ok(km) => match key_meta_to_dto(&km) {
-                Ok(d) => Some(d),
-                Err(r) => return r,
-            },
+            Ok(km) => {
+                summary.key_usage = Some(km.key_usage);
+                summary.key_kind = km.key_kind;
+                match key_meta_to_dto(&km) {
+                    Ok(d) => Some(d),
+                    Err(r) => return r,
+                }
+            }
             Err(StoreError::NotFound) => None,
             Err(err) => return map_store_error(err),
         }
@@ -3720,6 +4585,17 @@ async fn update_secret_with_existing(
         now,
     );
 
+    let login_index = if login_index.is_empty() {
+        parts.derived_login_index
+    } else {
+        login_index
+    };
+
+    let updated_key_meta_summary = parts
+        .key_meta
+        .as_ref()
+        .map(|km| (km.key_usage, km.key_kind));
+
     if let Err(err) = state
         .vault_store
         .put_secret_version(PutSecretVersionRequest {
@@ -3755,7 +4631,13 @@ async fn update_secret_with_existing(
     };
     let mut cache = HashMap::new();
     match secret_to_summary_dto(state, vault, &updated, server_kek, &mut cache).await {
-        Ok(dto) => Json(dto).into_response(),
+        Ok(mut dto) => {
+            if let Some((ku, kk)) = updated_key_meta_summary {
+                dto.key_usage = Some(ku);
+                dto.key_kind = kk;
+            }
+            Json(dto).into_response()
+        }
         Err(r) => r,
     }
 }
@@ -4200,6 +5082,384 @@ async fn get_typed_secret_version(
     };
     match version_meta_to_dto(meta) {
         Ok(dto) => Json(dto).into_response(),
+        Err(r) => r,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn restore_typed_secret_version(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    raw_vault: String,
+    route_kind: VaultSecretKind,
+    raw_name_or_id: String,
+    raw_version: String,
+    body: Bytes,
+) -> Response {
+    let Ok(selector) = parse_version_selector(&raw_version) else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_version");
+    };
+    let loaded = match authorize_typed_secret_access(
+        &state,
+        &caller,
+        &raw_vault,
+        route_kind,
+        &raw_name_or_id,
+        "vault:write",
+        VaultCapability::Write,
+        "item.restore_version",
+    )
+    .await
+    {
+        Ok(l) => l,
+        Err(resp) => return resp,
+    };
+    if loaded.vault.encryption_mode != EncryptionMode::ServerSealed {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "plaintext_forbidden_in_client_e2ee_double",
+        );
+    }
+    if loaded.secret.deleted_at.is_some() {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
+    let expected_row_version = match parse_optional_row_version(&body) {
+        Ok(Some(v)) => v,
+        Ok(None) => loaded.secret.row_version,
+        Err(resp) => return resp,
+    };
+    if expected_row_version != loaded.secret.row_version {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
+
+    let version_num = match resolve_version_num_for_secret(
+        &state,
+        caller.tenant_id,
+        loaded.vault.id,
+        loaded.secret.id,
+        selector,
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let old_version = match state
+        .vault_store
+        .get_secret_version(
+            caller.tenant_id,
+            loaded.vault.id,
+            loaded.secret.id,
+            version_num,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(StoreError::Revoked) => return fail(StatusCode::GONE, "key_revoked"),
+        Err(err) => return map_store_error(err),
+    };
+    let old_dek = match unwrap_vault_server_key(
+        &state,
+        &loaded.vault,
+        &loaded.server_kek,
+        SlotLayer::VaultDek,
+        old_version.dek_epoch,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Ok(old_ver_aad) = ContextAad::secret_version(
+        old_version.tenant_id,
+        old_version.vault_id,
+        old_version.secret_kind,
+        old_version.secret_id,
+        old_version.id,
+        old_version.version_num,
+        old_version.dek_id,
+        old_version.dek_epoch,
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let Ok((_hdr, pt)) = VgEnvelope::open(
+        KeyMaterial::Symmetric(&old_dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+        &old_ver_aad,
+        &old_version.ciphertext,
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_ciphertext");
+    };
+    let Ok(restored_payload) =
+        PayloadCodec::decode_for_secret_kind(pt.expose(), loaded.secret.secret_kind)
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload");
+    };
+    let Ok(encoded_payload) = PayloadCodec::encode(&restored_payload) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload");
+    };
+    let field_manifest = extract_field_manifest(&restored_payload);
+
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let Some(next_ver_num) = loaded.secret.current_version_num.checked_add(1) else {
+        return fail(StatusCode::CONFLICT, "version_overflow");
+    };
+    let Some(next_row_ver) = loaded.secret.row_version.checked_add(1) else {
+        return fail(StatusCode::CONFLICT, "version_overflow");
+    };
+    let version_id = Id::now_v7();
+
+    let cert_meta_in = if loaded.secret.secret_kind == VaultSecretKind::Certificate {
+        if let Payload::Certificate(cb) = unwrap_extended_inner(&restored_payload) {
+            if let Ok(parsed) = parse_cert_metadata(&cb.leaf, Some(cb.encoding)) {
+                let Ok(nb) = format_rfc3339_micros(parsed.not_before) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let Ok(na) = format_rfc3339_micros(parsed.not_after) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                Some(CertMetaInputDto {
+                    encoding: Some(parsed.encoding),
+                    fingerprint: Some(parsed.fingerprint),
+                    subject: parsed.subject,
+                    issuer: parsed.issuer,
+                    serial: parsed.serial,
+                    not_before: nb,
+                    not_after: na,
+                })
+            } else {
+                let prev = match state
+                    .vault_store
+                    .read_cert_meta(caller.tenant_id, loaded.vault.id, loaded.secret.id)
+                    .await
+                {
+                    Ok(m) => m,
+                    Err(err) => return map_store_error(err),
+                };
+                let Ok(nb) = format_rfc3339_micros(prev.not_before) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let Ok(na) = format_rfc3339_micros(prev.not_after) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                Some(CertMetaInputDto {
+                    encoding: Some(cb.encoding),
+                    fingerprint: Some(sha256_hex_lower(&cb.leaf)),
+                    subject: prev.subject,
+                    issuer: prev.issuer,
+                    serial: prev.serial,
+                    not_before: nb,
+                    not_after: na,
+                })
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (key_meta, cert_meta) = match build_aux_meta_from_payload(
+        caller.tenant_id,
+        loaded.vault.id,
+        loaded.secret.id,
+        loaded.secret.secret_kind,
+        Some(&restored_payload),
+        None,
+        cert_meta_in.as_ref(),
+        now,
+    ) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let restored_key_meta_summary = key_meta.as_ref().map(|km| (km.key_usage, km.key_kind));
+
+    // Decrypt existing metadata_cipher so we preserve title, tags, and summary cleanly.
+    let mut key_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
+    let existing_summary = match secret_to_summary_dto(
+        &state,
+        &loaded.vault,
+        &loaded.secret,
+        &loaded.server_kek,
+        &mut key_cache,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+
+    let dek_id = loaded.vault.current_dek_id;
+    let dek_epoch = loaded.vault.current_dek_epoch;
+    let cur_dek = match get_cached_key(
+        &state,
+        &loaded.vault,
+        &loaded.server_kek,
+        &mut key_cache,
+        SlotLayer::VaultDek,
+        dek_epoch,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+
+    let Ok(ver_aad) = ContextAad::secret_version(
+        caller.tenant_id,
+        loaded.vault.id,
+        loaded.secret.secret_kind,
+        loaded.secret.id,
+        version_id,
+        next_ver_num,
+        dek_id,
+        dek_epoch,
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let Ok(ciphertext) = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&cur_dek),
+        &HeaderExt {
+            dek_id: Some(dek_id),
+            dek_epoch: Some(dek_epoch),
+            ..HeaderExt::default()
+        },
+        &ver_aad,
+        encoded_payload.expose(),
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    let meta_body = Payload::SecretMetadata(SecretMetadataBody {
+        path: loaded.secret.path.clone(),
+        folder_id: loaded.secret.folder_id,
+        title: SecretText::new(existing_summary.title.as_deref().unwrap_or("")),
+        tags: existing_summary
+            .tags
+            .into_iter()
+            .map(SecretText::new)
+            .collect(),
+        summary: SecretText::new(existing_summary.summary.as_deref().unwrap_or("")),
+    });
+    let Ok(encoded_meta) = PayloadCodec::encode(&meta_body) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let Ok(meta_aad) = ContextAad::secret_metadata(
+        caller.tenant_id,
+        loaded.vault.id,
+        loaded.secret.folder_id,
+        loaded.secret.secret_kind,
+        loaded.secret.id,
+        dek_epoch,
+        next_row_ver,
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let Ok(metadata_cipher) = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&cur_dek),
+        &HeaderExt::default(),
+        &meta_aad,
+        encoded_meta.expose(),
+    ) else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+
+    let login_index = if loaded.secret.secret_kind == VaultSecretKind::Login {
+        build_server_login_index(
+            &cur_dek,
+            caller.tenant_id,
+            loaded.vault.id,
+            loaded.secret.id,
+            dek_epoch,
+            &restored_payload,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let new_version = VaultSecretVersion {
+        id: version_id,
+        tenant_id: caller.tenant_id,
+        vault_id: loaded.vault.id,
+        secret_id: loaded.secret.id,
+        secret_kind: loaded.secret.secret_kind,
+        version_num: next_ver_num,
+        dek_id,
+        dek_epoch,
+        outer_dek_id: None,
+        outer_dek_epoch: None,
+        ciphertext,
+        field_manifest,
+        created_by_kind: caller.principal_kind,
+        created_by_id: Some(caller.user_id),
+        created_at: now,
+    };
+    let audit = make_audit_input(
+        &caller,
+        Some(loaded.vault.id),
+        "item.restore_version",
+        Some("item"),
+        Some(loaded.secret.id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+
+    if let Err(err) = state
+        .vault_store
+        .put_secret_version(PutSecretVersionRequest {
+            tenant_id: caller.tenant_id,
+            vault_id: loaded.vault.id,
+            secret_id: loaded.secret.id,
+            new_version,
+            new_folder_id: loaded.secret.folder_id,
+            new_path: loaded.secret.path.clone(),
+            new_title: existing_summary.title,
+            new_metadata_cipher: metadata_cipher,
+            key_meta,
+            cert_meta,
+            login_index,
+            updated_by_kind: caller.principal_kind,
+            updated_by_id: Some(caller.user_id),
+            expected_row_version,
+            now,
+            audit: Some(audit),
+        })
+        .await
+    {
+        return map_store_error(err);
+    }
+
+    let updated = match state
+        .vault_store
+        .get_secret(caller.tenant_id, loaded.vault.id, loaded.secret.id)
+        .await
+    {
+        Ok(i) => i,
+        Err(err) => return map_store_error(err),
+    };
+    match secret_to_summary_dto(
+        &state,
+        &loaded.vault,
+        &updated,
+        &loaded.server_kek,
+        &mut key_cache,
+    )
+    .await
+    {
+        Ok(mut dto) => {
+            if let Some((ku, kk)) = restored_key_meta_summary {
+                dto.key_usage = Some(ku);
+                dto.key_kind = kk;
+            }
+            Json(dto).into_response()
+        }
         Err(r) => r,
     }
 }
