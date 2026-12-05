@@ -13,18 +13,37 @@ vaelguard-core = { path = "../core" }
 aes = { version = "0.9.4", features = ["zeroize"] }
 aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 argon2 = { version = "0.6.0", features = ["zeroize"] }
+base64.workspace = true
+bcrypt-pbkdf = { version = "0.11.0", features = ["zeroize"] }
+bech32 = "0.12.0"
 blake3 = { version = "1.8.7", features = ["zeroize"] }
+cbc = { version = "0.2.1", features = ["alloc", "block-padding", "zeroize"] }
+chacha20 = { version = "0.10.2", features = ["cipher", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 cipher = { version = "0.5.2", features = ["zeroize"] }
+const-oid = "0.10.3"
 ctr = { version = "0.10.1", features = ["zeroize"] }
+der = { version = "0.8.3", features = ["alloc", "pem", "zeroize"] }
+ed25519-dalek = "3.0.0"
 getrandom = "0.3"
 hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
+p256.workspace = true
+p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
+p521 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
 pbkdf2 = { version = "0.13.0", features = ["hmac", "sha2"] }
+pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
+pkcs1 = { version = "0.8.0", features = ["alloc"] }
+pkcs8 = { version = "0.11.0", features = ["alloc", "pem", "std"] }
+poly1305 = "0.9.1"
+rsa = "0.10.0"
+sec1 = { version = "0.8.1", features = ["alloc", "zeroize"] }
 sha1 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
+spki = { version = "0.8.1", features = ["alloc"] }
 subtle = "2.6.1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+x509-parser = "0.16.0"
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

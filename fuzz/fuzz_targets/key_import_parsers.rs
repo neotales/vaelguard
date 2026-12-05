@@ -15,6 +15,10 @@ fuzz_target!(|data: &[u8]| {
     let _ = decode_openssh_cert_bytes(data);
     let _ = parse_openssh_public_blob(data);
     let _ = parse_openssh_private_key(data);
+    let _ = vaelguard_seal::decrypt_pkcs8_encrypted_pem(data, b"fuzz-pass", false);
+    let _ = vaelguard_seal::decrypt_openssh_private_key(data, Some(b"fuzz-pass"), false);
+    let _ = vaelguard_seal::open_pfx(data, b"fuzz-pass", false);
+    let _ = vaelguard_seal::parse_cert_metadata(data, None);
 
     if let Ok(text) = std::str::from_utf8(data) {
         if let Ok(blocks) = split_pem_cert_blocks(text) {

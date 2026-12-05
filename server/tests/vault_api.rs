@@ -678,6 +678,9 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"super-secret-pg-pw")),
                     }],
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -711,6 +714,9 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"super-secret-pg-v2")),
                     }],
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -758,6 +764,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                     username: WireSecretText::from_str_slice("ci-bot"),
                     password: WireSecretText::from_str_slice("ghp_secret_pw"),
                     totp: None,
+                    hotp: None,
                     urls: vec![WireSecretText::from_str_slice("https://github.com")],
                     recovery_codes: vec![],
                     custom_fields: vec![],
@@ -959,7 +966,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let rev: RevealSecretResponseDto = serde_json::from_str(&rev_body).unwrap();
     match rev {
         RevealSecretResponseDto::ServerSealed { payload, .. } => match payload {
-            VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }) => {
+            VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }) => {
                 assert_eq!(fields[0].value.as_secret().expose(), b"super-secret-pg-v2");
             }
             other => panic!("unexpected payload: {other:?}"),
@@ -1436,6 +1443,9 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
                 expires_at: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -1530,6 +1540,9 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
                 summary: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -1848,6 +1861,9 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         expires_at: None,
         payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
             value: WireSecretBytes::new(SecretBytes::from_slice(b"val")),
+            urls: vec![],
+            notes: WireSecretText::default(),
+            custom_fields: vec![],
         })),
         inner_ciphertext: None,
         inner_metadata_cipher: None,
@@ -2066,6 +2082,9 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 summary: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -2124,6 +2143,9 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 summary: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-v2")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -2438,7 +2460,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
     let nested_rev: RevealSecretResponseDto = serde_json::from_str(&nested_rev_body).unwrap();
     match nested_rev {
         RevealSecretResponseDto::ServerSealed {
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value, .. }),
             ..
         } => assert_eq!(value.as_secret().expose(), b"nested-pg-secret"),
         other => panic!("unexpected reveal: {other:?}"),
@@ -2462,6 +2484,9 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"v2-pg-pass")),
                     }],
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -2578,7 +2603,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
     match serde_json::from_str::<RevealSecretResponseDto>(&rev2_body).unwrap() {
         RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }),
             ..
         } => {
             assert_eq!(version_num, 2);
@@ -2601,7 +2626,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
     match serde_json::from_str::<RevealSecretResponseDto>(&rev1_id_body).unwrap() {
         RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }),
             ..
         } => {
             assert_eq!(version_num, 1);
@@ -2762,6 +2787,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
                     username: WireSecretText::from_str_slice("ci-bot"),
                     password: WireSecretText::new(SecretText::new("ci-pass")),
                     totp: None,
+                    hotp: None,
                     urls: vec![WireSecretText::from_str_slice("https://github.com")],
                     recovery_codes: vec![],
                     notes: WireSecretText::from_str_slice(""),

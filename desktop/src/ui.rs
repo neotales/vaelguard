@@ -1721,6 +1721,8 @@ impl DesktopApp {
                         inner: Box::new(login),
                         custom_fields: Vec::new(),
                         hotp: Some(hotp),
+                        urls: Vec::new(),
+                        notes: SecretBytes::new(Vec::new()),
                     }
                 } else {
                     login
@@ -1856,6 +1858,9 @@ impl DesktopApp {
             VaultSecretKind::Secret => Ok((
                 VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(secret_bytes),
+                    urls: Vec::new(),
+                    notes: WireSecretText::default(),
+                    custom_fields: Vec::new(),
                 }),
                 None,
             )),
@@ -1870,6 +1875,7 @@ impl DesktopApp {
                         username,
                         password: WireSecretText::new(secret_text),
                         totp: None,
+                        hotp: None,
                         urls: if url_trimmed.is_empty() {
                             Vec::new()
                         } else {

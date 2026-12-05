@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use crate::codec::CodecError;
 use crate::secret::KeyBytes;
 use crate::store::StoreError;
 use crate::uri::{VaultPath, VaultSlug};
@@ -17,7 +18,7 @@ pub type Timestamp = OffsetDateTime;
 /// Canonical 16-byte `UUIDv7` identifier alias.
 pub type Id = Uuid;
 /// Maximum folder nesting depth (`8`).
-pub const MAX_FOLDER_DEPTH: usize = 8;
+pub const MAX_FOLDER_DEPTH: usize = crate::uri::MAX_FOLDER_DEPTH;
 
 /// Floor `ts` to microsecond boundaries in UTC so SQLite, PostgreSQL, and MySQL agree identically.
 ///
@@ -1033,6 +1034,206 @@ impl KeyVisibility {
     }
 }
 
+/// Concrete cryptographic key algorithm and bit-width (`vault_key_meta.key_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyKind {
+    /// 2048-bit RSA key (`rsa-2048`).
+    Rsa2048,
+    /// 3072-bit RSA key (`rsa-3072`).
+    Rsa3072,
+    /// 4096-bit RSA key (`rsa-4096`).
+    Rsa4096,
+    /// NIST P-256 EC key (`ec-p256`).
+    EcP256,
+    /// NIST P-384 EC key (`ec-p384`).
+    EcP384,
+    /// NIST P-521 EC key (`ec-p521`).
+    EcP521,
+    /// Ed25519 signing/SSH/PGP key (`ed25519`).
+    Ed25519,
+    /// X25519 key-agreement/age/PGP key (`x25519`).
+    X25519,
+    /// 128-bit symmetric key (`symmetric-128`).
+    Symmetric128,
+    /// 192-bit symmetric key (`symmetric-192`).
+    Symmetric192,
+    /// 256-bit symmetric key (`symmetric-256`).
+    Symmetric256,
+}
+
+impl KeyKind {
+    /// Stable canonical string representation (`rsa-2048`, `ec-p256`, `ed25519`, ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rsa2048 => "rsa-2048",
+            Self::Rsa3072 => "rsa-3072",
+            Self::Rsa4096 => "rsa-4096",
+            Self::EcP256 => "ec-p256",
+            Self::EcP384 => "ec-p384",
+            Self::EcP521 => "ec-p521",
+            Self::Ed25519 => "ed25519",
+            Self::X25519 => "x25519",
+            Self::Symmetric128 => "symmetric-128",
+            Self::Symmetric192 => "symmetric-192",
+            Self::Symmetric256 => "symmetric-256",
+        }
+    }
+
+    /// Parse from SQL column text or canonical string.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Corrupt`] for unknown values.
+    pub fn parse(raw: &str) -> Result<Self, StoreError> {
+        match raw {
+            "rsa-2048" => Ok(Self::Rsa2048),
+            "rsa-3072" => Ok(Self::Rsa3072),
+            "rsa-4096" => Ok(Self::Rsa4096),
+            "ec-p256" => Ok(Self::EcP256),
+            "ec-p384" => Ok(Self::EcP384),
+            "ec-p521" => Ok(Self::EcP521),
+            "ed25519" => Ok(Self::Ed25519),
+            "x25519" => Ok(Self::X25519),
+            "symmetric-128" => Ok(Self::Symmetric128),
+            "symmetric-192" => Ok(Self::Symmetric192),
+            "symmetric-256" => Ok(Self::Symmetric256),
+            _ => Err(StoreError::Corrupt),
+        }
+    }
+
+    /// Binary tag used inside `KeyBodyFormat::Unified` (`1..=11`).
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        match self {
+            Self::Rsa2048 => 1,
+            Self::Rsa3072 => 2,
+            Self::Rsa4096 => 3,
+            Self::EcP256 => 4,
+            Self::EcP384 => 5,
+            Self::EcP521 => 6,
+            Self::Ed25519 => 7,
+            Self::X25519 => 8,
+            Self::Symmetric128 => 9,
+            Self::Symmetric192 => 10,
+            Self::Symmetric256 => 11,
+        }
+    }
+
+    /// Decode from `KeyBodyFormat::Unified` tag byte.
+    #[must_use]
+    pub const fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Self::Rsa2048),
+            2 => Some(Self::Rsa3072),
+            3 => Some(Self::Rsa4096),
+            4 => Some(Self::EcP256),
+            5 => Some(Self::EcP384),
+            6 => Some(Self::EcP521),
+            7 => Some(Self::Ed25519),
+            8 => Some(Self::X25519),
+            9 => Some(Self::Symmetric128),
+            10 => Some(Self::Symmetric192),
+            11 => Some(Self::Symmetric256),
+            _ => None,
+        }
+    }
+
+    /// Whether this key algorithm is permitted under `FIPS_MODE`.
+    #[must_use]
+    pub const fn is_fips_allowed(self) -> bool {
+        matches!(
+            self,
+            Self::Rsa2048
+                | Self::Rsa3072
+                | Self::Rsa4096
+                | Self::EcP256
+                | Self::EcP384
+                | Self::EcP521
+                | Self::Symmetric128
+                | Self::Symmetric192
+                | Self::Symmetric256
+        )
+    }
+
+    /// Whether this key kind represents raw symmetric key bytes.
+    #[must_use]
+    pub const fn is_symmetric(self) -> bool {
+        matches!(
+            self,
+            Self::Symmetric128 | Self::Symmetric192 | Self::Symmetric256
+        )
+    }
+
+    /// Byte length for symmetric key kinds (`16`, `24`, or `32`), or `None` for asymmetric.
+    #[must_use]
+    pub const fn symmetric_byte_len(self) -> Option<usize> {
+        match self {
+            Self::Symmetric128 => Some(16),
+            Self::Symmetric192 => Some(24),
+            Self::Symmetric256 => Some(32),
+            _ => None,
+        }
+    }
+
+    /// Validate that `self` is compatible with `usage` and optional `fips_mode`.
+    ///
+    /// # Errors
+    /// Returns [`CodecError::Refused`] if the combination is disallowed by usage or FIPS policy.
+    pub const fn validate_for_usage(
+        self,
+        usage: KeyUsage,
+        fips_mode: bool,
+    ) -> Result<(), CodecError> {
+        if fips_mode && (!self.is_fips_allowed() || matches!(usage, KeyUsage::Age)) {
+            return Err(CodecError::Refused);
+        }
+        let allowed = match usage {
+            KeyUsage::Symmetric => matches!(
+                self,
+                Self::Symmetric128 | Self::Symmetric192 | Self::Symmetric256
+            ),
+            KeyUsage::Age => matches!(self, Self::X25519),
+            KeyUsage::Ssh => matches!(
+                self,
+                Self::Ed25519
+                    | Self::EcP256
+                    | Self::EcP384
+                    | Self::EcP521
+                    | Self::Rsa2048
+                    | Self::Rsa3072
+                    | Self::Rsa4096
+            ),
+            KeyUsage::Tls | KeyUsage::Signing => matches!(
+                self,
+                Self::Rsa2048
+                    | Self::Rsa3072
+                    | Self::Rsa4096
+                    | Self::EcP256
+                    | Self::EcP384
+                    | Self::EcP521
+                    | Self::Ed25519
+            ),
+            KeyUsage::Pgp => matches!(
+                self,
+                Self::Rsa2048
+                    | Self::Rsa3072
+                    | Self::Rsa4096
+                    | Self::EcP256
+                    | Self::EcP384
+                    | Self::EcP521
+                    | Self::Ed25519
+                    | Self::X25519
+            ),
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(CodecError::Refused)
+        }
+    }
+}
+
 /// Non-secret metadata for a `key` entry (`vault_key_meta`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultKeyMeta {
@@ -1044,13 +1245,15 @@ pub struct VaultKeyMeta {
     pub vault_id: Id,
     /// Key usage classification.
     pub key_usage: KeyUsage,
+    /// Optional concrete key algorithm and bit-width.
+    pub key_kind: Option<KeyKind>,
     /// Visibility (`public` or `private`).
     pub visibility: KeyVisibility,
     /// Algorithm name (1..=64 chars).
     pub algorithm: String,
     /// Lowercase 64-hex SHA-256 fingerprint.
     pub fingerprint: String,
-    /// Optional public key blob (<= 4096 bytes).
+    /// Optional public key blob (<= 8192 bytes).
     pub public_blob: Option<Vec<u8>>,
     /// Optional non-secret comment (<= 256 bytes).
     pub comment: Option<String>,
@@ -1207,6 +1410,10 @@ pub enum SecretLinkKind {
     LoginSshKey,
     /// Rotation pair link (`source_id` rotates with `target_id`).
     RotatesWith,
+    /// Key or Certificate (`source_id`) linked to a passphrase `Secret` (`target_id`).
+    Passphrase,
+    /// Login (`source_id`) linked to a `Passkey` (`target_id`).
+    LoginPasskey,
 }
 
 impl SecretLinkKind {
@@ -1217,6 +1424,8 @@ impl SecretLinkKind {
             Self::CertKey => "cert_key",
             Self::LoginSshKey => "login_ssh_key",
             Self::RotatesWith => "rotates_with",
+            Self::Passphrase => "passphrase",
+            Self::LoginPasskey => "login_passkey",
         }
     }
 
@@ -1229,6 +1438,8 @@ impl SecretLinkKind {
             "cert_key" => Ok(Self::CertKey),
             "login_ssh_key" => Ok(Self::LoginSshKey),
             "rotates_with" => Ok(Self::RotatesWith),
+            "passphrase" => Ok(Self::Passphrase),
+            "login_passkey" => Ok(Self::LoginPasskey),
             _ => Err(StoreError::Corrupt),
         }
     }

@@ -4,6 +4,8 @@ use std::fmt;
 
 use crate::types::VaultSecretKind;
 
+/// Maximum folder nesting depth (`8`).
+pub const MAX_FOLDER_DEPTH: usize = 8;
 /// Maximum UTF-8 byte length of a [`VaultPath`].
 pub const MAX_VAULT_PATH_BYTES: usize = 1024;
 /// Maximum byte length of a [`VaultSlug`].
@@ -254,4 +256,104 @@ impl fmt::Display for VgUri {
         }
         Ok(())
     }
+}
+
+/// Slugify a folder name or item title into a canonical path segment (`1..=128` UTF-8 bytes).
+///
+/// Trims whitespace, lowercases, maps whitespace and URI-unsafe separator characters to `'-'`,
+/// strips control characters, collapses consecutive dashes, trims leading/trailing `'-'` and `'.'`,
+/// truncates along a UTF-8 `char` boundary to at most `128` bytes, and rejects empty/`.`/`..`.
+///
+/// # Errors
+/// Returns [`UriError::InvalidPath`] if the resulting segment is empty, `"."`, or `".."`.
+pub fn slugify_segment(raw: &str) -> Result<String, UriError> {
+    let lower = raw.trim().to_lowercase();
+    let mut mapped = String::with_capacity(lower.len());
+    let mut prev_dash = false;
+
+    for ch in lower.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let is_sep = ch.is_whitespace()
+            || matches!(
+                ch,
+                '/' | '\\'
+                    | '?'
+                    | '#'
+                    | ':'
+                    | '@'
+                    | '&'
+                    | '='
+                    | '+'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '*'
+                    | '!'
+                    | '$'
+                    | '%'
+                    | '^'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '~'
+                    | '_'
+            );
+        if is_sep || ch == '-' {
+            if !prev_dash && !mapped.is_empty() {
+                mapped.push('-');
+                prev_dash = true;
+            }
+        } else {
+            mapped.push(ch);
+            prev_dash = false;
+        }
+    }
+
+    let mut cleaned = mapped.trim_matches(['-', '.']);
+    if cleaned.len() > 128 {
+        let mut cut = 128;
+        while cut > 0 && !cleaned.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        cleaned = &cleaned[..cut];
+        cleaned = cleaned.trim_end_matches(['-', '.']);
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(UriError::InvalidPath);
+    }
+    Ok(cleaned.to_owned())
+}
+
+/// Derive a canonical [`VaultPath`] from ordered ancestor folder names (root -> direct parent)
+/// and an item title.
+///
+/// Enforces `ancestor_folder_names.len() <= MAX_FOLDER_DEPTH` (`8`) and validates the joined path
+/// through [`VaultPath::parse`].
+///
+/// # Errors
+/// Returns [`UriError::InvalidPath`] if folder depth exceeds [`MAX_FOLDER_DEPTH`], any segment
+/// cannot be slugified, or the joined path exceeds [`MAX_VAULT_PATH_BYTES`].
+pub fn derive_canonical_path(
+    ancestor_folder_names: &[&str],
+    item_title: &str,
+) -> Result<VaultPath, UriError> {
+    if ancestor_folder_names.len() > MAX_FOLDER_DEPTH {
+        return Err(UriError::InvalidPath);
+    }
+    let mut parts = Vec::with_capacity(ancestor_folder_names.len() + 1);
+    for folder in ancestor_folder_names {
+        parts.push(slugify_segment(folder)?);
+    }
+    parts.push(slugify_segment(item_title)?);
+    VaultPath::parse(&parts.join("/"))
 }

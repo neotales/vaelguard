@@ -5,10 +5,11 @@
 use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
 use vaelguard_core::{
-    AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, HotpConfig, Id, KeyBody,
-    KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, NoteBody,
-    PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody, SecretBytes, SecretField,
-    SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, TotpAlg, VaultPath, VaultSecretKind,
+    AttachmentMetaBody, CODEC_VERSION_V3, CustomField, CustomFieldKind, FolderLabelBody,
+    HotpConfig, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyKind, KeyUsage, KeyVisibility, LoginBody,
+    MAX_PAYLOAD_BYTES, NoteBody, PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody,
+    SecretBytes, SecretField, SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, TotpAlg,
+    UnifiedKeyMaterial, VaultPath, VaultSecretKind,
 };
 
 const FUZZ_SENTINEL: &str = "VAELGUARD_FUZZ_SENTINEL_NEVER_LEAK";
@@ -41,6 +42,21 @@ fuzz_target!(|data: &[u8]| {
             assert!(PayloadCodec::decode_for_secret_kind(data, kind).is_ok());
         }
 
+        if let Payload::Login(ref login) = payload {
+            assert!(!login.username.is_empty() && login.username.len() <= 1024);
+        }
+        if let Payload::Extended {
+            ref inner,
+            ref urls,
+            ref notes,
+            ..
+        } = payload
+        {
+            if !urls.is_empty() || !notes.is_empty() {
+                assert!(matches!(inner.as_ref(), Payload::Secret(_)));
+                assert_eq!(data.first().copied(), Some(CODEC_VERSION_V3));
+            }
+        }
         // Debug output must never panic and must redact secret/metadata payloads.
         let dbg = format!("{payload:?}");
         if !matches!(
@@ -158,6 +174,8 @@ fuzz_target!(|data: &[u8]| {
                     counter: 7,
                     secret: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
                 }),
+                urls: vec![],
+                notes: SecretBytes::new(vec![]),
             },
             Payload::Extended {
                 inner: Box::new(Payload::Secret(SecretBody::Opaque(
@@ -169,7 +187,20 @@ fuzz_target!(|data: &[u8]| {
                     value: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
                 }],
                 hotp: None,
+                urls: vec![SecretText::new(format!("https://{FUZZ_SENTINEL}.test/v3"))],
+                notes: SecretBytes::from_slice(FUZZ_SENTINEL.as_bytes()),
             },
+            Payload::Key(KeyBody {
+                key_usage: KeyUsage::Symmetric,
+                visibility: KeyVisibility::Private,
+                algorithm: "symmetric-256".to_owned(),
+                format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                    key_kind: KeyKind::Symmetric256,
+                    public_key: None,
+                    private_key: Some(SecretBytes::from_slice(&[0x55u8; 32])),
+                    comment: FUZZ_SENTINEL.to_owned(),
+                }),
+            }),
         ];
         for p in &payloads {
             let direct_dbg = format!("{p:?}");

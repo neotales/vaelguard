@@ -14,15 +14,31 @@ pub(crate) fn extract_vg_field(
 ) -> Result<SecretBytes, ClientError> {
     match payload {
         VaultPayloadDto::Secret(secret) => match secret {
-            SecretPayloadDto::Opaque { value } => {
-                if field.is_some() {
+            SecretPayloadDto::Opaque {
+                value,
+                notes,
+                custom_fields,
+                ..
+            } => {
+                if let Some(target) = field {
+                    if let Some(cf) = custom_fields.into_iter().find(|c| c.name == target) {
+                        return Ok(cf.value.into_inner());
+                    }
+                    if target == "notes" && !notes.as_secret().is_empty() {
+                        return Ok(SecretBytes::from_slice(notes.as_secret().as_bytes()));
+                    }
                     return Err(ClientError::InvalidInput(
                         "opaque secret does not support #field",
                     ));
                 }
                 Ok(value.into_inner())
             }
-            SecretPayloadDto::KvFields { fields } => {
+            SecretPayloadDto::KvFields {
+                fields,
+                notes,
+                custom_fields,
+                ..
+            } => {
                 let Some(target) = field else {
                     if fields.len() == 1 {
                         return Ok(fields.into_iter().next().unwrap().value.into_inner());
@@ -31,11 +47,16 @@ pub(crate) fn extract_vg_field(
                         "kv secret with multiple fields requires #field",
                     ));
                 };
-                fields
-                    .into_iter()
-                    .find(|f| f.name == target)
-                    .map(|f| f.value.into_inner())
-                    .ok_or(ClientError::NotFound)
+                if let Some(f) = fields.into_iter().find(|f| f.name == target) {
+                    return Ok(f.value.into_inner());
+                }
+                if let Some(cf) = custom_fields.into_iter().find(|c| c.name == target) {
+                    return Ok(cf.value.into_inner());
+                }
+                if target == "notes" && !notes.as_secret().is_empty() {
+                    return Ok(SecretBytes::from_slice(notes.as_secret().as_bytes()));
+                }
+                Err(ClientError::NotFound)
             }
         },
         VaultPayloadDto::Login(login) => match field {
@@ -107,6 +128,19 @@ fn extract_vg_key_dto_field(
                     }
                     _ => Ok(SecretBytes::from_slice(&pub_blob.0)),
                 },
+                KeyFormatDto::Unified {
+                    public_key,
+                    private_key,
+                    ..
+                } => match (key.visibility, private_key, public_key) {
+                    (KeyVisibility::Private, Some(priv_key), _) => Ok(priv_key.into_inner()),
+                    (KeyVisibility::Public, _, Some(pub_key)) => {
+                        Ok(SecretBytes::from_slice(&pub_key.0))
+                    }
+                    (KeyVisibility::Private, None, _) | (KeyVisibility::Public, _, None) => {
+                        Err(ClientError::NotFound)
+                    }
+                },
             }
         }
         Some("public_key") => match key.body {
@@ -117,6 +151,11 @@ fn extract_vg_key_dto_field(
             KeyFormatDto::GenericRaw { .. } => Err(ClientError::InvalidInput(
                 "raw private key has no separate public_key field",
             )),
+            KeyFormatDto::Unified { public_key, .. } => public_key
+                .map(|b| SecretBytes::from_slice(&b.0))
+                .ok_or(ClientError::InvalidInput(
+                    "unified key has no public_key field",
+                )),
         },
         Some(_) => Err(ClientError::InvalidInput("unsupported key URI #field")),
     }
@@ -137,6 +176,8 @@ pub fn extract_vg_field_from_payload(
             inner,
             custom_fields,
             hotp,
+            urls: _,
+            notes,
         } => {
             if let Some(target) = field {
                 if target == "hotp_secret"
@@ -149,7 +190,12 @@ pub fn extract_vg_field_from_payload(
                     return Ok(cf.value);
                 }
             }
-            extract_vg_field_from_payload(*inner, field)
+            let is_secret = matches!(*inner, Payload::Secret(_));
+            match extract_vg_field_from_payload(*inner, field) {
+                Ok(val) => Ok(val),
+                Err(_) if is_secret && field == Some("notes") && !notes.is_empty() => Ok(notes),
+                Err(e) => Err(e),
+            }
         }
         Payload::Passkey(pk) => extract_passkey_field(pk, field),
         Payload::Secret(s) => extract_secret_field(s, field),
@@ -269,6 +315,15 @@ fn extract_key_field(
                     }
                     _ => Ok(SecretBytes::from_slice(&pub_blob)),
                 },
+                KeyBodyFormat::Unified(u) => match (k.visibility, u.private_key, u.public_key) {
+                    (KeyVisibility::Private, Some(priv_key), _) => Ok(priv_key),
+                    (KeyVisibility::Public, _, Some(pub_key)) => {
+                        Ok(SecretBytes::from_slice(&pub_key))
+                    }
+                    (KeyVisibility::Private, None, _) | (KeyVisibility::Public, _, None) => {
+                        Err(ClientError::NotFound)
+                    }
+                },
             }
         }
         Some("public_key") => match k.format {
@@ -277,6 +332,13 @@ fn extract_key_field(
             KeyBodyFormat::GenericRaw(_) => Err(ClientError::InvalidInput(
                 "raw private key has no separate public_key field",
             )),
+            KeyBodyFormat::Unified(u) => {
+                u.public_key
+                    .map(|b| SecretBytes::from_slice(&b))
+                    .ok_or(ClientError::InvalidInput(
+                        "unified key has no public_key field",
+                    ))
+            }
         },
         Some(_) => Err(ClientError::InvalidInput("unsupported key URI #field")),
     }

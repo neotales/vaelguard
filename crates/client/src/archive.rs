@@ -1035,6 +1035,8 @@ pub fn encode_vga1_archive(archive: &Vga1Archive) -> Result<Zeroizing<Vec<u8>>, 
             SecretLinkKind::CertKey => 1,
             SecretLinkKind::LoginSshKey => 2,
             SecretLinkKind::RotatesWith => 3,
+            SecretLinkKind::Passphrase => 4,
+            SecretLinkKind::LoginPasskey => 5,
         });
         out.extend_from_slice(l.source_id.as_bytes());
         out.push(l.source_kind.profile_tag());
@@ -1402,6 +1404,8 @@ pub fn decode_vga1_archive(bytes: &[u8]) -> Result<Vga1Archive, ClientError> {
                     1 => SecretLinkKind::CertKey,
                     2 => SecretLinkKind::LoginSshKey,
                     3 => SecretLinkKind::RotatesWith,
+                    4 => SecretLinkKind::Passphrase,
+                    5 => SecretLinkKind::LoginPasskey,
                     _ => return Err(ClientError::Decode),
                 };
                 let source_id = r.read_id()?;

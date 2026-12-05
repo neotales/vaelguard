@@ -180,6 +180,7 @@ pub fn row_to_key_meta(row: &Row) -> Result<VaultKeyMeta, StoreError> {
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         key_usage: KeyUsage::parse(&usage)?,
+        key_kind: None,
         visibility: KeyVisibility::parse(&visibility)?,
         algorithm: row.read("algorithm").map_err(map_db_error)?,
         fingerprint: row.read("fingerprint").map_err(map_db_error)?,

@@ -324,6 +324,9 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
                     expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
                     payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"should-not-reveal")),
+                        urls: Vec::new(),
+                        notes: vaelguard_core::api::WireSecretText::default(),
+                        custom_fields: Vec::new(),
                     })),
                     inner_ciphertext: None,
                     inner_metadata_cipher: None,
@@ -812,6 +815,9 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                     expires_at: None,
                     payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"disabled-secret")),
+                        urls: Vec::new(),
+                        notes: vaelguard_core::api::WireSecretText::default(),
+                        custom_fields: Vec::new(),
                     })),
                     inner_ciphertext: None,
                     inner_metadata_cipher: None,
@@ -840,6 +846,9 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                     expires_at: Some("2001-09-09T01:46:40Z".to_owned()),
                     payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"expired-secret")),
+                        urls: Vec::new(),
+                        notes: vaelguard_core::api::WireSecretText::default(),
+                        custom_fields: Vec::new(),
                     })),
                     inner_ciphertext: None,
                     inner_metadata_cipher: None,

@@ -12,13 +12,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::codec::{
-    CertificateBody, CodecError, CustomField, CustomFieldKind, KeyBody, KeyBodyFormat, LoginBody,
-    NoteBody, Payload, SecretBody, SecretField, SshKeyAlg, SshPrivateKey, TotpAlg, TotpConfig,
+    CertificateBody, CodecError, CustomField, CustomFieldKind, HotpConfig, KeyBody, KeyBodyFormat,
+    LoginBody, NoteBody, Payload, SecretBody, SecretField, SshKeyAlg, SshPrivateKey, TotpAlg,
+    TotpConfig, UnifiedKeyMaterial,
 };
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
 use crate::types::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, Id, KeyUsage, KeyVisibility, LoginMatchKind,
+    GrantPrincipalKind, GrantScopeKind, Id, KeyKind, KeyUsage, KeyVisibility, LoginMatchKind,
     SecretLinkKind, VaultCapability, VaultKind, VaultOwnerKind, VaultSecretKind,
 };
 
@@ -772,6 +773,12 @@ pub struct SecretSummaryDto {
     pub folder_id: Option<Id>,
     /// Secret kind.
     pub secret_kind: VaultSecretKind,
+    /// Key usage classification (populated for `secret_kind == key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_usage: Option<KeyUsage>,
+    /// Concrete key algorithm kind (populated for `secret_kind == key` when known).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_kind: Option<KeyKind>,
     /// Validated hierarchical path.
     pub path: String,
     /// Title (`None` in `client_e2ee_double`).
@@ -875,7 +882,7 @@ impl fmt::Debug for SecretFieldDto {
     }
 }
 
-/// Secret body DTO (`0x01`).
+/// Secret body DTO (`0x01`, or `v2`/`v3` extended with `urls`/`notes`/`custom_fields`).
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum SecretPayloadDto {
@@ -883,21 +890,57 @@ pub enum SecretPayloadDto {
     Opaque {
         /// Secret bytes.
         value: WireSecretBytes,
+        /// Optional associated URLs (`0..=32`).
+        #[serde(default)]
+        urls: Vec<WireSecretText>,
+        /// Optional UTF-8 notes.
+        #[serde(default)]
+        notes: WireSecretText,
+        /// Optional custom fields (`0..=32`).
+        #[serde(default)]
+        custom_fields: Vec<CustomFieldDto>,
     },
     /// Named KV fields.
     KvFields {
         /// Named fields.
         fields: Vec<SecretFieldDto>,
+        /// Optional associated URLs (`0..=32`).
+        #[serde(default)]
+        urls: Vec<WireSecretText>,
+        /// Optional UTF-8 notes.
+        #[serde(default)]
+        notes: WireSecretText,
+        /// Optional custom fields (`0..=32`).
+        #[serde(default)]
+        custom_fields: Vec<CustomFieldDto>,
     },
 }
 
 impl fmt::Debug for SecretPayloadDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Opaque { .. } => f.write_str("SecretPayloadDto::Opaque([redacted])"),
-            Self::KvFields { fields } => f
+            Self::Opaque {
+                urls,
+                custom_fields,
+                ..
+            } => f
+                .debug_struct("SecretPayloadDto::Opaque")
+                .field("value", &"[redacted]")
+                .field("url_count", &urls.len())
+                .field("notes", &"[redacted]")
+                .field("custom_count", &custom_fields.len())
+                .finish(),
+            Self::KvFields {
+                fields,
+                urls,
+                custom_fields,
+                ..
+            } => f
                 .debug_struct("SecretPayloadDto::KvFields")
                 .field("count", &fields.len())
+                .field("url_count", &urls.len())
+                .field("notes", &"[redacted]")
+                .field("custom_count", &custom_fields.len())
                 .finish(),
         }
     }
@@ -939,6 +982,30 @@ impl fmt::Debug for TotpConfigDto {
     }
 }
 
+/// HOTP config DTO.
+#[derive(Serialize, Deserialize)]
+pub struct HotpConfigDto {
+    /// Hash algorithm.
+    pub alg: TotpAlgDto,
+    /// Code digits (`6` or `8`).
+    pub digits: u8,
+    /// Counter value.
+    pub counter: u64,
+    /// Raw HOTP secret bytes.
+    pub secret: WireSecretBytes,
+}
+
+impl fmt::Debug for HotpConfigDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HotpConfigDto")
+            .field("alg", &self.alg)
+            .field("digits", &self.digits)
+            .field("counter", &self.counter)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Custom field display hint DTO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -973,13 +1040,16 @@ impl fmt::Debug for CustomFieldDto {
 /// Login payload DTO (`0x02`).
 #[derive(Serialize, Deserialize)]
 pub struct LoginPayloadDto {
-    /// Username.
+    /// Non-empty username.
     pub username: WireSecretText,
     /// Password.
     pub password: WireSecretText,
     /// Optional TOTP config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp: Option<TotpConfigDto>,
+    /// Optional HOTP config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotp: Option<HotpConfigDto>,
     /// Associated URLs.
     #[serde(default)]
     pub urls: Vec<WireSecretText>,
@@ -1000,6 +1070,7 @@ impl fmt::Debug for LoginPayloadDto {
             .field("username", &"[redacted]")
             .field("password", &"[redacted]")
             .field("has_totp", &self.totp.is_some())
+            .field("has_hotp", &self.hotp.is_some())
             .field("url_count", &self.urls.len())
             .finish_non_exhaustive()
     }
@@ -1075,7 +1146,7 @@ pub enum KeyFormatDto {
         /// Raw key bytes.
         bytes: WireSecretBytes,
     },
-    /// Parsed SSH key components (mandatory for `KeyUsage::Ssh`).
+    /// Parsed SSH key components (mandatory for `KeyUsage::Ssh` in legacy v1/v2).
     SshParsed {
         /// SSH algorithm.
         alg: SshKeyAlgDto,
@@ -1087,6 +1158,20 @@ pub enum KeyFormatDto {
         /// Private components (present when `visibility == private`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private: Option<SshPrivateKeyDto>,
+    },
+    /// Unified explicit public + private key material (`body_format = 0x03`).
+    Unified {
+        /// Concrete key algorithm and bit-width.
+        key_kind: KeyKind,
+        /// Optional canonical public key bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        public_key: Option<Base64Bytes>,
+        /// Optional canonical private/symmetric key bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_key: Option<WireSecretBytes>,
+        /// Key comment.
+        #[serde(default)]
+        comment: String,
     },
 }
 
@@ -1104,6 +1189,18 @@ impl fmt::Debug for KeyFormatDto {
                 .field("alg", alg)
                 .field("pub_blob_len", &pub_blob.0.len())
                 .field("has_private", &private.is_some())
+                .finish(),
+            Self::Unified {
+                key_kind,
+                public_key,
+                private_key,
+                ..
+            } => f
+                .debug_struct("KeyFormatDto::Unified")
+                .field("key_kind", key_kind)
+                .field("public_key_len", &public_key.as_ref().map(|b| b.0.len()))
+                .field("private_key", &"[redacted]")
+                .field("has_private", &private_key.is_some())
                 .finish(),
         }
     }
@@ -1204,42 +1301,104 @@ impl VaultPayloadDto {
     ///
     /// # Errors
     /// Returns [`CodecError::Refused`] if UTF-8 or structural invariants fail.
+    #[allow(clippy::too_many_lines)]
     pub fn into_payload(self) -> Result<Payload, CodecError> {
         match self {
-            Self::Secret(s) => Ok(Payload::Secret(match s {
-                SecretPayloadDto::Opaque { value } => SecretBody::Opaque(value.into_inner()),
-                SecretPayloadDto::KvFields { fields } => SecretBody::KvFields(
-                    fields
-                        .into_iter()
-                        .map(|f| SecretField {
-                            name: f.name,
-                            value: f.value.into_inner(),
-                        })
-                        .collect(),
-                ),
-            })),
-            Self::Login(l) => Ok(Payload::Login(LoginBody {
-                username: SecretBytes::from_slice(l.username.as_secret().as_bytes()),
-                password: SecretBytes::from_slice(l.password.as_secret().as_bytes()),
-                totp: l.totp.map(|t| TotpConfig {
-                    alg: match t.alg {
+            Self::Secret(s) => {
+                let (secret_body, urls, notes, custom_fields) = match s {
+                    SecretPayloadDto::Opaque {
+                        value,
+                        urls,
+                        notes,
+                        custom_fields,
+                    } => (
+                        SecretBody::Opaque(value.into_inner()),
+                        urls,
+                        notes,
+                        custom_fields,
+                    ),
+                    SecretPayloadDto::KvFields {
+                        fields,
+                        urls,
+                        notes,
+                        custom_fields,
+                    } => (
+                        SecretBody::KvFields(
+                            fields
+                                .into_iter()
+                                .map(|f| SecretField {
+                                    name: f.name,
+                                    value: f.value.into_inner(),
+                                })
+                                .collect(),
+                        ),
+                        urls,
+                        notes,
+                        custom_fields,
+                    ),
+                };
+                if urls.is_empty() && notes.as_secret().is_empty() && custom_fields.is_empty() {
+                    Ok(Payload::Secret(secret_body))
+                } else {
+                    Ok(Payload::Extended {
+                        inner: Box::new(Payload::Secret(secret_body)),
+                        custom_fields: convert_custom_fields_in(custom_fields),
+                        hotp: None,
+                        urls: urls.into_iter().map(WireSecretText::into_inner).collect(),
+                        notes: SecretBytes::from_slice(notes.as_secret().as_bytes()),
+                    })
+                }
+            }
+            Self::Login(l) => {
+                if l.username.as_secret().as_str().trim().is_empty()
+                    || l.username.as_secret().len() > 1024
+                {
+                    return Err(CodecError::Refused);
+                }
+                let hotp_cfg = l.hotp.map(|h| HotpConfig {
+                    alg: match h.alg {
                         TotpAlgDto::Sha1 => TotpAlg::Sha1,
                         TotpAlgDto::Sha256 => TotpAlg::Sha256,
                         TotpAlgDto::Sha512 => TotpAlg::Sha512,
                     },
-                    digits: t.digits,
-                    period_secs: t.period_secs,
-                    secret: t.secret.into_inner(),
-                }),
-                urls: l.urls.into_iter().map(WireSecretText::into_inner).collect(),
-                recovery_codes: l
-                    .recovery_codes
-                    .into_iter()
-                    .map(WireSecretBytes::into_inner)
-                    .collect(),
-                custom_fields: convert_custom_fields_in(l.custom_fields),
-                notes: SecretBytes::from_slice(l.notes.as_secret().as_bytes()),
-            })),
+                    digits: h.digits,
+                    counter: h.counter,
+                    secret: h.secret.into_inner(),
+                });
+                let login_body = LoginBody {
+                    username: SecretBytes::from_slice(l.username.as_secret().as_bytes()),
+                    password: SecretBytes::from_slice(l.password.as_secret().as_bytes()),
+                    totp: l.totp.map(|t| TotpConfig {
+                        alg: match t.alg {
+                            TotpAlgDto::Sha1 => TotpAlg::Sha1,
+                            TotpAlgDto::Sha256 => TotpAlg::Sha256,
+                            TotpAlgDto::Sha512 => TotpAlg::Sha512,
+                        },
+                        digits: t.digits,
+                        period_secs: t.period_secs,
+                        secret: t.secret.into_inner(),
+                    }),
+                    urls: l.urls.into_iter().map(WireSecretText::into_inner).collect(),
+                    recovery_codes: l
+                        .recovery_codes
+                        .into_iter()
+                        .map(WireSecretBytes::into_inner)
+                        .collect(),
+                    custom_fields: convert_custom_fields_in(l.custom_fields),
+                    notes: SecretBytes::from_slice(l.notes.as_secret().as_bytes()),
+                };
+                if let Some(hotp) = hotp_cfg {
+                    Ok(Payload::Extended {
+                        inner: Box::new(Payload::Login(login_body)),
+                        custom_fields: Vec::new(),
+                        hotp: Some(hotp),
+                        urls: Vec::new(),
+                        notes: SecretBytes::new(Vec::new()),
+                    })
+                } else {
+                    Ok(Payload::Login(login_body))
+                }
+            }
             Self::Certificate(c) => Ok(Payload::Certificate(CertificateBody {
                 encoding: c.encoding,
                 leaf: c.leaf.0,
@@ -1282,6 +1441,17 @@ impl VaultPayloadDto {
                             },
                         }),
                     },
+                    KeyFormatDto::Unified {
+                        key_kind,
+                        public_key,
+                        private_key,
+                        comment,
+                    } => KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                        key_kind,
+                        public_key: public_key.map(|b| b.0),
+                        private_key: private_key.map(WireSecretBytes::into_inner),
+                        comment,
+                    }),
                 },
             })),
             Self::Note(n) => Ok(Payload::Note(NoteBody {
@@ -1300,48 +1470,13 @@ impl VaultPayloadDto {
     #[allow(clippy::too_many_lines)]
     pub fn from_payload(payload: Payload) -> Result<Self, CodecError> {
         match payload {
-            Payload::Secret(s) => Ok(Self::Secret(match s {
-                SecretBody::Opaque(bytes) => SecretPayloadDto::Opaque {
-                    value: WireSecretBytes::new(bytes),
-                },
-                SecretBody::KvFields(fields) => SecretPayloadDto::KvFields {
-                    fields: fields
-                        .into_iter()
-                        .map(|f| SecretFieldDto {
-                            name: f.name,
-                            value: WireSecretBytes::new(f.value),
-                        })
-                        .collect(),
-                },
-            })),
-            Payload::Login(l) => Ok(Self::Login(LoginPayloadDto {
-                username: WireSecretText::new(
-                    SecretText::from_utf8(l.username.expose()).map_err(|_| CodecError::Refused)?,
-                ),
-                password: WireSecretText::new(
-                    SecretText::from_utf8(l.password.expose()).map_err(|_| CodecError::Refused)?,
-                ),
-                totp: l.totp.map(|t| TotpConfigDto {
-                    alg: match t.alg {
-                        TotpAlg::Sha1 => TotpAlgDto::Sha1,
-                        TotpAlg::Sha256 => TotpAlgDto::Sha256,
-                        TotpAlg::Sha512 => TotpAlgDto::Sha512,
-                    },
-                    digits: t.digits,
-                    period_secs: t.period_secs,
-                    secret: WireSecretBytes::new(t.secret),
-                }),
-                urls: l.urls.into_iter().map(WireSecretText::new).collect(),
-                recovery_codes: l
-                    .recovery_codes
-                    .into_iter()
-                    .map(WireSecretBytes::new)
-                    .collect(),
-                custom_fields: convert_custom_fields_out(l.custom_fields),
-                notes: WireSecretText::new(
-                    SecretText::from_utf8(l.notes.expose()).map_err(|_| CodecError::Refused)?,
-                ),
-            })),
+            Payload::Secret(s) => Ok(Self::Secret(secret_body_to_dto(
+                s,
+                Vec::new(),
+                WireSecretText::default(),
+                Vec::new(),
+            ))),
+            Payload::Login(l) => Ok(Self::Login(login_body_to_dto(l, None)?)),
             Payload::Certificate(c) => Ok(Self::Certificate(CertificatePayloadDto {
                 encoding: c.encoding,
                 leaf: Base64Bytes(c.leaf),
@@ -1384,6 +1519,12 @@ impl VaultPayloadDto {
                             },
                         }),
                     },
+                    KeyBodyFormat::Unified(u) => KeyFormatDto::Unified {
+                        key_kind: u.key_kind,
+                        public_key: u.public_key.map(Base64Bytes),
+                        private_key: u.private_key.map(WireSecretBytes::new),
+                        comment: u.comment,
+                    },
                 },
             })),
             Payload::Note(n) => Ok(Self::Note(NotePayloadDto {
@@ -1393,16 +1534,117 @@ impl VaultPayloadDto {
                 tags: n.tags.into_iter().map(WireSecretText::new).collect(),
                 custom_fields: convert_custom_fields_out(n.custom_fields),
             })),
+            Payload::Extended {
+                inner,
+                custom_fields,
+                hotp,
+                urls,
+                notes,
+            } => match *inner {
+                Payload::Secret(s) => {
+                    if hotp.is_some() {
+                        return Err(CodecError::Refused);
+                    }
+                    let notes_dto = WireSecretText::new(
+                        SecretText::from_utf8(notes.expose()).map_err(|_| CodecError::Refused)?,
+                    );
+                    Ok(Self::Secret(secret_body_to_dto(
+                        s,
+                        urls.into_iter().map(WireSecretText::new).collect(),
+                        notes_dto,
+                        convert_custom_fields_out(custom_fields),
+                    )))
+                }
+                Payload::Login(l) => {
+                    if !custom_fields.is_empty() || !urls.is_empty() || !notes.is_empty() {
+                        return Err(CodecError::Refused);
+                    }
+                    Ok(Self::Login(login_body_to_dto(l, hotp)?))
+                }
+                other @ (Payload::Certificate(_) | Payload::Key(_)) => Self::from_payload(other),
+                _ => Err(CodecError::UnsupportedVersionOrTag),
+            },
             Payload::SecretMetadata(_)
             | Payload::FolderLabel(_)
             | Payload::WrappedDek(_)
             | Payload::PrincipalKeyBackup(_)
             | Payload::WrappedLocalMk(_)
             | Payload::Passkey(_)
-            | Payload::AttachmentMeta(_)
-            | Payload::Extended { .. } => Err(CodecError::UnsupportedVersionOrTag),
+            | Payload::AttachmentMeta(_) => Err(CodecError::UnsupportedVersionOrTag),
         }
     }
+}
+
+fn secret_body_to_dto(
+    s: SecretBody,
+    urls: Vec<WireSecretText>,
+    notes: WireSecretText,
+    custom_fields: Vec<CustomFieldDto>,
+) -> SecretPayloadDto {
+    match s {
+        SecretBody::Opaque(bytes) => SecretPayloadDto::Opaque {
+            value: WireSecretBytes::new(bytes),
+            urls,
+            notes,
+            custom_fields,
+        },
+        SecretBody::KvFields(fields) => SecretPayloadDto::KvFields {
+            fields: fields
+                .into_iter()
+                .map(|f| SecretFieldDto {
+                    name: f.name,
+                    value: WireSecretBytes::new(f.value),
+                })
+                .collect(),
+            urls,
+            notes,
+            custom_fields,
+        },
+    }
+}
+
+fn login_body_to_dto(
+    l: LoginBody,
+    hotp: Option<HotpConfig>,
+) -> Result<LoginPayloadDto, CodecError> {
+    Ok(LoginPayloadDto {
+        username: WireSecretText::new(
+            SecretText::from_utf8(l.username.expose()).map_err(|_| CodecError::Refused)?,
+        ),
+        password: WireSecretText::new(
+            SecretText::from_utf8(l.password.expose()).map_err(|_| CodecError::Refused)?,
+        ),
+        totp: l.totp.map(|t| TotpConfigDto {
+            alg: match t.alg {
+                TotpAlg::Sha1 => TotpAlgDto::Sha1,
+                TotpAlg::Sha256 => TotpAlgDto::Sha256,
+                TotpAlg::Sha512 => TotpAlgDto::Sha512,
+            },
+            digits: t.digits,
+            period_secs: t.period_secs,
+            secret: WireSecretBytes::new(t.secret),
+        }),
+        hotp: hotp.map(|h| HotpConfigDto {
+            alg: match h.alg {
+                TotpAlg::Sha1 => TotpAlgDto::Sha1,
+                TotpAlg::Sha256 => TotpAlgDto::Sha256,
+                TotpAlg::Sha512 => TotpAlgDto::Sha512,
+            },
+            digits: h.digits,
+            counter: h.counter,
+            secret: WireSecretBytes::new(h.secret),
+        }),
+        urls: l.urls.into_iter().map(WireSecretText::new).collect(),
+        recovery_codes: l
+            .recovery_codes
+            .into_iter()
+            .map(WireSecretBytes::new)
+            .collect(),
+        custom_fields: convert_custom_fields_out(l.custom_fields),
+        notes: WireSecretText::new(
+            SecretText::from_utf8(l.notes.expose()).map_err(|_| CodecError::Refused)?,
+        ),
+    })
 }
 
 fn convert_custom_fields_in(fields: Vec<CustomFieldDto>) -> Vec<CustomField> {

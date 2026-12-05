@@ -146,6 +146,9 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                             value: WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t-pg-pass")),
                         },
                     ],
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -177,6 +180,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
                     username: WireSecretText::new(SecretText::new("octocat")),
                     password: WireSecretText::new(SecretText::new("gh-pw-99")),
                     totp: None,
+                    hotp: None,
                     urls: vec![WireSecretText::new(SecretText::new("https://github.com"))],
                     recovery_codes: vec![],
                     custom_fields: vec![],
@@ -489,6 +493,9 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 expires_at: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-v1")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -545,6 +552,9 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 expires_at: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"local-v1")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -608,6 +618,9 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 summary: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"remote-v2-wins-path")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -643,6 +656,9 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
                 summary: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"local-v2-conflict-copy")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -696,7 +712,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
         .unwrap()
     {
         RevealSecretResponseDto::ServerSealed {
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::Opaque { value, .. }),
             ..
         } => assert_eq!(value.as_secret().expose(), b"local-v2-conflict-copy"),
         other => panic!("unexpected reveal response: {other:?}"),
@@ -920,6 +936,9 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 expires_at: None,
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"db-secret")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -964,6 +983,9 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 expires_at: Some("1970-01-01T00:00:01Z".to_owned()),
                 payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
                     value: WireSecretBytes::new(SecretBytes::from_slice(b"old")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -1112,6 +1134,9 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v1")),
                     }],
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -1143,6 +1168,9 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                         name: "password".to_owned(),
                         value: WireSecretBytes::new(SecretBytes::from_slice(b"pg-v2")),
                     }],
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
                 })),
                 inner_ciphertext: None,
                 inner_metadata_cipher: None,
@@ -1236,7 +1264,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     {
         RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }),
             ..
         } => {
             assert_eq!(version_num, 2);
@@ -1256,7 +1284,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     {
         RevealSecretResponseDto::ServerSealed {
             version_num,
-            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields }),
+            payload: VaultPayloadDto::Secret(SecretPayloadDto::KvFields { fields, .. }),
             ..
         } => {
             assert_eq!(version_num, 1);

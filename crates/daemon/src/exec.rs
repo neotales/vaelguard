@@ -597,11 +597,15 @@ fn payload_contains_private_key(payload: &Payload) -> bool {
         Payload::Key(k) => {
             k.visibility == KeyVisibility::Private
                 || matches!(
-                    k.format,
+                    &k.format,
                     KeyBodyFormat::SshParsed {
                         private: Some(_),
                         ..
                     }
+                )
+                || matches!(
+                    &k.format,
+                    KeyBodyFormat::Unified(u) if u.private_key.is_some()
                 )
         }
         _ => false,
@@ -738,7 +742,9 @@ pub async fn execute_agent_reveal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelguard_core::{KeyBody, KeyBytes, KeyUsage, SshKeyAlg, SshPrivateKey};
+    use vaelguard_core::{
+        KeyBody, KeyBytes, KeyKind, KeyUsage, SshKeyAlg, SshPrivateKey, UnifiedKeyMaterial,
+    };
 
     #[test]
     fn payload_contains_private_key_checks_decrypted_payload() {
@@ -766,8 +772,23 @@ mod tests {
             })),
             custom_fields: vec![],
             hotp: None,
+            urls: vec![],
+            notes: SecretBytes::new(Vec::new()),
         };
         assert!(payload_contains_private_key(&priv_ext));
+
+        let priv_unified = Payload::Key(KeyBody {
+            key_usage: KeyUsage::Symmetric,
+            visibility: KeyVisibility::Public,
+            algorithm: "symmetric-256".to_owned(),
+            format: KeyBodyFormat::Unified(UnifiedKeyMaterial {
+                key_kind: KeyKind::Symmetric256,
+                public_key: None,
+                private_key: Some(SecretBytes::from_slice(&[0x42; 32])),
+                comment: String::new(),
+            }),
+        });
+        assert!(payload_contains_private_key(&priv_unified));
 
         let pub_only = Payload::Key(KeyBody {
             key_usage: KeyUsage::Ssh,
