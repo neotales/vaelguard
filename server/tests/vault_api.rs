@@ -19,22 +19,24 @@ use tower::ServiceExt;
 use vaelguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyResponseDto,
     CreateGrantRequestDto, CreateSecretLinkRequestDto, CreateSecretRequestDto,
-    CreateVaultRequestDto, DbModeDto, KeyFormatDto, KeyPayloadDto, ListAuditResponseDto,
-    ListChangesResponseDto, ListItemsResponseDto, ListMembersResponseDto, ListRolesResponseDto,
-    ListSecretVersionsResponseDto, ListVaultsResponseDto, LoginPayloadDto, MeResponseDto,
-    NotePayloadDto, RevealSecretResponseDto, SecretDetailDto, SecretFieldDto, SecretPayloadDto,
-    SecretSummaryDto, SecretVersionMetaDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto,
-    SystemStatusDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireKeyBytes,
-    WireSecretBytes, WireSecretText,
+    CreateVaultRequestDto, CustomFieldDto, CustomFieldKindDto, DbModeDto, FolderDto, KeyFormatDto,
+    KeyPayloadDto, ListAuditResponseDto, ListChangesResponseDto, ListItemsResponseDto,
+    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
+    ListVaultsResponseDto, LoginPayloadDto, MeResponseDto, NotePayloadDto, RevealSecretResponseDto,
+    SecretDetailDto, SecretFieldDto, SecretLinkDto, SecretPayloadDto, SecretSummaryDto,
+    SecretVersionMetaDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto, SystemStatusDto,
+    UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireKeyBytes, WireSecretBytes,
+    WireSecretText,
 };
 use vaelguard_core::{
-    CertEncoding, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyBytes,
-    KeyUsage, KeyVisibility, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes,
-    SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, VaultCapability, VaultPath,
-    VaultSecretKind, WrappedDekBody,
+    ActorKind, CertEncoding, CreateSecretRequest, EncryptionMode, GrantEffect, GrantPrincipalKind,
+    GrantScopeKind, Id, KeyBytes, KeyKind as CoreKeyKind, KeyUsage, KeyVisibility, LoginMatchKind,
+    Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SecretLinkKind,
+    SecretMetadataBody, SecretText, SlotLayer, Timestamp, VaultCapability, VaultPath, VaultSecret,
+    VaultSecretKind, VaultSecretVersion, VaultStore as _, WrappedDekBody, floor_micros,
 };
 use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope, generate_key,
 };
 use vaelguard_server::{KEY_LEN, Settings, app_with};
 
@@ -3065,4 +3067,843 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
         .req(Method::POST, &format!("{legacy_item_url}/reveal"), "")
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn m3_unified_keys_v3_secrets_cascade_links_and_version_restore() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("vaelguard.sqlite");
+    let kek = KeyBytes::new([0x55u8; 32]);
+    let router = app_with(
+        Settings::new(&db)
+            .with_key(random_key())
+            .with_initial_vault_kek(KeyBytes::new([0x55u8; 32]))
+            .with_admin("owner@m3.test", "owner-m3-password-123"),
+    )
+    .await
+    .expect("app");
+    let mut owner = TestClient::new(router.clone());
+    owner
+        .sign_in("owner@m3.test", "owner-m3-password-123")
+        .await;
+
+    let (st, v_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
+                slug: "m3-vault".to_owned(),
+                name: "M3 Vault".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ServerSealed),
+                dek_id: None,
+                initial_slots: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v_body}");
+    let vault: VaultDto = serde_json::from_str(&v_body).unwrap();
+
+    // 1. Secret with URLs, Notes, Custom Fields (CODEC_VERSION_V3) round-trip.
+    let (st, sec_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m3-vault/secrets",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Secret,
+                path: "api/stripe".to_owned(),
+                folder_id: None,
+                title: Some("Stripe Key".to_owned()),
+                tags: vec!["billing".to_owned()],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"sk_live_m3_test")),
+                    urls: vec![
+                        WireSecretText::from_str_slice("https://dashboard.stripe.com"),
+                        WireSecretText::from_str_slice("https://api.stripe.com"),
+                    ],
+                    notes: WireSecretText::from_str_slice("Rotated quarterly"),
+                    custom_fields: vec![CustomFieldDto {
+                        name: "account_id".to_owned(),
+                        kind: CustomFieldKindDto::Text,
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"acct_123")),
+                    }],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sec_body}");
+    let sec_summary: SecretSummaryDto = serde_json::from_str(&sec_body).unwrap();
+    let (st, rev_sec) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/m3-vault/secrets/{}/reveal", sec_summary.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{rev_sec}");
+    match serde_json::from_str::<RevealSecretResponseDto>(&rev_sec).unwrap() {
+        RevealSecretResponseDto::ServerSealed {
+            payload:
+                VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value,
+                    urls,
+                    notes,
+                    custom_fields,
+                }),
+            ..
+        } => {
+            assert_eq!(value.as_secret().expose(), b"sk_live_m3_test");
+            assert_eq!(urls.len(), 2);
+            assert_eq!(urls[0].as_secret().as_str(), "https://dashboard.stripe.com");
+            assert_eq!(notes.as_secret().as_str(), "Rotated quarterly");
+            assert_eq!(custom_fields.len(), 1);
+            assert_eq!(custom_fields[0].name, "account_id");
+        }
+        other => panic!("unexpected secret reveal: {other:?}"),
+    }
+
+    // 2. Non-empty Login username rejection (empty & whitespace-only).
+    for bad_user in ["", "   "] {
+        let (st, err_body) = owner
+            .req(
+                Method::POST,
+                "/api/v1/vaults/m3-vault/logins",
+                &serde_json::to_string(&CreateSecretRequestDto {
+                    id: None,
+                    version_id: None,
+                    secret_kind: VaultSecretKind::Login,
+                    path: "bad-login".to_owned(),
+                    folder_id: None,
+                    title: Some("Bad Login".to_owned()),
+                    tags: vec![],
+                    summary: None,
+                    disabled: false,
+                    expires_at: None,
+                    payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
+                        username: WireSecretText::from_str_slice(bad_user),
+                        password: WireSecretText::from_str_slice("pw"),
+                        totp: None,
+                        hotp: None,
+                        urls: vec![],
+                        recovery_codes: vec![],
+                        custom_fields: vec![],
+                        notes: WireSecretText::default(),
+                    })),
+                    inner_ciphertext: None,
+                    inner_metadata_cipher: None,
+                    dek_id: None,
+                    dek_epoch: None,
+                    key_meta: None,
+                    cert_meta: None,
+                    login_index: vec![],
+                })
+                .unwrap(),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for '{bad_user}': {err_body}"
+        );
+    }
+
+    // 3. Unified Keys: Ed25519 SSH + Symmetric256 fingerprint zeroing + SecretSummaryDto key_usage/key_kind.
+    let ed_key = generate_key(CoreKeyKind::Ed25519, KeyUsage::Ssh, "ops@m3", false).unwrap();
+    let sym_key =
+        generate_key(CoreKeyKind::Symmetric256, KeyUsage::Symmetric, "aes", false).unwrap();
+    let VaultPayloadDto::Key(ed_dto) = VaultPayloadDto::from_payload(Payload::Key(ed_key)).unwrap()
+    else {
+        unreachable!()
+    };
+    let VaultPayloadDto::Key(sym_dto) =
+        VaultPayloadDto::from_payload(Payload::Key(sym_key)).unwrap()
+    else {
+        unreachable!()
+    };
+
+    let (st, ed_res) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m3-vault/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "ssh-ed".to_owned(),
+                folder_id: None,
+                title: Some("SSH Ed25519".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(ed_dto)),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{ed_res}");
+    let ed_summary: SecretSummaryDto = serde_json::from_str(&ed_res).unwrap();
+    assert_eq!(ed_summary.key_usage, Some(KeyUsage::Ssh));
+    assert_eq!(ed_summary.key_kind, Some(CoreKeyKind::Ed25519));
+
+    let (st, sym_res) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m3-vault/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "sym-256".to_owned(),
+                folder_id: None,
+                title: Some("Sym 256".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(sym_dto)),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sym_res}");
+    let sym_summary: SecretSummaryDto = serde_json::from_str(&sym_res).unwrap();
+    assert_eq!(sym_summary.key_usage, Some(KeyUsage::Symmetric));
+    assert_eq!(sym_summary.key_kind, Some(CoreKeyKind::Symmetric256));
+
+    // Verify symmetric fingerprint zeroing + public_blob = None on GET /keys/{id}
+    let (st, sym_detail_body) = owner
+        .req(Method::GET, "/api/v1/vaults/m3-vault/keys/sym-256", "")
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sym_detail_body}");
+    let sym_detail: SecretDetailDto = serde_json::from_str(&sym_detail_body).unwrap();
+    let sym_km = sym_detail.key_meta.expect("sym key_meta");
+    assert_eq!(sym_km.fingerprint, "0".repeat(64));
+    assert!(sym_km.public_blob.is_none());
+
+    // Verify GET /items populates key_usage and key_kind in batch without N+1.
+    let (st, items_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/items", vault.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{items_body}");
+    let items: ListItemsResponseDto = serde_json::from_str(&items_body).unwrap();
+    let listed_ed = items.items.iter().find(|i| i.id == ed_summary.id).unwrap();
+    assert_eq!(listed_ed.key_usage, Some(KeyUsage::Ssh));
+    assert_eq!(listed_ed.key_kind, Some(CoreKeyKind::Ed25519));
+    let listed_sym = items.items.iter().find(|i| i.id == sym_summary.id).unwrap();
+    assert_eq!(listed_sym.key_usage, Some(KeyUsage::Symmetric));
+    assert_eq!(listed_sym.key_kind, Some(CoreKeyKind::Symmetric256));
+
+    // 4. Passphrase & LoginPasskey links.
+    let (st, pp_link_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/links", vault.id),
+            &serde_json::to_string(&CreateSecretLinkRequestDto {
+                link_kind: SecretLinkKind::Passphrase,
+                source_id: ed_summary.id,
+                source_kind: VaultSecretKind::Key,
+                target_id: sec_summary.id,
+                target_kind: VaultSecretKind::Secret,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{pp_link_body}");
+    let pp_link: SecretLinkDto = serde_json::from_str(&pp_link_body).unwrap();
+    assert_eq!(pp_link.link_kind, SecretLinkKind::Passphrase);
+
+    // Create a Login and a Passkey row (via VaultStore) and link them via LoginPasskey.
+    let (st, login_res) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m3-vault/logins",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Login,
+                path: "github".to_owned(),
+                folder_id: None,
+                title: Some("GitHub".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
+                    username: WireSecretText::from_str_slice("octocat"),
+                    password: WireSecretText::from_str_slice("pass-v1"),
+                    totp: None,
+                    hotp: None,
+                    urls: vec![WireSecretText::from_str_slice("https://github.com/login")],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: WireSecretText::default(),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{login_res}");
+    let login_summary: SecretSummaryDto = serde_json::from_str(&login_res).unwrap();
+
+    // Insert a Passkey entry directly in SQLite store to test LoginPasskey HTTP link endpoint.
+    let store = vaelguard_store_sqlite::open_with_options(
+        &db,
+        vaelguard_store_sqlite::OpenOptions::default(),
+    )
+    .await
+    .expect("open store");
+    let passkey_id = Id::now_v7();
+    let passkey_ver_id = Id::now_v7();
+    let now = floor_micros(Timestamp::now_utc()).unwrap();
+    let dummy_ct = vec![0xAA; 80];
+    store
+        .create_secret(CreateSecretRequest {
+            secret: VaultSecret {
+                id: passkey_id,
+                tenant_id: vault.tenant_id,
+                vault_id: vault.id,
+                folder_id: None,
+                secret_kind: VaultSecretKind::Passkey,
+                path: VaultPath::parse("github-passkey").unwrap(),
+                title: Some("GitHub Passkey".to_owned()),
+                icon_id: None,
+                metadata_cipher: dummy_ct.clone(),
+                current_version_id: Some(passkey_ver_id),
+                current_version_num: 1,
+                dek_epoch: vault.current_dek_epoch,
+                outer_dek_epoch: None,
+                disabled: false,
+                expires_at: None,
+                deleted_at: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: None,
+                updated_by_kind: ActorKind::User,
+                updated_by_id: None,
+                created_at: now,
+                updated_at: now,
+                row_version: 1,
+            },
+            version: VaultSecretVersion {
+                id: passkey_ver_id,
+                tenant_id: vault.tenant_id,
+                vault_id: vault.id,
+                secret_id: passkey_id,
+                secret_kind: VaultSecretKind::Passkey,
+                version_num: 1,
+                dek_id: vault.current_dek_id,
+                dek_epoch: vault.current_dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: dummy_ct,
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: None,
+                created_at: now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create passkey");
+
+    let (st, lp_link_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/links", vault.id),
+            &serde_json::to_string(&CreateSecretLinkRequestDto {
+                link_kind: SecretLinkKind::LoginPasskey,
+                source_id: login_summary.id,
+                source_kind: VaultSecretKind::Login,
+                target_id: passkey_id,
+                target_kind: VaultSecretKind::Passkey,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{lp_link_body}");
+    let lp_link: SecretLinkDto = serde_json::from_str(&lp_link_body).unwrap();
+    assert_eq!(lp_link.link_kind, SecretLinkKind::LoginPasskey);
+
+    // 5. Folder rename/move cascade (`PUT /folders/{id}`) & MAX_FOLDER_DEPTH = 8.
+    let (st, f_parent_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "Infra" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{f_parent_body}");
+    let f_parent: FolderDto = serde_json::from_str(&f_parent_body).unwrap();
+
+    let (st, f_child_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "Prod US", "parent_id": f_parent.id }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{f_child_body}");
+    let f_child: FolderDto = serde_json::from_str(&f_child_body).unwrap();
+
+    let (st, nested_sec_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m3-vault/secrets",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Secret,
+                path: "infra/prod-us/db-root".to_owned(),
+                folder_id: Some(f_child.id),
+                title: Some("DB Root".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"root-pw")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{nested_sec_body}");
+    let nested_sec: SecretSummaryDto = serde_json::from_str(&nested_sec_body).unwrap();
+
+    // Rename parent folder "Infra" -> "Platform" and verify descendant path cascaded without bumping version!
+    let (st, f_upd_body) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/folders/{}", vault.id, f_parent.id),
+            &json!({
+                "expected_row_version": f_parent.row_version,
+                "name": "Platform"
+            })
+            .to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{f_upd_body}");
+    let (st, nested_after_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m3-vault/secrets/{}", nested_sec.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{nested_after_body}");
+    let nested_after: SecretDetailDto = serde_json::from_str(&nested_after_body).unwrap();
+    assert_eq!(nested_after.secret.path, "platform/prod-us/db-root");
+    assert_eq!(nested_after.secret.current_version_num, 1);
+
+    // Enforce MAX_FOLDER_DEPTH = 8 on folder creation and move cascade.
+    let mut deep_parent = f_child.id; // currently at depth 2
+    for d in 3..=8 {
+        let (st, fb) = owner
+            .req(
+                Method::POST,
+                &format!("/api/v1/vaults/{}/folders", vault.id),
+                &json!({ "name": format!("D{d}"), "parent_id": deep_parent }).to_string(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "depth {d} failed: {fb}");
+        let f: FolderDto = serde_json::from_str(&fb).unwrap();
+        deep_parent = f.id;
+    }
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "D9", "parent_id": deep_parent }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // 6. Version history restore updates vault_key_meta / vault_cert_meta / vault_login_index!
+    // Key update v1 (Ed25519) -> v2 (EcP256), then restore v1 -> metadata matches Ed25519 again.
+    let ec_key = generate_key(CoreKeyKind::EcP256, KeyUsage::Ssh, "ec@m3", false).unwrap();
+    let VaultPayloadDto::Key(ec_dto) = VaultPayloadDto::from_payload(Payload::Key(ec_key)).unwrap()
+    else {
+        unreachable!()
+    };
+    let (st, ed_v2_body) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/m3-vault/keys/{}", ed_summary.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
+                expected_row_version: ed_summary.row_version,
+                version_id: None,
+                path: ed_summary.path.clone(),
+                folder_id: None,
+                title: ed_summary.title.clone(),
+                tags: vec![],
+                summary: None,
+                payload: Some(VaultPayloadDto::Key(ec_dto)),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ed_v2_body}");
+    let ed_v2: SecretSummaryDto = serde_json::from_str(&ed_v2_body).unwrap();
+    assert_eq!(ed_v2.key_kind, Some(CoreKeyKind::EcP256));
+
+    let (st, ed_v3_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/m3-vault/keys/{}/1/restore", ed_summary.id),
+            &json!({ "expected_row_version": ed_v2.row_version }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ed_v3_body}");
+    let ed_v3: SecretSummaryDto = serde_json::from_str(&ed_v3_body).unwrap();
+    assert_eq!(ed_v3.current_version_num, 3);
+    assert_eq!(ed_v3.key_kind, Some(CoreKeyKind::Ed25519));
+
+    // Login update v1 (https://github.com/login) -> v2 (https://gitlab.com/login), restore v1 -> vault_login_index updated!
+    let (st, login_v2_body) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/m3-vault/logins/{}", login_summary.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
+                expected_row_version: login_summary.row_version,
+                version_id: None,
+                path: login_summary.path.clone(),
+                folder_id: None,
+                title: login_summary.title.clone(),
+                tags: vec![],
+                summary: None,
+                payload: Some(VaultPayloadDto::Login(LoginPayloadDto {
+                    username: WireSecretText::from_str_slice("octocat"),
+                    password: WireSecretText::from_str_slice("pass-v2"),
+                    totp: None,
+                    hotp: None,
+                    urls: vec![WireSecretText::from_str_slice("https://gitlab.com/login")],
+                    recovery_codes: vec![],
+                    custom_fields: vec![],
+                    notes: WireSecretText::default(),
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{login_v2_body}");
+    let login_v2: SecretSummaryDto = serde_json::from_str(&login_v2_body).unwrap();
+
+    // Derive login index HMACs using the vault's unwrapped DEK to assert vault_login_index updates.
+    let slots = store
+        .list_key_slots(vault.tenant_id, vault.id)
+        .await
+        .unwrap();
+    let dek_slot = slots
+        .iter()
+        .find(|s| s.slot_layer == SlotLayer::VaultDek && s.dek_epoch == vault.current_dek_epoch)
+        .expect("vault dek slot");
+    let dek_aad = ContextAad::key_slot(
+        dek_slot.tenant_id,
+        dek_slot.vault_id,
+        dek_slot.slot_layer,
+        dek_slot.id,
+        dek_slot.dek_id,
+        dek_slot.dek_epoch,
+        dek_slot.principal_kind,
+        dek_slot.principal_id,
+        dek_slot.recipient_key_id,
+    )
+    .unwrap();
+    let (_hdr, dek_pt) = VgEnvelope::open(
+        KeyMaterial::Symmetric(&kek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+        &dek_aad,
+        &dek_slot.wrapped_dek,
+    )
+    .unwrap();
+    let Payload::WrappedDek(wrapped) = PayloadCodec::decode(dek_pt.expose()).unwrap() else {
+        panic!("expected wrapped dek");
+    };
+    let prk = test_hmac_sha256(&[0u8; 32], wrapped.dek.expose());
+    let index_key = test_hmac_sha256(&prk, b"vaelguard-login-index-v1\x01");
+    let github_hmac = test_hmac_sha256(&index_key, b"https://github.com");
+    let gitlab_hmac = test_hmac_sha256(&index_key, b"https://gitlab.com");
+
+    assert_eq!(
+        store
+            .lookup_login_index(
+                vault.tenant_id,
+                vault.id,
+                LoginMatchKind::Origin,
+                &gitlab_hmac,
+                now
+            )
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .lookup_login_index(
+                vault.tenant_id,
+                vault.id,
+                LoginMatchKind::Origin,
+                &github_hmac,
+                now
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let (st, login_v3_body) = owner
+        .req(
+            Method::POST,
+            &format!(
+                "/api/v1/vaults/m3-vault/logins/{}/1/restore",
+                login_summary.id
+            ),
+            &json!({ "expected_row_version": login_v2.row_version }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{login_v3_body}");
+    let login_v3: SecretSummaryDto = serde_json::from_str(&login_v3_body).unwrap();
+    assert_eq!(login_v3.current_version_num, 3);
+    assert_eq!(
+        store
+            .lookup_login_index(
+                vault.tenant_id,
+                vault.id,
+                LoginMatchKind::Origin,
+                &github_hmac,
+                now
+            )
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .lookup_login_index(
+                vault.tenant_id,
+                vault.id,
+                LoginMatchKind::Origin,
+                &gitlab_hmac,
+                now
+            )
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Certificate update v1 -> v2, restore v1 -> vault_cert_meta.fingerprint reverts to v1 leaf!
+    let cert_v1_der = build_minimal_x509_der();
+    let cert_v2_der = vec![
+        0x30, 0x0c, // Outer SEQUENCE len 12
+        0x30, 0x03, 0x02, 0x01, 0x02, // TBS SEQUENCE with INTEGER 2
+        0x30, 0x02, 0x05, 0x00, // Alg SEQUENCE
+        0x03, 0x01, 0x00, // Signature BIT STRING
+    ];
+    let (st, cert_v1_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m3-vault/certs",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Certificate,
+                path: "svc-cert".to_owned(),
+                folder_id: None,
+                title: Some("Service Cert".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
+                    encoding: CertEncoding::Der,
+                    leaf: Base64Bytes(cert_v1_der.clone()),
+                    chain: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: Some(CertMetaInputDto {
+                    encoding: Some(CertEncoding::Der),
+                    fingerprint: None,
+                    subject: "CN=svc.local".to_owned(),
+                    issuer: "CN=root.local".to_owned(),
+                    serial: "01".to_owned(),
+                    not_before: "2026-01-01T00:00:00Z".to_owned(),
+                    not_after: "2027-01-01T00:00:00Z".to_owned(),
+                }),
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{cert_v1_body}");
+    let cert_v1: SecretSummaryDto = serde_json::from_str(&cert_v1_body).unwrap();
+    let (st, cert_d1_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m3-vault/certs/{}", cert_v1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cert_d1_body}");
+    let cert_d1: SecretDetailDto = serde_json::from_str(&cert_d1_body).unwrap();
+    let fp_v1 = cert_d1.cert_meta.unwrap().fingerprint;
+
+    let (st, cert_v2_body) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/m3-vault/certs/{}", cert_v1.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
+                expected_row_version: cert_v1.row_version,
+                version_id: None,
+                path: cert_v1.path.clone(),
+                folder_id: None,
+                title: cert_v1.title.clone(),
+                tags: vec![],
+                summary: None,
+                payload: Some(VaultPayloadDto::Certificate(CertificatePayloadDto {
+                    encoding: CertEncoding::Der,
+                    leaf: Base64Bytes(cert_v2_der),
+                    chain: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: Some(CertMetaInputDto {
+                    encoding: Some(CertEncoding::Der),
+                    fingerprint: None,
+                    subject: "CN=svc.local".to_owned(),
+                    issuer: "CN=root.local".to_owned(),
+                    serial: "02".to_owned(),
+                    not_before: "2026-01-01T00:00:00Z".to_owned(),
+                    not_after: "2027-01-01T00:00:00Z".to_owned(),
+                }),
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cert_v2_body}");
+    let cert_v2: SecretSummaryDto = serde_json::from_str(&cert_v2_body).unwrap();
+
+    let (st, cert_v3_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/m3-vault/certs/{}/1/restore", cert_v1.id),
+            &json!({ "expected_row_version": cert_v2.row_version }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cert_v3_body}");
+    let (st, cert_d3_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m3-vault/certs/{}", cert_v1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cert_d3_body}");
+    let cert_d3: SecretDetailDto = serde_json::from_str(&cert_d3_body).unwrap();
+    assert_eq!(cert_d3.cert_meta.unwrap().fingerprint, fp_v1);
+}
+
+fn test_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut kb = [0u8; 64];
+    if key.len() > 64 {
+        kb[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        kb[..key.len()].copy_from_slice(key);
+    }
+    let mut ip = [0x36u8; 64];
+    let mut op = [0x5cu8; 64];
+    for i in 0..64 {
+        ip[i] ^= kb[i];
+        op[i] ^= kb[i];
+    }
+    let mut h1 = Sha256::new();
+    h1.update(ip);
+    h1.update(data);
+    let d1 = h1.finalize();
+    let mut h2 = Sha256::new();
+    h2.update(op);
+    h2.update(d1);
+    h2.finalize().into()
 }

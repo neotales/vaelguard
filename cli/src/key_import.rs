@@ -5,11 +5,14 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
+use vaelguard_client::KeyOrCertExportFormat;
 use vaelguard_core::api::{
     Base64Bytes, CertificatePayloadDto, KeyFormatDto, KeyPayloadDto, SshKeyAlgDto,
     SshPrivateKeyDto, WireKeyBytes, WireSecretBytes,
 };
-use vaelguard_core::{CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes};
+use vaelguard_core::{
+    CertEncoding, KeyBytes, KeyKind, KeyUsage, KeyVisibility, SecretBytes, SecretLinkKind,
+};
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
@@ -63,6 +66,149 @@ pub fn parse_key_visibility(raw: &str) -> Result<KeyVisibility, CliError> {
         "private" => Ok(KeyVisibility::Private),
         _ => Err(CliError::InvalidArgs(format!(
             "unsupported key visibility '{raw}'; expected public or private"
+        ))),
+    }
+}
+
+/// Parse `--key-kind` value for `key generate` / `key import`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not a supported [`KeyKind`].
+pub fn parse_key_kind(raw: &str) -> Result<KeyKind, CliError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "rsa-2048" | "rsa_2048" | "rsa2048" => Ok(KeyKind::Rsa2048),
+        "rsa-3072" | "rsa_3072" | "rsa3072" => Ok(KeyKind::Rsa3072),
+        "rsa-4096" | "rsa_4096" | "rsa4096" => Ok(KeyKind::Rsa4096),
+        "ec-p256" | "ec_p256" | "p256" | "nistp256" => Ok(KeyKind::EcP256),
+        "ec-p384" | "ec_p384" | "p384" | "nistp384" => Ok(KeyKind::EcP384),
+        "ec-p521" | "ec_p521" | "p521" | "nistp521" => Ok(KeyKind::EcP521),
+        "ed25519" => Ok(KeyKind::Ed25519),
+        "x25519" => Ok(KeyKind::X25519),
+        "symmetric-128" | "symmetric_128" | "sym128" | "aes128" => Ok(KeyKind::Symmetric128),
+        "symmetric-192" | "symmetric_192" | "sym192" | "aes192" => Ok(KeyKind::Symmetric192),
+        "symmetric-256" | "symmetric_256" | "sym256" | "aes256" => Ok(KeyKind::Symmetric256),
+        _ => Err(CliError::InvalidArgs(format!(
+            "unsupported key kind '{raw}'; expected rsa-2048, rsa-3072, rsa-4096, ec-p256, ec-p384, ec-p521, ed25519, x25519, symmetric-128, symmetric-192, or symmetric-256"
+        ))),
+    }
+}
+
+/// Parse `--format` value for `key export`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not a recognized key export format.
+pub fn parse_key_export_format(raw: &str) -> Result<KeyOrCertExportFormat, CliError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "pkcs8-encrypted-pem" | "pkcs8_encrypted_pem" | "pkcs8-enc" => {
+            Ok(KeyOrCertExportFormat::Pkcs8EncryptedPem)
+        }
+        "pkcs8-plain-pem" | "pkcs8_plain_pem" | "pkcs8" | "pem" => {
+            Ok(KeyOrCertExportFormat::Pkcs8PlainPem)
+        }
+        "openssh-encrypted-pem" | "openssh_encrypted_pem" | "openssh-enc" => {
+            Ok(KeyOrCertExportFormat::OpenSshEncryptedPem)
+        }
+        "openssh-plain-pem" | "openssh_plain_pem" | "openssh" => {
+            Ok(KeyOrCertExportFormat::OpenSshPlainPem)
+        }
+        "openssh-public" | "openssh_public" | "openssh-pub" | "pub" => {
+            Ok(KeyOrCertExportFormat::OpenSshPublicLine)
+        }
+        "spki-public" | "spki_public" | "spki" => Ok(KeyOrCertExportFormat::SpkiPublicPem),
+        "age-identity" | "age_identity" => Ok(KeyOrCertExportFormat::AgeIdentity),
+        "age-recipient" | "age_recipient" => Ok(KeyOrCertExportFormat::AgeRecipient),
+        _ => Err(CliError::InvalidArgs(format!(
+            "unsupported key export format '{raw}'; expected pkcs8-encrypted-pem, pkcs8-plain-pem, openssh-encrypted-pem, openssh-plain-pem, openssh-public, spki-public, age-identity, or age-recipient"
+        ))),
+    }
+}
+
+/// Parse `--format` value for `cert export`.
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not a recognized certificate export format.
+pub fn parse_cert_export_format(raw: &str) -> Result<KeyOrCertExportFormat, CliError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "cert-pem" | "cert_pem" | "pem" => Ok(KeyOrCertExportFormat::CertPem),
+        "cert-der" | "cert_der" | "der" => Ok(KeyOrCertExportFormat::CertDer),
+        "openssh-cert" | "openssh_cert" | "openssh" => Ok(KeyOrCertExportFormat::OpenSshCertLine),
+        "pfx" | "p12" | "pkcs12" | "pkcs12-pfx" | "pkcs12_pfx" => {
+            Ok(KeyOrCertExportFormat::Pkcs12Pfx)
+        }
+        _ => Err(CliError::InvalidArgs(format!(
+            "unsupported certificate export format '{raw}'; expected pem, der, openssh-cert, or pfx"
+        ))),
+    }
+}
+
+/// Infer default key export format from destination extension and passphrase presence.
+#[must_use]
+pub fn infer_key_export_format(
+    dest: &Path,
+    has_passphrase: bool,
+    key_usage: Option<KeyUsage>,
+) -> KeyOrCertExportFormat {
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pub") => {
+            if key_usage == Some(KeyUsage::Age) {
+                KeyOrCertExportFormat::AgeRecipient
+            } else if key_usage == Some(KeyUsage::Ssh) {
+                KeyOrCertExportFormat::OpenSshPublicLine
+            } else {
+                KeyOrCertExportFormat::SpkiPublicPem
+            }
+        }
+        Some("age") => KeyOrCertExportFormat::AgeIdentity,
+        _ => {
+            if key_usage == Some(KeyUsage::Age) {
+                KeyOrCertExportFormat::AgeIdentity
+            } else if key_usage == Some(KeyUsage::Ssh) {
+                if has_passphrase {
+                    KeyOrCertExportFormat::OpenSshEncryptedPem
+                } else {
+                    KeyOrCertExportFormat::OpenSshPlainPem
+                }
+            } else if has_passphrase {
+                KeyOrCertExportFormat::Pkcs8EncryptedPem
+            } else {
+                KeyOrCertExportFormat::Pkcs8PlainPem
+            }
+        }
+    }
+}
+
+/// Infer default certificate export format from destination extension.
+#[must_use]
+pub fn infer_cert_export_format(dest: &Path) -> KeyOrCertExportFormat {
+    let ext = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("pfx" | "p12") => KeyOrCertExportFormat::Pkcs12Pfx,
+        Some("der" | "cer") => KeyOrCertExportFormat::CertDer,
+        Some("pub") => KeyOrCertExportFormat::OpenSshCertLine,
+        _ => KeyOrCertExportFormat::CertPem,
+    }
+}
+
+/// Parse a `SecretLinkKind` CLI string (`cert-key`, `login-ssh-key`, `rotates-with`, `passphrase`, `login-passkey`).
+///
+/// # Errors
+/// Returns [`CliError::InvalidArgs`] if `raw` is not a recognized link kind.
+pub fn parse_secret_link_kind(raw: &str) -> Result<SecretLinkKind, CliError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "cert-key" | "cert_key" => Ok(SecretLinkKind::CertKey),
+        "login-ssh-key" | "login_ssh_key" => Ok(SecretLinkKind::LoginSshKey),
+        "rotates-with" | "rotates_with" => Ok(SecretLinkKind::RotatesWith),
+        "passphrase" => Ok(SecretLinkKind::Passphrase),
+        "login-passkey" | "login_passkey" => Ok(SecretLinkKind::LoginPasskey),
+        _ => Err(CliError::InvalidArgs(format!(
+            "unsupported link kind '{raw}'; expected cert-key, login-ssh-key, rotates-with, passphrase, or login-passkey"
         ))),
     }
 }

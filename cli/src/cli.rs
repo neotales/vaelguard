@@ -165,7 +165,9 @@ pub fn build_cli() -> Command {
         .subcommand(show_cmd())
         .subcommand(get_cmd())
         .subcommand(set_cmd())
+        .subcommand(mv_cmd())
         .subcommand(rm_cmd())
+        .subcommand(link_cmd())
         .subcommand(gen_cmd())
         .subcommand(otp_cmd())
         .subcommand(leak_cmd())
@@ -471,7 +473,7 @@ fn set_cmd() -> Command {
     Command::new("set")
         .alias("s")
         .about("Create or update an entry succinctly")
-        .arg(Arg::new("path").required(true).value_name("PATH"))
+        .arg(Arg::new("path").value_name("PATH"))
         .arg(
             Arg::new("stdin")
                 .long("stdin")
@@ -531,7 +533,7 @@ fn set_cmd() -> Command {
             Arg::new("title")
                 .long("title")
                 .value_name("TITLE")
-                .help("Entry display title"),
+                .help("Entry display title (derives canonical path when PATH is omitted)"),
         )
         .arg(
             Arg::new("kind")
@@ -543,20 +545,85 @@ fn set_cmd() -> Command {
             Arg::new("username")
                 .long("username")
                 .value_name("USER")
-                .help("Username when --kind login"),
+                .help("Username when --kind login (required non-empty)"),
         )
         .arg(
             Arg::new("url")
                 .long("url")
                 .value_name("URL")
                 .action(ArgAction::Append)
-                .help("URL when --kind login (repeatable)"),
+                .help("Associated URL for secret or login (repeatable)"),
+        )
+        .arg(
+            Arg::new("note")
+                .long("note")
+                .visible_alias("notes")
+                .value_name("TEXT")
+                .help("Encrypted notes for secret or login"),
         )
         .arg(
             Arg::new("totp-uri")
                 .long("totp-uri")
                 .value_name("VAR")
                 .help("Env var holding otpauth:// TOTP/HOTP URI when --kind login"),
+        )
+}
+
+fn mv_cmd() -> Command {
+    Command::new("mv")
+        .about("Move or rename an entry in local mode, deriving its canonical path")
+        .arg(Arg::new("secret").required(true).value_name("PATH_OR_ID"))
+        .arg(
+            Arg::new("group")
+                .short('g')
+                .long("group")
+                .value_name("GROUP")
+                .help("Target group path, UUID, or 'root'"),
+        )
+        .arg(
+            Arg::new("title")
+                .long("title")
+                .value_name("TITLE")
+                .help("New display title"),
+        )
+        .arg(
+            Arg::new("kind")
+                .long("kind")
+                .value_name("KIND")
+                .help("Disambiguate secret kind"),
+        )
+}
+
+fn link_cmd() -> Command {
+    Command::new("link")
+        .about("Manage directional secret links (cert-key, login-ssh-key, rotates-with, passphrase, login-passkey)")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("ls")
+                .alias("list")
+                .about("List secret links in the vault or for a specific entry")
+                .arg(Arg::new("entry").value_name("PATH_OR_ID")),
+        )
+        .subcommand(
+            Command::new("add")
+                .alias("create")
+                .about("Create a directional link between two vault entries")
+                .arg(
+                    Arg::new("kind")
+                        .required(true)
+                        .value_name("KIND")
+                        .help("cert-key, login-ssh-key, rotates-with, passphrase, or login-passkey"),
+                )
+                .arg(Arg::new("source").required(true).value_name("SOURCE"))
+                .arg(Arg::new("target").required(true).value_name("TARGET")),
+        )
+        .subcommand(
+            Command::new("rm")
+                .alias("remove")
+                .about("Delete a directional link")
+                .arg(Arg::new("kind").required(true).value_name("KIND"))
+                .arg(Arg::new("source").required(true).value_name("SOURCE"))
+                .arg(Arg::new("target").required(true).value_name("TARGET")),
         )
 }
 
@@ -760,13 +827,22 @@ fn group_cmd() -> Command {
         )
         .subcommand(
             Command::new("mv")
-                .about("Move a group to a new parent group (or 'root')")
+                .about(
+                    "Move a group to a new parent group (or 'root') and cascade descendant paths",
+                )
                 .arg(Arg::new("src").required(true).value_name("SRC"))
                 .arg(
                     Arg::new("dst-parent")
                         .required(true)
                         .value_name("DST_PARENT"),
-                ),
+                )
+                .arg(Arg::new("name").long("name").value_name("NEW_NAME")),
+        )
+        .subcommand(
+            Command::new("rename")
+                .about("Rename a group and cascade descendant item paths")
+                .arg(Arg::new("src").required(true).value_name("GROUP"))
+                .arg(Arg::new("name").required(true).value_name("NEW_NAME")),
         )
         .subcommand(
             Command::new("rm")
@@ -1779,242 +1855,404 @@ fn list_args(cmd: Command) -> Command {
     )
 }
 
+fn version_history_subcommands(cmd: Command) -> Command {
+    cmd.subcommand(
+        Command::new("versions")
+            .about("List immutable version history")
+            .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+    )
+    .subcommand(
+        Command::new("version-get")
+            .about("Decrypt and inspect a specific historical version")
+            .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+            .arg(Arg::new("version").required(true).value_name("VERSION")),
+    )
+    .subcommand(
+        Command::new("version-restore")
+            .about("Restore an older version by creating a new latest version (updating metadata indexes)")
+            .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+            .arg(Arg::new("version").required(true).value_name("VERSION"))
+            .arg(
+                Arg::new("expected-row-version")
+                    .long("expected-row-version")
+                    .value_name("N")
+                    .value_parser(clap::value_parser!(u64)),
+            ),
+    )
+}
+
 fn secret_cmd() -> Command {
-    Command::new("secret")
-        .about("Manage secrets (--local-db or --server)")
-        .subcommand_required(true)
-        .subcommand(list_args(Command::new("list").about("List secrets")))
-        .subcommand(
-            Command::new("get")
-                .about("Get secret metadata (no payload)")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+    version_history_subcommands(
+        Command::new("secret")
+            .about("Manage secrets (--local-db or --server)")
+            .subcommand_required(true)
+            .subcommand(list_args(Command::new("list").about("List secrets")))
+            .subcommand(
+                Command::new("get")
+                    .about("Get secret metadata (no payload)")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+            )
+            .subcommand(
+                Command::new("set")
+                    .about("Create or update a secret (opaque or KV fields)")
+                    .arg(Arg::new("path").value_name("PATH"))
+                    .arg(Arg::new("title").long("title").value_name("TITLE"))
+                    .arg(
+                        Arg::new("group")
+                            .short('g')
+                            .long("group")
+                            .value_name("GROUP"),
+                    )
+                    .arg(Arg::new("value-env").long("value-env").value_name("VAR"))
+                    .arg(
+                        Arg::new("value-stdin")
+                            .long("value-stdin")
+                            .action(ArgAction::SetTrue),
+                    )
+                    .arg(
+                        Arg::new("kv")
+                            .long("kv")
+                            .value_name("KEY=VAL")
+                            .action(ArgAction::Append),
+                    )
+                    .arg(
+                        Arg::new("url")
+                            .long("url")
+                            .value_name("URL")
+                            .action(ArgAction::Append),
+                    )
+                    .arg(
+                        Arg::new("note")
+                            .long("note")
+                            .visible_alias("notes")
+                            .value_name("TEXT"),
+                    ),
+            )
+            .subcommand(
+                Command::new("reveal")
+                    .about("Decrypt and print secret value to stdout")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                    .arg(Arg::new("version").long("version").value_name("VERSION"))
+                    .arg(Arg::new("field").long("field").value_name("FIELD")),
+            )
+            .subcommand(
+                Command::new("delete")
+                    .about("Trash or hard-purge a secret")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                    .arg(
+                        Arg::new("purge")
+                            .long("purge")
+                            .action(ArgAction::SetTrue)
+                            .help("Permanently purge ciphertext versions"),
+                    )
+                    .arg(
+                        Arg::new("expected-row-version")
+                            .long("expected-row-version")
+                            .value_name("N")
+                            .value_parser(clap::value_parser!(u64)),
+                    ),
+            ),
+    )
+}
+
+fn add_passphrase_args(cmd: Command) -> Command {
+    cmd.arg(Arg::new("passphrase").long("passphrase").value_name("PASS"))
+        .arg(
+            Arg::new("passphrase-env")
+                .long("passphrase-env")
+                .value_name("VAR"),
         )
-        .subcommand(
-            Command::new("set")
-                .about("Create or update a secret (opaque or KV fields)")
-                .arg(Arg::new("path").required(true).value_name("PATH"))
-                .arg(Arg::new("title").long("title").value_name("TITLE"))
-                .arg(Arg::new("value-env").long("value-env").value_name("VAR"))
-                .arg(
-                    Arg::new("value-stdin")
-                        .long("value-stdin")
-                        .action(ArgAction::SetTrue),
-                )
-                .arg(
-                    Arg::new("kv")
-                        .long("kv")
-                        .value_name("KEY=VAL")
-                        .action(ArgAction::Append),
-                ),
+        .arg(
+            Arg::new("passphrase-stdin")
+                .long("passphrase-stdin")
+                .action(ArgAction::SetTrue),
         )
-        .subcommand(
-            Command::new("reveal")
-                .about("Decrypt and print secret value to stdout")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
-                .arg(Arg::new("version").long("version").value_name("VERSION"))
-                .arg(Arg::new("field").long("field").value_name("FIELD")),
-        )
-        .subcommand(
-            Command::new("versions")
-                .about("List secret version history")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
-        )
-        .subcommand(
-            Command::new("delete")
-                .about("Trash or hard-purge a secret")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
-                .arg(
-                    Arg::new("purge")
-                        .long("purge")
-                        .action(ArgAction::SetTrue)
-                        .help("Permanently purge ciphertext versions"),
-                )
-                .arg(
-                    Arg::new("expected-row-version")
-                        .long("expected-row-version")
-                        .value_name("N")
-                        .value_parser(clap::value_parser!(u64)),
-                ),
-        )
+}
+
+fn cert_import_cmd() -> Command {
+    add_passphrase_args(
+        Command::new("import")
+            .about("Import a PEM, DER, OpenSSH certificate, or PKCS#12/PFX bundle")
+            .arg(Arg::new("path").value_name("PATH"))
+            .arg(
+                Arg::new("file")
+                    .long("file")
+                    .visible_alias("import-file")
+                    .required(true)
+                    .value_name("FILE")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .arg(Arg::new("subject").long("subject").value_name("SUBJECT"))
+            .arg(Arg::new("issuer").long("issuer").value_name("ISSUER"))
+            .arg(Arg::new("serial").long("serial").value_name("SERIAL"))
+            .arg(
+                Arg::new("not-before")
+                    .long("not-before")
+                    .value_name("RFC3339"),
+            )
+            .arg(
+                Arg::new("not-after")
+                    .long("not-after")
+                    .value_name("RFC3339"),
+            )
+            .arg(
+                Arg::new("encoding")
+                    .long("encoding")
+                    .value_name("ENC")
+                    .help("pem, x509_pem, der, or openssh_cert"),
+            )
+            .arg(Arg::new("title").long("title").value_name("TITLE"))
+            .arg(
+                Arg::new("group")
+                    .short('g')
+                    .long("group")
+                    .value_name("GROUP"),
+            )
+            .arg(
+                Arg::new("passphrase-secret")
+                    .long("passphrase-secret")
+                    .value_name("SECRET"),
+            ),
+    )
+}
+
+fn cert_export_cmd() -> Command {
+    add_passphrase_args(
+        Command::new("export")
+            .about("Export a certificate (PEM, DER, OpenSSH cert, or PKCS#12 .pfx)")
+            .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+            .arg(
+                Arg::new("export-file")
+                    .long("export-file")
+                    .visible_alias("out")
+                    .required(true)
+                    .value_name("FILE")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .arg(
+                Arg::new("format")
+                    .long("format")
+                    .value_name("FMT")
+                    .help("pem, der, openssh-cert, or pfx (inferred from extension if omitted)"),
+            ),
+    )
 }
 
 fn cert_cmd() -> Command {
-    Command::new("cert")
-        .about("Manage certificates (--local-db or --server)")
-        .subcommand_required(true)
-        .subcommand(list_args(Command::new("list").about("List certificates")))
-        .subcommand(
-            Command::new("get")
-                .about("Get certificate metadata")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
-        )
-        .subcommand(
-            Command::new("import")
-                .about("Import a PEM, DER, or OpenSSH certificate")
-                .arg(Arg::new("path").required(true).value_name("PATH"))
-                .arg(
-                    Arg::new("file")
-                        .long("file")
-                        .required(true)
-                        .value_name("FILE")
-                        .value_parser(clap::value_parser!(PathBuf)),
-                )
-                .arg(
-                    Arg::new("subject")
-                        .long("subject")
-                        .required(true)
-                        .value_name("SUBJECT"),
-                )
-                .arg(
-                    Arg::new("issuer")
-                        .long("issuer")
-                        .required(true)
-                        .value_name("ISSUER"),
-                )
-                .arg(
-                    Arg::new("serial")
-                        .long("serial")
-                        .required(true)
-                        .value_name("SERIAL"),
-                )
-                .arg(
-                    Arg::new("not-before")
-                        .long("not-before")
-                        .required(true)
-                        .value_name("RFC3339"),
-                )
-                .arg(
-                    Arg::new("not-after")
-                        .long("not-after")
-                        .required(true)
-                        .value_name("RFC3339"),
-                )
-                .arg(
-                    Arg::new("encoding")
-                        .long("encoding")
-                        .value_name("ENC")
-                        .help("pem, x509_pem, der, or openssh_cert"),
-                )
-                .arg(Arg::new("title").long("title").value_name("TITLE")),
-        )
-        .subcommand(
-            Command::new("reveal")
-                .about("Reveal certificate leaf/chain")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
-                .arg(Arg::new("version").long("version").value_name("VERSION")),
-        )
-        .subcommand(
-            Command::new("link-key")
-                .about("Link a certificate to its private key")
-                .arg(Arg::new("cert-id").required(true).value_name("CERT"))
-                .arg(Arg::new("key-id").required(true).value_name("KEY")),
-        )
+    version_history_subcommands(
+        Command::new("cert")
+            .about("Manage certificates (--local-db or --server)")
+            .subcommand_required(true)
+            .subcommand(list_args(Command::new("list").about("List certificates")))
+            .subcommand(
+                Command::new("get")
+                    .about("Get certificate metadata")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+            )
+            .subcommand(cert_import_cmd())
+            .subcommand(cert_export_cmd())
+            .subcommand(
+                Command::new("reveal")
+                    .about("Reveal certificate leaf/chain")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                    .arg(Arg::new("version").long("version").value_name("VERSION")),
+            )
+            .subcommand(
+                Command::new("link-key")
+                    .about("Link a certificate to its private key")
+                    .arg(Arg::new("cert-id").required(true).value_name("CERT"))
+                    .arg(Arg::new("key-id").required(true).value_name("KEY")),
+            ),
+    )
+}
+
+fn key_generate_cmd() -> Command {
+    add_passphrase_args(
+        Command::new("generate")
+            .alias("gen")
+            .about("Generate a new cryptographic, SSH, age, or symmetric key in local mode")
+            .arg(Arg::new("title").long("title").value_name("TITLE"))
+            .arg(Arg::new("path").value_name("PATH"))
+            .arg(Arg::new("group").short('g').long("group").value_name("GROUP"))
+            .arg(
+                Arg::new("key-kind")
+                    .long("key-kind")
+                    .visible_alias("kind")
+                    .required(true)
+                    .value_name("KIND")
+                    .help("rsa-2048, rsa-3072, rsa-4096, ec-p256, ec-p384, ec-p521, ed25519, x25519, symmetric-128, symmetric-192, or symmetric-256"),
+            )
+            .arg(
+                Arg::new("usage")
+                    .long("usage")
+                    .value_name("USAGE")
+                    .help("ssh_auth, tls_private, signing, generic, age, or pgp"),
+            )
+            .arg(Arg::new("comment").long("comment").value_name("COMMENT")),
+    )
+}
+
+fn key_import_cmd() -> Command {
+    add_passphrase_args(
+        Command::new("import")
+            .about("Import or generate a cryptographic, SSH, or age key")
+            .arg(Arg::new("path").value_name("PATH"))
+            .arg(
+                Arg::new("file")
+                    .long("file")
+                    .visible_alias("import-file")
+                    .required_unless_present("generate")
+                    .value_name("FILE")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .arg(
+                Arg::new("generate")
+                    .long("generate")
+                    .action(ArgAction::SetTrue)
+                    .help("Generate a new keypair/symmetric key instead of reading --file"),
+            )
+            .arg(
+                Arg::new("key-kind")
+                    .long("key-kind")
+                    .visible_alias("kind")
+                    .value_name("KIND")
+                    .help("Unified KeyKind (required with --generate)"),
+            )
+            .arg(
+                Arg::new("usage")
+                    .long("usage")
+                    .value_name("USAGE")
+                    .help("ssh_auth, tls_private, signing, generic, age, or pgp"),
+            )
+            .arg(Arg::new("algorithm").long("algorithm").value_name("ALG"))
+            .arg(
+                Arg::new("visibility")
+                    .long("visibility")
+                    .value_name("VIS")
+                    .default_value("private")
+                    .help("public or private"),
+            )
+            .arg(
+                Arg::new("public-file")
+                    .long("public-file")
+                    .value_name("PUB_FILE")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .arg(Arg::new("title").long("title").value_name("TITLE"))
+            .arg(
+                Arg::new("group")
+                    .short('g')
+                    .long("group")
+                    .value_name("GROUP"),
+            )
+            .arg(Arg::new("comment").long("comment").value_name("COMMENT"))
+            .arg(
+                Arg::new("passphrase-secret")
+                    .long("passphrase-secret")
+                    .value_name("SECRET"),
+            ),
+    )
+}
+
+fn key_export_cmd() -> Command {
+    add_passphrase_args(
+        Command::new("export")
+            .about("Export a key (PKCS#8 PEM, OpenSSH PEM/pub, SPKI PEM, or age)")
+            .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+            .arg(
+                Arg::new("export-file")
+                    .long("export-file")
+                    .visible_alias("out")
+                    .required(true)
+                    .value_name("FILE")
+                    .value_parser(clap::value_parser!(PathBuf)),
+            )
+            .arg(
+                Arg::new("format")
+                    .long("format")
+                    .value_name("FMT")
+                    .help("pkcs8-encrypted-pem, pkcs8-plain-pem, openssh-encrypted-pem, openssh-plain-pem, openssh-public, spki-public, age-identity, or age-recipient"),
+            ),
+    )
 }
 
 fn key_cmd() -> Command {
-    Command::new("key")
-        .about("Manage keys (--local-db or --server)")
-        .subcommand_required(true)
-        .subcommand(list_args(Command::new("list").about("List keys")))
-        .subcommand(
-            Command::new("get")
-                .about("Get key metadata")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
-        )
-        .subcommand(
-            Command::new("import")
-                .about("Import a cryptographic or SSH key")
-                .arg(Arg::new("path").required(true).value_name("PATH"))
-                .arg(
-                    Arg::new("file")
-                        .long("file")
-                        .required(true)
-                        .value_name("FILE")
-                        .value_parser(clap::value_parser!(PathBuf)),
-                )
-                .arg(
-                    Arg::new("usage")
-                        .long("usage")
-                        .required(true)
-                        .value_name("USAGE")
-                        .help("ssh_auth, tls_private, signing, generic, age, or pgp"),
-                )
-                .arg(
-                    Arg::new("algorithm")
-                        .long("algorithm")
-                        .required(true)
-                        .value_name("ALG"),
-                )
-                .arg(
-                    Arg::new("visibility")
-                        .long("visibility")
-                        .value_name("VIS")
-                        .default_value("private")
-                        .help("public or private"),
-                )
-                .arg(
-                    Arg::new("public-file")
-                        .long("public-file")
-                        .value_name("PUB_FILE")
-                        .value_parser(clap::value_parser!(PathBuf)),
-                )
-                .arg(Arg::new("title").long("title").value_name("TITLE"))
-                .arg(Arg::new("comment").long("comment").value_name("COMMENT")),
-        )
-        .subcommand(
-            Command::new("reveal")
-                .about("Reveal key payload")
-                .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
-                .arg(Arg::new("version").long("version").value_name("VERSION")),
-        )
-        .subcommand(
-            Command::new("revoke")
-                .about("Permanently revoke a key")
-                .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
-                .arg(
-                    Arg::new("expected-row-version")
-                        .long("expected-row-version")
-                        .value_name("N")
-                        .value_parser(clap::value_parser!(u64)),
-                ),
-        )
+    version_history_subcommands(
+        Command::new("key")
+            .about("Manage keys (--local-db or --server)")
+            .subcommand_required(true)
+            .subcommand(list_args(Command::new("list").about("List keys")))
+            .subcommand(
+                Command::new("get")
+                    .about("Get key metadata")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+            )
+            .subcommand(key_generate_cmd())
+            .subcommand(key_import_cmd())
+            .subcommand(key_export_cmd())
+            .subcommand(
+                Command::new("reveal")
+                    .about("Reveal key payload")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                    .arg(Arg::new("version").long("version").value_name("VERSION")),
+            )
+            .subcommand(
+                Command::new("revoke")
+                    .about("Permanently revoke a key")
+                    .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
+                    .arg(
+                        Arg::new("expected-row-version")
+                            .long("expected-row-version")
+                            .value_name("N")
+                            .value_parser(clap::value_parser!(u64)),
+                    ),
+            ),
+    )
 }
 
 fn login_cmd() -> Command {
-    Command::new("login")
-        .about("Manage logins (--local-db or --server)")
-        .subcommand_required(true)
-        .subcommand(list_args(Command::new("list").about("List logins")))
-        .subcommand(
-            Command::new("get")
-                .about("Get login metadata")
-                .arg(Arg::new("name-or-id").required(true).value_name("SECRET")),
-        )
-        .subcommand(
-            Command::new("set")
-                .about("Create or update a login")
-                .arg(Arg::new("path").required(true).value_name("PATH"))
-                .arg(
-                    Arg::new("username")
-                        .long("username")
-                        .required(true)
-                        .value_name("USER"),
-                )
-                .arg(
-                    Arg::new("url")
-                        .long("url")
-                        .value_name("URL")
-                        .action(ArgAction::Append),
-                )
-                .arg(Arg::new("notes").long("notes").value_name("TEXT"))
-                .arg(Arg::new("title").long("title").value_name("TITLE")),
-        )
-        .subcommand(
-            Command::new("reveal")
-                .about("Reveal login payload")
-                .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
-                .arg(Arg::new("version").long("version").value_name("VERSION")),
-        )
+    version_history_subcommands(
+        Command::new("login")
+            .about("Manage logins (--local-db or --server)")
+            .subcommand_required(true)
+            .subcommand(list_args(Command::new("list").about("List logins")))
+            .subcommand(
+                Command::new("get")
+                    .about("Get login metadata")
+                    .arg(Arg::new("name-or-id").required(true).value_name("SECRET")),
+            )
+            .subcommand(
+                Command::new("set")
+                    .about("Create or update a login")
+                    .arg(Arg::new("path").value_name("PATH"))
+                    .arg(
+                        Arg::new("username")
+                            .long("username")
+                            .required(true)
+                            .value_name("USER"),
+                    )
+                    .arg(
+                        Arg::new("url")
+                            .long("url")
+                            .value_name("URL")
+                            .action(ArgAction::Append),
+                    )
+                    .arg(Arg::new("notes").long("notes").value_name("TEXT"))
+                    .arg(Arg::new("title").long("title").value_name("TITLE"))
+                    .arg(
+                        Arg::new("group")
+                            .short('g')
+                            .long("group")
+                            .value_name("GROUP"),
+                    ),
+            )
+            .subcommand(
+                Command::new("reveal")
+                    .about("Reveal login payload")
+                    .arg(Arg::new("name-or-id").required(true).value_name("SECRET"))
+                    .arg(Arg::new("version").long("version").value_name("VERSION")),
+            ),
+    )
 }
 
 fn note_cmd() -> Command {

@@ -23,10 +23,23 @@ export type EncryptionMode = 'server_sealed' | 'client_e2ee_double';
 export type VaultSecretKind = 'secret' | 'login' | 'key' | 'certificate' | 'note';
 
 export type KeyUsage = 'ssh' | 'tls' | 'signing' | 'symmetric' | 'age' | 'pgp';
+export type KeyKind =
+	| 'rsa2048'
+	| 'rsa3072'
+	| 'rsa4096'
+	| 'ec_p256'
+	| 'ec_p384'
+	| 'ec_p521'
+	| 'ed25519'
+	| 'x25519'
+	| 'symmetric128'
+	| 'symmetric192'
+	| 'symmetric256';
 export type KeyVisibility = 'public' | 'private';
 export type CertEncoding = 'pem' | 'der' | 'openssh_cert';
 export type SshKeyAlgDto = 'ed25519' | 'ecdsa_nist_p256' | 'rsa';
-export type SecretLinkKind = 'cert_key' | 'login_ssh_key' | 'rotates_with';
+export type SecretLinkKind =
+	'cert_key' | 'login_ssh_key' | 'rotates_with' | 'passphrase' | 'login_passkey';
 
 export type GrantScopeKind = 'vault' | 'folder' | 'item';
 export type GrantPrincipalKind = 'user' | 'group' | 'service_account';
@@ -137,6 +150,8 @@ export type VaultDto = {
 	created_at: string;
 	updated_at: string;
 	row_version: number;
+	key_usage?: KeyUsage;
+	key_kind?: KeyKind;
 };
 
 export type CreateVaultRequestDto = {
@@ -237,6 +252,8 @@ export type SecretSummaryDto = {
 	created_at: string;
 	updated_at: string;
 	row_version: number;
+	key_usage?: KeyUsage;
+	key_kind?: KeyKind;
 };
 
 export type SecretDetailDto = {
@@ -263,7 +280,20 @@ export type SecretFieldDto = {
 };
 
 export type SecretPayloadDto =
-	{ mode: 'opaque'; value: string } | { mode: 'kv_fields'; fields: SecretFieldDto[] };
+	| {
+			mode: 'opaque';
+			value: string;
+			urls?: string[];
+			notes?: string;
+			custom_fields?: CustomFieldDto[];
+	  }
+	| {
+			mode: 'kv_fields';
+			fields: SecretFieldDto[];
+			urls?: string[];
+			notes?: string;
+			custom_fields?: CustomFieldDto[];
+	  };
 
 export type TotpAlgDto = 'sha1' | 'sha256' | 'sha512';
 
@@ -271,6 +301,13 @@ export type TotpConfigDto = {
 	alg: TotpAlgDto;
 	digits: number;
 	period_secs: number;
+	secret: string;
+};
+
+export type HotpConfigDto = {
+	alg: TotpAlgDto;
+	digits: number;
+	counter: number;
 	secret: string;
 };
 
@@ -284,6 +321,7 @@ export type LoginPayloadDto = {
 	username: string;
 	password: string;
 	totp?: TotpConfigDto;
+	hotp?: HotpConfigDto;
 	urls: string[];
 	recovery_codes: string[];
 	custom_fields: CustomFieldDto[];
@@ -309,6 +347,13 @@ export type KeyFormatDto =
 			pub_blob: string;
 			comment: string;
 			private?: SshPrivateKeyDto;
+	  }
+	| {
+			format: 'unified';
+			key_kind: KeyKind;
+			public_key?: string;
+			private_key?: string;
+			comment: string;
 	  };
 
 export type KeyPayloadDto = {
@@ -316,6 +361,9 @@ export type KeyPayloadDto = {
 	visibility: KeyVisibility;
 	algorithm: string;
 	body: KeyFormatDto;
+	key_kind?: KeyKind;
+	public_key?: string;
+	private_key?: string;
 };
 
 export type NotePayloadDto = {
