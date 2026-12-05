@@ -56,6 +56,7 @@ fn detail_to_cert_input(detail: &SecretDetailDto) -> Option<CertMetaInputDto> {
 fn detail_to_key_input(detail: &SecretDetailDto) -> Option<KeyMetaInputDto> {
     detail.key_meta.as_ref().map(|k| KeyMetaInputDto {
         key_usage: k.key_usage,
+        key_kind: k.key_kind,
         visibility: k.visibility,
         algorithm: k.algorithm.clone(),
         fingerprint: k.fingerprint.clone(),

@@ -1057,6 +1057,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 dek_epoch: None,
                 key_meta: Some(vaelguard_core::api::KeyMetaInputDto {
                     key_usage: KeyUsage::Ssh,
+                    key_kind: None,
                     visibility: KeyVisibility::Private,
                     algorithm: "ssh-rsa".to_owned(),
                     fingerprint: rsa_fp,
@@ -1324,6 +1325,79 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         rev_client.resolve_vg_uri(&pg_uri).await.unwrap().expose(),
         b"pg-v2"
     );
+
+    // RemoteClient::restore_secret_version & update_folder.
+    let restored_pg = star_client
+        .restore_secret_version(
+            v1.id,
+            VaultSecretKind::Secret,
+            created_sec.id,
+            "1",
+            Some(updated_sec.row_version),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored_pg.current_version_num, 3);
+    assert_eq!(
+        rev_client.resolve_vg_uri(&pg_uri).await.unwrap().expose(),
+        b"pg-v1"
+    );
+
+    let cascade_item = read_write_client
+        .create_secret(
+            v1.id,
+            &CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Secret,
+                path: "infra/cascade-db".to_owned(),
+                folder_id: Some(remote_folder.id),
+                title: Some("Cascade DB".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"cascade-pw")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    let renamed_folder = star_client
+        .update_folder(
+            v1.id,
+            remote_folder.id,
+            &vaelguard_core::api::UpdateFolderRequestDto {
+                expected_row_version: remote_folder.row_version,
+                parent_id: vaelguard_core::api::ParentIdPatch::Keep,
+                name: Some("Platform".to_owned()),
+                icon: Some("server".to_owned()),
+                notes: None,
+                inner_label_cipher: None,
+                descendant_items: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed_folder.name.as_deref(), Some("Platform"));
+    assert_eq!(renamed_folder.icon.as_deref(), Some("server"));
+    let moved_item = read_only_client
+        .get_secret(v1.id, VaultSecretKind::Secret, cascade_item.id)
+        .await
+        .unwrap();
+    assert_eq!(moved_item.secret.path, "platform/cascade-db");
 
     // Typed key revoke + trash/restore.
     star_client

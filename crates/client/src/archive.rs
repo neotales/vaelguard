@@ -360,6 +360,7 @@ impl Vga1SecretRecord {
     pub fn key_meta_input(&self) -> Option<KeyMetaInputDto> {
         self.key_meta.as_ref().map(|km| KeyMetaInputDto {
             key_usage: km.key_usage,
+            key_kind: None,
             visibility: km.visibility,
             algorithm: km.algorithm.clone(),
             fingerprint: km.fingerprint.clone(),

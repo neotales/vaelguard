@@ -376,6 +376,7 @@ async fn merge_vga1_archive_inner(
                     build_conflict_path(dst_item.path.as_str(), ts_secs, &existing_paths)?;
                 let mut dst_key_in = dst_key_meta.as_ref().map(|km| KeyMetaInputDto {
                     key_usage: km.key_usage,
+                    key_kind: km.key_kind,
                     visibility: km.visibility,
                     algorithm: km.algorithm.clone(),
                     fingerprint: km.fingerprint.clone(),

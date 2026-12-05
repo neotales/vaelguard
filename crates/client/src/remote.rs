@@ -17,7 +17,7 @@ use vaelguard_core::api::{
     ListSecretVersionsResponseDto, ListVaultsResponseDto, MeResponseDto, RevealSecretRequestDto,
     RevealSecretResponseDto, RowVersionRequestDto, SecretDetailDto, SecretLinkDto,
     SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto, SystemStatusDto, UnlockRequestDto,
-    UpdateSecretRequestDto, VaultDto, VaultHealthDto, WireSecretText,
+    UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultHealthDto, WireSecretText,
 };
 use vaelguard_core::{
     Id, SecretBytes, SecretText, Timestamp, VaultSecretKind, VgUri, floor_micros,
@@ -436,6 +436,25 @@ impl RemoteClient {
         .await
     }
 
+    /// Rename, move, or update a folder with atomic descendant path cascade
+    /// (`PUT /api/v1/vaults/{vault_id}/folders/{folder_id}`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP failure.
+    pub async fn update_folder(
+        &self,
+        vault_id: Id,
+        folder_id: Id,
+        req: &UpdateFolderRequestDto,
+    ) -> Result<FolderDto, ClientError> {
+        self.request_json(
+            Method::PUT,
+            &format!("/api/v1/vaults/{vault_id}/folders/{folder_id}"),
+            Some(req),
+        )
+        .await
+    }
+
     /// Delete (trash) a folder (`DELETE /api/v1/vaults/{vault_id}/folders/{folder_id}`).
     ///
     /// # Errors
@@ -721,6 +740,38 @@ impl RemoteClient {
         .await
     }
 
+    /// Restore a historical version by creating a new latest version via the typed resource route
+    /// (`POST /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}/{version}/restore`).
+    ///
+    /// `version` may be `"latest"`, a positive version number (`"1"`, `"2"`), or a `version_id` UUID.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid input or HTTP failure.
+    pub async fn restore_version_by_name_or_id(
+        &self,
+        vault: &str,
+        kind: VaultSecretKind,
+        name_or_id: &str,
+        version: &str,
+        expected_row_version: Option<u64>,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        let vault_seg = encode_non_empty_segment(vault, "vault cannot be empty")?;
+        let secret_seg = encode_non_empty_segment(name_or_id, "name_or_id cannot be empty")?;
+        let ver_seg = encode_non_empty_segment(version, "version cannot be empty")?;
+        let body = expected_row_version.map(|v| RowVersionRequestDto {
+            expected_row_version: v,
+        });
+        self.request_json(
+            Method::POST,
+            &format!(
+                "/api/v1/vaults/{vault_seg}/{}/{secret_seg}/{ver_seg}/restore",
+                kind.uri_segment()
+            ),
+            body.as_ref(),
+        )
+        .await
+    }
+
     /// Reveal a secret payload via the typed resource route
     /// (`POST /api/v1/vaults/{vault}/{kind_segment}/{name_or_id}/reveal`).
     ///
@@ -916,6 +967,29 @@ impl RemoteClient {
             &vault_id.to_string(),
             kind,
             &secret_id.to_string(),
+            expected_row_version,
+        )
+        .await
+    }
+
+    /// Restore a historical secret version by creating a new latest version
+    /// (`POST /api/v1/vaults/{vault_id}/{kind_segment}/{secret_id}/{version}/restore`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on invalid input or HTTP failure.
+    pub async fn restore_secret_version(
+        &self,
+        vault_id: Id,
+        kind: VaultSecretKind,
+        secret_id: Id,
+        version: &str,
+        expected_row_version: Option<u64>,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        self.restore_version_by_name_or_id(
+            &vault_id.to_string(),
+            kind,
+            &secret_id.to_string(),
+            version,
             expected_row_version,
         )
         .await
