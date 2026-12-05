@@ -52,8 +52,8 @@ use vaelguard_seal::{BreachResult, GeneratedSecret, TotpCode, Vgdb1CipherSuite};
 pub use filters::{EntryFilterChip, FolderScope};
 pub use ops_keys_certs::ImportFilePreview;
 pub use reveal::{
-    RevealedCustomField, RevealedPayload, RevealedSecret, RevealedSecretField,
-    format_public_key_bytes,
+    RevealedCustomField, RevealedKeyFormatKind, RevealedPayload, RevealedSecret,
+    RevealedSecretField, format_public_key_bytes,
 };
 
 use vaelguard_client::AttachmentMetaSummary;

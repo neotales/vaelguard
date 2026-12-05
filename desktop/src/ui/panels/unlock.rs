@@ -8,11 +8,14 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Field, Kit,
     SegmentedControl, TextInput,
 };
-use vaelguard_client::{ClientError, VgdbContainerMode};
+use vaelguard_client::{
+    ClientError, InitVgdbOptions, LocalVaultClient, ProviderUnlockInputs, VgdbContainerMode,
+    unlock_with_required_providers_with_options,
+};
 use vaelguard_core::{Id, SecretBytes};
-use vaelguard_seal::LocalPasswordParams;
+use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
 
-use crate::state::{DesktopApp, RightPaneView};
+use crate::state::{BgTaskOutcome, DesktopApp, PendingEditorNav, RightPaneView};
 use crate::ui::{heading_style, parse_hex_32};
 
 pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
@@ -32,6 +35,9 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
     let mut panel = col()
         .key("local-unlock-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -268,6 +274,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .w_full()
                         .gap(12.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
                             Checkbox::new(s.local_use_os_keyring)
                                 .label("OS Keyring Factor")
@@ -292,6 +299,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .w_full()
                         .gap(12.0)
                         .center_y()
+                        .flex_wrap()
                         .child(
                             Checkbox::new(s.local_use_yubikey && !fips_strict)
                                 .label("YubiKey Challenge-Response")
@@ -373,9 +381,11 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
         .child(
             row()
                 .gap(8.0)
+                .flex_wrap()
                 .child(
                     Button::new("Unlock Local Vault")
                         .variant(ButtonVariant::Contrast)
+                        .disabled(s.bg_busy_label.is_some())
                         .on_press(|s: &mut DesktopApp| s.init_or_unlock_local(false))
                         .build(k)
                         .key("unlock-local-btn"),
@@ -383,6 +393,7 @@ pub(crate) fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                 .child(
                     Button::new("Initialize .vgdb (default vault)")
                         .variant(ButtonVariant::Outline)
+                        .disabled(s.bg_busy_label.is_some())
                         .on_press(|s: &mut DesktopApp| s.init_or_unlock_local(true))
                         .build(k)
                         .key("init-local-btn"),
@@ -508,6 +519,10 @@ impl DesktopApp {
     }
 
     pub(crate) fn switch_db_profile(&mut self, alias: &str) {
+        if self.is_editor_dirty() {
+            self.pending_editor_nav = Some(PendingEditorNav::SwitchDbProfile(alias.to_owned()));
+            return;
+        }
         self.wipe_session_and_caches(None);
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.switch_vgdb_profile(alias)) {
@@ -551,6 +566,9 @@ impl DesktopApp {
     }
 
     pub(crate) fn init_or_unlock_local(&mut self, create_new: bool) {
+        if self.bg_busy_label.is_some() {
+            return;
+        }
         let db_path = PathBuf::from(self.local_db_path_edit.text.trim());
         if db_path.as_os_str().is_empty() {
             self.set_error("SQLite/.vgdb database path is required.");
@@ -608,6 +626,94 @@ impl DesktopApp {
         } else {
             VgdbContainerMode::Vgdb1Default
         };
+
+        if let Some(waker) = self.waker.clone()
+            && !self.backend.use_daemon()
+            && !use_os_keyring
+            && !use_yubikey
+            && !use_fido2
+            && !cache_pw_keyring
+            && !litestream
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.bg_task_rx = Some(rx);
+            self.bg_busy_label = Some(
+                if create_new {
+                    "Initializing local .vgdb…"
+                } else {
+                    "Unlocking local .vgdb…"
+                }
+                .to_owned(),
+            );
+            let db_path_bg = db_path;
+            let alias_opt = (!alias.is_empty()).then_some(alias);
+            let slot_lbl_bg = if slot_label.is_empty() {
+                "local-primary".to_owned()
+            } else {
+                slot_label
+            };
+            self.tokio_rt.spawn(async move {
+                let mut factors: Vec<LocalFactorInput<'_>> = Vec::new();
+                if let Some(ref pw) = passphrase
+                    && !pw.is_empty()
+                {
+                    factors.push(LocalFactorInput::Password(pw));
+                }
+                if let Some(ref kp) = keyfile_path {
+                    factors.push(LocalFactorInput::KeyFilePath(kp));
+                }
+                if let Some(ref rk) = recovery_key {
+                    factors.push(LocalFactorInput::Recovery(rk));
+                }
+                let result = if factors.is_empty() {
+                    Err(ClientError::InvalidInput(
+                        "at least one unlock factor (passphrase, keyfile, or recovery key) is required",
+                    ))
+                } else if create_new {
+                    LocalVaultClient::init_vgdb_with_options(
+                        &db_path_bg,
+                        &slot_lbl_bg,
+                        &factors,
+                        LocalPasswordParams::default(),
+                        InitVgdbOptions {
+                            container,
+                            litestream_managed: litestream,
+                            ..InitVgdbOptions::default()
+                        },
+                    )
+                    .await
+                } else {
+                    let inputs = ProviderUnlockInputs {
+                        password: passphrase.as_ref(),
+                        keyfile_path: keyfile_path.as_deref(),
+                        keyfile_bytes: None,
+                        recovery: recovery_key.as_ref(),
+                        yubikey: None,
+                        fido2: None,
+                        keyring: None,
+                        fido2_credential_id_override: None,
+                    };
+                    unlock_with_required_providers_with_options(
+                        &db_path_bg,
+                        None,
+                        &inputs,
+                        &[],
+                        litestream,
+                        require_fips_unlock,
+                    )
+                    .await
+                };
+                let _ = tx.send(BgTaskOutcome::LocalClient {
+                    path: db_path_bg,
+                    alias: alias_opt,
+                    litestream_managed: litestream,
+                    create_new,
+                    result,
+                });
+                waker();
+            });
+            return;
+        }
 
         let rt = Arc::clone(&self.tokio_rt);
         let res = rt.block_on(async {

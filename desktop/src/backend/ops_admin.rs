@@ -47,7 +47,7 @@ impl DesktopBackend {
     // Multi-.vgdb Configuration Profiles (`config.json`)
     // -----------------------------------------------------------------------
 
-    /// Attach an existing `.vgdb` file under `alias` in [`VaelguardConfig`] and persist `config.json`.
+    /// Attach an existing `.vgdb` file under `alias` in [`vaelguard_client::VaelguardConfig`] and persist `config.json`.
     ///
     /// # Errors
     /// Returns [`ClientError`] if alias/path is invalid or saving fails.
@@ -88,7 +88,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Remove a `.vgdb` profile alias from [`VaelguardConfig`].
+    /// Remove a `.vgdb` profile alias from [`vaelguard_client::VaelguardConfig`].
     ///
     /// # Errors
     /// Returns [`ClientError::NotFound`] if the alias does not exist, or [`ClientError`] on save error.
@@ -1007,6 +1007,35 @@ impl DesktopBackend {
         self.refresh_detected_container();
         self.sync_local_clipboard_digest_mode().await;
         self.refresh_active().await?;
+        Ok(())
+    }
+
+    /// Install an already-unlocked/initialized [`LocalVaultClient`] produced by a background task.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] if refreshing active vaults/secrets or saving config fails.
+    pub(crate) async fn finish_local_client_session(
+        &mut self,
+        path: PathBuf,
+        client: LocalVaultClient,
+        alias: Option<&str>,
+        litestream_managed: bool,
+    ) -> Result<(), ClientError> {
+        self.lock();
+        self.local_db_path = Some(path.clone());
+        self.local = Some(client);
+        self.mode = BackendMode::Local;
+        self.refresh_detected_container();
+        self.sync_local_clipboard_digest_mode().await;
+        self.refresh_active().await?;
+        if let Some(al) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+            self.attach_vgdb(al, &path, Some("default"), litestream_managed)?;
+            self.active_db_alias = Some(al.to_owned());
+            self.config.active_db = Some(al.to_owned());
+            if self.config_path.is_some() {
+                self.save_config()?;
+            }
+        }
         Ok(())
     }
 

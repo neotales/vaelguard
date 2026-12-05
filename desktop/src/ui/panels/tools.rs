@@ -17,7 +17,7 @@ use vaelguard_core::{
 };
 use vaelguard_seal::{PassphraseGenConfig, PasswordGenConfig};
 
-use crate::state::{DesktopApp, OpenDropdown, RightPaneView};
+use crate::state::{ActiveModal, DesktopApp, DestructiveAction, OpenDropdown, RightPaneView};
 use crate::theme::ThemePreset;
 use crate::ui::{
     builtin_svg_icon, heading_style, litestream_yaml_is_safe, meta_row, render_entry_icon,
@@ -29,6 +29,9 @@ pub(crate) fn build_new_vault_panel(s: &DesktopApp, k: &Kit) -> El {
     col()
         .key("new-vault-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -111,7 +114,8 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         .map(|gid| s.backend.folder_display_path(gid))
         .unwrap_or_else(|| "None (Root)".to_owned());
 
-    let mut builtin_grid = row().w_full().gap(6.0).wrap();
+    let has_local = s.backend.has_direct_local_client();
+    let mut builtin_grid = row().w_full().gap(6.0).flex_wrap();
     for slug_s in BUILTIN_ICONS {
         let active = s.group_selected_icon == slug_s;
         builtin_grid = builtin_grid.child(
@@ -123,12 +127,13 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
+                .disabled(!has_local)
                 .on_press(move |s: &mut DesktopApp| s.set_selected_group_icon(slug_s))
                 .build(k),
         );
     }
 
-    let mut custom_grid = row().w_full().gap(8.0).wrap();
+    let mut custom_grid = row().w_full().gap(8.0).flex_wrap();
     for ic in s
         .backend
         .icons()
@@ -160,15 +165,19 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                     Button::new("Use on Group")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
+                        .disabled(!has_local)
                         .on_press(move |s: &mut DesktopApp| s.set_selected_group_icon(&id_owned))
                         .build(k),
                 ),
         );
     }
 
-    col()
+    let mut panel = col()
         .key("groups-icons-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -180,7 +189,15 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .level(2)
                 .font(heading_style())
                 .color(c.text_base),
-        )
+        );
+    if !has_local {
+        panel = panel.child(
+            text("Group & custom icon mutations require direct local unlock (disabled in Remote / Daemon mode).")
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+    panel
         .child(meta_row(k, "Selected Group", &selected_group_name))
         .child(
             Field::new()
@@ -196,10 +213,13 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
         )
         .child(
             row()
+                .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .child(
                     Button::new("Create Group")
                         .variant(ButtonVariant::Contrast)
+                        .disabled(!has_local)
                         .on_press(|s: &mut DesktopApp| s.create_group())
                         .build(k)
                         .key("create-group-btn"),
@@ -207,16 +227,38 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .child(
                     Button::new("Move to Root")
                         .variant(ButtonVariant::Outline)
-                        .disabled(s.backend.selected_folder_id().is_none())
+                        .disabled(!has_local || s.backend.selected_folder_id().is_none())
                         .on_press(|s: &mut DesktopApp| s.move_selected_group_to_root())
                         .build(k),
                 )
                 .child(
                     Button::new("Trash Group")
                         .variant(ButtonVariant::Danger)
-                        .disabled(s.backend.selected_folder_id().is_none())
-                        .on_press(|s: &mut DesktopApp| s.trash_selected_group())
-                        .build(k),
+                        .disabled(!has_local || s.backend.selected_folder_id().is_none())
+                        .on_press(|s: &mut DesktopApp| {
+                            if let (Some(vault_id), Some(folder_id)) = (
+                                s.backend.selected_vault_id(),
+                                s.backend.selected_folder_id(),
+                            ) {
+                                let label = s.backend.folder_display_path(folder_id);
+                                let expected_row_version = s
+                                    .backend
+                                    .folders()
+                                    .iter()
+                                    .find(|f| f.id == folder_id)
+                                    .map_or(0, |f| f.row_version);
+                                s.active_modal = ActiveModal::ConfirmDestructive(
+                                    DestructiveAction::TrashGroup {
+                                        vault_id,
+                                        folder_id,
+                                        expected_row_version,
+                                        label,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k)
+                        .key("trash-group-btn"),
                 ),
         )
         .child(
@@ -224,6 +266,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     TextInput::new(&s.group_rename_edit)
                         .label("Rename Selected Group")
@@ -237,7 +280,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .child(
                     Button::new("Rename Group")
                         .variant(ButtonVariant::Outline)
-                        .disabled(s.backend.selected_folder_id().is_none())
+                        .disabled(!has_local || s.backend.selected_folder_id().is_none())
                         .on_press(|s: &mut DesktopApp| s.rename_selected_group())
                         .build(k),
                 ),
@@ -260,6 +303,7 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(
                     TextInput::new(&s.custom_icon_path_edit)
                         .label("PNG/JPEG Path")
@@ -273,13 +317,16 @@ pub(crate) fn build_groups_and_icons_panel(s: &DesktopApp, k: &Kit) -> El {
                 .child(
                     TextInput::new(&s.custom_icon_slug_edit)
                         .label("Slug (optional)")
+                        .placeholder("slug (optional)")
                         .width(Some(140.0))
                         .on_edit(|s: &mut DesktopApp| &mut s.custom_icon_slug_edit)
-                        .build(k),
+                        .build(k)
+                        .key("custom-icon-slug-input"),
                 )
                 .child(
                     Button::new("Import Icon")
                         .variant(ButtonVariant::Contrast)
+                        .disabled(!has_local)
                         .on_press(|s: &mut DesktopApp| s.import_custom_icon())
                         .build(k)
                         .key("import-icon-btn"),
@@ -294,6 +341,9 @@ pub(crate) fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
     let mut panel = col()
         .key("generator-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -354,7 +404,9 @@ pub(crate) fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
             )
             .child(
                 row()
+                    .w_full()
                     .gap(12.0)
+                    .flex_wrap()
                     .child(
                         Checkbox::new(s.gen_phrase_capitalize)
                             .label("Capitalize")
@@ -405,8 +457,9 @@ pub(crate) fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
             )
             .child(
                 row()
+                    .w_full()
                     .gap(12.0)
-                    .wrap()
+                    .flex_wrap()
                     .child(
                         Checkbox::new(s.gen_pw_upper)
                             .label("Uppercase")
@@ -596,6 +649,9 @@ pub(crate) fn build_import_export_merge_panel(
     let mut panel = col()
         .key("import-export-merge-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -870,6 +926,9 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
     let mut panel = col()
         .key("agent-policies-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -962,7 +1021,7 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
             row()
                 .w_full()
                 .gap(10.0)
-                .wrap()
+                .flex_wrap()
                 .child(
                     Checkbox::new(s.policy_can_use)
                         .label("UseSecret")
@@ -996,6 +1055,15 @@ pub(crate) fn build_agent_policies_panel(s: &DesktopApp, k: &Kit) -> El {
                             s.policy_scope_selected_group = !s.policy_scope_selected_group;
                         })
                         .build(k),
+                )
+                .child(
+                    Checkbox::new(s.policy_include_subfolders)
+                        .label("Include Subfolders")
+                        .on_toggle(|s: &mut DesktopApp| {
+                            s.policy_include_subfolders = !s.policy_include_subfolders;
+                        })
+                        .build(k)
+                        .key("policy-include-subfolders-chk"),
                 )
                 .child(
                     Checkbox::new(s.policy_scope_selected_secret)
@@ -1224,6 +1292,9 @@ pub(crate) fn build_backup_sync_panel(s: &DesktopApp, k: &Kit, overlays: &mut Ve
     let mut panel = col()
         .key("backup-sync-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(14.0)
         .scroll(ScrollSpec {
@@ -1456,6 +1527,9 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
     let mut panel = col()
         .key("remote-admin-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -1766,6 +1840,9 @@ pub(crate) fn build_custom_theme_panel(s: &DesktopApp, k: &Kit) -> El {
     col()
         .key("custom-theme-panel")
         .w_full()
+        .grow(1.0)
+        .shrink()
+        .min_h(0.0)
         .padding(18.0)
         .gap(12.0)
         .scroll(ScrollSpec {
@@ -1922,30 +1999,6 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn trash_selected_group(&mut self) {
-        let (Some(vault_id), Some(folder_id)) = (
-            self.backend.selected_vault_id(),
-            self.backend.selected_folder_id(),
-        ) else {
-            self.set_error("Select a group first.");
-            return;
-        };
-        let Some(rv) = self
-            .backend
-            .folders()
-            .iter()
-            .find(|f| f.id == folder_id)
-            .map(|f| f.row_version)
-        else {
-            return;
-        };
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.trash_group(vault_id, folder_id, rv)) {
-            Ok(()) => self.set_info("Group moved to trash."),
-            Err(e) => self.set_error(e),
-        }
-    }
-
     pub(crate) fn set_selected_group_icon(&mut self, icon_id: &str) {
         let (Some(vault_id), Some(folder_id)) = (
             self.backend.selected_vault_id(),
@@ -2025,7 +2078,9 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn check_breach_offline(&mut self) {
+    /// Check the active generated password or entry editor secret/login password against an
+    /// offline sorted `40HEX:COUNT` SHA-1 breach hashlist.
+    pub fn check_breach_offline(&mut self) {
         if self.backend.has_active_fips_session() {
             self.set_error(ClientError::FipsDisallowed(
                 "SHA-1 breach check is disallowed in FIPS mode",
@@ -2037,6 +2092,8 @@ impl DesktopApp {
             SecretBytes::from_slice(g.value.as_bytes())
         } else if !self.editor.secret_value_edit.text.is_empty() {
             SecretBytes::from_slice(self.editor.secret_value_edit.text.as_bytes())
+        } else if !self.editor.login_password_edit.text.is_empty() {
+            SecretBytes::from_slice(self.editor.login_password_edit.text.as_bytes())
         } else {
             self.set_error("Generate a password or enter one in the Entry editor first.");
             return;
@@ -2051,11 +2108,52 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn fill_generated_into_entry_form(&mut self) {
+    /// Populate the active `Secret`/`Login` editor draft with the current generated secret
+    /// without clearing other draft fields, or open a new `Secret` draft if not editing.
+    pub fn fill_generated_into_entry_form(&mut self) {
         let Some(generated) = self.backend.generated_secret() else {
             return;
         };
         let cloned = generated.value.clone();
+        if matches!(
+            self.pane,
+            RightPaneView::NewEntry | RightPaneView::NewVersion
+        ) {
+            match self.editor.kind {
+                VaultSecretKind::Login => {
+                    self.editor
+                        .login_password_edit
+                        .replace_text(cloned.as_str());
+                    self.set_info(
+                        "Filled generated password into active Login draft without clearing other fields.",
+                    );
+                    return;
+                }
+                VaultSecretKind::Secret => {
+                    if self.editor.secret_is_kv {
+                        if let Some(first) = self.editor.secret_kv_fields.first_mut() {
+                            first.value.replace_text(cloned.as_str());
+                        } else {
+                            self.editor.secret_is_kv = false;
+                            self.editor.secret_value_edit.replace_text(cloned.as_str());
+                        }
+                    } else {
+                        self.editor.secret_value_edit.replace_text(cloned.as_str());
+                    }
+                    self.set_info(
+                        "Filled generated secret into active Secret draft without clearing other fields.",
+                    );
+                    return;
+                }
+                _ if !self.editor.is_dirty() => {}
+                _ => {
+                    self.set_error(
+                        "Save or discard your active non-Secret/Login draft before creating a new Secret.",
+                    );
+                    return;
+                }
+            }
+        }
         self.open_create_editor(VaultSecretKind::Secret);
         self.editor.secret_value_edit.replace_text(cloned.as_str());
         self.set_info("Filled generated secret into masked entry field.");

@@ -11,8 +11,8 @@ use vaelguard_core::api::{
 };
 use vaelguard_core::{
     CertEncoding, CustomField, CustomFieldKind, HotpConfig, Id, KeyBytes, KeyKind as CoreKeyKind,
-    KeyUsage, KeyVisibility, PasskeyAlg, Payload, SecretBytes, SecretText, TotpAlg, TotpConfig,
-    VaultSecretKind,
+    KeyUsage, KeyVisibility, PasskeyAlg, Payload, SecretBytes, SecretText, SshKeyAlg,
+    SshPrivateKey, TotpAlg, TotpConfig, VaultSecretKind,
 };
 use vaelguard_seal::{encode_spki_public_pem, format_openssh_public_key};
 use zeroize::Zeroizing;
@@ -227,6 +227,18 @@ impl fmt::Debug for RevealedPayload {
     }
 }
 
+/// Original codec format of a revealed `Key` entry so `Edit / NewVersion` preserves
+/// `Unified` or `SshParsed` without downgrading to `GenericRaw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevealedKeyFormatKind {
+    /// `KeyBodyFormat::GenericRaw` (`0x01`).
+    GenericRaw,
+    /// `KeyBodyFormat::SshParsed` (`0x02`).
+    SshParsed(SshKeyAlg),
+    /// `KeyBodyFormat::Unified` (`0x03`).
+    Unified,
+}
+
 /// Active revealed entry state, wiped on Hide, entry switch, mode switch, or `lock()`.
 pub struct RevealedSecret {
     /// Secret UUID.
@@ -255,6 +267,10 @@ pub struct RevealedSecret {
     pub hotp_config: Option<HotpConfig>,
     /// Concrete `KeyKind` when the entry uses `KeyBodyFormat::Unified`.
     pub key_kind: Option<CoreKeyKind>,
+    /// Original key format (`Unified`, `SshParsed`, or `GenericRaw`).
+    pub key_format_kind: Option<RevealedKeyFormatKind>,
+    /// Full decoded `SshPrivateKey` (including RSA `e_be`/`p_be`/`q_be`) when `SshParsed`.
+    pub ssh_private_key: Option<SshPrivateKey>,
     /// Intermediate/root certificate chain bytes when `secret_kind == Certificate`.
     pub cert_chain: Vec<Vec<u8>>,
     /// Recovery codes preserved when editing a Login.
@@ -325,6 +341,8 @@ impl RevealedSecret {
         let has_hotp = hotp_cfg.is_some();
         let hotp_counter = hotp_cfg.as_ref().map(|h| h.counter);
         let mut key_kind: Option<CoreKeyKind> = None;
+        let mut key_format_kind: Option<RevealedKeyFormatKind> = None;
+        let mut ssh_private_key: Option<SshPrivateKey> = None;
         let mut cert_chain: Vec<Vec<u8>> = Vec::new();
         let mut recovery_codes: Vec<SecretBytes> = Vec::new();
 
@@ -381,29 +399,40 @@ impl RevealedSecret {
             }
             Payload::Key(k) => {
                 let revealed_key = match k.format {
-                    vaelguard_core::KeyBodyFormat::GenericRaw(bytes) => RevealedPayload::Key {
-                        key_usage: k.key_usage,
-                        visibility: k.visibility,
-                        algorithm: k.algorithm,
-                        public_blob: None,
-                        comment: None,
-                        private_material: Some(bytes),
-                    },
+                    vaelguard_core::KeyBodyFormat::GenericRaw(bytes) => {
+                        key_format_kind = Some(RevealedKeyFormatKind::GenericRaw);
+                        RevealedPayload::Key {
+                            key_usage: k.key_usage,
+                            visibility: k.visibility,
+                            algorithm: k.algorithm,
+                            public_blob: None,
+                            comment: None,
+                            private_material: Some(bytes),
+                        }
+                    }
                     vaelguard_core::KeyBodyFormat::SshParsed {
+                        alg,
                         pub_blob,
                         comment,
                         private,
-                        ..
                     } => {
-                        let private_material = private.map(|p| match p {
-                            vaelguard_core::SshPrivateKey::Ed25519 { seed } => {
-                                SecretBytes::from_slice(seed.expose())
+                        key_format_kind = Some(RevealedKeyFormatKind::SshParsed(alg));
+                        let (private_material, cloned_ssh_priv) = match private {
+                            Some(vaelguard_core::SshPrivateKey::Ed25519 { seed }) => {
+                                let mat = SecretBytes::from_slice(seed.expose());
+                                (Some(mat), Some(SshPrivateKey::Ed25519 { seed }))
                             }
-                            vaelguard_core::SshPrivateKey::EcdsaNistP256 { scalar } => {
-                                SecretBytes::from_slice(scalar.expose())
+                            Some(vaelguard_core::SshPrivateKey::EcdsaNistP256 { scalar }) => {
+                                let mat = SecretBytes::from_slice(scalar.expose());
+                                (Some(mat), Some(SshPrivateKey::EcdsaNistP256 { scalar }))
                             }
-                            vaelguard_core::SshPrivateKey::Rsa { p_be, .. } => p_be,
-                        });
+                            Some(vaelguard_core::SshPrivateKey::Rsa { e_be, p_be, q_be }) => {
+                                let mat = SecretBytes::from_slice(p_be.expose());
+                                (Some(mat), Some(SshPrivateKey::Rsa { e_be, p_be, q_be }))
+                            }
+                            None => (None, None),
+                        };
+                        ssh_private_key = cloned_ssh_priv;
                         RevealedPayload::Key {
                             key_usage: k.key_usage,
                             visibility: k.visibility,
@@ -415,6 +444,7 @@ impl RevealedSecret {
                     }
                     vaelguard_core::KeyBodyFormat::Unified(u) => {
                         key_kind = Some(u.key_kind);
+                        key_format_kind = Some(RevealedKeyFormatKind::Unified);
                         RevealedPayload::Key {
                             key_usage: k.key_usage,
                             visibility: k.visibility,
@@ -486,6 +516,8 @@ impl RevealedSecret {
             hotp_counter,
             hotp_config: hotp_cfg,
             key_kind,
+            key_format_kind,
+            ssh_private_key,
             cert_chain,
             recovery_codes,
             display_text,
@@ -515,6 +547,8 @@ impl RevealedSecret {
         let mut secret_urls: Vec<SecretText> = Vec::new();
         let mut secret_notes = SecretText::default();
         let mut key_kind: Option<CoreKeyKind> = None;
+        let mut key_format_kind: Option<RevealedKeyFormatKind> = None;
+        let mut ssh_private_key: Option<SshPrivateKey> = None;
         let mut cert_chain: Vec<Vec<u8>> = Vec::new();
         let mut recovery_codes: Vec<SecretBytes> = Vec::new();
 
@@ -590,31 +624,62 @@ impl RevealedSecret {
                 }
             }
             VaultPayloadDto::Key(k) => match k.body {
-                KeyFormatDto::GenericRaw { bytes } => RevealedPayload::Key {
-                    key_usage: k.key_usage,
-                    visibility: k.visibility,
-                    algorithm: k.algorithm,
-                    public_blob: None,
-                    comment: None,
-                    private_material: Some(bytes.into_inner()),
-                },
+                KeyFormatDto::GenericRaw { bytes } => {
+                    key_format_kind = Some(RevealedKeyFormatKind::GenericRaw);
+                    RevealedPayload::Key {
+                        key_usage: k.key_usage,
+                        visibility: k.visibility,
+                        algorithm: k.algorithm,
+                        public_blob: None,
+                        comment: None,
+                        private_material: Some(bytes.into_inner()),
+                    }
+                }
                 KeyFormatDto::SshParsed {
+                    alg,
                     pub_blob,
                     comment,
                     private,
-                    ..
                 } => {
-                    let private_material = private.map(|p| match p {
-                        vaelguard_core::api::SshPrivateKeyDto::Ed25519 { seed } => {
-                            SecretBytes::from_slice(seed.into_inner().expose())
+                    let domain_alg = match alg {
+                        vaelguard_core::api::SshKeyAlgDto::Ed25519 => SshKeyAlg::Ed25519,
+                        vaelguard_core::api::SshKeyAlgDto::EcdsaNistP256 => {
+                            SshKeyAlg::EcdsaNistP256
                         }
-                        vaelguard_core::api::SshPrivateKeyDto::EcdsaNistP256 { scalar } => {
-                            SecretBytes::from_slice(scalar.into_inner().expose())
+                        vaelguard_core::api::SshKeyAlgDto::Rsa => SshKeyAlg::Rsa,
+                    };
+                    key_format_kind = Some(RevealedKeyFormatKind::SshParsed(domain_alg));
+                    let (private_material, cloned_ssh_priv) = match private {
+                        Some(vaelguard_core::api::SshPrivateKeyDto::Ed25519 { seed }) => {
+                            let k_inner = seed.into_inner();
+                            let mat = SecretBytes::from_slice(k_inner.expose());
+                            (Some(mat), Some(SshPrivateKey::Ed25519 { seed: k_inner }))
                         }
-                        vaelguard_core::api::SshPrivateKeyDto::Rsa { p_be, .. } => {
-                            p_be.into_inner()
+                        Some(vaelguard_core::api::SshPrivateKeyDto::EcdsaNistP256 { scalar }) => {
+                            let k_inner = scalar.into_inner();
+                            let mat = SecretBytes::from_slice(k_inner.expose());
+                            (
+                                Some(mat),
+                                Some(SshPrivateKey::EcdsaNistP256 { scalar: k_inner }),
+                            )
                         }
-                    });
+                        Some(vaelguard_core::api::SshPrivateKeyDto::Rsa { e_be, p_be, q_be }) => {
+                            let e = e_be.into_inner();
+                            let p = p_be.into_inner();
+                            let q = q_be.into_inner();
+                            let mat = SecretBytes::from_slice(p.expose());
+                            (
+                                Some(mat),
+                                Some(SshPrivateKey::Rsa {
+                                    e_be: e,
+                                    p_be: p,
+                                    q_be: q,
+                                }),
+                            )
+                        }
+                        None => (None, None),
+                    };
+                    ssh_private_key = cloned_ssh_priv;
                     RevealedPayload::Key {
                         key_usage: k.key_usage,
                         visibility: k.visibility,
@@ -631,6 +696,7 @@ impl RevealedSecret {
                     comment,
                 } => {
                     key_kind = Some(kk);
+                    key_format_kind = Some(RevealedKeyFormatKind::Unified);
                     RevealedPayload::Key {
                         key_usage: k.key_usage,
                         visibility: k.visibility,
@@ -668,6 +734,8 @@ impl RevealedSecret {
             hotp_counter,
             hotp_config,
             key_kind,
+            key_format_kind,
+            ssh_private_key,
             cert_chain,
             recovery_codes,
             display_text,

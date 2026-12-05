@@ -67,12 +67,13 @@ fn append_group_tree_rows(
             let folder_notes = f.notes.clone().unwrap_or_default();
             let folder_icon = icon_ref.unwrap_or("folder").to_owned();
             let at_max_depth = depth >= MAX_FOLDER_DEPTH;
+            let can_manage_groups = s.backend.has_direct_local_client();
             row_el = row_el
                 .child(
                     Button::new("+")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
-                        .disabled(at_max_depth)
+                        .disabled(at_max_depth || !can_manage_groups)
                         .on_press(move |s: &mut DesktopApp| {
                             s.group_modal = GroupModalState {
                                 parent_id: Some(fid),
@@ -89,6 +90,7 @@ fn append_group_tree_rows(
                     Button::new("Edit")
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Mini)
+                        .disabled(!can_manage_groups)
                         .on_press(move |s: &mut DesktopApp| {
                             s.group_modal = GroupModalState {
                                 parent_id: folder_parent,
@@ -294,8 +296,9 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
     let selected_depth = selected_folder_id
         .map(|fid| s.backend.folder_depth(fid))
         .unwrap_or(0);
-    let can_add_group =
-        s.backend.selected_vault_id().is_some() && selected_depth < MAX_FOLDER_DEPTH;
+    let can_add_group = s.backend.has_direct_local_client()
+        && s.backend.selected_vault_id().is_some()
+        && selected_depth < MAX_FOLDER_DEPTH;
 
     // 4. KV Tag filter chips
     let mut tags_col = col()

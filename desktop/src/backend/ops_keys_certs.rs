@@ -11,8 +11,8 @@ use vaelguard_core::api::{
     CreateSecretLinkRequestDto, SecretLinkDto, SecretSummaryDto, VaultPayloadDto,
 };
 use vaelguard_core::{
-    CertEncoding, Id, KeyKind as CoreKeyKind, KeyUsage, Payload, SecretLinkKind, SecretText,
-    SshKeyAlg, VaultSecretKind, format_rfc3339_micros,
+    CertEncoding, Id, KeyBody, KeyKind as CoreKeyKind, KeyUsage, Payload, SecretBody, SecretBytes,
+    SecretLinkKind, SecretText, SshKeyAlg, Timestamp, VaultSecretKind, format_rfc3339_micros,
 };
 use vaelguard_seal::{
     MAX_CRYPTO_FILE_BYTES, ParsedCertMetadata, detect_cert_encoding, extract_pem_cert_chain,
@@ -71,6 +71,11 @@ impl DesktopBackend {
                     .await?
             }
             BackendMode::Remote => {
+                if let Some(pp) = passphrase
+                    && pp.is_empty()
+                {
+                    return Err(ClientError::InvalidInput("passphrase cannot be empty"));
+                }
                 let fips = self.has_active_fips_session();
                 let comment_owned = comment.to_owned();
                 let key_body = tokio::task::spawn_blocking(move || {
@@ -78,9 +83,101 @@ impl DesktopBackend {
                 })
                 .await
                 .map_err(|_| ClientError::Io("key generation task failed"))??;
-                let path = self
-                    .derive_unique_path(vault_id, folder_id, VaultSecretKind::Key, title)
+                return self
+                    .store_generated_key_body(
+                        vault_id, folder_id, title, key_body, passphrase, tags, summary, None, None,
+                    )
+                    .await;
+            }
+        };
+        self.selected_vault_id = Some(vault_id);
+        self.refresh_active().await?;
+        let _ = self.select_secret(vault_id, key_sum.id).await?;
+        Ok((key_sum, pp_sum))
+    }
+
+    /// Persist a pre-generated [`KeyBody`] (e.g. produced on a background thread) and optionally
+    /// create & link a paired `<title>-secret` passphrase Secret or link an existing passphrase Secret.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, validation, FIPS violation, or DB/RPC error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_generated_key_body(
+        &mut self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        title: &str,
+        key_body: KeyBody,
+        passphrase: Option<&SecretText>,
+        tags: Vec<String>,
+        summary: Option<&str>,
+        expires_at: Option<Timestamp>,
+        existing_passphrase_id: Option<Id>,
+    ) -> Result<(SecretSummaryDto, Option<SecretSummaryDto>), ClientError> {
+        if let Some(pp) = passphrase
+            && pp.is_empty()
+        {
+            return Err(ClientError::InvalidInput("passphrase cannot be empty"));
+        }
+        let path = self
+            .derive_unique_path(vault_id, folder_id, VaultSecretKind::Key, title)
+            .await?;
+        let pp_title = format!("{}-secret", title.trim());
+        let pp_path = if passphrase.is_some() {
+            Some(
+                self.derive_unique_path(vault_id, folder_id, VaultSecretKind::Secret, &pp_title)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let (key_sum, pp_sum) = match self.mode {
+            BackendMode::Local => {
+                let created = self
+                    .create_secret_payload(
+                        vault_id,
+                        folder_id,
+                        path.as_str(),
+                        Some(title.trim()),
+                        tags,
+                        None,
+                        expires_at,
+                        Payload::Key(key_body),
+                        None,
+                        None,
+                    )
                     .await?;
+                let pp_created = if let (Some(pp), Some(pp_path)) = (passphrase, pp_path) {
+                    let pp_sum = self
+                        .create_secret_payload(
+                            vault_id,
+                            folder_id,
+                            pp_path.as_str(),
+                            Some(&pp_title),
+                            Vec::new(),
+                            None,
+                            None,
+                            Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(
+                                pp.as_bytes(),
+                            ))),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    self.link_passphrase_secret(vault_id, created.id, Some(pp_sum.id))
+                        .await?;
+                    Some(pp_sum)
+                } else {
+                    if let Some(pp_id) = existing_passphrase_id {
+                        self.link_passphrase_secret(vault_id, created.id, Some(pp_id))
+                            .await?;
+                    }
+                    None
+                };
+                (created, pp_created)
+            }
+            BackendMode::Remote => {
                 let payload_dto = VaultPayloadDto::from_payload(Payload::Key(key_body))?;
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 let created = remote
@@ -96,7 +193,8 @@ impl DesktopBackend {
                             tags,
                             summary: summary.map(str::to_owned),
                             disabled: false,
-                            expires_at: None,
+                            expires_at: expires_at
+                                .map(|ts| format_rfc3339_micros(ts).unwrap_or_default()),
                             payload: Some(payload_dto),
                             inner_ciphertext: None,
                             inner_metadata_cipher: None,
@@ -108,7 +206,72 @@ impl DesktopBackend {
                         },
                     )
                     .await?;
-                (created, None)
+                let pp_created = if let (Some(pp), Some(pp_path)) = (passphrase, pp_path) {
+                    let pp_payload =
+                        VaultPayloadDto::Secret(vaelguard_core::api::SecretPayloadDto::Opaque {
+                            value: vaelguard_core::api::WireSecretBytes::new(
+                                vaelguard_core::SecretBytes::from_slice(pp.as_bytes()),
+                            ),
+                            urls: Vec::new(),
+                            notes: vaelguard_core::api::WireSecretText::default(),
+                            custom_fields: Vec::new(),
+                        });
+                    let pp_sum = remote
+                        .create_secret(
+                            vault_id,
+                            &vaelguard_core::api::CreateSecretRequestDto {
+                                id: None,
+                                version_id: None,
+                                secret_kind: VaultSecretKind::Secret,
+                                path: pp_path.as_str().to_owned(),
+                                folder_id,
+                                title: Some(pp_title),
+                                tags: Vec::new(),
+                                summary: None,
+                                disabled: false,
+                                expires_at: None,
+                                payload: Some(pp_payload),
+                                inner_ciphertext: None,
+                                inner_metadata_cipher: None,
+                                dek_id: None,
+                                dek_epoch: None,
+                                key_meta: None,
+                                cert_meta: None,
+                                login_index: Vec::new(),
+                            },
+                        )
+                        .await?;
+                    let _ = remote
+                        .create_link(
+                            vault_id,
+                            &CreateSecretLinkRequestDto {
+                                link_kind: SecretLinkKind::Passphrase,
+                                source_id: created.id,
+                                source_kind: VaultSecretKind::Key,
+                                target_id: pp_sum.id,
+                                target_kind: VaultSecretKind::Secret,
+                            },
+                        )
+                        .await?;
+                    Some(pp_sum)
+                } else {
+                    if let Some(pp_id) = existing_passphrase_id {
+                        let _ = remote
+                            .create_link(
+                                vault_id,
+                                &CreateSecretLinkRequestDto {
+                                    link_kind: SecretLinkKind::Passphrase,
+                                    source_id: created.id,
+                                    source_kind: VaultSecretKind::Key,
+                                    target_id: pp_id,
+                                    target_kind: VaultSecretKind::Secret,
+                                },
+                            )
+                            .await?;
+                    }
+                    None
+                };
+                (created, pp_created)
             }
         };
         self.selected_vault_id = Some(vault_id);
@@ -291,7 +454,7 @@ impl DesktopBackend {
     }
 
     /// Import a key, certificate, or `.pfx`/`.p12` bundle from raw bytes via
-    /// [`LocalVaultClient::import_key_or_cert_bundle`] using strict decrypt-before-mutate semantics.
+    /// [`vaelguard_client::LocalVaultClient::import_key_or_cert_bundle`] using strict decrypt-before-mutate semantics.
     ///
     /// # Errors
     /// Returns [`ClientError`] on passphrase error, FIPS violation, SPKI mismatch, or DB error.
@@ -569,6 +732,17 @@ impl DesktopBackend {
             .map(|l| l.target_id)
     }
 
+    /// Return all Certificate IDs linked to a private `Key` via `SecretLinkKind::CertKey`.
+    #[must_use]
+    pub fn linked_key_cert_ids(&self, detail: &vaelguard_core::api::SecretDetailDto) -> Vec<Id> {
+        detail
+            .links
+            .iter()
+            .filter(|l| l.link_kind == SecretLinkKind::CertKey && l.target_id == detail.secret.id)
+            .map(|l| l.source_id)
+            .collect()
+    }
+
     /// Return all Passkeys linked to a Login via `SecretLinkKind::LoginPasskey`.
     #[must_use]
     pub fn linked_login_passkey_ids(
@@ -582,6 +756,22 @@ impl DesktopBackend {
                 l.link_kind == SecretLinkKind::LoginPasskey && l.source_id == detail.secret.id
             })
             .map(|l| l.target_id)
+            .collect()
+    }
+
+    /// Return all Login IDs linked to a `Passkey` via `SecretLinkKind::LoginPasskey`.
+    #[must_use]
+    pub fn linked_passkey_login_ids(
+        &self,
+        detail: &vaelguard_core::api::SecretDetailDto,
+    ) -> Vec<Id> {
+        detail
+            .links
+            .iter()
+            .filter(|l| {
+                l.link_kind == SecretLinkKind::LoginPasskey && l.target_id == detail.secret.id
+            })
+            .map(|l| l.source_id)
             .collect()
     }
 

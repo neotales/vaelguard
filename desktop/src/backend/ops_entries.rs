@@ -497,6 +497,33 @@ impl DesktopBackend {
         Ok(detail.secret.clone())
     }
 
+    /// Update a local entry's `disabled` flag and `expires_at` timestamp (`set_secret_status`).
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, optimistic conflict, or DB failure.
+    pub async fn set_secret_expiry(
+        &mut self,
+        vault_id: Id,
+        secret_id: Id,
+        disabled: bool,
+        expires_at: Option<Timestamp>,
+        expected_row_version: u64,
+    ) -> Result<u64, ClientError> {
+        let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+        let next_rv = local
+            .set_secret_status(
+                vault_id,
+                secret_id,
+                disabled,
+                expires_at,
+                expected_row_version,
+            )
+            .await?;
+        self.refresh_active().await?;
+        let _ = self.select_secret(vault_id, secret_id).await?;
+        Ok(next_rv)
+    }
+
     /// Move and/or rename an existing secret using canonical path derivation without creating
     /// a spurious duplicate payload version (`move_or_rename_secret`).
     ///
@@ -877,7 +904,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Create a WebAuthn/FIDO2 passkey secret directly via [`LocalVaultClient::create_secret_payload`].
+    /// Create a WebAuthn/FIDO2 passkey secret directly via [`vaelguard_client::LocalVaultClient::create_secret_payload`].
     ///
     /// # Errors
     /// Returns [`ClientError::FipsDisallowed`] for `Ed25519` passkeys when `is_fips_mode()`, or

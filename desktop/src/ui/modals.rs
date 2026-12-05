@@ -5,23 +5,69 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Field, Kit,
     SegmentedControl, Select, SelectAppearance, TextInput, glyphs,
 };
-use vaelguard_client::{ImportPassphraseSource, KeyOrCertExportFormat};
-use vaelguard_core::{Id, PasskeyAlg, SecretText, VaultSecretKind};
-use vaelguard_seal::{PassphraseGenConfig, PasswordGenConfig};
+use vaelguard_client::{ImportPassphraseSource, KeyOrCertExportFormat, validate_config_path};
+use vaelguard_core::{
+    CustomField, CustomFieldKind, Id, KeyKind as CoreKeyKind, KeyUsage, PasskeyAlg, SecretBytes,
+    SecretText, Timestamp, VaultSecretKind, parse_rfc3339_micros, validate_tag_key,
+    validate_tag_value,
+};
+use vaelguard_seal::{MAX_CRYPTO_FILE_BYTES, PassphraseGenConfig, PasswordGenConfig};
+use zeroize::Zeroizing;
 
+use crate::backend::read_bounded_zeroizing;
 use crate::state::{
-    ActiveModal, DesktopApp, ImportModalKind, OpenDropdown, PwGenTarget, RightPaneView,
-    compatible_key_kinds, default_key_kind_for_usage, key_kind_label, parse_key_kind_label,
+    ActiveModal, BgTaskOutcome, DesktopApp, DestructiveAction, ImportModalKind, OpenDropdown,
+    PwGenTarget, RightPaneView, compatible_key_kinds, default_key_kind_for_usage, key_kind_label,
+    parse_key_kind_label,
 };
 use crate::ui::{
     export_format_label, key_usage_label, meta_row, parse_export_format_label,
     parse_key_usage_label, secure_revealed_text,
 };
+
+struct CollectedEditorMeta {
+    flat_tags: Vec<String>,
+    kv_tags: Vec<(String, Option<String>)>,
+    expires_at: Option<Timestamp>,
+    custom_fields: Vec<CustomField>,
+}
+
+fn wrap_modal_shell(s: &DesktopApp, k: &Kit, body: El, footer: El) -> El {
+    let mut shell = col().w_full().px(16.0).pb(16.0).gap(10.0).child(
+        col()
+            .w_full()
+            .shrink()
+            .min_h(0.0)
+            .max_h(340.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body),
+    );
+    if let Some(ref busy) = s.bg_busy_label {
+        shell = shell.child(
+            row()
+                .key("modal-busy-banner")
+                .role("status")
+                .w_full()
+                .padding(8.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_base)
+                .child(
+                    text(busy.as_str())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                ),
+        );
+    }
+    shell.child(footer)
+}
 
 pub(crate) fn build_active_modal(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) {
     match &s.active_modal {
@@ -55,6 +101,9 @@ pub(crate) fn build_active_modal(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>
             version_num,
         } => {
             build_version_inspect_dialog(s, k, overlays, *secret_id, *version_num);
+        }
+        ActiveModal::ConfirmDestructive(action) => {
+            build_confirm_destructive_dialog(s, k, overlays, action.clone());
         }
     }
 }
@@ -116,6 +165,7 @@ fn build_pwgen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, target: P
                 row()
                     .w_full()
                     .gap(10.0)
+                    .flex_wrap()
                     .child(
                         Checkbox::new(s.gen_pw_upper)
                             .label("A-Z")
@@ -200,6 +250,7 @@ fn build_pwgen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, target: P
                 row()
                     .w_full()
                     .gap(8.0)
+                    .flex_wrap()
                     .child(
                         SegmentedControl::new(
                             &["-", "_", ".", "Space"],
@@ -260,6 +311,7 @@ fn build_pwgen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, target: P
     let mut actions = row()
         .w_full()
         .gap(8.0)
+        .flex_wrap()
         .child(
             Button::new("Regenerate")
                 .icon(&glyphs::SPARKLE)
@@ -302,13 +354,12 @@ fn build_pwgen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, target: P
 
     Dialog::new("pwgen-dialog", "Password & Passphrase Generator")
         .open(true)
+        .fit()
         .description("Generate CSPRNG credentials without altering your active entry draft.")
         .width(520.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.backend.clear_generated_secret();
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body.child(actions))
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, actions))
         .build(k, overlays);
 }
 
@@ -322,6 +373,7 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
     let compat = compatible_key_kinds(s.keygen_modal.usage, fips);
     let kinds: Vec<&str> = compat.iter().map(|kk| key_kind_label(*kk)).collect();
 
+    let mut modal_overlays = Vec::new();
     let mut body = col().key("modal-keygen-body").w_full().gap(10.0);
 
     if let Some(ref err) = s.keygen_modal.error {
@@ -346,6 +398,7 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
             row()
                 .w_full()
                 .gap(8.0)
+                .flex_wrap()
                 .child(
                     Field::new()
                         .label("Key Usage")
@@ -377,9 +430,10 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
                                     }
                                     s.open_dropdown = OpenDropdown::None;
                                 })
-                                .build(k, overlays),
+                                .build(k, &mut modal_overlays),
                         )
-                        .build(k),
+                        .build(k)
+                        .w(170.0),
                 )
                 .child(
                     Field::new()
@@ -410,9 +464,10 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
                                     }
                                     s.open_dropdown = OpenDropdown::None;
                                 })
-                                .build(k, overlays),
+                                .build(k, &mut modal_overlays),
                         )
-                        .build(k),
+                        .build(k)
+                        .w(220.0),
                 ),
         )
         .child(
@@ -450,27 +505,27 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
             })
             .font(k.ty.small)
             .color(c.text_muted),
-        )
-        .child(
-            row().w_full().gap(8.0).child(
-                Button::new("Generate & Store Key")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut DesktopApp| s.submit_keygen_modal(from_editor))
-                    .build(k)
-                    .key("modal-keygen-submit-btn"),
-            ),
         );
+
+    let footer = row().w_full().gap(8.0).flex_wrap().child(
+        Button::new("Generate & Store Key")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .disabled(s.bg_busy_label.is_some())
+            .on_press(move |s: &mut DesktopApp| s.submit_keygen_modal(from_editor))
+            .build(k)
+            .key("modal-keygen-submit-btn"),
+    );
 
     Dialog::new("keygen-dialog", "Generate Cryptographic Key")
         .open(true)
+        .fit()
         .width(480.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.keygen_modal.wipe_secrets();
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
         .build(k, overlays);
+    overlays.extend(modal_overlays);
 }
 
 fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: ImportModalKind) {
@@ -498,6 +553,7 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
     let pp_labels_choose = pp_labels.clone();
     let pp_ids_choose = pp_ids.clone();
 
+    let mut modal_overlays = Vec::new();
     let mut body = col().key("modal-import-body").w_full().gap(10.0);
 
     if let Some(ref err) = s.import_modal.error {
@@ -512,6 +568,7 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
                     .w_full()
                     .gap(6.0)
                     .center_y()
+                    .flex_wrap()
                     .child(
                         TextInput::new(&s.import_modal.file_path_edit)
                             .placeholder("/path/to/cert.pfx or id_ed25519")
@@ -519,7 +576,9 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
                             .on_edit(|s: &mut DesktopApp| &mut s.import_modal.file_path_edit)
                             .build(k)
                             .key("modal-import-path-input")
-                            .grow(1.0),
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(160.0),
                     )
                     .child(
                         Button::new("Load & Inspect")
@@ -624,7 +683,7 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(k, &mut modal_overlays),
                 )
                 .build(k),
         );
@@ -661,7 +720,7 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
                                 .and_then(|pos| pp_ids_choose[pos]);
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(k, &mut modal_overlays),
                 )
                 .build(k),
         )
@@ -685,27 +744,27 @@ fn build_import_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, kind: Im
                 .color(c.text_muted)
                 .wrap()
                 .w_full(),
-        )
-        .child(
-            row().w_full().gap(8.0).child(
-                Button::new("Import Entry")
-                    .variant(ButtonVariant::Contrast)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut DesktopApp| s.submit_import_modal())
-                    .build(k)
-                    .key("modal-import-submit-btn"),
-            ),
         );
+
+    let footer = row().w_full().gap(8.0).flex_wrap().child(
+        Button::new("Import Entry")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .disabled(s.bg_busy_label.is_some())
+            .on_press(|s: &mut DesktopApp| s.submit_import_modal())
+            .build(k)
+            .key("modal-import-submit-btn"),
+    );
 
     Dialog::new("import-dialog", title_str)
         .open(true)
+        .fit()
         .width(560.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.import_modal.wipe_secrets();
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
         .build(k, overlays);
+    overlays.extend(modal_overlays);
 }
 
 fn build_export_dialog(
@@ -740,6 +799,7 @@ fn build_export_dialog(
     };
     let fmt_labels: Vec<&str> = formats.iter().map(|f| export_format_label(*f)).collect();
 
+    let mut modal_overlays = Vec::new();
     let mut body = col().key("modal-export-body").w_full().gap(10.0);
 
     if let Some(ref err) = s.export_modal.error {
@@ -775,7 +835,7 @@ fn build_export_dialog(
                             }
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(k, &mut modal_overlays),
                 )
                 .build(k),
         )
@@ -805,15 +865,17 @@ fn build_export_dialog(
                         .key("modal-export-passphrase-input"),
                 )
                 .build(k),
-        )
-        .child(
-            Button::new("Export File")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut DesktopApp| s.submit_export_modal(secret_id))
-                .build(k)
-                .key("modal-export-submit-btn"),
         );
+
+    let footer = row().w_full().gap(8.0).flex_wrap().child(
+        Button::new("Export File")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .disabled(s.bg_busy_label.is_some())
+            .on_press(move |s: &mut DesktopApp| s.submit_export_modal(secret_id))
+            .build(k)
+            .key("modal-export-submit-btn"),
+    );
 
     Dialog::new(
         "export-dialog",
@@ -824,13 +886,13 @@ fn build_export_dialog(
         },
     )
     .open(true)
+    .fit()
     .width(500.0)
-    .on_close(|s: &mut DesktopApp| {
-        s.export_modal.wipe_secrets();
-        s.active_modal = ActiveModal::None;
-    })
-    .child(body)
+    .close_disabled(s.bg_busy_label.is_some())
+    .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+    .child(wrap_modal_shell(s, k, body, footer))
     .build(k, overlays);
+    overlays.extend(modal_overlays);
 }
 
 fn build_group_create_dialog(
@@ -874,24 +936,24 @@ fn build_group_create_dialog(
                         .key("modal-group-notes-input"),
                 )
                 .build(k),
-        )
-        .child(
-            Button::new("Create Group")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut DesktopApp| s.submit_group_create_modal(parent_id))
-                .build(k)
-                .key("modal-group-create-submit-btn"),
         );
+
+    let footer = row().w_full().gap(8.0).flex_wrap().child(
+        Button::new("Create Group")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut DesktopApp| s.submit_group_create_modal(parent_id))
+            .build(k)
+            .key("modal-group-create-submit-btn"),
+    );
 
     Dialog::new("group-create-dialog", "Create Group / Subfolder")
         .open(true)
+        .fit()
         .width(440.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.group_modal.error = None;
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
         .build(k, overlays);
 }
 
@@ -914,6 +976,15 @@ fn build_group_rename_move_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El
     let labels_choose = parent_labels.clone();
     let ids_choose = parent_ids.clone();
 
+    let mut modal_overlays = Vec::new();
+    let folder_label = s.backend.folder_display_path(folder_id);
+    let folder_rv = s
+        .backend
+        .folders()
+        .iter()
+        .find(|f| f.id == folder_id)
+        .map_or(0, |f| f.row_version);
+    let vault_id_opt = s.backend.selected_vault_id();
     let mut body = col().w_full().gap(10.0);
     if let Some(ref err) = s.group_modal.error {
         body = body.child(modal_error_banner("modal-group-error", err, k));
@@ -961,43 +1032,55 @@ fn build_group_rename_move_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El
                                 .and_then(|pos| ids_choose[pos]);
                             s.open_dropdown = OpenDropdown::None;
                         })
-                        .build(k, overlays),
+                        .build(k, &mut modal_overlays),
                 )
                 .build(k),
+        );
+
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            Button::new("Apply Rename / Move")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut DesktopApp| {
+                    s.submit_group_rename_move_modal(folder_id);
+                })
+                .build(k)
+                .key("modal-group-rename-submit-btn"),
         )
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    Button::new("Apply Rename / Move")
-                        .variant(ButtonVariant::Contrast)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut DesktopApp| {
-                            s.submit_group_rename_move_modal(folder_id);
-                        })
-                        .build(k)
-                        .key("modal-group-rename-submit-btn"),
-                )
-                .child(
-                    Button::new("Trash Group")
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Regular)
-                        .on_press(move |s: &mut DesktopApp| s.trash_group_modal(folder_id))
-                        .build(k)
-                        .key("modal-group-trash-btn"),
-                ),
+            Button::new("Trash Group")
+                .variant(ButtonVariant::Danger)
+                .disabled(vault_id_opt.is_none())
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut DesktopApp| {
+                    if let Some(vault_id) = vault_id_opt {
+                        s.open_dropdown = OpenDropdown::None;
+                        s.active_modal =
+                            ActiveModal::ConfirmDestructive(DestructiveAction::TrashGroup {
+                                vault_id,
+                                folder_id,
+                                expected_row_version: folder_rv,
+                                label: folder_label.clone(),
+                            });
+                    }
+                })
+                .build(k)
+                .key("modal-group-trash-btn"),
         );
 
     Dialog::new("group-rename-dialog", "Rename / Move Group")
         .open(true)
+        .fit()
         .width(460.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.group_modal.error = None;
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
         .build(k, overlays);
+    overlays.extend(modal_overlays);
 }
 
 fn build_create_passkey_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, login_id: Id) {
@@ -1056,24 +1139,24 @@ fn build_create_passkey_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, 
                 })
                 .build(k)
                 .key("modal-passkey-alg-switch"),
-        )
-        .child(
-            Button::new("Create & Link Passkey")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut DesktopApp| s.submit_create_and_link_passkey(login_id))
-                .build(k)
-                .key("modal-create-passkey-submit-btn"),
         );
+
+    let footer = row().w_full().gap(8.0).flex_wrap().child(
+        Button::new("Create & Link Passkey")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .on_press(move |s: &mut DesktopApp| s.submit_create_and_link_passkey(login_id))
+            .build(k)
+            .key("modal-create-passkey-submit-btn"),
+    );
 
     Dialog::new("create-passkey-dialog", "Create & Link Passkey")
         .open(true)
+        .fit()
         .width(460.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.passkey_modal.error = None;
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
         .build(k, overlays);
 }
 
@@ -1100,64 +1183,64 @@ fn build_link_passkey_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, lo
     let labels_choose = labels.clone();
     let ids_choose = ids.clone();
 
+    let mut modal_overlays = Vec::new();
     let mut body = col().w_full().gap(10.0);
     if let Some(ref err) = s.passkey_modal.error {
         body = body.child(modal_error_banner("modal-passkey-error", err, k));
     }
-    body = body
-        .child(
-            Field::new()
-                .label("Existing Passkey Entry")
-                .control(
-                    Select::new("modal-link-passkey-select", &label_refs)
-                        .label("Passkey")
-                        .current(Some(cur_lbl.as_str()))
-                        .appearance(SelectAppearance::Field)
-                        .width(380.0)
-                        .open(s.open_dropdown == OpenDropdown::LinkPasskeySelect)
-                        .on_toggle(|s: &mut DesktopApp| {
-                            s.open_dropdown = if s.open_dropdown == OpenDropdown::LinkPasskeySelect
-                            {
-                                OpenDropdown::None
-                            } else {
-                                OpenDropdown::LinkPasskeySelect
-                            };
-                        })
-                        .on_close(|s: &mut DesktopApp| {
-                            if s.open_dropdown == OpenDropdown::LinkPasskeySelect {
-                                s.open_dropdown = OpenDropdown::None;
-                            }
-                        })
-                        .on_choose(move |s: &mut DesktopApp, val: &str, _| {
-                            s.passkey_modal.selected_existing_passkey_id = labels_choose
-                                .iter()
-                                .position(|l| l == val)
-                                .and_then(|pos| ids_choose[pos]);
+    body = body.child(
+        Field::new()
+            .label("Existing Passkey Entry")
+            .control(
+                Select::new("modal-link-passkey-select", &label_refs)
+                    .label("Passkey")
+                    .current(Some(cur_lbl.as_str()))
+                    .appearance(SelectAppearance::Field)
+                    .width(380.0)
+                    .open(s.open_dropdown == OpenDropdown::LinkPasskeySelect)
+                    .on_toggle(|s: &mut DesktopApp| {
+                        s.open_dropdown = if s.open_dropdown == OpenDropdown::LinkPasskeySelect {
+                            OpenDropdown::None
+                        } else {
+                            OpenDropdown::LinkPasskeySelect
+                        };
+                    })
+                    .on_close(|s: &mut DesktopApp| {
+                        if s.open_dropdown == OpenDropdown::LinkPasskeySelect {
                             s.open_dropdown = OpenDropdown::None;
-                        })
-                        .build(k, overlays),
-                )
-                .build(k),
-        )
-        .child(
-            Button::new("Link Passkey")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .disabled(s.passkey_modal.selected_existing_passkey_id.is_none())
-                .on_press(move |s: &mut DesktopApp| s.submit_link_existing_passkey(login_id))
-                .build(k)
-                .key("modal-link-passkey-submit-btn"),
-        );
+                        }
+                    })
+                    .on_choose(move |s: &mut DesktopApp, val: &str, _| {
+                        s.passkey_modal.selected_existing_passkey_id = labels_choose
+                            .iter()
+                            .position(|l| l == val)
+                            .and_then(|pos| ids_choose[pos]);
+                        s.open_dropdown = OpenDropdown::None;
+                    })
+                    .build(k, &mut modal_overlays),
+            )
+            .build(k),
+    );
+
+    let footer = row().w_full().gap(8.0).flex_wrap().child(
+        Button::new("Link Passkey")
+            .variant(ButtonVariant::Contrast)
+            .control_size(ControlSize::Regular)
+            .disabled(s.passkey_modal.selected_existing_passkey_id.is_none())
+            .on_press(move |s: &mut DesktopApp| s.submit_link_existing_passkey(login_id))
+            .build(k)
+            .key("modal-link-passkey-submit-btn"),
+    );
 
     Dialog::new("link-passkey-dialog", "Link Existing Passkey")
         .open(true)
+        .fit()
         .width(440.0)
-        .on_close(|s: &mut DesktopApp| {
-            s.passkey_modal.error = None;
-            s.active_modal = ActiveModal::None;
-        })
-        .child(body)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
         .build(k, overlays);
+    overlays.extend(modal_overlays);
 }
 
 fn build_version_inspect_dialog(
@@ -1175,64 +1258,60 @@ fn build_version_inspect_dialog(
         .filter(|r| r.secret_id == secret_id && r.version_num == version_num);
 
     let mut body = col().key("modal-version-inspect-body").w_full().gap(10.0);
+    let mut footer = row().w_full().gap(8.0).flex_wrap();
 
     if let Some(rev) = inspected {
-        body = body
+        body = body.child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(1.0, c.warning.border)
+                .child(secure_revealed_text(
+                    rev.as_display_text(),
+                    &format!("Historical v{version_num} payload"),
+                    k.ty.small.mono(),
+                    c.text_base,
+                )),
+        );
+        footer = footer
             .child(
-                col()
-                    .w_full()
-                    .padding(10.0)
-                    .gap(6.0)
-                    .radius(k.radius.sm)
-                    .fill(c.layer_02)
-                    .border(1.0, c.warning.border)
-                    .child(secure_revealed_text(
-                        rev.as_display_text(),
-                        &format!("Historical v{version_num} payload"),
-                        k.ty.small.mono(),
-                        c.text_base,
-                    )),
+                Button::new("Copy (30s)")
+                    .icon(&glyphs::COPY)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
+                        if let Some(sec) = s
+                            .backend
+                            .inspected_version()
+                            .and_then(|r| r.primary_secret_text())
+                        {
+                            s.copy_secret_with_ttl(
+                                tx,
+                                &sec,
+                                &format!("Copied v{version_num} to clipboard (30s)."),
+                            );
+                        }
+                    })
+                    .build(k)
+                    .key("modal-version-copy-btn"),
             )
             .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        Button::new("Copy (30s)")
-                            .icon(&glyphs::COPY)
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
-                                if let Some(sec) = s
-                                    .backend
-                                    .inspected_version()
-                                    .and_then(|r| r.primary_secret_text())
-                                {
-                                    s.copy_secret_with_ttl(
-                                        tx,
-                                        &sec,
-                                        &format!("Copied v{version_num} to clipboard (30s)."),
-                                    );
-                                }
-                            })
-                            .build(k)
-                            .key("modal-version-copy-btn"),
-                    )
-                    .child(
-                        Button::new("Restore as New Version")
-                            .variant(ButtonVariant::Contrast)
-                            .control_size(ControlSize::Small)
-                            .disabled(vault_id.is_none())
-                            .on_press(move |s: &mut DesktopApp| {
-                                if let Some(vid) = vault_id {
-                                    s.restore_version_action(vid, secret_id, version_num);
-                                    s.backend.clear_inspected_version();
-                                    s.active_modal = ActiveModal::None;
-                                }
-                            })
-                            .build(k)
-                            .key("modal-version-restore-btn"),
-                    ),
+                Button::new("Restore as New Version")
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(ControlSize::Small)
+                    .disabled(vault_id.is_none())
+                    .on_press(move |s: &mut DesktopApp| {
+                        if let Some(vid) = vault_id {
+                            s.restore_version_action(vid, secret_id, version_num);
+                            s.backend.clear_inspected_version();
+                            s.active_modal = ActiveModal::None;
+                        }
+                    })
+                    .build(k)
+                    .key("modal-version-restore-btn"),
             );
     } else {
         body = body.child(
@@ -1247,13 +1326,81 @@ fn build_version_inspect_dialog(
         format!("Inspect Historical Version v{version_num} (Read-Only)"),
     )
     .open(true)
+    .fit()
     .width(540.0)
-    .on_close(|s: &mut DesktopApp| {
-        s.backend.clear_inspected_version();
-        s.active_modal = ActiveModal::None;
-    })
-    .child(body)
+    .close_disabled(s.bg_busy_label.is_some())
+    .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+    .child(wrap_modal_shell(s, k, body, footer))
     .build(k, overlays);
+}
+
+fn build_confirm_destructive_dialog(
+    s: &DesktopApp,
+    k: &Kit,
+    overlays: &mut Vec<El>,
+    action: DestructiveAction,
+) {
+    let c = &k.c;
+    let (title, prompt, confirm_label) = match &action {
+        DestructiveAction::RevokeKey { label, .. } => (
+            "Confirm Key Revocation",
+            format!(
+                "Permanently revoke key '{label}'? Revoked keys cannot be un-revoked and exports will be blocked."
+            ),
+            "Confirm Revoke",
+        ),
+        DestructiveAction::TrashSecret { label, .. } => (
+            "Confirm Move Entry to Trash",
+            format!("Move entry '{label}' to Trash? You can restore or purge it later from Trash."),
+            "Confirm Trash",
+        ),
+        DestructiveAction::TrashGroup { label, .. } => (
+            "Confirm Move Group to Trash",
+            format!("Move group '{label}' to Trash?"),
+            "Confirm Trash Group",
+        ),
+    };
+
+    let body = col().w_full().gap(8.0).child(
+        text(prompt)
+            .font(k.ty.ui)
+            .color(c.text_base)
+            .wrap()
+            .w_full(),
+    );
+
+    let confirm_action = action.clone();
+    let footer = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            Button::new(confirm_label)
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Regular)
+                .on_press(move |s: &mut DesktopApp| {
+                    s.execute_destructive_action(confirm_action.clone());
+                })
+                .build(k)
+                .key("modal-confirm-destructive-btn"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut DesktopApp| s.dismiss_active_modal())
+                .build(k)
+                .key("modal-cancel-destructive-btn"),
+        );
+
+    Dialog::new("confirm-destructive", title)
+        .open(true)
+        .fit()
+        .width(440.0)
+        .close_disabled(s.bg_busy_label.is_some())
+        .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
+        .child(wrap_modal_shell(s, k, body, footer))
+        .build(k, overlays);
 }
 
 fn modal_error_banner(key: &str, msg: &str, k: &Kit) -> El {
@@ -1325,7 +1472,259 @@ impl DesktopApp {
         self.set_info("Inserted generated password without modifying other draft fields.");
     }
 
+    fn collect_editor_metadata(&self) -> Result<CollectedEditorMeta, String> {
+        let mut kv_tags: Vec<(String, Option<String>)> = Vec::new();
+        for t in &self.editor.tags {
+            let tk = t.key.text.trim();
+            let tv = t.value.text.trim();
+            if tk.is_empty() && tv.is_empty() {
+                continue;
+            }
+            validate_tag_key(tk).map_err(|e| format!("Invalid tag key '{tk}': {e}"))?;
+            if !tv.is_empty() {
+                validate_tag_value(tv).map_err(|e| format!("Invalid tag value for '{tk}': {e}"))?;
+            }
+            if kv_tags.iter().any(|(existing, _)| existing == tk) {
+                return Err(format!("Duplicate tag key '{tk}'."));
+            }
+            kv_tags.push((tk.to_owned(), (!tv.is_empty()).then(|| tv.to_owned())));
+        }
+        let flat_tags: Vec<String> = kv_tags
+            .iter()
+            .map(|(k, v)| match v {
+                Some(val) => format!("{k}={val}"),
+                None => k.clone(),
+            })
+            .collect();
+
+        let exp_raw = self.editor.expires_edit.text.trim();
+        let expires_at = if exp_raw.is_empty() {
+            None
+        } else {
+            Some(parse_rfc3339_micros(exp_raw).map_err(|e| e.to_string())?)
+        };
+
+        let mut custom_fields: Vec<CustomField> = Vec::new();
+        for cf in &self.editor.custom_fields {
+            let name = cf.name.text.trim().to_owned();
+            if name.is_empty() && cf.value.text.is_empty() {
+                continue;
+            }
+            if name.is_empty() {
+                return Err("Custom field name cannot be empty when a value is entered.".to_owned());
+            }
+            if custom_fields.iter().any(|existing| existing.name == name) {
+                return Err(format!("Duplicate custom field '{name}'."));
+            }
+            custom_fields.push(CustomField {
+                name,
+                kind: if cf.hidden {
+                    CustomFieldKind::Hidden
+                } else {
+                    CustomFieldKind::Text
+                },
+                value: SecretBytes::from_slice(cf.value.text.as_bytes()),
+            });
+        }
+
+        Ok(CollectedEditorMeta {
+            flat_tags,
+            kv_tags,
+            expires_at,
+            custom_fields,
+        })
+    }
+
+    pub(crate) fn execute_destructive_action(&mut self, action: DestructiveAction) {
+        self.active_modal = ActiveModal::None;
+        let rt = Arc::clone(&self.tokio_rt);
+        match action {
+            DestructiveAction::RevokeKey {
+                vault_id,
+                secret_id,
+                expected_key_row_version,
+                ..
+            } => match rt.block_on(self.backend.revoke_key(
+                vault_id,
+                secret_id,
+                expected_key_row_version,
+            )) {
+                Ok(()) => self.set_info("Key revoked."),
+                Err(e) => self.set_error(e),
+            },
+            DestructiveAction::TrashSecret {
+                vault_id,
+                secret_id,
+                expected_row_version,
+                ..
+            } => match rt.block_on(self.backend.trash_secret(
+                vault_id,
+                secret_id,
+                expected_row_version,
+            )) {
+                Ok(()) => self.set_info("Entry moved to trash."),
+                Err(e) => self.set_error(e),
+            },
+            DestructiveAction::TrashGroup {
+                vault_id,
+                folder_id,
+                expected_row_version,
+                ..
+            } => match rt.block_on(self.backend.trash_group(
+                vault_id,
+                folder_id,
+                expected_row_version,
+            )) {
+                Ok(()) => self.set_info("Group moved to trash."),
+                Err(e) => self.set_error(e),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_generated_key_store(
+        &mut self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        title: &str,
+        key_kind: CoreKeyKind,
+        key_body: vaelguard_core::KeyBody,
+        passphrase: Option<&SecretText>,
+        tags: Vec<String>,
+        kv_tags: Vec<(String, Option<String>)>,
+        expires_at: Option<Timestamp>,
+        custom_fields: Vec<CustomField>,
+        existing_passphrase_id: Option<Id>,
+        from_editor: bool,
+    ) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.store_generated_key_body(
+            vault_id,
+            folder_id,
+            title,
+            key_body,
+            passphrase,
+            tags,
+            None,
+            expires_at,
+            existing_passphrase_id,
+        )) {
+            Ok((created, _)) => {
+                if !kv_tags.is_empty() && !self.backend.is_remote_mode() {
+                    let kv_pairs: Vec<(&str, Option<&str>)> = kv_tags
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_deref()))
+                        .collect();
+                    let _ = rt.block_on(
+                        self.backend
+                            .set_secret_tags(vault_id, created.id, &kv_pairs),
+                    );
+                }
+                if !custom_fields.is_empty() && self.backend.has_direct_local_client() {
+                    let _ = rt.block_on(self.backend.set_secret_custom_fields(
+                        vault_id,
+                        created.id,
+                        custom_fields,
+                    ));
+                }
+                self.keygen_modal.wipe_secrets();
+                self.keygen_modal.title_edit.replace_text("");
+                self.keygen_modal.comment_edit.replace_text("");
+                self.active_modal = ActiveModal::None;
+                if from_editor {
+                    let fips_now = self.backend.has_active_fips_session();
+                    self.editor.reset_clean(fips_now);
+                    self.pending_editor_nav = None;
+                    self.switch_pane(RightPaneView::Detail);
+                }
+                self.set_info(format!(
+                    "Generated {} key '{}'.",
+                    key_kind_label(key_kind),
+                    created.path
+                ));
+            }
+            Err(e) => {
+                self.keygen_modal.error = Some(e.to_string());
+                self.set_error(e.to_string());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_import_bundle_store(
+        &mut self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        title: &str,
+        raw_bytes: &Zeroizing<Vec<u8>>,
+        usage_hint: Option<KeyUsage>,
+        pp_source: ImportPassphraseSource,
+        tags: Vec<String>,
+        kv_tags: Vec<(String, Option<String>)>,
+        expires_at: Option<Timestamp>,
+        custom_fields: Vec<CustomField>,
+        from_editor: bool,
+    ) {
+        let rt = Arc::clone(&self.tokio_rt);
+        match rt.block_on(self.backend.import_key_or_cert_bundle(
+            vault_id, folder_id, title, raw_bytes, usage_hint, pp_source, tags, None,
+        )) {
+            Ok(imported) => {
+                if let Some(target) = imported.certificate.as_ref().or(imported.key.as_ref()) {
+                    if !kv_tags.is_empty() && !self.backend.is_remote_mode() {
+                        let kv_pairs: Vec<(&str, Option<&str>)> = kv_tags
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_deref()))
+                            .collect();
+                        let _ = rt
+                            .block_on(self.backend.set_secret_tags(vault_id, target.id, &kv_pairs));
+                    }
+                    if expires_at.is_some() && self.backend.has_direct_local_client() {
+                        let _ = rt.block_on(self.backend.set_secret_expiry(
+                            vault_id,
+                            target.id,
+                            target.disabled,
+                            expires_at,
+                            target.row_version,
+                        ));
+                    }
+                    if !custom_fields.is_empty() && self.backend.has_direct_local_client() {
+                        let _ = rt.block_on(self.backend.set_secret_custom_fields(
+                            vault_id,
+                            target.id,
+                            custom_fields,
+                        ));
+                    }
+                }
+                self.import_modal.wipe_secrets();
+                self.import_modal.file_path_edit.replace_text("");
+                self.import_modal.title_edit.replace_text("");
+                self.active_modal = ActiveModal::None;
+                if from_editor {
+                    let fips_now = self.backend.has_active_fips_session();
+                    self.editor.reset_clean(fips_now);
+                    self.pending_editor_nav = None;
+                    self.switch_pane(RightPaneView::Detail);
+                }
+                let imported_path = imported
+                    .certificate
+                    .as_ref()
+                    .or(imported.key.as_ref())
+                    .map(|s| s.path.as_str())
+                    .unwrap_or("imported");
+                self.set_info(format!("Imported '{imported_path}'."));
+            }
+            Err(e) => {
+                self.import_modal.error = Some(e.to_string());
+                self.set_error(e.to_string());
+            }
+        }
+    }
+
     pub(crate) fn submit_keygen_modal(&mut self, from_editor: bool) {
+        if self.bg_busy_label.is_some() {
+            return;
+        }
         self.keygen_modal.error = None;
         let Some(vault_id) = self.backend.selected_vault_id() else {
             self.keygen_modal.error = Some("Select a vault first.".to_owned());
@@ -1346,33 +1745,75 @@ impl DesktopApp {
         };
         let usage = self.keygen_modal.usage;
         let kk = self.keygen_modal.key_kind;
+        let fips = self.backend.has_active_fips_session();
 
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.generate_and_store_key(
-            vault_id,
-            folder_id,
-            &title,
-            kk,
-            usage,
-            &comment,
-            pp_opt.as_ref(),
-            Vec::new(),
-            None,
-        )) {
-            Ok((created, _)) => {
-                self.keygen_modal.wipe_secrets();
-                self.keygen_modal.title_edit.replace_text("");
-                self.keygen_modal.comment_edit.replace_text("");
-                self.active_modal = ActiveModal::None;
-                if from_editor {
-                    self.editor.wipe_secrets();
-                    self.switch_pane(RightPaneView::Detail);
+        let (tags, kv_tags, expires_at, custom_fields, existing_pp_id) = if from_editor {
+            match self.collect_editor_metadata() {
+                Ok(meta) => (
+                    meta.flat_tags,
+                    meta.kv_tags,
+                    meta.expires_at,
+                    meta.custom_fields,
+                    self.editor.key_passphrase_secret_id,
+                ),
+                Err(msg) => {
+                    self.keygen_modal.error = Some(msg);
+                    return;
                 }
-                self.set_info(format!(
-                    "Generated {} key '{}'.",
-                    key_kind_label(kk),
-                    created.path
-                ));
+            }
+        } else {
+            (Vec::new(), Vec::new(), None, Vec::new(), None)
+        };
+
+        if let Some(waker) = self.waker.clone() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.bg_task_rx = Some(rx);
+            self.bg_busy_label = Some(format!("Generating {} key…", key_kind_label(kk)));
+            let comment_owned = comment;
+            self.tokio_rt.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    vaelguard_seal::generate_key(kk, usage, &comment_owned, fips)
+                })
+                .await
+                .map_err(|_| vaelguard_client::ClientError::Io("key generation task failed"))
+                .and_then(|inner| inner.map_err(vaelguard_client::ClientError::from));
+                let _ = tx.send(BgTaskOutcome::KeyGen {
+                    vault_id,
+                    folder_id,
+                    title,
+                    key_kind: kk,
+                    passphrase: pp_opt,
+                    tags,
+                    kv_tags,
+                    expires_at,
+                    custom_fields,
+                    existing_passphrase_id: existing_pp_id,
+                    from_editor,
+                    result: res,
+                });
+                waker();
+            });
+            return;
+        }
+
+        let res = vaelguard_seal::generate_key(kk, usage, &comment, fips)
+            .map_err(vaelguard_client::ClientError::from);
+        match res {
+            Ok(key_body) => {
+                self.finish_generated_key_store(
+                    vault_id,
+                    folder_id,
+                    &title,
+                    kk,
+                    key_body,
+                    pp_opt.as_ref(),
+                    tags,
+                    kv_tags,
+                    expires_at,
+                    custom_fields,
+                    existing_pp_id,
+                    from_editor,
+                );
             }
             Err(e) => {
                 self.keygen_modal.error = Some(e.to_string());
@@ -1424,6 +1865,9 @@ impl DesktopApp {
     }
 
     pub(crate) fn submit_import_modal(&mut self) {
+        if self.bg_busy_label.is_some() {
+            return;
+        }
         self.import_modal.error = None;
         let Some(vault_id) = self.backend.selected_vault_id() else {
             self.import_modal.error = Some("Select a vault first.".to_owned());
@@ -1434,11 +1878,12 @@ impl DesktopApp {
             self.import_modal.error = Some("File path is required.".to_owned());
             return;
         }
-        let title = self.import_modal.title_edit.text.trim().to_owned();
-        let folder_id = if matches!(
+        let from_editor = matches!(
             self.pane,
             RightPaneView::NewEntry | RightPaneView::NewVersion
-        ) {
+        );
+        let title = self.import_modal.title_edit.text.trim().to_owned();
+        let folder_id = if from_editor {
             self.editor.folder_id
         } else {
             self.backend.selected_folder_id()
@@ -1476,36 +1921,74 @@ impl DesktopApp {
         } else {
             title
         };
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.import_key_or_cert_file(
-            vault_id,
-            folder_id,
-            &title_fallback,
-            &PathBuf::from(&path_str),
-            usage_hint,
-            pp_source,
-            Vec::new(),
-            None,
-        )) {
-            Ok(imported) => {
-                self.import_modal.wipe_secrets();
-                self.import_modal.file_path_edit.replace_text("");
-                self.import_modal.title_edit.replace_text("");
-                self.active_modal = ActiveModal::None;
-                if matches!(
-                    self.pane,
-                    RightPaneView::NewEntry | RightPaneView::NewVersion
-                ) {
-                    self.editor.wipe_secrets();
-                    self.switch_pane(RightPaneView::Detail);
+
+        let (tags, kv_tags, expires_at, custom_fields) = if from_editor {
+            match self.collect_editor_metadata() {
+                Ok(meta) => (
+                    meta.flat_tags,
+                    meta.kv_tags,
+                    meta.expires_at,
+                    meta.custom_fields,
+                ),
+                Err(msg) => {
+                    self.import_modal.error = Some(msg);
+                    return;
                 }
-                let imported_path = imported
-                    .certificate
-                    .as_ref()
-                    .or(imported.key.as_ref())
-                    .map(|s| s.path.as_str())
-                    .unwrap_or("imported");
-                self.set_info(format!("Imported '{imported_path}'."));
+            }
+        } else {
+            (Vec::new(), Vec::new(), None, Vec::new())
+        };
+
+        let path_buf = PathBuf::from(&path_str);
+        if let Err(e) = validate_config_path(&path_buf) {
+            self.import_modal.error = Some(e.to_string());
+            return;
+        }
+
+        if let Some(waker) = self.waker.clone() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.bg_task_rx = Some(rx);
+            self.bg_busy_label = Some("Importing key/certificate…".to_owned());
+            self.tokio_rt.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    read_bounded_zeroizing(&path_buf, MAX_CRYPTO_FILE_BYTES)
+                })
+                .await
+                .map_err(|_| vaelguard_client::ClientError::Io("import file read task failed"))
+                .and_then(|inner| inner);
+                let _ = tx.send(BgTaskOutcome::ImportBytes {
+                    vault_id,
+                    folder_id,
+                    title: title_fallback,
+                    usage_hint,
+                    pp_source,
+                    tags,
+                    kv_tags,
+                    expires_at,
+                    custom_fields,
+                    from_editor,
+                    result: res,
+                });
+                waker();
+            });
+            return;
+        }
+
+        match read_bounded_zeroizing(&path_buf, MAX_CRYPTO_FILE_BYTES) {
+            Ok(raw) => {
+                self.finish_import_bundle_store(
+                    vault_id,
+                    folder_id,
+                    &title_fallback,
+                    &raw,
+                    usage_hint,
+                    pp_source,
+                    tags,
+                    kv_tags,
+                    expires_at,
+                    custom_fields,
+                    from_editor,
+                );
             }
             Err(e) => {
                 self.import_modal.error = Some(e.to_string());
@@ -1630,32 +2113,6 @@ impl DesktopApp {
         }
     }
 
-    pub(crate) fn trash_group_modal(&mut self, folder_id: Id) {
-        self.group_modal.error = None;
-        let Some(vault_id) = self.backend.selected_vault_id() else {
-            return;
-        };
-        let Some(rv) = self
-            .backend
-            .folders()
-            .iter()
-            .find(|f| f.id == folder_id)
-            .map(|f| f.row_version)
-        else {
-            return;
-        };
-        let rt = Arc::clone(&self.tokio_rt);
-        match rt.block_on(self.backend.trash_group(vault_id, folder_id, rv)) {
-            Ok(()) => {
-                self.active_modal = ActiveModal::None;
-                self.set_info("Group moved to trash.");
-            }
-            Err(e) => {
-                self.group_modal.error = Some(e.to_string());
-            }
-        }
-    }
-
     pub(crate) fn submit_create_and_link_passkey(&mut self, login_id: Id) {
         self.passkey_modal.error = None;
         let Some(vault_id) = self.backend.selected_vault_id() else {
@@ -1677,7 +2134,19 @@ impl DesktopApp {
         } else {
             PasskeyAlg::Es256
         };
-        let folder_id = self.backend.selected_folder_id();
+        let folder_id = self
+            .backend
+            .selected_detail()
+            .filter(|d| d.secret.id == login_id)
+            .and_then(|d| d.secret.folder_id)
+            .or_else(|| {
+                self.backend
+                    .all_vault_secrets()
+                    .iter()
+                    .find(|item| item.id == login_id)
+                    .and_then(|item| item.folder_id)
+            })
+            .or_else(|| self.backend.selected_folder_id());
         let rt = Arc::clone(&self.tokio_rt);
         match rt.block_on(self.backend.create_and_link_passkey_to_login(
             vault_id, login_id, folder_id, &rp_id, &rp_name, &user_name, alg,
