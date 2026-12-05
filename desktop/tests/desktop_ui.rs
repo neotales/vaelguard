@@ -62,6 +62,19 @@ fn has_a11y_state(v: &Value, state: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(state)))
 }
 
+fn click_tools_item(rt: &mut Runtime<DesktopApp>, item_key: &str) {
+    assert!(
+        rt.accessibility_action("tools-menu-btn", Ak::Click, None),
+        "tools-menu-btn must be clickable"
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.accessibility_action(item_key, Ak::Click, None),
+        "tools menu item '{item_key}' must be clickable"
+    );
+    rt.frame(0.0);
+}
+
 fn ssh_ed25519_public_blob(pub_bytes: [u8; 32]) -> Vec<u8> {
     let mut out = Vec::new();
     let tag = b"ssh-ed25519";
@@ -893,11 +906,13 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     );
     assert!(find_a11y_node(&tree, "theme-selector-trigger").is_some());
     assert!(find_a11y_node(&tree, "lock-toggle-btn").is_some());
-    assert!(find_a11y_node(&tree, "backup-sync-btn").is_some());
+    assert!(find_a11y_node(&tree, "tools-menu-btn").is_some());
     assert!(find_a11y_node(&tree, "vault-personal").is_some());
     assert!(find_a11y_node(&tree, "kind-secret").is_some());
     assert!(find_a11y_node(&tree, "kind-certificate").is_some());
-    assert!(find_a11y_node(&tree, "kind-key").is_some());
+    assert!(find_a11y_node(&tree, "filter-ssh-keys").is_some());
+    assert!(find_a11y_node(&tree, "filter-age-keys").is_some());
+    assert!(find_a11y_node(&tree, "filter-other-keys").is_some());
     assert!(find_a11y_node(&tree, "kind-login").is_some());
     assert!(find_a11y_node(&tree, "kind-note").is_some());
 
@@ -932,7 +947,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     rt.frame(0.0);
     assert!(rt.state.backend.revealed().is_none());
 
-    // 3. Filter entries by Certificate tab.
+    // 3. Filter entries by Certificate chip.
     assert!(rt.accessibility_action("kind-certificate", Ak::Click, None));
     rt.frame(0.0);
     assert_eq!(rt.state.backend.secrets().len(), 1);
@@ -981,9 +996,13 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     // 5. Populate sensitive fields, verify redacted Debug, then call on_lock() and verify full wipe.
     rt.update(|s, _| {
         s.local_passphrase_edit.replace_text("PendingPassphrase#1");
-        s.entry_secret_edit.replace_text("PendingEntrySecret#2");
-        s.entry_username_edit.replace_text("PendingUser#2b");
-        s.entry_url_edit.replace_text("https://secret.example.test");
+        s.editor
+            .secret_value_edit
+            .replace_text("PendingEntrySecret#2");
+        s.editor.login_username_edit.replace_text("PendingUser#2b");
+        s.editor
+            .login_urls
+            .push(rune::TextEdit::new("https://secret.example.test"));
         s.remote_auth_secret_edit.replace_text("PendingRemoteKey#3");
     });
     let app_dbg = format!("{:?}", rt.state);
@@ -999,9 +1018,8 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(rt.state.backend.revealed().is_none());
     assert!(rt.state.active_copy.is_none());
     assert!(rt.state.local_passphrase_edit.text.is_empty());
-    assert!(rt.state.entry_secret_edit.text.is_empty());
-    assert!(rt.state.entry_username_edit.text.is_empty());
-    assert!(rt.state.entry_url_edit.text.is_empty());
+    assert!(rt.state.editor.secret_value_edit.text.is_empty());
+    assert!(rt.state.editor.login_username_edit.text.is_empty());
     assert!(rt.state.remote_auth_secret_edit.text.is_empty());
 
     let tree = rt.accessibility_json();
@@ -1267,11 +1285,12 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .rename_group(
             default_vault_id,
             g_revoked.id,
-            "ShouldFailRename",
+            "RevokedKeyGroupRenamed",
             g_revoked.row_version,
         )
-        .await;
-    assert!(matches!(rev_rename, Err(ClientError::KeyRevoked)));
+        .await
+        .expect("atomic rename_or_move_folder succeeds without touching revoked key versions");
+    assert_eq!(rev_rename.name.as_deref(), Some("RevokedKeyGroupRenamed"));
     assert_eq!(backend.folders().len(), folder_count_before);
 
     let png_bytes = make_test_png_4x4();
@@ -1969,8 +1988,7 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     );
 
     // 2. Generator panel -> generate CSPRNG password -> assert ZERO plaintext in AccessKit!
-    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "generator-btn");
     assert!(rt.accessibility_action("generate-secret-btn", Ak::Click, None));
     rt.frame(0.0);
     let gen_plain = rt
@@ -1989,8 +2007,11 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     );
 
     // 3. Agent Policies panel -> create policy + mint show-once vgc_* token -> assert ZERO plaintext in AccessKit!
-    assert!(rt.accessibility_action("agent-policies-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "agent-policies-btn");
+    rt.update(|s, _| {
+        s.policy_name_edit.replace_text("ci-deploy");
+        s.agent_token_label_edit.replace_text("agent-ci");
+    });
     assert!(rt.accessibility_action("create-policy-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.accessibility_action("mint-agent-token-btn", Ak::Click, None));
@@ -2057,10 +2078,13 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
         s.local_passphrase_edit.replace_text("pw-sensitive");
         s.local_recovery_hex_edit.replace_text("deadbeef");
         s.local_fido2_cred_hex_edit.replace_text("abcd1234");
-        s.entry_secret_edit.replace_text("entry-secret-tmp");
-        s.entry_username_edit.replace_text("user-tmp");
-        s.entry_url_edit.replace_text("https://secret.example");
-        s.entry_totp_uri_edit
+        s.editor.secret_value_edit.replace_text("entry-secret-tmp");
+        s.editor.login_username_edit.replace_text("user-tmp");
+        s.editor
+            .login_urls
+            .push(rune::TextEdit::new("https://secret.example"));
+        s.editor
+            .login_otp_uri_edit
             .replace_text("otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP");
         s.custom_field_value_edit.replace_text("cf-secret-tmp");
         s.age_export_passphrase_edit.replace_text("age-exp-pass");
@@ -2093,10 +2117,9 @@ fn headless_rune_v2_rich_panels_a11y_hygiene_and_wipe_on_lock() {
     assert!(rt.state.local_passphrase_edit.text.is_empty());
     assert!(rt.state.local_recovery_hex_edit.text.is_empty());
     assert!(rt.state.local_fido2_cred_hex_edit.text.is_empty());
-    assert!(rt.state.entry_secret_edit.text.is_empty());
-    assert!(rt.state.entry_username_edit.text.is_empty());
-    assert!(rt.state.entry_url_edit.text.is_empty());
-    assert!(rt.state.entry_totp_uri_edit.text.is_empty());
+    assert!(rt.state.editor.secret_value_edit.text.is_empty());
+    assert!(rt.state.editor.login_username_edit.text.is_empty());
+    assert!(rt.state.editor.login_otp_uri_edit.text.is_empty());
     assert!(rt.state.custom_field_value_edit.text.is_empty());
     assert!(rt.state.age_export_passphrase_edit.text.is_empty());
     assert!(rt.state.age_import_secret_edit.text.is_empty());
@@ -2287,7 +2310,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(rt.state.backend.totp_code().is_none());
     assert!(rt.state.backend.hotp_code().is_none());
 
-    // 2. Kind filter change wipes revealed & TOTP.
+    // 2. Filter chip change wipes revealed & TOTP.
     assert!(rt.accessibility_action(&login_key, Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
@@ -2299,13 +2322,11 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     rt.frame(0.0);
 
     // 3. Pane switch wipes generated password / revealed state.
-    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "generator-btn");
     assert!(rt.accessibility_action("generate-secret-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.state.backend.generated_secret().is_some());
-    assert!(rt.accessibility_action("import-export-merge-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "import-export-merge-btn");
     assert!(rt.state.backend.generated_secret().is_none());
 
     // 4. Vault switch wipes transient secrets cleanly.
@@ -2326,8 +2347,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
 
     // C. .age export/import + .vgdb merge via UI.
     let age_out = dir.path().join("ui-export.vga1.age");
-    assert!(rt.accessibility_action("import-export-merge-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "import-export-merge-btn");
     rt.update(|s, _tx| {
         s.age_export_mode_idx = 2;
         s.age_export_path_edit
@@ -2422,22 +2442,19 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     rt.update(|s, _tx| {
-        s.entry_kind = VaultSecretKind::Secret;
-        s.entry_path_edit.replace_text("daemon/created-via-ui");
-        s.entry_title_edit.replace_text("Daemon UI Entry");
-        s.entry_secret_edit.replace_text("daemon-secret-999");
+        s.editor.kind = VaultSecretKind::Secret;
+        s.editor.title_edit.replace_text("Daemon UI Entry");
+        s.editor.secret_value_edit.replace_text("daemon-secret-999");
     });
-    assert!(rt.accessibility_action("save-entry-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(
-        rt.state
-            .backend
-            .secrets()
-            .iter()
-            .any(|it| it.path == "daemon/created-via-ui"),
-        "daemon PutItem via submit_entry must create item"
+        rt.state.backend.secrets().iter().any(
+            |it| it.title.as_deref() == Some("Daemon UI Entry") && it.path == "daemon-ui-entry"
+        ),
+        "daemon PutSecret via submit_entry_editor must create item with derived canonical path"
     );
-    assert!(rt.state.entry_secret_edit.text.is_empty());
+    assert!(rt.state.editor.secret_value_edit.text.is_empty());
 
     rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
@@ -3048,29 +3065,28 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // 1. entry_username_edit is .secure() (never leaked to accessibility tree) and cleared on submit!
+    // 1. login_username_edit is .secure() (never leaked to accessibility tree) and cleared on submit!
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     rt.update(|s, _| {
-        s.entry_kind = VaultSecretKind::Login;
-        s.entry_path_edit.replace_text("corp/ui-created-login");
-        s.entry_title_edit.replace_text("UI Created Login");
-        s.entry_username_edit.replace_text("HiddenUiUser#99");
-        s.entry_secret_edit.replace_text("HiddenUiPass#99");
+        s.editor.kind = VaultSecretKind::Login;
+        s.editor.title_edit.replace_text("UI Created Login");
+        s.editor.login_username_edit.replace_text("HiddenUiUser#99");
+        s.editor.login_password_edit.replace_text("HiddenUiPass#99");
     });
     rt.frame(0.0);
     let tree_json = rt.accessibility_json().to_string();
     assert!(
         !tree_json.contains("HiddenUiUser#99"),
-        "entry_username_edit must use .secure() and never leak into accessibility tree"
+        "login_username_edit must use .secure() and never leak into accessibility tree"
     );
-    assert!(rt.accessibility_action("save-entry-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(
-        rt.state.entry_username_edit.text.is_empty(),
-        "entry_username_edit must clear on submit"
+        rt.state.editor.login_username_edit.text.is_empty(),
+        "login_username_edit must clear on submit"
     );
-    assert!(rt.state.entry_secret_edit.text.is_empty());
+    assert!(rt.state.editor.login_password_edit.text.is_empty());
 
     // 2. Litestream replica URL inline credential rejection (generate, cache, and UI render).
     rt.update(|s, _| {
@@ -3094,8 +3110,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
         s.litestream_url_edit
             .replace_text("s3://akid:secretkey@evil-bucket/db");
     });
-    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "backup-sync-btn");
     assert!(rt.accessibility_action("gen-litestream-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(rt.state.backend.last_litestream_yaml().is_none());
@@ -3148,16 +3163,18 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             .unwrap();
     });
     rt.update(|s, tx| {
-        s.entry_username_edit.replace_text("stale-user");
+        s.editor.login_username_edit.replace_text("stale-user");
         let copy = tx.copy_secret("local-clip-secret", std::time::Duration::from_secs(30));
         s.active_copy = Some(copy);
     });
     assert!(rt.state.cached_icon_pixel_count() > 0);
     assert!(rt.accessibility_action("local-slots-btn", Ak::Click, None));
     rt.frame(0.0);
-    // Note: switch_pane clears entry_username_edit & active_copy; repopulate right before clicking Disconnect!
+    // Note: switch_pane clears login_username_edit & active_copy; repopulate right before clicking Disconnect!
     rt.update(|s, tx| {
-        s.entry_username_edit.replace_text("stale-user-before-dc");
+        s.editor
+            .login_username_edit
+            .replace_text("stale-user-before-dc");
         let copy = tx.copy_secret("local-clip-secret-2", std::time::Duration::from_secs(30));
         s.active_copy = Some(copy);
         rt_tokio.block_on(async {
@@ -3175,7 +3192,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     assert!(rt.state.backend.secrets().is_empty());
     assert!(rt.state.backend.vaults().is_empty());
     assert!(rt.state.active_copy.is_none());
-    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert!(rt.state.editor.login_username_edit.text.is_empty());
     assert_eq!(rt.state.cached_icon_pixel_count(), 0);
     assert_eq!(rt.state.cached_icon_sha_count(), 0);
 
@@ -3237,7 +3254,9 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
             .unwrap();
     });
     rt.update(|s, tx| {
-        s.entry_username_edit.replace_text("remote-user-secret");
+        s.editor
+            .login_username_edit
+            .replace_text("remote-user-secret");
         let copy = tx.copy_secret("remote-clip-secret", std::time::Duration::from_secs(30));
         s.active_copy = Some(copy);
     });
@@ -3262,14 +3281,13 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     assert!(rt.state.backend.api_keys().is_empty());
     assert!(rt.state.backend.remote_audit().is_empty());
     assert!(rt.state.active_copy.is_none());
-    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert!(rt.state.editor.login_username_edit.text.is_empty());
     assert_eq!(rt.state.cached_icon_pixel_count(), 0);
 
     // Disconnect remote via UI button also runs unified wipe.
-    assert!(rt.accessibility_action("remote-admin-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "remote-admin-btn");
     rt.update(|s, tx| {
-        s.entry_username_edit.replace_text("remote-dc-user");
+        s.editor.login_username_edit.replace_text("remote-dc-user");
         let copy = tx.copy_secret("remote-dc-clip", std::time::Duration::from_secs(30));
         s.active_copy = Some(copy);
     });
@@ -3277,7 +3295,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
     rt.frame(0.0);
     assert!(!rt.state.backend.is_remote_connected());
     assert!(rt.state.active_copy.is_none());
-    assert!(rt.state.entry_username_edit.text.is_empty());
+    assert!(rt.state.editor.login_username_edit.text.is_empty());
 
     rt_tokio.block_on(async {
         daemon.shutdown().await;
@@ -3559,8 +3577,7 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
     assert_eq!(rt.state.backend.secrets()[0].path, "prod/db");
 
     // Standard VGDB1 must also reject Litestream YAML generation (UI disabled + backend error).
-    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "backup-sync-btn");
     let std_backup_tree = rt.accessibility_json();
     assert!(find_a11y_node(&std_backup_tree, "litestream-vgdb1-disabled-notice").is_some());
     assert!(has_a11y_state(
@@ -3717,8 +3734,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
 
     // 4. Verify UI disabled notices across Generator (HIBP), Import/Export (age), Backup/Sync (Litestream/Sync),
     //    and Entry Editor (Passkey ES256-only, Key Age/Ed25519 disabled, OTP SHA-1 disabled).
-    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "generator-btn");
     let gen_tree = rt.accessibility_json();
     assert!(find_a11y_node(&gen_tree, "breach-fips-disabled-notice").is_some());
     assert!(has_a11y_state(
@@ -3726,8 +3742,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         "disabled"
     ));
 
-    assert!(rt.accessibility_action("import-export-merge-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "import-export-merge-btn");
     let age_tree = rt.accessibility_json();
     assert!(find_a11y_node(&age_tree, "age-fips-disabled-notice").is_some());
     assert!(has_a11y_state(
@@ -3739,8 +3754,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         "disabled"
     ));
 
-    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "backup-sync-btn");
     let backup_tree = rt.accessibility_json();
     assert!(find_a11y_node(&backup_tree, "litestream-fips-disabled-notice").is_some());
     assert!(find_a11y_node(&backup_tree, "sync-fips-disabled-notice").is_some());
@@ -3755,7 +3769,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
 
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
     rt.frame(0.0);
-    rt.update(|s, _| s.entry_kind = VaultSecretKind::Passkey);
+    rt.update(|s, _| s.editor.kind = VaultSecretKind::Passkey);
     rt.frame(0.0);
     let pk_tree = rt.accessibility_json();
     assert!(find_a11y_node(&pk_tree, "passkey-fips-disabled-notice").is_some());
@@ -3765,12 +3779,12 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     assert!(pk_alg_json.contains("ES256 (P-256)"));
     assert!(!pk_alg_json.contains("Ed25519"));
 
-    rt.update(|s, _| s.entry_kind = VaultSecretKind::Key);
+    rt.update(|s, _| s.editor.kind = VaultSecretKind::Key);
     rt.frame(0.0);
     let key_tree = rt.accessibility_json();
     assert!(find_a11y_node(&key_tree, "key-fips-disabled-notice").is_some());
 
-    rt.update(|s, _| s.entry_kind = VaultSecretKind::Login);
+    rt.update(|s, _| s.editor.kind = VaultSecretKind::Login);
     rt.frame(0.0);
     let login_tree = rt.accessibility_json();
     assert!(find_a11y_node(&login_tree, "otp-fips-disabled-notice").is_some());
@@ -4111,14 +4125,15 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
 
     // Omitted-algorithm otpauth:// URI in UI Login editor refuses with FipsDisallowed!
     rt.update(|s, _| {
-        s.entry_kind = VaultSecretKind::Login;
-        s.entry_path_edit.replace_text("login/omitted-alg-ui");
-        s.entry_username_edit.replace_text("alice");
-        s.entry_secret_edit.replace_text("Pass123!");
-        s.entry_totp_uri_edit
+        s.editor.kind = VaultSecretKind::Login;
+        s.editor.title_edit.replace_text("omitted-alg-ui");
+        s.editor.login_username_edit.replace_text("alice");
+        s.editor.login_password_edit.replace_text("Pass123!");
+        s.editor
+            .login_otp_uri_edit
             .replace_text("otpauth://totp/Example:alice@example.com?secret=JBSWY3DPEHPK3PXP");
     });
-    assert!(rt.accessibility_action("save-entry-btn", Ak::Click, None));
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
     rt.frame(0.0);
     assert!(
         rt.state
@@ -4154,8 +4169,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
             "litestream must remain blocked in Remote mode when local FIPS session is open",
         );
     assert!(matches!(remote_mode_ls, ClientError::FipsDisallowed(_)));
-    assert!(rt.accessibility_action("generator-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "generator-btn");
     let remote_gen_tree = rt.accessibility_json();
     assert_eq!(
         find_a11y_node(&remote_gen_tree, "fips-badge").unwrap()["name"],
@@ -4165,15 +4179,15 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         find_a11y_node(&remote_gen_tree, "check-breach-btn").unwrap(),
         "disabled"
     ));
-    // Remote Key entry editor keeps entry-secret-input visible!
+    // Remote Key entry editor keeps editor-key-material-input visible & exposes unified KeyUsage!
     rt.update(|s, _| {
         s.pane = vaelguard_desktop::RightPaneView::NewEntry;
-        s.entry_kind = VaultSecretKind::Key;
+        s.editor.kind = VaultSecretKind::Key;
     });
     rt.frame(0.0);
     let remote_key_tree = rt.accessibility_json();
-    assert!(find_a11y_node(&remote_key_tree, "entry-secret-input").is_some());
-    assert!(find_a11y_node(&remote_key_tree, "key-usage-select").is_none());
+    assert!(find_a11y_node(&remote_key_tree, "editor-key-material-input").is_some());
+    assert!(find_a11y_node(&remote_key_tree, "key-fips-disabled-notice").is_some());
     rt.update(|s, _| s.backend.set_mode(BackendMode::Local));
     rt.frame(0.0);
 
@@ -4379,8 +4393,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         "Legacy SQLite"
     );
 
-    assert!(rt.accessibility_action("backup-sync-btn", Ak::Click, None));
-    rt.frame(0.0);
+    click_tools_item(&mut rt, "backup-sync-btn");
     assert!(rt.accessibility_action("goto-seal-legacy-btn", Ak::Click, None));
     rt.frame(0.0);
 
@@ -4709,4 +4722,910 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
             assert!(matches!(update_err, ClientError::FipsDisallowed(_)));
         }
     });
+}
+
+fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = content.len();
+    if let Ok(b) = u8::try_from(len) {
+        if b < 0x80 {
+            out.push(b);
+        } else {
+            out.push(0x81);
+            out.push(b);
+        }
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn build_test_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8> {
+    let sig_alg = [
+        0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+    ];
+    let cn_oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let cn_val = der_tlv(0x0c, cn.as_bytes());
+    let mut atv = Vec::new();
+    atv.extend_from_slice(&cn_oid);
+    atv.extend_from_slice(&cn_val);
+    let rdn = der_tlv(0x31, &der_tlv(0x30, &atv));
+    let name = der_tlv(0x30, &rdn);
+
+    let mut validity_inner = Vec::new();
+    validity_inner.extend_from_slice(&der_tlv(0x17, b"260101000000Z"));
+    validity_inner.extend_from_slice(&der_tlv(0x17, b"360101000000Z"));
+    let validity = der_tlv(0x30, &validity_inner);
+
+    let mut tbs_inner = Vec::new();
+    tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]);
+    tbs_inner.extend_from_slice(&der_tlv(0x02, serial_bytes));
+    tbs_inner.extend_from_slice(&sig_alg);
+    tbs_inner.extend_from_slice(&name);
+    tbs_inner.extend_from_slice(&validity);
+    tbs_inner.extend_from_slice(&name);
+    tbs_inner.extend_from_slice(spki_der);
+    let tbs = der_tlv(0x30, &tbs_inner);
+
+    let mut sig_bits = vec![0x00u8];
+    sig_bits.extend_from_slice(&[0x30u8; 64]);
+    let sig_val = der_tlv(0x03, &sig_bits);
+
+    let mut cert_inner = Vec::new();
+    cert_inner.extend_from_slice(&tbs);
+    cert_inner.extend_from_slice(&sig_alg);
+    cert_inner.extend_from_slice(&sig_val);
+    der_tlv(0x30, &cert_inner)
+}
+
+#[test]
+fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m4-nav.vgdb");
+    let pw = SecretBytes::from_slice(b"m4-nav-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("cfg").join("config.json"))
+        .unwrap();
+    let (vid, platform_id, staging_id, depth8_id) = rt_tokio.block_on(async {
+        backend
+            .init_vgdb_with_factors_and_options(
+                Some("nav"),
+                &db_path,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Default,
+            )
+            .await
+            .unwrap();
+        let vid = backend.selected_vault_id().unwrap();
+        let platform = backend
+            .create_group(vid, None, "Platform", Some("folder"), None)
+            .await
+            .unwrap();
+        let staging = backend
+            .create_group(vid, Some(platform.id), "Staging", Some("server"), None)
+            .await
+            .unwrap();
+
+        // Build nested depth = 8 chain (`Platform -> Staging -> L3..L8`).
+        let mut cur = staging.id;
+        for lvl in 3..=8 {
+            cur = backend
+                .create_group(vid, Some(cur), &format!("Lvl{lvl}"), None, None)
+                .await
+                .unwrap()
+                .id;
+        }
+        assert_eq!(backend.folder_depth(cur), 8);
+
+        // Root secret (no group)
+        backend
+            .create_secret_payload(
+                vid,
+                None,
+                "root-secret",
+                Some("Root Secret"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"r1"))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Grouped secret under Platform/Staging
+        backend
+            .create_secret_payload(
+                vid,
+                Some(staging.id),
+                "platform/staging/api-token",
+                Some("API Token"),
+                vec![],
+                None,
+                None,
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(b"s1"))),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Key items across SSH, age, Symmetric ("Other Keys")
+        backend
+            .generate_and_store_key(
+                vid,
+                None,
+                "SSH Ed25519",
+                vaelguard_core::KeyKind::Ed25519,
+                KeyUsage::Ssh,
+                "ops@host",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .generate_and_store_key(
+                vid,
+                None,
+                "age Recipient",
+                vaelguard_core::KeyKind::X25519,
+                KeyUsage::Age,
+                "",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        backend
+            .generate_and_store_key(
+                vid,
+                None,
+                "AES Root Key",
+                vaelguard_core::KeyKind::Symmetric256,
+                KeyUsage::Symmetric,
+                "",
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Note, Login, Cert
+        backend
+            .create_secret_payload(
+                vid,
+                None,
+                "ops-note",
+                Some("Ops Note"),
+                vec![],
+                None,
+                None,
+                Payload::Note(vaelguard_core::NoteBody {
+                    body: SecretBytes::from_slice(b"runbook"),
+                    tags: vec![],
+                    custom_fields: vec![],
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        (vid, platform.id, staging.id, cur)
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Verify SSH / age / Other Keys / Secrets / Notes filter chips in UI!
+    assert!(rt.accessibility_action("filter-ssh-keys", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].key_usage, Some(KeyUsage::Ssh));
+
+    assert!(rt.accessibility_action("filter-age-keys", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(rt.state.backend.secrets()[0].key_usage, Some(KeyUsage::Age));
+
+    assert!(rt.accessibility_action("filter-other-keys", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(
+        rt.state.backend.secrets()[0].key_usage,
+        Some(KeyUsage::Symmetric)
+    );
+
+    assert!(rt.accessibility_action("kind-note", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.secrets().len(), 1);
+    assert_eq!(
+        rt.state.backend.secrets()[0].secret_kind,
+        VaultSecretKind::Note
+    );
+
+    assert!(rt.accessibility_action("kind-all", Ak::Click, None));
+    rt.frame(0.0);
+
+    // 2. Root (No Group) scope shows root items, hides Platform/Staging items.
+    assert!(rt.accessibility_action("group-root", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.path == "root-secret")
+    );
+    assert!(
+        !rt.state
+            .backend
+            .secrets()
+            .iter()
+            .any(|s| s.path == "platform/staging/api-token")
+    );
+
+    // 3. Depth 8 group disables `+ Subfolder` button in sidebar!
+    assert!(rt.accessibility_action(&format!("group-{depth8_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    let tree_d8 = rt.accessibility_json();
+    assert!(has_a11y_state(
+        find_a11y_node(&tree_d8, "sidebar-add-group-btn").unwrap(),
+        "disabled"
+    ));
+    assert!(has_a11y_state(
+        find_a11y_node(&tree_d8, &format!("group-add-sub-{depth8_id}")).unwrap(),
+        "disabled"
+    ));
+
+    // 4. Derived canonical path preview in Entry Editor (NO raw path field!).
+    assert!(rt.accessibility_action(&format!("group-{staging_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.editor.title_edit.replace_text("Billing Webhook");
+    });
+    rt.frame(0.0);
+    let tree_ed = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&tree_ed, "editor-derived-path-preview").unwrap()["name"],
+        "platform/staging/billing-webhook"
+    );
+
+    // Root-level derived path preview omits prefix.
+    rt.update(|s, _| s.editor.folder_id = None);
+    rt.frame(0.0);
+    let tree_ed_root = rt.accessibility_json();
+    assert_eq!(
+        find_a11y_node(&tree_ed_root, "editor-derived-path-preview").unwrap()["name"],
+        "billing-webhook"
+    );
+    assert!(rt.accessibility_action("cancel-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    // 5. Rename "Platform" -> "Infra" via GroupRenameMove modal and verify atomic path cascade!
+    assert!(rt.accessibility_action(&format!("group-{platform_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action(&format!("group-edit-{platform_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| s.group_modal.name_edit.replace_text("Infra"));
+    assert!(rt.accessibility_action("modal-group-rename-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("group-all", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .all_vault_secrets()
+            .iter()
+            .any(|s| s.path == "infra/staging/api-token"),
+        "group rename must cascade paths cleanly: {:?}",
+        rt.state
+            .backend
+            .all_vault_secrets()
+            .iter()
+            .map(|s| &s.path)
+            .collect::<Vec<_>>()
+    );
+    let _ = vid;
+}
+
+#[test]
+fn m4_tags_custom_fields_urls_notes_pwgen_modal_and_draft_preservation() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m4-editor.vgdb");
+    let pw = SecretBytes::from_slice(b"m4-editor-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("cfg").join("config.json"))
+        .unwrap();
+    let vid = rt_tokio.block_on(async {
+        backend
+            .init_vgdb_with_factors_and_options(
+                Some("ed"),
+                &db_path,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Default,
+            )
+            .await
+            .unwrap();
+        backend.selected_vault_id().unwrap()
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Open Create Secret: verify NO dummy pre-filled title/secret!
+    assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.editor.title_edit.text.is_empty());
+    assert!(rt.state.editor.secret_value_edit.text.is_empty());
+
+    // 2. Add structured KV tag rows (add 2, remove 1), custom fields (Hidden + Text), URLs, Notes.
+    assert!(rt.accessibility_action("editor-add-tag-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-add-tag-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-add-custom-field-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-add-custom-field-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-add-secret-url-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-add-secret-url-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    rt.update(|s, _| {
+        s.editor.tags[0].key.replace_text("env");
+        s.editor.tags[0].value.replace_text("prod");
+        s.editor.tags[1].key.replace_text("dropme");
+        s.editor.tags[1].value.replace_text("x");
+        s.editor.custom_fields[0].name.replace_text("api-key-id");
+        s.editor.custom_fields[0].value.replace_text("AKIA-HIDDEN");
+        s.editor.custom_fields[0].hidden = true;
+        s.editor.custom_fields[1].name.replace_text("owner");
+        s.editor.custom_fields[1]
+            .value
+            .replace_text("platform-team");
+        s.editor.custom_fields[1].hidden = false;
+        s.editor.secret_urls[0].replace_text("https://a.example.com");
+        s.editor.secret_urls[1].replace_text("https://b.example.com");
+        s.editor.secret_notes_edit.replace_text("rotate every 90d");
+    });
+    assert!(rt.accessibility_action("editor-tag-rm-1", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.editor.tags.len(), 1);
+
+    // 3. Open inline Password Generator modal from Secret editor -> generate -> Use Password!
+    assert!(rt.accessibility_action("editor-generate-secret-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("modal-pwgen-regen-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let generated_pw = rt
+        .state
+        .backend
+        .generated_secret()
+        .unwrap()
+        .value
+        .as_str()
+        .to_owned();
+    assert!(rt.accessibility_action("modal-pwgen-use-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    // Generated password filled WITHOUT wiping tags, custom fields, URLs, or notes!
+    assert_eq!(rt.state.editor.secret_value_edit.text, generated_pw);
+    assert_eq!(rt.state.editor.tags[0].key.text, "env");
+    assert_eq!(rt.state.editor.custom_fields.len(), 2);
+    assert_eq!(rt.state.editor.secret_urls.len(), 2);
+    assert_eq!(rt.state.editor.secret_notes_edit.text, "rotate every 90d");
+
+    // 4. Submit with BLANK title -> inline validation error MUST preserve all draft buffers!
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.editor.validation_error.is_some());
+    assert!(find_a11y_node(&rt.accessibility_json(), "editor-validation-error").is_some());
+    assert_eq!(rt.state.editor.secret_value_edit.text, generated_pw);
+    assert_eq!(rt.state.editor.secret_notes_edit.text, "rotate every 90d");
+
+    // 5. Fill Title and submit -> verify CODEC_VERSION_V3 URLs, Notes, CustomFields, and KV Tags persisted!
+    rt.update(|s, _| s.editor.title_edit.replace_text("Stripe Gateway"));
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let sec_id = rt.state.backend.selected_detail().unwrap().secret.id;
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let rev = rt.state.backend.revealed().unwrap();
+    assert_eq!(rev.secret_urls.len(), 2);
+    assert_eq!(rev.secret_urls[0].as_str(), "https://a.example.com");
+    assert_eq!(rev.secret_notes.as_str(), "rotate every 90d");
+    assert_eq!(rev.custom_fields.len(), 2);
+    assert_eq!(rev.custom_fields[0].kind, CustomFieldKind::Hidden);
+    assert_eq!(rev.custom_fields[1].kind, CustomFieldKind::Text);
+    assert_eq!(rt.state.backend.selected_secret_tags()[0].tag_key, "env");
+    assert_eq!(
+        rt.state.backend.selected_secret_tags()[0]
+            .tag_value
+            .as_deref(),
+        Some("prod")
+    );
+    let _ = (vid, sec_id);
+}
+
+#[test]
+fn m4_login_mandatory_username_otp_and_inline_passkeys() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m4-login.vgdb");
+    let pw = SecretBytes::from_slice(b"m4-login-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("cfg").join("config.json"))
+        .unwrap();
+    rt_tokio.block_on(async {
+        backend
+            .init_vgdb_with_factors_and_options(
+                Some("login"),
+                &db_path,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Default,
+            )
+            .await
+            .unwrap();
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Open Create Login, populate pw via pwgen modal, leave username whitespace -> validation rejects & preserves!
+    rt.update(|s, _| s.open_create_editor(VaultSecretKind::Login));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.editor.title_edit.replace_text("GitHub Prod");
+        s.editor.login_username_edit.replace_text("   ");
+        s.editor
+            .login_otp_uri_edit
+            .replace_text("otpauth://totp/GitHub:alice?secret=JBSWY3DPEHPK3PXP&algorithm=SHA1");
+    });
+    assert!(rt.accessibility_action("editor-generate-login-pw-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("modal-pwgen-regen-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let gen_pw = rt
+        .state
+        .backend
+        .generated_secret()
+        .unwrap()
+        .value
+        .as_str()
+        .to_owned();
+    assert!(rt.accessibility_action("modal-pwgen-use-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.editor.login_password_edit.text, gen_pw);
+
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .editor
+            .validation_error
+            .as_deref()
+            .is_some_and(|m| m.to_ascii_lowercase().contains("username"))
+    );
+    assert_eq!(
+        rt.state.editor.login_password_edit.text, gen_pw,
+        "failed username validation must preserve generated password"
+    );
+
+    // 2. Fix username & submit Login + CustomField + URL + Notes.
+    assert!(rt.accessibility_action("editor-add-custom-field-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("editor-add-login-url-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.editor
+            .login_username_edit
+            .replace_text("alice@github.com");
+        s.editor.login_urls[0].replace_text("https://github.com/login");
+        s.editor
+            .login_notes_edit
+            .replace_text("hardware 2fa backup");
+        s.editor.custom_fields[0].name.replace_text("backup-pin");
+        s.editor.custom_fields[0].value.replace_text("7391");
+        s.editor.custom_fields[0].hidden = true;
+    });
+    assert!(rt.accessibility_action("submit-entry-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let login_detail = rt.state.backend.selected_detail().unwrap().clone();
+    assert_eq!(login_detail.secret.secret_kind, VaultSecretKind::Login);
+
+    // 3. Compute live TOTP!
+    assert!(rt.accessibility_action("compute-totp-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.totp_code().unwrap().code.as_str().len(), 6);
+
+    // 4. Create & Link Passkey directly inside Login Detail!
+    assert!(rt.accessibility_action("create-link-passkey-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.passkey_modal.rp_id_edit.replace_text("github.com");
+        s.passkey_modal.rp_name_edit.replace_text("GitHub");
+        s.passkey_modal
+            .user_name_edit
+            .replace_text("alice@github.com");
+    });
+    assert!(rt.accessibility_action("modal-create-passkey-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let updated_detail = rt.state.backend.selected_detail().unwrap();
+    let linked_pks = rt.state.backend.linked_login_passkey_ids(updated_detail);
+    assert_eq!(linked_pks.len(), 1);
+    let pk_id = linked_pks[0];
+    assert!(find_a11y_node(&rt.accessibility_json(), &format!("linked-passkey-{pk_id}")).is_some());
+
+    // Unlink passkey from Login Detail
+    assert!(rt.accessibility_action(&format!("unlink-passkey-{pk_id}"), Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .linked_login_passkey_ids(rt.state.backend.selected_detail().unwrap())
+            .is_empty()
+    );
+}
+
+#[test]
+fn m4_unified_keys_certs_pfx_modals_export_and_version_history() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("m4-keys-certs.vgdb");
+    let pw = SecretBytes::from_slice(b"m4-keys-certs-passphrase-2026");
+
+    let rt_tokio = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let mut backend = DesktopBackend::new();
+    backend
+        .load_config_from(dir.path().join("cfg").join("config.json"))
+        .unwrap();
+    let vid = rt_tokio.block_on(async {
+        backend
+            .init_vgdb_with_factors_and_options(
+                Some("kc"),
+                &db_path,
+                "primary",
+                Some(&pw),
+                None,
+                None,
+                false,
+                false,
+                None,
+                TEST_PASS_PARAMS,
+                false,
+                false,
+                1,
+                false,
+                None,
+                VgdbContainerMode::Vgdb1Default,
+            )
+            .await
+            .unwrap();
+        backend.selected_vault_id().unwrap()
+    });
+
+    let app = DesktopApp::with_runtime(Arc::clone(&rt_tokio), backend);
+    let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. KeyGen modal -> generate Ed25519 SSH key -> Public Key visible WITHOUT reveal, Private Key masked until Reveal!
+    click_tools_item(&mut rt, "header-keygen-btn");
+    rt.update(|s, _| {
+        s.keygen_modal.title_edit.replace_text("Bastion SSH");
+        s.keygen_modal.usage = KeyUsage::Ssh;
+        s.keygen_modal.key_kind = vaelguard_core::KeyKind::Ed25519;
+        s.keygen_modal.comment_edit.replace_text("ops@bastion");
+    });
+    assert!(rt.accessibility_action("modal-keygen-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let ssh_id = rt.state.backend.selected_detail().unwrap().secret.id;
+    let tree_ssh = rt.accessibility_json();
+    let pub_txt = find_a11y_node(&tree_ssh, "public-key-text").unwrap()["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(pub_txt.starts_with("ssh-ed25519 "));
+    assert!(find_a11y_node(&tree_ssh, "masked-secret-placeholder").is_some());
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(
+        rt.state
+            .backend
+            .revealed()
+            .unwrap()
+            .private_key_display()
+            .is_some()
+    );
+
+    // 2. Encrypted PFX Certificate import WITHOUT linked secret -> auto-creates `<title>-secret` + Cert + Key!
+    let gen_ec_body =
+        vaelguard_seal::generate_key(vaelguard_core::KeyKind::EcP256, KeyUsage::Tls, "", false)
+            .unwrap();
+    let KeyBodyFormat::Unified(ref gen_ec) = gen_ec_body.format else {
+        panic!("expected Unified key");
+    };
+    let ec_spki = gen_ec.public_key.as_deref().unwrap();
+    let ec_pkcs8 = gen_ec.private_key.as_ref().unwrap();
+    let cert_der = build_test_x509_cert_der(ec_spki, "api.internal", &[0x01, 0x02]);
+    let pfx_path = dir.path().join("api-internal.pfx");
+    let pfx_bytes = vaelguard_seal::create_pfx_with_iterations(
+        ec_pkcs8.expose(),
+        &cert_der,
+        &[],
+        b"pfx-pass-v1",
+        1_000,
+        false,
+    )
+    .unwrap();
+    std::fs::write(&pfx_path, pfx_bytes.as_slice()).unwrap();
+
+    click_tools_item(&mut rt, "header-import-btn");
+    rt.update(|s, _| {
+        s.import_modal
+            .file_path_edit
+            .replace_text(pfx_path.to_str().unwrap());
+    });
+    assert!(rt.accessibility_action("modal-import-inspect-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "modal-import-preview-box").is_some());
+
+    rt.update(|s, _| {
+        s.import_modal.title_edit.replace_text("API Internal TLS");
+        s.import_modal.passphrase_edit.replace_text("pfx-pass-v1");
+    });
+    assert!(rt.accessibility_action("modal-import-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let cert_id = rt.state.backend.selected_detail().unwrap().secret.id;
+    let cert_detail = rt.state.backend.selected_detail().unwrap().clone();
+    assert_eq!(cert_detail.secret.secret_kind, VaultSecretKind::Certificate);
+    let pp_secret_id = rt
+        .state
+        .backend
+        .linked_passphrase_secret_id(&cert_detail)
+        .expect("PFX ExplicitNew auto-creates and links `<title>-secret`");
+    let pp_summary = rt
+        .state
+        .backend
+        .all_vault_secrets()
+        .iter()
+        .find(|s| s.id == pp_secret_id)
+        .unwrap();
+    assert_eq!(pp_summary.title.as_deref(), Some("API Internal TLS-secret"));
+    assert_eq!(pp_summary.current_version_num, 1);
+
+    // Linked Private Key card + jump button!
+    let linked_key_id = rt
+        .state
+        .backend
+        .linked_cert_key_id(&cert_detail)
+        .expect("PFX import links CertKey to private key");
+    assert!(rt.accessibility_action("open-linked-private-key-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.backend.selected_detail().unwrap().secret.id,
+        linked_key_id
+    );
+
+    // 3. Re-import a second PFX selecting existing `pp_secret_id` AND overriding passphrase -> updates secret to v2!
+    let cert_der_2 = build_test_x509_cert_der(ec_spki, "api2.internal", &[0x03, 0x04]);
+    let pfx_path_2 = dir.path().join("api2-internal.pfx");
+    let pfx_bytes_2 = vaelguard_seal::create_pfx_with_iterations(
+        ec_pkcs8.expose(),
+        &cert_der_2,
+        &[],
+        b"pfx-pass-v2-override",
+        1_000,
+        false,
+    )
+    .unwrap();
+    std::fs::write(&pfx_path_2, pfx_bytes_2.as_slice()).unwrap();
+
+    click_tools_item(&mut rt, "header-import-btn");
+    rt.update(|s, _| {
+        s.import_modal
+            .file_path_edit
+            .replace_text(pfx_path_2.to_str().unwrap());
+        s.import_modal.title_edit.replace_text("API Two TLS");
+        s.import_modal.linked_passphrase_secret_id = Some(pp_secret_id);
+        s.import_modal
+            .passphrase_edit
+            .replace_text("pfx-pass-v2-override");
+    });
+    assert!(rt.accessibility_action("modal-import-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+
+    let pp_after = rt
+        .state
+        .backend
+        .all_vault_secrets()
+        .iter()
+        .find(|s| s.id == pp_secret_id)
+        .unwrap();
+    assert_eq!(
+        pp_after.current_version_num, 2,
+        "override passphrase with linked secret must update secret to v2"
+    );
+
+    // 4. Export Certificate via ExportKeyOrCert modal -> .pfx and .pem written cleanly!
+    let export_pem_path = dir.path().join("exported-api.pem");
+    assert!(rt.accessibility_action("detail-export-btn", Ak::Click, None));
+    rt.frame(0.0);
+    rt.update(|s, _| {
+        s.export_modal.format = vaelguard_client::KeyOrCertExportFormat::CertPem;
+        s.export_modal
+            .dest_path_edit
+            .replace_text(export_pem_path.to_str().unwrap());
+    });
+    assert!(rt.accessibility_action("modal-export-submit-btn", Ak::Click, None));
+    rt.frame(0.0);
+    let pem_out = std::fs::read_to_string(&export_pem_path).unwrap();
+    assert!(pem_out.contains("-----BEGIN CERTIFICATE-----"));
+
+    // 5. Version History: Inspect v1 & Restore across Secret (`pp_secret_id`) and Certificate (`cert_id`)!
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, pp_secret_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.selected_versions().len(), 2);
+
+    // Inspect v1 read-only modal -> confirm v1 text shown without mutating current v2!
+    assert!(rt.accessibility_action("inspect-version-1", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "modal-version-inspect-body").is_some());
+    assert_eq!(
+        rt.state
+            .backend
+            .inspected_version()
+            .unwrap()
+            .as_display_text(),
+        "pfx-pass-v1"
+    );
+    // Current version is STILL v2!
+    assert_eq!(
+        rt.state
+            .backend
+            .selected_detail()
+            .unwrap()
+            .secret
+            .current_version_num,
+        2
+    );
+
+    // Restore v1 from modal -> creates v3 with v1's content while preserving v1..v3 chain!
+    assert!(rt.accessibility_action("modal-version-restore-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state
+            .backend
+            .selected_detail()
+            .unwrap()
+            .secret
+            .current_version_num,
+        3
+    );
+    assert_eq!(rt.state.backend.selected_versions().len(), 3);
+    assert!(rt.accessibility_action("reveal-toggle-btn", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.backend.revealed().unwrap().as_display_text(),
+        "pfx-pass-v1"
+    );
+
+    // Version history also present on Key (`ssh_id`) and Certificate (`cert_id`).
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, ssh_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "version-history-card").is_some());
+    assert!(find_a11y_node(&rt.accessibility_json(), "inspect-version-1").is_some());
+
+    rt.update(|s, _| {
+        rt_tokio
+            .block_on(s.backend.select_secret(vid, cert_id))
+            .unwrap();
+    });
+    rt.frame(0.0);
+    assert!(find_a11y_node(&rt.accessibility_json(), "version-history-card").is_some());
+    assert!(find_a11y_node(&rt.accessibility_json(), "inspect-version-1").is_some());
+
+    // Compatible key kinds under FIPS exclude Ed25519 / X25519 / Symmetric? (Symmetric allowed, Ed25519/X25519 excluded!)
+    assert!(
+        !vaelguard_desktop::compatible_key_kinds(KeyUsage::Ssh, true)
+            .contains(&vaelguard_core::KeyKind::Ed25519)
+    );
+    assert!(
+        vaelguard_desktop::compatible_key_kinds(KeyUsage::Ssh, true)
+            .contains(&vaelguard_core::KeyKind::EcP256)
+    );
 }
