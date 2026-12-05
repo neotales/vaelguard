@@ -51,6 +51,8 @@ pub enum ClientError {
     Age(&'static str),
     /// Operation, cipher, KDF, key algorithm, or container policy is disallowed under `FIPS_MODE`.
     FipsDisallowed(&'static str),
+    /// A passphrase is required to decrypt an encrypted key/bundle or encrypt an exported artifact.
+    PassphraseRequired,
 }
 
 impl fmt::Display for ClientError {
@@ -77,6 +79,9 @@ impl fmt::Display for ClientError {
             Self::Timeout(msg) => write!(f, "operation timed out: {msg}"),
             Self::Age(msg) => write!(f, "age archive error: {msg}"),
             Self::FipsDisallowed(msg) => write!(f, "disallowed in FIPS mode: {msg}"),
+            Self::PassphraseRequired => {
+                f.write_str("passphrase required for encrypted key or bundle")
+            }
         }
     }
 }

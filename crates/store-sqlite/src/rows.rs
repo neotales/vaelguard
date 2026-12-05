@@ -3,7 +3,7 @@
 use neotales_dbapi::Row;
 use vaelguard_core::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
+    GrantPrincipalKind, GrantScopeKind, KeyBytes, KeyKind, KeyStatus, KeyUsage, KeyVisibility,
     LocalFactorKind, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SecretLinkKind,
     SlotLayer, StoreError, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment,
     VaultAttachmentMeta, VaultAudit, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy,
@@ -174,13 +174,15 @@ pub fn row_to_secret_version_meta(row: &Row) -> Result<VaultSecretVersionMeta, S
 
 pub fn row_to_key_meta(row: &Row) -> Result<VaultKeyMeta, StoreError> {
     let usage: String = row.read("key_usage").map_err(map_db_error)?;
+    let key_kind_raw: Option<String> = row.read("key_kind").map_err(map_db_error)?;
+    let key_kind = key_kind_raw.as_deref().map(KeyKind::parse).transpose()?;
     let visibility: String = row.read("visibility").map_err(map_db_error)?;
     Ok(VaultKeyMeta {
         secret_id: read_id(row, "item_id")?,
         tenant_id: read_id(row, "tenant_id")?,
         vault_id: read_id(row, "vault_id")?,
         key_usage: KeyUsage::parse(&usage)?,
-        key_kind: None,
+        key_kind,
         visibility: KeyVisibility::parse(&visibility)?,
         algorithm: row.read("algorithm").map_err(map_db_error)?,
         fingerprint: row.read("fingerprint").map_err(map_db_error)?,

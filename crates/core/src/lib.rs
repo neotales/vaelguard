@@ -50,8 +50,10 @@ pub use policy::{
 };
 pub use secret::{KeyBytes, SecretBytes, SecretText};
 pub use store::{
-    AgentTokenConsumeRequest, AgentTokenConsumeResult, CreateSecretRequest, EvalGrantRequest,
-    PutSecretVersionRequest, RotateVaultDekRequest, StoreError, VaultStore,
+    AgentTokenConsumeRequest, AgentTokenConsumeResult, CascadeItemPathUpdate, CreateSecretRequest,
+    EvalGrantRequest, ImportBundlePassphraseAction, ImportBundleRequest, ImportBundleResult,
+    PutSecretVersionRequest, RotateVaultDekRequest, StoreError, UpdateFolderCascadeRequest,
+    UpdateSecretMetadataRequest, VaultStore,
 };
 pub use types::{
     ActorKind, AuditOutcome, CaLevel, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode,

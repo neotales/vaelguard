@@ -1,9 +1,9 @@
 //! Local single-user 1-file SQLite vault client with composite multi-factor unlock,
 //! `VACUUM INTO` backups, and Litestream YAML generation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,26 +20,37 @@ use vaelguard_core::api::{
 };
 use vaelguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AgentTokenConsumeResult,
-    AttachmentMetaBody, AuditOutcome, CreateSecretRequest, CustomField, EncryptionMode,
-    FolderLabelBody, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
-    LocalFactorKind, MAX_ATTACHMENT_BYTES, PasskeyAlg, PasskeyBody, Payload, PayloadCodec,
-    PrincipalKind, PutSecretVersionRequest, SecretBytes, SecretLinkKind, SecretMetadataBody,
-    SecretText, SlotLayer, SshKeyAlg, StoreError, StoreKind, Timestamp, Vault, VaultAgentPolicy,
-    VaultAgentToken, VaultAttachment, VaultAudit, VaultAuditInput, VaultCertMeta, VaultFolder,
-    VaultIcon, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultOwnerKind,
-    VaultPasskeyIndex, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretTag,
-    VaultSecretVersion, VaultSecretVersionMeta, VaultSlug, VaultStore, VgUri, WrappedDekBody,
-    floor_micros, format_rfc3339_micros, parse_rfc3339_micros, validate_and_normalize_icon,
-    validate_icon_id, validate_rp_id,
+    AttachmentMetaBody, AuditOutcome, CascadeItemPathUpdate, CertEncoding, CertificateBody,
+    CreateSecretRequest, CustomField, EncryptionMode, FolderLabelBody, Id,
+    ImportBundlePassphraseAction, ImportBundleRequest, KeyBody, KeyBodyFormat, KeyBytes,
+    KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility, LocalFactorKind, LoginMatchKind,
+    MAX_ATTACHMENT_BYTES, MAX_FOLDER_DEPTH, PasskeyAlg, PasskeyBody, Payload, PayloadCodec,
+    PrincipalKind, PutSecretVersionRequest, SecretBody, SecretBytes, SecretLinkKind,
+    SecretMetadataBody, SecretText, SlotLayer, SshKeyAlg, StoreError, StoreKind, Timestamp,
+    UnifiedKeyMaterial, UpdateFolderCascadeRequest, UpdateSecretMetadataRequest, Vault,
+    VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAudit, VaultAuditInput, VaultCertMeta,
+    VaultFolder, VaultIcon, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot,
+    VaultLoginIndex, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecret, VaultSecretKind,
+    VaultSecretLink, VaultSecretTag, VaultSecretVersion, VaultSecretVersionMeta, VaultSlug,
+    VaultStore, VgUri, WrappedDekBody, derive_canonical_path, floor_micros, format_rfc3339_micros,
+    parse_rfc3339_micros, slugify_segment, validate_and_normalize_icon, validate_icon_id,
+    validate_rp_id,
 };
 use vaelguard_seal::{
     BreachResult, CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE,
     FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor, LocalFactorInput,
-    LocalPasswordParams, MAX_VGDB1_SLOTS, OpenLimits, SealConfig, TotpCode, VGDB1_FLAG_FIPS_MODE,
-    VgEnvelope, Vgdb1CipherSuite, Vgdb1KdfPolicy, Vgdb1SealParams, YubiKeyResponse,
-    combine_factors_and_seal_local_mk, combine_factors_and_seal_local_mk_fips, compute_hotp_fips,
-    compute_totp_fips, open_vgdb1_container, seal_local_mk_with_manifest_fips, unlock_local_mk,
-    validate_slot_label, validate_totp_alg_fips,
+    LocalPasswordParams, MAX_CRYPTO_FILE_BYTES, MAX_VGDB1_SLOTS, OpenLimits, ParsedCertMetadata,
+    SealConfig, SealError, TotpCode, VGDB1_FLAG_FIPS_MODE, VgEnvelope, Vgdb1CipherSuite,
+    Vgdb1KdfPolicy, Vgdb1SealParams, YubiKeyResponse, combine_factors_and_seal_local_mk,
+    combine_factors_and_seal_local_mk_fips, compute_hotp_fips, compute_totp_fips,
+    convert_unified_public_key_for_usage, create_pfx, decode_cert_pem_to_der,
+    decode_plain_private_key_pem, decrypt_openssh_private_key, decrypt_pkcs8_encrypted_pem,
+    detect_cert_encoding, encode_cert_pem_bundle, encode_pkcs8_plain_pem, encode_spki_public_pem,
+    encrypt_openssh_private_key, encrypt_pkcs8_pem, extract_leaf_spki_der, extract_pem_cert_chain,
+    format_openssh_public_key, generate_key, is_openssh_private_key_encrypted, is_pfx_der,
+    open_pfx, open_vgdb1_container, parse_age_secret_key, parse_cert_metadata,
+    seal_local_mk_with_manifest_fips, spki_matches_private_key_der, unified_key_from_pkcs8_der,
+    unlock_local_mk, validate_slot_label, validate_totp_alg_fips,
 };
 use vaelguard_store_sqlite::{
     BatchPersistGuard, FipsResealBatch, OpenOptions, RamSqlitePool, SqliteVaultStore,
@@ -60,6 +71,95 @@ use crate::vgdb1_io::{
 
 /// Maximum KDF unlock evaluations attempted during an unpinned (`slot_id = None`) unlock.
 pub(crate) const MAX_UNPINNED_KDF_TRIALS: usize = 8;
+
+/// Passphrase resolution and persistence policy for [`LocalVaultClient::import_key_or_cert_bundle`].
+#[derive(Clone)]
+pub enum ImportPassphraseSource {
+    /// Input is unencrypted (encrypted inputs fail with [`ClientError::PassphraseRequired`]).
+    None,
+    /// Decrypt using an existing `Secret` item in the same vault, and link the imported item(s)
+    /// to it via `SecretLinkKind::Passphrase`.
+    LinkedSecret {
+        /// Existing `Secret` item ID holding the passphrase.
+        secret_id: Id,
+    },
+    /// Decrypt using a new passphrase, then atomically auto-create `<entry-title>-secret`
+    /// (`-secret-2`, …) in the same vault and folder and link it via `SecretLinkKind::Passphrase`.
+    ExplicitNew {
+        /// Import passphrase (zeroized on drop).
+        passphrase: SecretText,
+    },
+    /// Decrypt using `override_passphrase` and, ONLY after decryption succeeds, atomically append
+    /// a new version to `secret_id` and link via `SecretLinkKind::Passphrase`.
+    LinkedSecretWithOverride {
+        /// Existing `Secret` item ID to update and link.
+        secret_id: Id,
+        /// Override passphrase (zeroized on drop).
+        override_passphrase: SecretText,
+    },
+}
+
+impl fmt::Debug for ImportPassphraseSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("ImportPassphraseSource::None"),
+            Self::LinkedSecret { secret_id } => f
+                .debug_struct("ImportPassphraseSource::LinkedSecret")
+                .field("secret_id", secret_id)
+                .finish(),
+            Self::ExplicitNew { .. } => {
+                f.write_str("ImportPassphraseSource::ExplicitNew([redacted])")
+            }
+            Self::LinkedSecretWithOverride { secret_id, .. } => f
+                .debug_struct("ImportPassphraseSource::LinkedSecretWithOverride")
+                .field("secret_id", secret_id)
+                .field("override_passphrase", &"[redacted]")
+                .finish(),
+        }
+    }
+}
+
+/// Summary of all items created or updated by [`LocalVaultClient::import_key_or_cert_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportBundleOutcome {
+    /// Created `Key` item summary, if the bundle included a key.
+    pub key: Option<SecretSummaryDto>,
+    /// Created `Certificate` item summary, if the bundle included a certificate.
+    pub certificate: Option<SecretSummaryDto>,
+    /// Auto-created or version-updated passphrase `Secret` summary, if any.
+    pub passphrase_secret: Option<SecretSummaryDto>,
+    /// Linked passphrase `Secret` ID (set for `ExplicitNew`, `LinkedSecret`, and `LinkedSecretWithOverride`).
+    pub linked_passphrase_secret_id: Option<Id>,
+}
+
+/// Target serialization format for [`LocalVaultClient::export_key_or_cert`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOrCertExportFormat {
+    /// Encrypted PKCS#8 `ENCRYPTED PRIVATE KEY` PEM (PBES2 PBKDF2-HMAC-SHA256 + AES-256-CBC).
+    Pkcs8EncryptedPem,
+    /// Unencrypted PKCS#8 `PRIVATE KEY` PEM.
+    Pkcs8PlainPem,
+    /// Encrypted `OPENSSH PRIVATE KEY` PEM (`aes256-gcm@openssh.com` + `bcrypt_pbkdf`, non-FIPS).
+    OpenSshEncryptedPem,
+    /// Unencrypted `OPENSSH PRIVATE KEY` PEM.
+    OpenSshPlainPem,
+    /// OpenSSH public key line (`<type> <base64>[ <comment>]`).
+    OpenSshPublicLine,
+    /// X.509 `PUBLIC KEY` (SPKI) PEM.
+    SpkiPublicPem,
+    /// `age` secret identity (`AGE-SECRET-KEY-1...`, non-FIPS).
+    AgeIdentity,
+    /// `age` public recipient (`age1...`).
+    AgeRecipient,
+    /// X.509 `CERTIFICATE` PEM (leaf + chain).
+    CertPem,
+    /// X.509 certificate DER (leaf).
+    CertDer,
+    /// OpenSSH certificate line (`*-cert-v01@openssh.com ...`).
+    OpenSshCertLine,
+    /// RFC 7292 PKCS#12 `.pfx` bundle (requires linked `CertKey` private key + passphrase).
+    Pkcs12Pfx,
+}
 
 /// Decrypted non-blob summary of an encrypted attachment (`vault_secret_files`).
 #[derive(Clone, PartialEq, Eq)]
@@ -2231,18 +2331,33 @@ impl LocalVaultClient {
             now,
         );
 
+        let login_index = build_local_login_index(
+            &dek,
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            vault.current_dek_epoch,
+            &payload,
+        )?;
+        let (key_usage, key_kind) = key_meta
+            .as_ref()
+            .map_or((None, None), |km| (Some(km.key_usage), km.key_kind));
+
         self.store
             .create_secret(CreateSecretRequest {
                 secret: secret.clone(),
                 version,
                 key_meta,
                 cert_meta,
-                login_index: Vec::new(),
+                login_index,
                 audit: Some(audit),
             })
             .await?;
 
-        Self::secret_to_summary_with_limits(&secret, &dek, &self.open_limits())
+        let mut dto = Self::secret_to_summary_with_limits(&secret, &dek, &self.open_limits())?;
+        dto.key_usage = key_usage;
+        dto.key_kind = key_kind;
+        Ok(dto)
     }
 
     /// Update a secret in a local vault (appends a new version and re-seals metadata).
@@ -2371,6 +2486,18 @@ impl LocalVaultClient {
             Some(secret_id),
             now,
         );
+        let login_index = build_local_login_index(
+            &dek,
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            vault.current_dek_epoch,
+            &payload,
+        )?;
+        let (key_usage, key_kind) = key_meta
+            .as_ref()
+            .map_or((None, None), |km| (Some(km.key_usage), km.key_kind));
+
         self.store
             .put_secret_version(PutSecretVersionRequest {
                 tenant_id: self.local_tenant_id,
@@ -2383,7 +2510,7 @@ impl LocalVaultClient {
                 new_metadata_cipher: metadata_cipher,
                 key_meta,
                 cert_meta,
-                login_index: Vec::new(),
+                login_index,
                 updated_by_kind: ActorKind::User,
                 updated_by_id: Some(self.local_tenant_id),
                 expected_row_version: req.expected_row_version,
@@ -2396,10 +2523,26 @@ impl LocalVaultClient {
             .store
             .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
-        Self::secret_to_summary_with_limits(&updated, &dek, &self.open_limits())
+        let mut dto = Self::secret_to_summary_with_limits(&updated, &dek, &self.open_limits())?;
+        if dto.secret_kind == VaultSecretKind::Key {
+            if key_usage.is_some() {
+                dto.key_usage = key_usage;
+                dto.key_kind = key_kind;
+            } else if let Ok(km) = self
+                .store
+                .read_key_meta(self.local_tenant_id, vault_id, secret_id)
+                .await
+            {
+                dto.key_usage = Some(km.key_usage);
+                dto.key_kind = km.key_kind;
+            }
+        }
+        Ok(dto)
     }
 
     /// List secret metadata in a local vault (decrypting `metadata_cipher` only, never secret payload).
+    ///
+    /// Populates `key_usage` and `key_kind` on `Key` items in a single batch query (no N+1 lookups).
     ///
     /// # Errors
     /// Returns [`ClientError`] on lock, decryption, or DB failure.
@@ -2418,6 +2561,20 @@ impl LocalVaultClient {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        let has_keys = items.iter().any(|item| {
+            item.secret_kind == VaultSecretKind::Key
+                && kind.is_none_or(|k| k == VaultSecretKind::Key)
+        });
+        let key_meta_map: HashMap<Id, (KeyUsage, Option<CoreKeyKind>)> = if has_keys {
+            self.store
+                .list_secret_key_meta(self.local_tenant_id, vault_id)
+                .await?
+                .into_iter()
+                .map(|(id, usage, kkind)| (id, (usage, kkind)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut slots: Option<Vec<VaultKeySlot>> = None;
         let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
         let q_lower = query.map(str::to_ascii_lowercase);
@@ -2438,7 +2595,11 @@ impl LocalVaultClient {
                 slots.insert(loaded).as_slice()
             };
             let dek = self.unwrap_vault_dek_cached(slots_ref, &mut dek_cache, item.dek_epoch)?;
-            let dto = Self::secret_to_summary_with_limits(&item, dek, &self.open_limits())?;
+            let mut dto = Self::secret_to_summary_with_limits(&item, dek, &self.open_limits())?;
+            if let Some(&(usage, kkind)) = key_meta_map.get(&item.id) {
+                dto.key_usage = Some(usage);
+                dto.key_kind = kkind;
+            }
             if let Some(q) = &q_lower {
                 let path_match = dto.path.to_ascii_lowercase().contains(q);
                 let title_match = dto
@@ -2469,7 +2630,7 @@ impl LocalVaultClient {
             .get_secret(self.local_tenant_id, vault_id, secret_id)
             .await?;
         let dek = self.unwrap_vault_dek(vault_id, item.dek_epoch).await?;
-        let summary = Self::secret_to_summary_with_limits(&item, &dek, &self.open_limits())?;
+        let mut summary = Self::secret_to_summary_with_limits(&item, &dek, &self.open_limits())?;
 
         let key_meta = if item.secret_kind == VaultSecretKind::Key {
             match self
@@ -2477,16 +2638,20 @@ impl LocalVaultClient {
                 .read_key_meta(self.local_tenant_id, vault_id, secret_id)
                 .await
             {
-                Ok(km) => Some(KeyMetaDto {
-                    key_usage: km.key_usage,
-                    visibility: km.visibility,
-                    algorithm: km.algorithm,
-                    fingerprint: km.fingerprint,
-                    public_blob: km.public_blob.map(vaelguard_core::api::Base64Bytes),
-                    comment: km.comment,
-                    revoked_at: km.revoked_at.map(format_rfc3339_micros).transpose()?,
-                    row_version: km.row_version,
-                }),
+                Ok(km) => {
+                    summary.key_usage = Some(km.key_usage);
+                    summary.key_kind = km.key_kind;
+                    Some(KeyMetaDto {
+                        key_usage: km.key_usage,
+                        visibility: km.visibility,
+                        algorithm: km.algorithm,
+                        fingerprint: km.fingerprint,
+                        public_blob: km.public_blob.map(vaelguard_core::api::Base64Bytes),
+                        comment: km.comment,
+                        revoked_at: km.revoked_at.map(format_rfc3339_micros).transpose()?,
+                        row_version: km.row_version,
+                    })
+                }
                 Err(StoreError::NotFound) => None,
                 Err(e) => return Err(e.into()),
             }
@@ -2679,6 +2844,247 @@ impl LocalVaultClient {
             .store
             .list_secret_versions(self.local_tenant_id, vault_id, secret_id)
             .await?)
+    }
+
+    /// Decrypt and return a specific historical version (`version_no >= 1`) of a local item
+    /// across `Secret`, `Login`, `Certificate`, `Key`, `Note`, and `Passkey`, appending a
+    /// `vault_audit` `item.reveal` entry.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::KeyRevoked`] if the key is revoked, [`ClientError::NotFound`] if
+    /// `version_no` does not exist, or [`ClientError`] on lock/decryption/DB failure.
+    pub async fn reveal_secret_version(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+        version_no: u64,
+    ) -> Result<Payload, ClientError> {
+        if version_no == 0 {
+            return Err(ClientError::InvalidInput("version_no must be >= 1"));
+        }
+        self.reveal_secret_payload(vault_id, secret_id, Some(version_no))
+            .await
+    }
+
+    /// Restore an older payload version (`version_no >= 1`) by decrypting it and writing a new
+    /// latest version (`current_version_num + 1`), re-deriving and atomically updating
+    /// `vault_key_meta`, `vault_cert_meta`, `vault_login_index`, and `vault_passkey_index` to
+    /// match the restored version.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::KeyRevoked`] if the key is revoked, [`ClientError::Conflict`] on
+    /// optimistic `row_version` mismatch or trashed item, or [`ClientError`] on lock/DB error.
+    #[allow(clippy::too_many_lines)]
+    pub async fn restore_secret_version(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+        version_no: u64,
+        expected_row_version: u64,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        if version_no == 0 {
+            return Err(ClientError::InvalidInput("version_no must be >= 1"));
+        }
+        let _ = self.require_mk()?;
+        let vault = self.get_vault(vault_id).await?;
+        let existing = self
+            .store
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
+            .await?;
+        if existing.deleted_at.is_some() || existing.row_version != expected_row_version {
+            return Err(ClientError::Conflict);
+        }
+
+        let restored_payload = self
+            .reveal_secret_payload_raw(vault_id, secret_id, Some(version_no), true)
+            .await?;
+        self.validate_payload_for_fips(&restored_payload)?;
+        let encoded_payload = PayloadCodec::encode(&restored_payload)?;
+
+        let cur_dek = self
+            .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
+            .await?;
+        let existing_dek = self.unwrap_vault_dek(vault_id, existing.dek_epoch).await?;
+        let existing_summary =
+            Self::secret_to_summary_with_limits(&existing, &existing_dek, &self.open_limits())?;
+
+        let next_ver_num = existing
+            .current_version_num
+            .checked_add(1)
+            .ok_or(ClientError::Conflict)?;
+        let next_row_ver = existing
+            .row_version
+            .checked_add(1)
+            .ok_or(ClientError::Conflict)?;
+        let version_id = Id::now_v7();
+        let now = floor_micros(Timestamp::now_utc())?;
+
+        let cert_meta_in = if existing.secret_kind == VaultSecretKind::Certificate {
+            if let Payload::Certificate(cb) = unwrap_extended_inner(&restored_payload) {
+                if let Ok(parsed) = parse_cert_metadata(&cb.leaf, Some(cb.encoding)) {
+                    Some(cert_meta_input_from_parsed(&parsed)?)
+                } else {
+                    let prev = self
+                        .store
+                        .read_cert_meta(self.local_tenant_id, vault_id, secret_id)
+                        .await?;
+                    Some(CertMetaInputDto {
+                        encoding: Some(cb.encoding),
+                        fingerprint: Some(sha256_hex_lower(&cb.leaf)),
+                        subject: prev.subject,
+                        issuer: prev.issuer,
+                        serial: prev.serial,
+                        not_before: format_rfc3339_micros(prev.not_before)?,
+                        not_after: format_rfc3339_micros(prev.not_after)?,
+                    })
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            existing.secret_kind,
+            &restored_payload,
+            None,
+            cert_meta_in.as_ref(),
+            now,
+            false,
+            self.fips_mode,
+        )?;
+        let (key_usage, key_kind) = key_meta
+            .as_ref()
+            .map_or((None, None), |km| (Some(km.key_usage), km.key_kind));
+
+        let ver_aad = ContextAad::secret_version(
+            self.local_tenant_id,
+            vault_id,
+            existing.secret_kind,
+            secret_id,
+            version_id,
+            next_ver_num,
+            vault.current_dek_id,
+            vault.current_dek_epoch,
+        )?;
+        let ciphertext = VgEnvelope::seal(
+            &self.seal_config_symmetric(),
+            KeyMaterial::Symmetric(&cur_dek),
+            &HeaderExt {
+                dek_id: Some(vault.current_dek_id),
+                dek_epoch: Some(vault.current_dek_epoch),
+                ..HeaderExt::default()
+            },
+            &ver_aad,
+            encoded_payload.expose(),
+        )?;
+
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
+            path: existing.path.clone(),
+            folder_id: existing.folder_id,
+            title: SecretText::new(existing_summary.title.as_deref().unwrap_or("")),
+            tags: existing_summary
+                .tags
+                .into_iter()
+                .map(SecretText::new)
+                .collect(),
+            summary: SecretText::new(existing_summary.summary.as_deref().unwrap_or("")),
+        });
+        let encoded_meta = PayloadCodec::encode(&meta_body)?;
+        let meta_aad = ContextAad::secret_metadata(
+            self.local_tenant_id,
+            vault_id,
+            existing.folder_id,
+            existing.secret_kind,
+            secret_id,
+            vault.current_dek_epoch,
+            next_row_ver,
+        )?;
+        let metadata_cipher = VgEnvelope::seal(
+            &self.seal_config_symmetric(),
+            KeyMaterial::Symmetric(&cur_dek),
+            &HeaderExt::default(),
+            &meta_aad,
+            encoded_meta.expose(),
+        )?;
+
+        let new_version = VaultSecretVersion {
+            id: version_id,
+            tenant_id: self.local_tenant_id,
+            vault_id,
+            secret_id,
+            secret_kind: existing.secret_kind,
+            version_num: next_ver_num,
+            dek_id: vault.current_dek_id,
+            dek_epoch: vault.current_dek_epoch,
+            outer_dek_id: None,
+            outer_dek_epoch: None,
+            ciphertext,
+            field_manifest: None,
+            created_by_kind: ActorKind::User,
+            created_by_id: Some(self.local_tenant_id),
+            created_at: now,
+        };
+        let login_index = build_local_login_index(
+            &cur_dek,
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            vault.current_dek_epoch,
+            &restored_payload,
+        )?;
+        let audit = self.make_audit(
+            Some(vault_id),
+            "item.restore_version",
+            Some("item"),
+            Some(secret_id),
+            now,
+        );
+        self.store
+            .put_secret_version(PutSecretVersionRequest {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                secret_id,
+                new_version,
+                new_folder_id: existing.folder_id,
+                new_path: existing.path.clone(),
+                new_title: None,
+                new_metadata_cipher: metadata_cipher,
+                key_meta,
+                cert_meta,
+                login_index,
+                updated_by_kind: ActorKind::User,
+                updated_by_id: Some(self.local_tenant_id),
+                expected_row_version,
+                now,
+                audit: Some(audit),
+            })
+            .await?;
+
+        if let Payload::Passkey(ref pk) = *unwrap_extended_inner(&restored_payload) {
+            let pk_idx = build_passkey_index(
+                &cur_dek,
+                self.local_tenant_id,
+                vault_id,
+                secret_id,
+                vault.current_dek_epoch,
+                pk,
+            )?;
+            self.store.upsert_passkey_index(&pk_idx).await?;
+        }
+
+        let updated = self
+            .store
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
+            .await?;
+        let mut dto = Self::secret_to_summary_with_limits(&updated, &cur_dek, &self.open_limits())?;
+        dto.key_usage = key_usage;
+        dto.key_kind = key_kind;
+        Ok(dto)
     }
 
     /// Soft-delete (Trash) a local secret.
@@ -3112,6 +3518,1866 @@ impl LocalVaultClient {
                 Some(audit),
             )
             .await?)
+    }
+
+    /// Derive a unique canonical [`VaultPath`] from `folder_id`'s ancestor group names and
+    /// `title` using [`derive_canonical_path`], appending `-2`, `-3`, …, `-1000` (or fallback
+    /// `-<uuid8>`) on collision against live items of `kind` in `vault_id`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, missing/deleted folder, depth > 8, invalid title, or DB error.
+    pub async fn derive_unique_path(
+        &self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        kind: VaultSecretKind,
+        title: &str,
+    ) -> Result<VaultPath, ClientError> {
+        let (_, path) = self
+            .derive_unique_title_and_path_excluding(vault_id, folder_id, kind, title, None)
+            .await?;
+        Ok(path)
+    }
+
+    async fn derive_unique_title_and_path_excluding(
+        &self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        kind: VaultSecretKind,
+        title: &str,
+        exclude_secret_id: Option<Id>,
+    ) -> Result<(String, VaultPath), ClientError> {
+        let _ = self.require_mk()?;
+        let folders = self
+            .store
+            .list_folders(self.local_tenant_id, vault_id, false)
+            .await?;
+        let folder_map: HashMap<Id, VaultFolder> = folders.into_iter().map(|f| (f.id, f)).collect();
+        let mut slots: Option<Vec<VaultKeySlot>> = None;
+        let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
+
+        let mut ancestor_names = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = folder_id;
+        while let Some(fid) = cur {
+            if ancestor_names.len() >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
+                return Err(ClientError::Conflict);
+            }
+            let f = folder_map.get(&fid).ok_or(ClientError::NotFound)?;
+            let slots_ref = if let Some(s) = slots.as_deref() {
+                s
+            } else {
+                let loaded = self
+                    .store
+                    .list_key_slots(self.local_tenant_id, vault_id)
+                    .await?;
+                slots.insert(loaded).as_slice()
+            };
+            let dek = self.unwrap_vault_dek_cached(slots_ref, &mut dek_cache, f.dek_epoch)?;
+            let dto = Self::folder_to_dto_with_limits(f, dek, &self.open_limits())?;
+            let name = dto
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .ok_or(ClientError::InvalidInput("folder has empty name"))?;
+            ancestor_names.push(name);
+            cur = f.parent_id;
+        }
+        ancestor_names.reverse();
+        let ancestor_refs: Vec<&str> = ancestor_names.iter().map(String::as_str).collect();
+
+        let live_items = self
+            .store
+            .list_secrets(self.local_tenant_id, vault_id, false)
+            .await?;
+        let taken: HashSet<String> = live_items
+            .into_iter()
+            .filter(|item| item.secret_kind == kind && Some(item.id) != exclude_secret_id)
+            .map(|item| item.path.as_str().to_owned())
+            .collect();
+
+        resolve_unique_title_and_path(&ancestor_refs, title, &taken)
+    }
+
+    /// Rename and/or move a group (folder), decrypting subtree folder labels and descendant
+    /// items' `SecretMetadataBody`s, recomputing canonical paths, re-sealing envelopes for
+    /// `row_version + 1`, and committing everything atomically via `update_folder_and_cascade_paths`.
+    ///
+    /// Does NOT create new `vault_secret_versions` rows and handles revoked keys and trashed items.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, cycle/depth violation, invalid icon/name, conflict, or DB failure.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub async fn rename_or_move_folder(
+        &self,
+        vault_id: Id,
+        folder_id: Id,
+        new_parent_id: Option<Id>,
+        new_name: &str,
+        new_icon_id: Option<&str>,
+        new_notes: Option<&str>,
+        expected_row_version: u64,
+    ) -> Result<u64, ClientError> {
+        let _ = self.require_mk()?;
+        let _ = slugify_segment(new_name)?;
+        if let Some(icon_str) = new_icon_id {
+            validate_icon_id(icon_str)?;
+        }
+
+        let folders = self
+            .store
+            .list_folders(self.local_tenant_id, vault_id, true)
+            .await?;
+        let folder_map: HashMap<Id, VaultFolder> = folders.into_iter().map(|f| (f.id, f)).collect();
+        let target_folder = folder_map.get(&folder_id).ok_or(ClientError::NotFound)?;
+        if target_folder.deleted_at.is_some() || target_folder.row_version != expected_row_version {
+            return Err(ClientError::Conflict);
+        }
+
+        let slots = self
+            .store
+            .list_key_slots(self.local_tenant_id, vault_id)
+            .await?;
+        let mut dek_cache: HashMap<u32, KeyBytes> = HashMap::new();
+
+        // Collect and validate ancestor folder chain above `new_parent_id`.
+        let mut parent_names = Vec::new();
+        let mut visited_ancestors = HashSet::from([folder_id]);
+        let mut cur_parent = new_parent_id;
+        while let Some(pid) = cur_parent {
+            if parent_names.len() >= MAX_FOLDER_DEPTH || !visited_ancestors.insert(pid) {
+                return Err(ClientError::Conflict);
+            }
+            let pf = folder_map.get(&pid).ok_or(ClientError::Conflict)?;
+            if pf.deleted_at.is_some() {
+                return Err(ClientError::Conflict);
+            }
+            let dek = self.unwrap_vault_dek_cached(&slots, &mut dek_cache, pf.dek_epoch)?;
+            let dto = Self::folder_to_dto_with_limits(pf, dek, &self.open_limits())?;
+            let pname = dto
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .ok_or(ClientError::InvalidInput("ancestor folder has empty name"))?;
+            parent_names.push(pname);
+            cur_parent = pf.parent_id;
+        }
+        parent_names.reverse();
+
+        // Collect subtree folders rooted at `folder_id` and compute ancestor name list per folder.
+        let mut children_map: HashMap<Option<Id>, Vec<Id>> = HashMap::new();
+        for f in folder_map.values() {
+            children_map.entry(f.parent_id).or_default().push(f.id);
+        }
+
+        let mut folder_ancestors: HashMap<Id, Vec<String>> = HashMap::new();
+        let mut root_names = parent_names;
+        root_names.push(new_name.to_owned());
+        if root_names.len() > MAX_FOLDER_DEPTH {
+            return Err(ClientError::Conflict);
+        }
+        folder_ancestors.insert(folder_id, root_names.clone());
+
+        let mut stack = vec![(folder_id, root_names)];
+        while let Some((fid, anc)) = stack.pop() {
+            if let Some(children) = children_map.get(&Some(fid)) {
+                for &cid in children {
+                    if anc.len() >= MAX_FOLDER_DEPTH || folder_ancestors.contains_key(&cid) {
+                        return Err(ClientError::Conflict);
+                    }
+                    let cf = folder_map.get(&cid).ok_or(ClientError::Conflict)?;
+                    let dek = self.unwrap_vault_dek_cached(&slots, &mut dek_cache, cf.dek_epoch)?;
+                    let dto = Self::folder_to_dto_with_limits(cf, dek, &self.open_limits())?;
+                    let cname = dto
+                        .name
+                        .filter(|n| !n.trim().is_empty())
+                        .ok_or(ClientError::InvalidInput("subfolder has empty name"))?;
+                    let mut child_anc = anc.clone();
+                    child_anc.push(cname);
+                    folder_ancestors.insert(cid, child_anc.clone());
+                    stack.push((cid, child_anc));
+                }
+            }
+        }
+
+        // Re-seal target folder's label_cipher for `row_version + 1`.
+        let next_folder_row_ver = target_folder
+            .row_version
+            .checked_add(1)
+            .ok_or(ClientError::Conflict)?;
+        let folder_dek =
+            self.unwrap_vault_dek_cached(&slots, &mut dek_cache, target_folder.dek_epoch)?;
+        let encoded_label = PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
+            name: SecretText::new(new_name),
+            icon: SecretText::new(new_icon_id.unwrap_or("")),
+            notes: SecretText::new(new_notes.unwrap_or("")),
+        }))?;
+        let label_aad = ContextAad::folder_label(
+            target_folder.tenant_id,
+            target_folder.vault_id,
+            target_folder.id,
+            target_folder.dek_epoch,
+            next_folder_row_ver,
+        )?;
+        let new_label_cipher = VgEnvelope::seal(
+            &self.seal_config_symmetric(),
+            KeyMaterial::Symmetric(folder_dek),
+            &HeaderExt::default(),
+            &label_aad,
+            encoded_label.expose(),
+        )?;
+
+        // Load all items so we track outside live paths AND update every subtree item (live + trashed).
+        let all_items = self
+            .store
+            .list_secrets(self.local_tenant_id, vault_id, true)
+            .await?;
+        let mut taken_by_kind: HashMap<VaultSecretKind, HashSet<String>> = HashMap::new();
+        let mut subtree_items = Vec::new();
+        for item in all_items {
+            let in_subtree = item
+                .folder_id
+                .is_some_and(|fid| folder_ancestors.contains_key(&fid));
+            if in_subtree {
+                subtree_items.push(item);
+            } else if item.deleted_at.is_none() {
+                taken_by_kind
+                    .entry(item.secret_kind)
+                    .or_default()
+                    .insert(item.path.as_str().to_owned());
+            }
+        }
+
+        // Process live subtree items first so they reserve canonical paths ahead of trashed items.
+        subtree_items.sort_by_key(|item| item.deleted_at.is_some());
+
+        let mut descendant_updates = Vec::with_capacity(subtree_items.len());
+        for item in subtree_items {
+            let fid = item.folder_id.ok_or(ClientError::Conflict)?;
+            let anc = folder_ancestors.get(&fid).ok_or(ClientError::Conflict)?;
+            let anc_refs: Vec<&str> = anc.iter().map(String::as_str).collect();
+
+            let item_dek = self.unwrap_vault_dek_cached(&slots, &mut dek_cache, item.dek_epoch)?;
+            let old_aad = ContextAad::secret_metadata(
+                item.tenant_id,
+                item.vault_id,
+                item.folder_id,
+                item.secret_kind,
+                item.id,
+                item.dek_epoch,
+                item.row_version,
+            )?;
+            let (_hdr, pt) = VgEnvelope::open(
+                KeyMaterial::Symmetric(item_dek),
+                KeyKind::SymmetricKey,
+                &self.open_limits(),
+                &old_aad,
+                &item.metadata_cipher,
+            )?;
+            let Payload::SecretMetadata(meta) = PayloadCodec::decode(pt.expose())? else {
+                return Err(ClientError::Store(StoreError::Corrupt));
+            };
+            let fallback_slug = item
+                .path
+                .as_str()
+                .rsplit('/')
+                .next()
+                .unwrap_or("item")
+                .to_owned();
+            let item_title = if meta.title.is_empty() {
+                fallback_slug
+            } else {
+                meta.title.as_str().to_owned()
+            };
+
+            let taken = taken_by_kind.entry(item.secret_kind).or_default();
+            let (_resolved_title, new_path) =
+                resolve_unique_title_and_path(&anc_refs, &item_title, taken)?;
+            if item.deleted_at.is_none() {
+                taken.insert(new_path.as_str().to_owned());
+            }
+
+            let next_item_row_ver = item
+                .row_version
+                .checked_add(1)
+                .ok_or(ClientError::Conflict)?;
+            let new_meta = Payload::SecretMetadata(SecretMetadataBody {
+                path: new_path.clone(),
+                folder_id: item.folder_id,
+                title: meta.title,
+                tags: meta.tags,
+                summary: meta.summary,
+            });
+            let encoded_meta = PayloadCodec::encode(&new_meta)?;
+            let new_aad = ContextAad::secret_metadata(
+                item.tenant_id,
+                item.vault_id,
+                item.folder_id,
+                item.secret_kind,
+                item.id,
+                item.dek_epoch,
+                next_item_row_ver,
+            )?;
+            let new_metadata_cipher = VgEnvelope::seal(
+                &self.seal_config_symmetric(),
+                KeyMaterial::Symmetric(item_dek),
+                &HeaderExt::default(),
+                &new_aad,
+                encoded_meta.expose(),
+            )?;
+
+            descendant_updates.push(CascadeItemPathUpdate {
+                secret_id: item.id,
+                new_path,
+                new_metadata_cipher,
+                expected_row_version: item.row_version,
+            });
+        }
+
+        let now = floor_micros(Timestamp::now_utc())?;
+        let audit = self.make_audit(
+            Some(vault_id),
+            "folder.cascade_update",
+            Some("folder"),
+            Some(folder_id),
+            now,
+        );
+        Ok(self
+            .store
+            .update_folder_and_cascade_paths(UpdateFolderCascadeRequest {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                folder_id,
+                new_parent_id,
+                new_icon_id: new_icon_id.map(str::to_owned),
+                new_label_cipher,
+                expected_folder_row_version: expected_row_version,
+                descendant_items: descendant_updates,
+                now,
+                audit: Some(audit),
+            })
+            .await?)
+    }
+
+    /// Move a secret to `new_folder_id` and/or rename its `title`, deriving a unique canonical
+    /// `VaultPath` and re-sealing `metadata_cipher` WITHOUT creating a new `vault_secret_versions` row.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on lock, invalid title, missing folder, conflict, or DB failure.
+    #[allow(clippy::too_many_lines)]
+    pub async fn move_or_rename_secret(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+        new_folder_id: Option<Id>,
+        new_title: &str,
+        expected_row_version: u64,
+    ) -> Result<SecretSummaryDto, ClientError> {
+        let _ = self.require_mk()?;
+        let _ = slugify_segment(new_title)?;
+        let existing = self
+            .store
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
+            .await?;
+        if existing.deleted_at.is_some() || existing.row_version != expected_row_version {
+            return Err(ClientError::Conflict);
+        }
+        let next_row_ver = existing
+            .row_version
+            .checked_add(1)
+            .ok_or(ClientError::Conflict)?;
+        let dek = self.unwrap_vault_dek(vault_id, existing.dek_epoch).await?;
+
+        let old_aad = ContextAad::secret_metadata(
+            existing.tenant_id,
+            existing.vault_id,
+            existing.folder_id,
+            existing.secret_kind,
+            existing.id,
+            existing.dek_epoch,
+            existing.row_version,
+        )?;
+        let (_hdr, pt) = VgEnvelope::open(
+            KeyMaterial::Symmetric(&dek),
+            KeyKind::SymmetricKey,
+            &self.open_limits(),
+            &old_aad,
+            &existing.metadata_cipher,
+        )?;
+        let Payload::SecretMetadata(old_meta) = PayloadCodec::decode(pt.expose())? else {
+            return Err(ClientError::Store(StoreError::Corrupt));
+        };
+
+        let (_, new_path) = self
+            .derive_unique_title_and_path_excluding(
+                vault_id,
+                new_folder_id,
+                existing.secret_kind,
+                new_title,
+                Some(secret_id),
+            )
+            .await?;
+
+        let new_meta = Payload::SecretMetadata(SecretMetadataBody {
+            path: new_path.clone(),
+            folder_id: new_folder_id,
+            title: SecretText::new(new_title),
+            tags: old_meta.tags,
+            summary: old_meta.summary,
+        });
+        let encoded_meta = PayloadCodec::encode(&new_meta)?;
+        let new_aad = ContextAad::secret_metadata(
+            existing.tenant_id,
+            existing.vault_id,
+            new_folder_id,
+            existing.secret_kind,
+            existing.id,
+            existing.dek_epoch,
+            next_row_ver,
+        )?;
+        let new_metadata_cipher = VgEnvelope::seal(
+            &self.seal_config_symmetric(),
+            KeyMaterial::Symmetric(&dek),
+            &HeaderExt::default(),
+            &new_aad,
+            encoded_meta.expose(),
+        )?;
+
+        let now = floor_micros(Timestamp::now_utc())?;
+        let audit = self.make_audit(
+            Some(vault_id),
+            "item.move_rename",
+            Some("item"),
+            Some(secret_id),
+            now,
+        );
+        self.store
+            .update_secret_metadata(UpdateSecretMetadataRequest {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                secret_id,
+                new_folder_id,
+                new_path,
+                new_title: None,
+                new_metadata_cipher,
+                updated_by_kind: ActorKind::User,
+                updated_by_id: Some(self.local_tenant_id),
+                expected_row_version,
+                now,
+                audit: Some(audit),
+            })
+            .await?;
+
+        let updated = self
+            .store
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
+            .await?;
+        let mut dto = Self::secret_to_summary_with_limits(&updated, &dek, &self.open_limits())?;
+        if dto.secret_kind == VaultSecretKind::Key
+            && let Ok(km) = self
+                .store
+                .read_key_meta(self.local_tenant_id, vault_id, secret_id)
+                .await
+        {
+            dto.key_usage = Some(km.key_usage);
+            dto.key_kind = km.key_kind;
+        }
+        Ok(dto)
+    }
+
+    /// Generate a new key or keypair in `KeyBodyFormat::Unified` format respecting `self.is_fips_mode()`,
+    /// store it under a derived canonical path, and optionally auto-create a paired `<title>-secret`
+    /// passphrase item linked via `SecretLinkKind::Passphrase` in a single atomic transaction.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::FipsDisallowed`] on non-FIPS algorithm/usage in FIPS mode, or
+    /// [`ClientError`] on lock, validation, CSPRNG, or DB error.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub async fn generate_and_store_key(
+        &self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        title: &str,
+        key_kind: CoreKeyKind,
+        key_usage: KeyUsage,
+        comment: &str,
+        passphrase: Option<&SecretText>,
+        tags: Vec<String>,
+        summary: Option<&str>,
+    ) -> Result<(SecretSummaryDto, Option<SecretSummaryDto>), ClientError> {
+        let _ = self.require_mk()?;
+        let _ = slugify_segment(title)?;
+        if let Some(pp) = passphrase
+            && pp.is_empty()
+        {
+            return Err(ClientError::InvalidInput("passphrase cannot be empty"));
+        }
+
+        let comment_owned = comment.to_owned();
+        let fips = self.fips_mode;
+        let key_body = tokio::task::spawn_blocking(move || {
+            generate_key(key_kind, key_usage, &comment_owned, fips)
+        })
+        .await
+        .map_err(|_| ClientError::Io("key generation task failed"))??;
+        let key_payload = Payload::Key(key_body);
+
+        let vault = self.get_vault(vault_id).await?;
+        let dek = self
+            .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
+            .await?;
+        let now = floor_micros(Timestamp::now_utc())?;
+
+        let (key_title, key_path) = self
+            .derive_unique_title_and_path_excluding(
+                vault_id,
+                folder_id,
+                VaultSecretKind::Key,
+                title,
+                None,
+            )
+            .await?;
+
+        let key_req = self.build_create_secret_request(
+            &vault,
+            &dek,
+            folder_id,
+            key_path,
+            Some(&key_title),
+            &tags,
+            summary,
+            &key_payload,
+            None,
+            now,
+        )?;
+        let key_secret_id = key_req.secret.id;
+        let key_secret_row = key_req.secret.clone();
+        let (key_usage_val, key_kind_val) = key_req
+            .key_meta
+            .as_ref()
+            .map_or((None, None), |km| (Some(km.key_usage), km.key_kind));
+
+        let mut links = Vec::new();
+        let mut passphrase_action = None;
+        let mut passphrase_secret_row = None;
+
+        if let Some(pp) = passphrase {
+            let candidate_title = format!("{title}-secret");
+            let (pp_title, pp_path) = self
+                .derive_unique_title_and_path_excluding(
+                    vault_id,
+                    folder_id,
+                    VaultSecretKind::Secret,
+                    &candidate_title,
+                    None,
+                )
+                .await?;
+            let pp_payload =
+                Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(pp.as_bytes())));
+            let pp_req = self.build_create_secret_request(
+                &vault,
+                &dek,
+                folder_id,
+                pp_path,
+                Some(&pp_title),
+                &[],
+                Some("Generated key passphrase"),
+                &pp_payload,
+                None,
+                now,
+            )?;
+            let pp_id = pp_req.secret.id;
+            passphrase_secret_row = Some(pp_req.secret.clone());
+            passphrase_action = Some(ImportBundlePassphraseAction::CreateSecret(pp_req));
+            links.push(VaultSecretLink {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                link_kind: SecretLinkKind::Passphrase,
+                source_id: key_secret_id,
+                source_kind: VaultSecretKind::Key,
+                target_id: pp_id,
+                target_kind: VaultSecretKind::Secret,
+                created_at: now,
+            });
+        }
+
+        let audit = self.make_audit(
+            Some(vault_id),
+            "key.generate",
+            Some("item"),
+            Some(key_secret_id),
+            now,
+        );
+        self.store
+            .commit_import_bundle(ImportBundleRequest {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                passphrase_action,
+                key: Some(key_req),
+                certificate: None,
+                links,
+                audit: Some(audit),
+            })
+            .await?;
+
+        let mut key_summary =
+            Self::secret_to_summary_with_limits(&key_secret_row, &dek, &self.open_limits())?;
+        key_summary.key_usage = key_usage_val;
+        key_summary.key_kind = key_kind_val;
+        let pp_summary = passphrase_secret_row
+            .as_ref()
+            .map(|s| Self::secret_to_summary_with_limits(s, &dek, &self.open_limits()))
+            .transpose()?;
+        Ok((key_summary, pp_summary))
+    }
+
+    /// Import a key, certificate, or PKCS#12/PFX bundle into `vault_id` under `folder_id` using
+    /// strict **decrypt-before-mutate** semantics and a single atomic `commit_import_bundle`
+    /// transaction.
+    ///
+    /// Zero DB writes occur if passphrase resolution, MAC verification, decryption, SPKI pairing,
+    /// X.509 parsing, or `FIPS_MODE` checks fail.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::PassphraseRequired`] if encrypted input is given with
+    /// [`ImportPassphraseSource::None`], [`ClientError::FipsDisallowed`] on FIPS violation, or
+    /// [`ClientError`] on auth/corrupt/SPKI-mismatch/conflict/DB error.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub async fn import_key_or_cert_bundle(
+        &self,
+        vault_id: Id,
+        folder_id: Option<Id>,
+        entry_title: &str,
+        raw_bytes: &[u8],
+        key_usage_hint: Option<KeyUsage>,
+        passphrase_source: ImportPassphraseSource,
+        tags: Vec<String>,
+        summary: Option<&str>,
+    ) -> Result<ImportBundleOutcome, ClientError> {
+        let _ = self.require_mk()?;
+        if raw_bytes.is_empty() {
+            return Err(ClientError::InvalidInput("empty import input"));
+        }
+        if raw_bytes.len() > MAX_CRYPTO_FILE_BYTES {
+            return Err(ClientError::Seal(SealError::Oversized));
+        }
+        let _ = slugify_segment(entry_title)?;
+
+        let parsed = self
+            .decrypt_and_parse_import_bytes(vault_id, raw_bytes, key_usage_hint, &passphrase_source)
+            .await?;
+
+        let vault = self.get_vault(vault_id).await?;
+        let dek = self
+            .unwrap_vault_dek(vault_id, vault.current_dek_epoch)
+            .await?;
+        let now = floor_micros(Timestamp::now_utc())?;
+
+        // Prepare passphrase action ONLY if input was encrypted.
+        let (passphrase_action, linked_pp_id, pp_secret_preview_info) = if let Some(pp) =
+            parsed.used_passphrase.as_ref()
+        {
+            match passphrase_source {
+                ImportPassphraseSource::ExplicitNew { .. } => {
+                    let candidate_title = format!("{entry_title}-secret");
+                    let (pp_title, pp_path) = self
+                        .derive_unique_title_and_path_excluding(
+                            vault_id,
+                            folder_id,
+                            VaultSecretKind::Secret,
+                            &candidate_title,
+                            None,
+                        )
+                        .await?;
+                    let pp_payload =
+                        Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(pp.as_bytes())));
+                    let pp_req = self.build_create_secret_request(
+                        &vault,
+                        &dek,
+                        folder_id,
+                        pp_path,
+                        Some(&pp_title),
+                        &[],
+                        Some("Imported passphrase"),
+                        &pp_payload,
+                        None,
+                        now,
+                    )?;
+                    let pp_id = pp_req.secret.id;
+                    let pp_row = pp_req.secret.clone();
+                    (
+                        Some(ImportBundlePassphraseAction::CreateSecret(pp_req)),
+                        Some(pp_id),
+                        Some((pp_row, false)),
+                    )
+                }
+                ImportPassphraseSource::LinkedSecret { secret_id } => (None, Some(secret_id), None),
+                ImportPassphraseSource::LinkedSecretWithOverride { secret_id, .. } => {
+                    let existing_pp = self
+                        .store
+                        .get_secret(self.local_tenant_id, vault_id, secret_id)
+                        .await?;
+                    if existing_pp.secret_kind != VaultSecretKind::Secret
+                        || existing_pp.deleted_at.is_some()
+                        || existing_pp.disabled
+                    {
+                        return Err(ClientError::Conflict);
+                    }
+                    let pp_dek = self
+                        .unwrap_vault_dek(vault_id, existing_pp.dek_epoch)
+                        .await?;
+                    let existing_summary = Self::secret_to_summary_with_limits(
+                        &existing_pp,
+                        &pp_dek,
+                        &self.open_limits(),
+                    )?;
+                    let next_ver_num = existing_pp
+                        .current_version_num
+                        .checked_add(1)
+                        .ok_or(ClientError::Conflict)?;
+                    let next_row_ver = existing_pp
+                        .row_version
+                        .checked_add(1)
+                        .ok_or(ClientError::Conflict)?;
+                    let version_id = Id::now_v7();
+                    let pp_payload =
+                        Payload::Secret(SecretBody::Opaque(SecretBytes::from_slice(pp.as_bytes())));
+                    let encoded_pp = PayloadCodec::encode(&pp_payload)?;
+                    let ver_aad = ContextAad::secret_version(
+                        self.local_tenant_id,
+                        vault_id,
+                        VaultSecretKind::Secret,
+                        secret_id,
+                        version_id,
+                        next_ver_num,
+                        vault.current_dek_id,
+                        vault.current_dek_epoch,
+                    )?;
+                    let ciphertext = VgEnvelope::seal(
+                        &self.seal_config_symmetric(),
+                        KeyMaterial::Symmetric(&dek),
+                        &HeaderExt {
+                            dek_id: Some(vault.current_dek_id),
+                            dek_epoch: Some(vault.current_dek_epoch),
+                            ..HeaderExt::default()
+                        },
+                        &ver_aad,
+                        encoded_pp.expose(),
+                    )?;
+                    let meta_body = Payload::SecretMetadata(SecretMetadataBody {
+                        path: existing_pp.path.clone(),
+                        folder_id: existing_pp.folder_id,
+                        title: SecretText::new(existing_summary.title.as_deref().unwrap_or("")),
+                        tags: existing_summary
+                            .tags
+                            .into_iter()
+                            .map(SecretText::new)
+                            .collect(),
+                        summary: SecretText::new(existing_summary.summary.as_deref().unwrap_or("")),
+                    });
+                    let encoded_meta = PayloadCodec::encode(&meta_body)?;
+                    let meta_aad = ContextAad::secret_metadata(
+                        self.local_tenant_id,
+                        vault_id,
+                        existing_pp.folder_id,
+                        VaultSecretKind::Secret,
+                        secret_id,
+                        vault.current_dek_epoch,
+                        next_row_ver,
+                    )?;
+                    let metadata_cipher = VgEnvelope::seal(
+                        &self.seal_config_symmetric(),
+                        KeyMaterial::Symmetric(&dek),
+                        &HeaderExt::default(),
+                        &meta_aad,
+                        encoded_meta.expose(),
+                    )?;
+                    let put_req = PutSecretVersionRequest {
+                        tenant_id: self.local_tenant_id,
+                        vault_id,
+                        secret_id,
+                        new_version: VaultSecretVersion {
+                            id: version_id,
+                            tenant_id: self.local_tenant_id,
+                            vault_id,
+                            secret_id,
+                            secret_kind: VaultSecretKind::Secret,
+                            version_num: next_ver_num,
+                            dek_id: vault.current_dek_id,
+                            dek_epoch: vault.current_dek_epoch,
+                            outer_dek_id: None,
+                            outer_dek_epoch: None,
+                            ciphertext,
+                            field_manifest: None,
+                            created_by_kind: ActorKind::User,
+                            created_by_id: Some(self.local_tenant_id),
+                            created_at: now,
+                        },
+                        new_folder_id: existing_pp.folder_id,
+                        new_path: existing_pp.path.clone(),
+                        new_title: None,
+                        new_metadata_cipher: metadata_cipher,
+                        key_meta: None,
+                        cert_meta: None,
+                        login_index: Vec::new(),
+                        updated_by_kind: ActorKind::User,
+                        updated_by_id: Some(self.local_tenant_id),
+                        expected_row_version: existing_pp.row_version,
+                        now,
+                        audit: None,
+                    };
+                    (
+                        Some(ImportBundlePassphraseAction::UpdateSecretVersion(put_req)),
+                        Some(secret_id),
+                        Some((existing_pp, true)),
+                    )
+                }
+                ImportPassphraseSource::None => return Err(ClientError::PassphraseRequired),
+            }
+        } else {
+            (None, None, None)
+        };
+
+        let has_both = parsed.key.is_some() && parsed.cert.is_some();
+
+        let (key_req, key_row, key_meta_summary) = if let Some((key_usage, unified)) = parsed.key {
+            let key_title_candidate = if has_both {
+                format!("{entry_title}-key")
+            } else {
+                entry_title.to_owned()
+            };
+            let (k_title, k_path) = self
+                .derive_unique_title_and_path_excluding(
+                    vault_id,
+                    folder_id,
+                    VaultSecretKind::Key,
+                    &key_title_candidate,
+                    None,
+                )
+                .await?;
+            let kb = KeyBody {
+                key_usage,
+                visibility: KeyVisibility::Private,
+                algorithm: unified.key_kind.as_str().to_owned(),
+                format: KeyBodyFormat::Unified(unified),
+            };
+            let req = self.build_create_secret_request(
+                &vault,
+                &dek,
+                folder_id,
+                k_path,
+                Some(&k_title),
+                &tags,
+                summary,
+                &Payload::Key(kb),
+                None,
+                now,
+            )?;
+            let row = req.secret.clone();
+            let km_sum = req.key_meta.as_ref().map(|km| (km.key_usage, km.key_kind));
+            (Some(req), Some(row), km_sum)
+        } else {
+            (None, None, None)
+        };
+
+        let (cert_req, cert_row) = if let Some((cert_body, cert_meta_parsed)) = parsed.cert {
+            let (c_title, c_path) = self
+                .derive_unique_title_and_path_excluding(
+                    vault_id,
+                    folder_id,
+                    VaultSecretKind::Certificate,
+                    entry_title,
+                    None,
+                )
+                .await?;
+            let cm_in = cert_meta_input_from_parsed(&cert_meta_parsed)?;
+            let req = self.build_create_secret_request(
+                &vault,
+                &dek,
+                folder_id,
+                c_path,
+                Some(&c_title),
+                &tags,
+                summary,
+                &Payload::Certificate(cert_body),
+                Some(&cm_in),
+                now,
+            )?;
+            let row = req.secret.clone();
+            (Some(req), Some(row))
+        } else {
+            (None, None)
+        };
+
+        let key_id = key_row.as_ref().map(|s| s.id);
+        let cert_id = cert_row.as_ref().map(|s| s.id);
+
+        let mut links = Vec::new();
+        if let (Some(cid), Some(kid)) = (cert_id, key_id) {
+            links.push(VaultSecretLink {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                link_kind: SecretLinkKind::CertKey,
+                source_id: cid,
+                source_kind: VaultSecretKind::Certificate,
+                target_id: kid,
+                target_kind: VaultSecretKind::Key,
+                created_at: now,
+            });
+        }
+        if let Some(pp_sid) = linked_pp_id {
+            if let Some(cid) = cert_id {
+                links.push(VaultSecretLink {
+                    tenant_id: self.local_tenant_id,
+                    vault_id,
+                    link_kind: SecretLinkKind::Passphrase,
+                    source_id: cid,
+                    source_kind: VaultSecretKind::Certificate,
+                    target_id: pp_sid,
+                    target_kind: VaultSecretKind::Secret,
+                    created_at: now,
+                });
+            }
+            if let Some(kid) = key_id {
+                links.push(VaultSecretLink {
+                    tenant_id: self.local_tenant_id,
+                    vault_id,
+                    link_kind: SecretLinkKind::Passphrase,
+                    source_id: kid,
+                    source_kind: VaultSecretKind::Key,
+                    target_id: pp_sid,
+                    target_kind: VaultSecretKind::Secret,
+                    created_at: now,
+                });
+            }
+        }
+
+        let audit = self.make_audit(
+            Some(vault_id),
+            "item.import",
+            Some("item"),
+            cert_id.or(key_id),
+            now,
+        );
+        self.store
+            .commit_import_bundle(ImportBundleRequest {
+                tenant_id: self.local_tenant_id,
+                vault_id,
+                passphrase_action,
+                key: key_req,
+                certificate: cert_req,
+                links,
+                audit: Some(audit),
+            })
+            .await?;
+
+        let key_summary = if let Some(row) = key_row {
+            let mut dto = Self::secret_to_summary_with_limits(&row, &dek, &self.open_limits())?;
+            if let Some((u, k)) = key_meta_summary {
+                dto.key_usage = Some(u);
+                dto.key_kind = k;
+            }
+            Some(dto)
+        } else {
+            None
+        };
+        let cert_summary = cert_row
+            .as_ref()
+            .map(|row| Self::secret_to_summary_with_limits(row, &dek, &self.open_limits()))
+            .transpose()?;
+        let passphrase_secret = match pp_secret_preview_info {
+            Some((row, false)) => Some(Self::secret_to_summary_with_limits(
+                &row,
+                &dek,
+                &self.open_limits(),
+            )?),
+            Some((row, true)) => {
+                let updated = self
+                    .store
+                    .get_secret(self.local_tenant_id, vault_id, row.id)
+                    .await?;
+                let updated_dek = self.unwrap_vault_dek(vault_id, updated.dek_epoch).await?;
+                Some(Self::secret_to_summary_with_limits(
+                    &updated,
+                    &updated_dek,
+                    &self.open_limits(),
+                )?)
+            }
+            None => None,
+        };
+
+        Ok(ImportBundleOutcome {
+            key: key_summary,
+            certificate: cert_summary,
+            passphrase_secret,
+            linked_passphrase_secret_id: linked_pp_id,
+        })
+    }
+
+    /// Export a `Key` or `Certificate` (or a `CertKey`-linked Certificate+Key pair as PKCS#12
+    /// `.pfx`) to `dest_path` using an atomic `0600` file write.
+    ///
+    /// Resolves export encryption passphrases from `passphrase_override` or a
+    /// `SecretLinkKind::Passphrase` link, refuses private/PFX export of revoked keys
+    /// (`StoreError::Revoked`), and enforces `self.is_fips_mode()`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Store(StoreError::Revoked)`] on revoked keys,
+    /// [`ClientError::PassphraseRequired`] if encrypted export lacks a passphrase or link,
+    /// [`ClientError::FipsDisallowed`] on non-FIPS export in FIPS mode, or [`ClientError`] on
+    /// lock/mismatch/I/O error.
+    #[allow(clippy::too_many_lines)]
+    pub async fn export_key_or_cert(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+        format: KeyOrCertExportFormat,
+        passphrase_override: Option<&SecretText>,
+        dest_path: &Path,
+    ) -> Result<(), ClientError> {
+        let _ = self.require_mk()?;
+        validate_export_dest_path(dest_path)?;
+
+        let item = self
+            .store
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
+            .await?;
+        if item.deleted_at.is_some() {
+            return Err(ClientError::Conflict);
+        }
+
+        let is_private_export = matches!(
+            format,
+            KeyOrCertExportFormat::Pkcs8EncryptedPem
+                | KeyOrCertExportFormat::Pkcs8PlainPem
+                | KeyOrCertExportFormat::OpenSshEncryptedPem
+                | KeyOrCertExportFormat::OpenSshPlainPem
+                | KeyOrCertExportFormat::AgeIdentity
+                | KeyOrCertExportFormat::Pkcs12Pfx
+        );
+
+        // Enforce FIPS checks prior to reading/KDF work.
+        if self.fips_mode && format == KeyOrCertExportFormat::OpenSshEncryptedPem {
+            return Err(ClientError::FipsDisallowed(
+                "bcrypt-pbkdf encrypted OpenSSH export is disallowed in FIPS mode",
+            ));
+        }
+        if self.fips_mode
+            && matches!(
+                format,
+                KeyOrCertExportFormat::AgeIdentity | KeyOrCertExportFormat::AgeRecipient
+            )
+        {
+            return Err(ClientError::FipsDisallowed(
+                "age keys are disallowed in FIPS mode",
+            ));
+        }
+
+        // Enforce revoked-key guard before touching payload ciphertext.
+        let mut key_meta_opt: Option<VaultKeyMeta> = None;
+        if item.secret_kind == VaultSecretKind::Key {
+            let km = self
+                .store
+                .read_key_meta(self.local_tenant_id, vault_id, secret_id)
+                .await?;
+            if is_private_export && km.revoked_at.is_some() {
+                return Err(ClientError::Store(StoreError::Revoked));
+            }
+            key_meta_opt = Some(km);
+        }
+
+        let output_bytes: Zeroizing<Vec<u8>> = match format {
+            KeyOrCertExportFormat::Pkcs12Pfx => {
+                if item.secret_kind != VaultSecretKind::Certificate {
+                    return Err(ClientError::InvalidInput(
+                        "PKCS#12 PFX export requires a certificate item",
+                    ));
+                }
+                let links = self
+                    .store
+                    .list_secret_links(self.local_tenant_id, vault_id, secret_id)
+                    .await?;
+                let linked_key_id = links
+                    .iter()
+                    .find(|l| {
+                        l.link_kind == SecretLinkKind::CertKey
+                            && l.source_id == secret_id
+                            && l.target_kind == VaultSecretKind::Key
+                    })
+                    .map(|l| l.target_id)
+                    .ok_or(ClientError::InvalidInput(
+                        "certificate has no linked CertKey private key for PFX export",
+                    ))?;
+                let linked_km = self
+                    .store
+                    .read_key_meta(self.local_tenant_id, vault_id, linked_key_id)
+                    .await?;
+                if linked_km.revoked_at.is_some() {
+                    return Err(ClientError::Store(StoreError::Revoked));
+                }
+                let pp = self
+                    .resolve_export_passphrase(
+                        vault_id,
+                        secret_id,
+                        Some(linked_key_id),
+                        passphrase_override,
+                    )
+                    .await?;
+
+                let cert_payload = self
+                    .reveal_secret_payload_raw(vault_id, secret_id, None, true)
+                    .await?;
+                let Payload::Certificate(cb) = unwrap_extended_inner(&cert_payload) else {
+                    return Err(ClientError::InvalidInput("expected certificate payload"));
+                };
+                let (leaf_der, chain_der) = cert_body_to_der(cb)?;
+
+                let key_payload = match self
+                    .reveal_secret_payload_raw(vault_id, linked_key_id, None, true)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(ClientError::KeyRevoked) => {
+                        return Err(ClientError::Store(StoreError::Revoked));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let kb = into_key_body(key_payload)?;
+                let key_usage = kb.key_usage;
+                let unified = extract_unified_for_export(kb)?;
+                let priv_der = unified
+                    .private_key
+                    .as_ref()
+                    .ok_or(ClientError::InvalidInput("linked key has no private key"))?;
+                if unified.key_kind.is_symmetric() || key_usage == KeyUsage::Age {
+                    return Err(ClientError::InvalidInput(
+                        "key algorithm is not compatible with PKCS#12 PFX export",
+                    ));
+                }
+                let fips = self.fips_mode;
+                let priv_der_copy = Zeroizing::new(priv_der.expose().to_vec());
+                let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
+                tokio::task::spawn_blocking(move || {
+                    create_pfx(&priv_der_copy, &leaf_der, &chain_der, &pp_bytes, fips)
+                })
+                .await
+                .map_err(|_| ClientError::Io("PFX export task failed"))??
+            }
+            KeyOrCertExportFormat::CertPem
+            | KeyOrCertExportFormat::CertDer
+            | KeyOrCertExportFormat::OpenSshCertLine => {
+                if item.secret_kind != VaultSecretKind::Certificate {
+                    return Err(ClientError::InvalidInput(
+                        "certificate export format requires a certificate item",
+                    ));
+                }
+                let payload = self
+                    .reveal_secret_payload_raw(vault_id, secret_id, None, true)
+                    .await?;
+                let Payload::Certificate(cb) = unwrap_extended_inner(&payload) else {
+                    return Err(ClientError::InvalidInput("expected certificate payload"));
+                };
+                match format {
+                    KeyOrCertExportFormat::CertPem => match cb.encoding {
+                        CertEncoding::Pem => {
+                            let mut out = cb.leaf.clone();
+                            for c in &cb.chain {
+                                if !out.ends_with(b"\n") {
+                                    out.push(b'\n');
+                                }
+                                out.extend_from_slice(c);
+                            }
+                            Zeroizing::new(out)
+                        }
+                        CertEncoding::Der => Zeroizing::new(
+                            encode_cert_pem_bundle(&cb.leaf, &cb.chain)?.into_bytes(),
+                        ),
+                        CertEncoding::OpensshCert => {
+                            return Err(ClientError::InvalidInput(
+                                "OpenSSH certificate cannot be exported as X.509 PEM",
+                            ));
+                        }
+                    },
+                    KeyOrCertExportFormat::CertDer => match cb.encoding {
+                        CertEncoding::Der => Zeroizing::new(cb.leaf.clone()),
+                        CertEncoding::Pem => Zeroizing::new(decode_cert_pem_to_der(&cb.leaf)?),
+                        CertEncoding::OpensshCert => {
+                            return Err(ClientError::InvalidInput(
+                                "OpenSSH certificate cannot be exported as X.509 DER",
+                            ));
+                        }
+                    },
+                    KeyOrCertExportFormat::OpenSshCertLine => {
+                        if cb.encoding != CertEncoding::OpensshCert {
+                            return Err(ClientError::InvalidInput(
+                                "X.509 certificate cannot be exported as OpenSSH cert line",
+                            ));
+                        }
+                        Zeroizing::new(cb.leaf.clone())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            KeyOrCertExportFormat::OpenSshPublicLine
+            | KeyOrCertExportFormat::SpkiPublicPem
+            | KeyOrCertExportFormat::AgeRecipient => {
+                if item.secret_kind != VaultSecretKind::Key {
+                    return Err(ClientError::InvalidInput(
+                        "key export format requires a key item",
+                    ));
+                }
+                let km = key_meta_opt.ok_or(ClientError::NotFound)?;
+                let unified = if km.revoked_at.is_some() {
+                    let kkind = km.key_kind.ok_or(ClientError::InvalidInput(
+                        "revoked legacy key lacks key_kind metadata",
+                    ))?;
+                    UnifiedKeyMaterial {
+                        key_kind: kkind,
+                        public_key: km.public_blob,
+                        private_key: None,
+                        comment: km.comment.unwrap_or_default(),
+                    }
+                } else {
+                    let payload = self
+                        .reveal_secret_payload_raw(vault_id, secret_id, None, true)
+                        .await?;
+                    let kb = into_key_body(payload)?;
+                    extract_unified_for_export(kb)?
+                };
+                match format {
+                    KeyOrCertExportFormat::OpenSshPublicLine => {
+                        let line = format_openssh_public_key(&unified)?;
+                        Zeroizing::new(format!("{line}\n").into_bytes())
+                    }
+                    KeyOrCertExportFormat::SpkiPublicPem => {
+                        Zeroizing::new(encode_spki_public_pem(&unified)?.into_bytes())
+                    }
+                    KeyOrCertExportFormat::AgeRecipient => {
+                        if km.key_usage != KeyUsage::Age && unified.key_kind != CoreKeyKind::X25519
+                        {
+                            return Err(ClientError::InvalidInput(
+                                "AgeRecipient export requires an X25519/age key",
+                            ));
+                        }
+                        let pub_bytes = unified
+                            .public_key
+                            .as_deref()
+                            .ok_or(ClientError::InvalidInput("key has no public recipient"))?;
+                        let text = std::str::from_utf8(pub_bytes)
+                            .map_err(|_| ClientError::InvalidInput("non-UTF8 age recipient"))?;
+                        if !text.starts_with("age1") {
+                            return Err(ClientError::InvalidInput(
+                                "key public blob is not an age1 recipient",
+                            ));
+                        }
+                        Zeroizing::new(format!("{text}\n").into_bytes())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            KeyOrCertExportFormat::Pkcs8EncryptedPem
+            | KeyOrCertExportFormat::Pkcs8PlainPem
+            | KeyOrCertExportFormat::OpenSshEncryptedPem
+            | KeyOrCertExportFormat::OpenSshPlainPem
+            | KeyOrCertExportFormat::AgeIdentity => {
+                if item.secret_kind != VaultSecretKind::Key {
+                    return Err(ClientError::InvalidInput(
+                        "key export format requires a key item",
+                    ));
+                }
+                let payload = match self
+                    .reveal_secret_payload_raw(vault_id, secret_id, None, true)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(ClientError::KeyRevoked) => {
+                        return Err(ClientError::Store(StoreError::Revoked));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let kb = into_key_body(payload)?;
+                let key_usage = kb.key_usage;
+                let unified = extract_unified_for_export(kb)?;
+                let priv_bytes = unified
+                    .private_key
+                    .as_ref()
+                    .ok_or(ClientError::InvalidInput(
+                        "public-only key has no private key",
+                    ))?;
+                match format {
+                    KeyOrCertExportFormat::AgeIdentity => {
+                        if key_usage != KeyUsage::Age {
+                            return Err(ClientError::InvalidInput(
+                                "AgeIdentity export requires KeyUsage::Age",
+                            ));
+                        }
+                        let mut out = Zeroizing::new(priv_bytes.expose().to_vec());
+                        out.push(b'\n');
+                        out
+                    }
+                    KeyOrCertExportFormat::Pkcs8PlainPem => {
+                        if key_usage == KeyUsage::Age || unified.key_kind.is_symmetric() {
+                            return Err(ClientError::InvalidInput(
+                                "key cannot be exported as PKCS#8 PEM",
+                            ));
+                        }
+                        let pem = encode_pkcs8_plain_pem(priv_bytes.expose())?;
+                        Zeroizing::new(pem.as_bytes().to_vec())
+                    }
+                    KeyOrCertExportFormat::Pkcs8EncryptedPem => {
+                        if key_usage == KeyUsage::Age || unified.key_kind.is_symmetric() {
+                            return Err(ClientError::InvalidInput(
+                                "key cannot be exported as encrypted PKCS#8 PEM",
+                            ));
+                        }
+                        let pp = self
+                            .resolve_export_passphrase(
+                                vault_id,
+                                secret_id,
+                                None,
+                                passphrase_override,
+                            )
+                            .await?;
+                        let fips = self.fips_mode;
+                        let priv_copy = Zeroizing::new(priv_bytes.expose().to_vec());
+                        let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
+                        let pem = tokio::task::spawn_blocking(move || {
+                            encrypt_pkcs8_pem(&priv_copy, &pp_bytes, fips)
+                        })
+                        .await
+                        .map_err(|_| ClientError::Io("PKCS#8 export task failed"))??;
+                        Zeroizing::new(pem.as_bytes().to_vec())
+                    }
+                    KeyOrCertExportFormat::OpenSshPlainPem => {
+                        let pem = encrypt_openssh_private_key(&unified, None, self.fips_mode)?;
+                        Zeroizing::new(pem.as_bytes().to_vec())
+                    }
+                    KeyOrCertExportFormat::OpenSshEncryptedPem => {
+                        let pp = self
+                            .resolve_export_passphrase(
+                                vault_id,
+                                secret_id,
+                                None,
+                                passphrase_override,
+                            )
+                            .await?;
+                        let fips = self.fips_mode;
+                        let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
+                        let pem = tokio::task::spawn_blocking(move || {
+                            encrypt_openssh_private_key(&unified, Some(&pp_bytes), fips)
+                        })
+                        .await
+                        .map_err(|_| ClientError::Io("OpenSSH export task failed"))??;
+                        Zeroizing::new(pem.as_bytes().to_vec())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+
+        let dest_owned = dest_path.to_path_buf();
+        tokio::task::spawn_blocking(move || atomic_write_file_0600(&dest_owned, &output_bytes))
+            .await
+            .map_err(|_| ClientError::Io("export file write task failed"))??;
+
+        let now = floor_micros(Timestamp::now_utc())?;
+        self.store
+            .append_audit(self.make_audit(
+                Some(vault_id),
+                "item.export",
+                Some("item"),
+                Some(secret_id),
+                now,
+            ))
+            .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn build_create_secret_request(
+        &self,
+        vault: &Vault,
+        dek: &KeyBytes,
+        folder_id: Option<Id>,
+        path: VaultPath,
+        title: Option<&str>,
+        tags: &[String],
+        summary: Option<&str>,
+        payload: &Payload,
+        cert_meta_in: Option<&CertMetaInputDto>,
+        now: Timestamp,
+    ) -> Result<CreateSecretRequest, ClientError> {
+        let secret_kind = secret_kind_for_payload(payload)?;
+        self.validate_payload_for_fips(payload)?;
+        let encoded_payload = PayloadCodec::encode(payload)?;
+
+        let secret_id = Id::now_v7();
+        let version_id = Id::now_v7();
+        let (key_meta, cert_meta) = build_local_aux_meta_for_mode(
+            self.local_tenant_id,
+            vault.id,
+            secret_id,
+            secret_kind,
+            payload,
+            None,
+            cert_meta_in,
+            now,
+            false,
+            self.fips_mode,
+        )?;
+        let login_index = build_local_login_index(
+            dek,
+            self.local_tenant_id,
+            vault.id,
+            secret_id,
+            vault.current_dek_epoch,
+            payload,
+        )?;
+
+        let ver_aad = ContextAad::secret_version(
+            self.local_tenant_id,
+            vault.id,
+            secret_kind,
+            secret_id,
+            version_id,
+            1,
+            vault.current_dek_id,
+            vault.current_dek_epoch,
+        )?;
+        let ciphertext = VgEnvelope::seal(
+            &self.seal_config_symmetric(),
+            KeyMaterial::Symmetric(dek),
+            &HeaderExt {
+                dek_id: Some(vault.current_dek_id),
+                dek_epoch: Some(vault.current_dek_epoch),
+                ..HeaderExt::default()
+            },
+            &ver_aad,
+            encoded_payload.expose(),
+        )?;
+
+        let meta_body = Payload::SecretMetadata(SecretMetadataBody {
+            path: path.clone(),
+            folder_id,
+            title: SecretText::new(title.unwrap_or("")),
+            tags: tags.iter().map(SecretText::new).collect(),
+            summary: SecretText::new(summary.unwrap_or("")),
+        });
+        let encoded_meta = PayloadCodec::encode(&meta_body)?;
+        let meta_aad = ContextAad::secret_metadata(
+            self.local_tenant_id,
+            vault.id,
+            folder_id,
+            secret_kind,
+            secret_id,
+            vault.current_dek_epoch,
+            1,
+        )?;
+        let metadata_cipher = VgEnvelope::seal(
+            &self.seal_config_symmetric(),
+            KeyMaterial::Symmetric(dek),
+            &HeaderExt::default(),
+            &meta_aad,
+            encoded_meta.expose(),
+        )?;
+
+        Ok(CreateSecretRequest {
+            secret: VaultSecret {
+                id: secret_id,
+                tenant_id: self.local_tenant_id,
+                vault_id: vault.id,
+                folder_id,
+                secret_kind,
+                path,
+                title: None,
+                icon_id: None,
+                metadata_cipher,
+                current_version_id: Some(version_id),
+                current_version_num: 1,
+                dek_epoch: vault.current_dek_epoch,
+                outer_dek_epoch: None,
+                disabled: false,
+                expires_at: None,
+                deleted_at: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(self.local_tenant_id),
+                updated_by_kind: ActorKind::User,
+                updated_by_id: Some(self.local_tenant_id),
+                created_at: now,
+                updated_at: now,
+                row_version: 1,
+            },
+            version: VaultSecretVersion {
+                id: version_id,
+                tenant_id: self.local_tenant_id,
+                vault_id: vault.id,
+                secret_id,
+                secret_kind,
+                version_num: 1,
+                dek_id: vault.current_dek_id,
+                dek_epoch: vault.current_dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext,
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(self.local_tenant_id),
+                created_at: now,
+            },
+            key_meta,
+            cert_meta,
+            login_index,
+            audit: None,
+        })
+    }
+
+    async fn resolve_import_passphrase(
+        &self,
+        vault_id: Id,
+        source: &ImportPassphraseSource,
+    ) -> Result<SecretText, ClientError> {
+        match source {
+            ImportPassphraseSource::None => Err(ClientError::PassphraseRequired),
+            ImportPassphraseSource::ExplicitNew { passphrase } => {
+                if passphrase.is_empty() {
+                    return Err(ClientError::InvalidInput("passphrase cannot be empty"));
+                }
+                Ok(passphrase.clone())
+            }
+            ImportPassphraseSource::LinkedSecretWithOverride {
+                secret_id,
+                override_passphrase,
+            } => {
+                if override_passphrase.is_empty() {
+                    return Err(ClientError::InvalidInput(
+                        "override passphrase cannot be empty",
+                    ));
+                }
+                let secret = self
+                    .store
+                    .get_secret(self.local_tenant_id, vault_id, *secret_id)
+                    .await?;
+                if secret.secret_kind != VaultSecretKind::Secret
+                    || secret.deleted_at.is_some()
+                    || secret.disabled
+                {
+                    return Err(ClientError::Conflict);
+                }
+                Ok(override_passphrase.clone())
+            }
+            ImportPassphraseSource::LinkedSecret { secret_id } => {
+                self.load_passphrase_from_linked_secret(vault_id, *secret_id)
+                    .await
+            }
+        }
+    }
+
+    async fn load_passphrase_from_linked_secret(
+        &self,
+        vault_id: Id,
+        secret_id: Id,
+    ) -> Result<SecretText, ClientError> {
+        let secret = self
+            .store
+            .get_secret(self.local_tenant_id, vault_id, secret_id)
+            .await?;
+        let now = floor_micros(Timestamp::now_utc())?;
+        if secret.secret_kind != VaultSecretKind::Secret
+            || secret.deleted_at.is_some()
+            || secret.disabled
+            || secret.expires_at.is_some_and(|exp| exp <= now)
+        {
+            return Err(ClientError::Conflict);
+        }
+        let payload = self
+            .reveal_secret_payload_raw(vault_id, secret_id, None, true)
+            .await?;
+        extract_passphrase_from_secret_payload(&payload)
+    }
+
+    async fn resolve_export_passphrase(
+        &self,
+        vault_id: Id,
+        primary_id: Id,
+        secondary_id: Option<Id>,
+        passphrase_override: Option<&SecretText>,
+    ) -> Result<SecretText, ClientError> {
+        if let Some(pp) = passphrase_override {
+            if pp.is_empty() {
+                return Err(ClientError::InvalidInput("passphrase cannot be empty"));
+            }
+            return Ok(pp.clone());
+        }
+        let links = self
+            .store
+            .list_secret_links(self.local_tenant_id, vault_id, primary_id)
+            .await?;
+        if let Some(target_id) = links
+            .iter()
+            .find(|l| {
+                l.link_kind == SecretLinkKind::Passphrase
+                    && l.source_id == primary_id
+                    && l.target_kind == VaultSecretKind::Secret
+            })
+            .map(|l| l.target_id)
+        {
+            return self
+                .load_passphrase_from_linked_secret(vault_id, target_id)
+                .await;
+        }
+        if let Some(sec_id) = secondary_id {
+            let sec_links = self
+                .store
+                .list_secret_links(self.local_tenant_id, vault_id, sec_id)
+                .await?;
+            if let Some(target_id) = sec_links
+                .iter()
+                .find(|l| {
+                    l.link_kind == SecretLinkKind::Passphrase
+                        && l.source_id == sec_id
+                        && l.target_kind == VaultSecretKind::Secret
+                })
+                .map(|l| l.target_id)
+            {
+                return self
+                    .load_passphrase_from_linked_secret(vault_id, target_id)
+                    .await;
+            }
+        }
+        Err(ClientError::PassphraseRequired)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn decrypt_and_parse_import_bytes(
+        &self,
+        vault_id: Id,
+        raw_bytes: &[u8],
+        key_usage_hint: Option<KeyUsage>,
+        passphrase_source: &ImportPassphraseSource,
+    ) -> Result<ParsedImportBundle, ClientError> {
+        let trimmed = raw_bytes.trim_ascii();
+        let fips = self.fips_mode;
+
+        if trimmed.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+            let pp = self
+                .resolve_import_passphrase(vault_id, passphrase_source)
+                .await?;
+            let raw_copy = raw_bytes.to_vec();
+            let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
+            let mut unified = tokio::task::spawn_blocking(
+                move || -> Result<(KeyUsage, UnifiedKeyMaterial), SealError> {
+                    let pkcs8_der = decrypt_pkcs8_encrypted_pem(&raw_copy, &pp_bytes, fips)?;
+                    let mut u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Tls, "", fips)?;
+                    let usage = key_usage_hint.unwrap_or_else(|| {
+                        if u.key_kind == CoreKeyKind::X25519 {
+                            KeyUsage::Pgp
+                        } else {
+                            KeyUsage::Tls
+                        }
+                    });
+                    if usage == KeyUsage::Age && u.key_kind == CoreKeyKind::X25519 {
+                        u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Age, "", fips)?;
+                    } else {
+                        convert_unified_public_key_for_usage(&mut u, usage, fips)?;
+                    }
+                    Ok((usage, u))
+                },
+            )
+            .await
+            .map_err(|_| ClientError::Io("PKCS#8 decrypt task failed"))??;
+            let _ = &mut unified;
+            return Ok(ParsedImportBundle {
+                key: Some(unified),
+                cert: None,
+                used_passphrase: Some(pp),
+            });
+        }
+
+        if trimmed.starts_with(b"-----BEGIN PRIVATE KEY-----")
+            || trimmed.starts_with(b"-----BEGIN RSA PRIVATE KEY-----")
+            || trimmed.starts_with(b"-----BEGIN EC PRIVATE KEY-----")
+        {
+            if !matches!(passphrase_source, ImportPassphraseSource::None) {
+                return Err(ClientError::InvalidInput(
+                    "file is not passphrase-protected",
+                ));
+            }
+            let pkcs8_der = decode_plain_private_key_pem(raw_bytes, fips)?;
+            let mut u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Tls, "", fips)?;
+            let usage = key_usage_hint.unwrap_or_else(|| {
+                if u.key_kind == CoreKeyKind::X25519 {
+                    KeyUsage::Pgp
+                } else {
+                    KeyUsage::Tls
+                }
+            });
+            if usage == KeyUsage::Age && u.key_kind == CoreKeyKind::X25519 {
+                u = unified_key_from_pkcs8_der(&pkcs8_der, KeyUsage::Age, "", fips)?;
+            } else {
+                convert_unified_public_key_for_usage(&mut u, usage, fips)?;
+            }
+            return Ok(ParsedImportBundle {
+                key: Some((usage, u)),
+                cert: None,
+                used_passphrase: None,
+            });
+        }
+
+        if trimmed.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
+            let encrypted = is_openssh_private_key_encrypted(raw_bytes)?;
+            let (pp_opt, mut u) = if encrypted {
+                let pp = self
+                    .resolve_import_passphrase(vault_id, passphrase_source)
+                    .await?;
+                let raw_copy = raw_bytes.to_vec();
+                let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
+                let u = tokio::task::spawn_blocking(move || {
+                    decrypt_openssh_private_key(&raw_copy, Some(&pp_bytes), fips)
+                })
+                .await
+                .map_err(|_| ClientError::Io("OpenSSH decrypt task failed"))??;
+                (Some(pp), u)
+            } else {
+                if !matches!(passphrase_source, ImportPassphraseSource::None) {
+                    return Err(ClientError::InvalidInput(
+                        "file is not passphrase-protected",
+                    ));
+                }
+                let u = decrypt_openssh_private_key(raw_bytes, None, fips)?;
+                (None, u)
+            };
+            let usage = key_usage_hint.unwrap_or(KeyUsage::Ssh);
+            convert_unified_public_key_for_usage(&mut u, usage, fips)?;
+            return Ok(ParsedImportBundle {
+                key: Some((usage, u)),
+                cert: None,
+                used_passphrase: pp_opt,
+            });
+        }
+
+        if trimmed.starts_with(b"AGE-SECRET-KEY-1")
+            || trimmed.starts_with(b"age-secret-key-1")
+            || (trimmed.starts_with(b"#")
+                && trimmed
+                    .windows(16)
+                    .any(|w| w.eq_ignore_ascii_case(b"AGE-SECRET-KEY-1")))
+        {
+            if !matches!(passphrase_source, ImportPassphraseSource::None) {
+                return Err(ClientError::InvalidInput(
+                    "file is not passphrase-protected",
+                ));
+            }
+            let u = parse_age_secret_key(raw_bytes, fips)?;
+            let usage = key_usage_hint.unwrap_or(KeyUsage::Age);
+            u.key_kind
+                .validate_for_usage(usage, fips)
+                .map_err(|_| ClientError::InvalidInput("incompatible key usage for age key"))?;
+            return Ok(ParsedImportBundle {
+                key: Some((usage, u)),
+                cert: None,
+                used_passphrase: None,
+            });
+        }
+
+        if is_pfx_der(raw_bytes) {
+            let pp = self
+                .resolve_import_passphrase(vault_id, passphrase_source)
+                .await?;
+            let raw_copy = raw_bytes.to_vec();
+            let pp_bytes = Zeroizing::new(pp.as_bytes().to_vec());
+            let pfx_contents =
+                tokio::task::spawn_blocking(move || open_pfx(&raw_copy, &pp_bytes, fips))
+                    .await
+                    .map_err(|_| ClientError::Io("PFX decrypt task failed"))??;
+
+            if pfx_contents.leaf_cert_der.is_none() && pfx_contents.private_key_der.is_none() {
+                return Err(ClientError::Seal(SealError::Corrupt));
+            }
+            if pfx_contents.chain_certs_der.len() > 16 {
+                return Err(ClientError::InvalidInput(
+                    "certificate chain exceeds 16 certs",
+                ));
+            }
+
+            if let (Some(leaf_der), Some(priv_der)) = (
+                pfx_contents.leaf_cert_der.as_deref(),
+                pfx_contents.private_key_der.as_ref(),
+            ) {
+                let leaf_spki = extract_leaf_spki_der(leaf_der, Some(CertEncoding::Der))?;
+                if !spki_matches_private_key_der(&leaf_spki, priv_der)? {
+                    return Err(ClientError::InvalidInput(
+                        "certificate and private key SPKI mismatch",
+                    ));
+                }
+            }
+
+            let key_part = if let Some(priv_der) = pfx_contents.private_key_der {
+                let usage = key_usage_hint.unwrap_or(KeyUsage::Tls);
+                let u = unified_key_from_pkcs8_der(&priv_der, usage, "", fips)?;
+                Some((usage, u))
+            } else {
+                None
+            };
+
+            let cert_part = if let Some(leaf_der) = pfx_contents.leaf_cert_der {
+                let parsed_meta = parse_cert_metadata(&leaf_der, Some(CertEncoding::Der))?;
+                let body = CertificateBody {
+                    encoding: CertEncoding::Der,
+                    leaf: leaf_der,
+                    chain: pfx_contents.chain_certs_der,
+                };
+                Some((body, parsed_meta))
+            } else {
+                None
+            };
+
+            return Ok(ParsedImportBundle {
+                key: key_part,
+                cert: cert_part,
+                used_passphrase: Some(pp),
+            });
+        }
+
+        if !matches!(passphrase_source, ImportPassphraseSource::None) {
+            return Err(ClientError::InvalidInput(
+                "file is not passphrase-protected",
+            ));
+        }
+
+        let encoding = detect_cert_encoding(raw_bytes);
+        let parsed_meta = parse_cert_metadata(raw_bytes, Some(encoding))?;
+        let cert_body = match encoding {
+            CertEncoding::Pem => {
+                let (leaf, chain) = extract_pem_cert_chain(raw_bytes)?;
+                let leaf_pem = encode_cert_pem_bundle(&leaf, &[])?.into_bytes();
+                let mut chain_pems = Vec::with_capacity(chain.len());
+                for c in chain {
+                    chain_pems.push(encode_cert_pem_bundle(&c, &[])?.into_bytes());
+                }
+                CertificateBody {
+                    encoding: CertEncoding::Pem,
+                    leaf: leaf_pem,
+                    chain: chain_pems,
+                }
+            }
+            CertEncoding::Der => CertificateBody {
+                encoding: CertEncoding::Der,
+                leaf: raw_bytes.to_vec(),
+                chain: Vec::new(),
+            },
+            CertEncoding::OpensshCert => CertificateBody {
+                encoding: CertEncoding::OpensshCert,
+                leaf: trimmed.to_vec(),
+                chain: Vec::new(),
+            },
+        };
+
+        Ok(ParsedImportBundle {
+            key: None,
+            cert: Some((cert_body, parsed_meta)),
+            used_passphrase: None,
+        })
     }
 
     /// Soft-delete (trash) a group (folder).
@@ -3840,13 +6106,21 @@ impl LocalVaultClient {
             Some(secret_id),
             now,
         );
+        let login_index = build_local_login_index(
+            &dek,
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            vault.current_dek_epoch,
+            &payload,
+        )?;
         self.store
             .create_secret(CreateSecretRequest {
                 secret: secret.clone(),
                 version,
                 key_meta,
                 cert_meta,
-                login_index: Vec::new(),
+                login_index,
                 audit: Some(audit),
             })
             .await?;
@@ -4031,6 +6305,14 @@ impl LocalVaultClient {
             Some(secret_id),
             now,
         );
+        let login_index = build_local_login_index(
+            &dek,
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            vault.current_dek_epoch,
+            &payload,
+        )?;
         self.store
             .put_secret_version(PutSecretVersionRequest {
                 tenant_id: self.local_tenant_id,
@@ -4043,7 +6325,7 @@ impl LocalVaultClient {
                 new_metadata_cipher: metadata_cipher,
                 key_meta,
                 cert_meta,
-                login_index: Vec::new(),
+                login_index,
                 updated_by_kind: ActorKind::User,
                 updated_by_id: Some(self.local_tenant_id),
                 expected_row_version,
@@ -4552,6 +6834,14 @@ impl LocalVaultClient {
             Some(secret_id),
             now,
         );
+        let login_index = build_local_login_index(
+            &cur_dek,
+            self.local_tenant_id,
+            vault_id,
+            secret_id,
+            vault.current_dek_epoch,
+            &updated_payload,
+        )?;
         self.store
             .put_secret_version(PutSecretVersionRequest {
                 tenant_id: self.local_tenant_id,
@@ -4564,7 +6854,7 @@ impl LocalVaultClient {
                 new_metadata_cipher: metadata_cipher,
                 key_meta: None,
                 cert_meta: None,
-                login_index: Vec::new(),
+                login_index,
                 updated_by_kind: ActorKind::User,
                 updated_by_id: Some(self.local_tenant_id),
                 expected_row_version: item.row_version,
@@ -5338,6 +7628,7 @@ pub(crate) fn build_local_aux_meta_for_mode(
     Ok((key_meta, cert_meta))
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_local_key_meta(
     tenant_id: Id,
     vault_id: Id,
@@ -5391,6 +7682,23 @@ fn build_local_key_meta(
         {
             return Err(ClientError::InvalidInput("invalid key_meta fingerprint"));
         }
+        let (fingerprint, public_blob) = match format {
+            KeyBodyFormat::Unified(u) => {
+                if u.key_kind.is_symmetric() {
+                    ("0".repeat(64), None)
+                } else {
+                    let fp = u
+                        .public_key
+                        .as_deref()
+                        .map_or_else(|| "0".repeat(64), sha256_hex_lower);
+                    (fp, u.public_key.clone())
+                }
+            }
+            _ => (
+                km.fingerprint.clone(),
+                km.public_blob.as_ref().map(|b| b.0.clone()),
+            ),
+        };
         return Ok(VaultKeyMeta {
             secret_id,
             tenant_id,
@@ -5399,8 +7707,8 @@ fn build_local_key_meta(
             key_kind: derived_key_kind,
             visibility: km.visibility,
             algorithm: km.algorithm.clone(),
-            fingerprint: km.fingerprint.clone(),
-            public_blob: km.public_blob.as_ref().map(|b| b.0.clone()),
+            fingerprint,
+            public_blob,
             comment: km.comment.clone(),
             revoked_at: None,
             updated_at: now,
@@ -5458,9 +7766,17 @@ fn build_local_cert_meta(
     cert_meta_in: Option<&CertMetaInputDto>,
     now: Timestamp,
 ) -> Result<VaultCertMeta, ClientError> {
-    let cm = cert_meta_in.ok_or(ClientError::InvalidInput("missing cert_meta"))?;
     let Payload::Certificate(cb) = inner_payload else {
         return Err(ClientError::InvalidInput("payload must be certificate"));
+    };
+    let cm_owned;
+    let cm = if let Some(cm) = cert_meta_in {
+        cm
+    } else {
+        let parsed = parse_cert_metadata(&cb.leaf, Some(cb.encoding))
+            .map_err(|_| ClientError::InvalidInput("missing cert_meta"))?;
+        cm_owned = cert_meta_input_from_parsed(&parsed)?;
+        &cm_owned
     };
     let encoding = cm.encoding.unwrap_or(cb.encoding);
     let fingerprint = cm
@@ -5482,6 +7798,339 @@ fn build_local_cert_meta(
         not_after,
         updated_at: now,
     })
+}
+
+struct ParsedImportBundle {
+    key: Option<(KeyUsage, UnifiedKeyMaterial)>,
+    cert: Option<(CertificateBody, ParsedCertMetadata)>,
+    used_passphrase: Option<SecretText>,
+}
+
+fn resolve_unique_title_and_path(
+    ancestors: &[&str],
+    title: &str,
+    taken: &HashSet<String>,
+) -> Result<(String, VaultPath), ClientError> {
+    let base_path = derive_canonical_path(ancestors, title)?;
+    if !taken.contains(base_path.as_str()) {
+        return Ok((title.to_owned(), base_path));
+    }
+
+    let base_slug = slugify_segment(title)?;
+    let prefix = if ancestors.is_empty() {
+        String::new()
+    } else {
+        let mut p = Vec::with_capacity(ancestors.len());
+        for a in ancestors {
+            p.push(slugify_segment(a)?);
+        }
+        format!("{}/", p.join("/"))
+    };
+
+    for n in 2..=1000u32 {
+        let suffix = format!("-{n}");
+        if let Some((cand_title, cand_path)) =
+            build_suffixed_candidate(title, &base_slug, &prefix, &suffix)?
+            && !taken.contains(cand_path.as_str())
+        {
+            return Ok((cand_title, cand_path));
+        }
+    }
+
+    for _ in 0..8 {
+        let u_str = Id::now_v7().simple().to_string();
+        let suffix = format!("-{}", &u_str[..8]);
+        if let Some((cand_title, cand_path)) =
+            build_suffixed_candidate(title, &base_slug, &prefix, &suffix)?
+            && !taken.contains(cand_path.as_str())
+        {
+            return Ok((cand_title, cand_path));
+        }
+    }
+    Err(ClientError::Conflict)
+}
+
+fn build_suffixed_candidate(
+    raw_title: &str,
+    base_slug: &str,
+    prefix: &str,
+    suffix: &str,
+) -> Result<Option<(String, VaultPath)>, ClientError> {
+    let max_slug_bytes = 128usize
+        .min(vaelguard_core::MAX_VAULT_PATH_BYTES.saturating_sub(prefix.len()))
+        .saturating_sub(suffix.len());
+    if max_slug_bytes == 0 {
+        return Ok(None);
+    }
+    let mut cut = base_slug.len().min(max_slug_bytes);
+    while cut > 0 && !base_slug.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let trimmed_slug = base_slug[..cut].trim_end_matches(['-', '.']);
+    if trimmed_slug.is_empty() {
+        return Ok(None);
+    }
+    let full = format!("{prefix}{trimmed_slug}{suffix}");
+    let path = VaultPath::parse(&full)?;
+    let title = format!("{raw_title}{suffix}");
+    Ok(Some((title, path)))
+}
+
+fn cert_meta_input_from_parsed(
+    parsed: &ParsedCertMetadata,
+) -> Result<CertMetaInputDto, ClientError> {
+    Ok(CertMetaInputDto {
+        encoding: Some(parsed.encoding),
+        fingerprint: Some(parsed.fingerprint.clone()),
+        subject: parsed.subject.clone(),
+        issuer: parsed.issuer.clone(),
+        serial: parsed.serial.clone(),
+        not_before: format_rfc3339_micros(parsed.not_before)?,
+        not_after: format_rfc3339_micros(parsed.not_after)?,
+    })
+}
+
+fn cert_body_to_der(cb: &CertificateBody) -> Result<(Vec<u8>, Vec<Vec<u8>>), ClientError> {
+    match cb.encoding {
+        CertEncoding::Der => Ok((cb.leaf.clone(), cb.chain.clone())),
+        CertEncoding::Pem => {
+            let leaf_der = decode_cert_pem_to_der(&cb.leaf)?;
+            let mut chain_der = Vec::with_capacity(cb.chain.len());
+            for c in &cb.chain {
+                chain_der.push(decode_cert_pem_to_der(c)?);
+            }
+            Ok((leaf_der, chain_der))
+        }
+        CertEncoding::OpensshCert => Err(ClientError::InvalidInput(
+            "OpenSSH certificate cannot be converted to X.509 DER",
+        )),
+    }
+}
+
+fn into_key_body(mut payload: Payload) -> Result<KeyBody, ClientError> {
+    loop {
+        match payload {
+            Payload::Key(kb) => return Ok(kb),
+            Payload::Extended { inner, .. } => payload = *inner,
+            _ => return Err(ClientError::InvalidInput("expected key payload")),
+        }
+    }
+}
+
+fn extract_unified_for_export(kb: KeyBody) -> Result<UnifiedKeyMaterial, ClientError> {
+    match kb.format {
+        KeyBodyFormat::Unified(u) => Ok(u),
+        KeyBodyFormat::SshParsed {
+            alg,
+            pub_blob,
+            comment,
+            private: _,
+        } => {
+            let key_kind = match alg {
+                SshKeyAlg::Ed25519 => CoreKeyKind::Ed25519,
+                SshKeyAlg::EcdsaNistP256 => CoreKeyKind::EcP256,
+                SshKeyAlg::Rsa => CoreKeyKind::Rsa2048,
+            };
+            Ok(UnifiedKeyMaterial {
+                key_kind,
+                public_key: Some(pub_blob),
+                private_key: None,
+                comment,
+            })
+        }
+        KeyBodyFormat::GenericRaw(_) => Err(ClientError::InvalidInput(
+            "legacy raw key must be stored as UnifiedKeyMaterial for structured export",
+        )),
+    }
+}
+
+fn extract_passphrase_from_secret_payload(payload: &Payload) -> Result<SecretText, ClientError> {
+    let Payload::Secret(sb) = unwrap_extended_inner(payload) else {
+        return Err(ClientError::InvalidInput(
+            "linked passphrase item must be a Secret",
+        ));
+    };
+    let bytes = match sb {
+        SecretBody::Opaque(b) => b.expose(),
+        SecretBody::KvFields(fields) => {
+            let target = fields
+                .iter()
+                .find(|f| f.name == "passphrase")
+                .or_else(|| fields.iter().find(|f| f.name == "password"))
+                .or_else(|| (fields.len() == 1).then(|| &fields[0]))
+                .ok_or(ClientError::InvalidInput(
+                    "linked KV secret must contain a 'passphrase' or 'password' field",
+                ))?;
+            target.value.expose()
+        }
+    };
+    if bytes.is_empty() {
+        return Err(ClientError::InvalidInput(
+            "linked passphrase secret is empty",
+        ));
+    }
+    SecretText::from_utf8(bytes)
+        .map_err(|_| ClientError::InvalidInput("linked passphrase must be valid UTF-8 without NUL"))
+}
+
+fn build_local_login_index(
+    dek: &KeyBytes,
+    tenant_id: Id,
+    vault_id: Id,
+    secret_id: Id,
+    dek_epoch: u32,
+    payload: &Payload,
+) -> Result<Vec<VaultLoginIndex>, ClientError> {
+    let Payload::Login(login) = unwrap_extended_inner(payload) else {
+        return Ok(Vec::new());
+    };
+    if login.urls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let hk = Hkdf::<Sha256>::new(None, dek.expose());
+    let mut index_key = KeyBytes::zeroed();
+    hk.expand(b"vaelguard-login-index-v1", index_key.expose_mut())
+        .map_err(|_| ClientError::InvalidInput("hkdf expand failed"))?;
+
+    let mut origins = BTreeSet::new();
+    for raw_url in &login.urls {
+        if let Ok(parsed) = Url::parse(raw_url.as_str())
+            && let Some(host) = parsed.host_str()
+        {
+            let origin = match parsed.port() {
+                Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+                None => format!("{}://{}", parsed.scheme(), host),
+            };
+            origins.insert(origin);
+        }
+    }
+
+    let mut out = Vec::with_capacity(origins.len());
+    for origin in origins {
+        let mut mac = Hmac::<Sha256>::new_from_slice(index_key.expose())
+            .map_err(|_| ClientError::InvalidInput("hmac init failed"))?;
+        mac.update(origin.as_bytes());
+        let origin_hmac: [u8; 32] = mac.finalize().into_bytes().into();
+        out.push(VaultLoginIndex {
+            tenant_id,
+            vault_id,
+            secret_id,
+            dek_epoch,
+            match_kind: LoginMatchKind::Origin,
+            origin_hmac,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_export_dest_path(path: &Path) -> Result<(), ClientError> {
+    let raw = path.as_os_str().as_encoded_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(ClientError::InvalidInput("invalid export destination path"));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(ClientError::InvalidInput(
+            "refusing symlink or non-file export destination",
+        ));
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(ClientError::InvalidInput(
+                        "refusing symlinked export parent directory",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ClientError::Io("failed checking export parent directory")),
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn atomic_write_file_0600(dest_path: &Path, bytes: &[u8]) -> Result<(), ClientError> {
+    validate_export_dest_path(dest_path)?;
+    let parent = dest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if std::fs::symlink_metadata(parent).is_err() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|_| ClientError::Io("failed creating export directory"))?;
+        }
+        let tmp_path = parent.join(format!(".vaelguard-export-{}.tmp", Id::now_v7()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|_| ClientError::Io("failed creating temporary export file"))?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io("failed writing export file"));
+        }
+        if std::fs::rename(&tmp_path, dest_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io("failed renaming export file"));
+        }
+        let _ = std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600));
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(parent).is_err() {
+            std::fs::create_dir_all(parent)
+                .map_err(|_| ClientError::Io("failed creating export directory"))?;
+        }
+        let tmp_path = parent.join(format!(".vaelguard-export-{}.tmp", Id::now_v7()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|_| ClientError::Io("failed creating temporary export file"))?;
+        let write_res = (|| -> std::io::Result<()> {
+            file.write_all(bytes)?;
+            file.flush()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if write_res.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io("failed writing export file"));
+        }
+        if std::fs::rename(&tmp_path, dest_path).is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ClientError::Io("failed renaming export file"));
+        }
+    }
+
+    Ok(())
 }
 
 fn is_unsafe_yaml_scalar_char(c: char) -> bool {
