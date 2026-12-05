@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use crate::policy::{AgentCapability, AgentPolicyDecision};
 use crate::secret::KeyBytes;
 use crate::types::{
-    ActorKind, Id, LoginMatchKind, PolicyScopeKind, SecretLinkKind, StoreKind, Timestamp, Vault,
-    VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta, VaultAudit,
-    VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy,
-    VaultFolder, VaultGrant, VaultIcon, VaultKeyMeta, VaultKeySlot, VaultLocalFactorHint,
-    VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultPasskeyIndex,
-    VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretTag,
-    VaultSecretVersion, VaultSecretVersionMeta, VaultSyncCursor, VaultSyncRemote,
+    ActorKind, Id, KeyKind, KeyUsage, LoginMatchKind, PolicyScopeKind, SecretLinkKind, StoreKind,
+    Timestamp, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment, VaultAttachmentMeta,
+    VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta, VaultChangeLog,
+    VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon, VaultKeyMeta, VaultKeySlot,
+    VaultLocalFactorHint, VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl,
+    VaultPasskeyIndex, VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink,
+    VaultSecretTag, VaultSecretVersion, VaultSecretVersionMeta, VaultSyncCursor, VaultSyncRemote,
 };
 use crate::uri::{VaultPath, VaultSlug};
 
@@ -142,6 +142,117 @@ pub struct PutSecretVersionRequest {
     pub now: Timestamp,
     /// Optional audit entry committed in the same transaction.
     pub audit: Option<VaultAuditInput>,
+}
+
+/// Descendant secret path and re-sealed metadata update inside [`UpdateFolderCascadeRequest`].
+#[derive(Debug, Clone)]
+pub struct CascadeItemPathUpdate {
+    /// Target descendant secret ID.
+    pub secret_id: Id,
+    /// Recomputed canonical `vault_secrets.path`.
+    pub new_path: VaultPath,
+    /// Re-sealed `vault_secrets.metadata_cipher` bound to `(folder_id, row_version + 1)`.
+    pub new_metadata_cipher: Vec<u8>,
+    /// Expected `vault_secrets.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+}
+
+/// Request payload for atomically updating a folder (parent/icon/label) and cascading canonical
+/// path + re-sealed `metadata_cipher` updates across all descendant items in its subtree.
+#[derive(Debug, Clone)]
+pub struct UpdateFolderCascadeRequest {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Target folder ID.
+    pub folder_id: Id,
+    /// Updated `vault_folder.parent_id`.
+    pub new_parent_id: Option<Id>,
+    /// Updated `vault_folder.icon_id`.
+    pub new_icon_id: Option<String>,
+    /// Re-sealed `vault_folder.label_cipher` bound to `expected_folder_row_version + 1`.
+    pub new_label_cipher: Vec<u8>,
+    /// Expected `vault_folder.row_version` for optimistic concurrency.
+    pub expected_folder_row_version: u64,
+    /// Complete set of descendant items inside `folder_id`'s subtree.
+    pub descendant_items: Vec<CascadeItemPathUpdate>,
+    /// Mutation timestamp.
+    pub now: Timestamp,
+    /// Optional audit entry committed in the same transaction.
+    pub audit: Option<VaultAuditInput>,
+}
+
+/// Request payload for moving/renaming an item (`folder_id`, `path`, `title`, `metadata_cipher`)
+/// without creating a new `vault_secret_versions` row.
+#[derive(Debug, Clone)]
+pub struct UpdateSecretMetadataRequest {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Target secret ID.
+    pub secret_id: Id,
+    /// Updated `vault_secrets.folder_id`.
+    pub new_folder_id: Option<Id>,
+    /// Updated `vault_secrets.path`.
+    pub new_path: VaultPath,
+    /// Updated plaintext title (`None` mandatory in `client_e2ee_double`).
+    pub new_title: Option<String>,
+    /// Re-sealed `vault_secrets.metadata_cipher` bound to `(new_folder_id, expected_row_version + 1)`.
+    pub new_metadata_cipher: Vec<u8>,
+    /// Actor kind performing the update.
+    pub updated_by_kind: ActorKind,
+    /// Actor ID performing the update.
+    pub updated_by_id: Option<Id>,
+    /// Expected `vault_secrets.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+    /// Mutation timestamp.
+    pub now: Timestamp,
+    /// Optional audit entry committed in the same transaction.
+    pub audit: Option<VaultAuditInput>,
+}
+
+/// Passphrase secret mutation executed inside [`VaultStore::commit_import_bundle`].
+#[derive(Debug, Clone)]
+pub enum ImportBundlePassphraseAction {
+    /// Auto-create a new `Secret` item containing the passphrase.
+    CreateSecret(CreateSecretRequest),
+    /// Append a new immutable version to an existing linked `Secret` item.
+    UpdateSecretVersion(PutSecretVersionRequest),
+}
+
+/// Atomic multi-item import bundle request (optional passphrase `Secret` create/update + optional
+/// `Key` + optional `Certificate` + `CertKey`/`Passphrase` links in one SQLite transaction).
+#[derive(Debug, Clone)]
+pub struct ImportBundleRequest {
+    /// Owning tenant ID.
+    pub tenant_id: Id,
+    /// Owning vault ID.
+    pub vault_id: Id,
+    /// Optional passphrase secret create or version update.
+    pub passphrase_action: Option<ImportBundlePassphraseAction>,
+    /// Optional private/public `Key` item creation.
+    pub key: Option<CreateSecretRequest>,
+    /// Optional `Certificate` item creation.
+    pub certificate: Option<CreateSecretRequest>,
+    /// Directional links to insert once the bundle items exist.
+    pub links: Vec<VaultSecretLink>,
+    /// Optional audit entry committed in the same transaction.
+    pub audit: Option<VaultAuditInput>,
+}
+
+/// Result returned by [`VaultStore::commit_import_bundle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportBundleResult {
+    /// Latest `vault.sync_seq` after the atomic bundle transaction commits.
+    pub sync_seq: u64,
+    /// Created or version-updated passphrase secret ID, if any.
+    pub passphrase_secret_id: Option<Id>,
+    /// Created key secret ID, if any.
+    pub key_secret_id: Option<Id>,
+    /// Created certificate secret ID, if any.
+    pub certificate_secret_id: Option<Id>,
 }
 
 /// Request payload for rotating a `vault`'s active DEK and key slots atomically.
@@ -979,6 +1090,47 @@ pub trait VaultStore: Send + Sync {
     ) -> Result<Vec<VaultLocalFactorHint>, StoreError> {
         let _ = slot_id;
         Err(StoreError::Unsupported)
+    }
+
+    /// Atomically update a folder (parent, icon, label) and cascade canonical path + re-sealed
+    /// `metadata_cipher` updates across every descendant item in its subtree; returns `sync_seq`.
+    async fn update_folder_and_cascade_paths(
+        &self,
+        req: UpdateFolderCascadeRequest,
+    ) -> Result<u64, StoreError> {
+        let _ = req;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Update a secret's `folder_id`, `path`, `title`, and re-sealed `metadata_cipher` without
+    /// creating a new `vault_secret_versions` row; returns `sync_seq`.
+    async fn update_secret_metadata(
+        &self,
+        req: UpdateSecretMetadataRequest,
+    ) -> Result<u64, StoreError> {
+        let _ = req;
+        Err(StoreError::Unsupported)
+    }
+
+    /// Atomically commit an import bundle (optional passphrase `Secret` create/update, optional
+    /// `Key`, optional `Certificate`, and `CertKey`/`Passphrase` links) in a single transaction.
+    async fn commit_import_bundle(
+        &self,
+        req: ImportBundleRequest,
+    ) -> Result<ImportBundleResult, StoreError> {
+        let _ = req;
+        Err(StoreError::Unsupported)
+    }
+
+    /// List `(secret_id, key_usage, key_kind)` for all `key` items in a vault in one query so
+    /// summary listings avoid N+1 metadata lookups.
+    async fn list_secret_key_meta(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<(Id, KeyUsage, Option<KeyKind>)>, StoreError> {
+        let _ = (tenant_id, vault_id);
+        Ok(Vec::new())
     }
 }
 

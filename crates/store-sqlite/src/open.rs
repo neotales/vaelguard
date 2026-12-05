@@ -28,8 +28,10 @@ use crate::store_impl::SqliteVaultStore;
 pub const SCHEMA: &str = include_str!("../migrations/0001_vault.sql");
 /// Embedded SQLite vault schema v2 migration (`0002_local_rich_features.sql`).
 pub const SCHEMA_V2: &str = include_str!("../migrations/0002_local_rich_features.sql");
+/// Embedded SQLite vault schema v3 migration (`0003_unified_keys_and_links.sql`).
+pub const SCHEMA_V3: &str = include_str!("../migrations/0003_unified_keys_and_links.sql");
 /// Highest `vault_meta.schema_version` supported by this binary.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_MODULE: &str = "vault";
 const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/v1";
@@ -37,7 +39,7 @@ const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Every database object owned by the `"vault"` migration ledger.
-const MANAGED_OBJECTS: [&str; 133] = [
+const MANAGED_OBJECTS: [&str; 134] = [
     // Tables (27)
     "vault_meta",
     "vault_encryption_policy",
@@ -97,6 +99,7 @@ const MANAGED_OBJECTS: [&str; 133] = [
     "vault_login_index_lookup",
     "vault_login_index_dek_epoch",
     "vault_secret_links_cert_one_key",
+    "vault_secret_links_one_passphrase",
     "vault_secret_links_target",
     "vault_grant_principal",
     "vault_grant_scope",
@@ -248,7 +251,9 @@ fn migrations() -> Result<Migrations, neotales_migration_sqlite::Error> {
         .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
     let v2 = Migration::new(2, "local_rich_features", SCHEMA_V2, None)
         .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    Migrations::new(vec![v1, v2]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
+    let v3 = Migration::new(3, "unified_keys_and_links", SCHEMA_V3, None)
+        .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
+    Migrations::new(vec![v1, v2, v3]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
 /// Apply or verify the vault migration through an existing `neotales-dbapi` SQLite pool.

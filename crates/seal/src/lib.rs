@@ -62,7 +62,8 @@ pub use breach::{
     sha1_prefix_and_suffix, sha1_prefix_and_suffix_fips,
 };
 pub use cert::{
-    ParsedCertMetadata, detect_cert_encoding, extract_leaf_spki_der, parse_cert_metadata,
+    ParsedCertMetadata, decode_cert_pem_to_der, detect_cert_encoding, encode_cert_pem_bundle,
+    extract_leaf_spki_der, extract_pem_cert_chain, parse_cert_metadata,
     spki_matches_private_key_der,
 };
 pub use envelope::{KeyMaterial, SealConfig, VgEnvelope, WriteKdfConfig};
@@ -75,11 +76,14 @@ pub use header::{
     TLV_DEK_ID, TLV_KEK_ID, TLV_KEY_HINT, TLV_RECIPIENT_KEY_ID, TLV_SLOT_ID, VG01_FORMAT_VER,
     VG01_MAGIC, parse_header,
 };
-pub use keygen::generate_key;
+pub use keygen::{
+    convert_unified_public_key_for_usage, decode_plain_private_key_pem, encode_pkcs8_plain_pem,
+    encode_spki_public_pem, generate_key, parse_age_secret_key, unified_key_from_pkcs8_der,
+};
 pub use openssh_key::{
     DEFAULT_OPENSSH_BCRYPT_ROUNDS, MAX_OPENSSH_BCRYPT_ROUNDS, decrypt_openssh_private_key,
     encrypt_openssh_private_key, encrypt_openssh_private_key_with_rounds,
-    format_openssh_public_key,
+    format_openssh_public_key, is_openssh_private_key_encrypted,
 };
 pub use otp::{
     MAX_OTP_SECRET_BYTES, MAX_OTPAUTH_URI_BYTES, MIN_OTP_SECRET_BYTES, OtpAlgorithm, OtpAuthUri,
@@ -90,7 +94,7 @@ pub use pkcs12::{
     DEFAULT_PKCS8_PBKDF2_ITERATIONS, MAX_CRYPTO_FILE_BYTES, MAX_KDF_SALT_BYTES,
     MAX_PBKDF2_ITERATIONS, MAX_SAFE_BAGS, PfxContents, create_pfx, create_pfx_with_iterations,
     decrypt_pkcs8_encrypted_der, decrypt_pkcs8_encrypted_pem, encrypt_pkcs8_pem,
-    encrypt_pkcs8_pem_with_iterations, open_pfx, validate_pkcs8_fips,
+    encrypt_pkcs8_pem_with_iterations, is_pfx_der, open_pfx, validate_pkcs8_fips,
 };
 pub use pwgen::{
     GeneratedSecret, PassphraseGenConfig, PasswordGenConfig, WORDLIST, generate_passphrase,

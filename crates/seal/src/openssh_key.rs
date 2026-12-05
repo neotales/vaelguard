@@ -15,7 +15,9 @@ use ed25519_dalek::SigningKey;
 use p256::{PublicKey as P256PublicKey, SecretKey as P256SecretKey};
 use p384::{PublicKey as P384PublicKey, SecretKey as P384SecretKey};
 use p521::{PublicKey as P521PublicKey, SecretKey as P521SecretKey};
-use pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, PrivateKeyInfoRef};
+use pkcs8::{
+    DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, PrivateKeyInfoRef,
+};
 use poly1305::Poly1305;
 use rsa::{
     PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey,
@@ -28,7 +30,10 @@ use vaelguard_core::{KeyKind, SecretBytes, UnifiedKeyMaterial};
 use zeroize::Zeroizing;
 
 use crate::error::SealError;
-use crate::keygen::{encode_rfc8410_pkcs8, encode_sec1_pkcs8, push_ssh_mpint, push_ssh_string};
+use crate::keygen::{
+    encode_ec_spki, encode_rfc8410_pkcs8, encode_rfc8410_spki, encode_sec1_pkcs8, push_ssh_mpint,
+    push_ssh_string,
+};
 use crate::pkcs12::{MAX_CRYPTO_FILE_BYTES, MAX_KDF_SALT_BYTES};
 
 /// Maximum pre-KDF `bcrypt_pbkdf` rounds allowed on untrusted OpenSSH private keys (`1024`).
@@ -41,6 +46,28 @@ const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.84
 const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
 const OID_SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+
+/// Return `true` if an `OPENSSH PRIVATE KEY` PEM uses a cipher other than `"none"`.
+///
+/// Enforces `<= 2 MiB` bounds and header framing without running any KDF.
+///
+/// # Errors
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], or [`SealError::Corrupt`].
+pub fn is_openssh_private_key_encrypted(pem_bytes: &[u8]) -> Result<bool, SealError> {
+    if pem_bytes.is_empty() {
+        return Err(SealError::InvalidInput);
+    }
+    if pem_bytes.len() > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+    let der = decode_openssh_pem_armor(pem_bytes)?;
+    let mut r = SshCursor::new(&der);
+    if r.take(OPENSSH_MAGIC.len())? != OPENSSH_MAGIC {
+        return Err(SealError::Corrupt);
+    }
+    let ciphername = r.read_utf8()?;
+    Ok(ciphername != "none")
+}
 
 /// Parse and (if encrypted) decrypt an `OPENSSH PRIVATE KEY` PEM into [`UnifiedKeyMaterial`].
 ///
@@ -906,7 +933,7 @@ fn validate_openssh_pub_wire(key_kind: KeyKind, raw_pub: &[u8]) -> Result<&'stat
     Ok(expected)
 }
 
-fn ensure_openssh_pub_blob(
+pub(crate) fn ensure_openssh_pub_blob(
     key_kind: KeyKind,
     raw_pub: &[u8],
 ) -> Result<(&'static str, Vec<u8>), SealError> {
@@ -988,6 +1015,86 @@ fn ensure_openssh_pub_blob(
             Ok(("ssh-rsa", out))
         }
         _ => Err(SealError::InvalidInput),
+    }
+}
+
+/// Convert an OpenSSH wire public key blob (or pass through existing SPKI DER) to X.509 SPKI DER.
+pub(crate) fn openssh_pub_to_spki(key_kind: KeyKind, raw_pub: &[u8]) -> Result<Vec<u8>, SealError> {
+    if SubjectPublicKeyInfoRef::from_der(raw_pub).is_ok() {
+        return Ok(raw_pub.to_vec());
+    }
+    validate_openssh_pub_wire(key_kind, raw_pub)?;
+    let mut r = SshCursor::new(raw_pub);
+    let key_type = r.read_utf8()?;
+    match (key_kind, key_type) {
+        (KeyKind::Ed25519, "ssh-ed25519") => {
+            let vk: [u8; 32] = r.read_bytes()?.try_into().map_err(|_| SealError::Corrupt)?;
+            if r.remaining() != 0 {
+                return Err(SealError::Corrupt);
+            }
+            encode_rfc8410_spki(OID_ED25519, &vk)
+        }
+        (KeyKind::EcP256, "ecdsa-sha2-nistp256") => {
+            if r.read_utf8()? != "nistp256" {
+                return Err(SealError::Corrupt);
+            }
+            let sec1 = r.read_bytes()?;
+            if r.remaining() != 0 {
+                return Err(SealError::Corrupt);
+            }
+            let pk = P256PublicKey::from_sec1_bytes(sec1).map_err(|_| SealError::Corrupt)?;
+            Ok(pk
+                .to_public_key_der()
+                .map_err(|_| SealError::Corrupt)?
+                .as_bytes()
+                .to_vec())
+        }
+        (KeyKind::EcP384, "ecdsa-sha2-nistp384") => {
+            if r.read_utf8()? != "nistp384" {
+                return Err(SealError::Corrupt);
+            }
+            let sec1 = r.read_bytes()?;
+            if r.remaining() != 0 {
+                return Err(SealError::Corrupt);
+            }
+            let pk = P384PublicKey::from_sec1_bytes(sec1).map_err(|_| SealError::Corrupt)?;
+            encode_ec_spki(OID_SECP384R1, &pk.to_sec1_bytes())
+        }
+        (KeyKind::EcP521, "ecdsa-sha2-nistp521") => {
+            if r.read_utf8()? != "nistp521" {
+                return Err(SealError::Corrupt);
+            }
+            let sec1 = r.read_bytes()?;
+            if r.remaining() != 0 {
+                return Err(SealError::Corrupt);
+            }
+            let pk = P521PublicKey::from_sec1_bytes(sec1).map_err(|_| SealError::Corrupt)?;
+            encode_ec_spki(OID_SECP521R1, &pk.to_sec1_bytes())
+        }
+        (KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096, "ssh-rsa") => {
+            let e_be = strip_leading_zero_bytes(r.read_bytes()?);
+            let n_be = strip_leading_zero_bytes(r.read_bytes()?);
+            if r.remaining() != 0 || e_be.is_empty() || n_be.is_empty() {
+                return Err(SealError::Corrupt);
+            }
+            let n_bits = u32::try_from(n_be.len())
+                .ok()
+                .and_then(|l| l.checked_mul(8))
+                .ok_or(SealError::Corrupt)?;
+            let e_bits = u32::try_from(e_be.len())
+                .ok()
+                .and_then(|l| l.checked_mul(8))
+                .ok_or(SealError::Corrupt)?;
+            let n = rsa::BoxedUint::from_be_slice(n_be, n_bits).map_err(|_| SealError::Corrupt)?;
+            let e = rsa::BoxedUint::from_be_slice(e_be, e_bits).map_err(|_| SealError::Corrupt)?;
+            let pk = RsaPublicKey::new(n, e).map_err(|_| SealError::Corrupt)?;
+            Ok(pk
+                .to_public_key_der()
+                .map_err(|_| SealError::Corrupt)?
+                .as_bytes()
+                .to_vec())
+        }
+        _ => Err(SealError::Corrupt),
     }
 }
 

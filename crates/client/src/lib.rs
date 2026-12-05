@@ -56,8 +56,8 @@ pub use hibp::{
     check_password_online_hibp_for_mode,
 };
 pub use local::{
-    AttachmentMetaSummary, InitVgdbOptions, LocalVaultClient, VgdbContainerMode,
-    generate_litestream_config,
+    AttachmentMetaSummary, ImportBundleOutcome, ImportPassphraseSource, InitVgdbOptions,
+    KeyOrCertExportFormat, LocalVaultClient, VgdbContainerMode, generate_litestream_config,
 };
 pub use merge::{
     MergeReport, MergeStrategy, build_conflict_path, merge_vga1_archive, merge_vgdb,

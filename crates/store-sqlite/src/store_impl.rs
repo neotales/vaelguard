@@ -11,11 +11,13 @@ use neotales_dbapi::{
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use vaelguard_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
-    AgentTokenConsumeResult, AuditOutcome, ChangeEntityKind, ChangeOp, CreateSecretRequest,
-    EncryptionMode, EvalGrantRequest, GrantEffect, Id, KeyBytes, KeyStatus, KeyUsage,
-    KeyVisibility, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind,
-    PutSecretVersionRequest, RotateVaultDekRequest, SecretLinkKind, SlotLayer, StoreError,
-    StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment,
+    AgentTokenConsumeResult, AuditOutcome, CascadeItemPathUpdate, ChangeEntityKind, ChangeOp,
+    CreateSecretRequest, EncryptionMode, EvalGrantRequest, GrantEffect, Id,
+    ImportBundlePassphraseAction, ImportBundleRequest, ImportBundleResult, KeyBytes,
+    KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility, LoginMatchKind, ModePolicy,
+    PolicyScopeKind, PrincipalKind, PutSecretVersionRequest, RotateVaultDekRequest, SecretLinkKind,
+    SlotLayer, StoreError, StoreKind, Timestamp, UpdateFolderCascadeRequest,
+    UpdateSecretMetadataRequest, Vault, VaultAgentPolicy, VaultAgentToken, VaultAttachment,
     VaultAttachmentMeta, VaultAudit, VaultAuditInput, VaultCapability, VaultCertMeta,
     VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon, VaultKeyMeta,
     VaultKeySlot, VaultLocalFactorHint, VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa,
@@ -1107,41 +1109,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .begin_immediate_async()
             .await
             .map_err(map_db_error)?;
-        validate_link_targets_tx(&mut *tx, link).await?;
-
-        let params = [
-            id(link.tenant_id),
-            id(link.vault_id),
-            text(link.link_kind.as_str()),
-            id(link.source_id),
-            text(link.source_kind.as_str()),
-            id(link.target_id),
-            text(link.target_kind.as_str()),
-            ts_p(link.created_at)?,
-        ];
-        tx.execute_async(
-            "INSERT INTO vault_secret_links (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
-
-        let sync_seq =
-            bump_sync_seq(&mut *tx, link.tenant_id, link.vault_id, link.created_at).await?;
-        insert_change_log(
-            &mut *tx,
-            link.vault_id,
-            sync_seq,
-            link.tenant_id,
-            None,
-            ChangeEntityKind::ItemLink,
-            link.source_id,
-            Some(link.source_kind),
-            ChangeOp::Upsert,
-            link.created_at,
-        )
-        .await?;
+        let sync_seq = create_secret_link_tx(&mut *tx, link).await?;
         if let Some(a) = audit {
             insert_audit_in_tx(&mut *tx, a).await?;
         }
@@ -2991,6 +2959,76 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             .map_err(map_db_error)?;
         rows.iter().map(row_to_local_factor_hint).collect()
     }
+
+    async fn update_folder_and_cascade_paths(
+        &self,
+        req: UpdateFolderCascadeRequest,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = update_folder_and_cascade_paths_tx(&mut *tx, req).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn update_secret_metadata(
+        &self,
+        req: UpdateSecretMetadataRequest,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let sync_seq = update_secret_metadata_tx(&mut *tx, req).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(sync_seq)
+    }
+
+    async fn commit_import_bundle(
+        &self,
+        req: ImportBundleRequest,
+    ) -> Result<ImportBundleResult, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let mut tx = session
+            .begin_immediate_async()
+            .await
+            .map_err(map_db_error)?;
+        let res = commit_import_bundle_tx(&mut *tx, req).await?;
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(res)
+    }
+
+    async fn list_secret_key_meta(
+        &self,
+        tenant_id: Id,
+        vault_id: Id,
+    ) -> Result<Vec<(Id, KeyUsage, Option<CoreKeyKind>)>, StoreError> {
+        let mut session = self.acquire_configured().await?;
+        let params = [id(tenant_id), id(vault_id)];
+        let rows = session
+            .fetch_all_async(
+                "SELECT item_id, key_usage, key_kind FROM vault_key_meta WHERE tenant_id = ? AND vault_id = ?",
+                QueryOptions::new()
+                    .bind_all(&params)
+                    .limit(RowLimit::new(8192, 4 * 1024 * 1024).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let item_id = read_id(row, "item_id")?;
+            let usage_str: String = row.read("key_usage").map_err(map_db_error)?;
+            let key_usage = KeyUsage::parse(&usage_str)?;
+            let kind_raw: Option<String> = row.read("key_kind").map_err(map_db_error)?;
+            let key_kind = kind_raw.as_deref().map(CoreKeyKind::parse).transpose()?;
+            out.push((item_id, key_usage, key_kind));
+        }
+        Ok(out)
+    }
 }
 
 fn validate_key_slot_envelope(slot: &VaultKeySlot) -> Result<(), StoreError> {
@@ -3772,6 +3810,7 @@ async fn upsert_key_meta_tx(
         id(km.tenant_id),
         id(km.vault_id),
         text(km.key_usage.as_str()),
+        opt_text(km.key_kind.map(CoreKeyKind::as_str)),
         text(km.visibility.as_str()),
         text(&km.algorithm),
         text(&km.fingerprint),
@@ -3784,10 +3823,10 @@ async fn upsert_key_meta_tx(
     let affected = tx
         .execute_async(
             "INSERT INTO vault_key_meta \
-             (item_id, tenant_id, vault_id, item_kind, key_usage, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
-             VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             (item_id, tenant_id, vault_id, item_kind, key_usage, key_kind, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
+             VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(item_id) DO UPDATE SET \
-              key_usage = excluded.key_usage, visibility = excluded.visibility, algorithm = excluded.algorithm, \
+              key_usage = excluded.key_usage, key_kind = excluded.key_kind, visibility = excluded.visibility, algorithm = excluded.algorithm, \
               fingerprint = excluded.fingerprint, public_blob = excluded.public_blob, comment = excluded.comment, \
               updated_at = excluded.updated_at, row_version = vault_key_meta.row_version + 1 \
              WHERE vault_key_meta.tenant_id = excluded.tenant_id AND vault_key_meta.vault_id = excluded.vault_id",
@@ -4090,10 +4129,90 @@ async fn purge_secret_tx(
     Ok(sync_seq)
 }
 
+async fn create_secret_link_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    link: &VaultSecretLink,
+) -> Result<u64, StoreError> {
+    validate_link_targets_tx(tx, link).await?;
+
+    let params = [
+        id(link.tenant_id),
+        id(link.vault_id),
+        text(link.link_kind.as_str()),
+        id(link.source_id),
+        text(link.source_kind.as_str()),
+        id(link.target_id),
+        text(link.target_kind.as_str()),
+        ts_p(link.created_at)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_secret_links (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        QueryOptions::new().bind_all(&params),
+    )
+    .await
+    .map_err(map_db_error)?;
+
+    let sync_seq = bump_sync_seq(tx, link.tenant_id, link.vault_id, link.created_at).await?;
+    insert_change_log(
+        tx,
+        link.vault_id,
+        sync_seq,
+        link.tenant_id,
+        None,
+        ChangeEntityKind::ItemLink,
+        link.source_id,
+        Some(link.source_kind),
+        ChangeOp::Upsert,
+        link.created_at,
+    )
+    .await?;
+    Ok(sync_seq)
+}
+
+#[allow(clippy::too_many_lines)]
 async fn validate_link_targets_tx(
     tx: &mut (dyn Transaction<'_> + '_),
     link: &VaultSecretLink,
 ) -> Result<(), StoreError> {
+    if link.source_id == link.target_id {
+        return Err(StoreError::Invalid);
+    }
+
+    match link.link_kind {
+        SecretLinkKind::CertKey => {
+            if link.source_kind != VaultSecretKind::Certificate
+                || link.target_kind != VaultSecretKind::Key
+            {
+                return Err(StoreError::Invalid);
+            }
+        }
+        SecretLinkKind::LoginSshKey => {
+            if link.source_kind != VaultSecretKind::Login
+                || link.target_kind != VaultSecretKind::Key
+            {
+                return Err(StoreError::Invalid);
+            }
+        }
+        SecretLinkKind::Passphrase => {
+            if !matches!(
+                link.source_kind,
+                VaultSecretKind::Key | VaultSecretKind::Certificate
+            ) || link.target_kind != VaultSecretKind::Secret
+            {
+                return Err(StoreError::Invalid);
+            }
+        }
+        SecretLinkKind::LoginPasskey => {
+            if link.source_kind != VaultSecretKind::Login
+                || link.target_kind != VaultSecretKind::Passkey
+            {
+                return Err(StoreError::Invalid);
+            }
+        }
+        SecretLinkKind::RotatesWith => {}
+    }
+
     let source_params = [id(link.tenant_id), id(link.vault_id), id(link.source_id)];
     let source_row = tx
         .fetch_first_async(
@@ -4138,6 +4257,27 @@ async fn validate_link_targets_tx(
     }
     if read_bool(&secret_row, "disabled")? || read_opt_ts(&secret_row, "deleted_at")?.is_some() {
         return Err(StoreError::Conflict);
+    }
+
+    if link.link_kind == SecretLinkKind::Passphrase && link.source_kind == VaultSecretKind::Key {
+        let key_row = tx
+            .fetch_first_async(
+                "SELECT visibility, revoked_at FROM vault_key_meta WHERE tenant_id = ? AND vault_id = ? AND item_id = ?",
+                QueryOptions::new()
+                    .bind_all(&source_params)
+                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        let visibility =
+            KeyVisibility::parse(&key_row.read::<String>("visibility").map_err(map_db_error)?)?;
+        if read_opt_ts(&key_row, "revoked_at")?.is_some() {
+            return Err(StoreError::Revoked);
+        }
+        if visibility != KeyVisibility::Private {
+            return Err(StoreError::Refused);
+        }
     }
 
     if !matches!(
@@ -4704,4 +4844,387 @@ async fn verify_and_consume_agent_token_batch_tx(
     }
 
     Ok(AgentTokenConsumeResult { token, decision })
+}
+
+async fn collect_folder_subtree_ids_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    tenant_id: Id,
+    vault_id: Id,
+    root_folder_id: Id,
+) -> Result<std::collections::HashSet<Id>, StoreError> {
+    let mut frontier = vec![root_folder_id];
+    let mut visited = std::collections::HashSet::from([root_folder_id]);
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for fid in frontier {
+            let params = [id(tenant_id), id(vault_id), id(fid)];
+            let rows = tx
+                .fetch_all_async(
+                    "SELECT id FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND parent_id = ?",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+            for row in rows {
+                let child_id = read_id(&row, "id")?;
+                if !visited.insert(child_id) {
+                    return Err(StoreError::Conflict);
+                }
+                next.push(child_id);
+            }
+        }
+        frontier = next;
+    }
+    Ok(visited)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn update_folder_and_cascade_paths_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: UpdateFolderCascadeRequest,
+) -> Result<u64, StoreError> {
+    if req.new_label_cipher.len() < 73 {
+        return Err(StoreError::Invalid);
+    }
+    if let Some(ref icon_id) = req.new_icon_id {
+        validate_icon_id(icon_id)?;
+    }
+    check_write_policy_guards_tx(tx, req.tenant_id, req.vault_id).await?;
+
+    let folder_lookup = [id(req.tenant_id), id(req.vault_id), id(req.folder_id)];
+    let existing = tx
+        .fetch_first_async(
+            "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&folder_lookup)
+                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+    if read_opt_ts(&existing, "deleted_at")?.is_some()
+        || read_u64(&existing, "row_version")? != req.expected_folder_row_version
+    {
+        return Err(StoreError::Conflict);
+    }
+
+    let ancestor_depth = if let Some(pid) = req.new_parent_id {
+        verify_folder_lineage(tx, req.tenant_id, req.vault_id, pid, Some(req.folder_id)).await?
+    } else {
+        0
+    };
+    let subtree_depth =
+        compute_folder_subtree_depth(tx, req.tenant_id, req.vault_id, req.folder_id).await?;
+    if ancestor_depth + 1 + subtree_depth > crate::tx_helpers::MAX_FOLDER_DEPTH {
+        return Err(StoreError::Conflict);
+    }
+
+    let subtree_folders =
+        collect_folder_subtree_ids_tx(tx, req.tenant_id, req.vault_id, req.folder_id).await?;
+    let vault_params = [id(req.tenant_id), id(req.vault_id)];
+    let item_rows = tx
+        .fetch_all_async(
+            "SELECT id, folder_id, item_kind FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND folder_id IS NOT NULL",
+            QueryOptions::new()
+                .bind_all(&vault_params)
+                .limit(RowLimit::new(16_384, 4 * 1024 * 1024).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?;
+
+    let mut expected_items: std::collections::HashMap<Id, (Id, VaultSecretKind)> =
+        std::collections::HashMap::new();
+    for row in &item_rows {
+        let Some(fid) = read_opt_id(row, "folder_id")? else {
+            continue;
+        };
+        if subtree_folders.contains(&fid) {
+            let sid = read_id(row, "id")?;
+            let kind_str: String = row.read("item_kind").map_err(map_db_error)?;
+            let kind = VaultSecretKind::parse(&kind_str)?;
+            expected_items.insert(sid, (fid, kind));
+        }
+    }
+
+    let mut seen_ids = std::collections::HashSet::with_capacity(req.descendant_items.len());
+    for item in &req.descendant_items {
+        if item.new_metadata_cipher.len() < 73 {
+            return Err(StoreError::Invalid);
+        }
+        if !seen_ids.insert(item.secret_id) {
+            return Err(StoreError::Invalid);
+        }
+        if !expected_items.contains_key(&item.secret_id) {
+            return Err(StoreError::Conflict);
+        }
+    }
+    if seen_ids.len() != expected_items.len() {
+        return Err(StoreError::Conflict);
+    }
+
+    let now_p = ts_p(req.now)?;
+    let upd_folder = [
+        opt_id(req.new_parent_id),
+        opt_text(req.new_icon_id.as_deref()),
+        bytes(&req.new_label_cipher),
+        now_p.clone(),
+        id(req.tenant_id),
+        id(req.vault_id),
+        id(req.folder_id),
+        u64_p(req.expected_folder_row_version)?,
+    ];
+    let folder_updated = tx
+        .execute_async(
+            "UPDATE vault_folder \
+             SET parent_id = ?, icon_id = ?, label_cipher = ?, updated_at = ?, row_version = row_version + 1 \
+             WHERE tenant_id = ? AND vault_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+            QueryOptions::new().bind_all(&upd_folder),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if folder_updated == 0 {
+        return Err(StoreError::Conflict);
+    }
+
+    let mut sync_seq = bump_sync_seq(tx, req.tenant_id, req.vault_id, req.now).await?;
+    insert_change_log(
+        tx,
+        req.vault_id,
+        sync_seq,
+        req.tenant_id,
+        Some(req.folder_id),
+        ChangeEntityKind::Folder,
+        req.folder_id,
+        None,
+        ChangeOp::Upsert,
+        req.now,
+    )
+    .await?;
+
+    for CascadeItemPathUpdate {
+        secret_id,
+        new_path,
+        new_metadata_cipher,
+        expected_row_version,
+    } in req.descendant_items
+    {
+        let (item_folder_id, item_kind) = expected_items
+            .get(&secret_id)
+            .copied()
+            .ok_or(StoreError::Conflict)?;
+        let upd_item = [
+            text(new_path.as_str()),
+            bytes(&new_metadata_cipher),
+            now_p.clone(),
+            id(req.tenant_id),
+            id(req.vault_id),
+            id(secret_id),
+            u64_p(expected_row_version)?,
+        ];
+        let affected = tx
+            .execute_async(
+                "UPDATE vault_secrets \
+                 SET path = ?, metadata_cipher = ?, updated_at = ?, row_version = row_version + 1 \
+                 WHERE tenant_id = ? AND vault_id = ? AND id = ? AND row_version = ?",
+                QueryOptions::new().bind_all(&upd_item),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected == 0 {
+            return Err(StoreError::Conflict);
+        }
+        sync_seq = bump_sync_seq(tx, req.tenant_id, req.vault_id, req.now).await?;
+        insert_change_log(
+            tx,
+            req.vault_id,
+            sync_seq,
+            req.tenant_id,
+            Some(item_folder_id),
+            ChangeEntityKind::Item,
+            secret_id,
+            Some(item_kind),
+            ChangeOp::Upsert,
+            req.now,
+        )
+        .await?;
+    }
+
+    if let Some(a) = req.audit {
+        insert_audit_in_tx(tx, a).await?;
+    }
+    Ok(sync_seq)
+}
+
+async fn update_secret_metadata_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: UpdateSecretMetadataRequest,
+) -> Result<u64, StoreError> {
+    if req.new_metadata_cipher.len() < 73 {
+        return Err(StoreError::Invalid);
+    }
+    check_write_policy_guards_tx(tx, req.tenant_id, req.vault_id).await?;
+    let lookup = [id(req.tenant_id), id(req.vault_id), id(req.secret_id)];
+    let existing = tx
+        .fetch_first_async(
+            "SELECT item_kind, deleted_at, row_version FROM vault_secrets \
+             WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+            QueryOptions::new()
+                .bind_all(&lookup)
+                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::NotFound)?;
+
+    if read_opt_ts(&existing, "deleted_at")?.is_some()
+        || read_u64(&existing, "row_version")? != req.expected_row_version
+    {
+        return Err(StoreError::Conflict);
+    }
+    let secret_kind =
+        VaultSecretKind::parse(&existing.read::<String>("item_kind").map_err(map_db_error)?)?;
+
+    if let Some(fid) = req.new_folder_id {
+        verify_folder_lineage(tx, req.tenant_id, req.vault_id, fid, None).await?;
+    }
+
+    let upd_params = [
+        opt_id(req.new_folder_id),
+        text(req.new_path.as_str()),
+        opt_text(req.new_title.as_deref()),
+        bytes(&req.new_metadata_cipher),
+        text(req.updated_by_kind.as_str()),
+        opt_id(req.updated_by_id),
+        ts_p(req.now)?,
+        id(req.tenant_id),
+        id(req.vault_id),
+        id(req.secret_id),
+        u64_p(req.expected_row_version)?,
+    ];
+    let affected = tx
+        .execute_async(
+            "UPDATE vault_secrets SET \
+             folder_id = ?, path = ?, title = ?, metadata_cipher = ?, updated_by_kind = ?, \
+             updated_by_id = ?, updated_at = ?, row_version = row_version + 1 \
+             WHERE tenant_id = ? AND vault_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+            QueryOptions::new().bind_all(&upd_params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if affected == 0 {
+        return Err(StoreError::Conflict);
+    }
+
+    let sync_seq = bump_sync_seq(tx, req.tenant_id, req.vault_id, req.now).await?;
+    insert_change_log(
+        tx,
+        req.vault_id,
+        sync_seq,
+        req.tenant_id,
+        req.new_folder_id,
+        ChangeEntityKind::Item,
+        req.secret_id,
+        Some(secret_kind),
+        ChangeOp::Upsert,
+        req.now,
+    )
+    .await?;
+    if let Some(a) = req.audit {
+        insert_audit_in_tx(tx, a).await?;
+    }
+    Ok(sync_seq)
+}
+
+async fn commit_import_bundle_tx(
+    tx: &mut (dyn Transaction<'_> + '_),
+    req: ImportBundleRequest,
+) -> Result<ImportBundleResult, StoreError> {
+    if req.passphrase_action.is_none() && req.key.is_none() && req.certificate.is_none() {
+        return Err(StoreError::Invalid);
+    }
+
+    if let Some(ref action) = req.passphrase_action {
+        match action {
+            ImportBundlePassphraseAction::CreateSecret(cs) => {
+                if cs.secret.tenant_id != req.tenant_id
+                    || cs.secret.vault_id != req.vault_id
+                    || cs.secret.secret_kind != VaultSecretKind::Secret
+                {
+                    return Err(StoreError::Invalid);
+                }
+            }
+            ImportBundlePassphraseAction::UpdateSecretVersion(put) => {
+                if put.tenant_id != req.tenant_id
+                    || put.vault_id != req.vault_id
+                    || put.new_version.secret_kind != VaultSecretKind::Secret
+                {
+                    return Err(StoreError::Invalid);
+                }
+            }
+        }
+    }
+    if let Some(ref key_req) = req.key
+        && (key_req.secret.tenant_id != req.tenant_id
+            || key_req.secret.vault_id != req.vault_id
+            || key_req.secret.secret_kind != VaultSecretKind::Key)
+    {
+        return Err(StoreError::Invalid);
+    }
+    if let Some(ref cert_req) = req.certificate
+        && (cert_req.secret.tenant_id != req.tenant_id
+            || cert_req.secret.vault_id != req.vault_id
+            || cert_req.secret.secret_kind != VaultSecretKind::Certificate)
+    {
+        return Err(StoreError::Invalid);
+    }
+    for link in &req.links {
+        if link.tenant_id != req.tenant_id || link.vault_id != req.vault_id {
+            return Err(StoreError::Invalid);
+        }
+    }
+
+    let mut latest_sync_seq: Option<u64> = None;
+    let mut passphrase_secret_id = None;
+    if let Some(action) = req.passphrase_action {
+        match action {
+            ImportBundlePassphraseAction::CreateSecret(cs) => {
+                passphrase_secret_id = Some(cs.secret.id);
+                latest_sync_seq = Some(create_secret_tx(tx, cs).await?);
+            }
+            ImportBundlePassphraseAction::UpdateSecretVersion(put) => {
+                passphrase_secret_id = Some(put.secret_id);
+                latest_sync_seq = Some(put_secret_version_tx(tx, put).await?);
+            }
+        }
+    }
+
+    let mut key_secret_id = None;
+    if let Some(key_req) = req.key {
+        key_secret_id = Some(key_req.secret.id);
+        latest_sync_seq = Some(create_secret_tx(tx, key_req).await?);
+    }
+
+    let mut certificate_secret_id = None;
+    if let Some(cert_req) = req.certificate {
+        certificate_secret_id = Some(cert_req.secret.id);
+        latest_sync_seq = Some(create_secret_tx(tx, cert_req).await?);
+    }
+
+    for link in &req.links {
+        latest_sync_seq = Some(create_secret_link_tx(tx, link).await?);
+    }
+
+    if let Some(a) = req.audit {
+        insert_audit_in_tx(tx, a).await?;
+    }
+
+    let sync_seq = latest_sync_seq.ok_or(StoreError::Invalid)?;
+    Ok(ImportBundleResult {
+        sync_seq,
+        passphrase_secret_id,
+        key_secret_id,
+        certificate_secret_id,
+    })
 }

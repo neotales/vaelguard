@@ -300,6 +300,18 @@ pub fn encrypt_pkcs8_pem_with_iterations(
     Ok(Zeroizing::new(pem))
 }
 
+/// Return `true` if `bytes` parses as a bounded (`<= 2 MiB`) version-3 PKCS#12 / PFX structure.
+#[must_use]
+pub fn is_pfx_der(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > MAX_CRYPTO_FILE_BYTES {
+        return false;
+    }
+    matches!(
+        PfxRef::from_der(bytes),
+        Ok(pfx) if pfx.version == 3 && pfx.auth_safe.content_type == OID_PKCS7_DATA
+    )
+}
+
 /// Parse and verify an RFC 7292 PKCS#12 / PFX container (`<= 2 MiB`, `<= 32` bags).
 ///
 /// Enforces pre-KDF `DoS` bounds (`iter in 1..=5_000_000`, `salt <= 64` bytes), rejects PBES1 /

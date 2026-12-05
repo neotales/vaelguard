@@ -324,6 +324,107 @@ fn decode_first_cert_pem(pem_bytes: &[u8]) -> Result<Vec<u8>, SealError> {
     Ok(der)
 }
 
+/// Decode the first `CERTIFICATE` PEM block into DER bytes (`<= 2 MiB`).
+///
+/// # Errors
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], or [`SealError::Corrupt`].
+pub fn decode_cert_pem_to_der(pem_bytes: &[u8]) -> Result<Vec<u8>, SealError> {
+    if pem_bytes.is_empty() {
+        return Err(SealError::InvalidInput);
+    }
+    if pem_bytes.len() > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+    if contains_private_key_markers(pem_bytes) {
+        return Err(SealError::InvalidInput);
+    }
+    let der = decode_first_cert_pem(pem_bytes)?;
+    let (rem, _) = X509Certificate::from_der(&der).map_err(|_| SealError::Corrupt)?;
+    if !rem.is_empty() {
+        return Err(SealError::Corrupt);
+    }
+    Ok(der)
+}
+
+/// Extract leaf and up to `16` chain X.509 DER certificates from a PEM bundle (`<= 2 MiB`).
+///
+/// # Errors
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], or [`SealError::Corrupt`].
+pub fn extract_pem_cert_chain(pem_bytes: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>), SealError> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+
+    if pem_bytes.is_empty() {
+        return Err(SealError::InvalidInput);
+    }
+    if pem_bytes.len() > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+    if contains_private_key_markers(pem_bytes) {
+        return Err(SealError::InvalidInput);
+    }
+    let text = std::str::from_utf8(pem_bytes).map_err(|_| SealError::Corrupt)?;
+
+    let mut rest = text;
+    let mut certs = Vec::new();
+    while let Some(start) = rest.find(BEGIN) {
+        let after_begin = &rest[start..];
+        let end_rel = after_begin.find(END).ok_or(SealError::Corrupt)?;
+        let block = &after_begin[..end_rel + END.len()];
+        let (label, der) =
+            pem_rfc7468::decode_vec(block.as_bytes()).map_err(|_| SealError::Corrupt)?;
+        if label != "CERTIFICATE" {
+            return Err(SealError::Corrupt);
+        }
+        let (rem, _) = X509Certificate::from_der(&der).map_err(|_| SealError::Corrupt)?;
+        if !rem.is_empty() {
+            return Err(SealError::Corrupt);
+        }
+        if certs.len() >= 17 {
+            return Err(SealError::Oversized);
+        }
+        certs.push(der);
+        rest = &after_begin[end_rel + END.len()..];
+    }
+    if certs.is_empty() {
+        return Err(SealError::Corrupt);
+    }
+    let mut iter = certs.into_iter();
+    let leaf = iter.next().ok_or(SealError::Corrupt)?;
+    let chain = iter.collect();
+    Ok((leaf, chain))
+}
+
+/// Encode a leaf X.509 DER certificate and optional chain DER certificates as concatenated PEM.
+///
+/// # Errors
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], or [`SealError::Corrupt`].
+pub fn encode_cert_pem_bundle(leaf_der: &[u8], chain_der: &[Vec<u8>]) -> Result<String, SealError> {
+    if leaf_der.is_empty() || chain_der.len() > 16 {
+        return Err(SealError::InvalidInput);
+    }
+    let (rem, _) = X509Certificate::from_der(leaf_der).map_err(|_| SealError::Corrupt)?;
+    if !rem.is_empty() {
+        return Err(SealError::Corrupt);
+    }
+    let mut out = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, leaf_der)
+        .map_err(|_| SealError::Corrupt)?;
+    for cert_der in chain_der {
+        let (rem, _) = X509Certificate::from_der(cert_der).map_err(|_| SealError::Corrupt)?;
+        if !rem.is_empty() {
+            return Err(SealError::Corrupt);
+        }
+        let block =
+            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, cert_der)
+                .map_err(|_| SealError::Corrupt)?;
+        out.push_str(&block);
+    }
+    if out.len() > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+    Ok(out)
+}
+
 fn parse_x509_der_metadata(
     encoding: CertEncoding,
     der: &[u8],

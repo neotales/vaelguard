@@ -32,7 +32,8 @@ use vaelguard_seal::{
     OpenLimits, SealConfig, VgEnvelope, combine_factors_and_seal_local_mk, unlock_local_mk,
 };
 use vaelguard_store_sqlite::{
-    OpenError, OpenOptions, SCHEMA, SqliteVaultStore, open, open_with_options, open_with_pool,
+    OpenError, OpenOptions, SCHEMA, SCHEMA_V2, SqliteVaultStore, open, open_with_options,
+    open_with_pool,
 };
 
 fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1387,8 +1388,8 @@ async fn populated_v1_to_v2_migration_preserves_data_and_upgrades_cleanly() {
     .fetch_one(&mut conn2)
     .await
     .expect("vault_meta");
-    assert_eq!(meta_row.get::<i64, _>("schema_version"), 2);
-    assert_eq!(meta_row.get::<i64, _>("min_reader_version"), 2);
+    assert_eq!(meta_row.get::<i64, _>("schema_version"), 3);
+    assert_eq!(meta_row.get::<i64, _>("min_reader_version"), 3);
 }
 
 async fn create_rich_passkey_secret(
@@ -2744,4 +2745,804 @@ async fn verify_find_item_ids_by_tag_eqp_regression(conn: &mut sqlx::SqliteConne
             "unexpected sqlite_autoindex_vault_secret_tags_1 in EQP for `{eqp_sql}`, got {details:?}"
         );
     }
+}
+
+#[allow(clippy::too_many_lines)]
+#[tokio::test]
+async fn migration_v2_to_v3_and_m2b_store_contracts() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("populated-v2.sqlite");
+
+    // Step 1: Seed a v2 database using SCHEMA + SCHEMA_V2.
+    let v2_cfg = SqliteConfig::new(&db_path)
+        .max_connections(1)
+        .durability(SqliteDurability::Durable);
+    let pool = SqlitePoolProvider::connect(v2_cfg)
+        .await
+        .expect("connect v2");
+    let backend = SqliteBackend::new("vault_schema_history", 5_000).expect("backend");
+    let v1_mig = Migration::new(1, "vault_schema", SCHEMA, None).expect("v1 mig");
+    let v2_mig = Migration::new(2, "local_rich_features", SCHEMA_V2, None).expect("v2 mig");
+    let m2_only = Migrations::new(vec![v1_mig, v2_mig]).expect("migrations v1..=v2");
+    backend
+        .up_with_pool(
+            &pool,
+            "vault",
+            &m2_only,
+            "vaelguard-vault/sqlite/v1",
+            &[
+                "vault_meta",
+                "vault_encryption_policy",
+                "vault_org_ca",
+                "vault_org_ca_crl",
+                "vault_principal_key",
+                "vault",
+                "vault_folder",
+                "vault_key_slot",
+                "vault_secrets",
+                "vault_secret_versions",
+                "vault_key_meta",
+                "vault_cert_meta",
+                "vault_login_index",
+                "vault_secret_links",
+                "vault_grant",
+                "vault_audit",
+                "vault_change_log",
+                "vault_sync_cursor",
+                "vault_local_unlock_slot",
+                "vault_sync_remote",
+                "vault_icons",
+                "vault_secret_tags",
+                "vault_secret_files",
+                "vault_passkey_index",
+                "vault_agent_policy",
+                "vault_agent_token",
+                "vault_local_factor_hint",
+            ],
+        )
+        .await
+        .expect("apply v1+v2");
+    drop(pool);
+
+    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("sqlx connect v2");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut conn)
+        .await
+        .expect("fk");
+    sqlx::query("UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1")
+        .execute(&mut conn)
+        .await
+        .expect("set local_single_user");
+
+    let tid = Id::now_v7();
+    let vid = Id::now_v7();
+    let fid = Id::now_v7();
+    let iid = Id::now_v7();
+    let dummy_cipher = vec![0x56u8; 80];
+    insert_legacy_v1_rows(&mut conn, tid, vid, fid, iid, &dummy_cipher).await;
+
+    // Also insert a v2 key + cert + cert_key link to verify preservation across v2 -> v3 copy-swap.
+    let ts_str = "2026-01-01T00:00:00.000000000Z";
+    let key_id = Id::now_v7();
+    let key_ver_id = Id::now_v7();
+    let cert_id = Id::now_v7();
+    let cert_ver_id = Id::now_v7();
+    let dek_id = Id::now_v7();
+    sqlx::query(
+        "INSERT INTO vault_secrets (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, current_version_num, dek_epoch, disabled, created_by_kind, updated_by_kind, created_at, updated_at, row_version) \
+         VALUES (?, ?, ?, ?, 'key', 'legacy/ssh-key', NULL, ?, ?, 1, 1, 0, 'user', 'user', ?, ?, 1)",
+    )
+    .bind(key_id.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(fid.as_bytes().as_slice())
+    .bind(&dummy_cipher)
+    .bind(key_ver_id.as_bytes().as_slice())
+    .bind(ts_str)
+    .bind(ts_str)
+    .execute(&mut conn)
+    .await
+    .expect("insert v2 key");
+    sqlx::query(
+        "INSERT INTO vault_secret_versions (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, ciphertext, created_by_kind, created_at) \
+         VALUES (?, ?, ?, ?, 'key', 1, ?, 1, ?, 'user', ?)",
+    )
+    .bind(key_ver_id.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(key_id.as_bytes().as_slice())
+    .bind(dek_id.as_bytes().as_slice())
+    .bind(&dummy_cipher)
+    .bind(ts_str)
+    .execute(&mut conn)
+    .await
+    .expect("insert v2 key ver");
+    sqlx::query(
+        "INSERT INTO vault_key_meta (item_id, tenant_id, vault_id, item_kind, key_usage, visibility, algorithm, fingerprint, public_blob, updated_at, row_version) \
+         VALUES (?, ?, ?, 'key', 'tls', 'private', 'rsa-2048', ?, ?, ?, 1)",
+    )
+    .bind(key_id.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind("a".repeat(64))
+    .bind(vec![0x11u8; 64])
+    .bind(ts_str)
+    .execute(&mut conn)
+    .await
+    .expect("insert v2 key meta");
+
+    sqlx::query(
+        "INSERT INTO vault_secrets (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, current_version_num, dek_epoch, disabled, created_by_kind, updated_by_kind, created_at, updated_at, row_version) \
+         VALUES (?, ?, ?, ?, 'certificate', 'legacy/tls-cert', NULL, ?, ?, 1, 1, 0, 'user', 'user', ?, ?, 1)",
+    )
+    .bind(cert_id.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(fid.as_bytes().as_slice())
+    .bind(&dummy_cipher)
+    .bind(cert_ver_id.as_bytes().as_slice())
+    .bind(ts_str)
+    .bind(ts_str)
+    .execute(&mut conn)
+    .await
+    .expect("insert v2 cert");
+    sqlx::query(
+        "INSERT INTO vault_secret_versions (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, ciphertext, created_by_kind, created_at) \
+         VALUES (?, ?, ?, ?, 'certificate', 1, ?, 1, ?, 'user', ?)",
+    )
+    .bind(cert_ver_id.as_bytes().as_slice())
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(cert_id.as_bytes().as_slice())
+    .bind(dek_id.as_bytes().as_slice())
+    .bind(&dummy_cipher)
+    .bind(ts_str)
+    .execute(&mut conn)
+    .await
+    .expect("insert v2 cert ver");
+    sqlx::query(
+        "INSERT INTO vault_secret_links (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
+         VALUES (?, ?, 'cert_key', ?, 'certificate', ?, 'key', ?)",
+    )
+    .bind(tid.as_bytes().as_slice())
+    .bind(vid.as_bytes().as_slice())
+    .bind(cert_id.as_bytes().as_slice())
+    .bind(key_id.as_bytes().as_slice())
+    .bind(ts_str)
+    .execute(&mut conn)
+    .await
+    .expect("insert v2 cert_key link");
+    conn.close().await.expect("close sqlx");
+
+    // Step 2: Reopen with v3 binary -> automatic v2 -> v3 upgrade!
+    let store = open_with_options(
+        &db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("upgrade v2 -> v3");
+
+    let km_v2 = store
+        .read_key_meta(tid, vid, key_id)
+        .await
+        .expect("read preserved v2 key meta");
+    assert_eq!(km_v2.key_kind, None);
+    let links_v2 = store
+        .list_secret_links(tid, vid, cert_id)
+        .await
+        .expect("read preserved v2 link");
+    assert_eq!(links_v2.len(), 1);
+    assert_eq!(
+        links_v2[0].link_kind,
+        vaelguard_core::SecretLinkKind::CertKey
+    );
+
+    let mut conn3 = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
+        .await
+        .expect("reconnect sqlx v3");
+    let meta_row = sqlx::query(
+        "SELECT schema_version, min_reader_version FROM vault_meta WHERE singleton = 1",
+    )
+    .fetch_one(&mut conn3)
+    .await
+    .expect("vault_meta v3");
+    assert_eq!(meta_row.get::<i64, _>("schema_version"), 3);
+    assert_eq!(meta_row.get::<i64, _>("min_reader_version"), 3);
+    conn3.close().await.expect("close conn3");
+
+    // Step 3: Exercise key_kind persistence, Passphrase/LoginPasskey constraints, cascade depth,
+    // update_secret_metadata, and commit_import_bundle atomic rollback on a fresh v3 vault.
+    let mut ctx = shared::TestCtx::new(1_780_050_000);
+    ctx.tenant_id = tid;
+    ctx.owner_id = tid;
+    let mut v3 = shared::make_vault(&ctx, "v3-contracts", EncryptionMode::ClientE2eeDouble);
+    v3.vault_kind = VaultKind::Personal;
+    v3.owner_kind = VaultOwnerKind::User;
+    v3.owner_id = tid;
+    let slot = shared::seal_vault_dek_slot(
+        &ctx,
+        Id::now_v7(),
+        PrincipalKind::LocalMk,
+        tid,
+        CipherId::XChaCha20Poly1305,
+    );
+    store
+        .create_vault(&v3, &[slot], None)
+        .await
+        .expect("create v3 vault");
+
+    // 3a: key_kind persistence + widened public_blob (<= 8192 bytes).
+    let (mut priv_key_sec, priv_ver_id) =
+        shared::make_secret_header(&ctx, None, VaultSecretKind::Key, "keys/priv-pgp", None);
+    priv_key_sec.row_version = 1;
+    let priv_key_id = priv_key_sec.id;
+    let priv_key_payload = Payload::Key(vaelguard_core::KeyBody {
+        key_usage: vaelguard_core::KeyUsage::Pgp,
+        visibility: vaelguard_core::KeyVisibility::Private,
+        algorithm: "rsa-4096".to_owned(),
+        format: vaelguard_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(b"pgp-priv")),
+    });
+    let priv_key_ver = VaultSecretVersion {
+        id: priv_ver_id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        secret_id: priv_key_id,
+        secret_kind: VaultSecretKind::Key,
+        version_num: 1,
+        dek_id: ctx.dek_id,
+        dek_epoch: ctx.dek_epoch,
+        outer_dek_id: None,
+        outer_dek_epoch: None,
+        ciphertext: shared::seal_secret_payload(
+            &ctx,
+            VaultSecretKind::Key,
+            priv_key_id,
+            priv_ver_id,
+            1,
+            &priv_key_payload,
+            CipherId::XChaCha20Poly1305,
+        ),
+        field_manifest: None,
+        created_by_kind: ActorKind::User,
+        created_by_id: Some(tid),
+        created_at: ctx.now,
+    };
+    store
+        .create_secret(CreateSecretRequest {
+            secret: priv_key_sec,
+            version: priv_key_ver,
+            key_meta: Some(vaelguard_core::VaultKeyMeta {
+                secret_id: priv_key_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                key_usage: vaelguard_core::KeyUsage::Pgp,
+                key_kind: Some(vaelguard_core::KeyKind::Rsa4096),
+                visibility: vaelguard_core::KeyVisibility::Private,
+                algorithm: "rsa-4096".to_owned(),
+                fingerprint: "b".repeat(64),
+                public_blob: Some(vec![0x55u8; 5000]), // > 4096, <= 8192!
+                comment: Some("pgp-5k-pub".to_owned()),
+                revoked_at: None,
+                updated_at: ctx.now,
+                row_version: 1,
+            }),
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create key with key_kind + 5000B public_blob");
+
+    let read_km = store
+        .read_key_meta(ctx.tenant_id, ctx.vault_id, priv_key_id)
+        .await
+        .expect("read key meta");
+    assert_eq!(read_km.key_kind, Some(vaelguard_core::KeyKind::Rsa4096));
+    assert_eq!(read_km.public_blob.as_ref().map(Vec::len), Some(5000));
+    let key_metas = store
+        .list_secret_key_meta(ctx.tenant_id, ctx.vault_id)
+        .await
+        .expect("list_secret_key_meta");
+    assert_eq!(
+        key_metas,
+        vec![(
+            priv_key_id,
+            vaelguard_core::KeyUsage::Pgp,
+            Some(vaelguard_core::KeyKind::Rsa4096)
+        )]
+    );
+
+    // 3b: Public-only key + Passphrase secrets + Login + Passkey for link constraint tests.
+    let (pub_key_sec, pub_ver_id) =
+        shared::make_secret_header(&ctx, None, VaultSecretKind::Key, "keys/pub-only", None);
+    let pub_key_id = pub_key_sec.id;
+    store
+        .create_secret(CreateSecretRequest {
+            secret: pub_key_sec,
+            version: VaultSecretVersion {
+                id: pub_ver_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: pub_key_id,
+                secret_kind: VaultSecretKind::Key,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: dummy_cipher.clone(),
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: Some(vaelguard_core::VaultKeyMeta {
+                secret_id: pub_key_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                key_usage: vaelguard_core::KeyUsage::Ssh,
+                key_kind: Some(vaelguard_core::KeyKind::Ed25519),
+                visibility: vaelguard_core::KeyVisibility::Public,
+                algorithm: "ed25519".to_owned(),
+                fingerprint: "c".repeat(64),
+                public_blob: Some(vec![0x22u8; 32]),
+                comment: None,
+                revoked_at: None,
+                updated_at: ctx.now,
+                row_version: 1,
+            }),
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create public-only key");
+
+    let (pp1_sec, pp1_ver) =
+        shared::make_secret_header(&ctx, None, VaultSecretKind::Secret, "secrets/pp1", None);
+    let pp1_id = pp1_sec.id;
+    store
+        .create_secret(CreateSecretRequest {
+            secret: pp1_sec,
+            version: VaultSecretVersion {
+                id: pp1_ver,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: pp1_id,
+                secret_kind: VaultSecretKind::Secret,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: dummy_cipher.clone(),
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create pp1");
+
+    let (pp2_sec, pp2_ver) =
+        shared::make_secret_header(&ctx, None, VaultSecretKind::Secret, "secrets/pp2", None);
+    let pp2_id = pp2_sec.id;
+    store
+        .create_secret(CreateSecretRequest {
+            secret: pp2_sec,
+            version: VaultSecretVersion {
+                id: pp2_ver,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: pp2_id,
+                secret_kind: VaultSecretKind::Secret,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: dummy_cipher.clone(),
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create pp2");
+
+    // Reject public-only key for Passphrase link!
+    let pub_pp_err = store
+        .create_secret_link(
+            &vaelguard_core::VaultSecretLink {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                link_kind: vaelguard_core::SecretLinkKind::Passphrase,
+                source_id: pub_key_id,
+                source_kind: VaultSecretKind::Key,
+                target_id: pp1_id,
+                target_kind: VaultSecretKind::Secret,
+                created_at: ctx.now,
+            },
+            None,
+        )
+        .await
+        .expect_err("public-only key must be refused for Passphrase link");
+    assert_eq!(pub_pp_err, StoreError::Refused);
+
+    // Private key -> pp1 succeeds; second Passphrase link from same key to pp2 fails with Conflict!
+    store
+        .create_secret_link(
+            &vaelguard_core::VaultSecretLink {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                link_kind: vaelguard_core::SecretLinkKind::Passphrase,
+                source_id: priv_key_id,
+                source_kind: VaultSecretKind::Key,
+                target_id: pp1_id,
+                target_kind: VaultSecretKind::Secret,
+                created_at: ctx.now,
+            },
+            None,
+        )
+        .await
+        .expect("private key -> pp1 link");
+    let dup_pp_err = store
+        .create_secret_link(
+            &vaelguard_core::VaultSecretLink {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                link_kind: vaelguard_core::SecretLinkKind::Passphrase,
+                source_id: priv_key_id,
+                source_kind: VaultSecretKind::Key,
+                target_id: pp2_id,
+                target_kind: VaultSecretKind::Secret,
+                created_at: ctx.now,
+            },
+            None,
+        )
+        .await
+        .expect_err("second Passphrase link on same source must fail unique index");
+    assert_eq!(dup_pp_err, StoreError::Conflict);
+
+    // LoginPasskey link constraints: Login -> Passkey OK, Login -> Secret rejected.
+    let (login_sec, login_ver) =
+        shared::make_secret_header(&ctx, None, VaultSecretKind::Login, "logins/github", None);
+    let login_id = login_sec.id;
+    store
+        .create_secret(CreateSecretRequest {
+            secret: login_sec,
+            version: VaultSecretVersion {
+                id: login_ver,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: login_id,
+                secret_kind: VaultSecretKind::Login,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: dummy_cipher.clone(),
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create login");
+    let (pk_sec, pk_ver) = shared::make_secret_header(
+        &ctx,
+        None,
+        VaultSecretKind::Passkey,
+        "passkeys/github",
+        None,
+    );
+    let pk_id = pk_sec.id;
+    store
+        .create_secret(CreateSecretRequest {
+            secret: pk_sec,
+            version: VaultSecretVersion {
+                id: pk_ver,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                secret_id: pk_id,
+                secret_kind: VaultSecretKind::Passkey,
+                version_num: 1,
+                dek_id: ctx.dek_id,
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_id: None,
+                outer_dek_epoch: None,
+                ciphertext: dummy_cipher.clone(),
+                field_manifest: None,
+                created_by_kind: ActorKind::User,
+                created_by_id: Some(tid),
+                created_at: ctx.now,
+            },
+            key_meta: None,
+            cert_meta: None,
+            login_index: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create passkey");
+
+    let bad_lp_err = store
+        .create_secret_link(
+            &vaelguard_core::VaultSecretLink {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                link_kind: vaelguard_core::SecretLinkKind::LoginPasskey,
+                source_id: login_id,
+                source_kind: VaultSecretKind::Login,
+                target_id: pp1_id,
+                target_kind: VaultSecretKind::Secret,
+                created_at: ctx.now,
+            },
+            None,
+        )
+        .await
+        .expect_err("LoginPasskey target must be Passkey");
+    assert_eq!(bad_lp_err, StoreError::Invalid);
+
+    store
+        .create_secret_link(
+            &vaelguard_core::VaultSecretLink {
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                link_kind: vaelguard_core::SecretLinkKind::LoginPasskey,
+                source_id: login_id,
+                source_kind: VaultSecretKind::Login,
+                target_id: pk_id,
+                target_kind: VaultSecretKind::Passkey,
+                created_at: ctx.now,
+            },
+            None,
+        )
+        .await
+        .expect("LoginPasskey link");
+
+    // 3c: update_secret_metadata (no version bump) & update_folder_and_cascade_paths (depth 8 OK, depth 9 rejected).
+    let mut chain_ids = Vec::new();
+    let mut parent = None;
+    for _i in 0..8 {
+        let chain_folder_id = Id::now_v7();
+        let f = VaultFolder {
+            id: chain_folder_id,
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            parent_id: parent,
+            icon_id: None,
+            label_cipher: dummy_cipher.clone(),
+            dek_epoch: ctx.dek_epoch,
+            outer_dek_epoch: None,
+            created_at: ctx.now,
+            updated_at: ctx.now,
+            deleted_at: None,
+            row_version: 1,
+        };
+        store.create_folder(&f, None).await.expect("chain folder");
+        chain_ids.push(chain_folder_id);
+        parent = Some(chain_folder_id);
+    }
+    let leaf_folder_id = Id::now_v7();
+    store
+        .create_folder(
+            &VaultFolder {
+                id: leaf_folder_id,
+                tenant_id: ctx.tenant_id,
+                vault_id: ctx.vault_id,
+                parent_id: None,
+                icon_id: None,
+                label_cipher: dummy_cipher.clone(),
+                dek_epoch: ctx.dek_epoch,
+                outer_dek_epoch: None,
+                created_at: ctx.now,
+                updated_at: ctx.now,
+                deleted_at: None,
+                row_version: 1,
+            },
+            None,
+        )
+        .await
+        .expect("create leaf folder");
+
+    // Put a secret in leaf_folder_id, move via update_secret_metadata -> zero new versions!
+    store
+        .update_secret_metadata(vaelguard_core::UpdateSecretMetadataRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            secret_id: pp2_id,
+            new_folder_id: Some(leaf_folder_id),
+            new_path: VaultPath::parse("leaf/pp2").expect("path"),
+            new_title: None,
+            new_metadata_cipher: dummy_cipher.clone(),
+            updated_by_kind: ActorKind::User,
+            updated_by_id: Some(tid),
+            expected_row_version: 1,
+            now: ctx.now,
+            audit: None,
+        })
+        .await
+        .expect("update_secret_metadata");
+    assert_eq!(
+        store
+            .list_secret_versions(ctx.tenant_id, ctx.vault_id, pp2_id)
+            .await
+            .expect("versions")
+            .len(),
+        1,
+        "update_secret_metadata must NOT create a new version row"
+    );
+
+    // Moving leaf_folder_id under chain_ids[7] (depth 8) would make depth 9 -> Conflict!
+    let depth9_err = store
+        .update_folder_and_cascade_paths(vaelguard_core::UpdateFolderCascadeRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            folder_id: leaf_folder_id,
+            new_parent_id: Some(chain_ids[7]),
+            new_icon_id: None,
+            new_label_cipher: dummy_cipher.clone(),
+            expected_folder_row_version: 1,
+            descendant_items: vec![vaelguard_core::CascadeItemPathUpdate {
+                secret_id: pp2_id,
+                new_path: VaultPath::parse("d9/pp2").expect("path"),
+                new_metadata_cipher: dummy_cipher.clone(),
+                expected_row_version: 2,
+            }],
+            now: ctx.now,
+            audit: None,
+        })
+        .await
+        .expect_err("depth 9 cascade must fail");
+    assert_eq!(depth9_err, StoreError::Conflict);
+
+    // Moving leaf_folder_id under chain_ids[6] (depth 7) -> depth 8 OK!
+    store
+        .update_folder_and_cascade_paths(vaelguard_core::UpdateFolderCascadeRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            folder_id: leaf_folder_id,
+            new_parent_id: Some(chain_ids[6]),
+            new_icon_id: Some("folder".to_owned()),
+            new_label_cipher: dummy_cipher.clone(),
+            expected_folder_row_version: 1,
+            descendant_items: vec![vaelguard_core::CascadeItemPathUpdate {
+                secret_id: pp2_id,
+                new_path: VaultPath::parse("d8/pp2").expect("path"),
+                new_metadata_cipher: dummy_cipher.clone(),
+                expected_row_version: 2,
+            }],
+            now: ctx.now,
+            audit: None,
+        })
+        .await
+        .expect("depth 8 cascade succeeds");
+    let moved_pp2 = store
+        .get_secret(ctx.tenant_id, ctx.vault_id, pp2_id)
+        .await
+        .expect("get cascaded item");
+    assert_eq!(moved_pp2.path.as_str(), "d8/pp2");
+    assert_eq!(moved_pp2.row_version, 3);
+    assert_eq!(moved_pp2.current_version_num, 1);
+
+    // 3d: commit_import_bundle atomic rollback when key creation fails (e.g. path conflict with existing key).
+    let (orphan_sec, orphan_ver) = shared::make_secret_header(
+        &ctx,
+        None,
+        VaultSecretKind::Secret,
+        "secrets/should-rollback",
+        None,
+    );
+    let orphan_id = orphan_sec.id;
+    let (dup_key_sec, dup_key_ver) = shared::make_secret_header(
+        &ctx,
+        None,
+        VaultSecretKind::Key,
+        "keys/priv-pgp", // collides with existing live key!
+        None,
+    );
+    let dup_key_id = dup_key_sec.id;
+    let bundle_err = store
+        .commit_import_bundle(vaelguard_core::ImportBundleRequest {
+            tenant_id: ctx.tenant_id,
+            vault_id: ctx.vault_id,
+            passphrase_action: Some(vaelguard_core::ImportBundlePassphraseAction::CreateSecret(
+                CreateSecretRequest {
+                    secret: orphan_sec,
+                    version: VaultSecretVersion {
+                        id: orphan_ver,
+                        tenant_id: ctx.tenant_id,
+                        vault_id: ctx.vault_id,
+                        secret_id: orphan_id,
+                        secret_kind: VaultSecretKind::Secret,
+                        version_num: 1,
+                        dek_id: ctx.dek_id,
+                        dek_epoch: ctx.dek_epoch,
+                        outer_dek_id: None,
+                        outer_dek_epoch: None,
+                        ciphertext: dummy_cipher.clone(),
+                        field_manifest: None,
+                        created_by_kind: ActorKind::User,
+                        created_by_id: Some(tid),
+                        created_at: ctx.now,
+                    },
+                    key_meta: None,
+                    cert_meta: None,
+                    login_index: vec![],
+                    audit: None,
+                },
+            )),
+            key: Some(CreateSecretRequest {
+                secret: dup_key_sec,
+                version: VaultSecretVersion {
+                    id: dup_key_ver,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    secret_id: dup_key_id,
+                    secret_kind: VaultSecretKind::Key,
+                    version_num: 1,
+                    dek_id: ctx.dek_id,
+                    dek_epoch: ctx.dek_epoch,
+                    outer_dek_id: None,
+                    outer_dek_epoch: None,
+                    ciphertext: dummy_cipher,
+                    field_manifest: None,
+                    created_by_kind: ActorKind::User,
+                    created_by_id: Some(tid),
+                    created_at: ctx.now,
+                },
+                key_meta: Some(vaelguard_core::VaultKeyMeta {
+                    secret_id: dup_key_id,
+                    tenant_id: ctx.tenant_id,
+                    vault_id: ctx.vault_id,
+                    key_usage: vaelguard_core::KeyUsage::Tls,
+                    key_kind: Some(vaelguard_core::KeyKind::EcP256),
+                    visibility: vaelguard_core::KeyVisibility::Private,
+                    algorithm: "ec-p256".to_owned(),
+                    fingerprint: "d".repeat(64),
+                    public_blob: Some(vec![0x33u8; 32]),
+                    comment: None,
+                    revoked_at: None,
+                    updated_at: ctx.now,
+                    row_version: 1,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+                audit: None,
+            }),
+            certificate: None,
+            links: vec![],
+            audit: None,
+        })
+        .await
+        .expect_err("bundle with conflicting key path must roll back");
+    assert_eq!(bundle_err, StoreError::Conflict);
+    assert_eq!(
+        store
+            .get_secret(ctx.tenant_id, ctx.vault_id, orphan_id)
+            .await,
+        Err(StoreError::NotFound),
+        "rolled-back bundle must leave zero orphan passphrase secret"
+    );
 }
