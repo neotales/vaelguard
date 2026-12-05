@@ -656,11 +656,92 @@ pub struct CreateFolderRequestDto {
     pub dek_epoch: Option<u32>,
 }
 
+/// Tri-state patch for a folder's `parent_id` in `PUT /api/v1/vaults/{vault_id}/folders/{folder_id}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ParentIdPatch {
+    /// Leave `parent_id` unchanged (omitted in JSON).
+    #[default]
+    Keep,
+    /// Set `parent_id` to `Some(id)` (move under folder) or `None` (`null`, move to vault root).
+    Set(Option<Id>),
+}
+
+impl ParentIdPatch {
+    /// Returns `true` when `self` is [`ParentIdPatch::Keep`].
+    #[must_use]
+    pub const fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+impl<'de> Deserialize<'de> for ParentIdPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Option::<Id>::deserialize(deserializer).map(Self::Set)
+    }
+}
+
+impl Serialize for ParentIdPatch {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Keep => serializer.serialize_none(),
+            Self::Set(opt) => opt.serialize(serializer),
+        }
+    }
+}
+
+/// Per-descendant item path/metadata update inside [`UpdateFolderRequestDto`]
+/// (`client_e2ee_double` mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFolderCascadeItemDto {
+    /// Target secret UUID.
+    pub secret_id: Id,
+    /// Updated canonical path after folder move/rename.
+    pub new_path: String,
+    /// Pre-sealed inner `VG01` `SecretMetadataBody` envelope.
+    pub inner_metadata_cipher: Base64Bytes,
+    /// Expected `vault_secrets.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+}
+
+/// `PUT /api/v1/vaults/{vault_id}/folders/{folder_id}` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFolderRequestDto {
+    /// Expected `vault_folder.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+    /// Optional parent folder patch (omitted = keep, `null` = move to root, UUID = move under parent).
+    #[serde(default, skip_serializing_if = "ParentIdPatch::is_keep")]
+    pub parent_id: ParentIdPatch,
+    /// Updated folder name (`server_sealed` mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Updated non-secret folder icon ID (`server_sealed` or `client_e2ee_double` mode; empty string clears icon).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Updated folder notes (`server_sealed` mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// Pre-sealed inner `VG01` `FolderLabelBody` envelope (`client_e2ee_double` mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_label_cipher: Option<Base64Bytes>,
+    /// Pre-sealed descendant item path/metadata updates (`client_e2ee_double` mode).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub descendant_items: Vec<UpdateFolderCascadeItemDto>,
+}
+
 /// Non-secret key metadata (`vault_key_meta`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyMetaDto {
     /// Key usage classification.
     pub key_usage: KeyUsage,
+    /// Specific unified key kind (`rsa-2048`, `ed25519`, `symmetric-256`, ...), if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_kind: Option<KeyKind>,
     /// Visibility (`public` or `private`).
     pub visibility: KeyVisibility,
     /// Algorithm label.
@@ -1690,6 +1771,9 @@ fn convert_custom_fields_out(fields: Vec<CustomField>) -> Vec<CustomFieldDto> {
 pub struct KeyMetaInputDto {
     /// Key usage classification.
     pub key_usage: KeyUsage,
+    /// Optional specific unified key kind (`rsa-2048`, `ed25519`, `symmetric-256`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_kind: Option<KeyKind>,
     /// Visibility (`public` or `private`).
     pub visibility: KeyVisibility,
     /// Algorithm label.

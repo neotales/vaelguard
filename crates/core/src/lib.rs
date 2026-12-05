@@ -68,9 +68,10 @@ pub use types::{
     VaultSecretLink, VaultSecretTag, VaultSecretVersion, VaultSecretVersionMeta, VaultSyncCursor,
     VaultSyncRemote, encode_agent_policy_ids, encode_canonical_permissions, encode_field_manifest,
     floor_micros, format_rfc3339_micros, parse_agent_policy_ids, parse_canonical_permissions,
-    parse_field_manifest, parse_rfc3339_micros, resolve_mode, timestamp_to_unix_micros,
-    validate_field_manifest, validate_icon_id, validate_local_factor_hint_json, validate_rp_id,
-    validate_tag_key, validate_tag_value, validate_token_prefix, validate_uuid_v7,
+    parse_field_manifest, parse_rfc3339_micros, public_blob_has_private_markers, resolve_mode,
+    timestamp_to_unix_micros, validate_field_manifest, validate_icon_id,
+    validate_local_factor_hint_json, validate_rp_id, validate_tag_key, validate_tag_value,
+    validate_token_prefix, validate_uuid_v7,
 };
 pub use uri::{
     MAX_URI_FRAGMENT_BYTES, MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, UriError, VaultPath,

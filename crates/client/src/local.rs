@@ -33,8 +33,8 @@ use vaelguard_core::{
     VaultLoginIndex, VaultOwnerKind, VaultPasskeyIndex, VaultPath, VaultSecret, VaultSecretKind,
     VaultSecretLink, VaultSecretTag, VaultSecretVersion, VaultSecretVersionMeta, VaultSlug,
     VaultStore, VgUri, WrappedDekBody, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, slugify_segment, validate_and_normalize_icon, validate_icon_id,
-    validate_rp_id,
+    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment,
+    validate_and_normalize_icon, validate_icon_id, validate_rp_id,
 };
 use vaelguard_seal::{
     BreachResult, CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE,
@@ -2644,6 +2644,7 @@ impl LocalVaultClient {
                     summary.key_kind = km.key_kind;
                     Some(KeyMetaDto {
                         key_usage: km.key_usage,
+                        key_kind: km.key_kind,
                         visibility: km.visibility,
                         algorithm: km.algorithm,
                         fingerprint: km.fingerprint,
@@ -4509,7 +4510,7 @@ impl LocalVaultClient {
     /// (`StoreError::Revoked`), and enforces `self.is_fips_mode()`.
     ///
     /// # Errors
-    /// Returns [`ClientError::Store(StoreError::Revoked)`] on revoked keys,
+    /// Returns [`ClientError::Store`] (with `StoreError::Revoked`) on revoked keys,
     /// [`ClientError::PassphraseRequired`] if encrypted export lacks a passphrase or link,
     /// [`ClientError::FipsDisallowed`] on non-FIPS export in FIPS mode, or [`ClientError`] on
     /// lock/mismatch/I/O error.
@@ -6446,6 +6447,7 @@ impl LocalVaultClient {
                 .await?;
             Some(KeyMetaInputDto {
                 key_usage: km.key_usage,
+                key_kind: km.key_kind,
                 visibility: km.visibility,
                 algorithm: km.algorithm,
                 fingerprint: km.fingerprint,
@@ -7614,20 +7616,6 @@ fn enforce_export_key_fips(
     Ok(())
 }
 
-fn public_blob_has_private_markers(key_usage: KeyUsage, bytes: &[u8]) -> bool {
-    const PRIVATE_KEY_MARKER: &[u8] = b"PRIVATE KEY";
-    const OPENSSH_V1_MARKER: &[u8] = b"openssh-key-v1";
-    let has_text_marker = bytes
-        .windows(PRIVATE_KEY_MARKER.len())
-        .any(|w| w.eq_ignore_ascii_case(PRIVATE_KEY_MARKER))
-        || bytes
-            .windows(OPENSSH_V1_MARKER.len())
-            .any(|w| w == OPENSSH_V1_MARKER);
-    let has_pgp_secret_hdr = key_usage == KeyUsage::Pgp
-        && matches!(bytes.first(), Some(0x94..=0x97 | 0x9C..=0x9F | 0xC5 | 0xC7));
-    has_text_marker || has_pgp_secret_hdr
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_local_aux_meta_for_mode(
     tenant_id: Id,
@@ -7739,9 +7727,26 @@ fn build_local_key_meta(
         {
             return Err(ClientError::InvalidInput("invalid key_meta fingerprint"));
         }
+        if let (Some(in_kind), Some(der_kind)) = (km.key_kind, derived_key_kind)
+            && in_kind != der_kind
+        {
+            return Err(ClientError::InvalidInput(
+                "key_meta key_kind disagrees with key payload",
+            ));
+        }
+        if let Some(kind) = km.key_kind
+            && kind.is_symmetric() != (km.key_usage == KeyUsage::Symmetric)
+        {
+            return Err(ClientError::InvalidInput(
+                "key_meta key_kind disagrees with key_usage",
+            ));
+        }
+        let is_sym = *key_usage == KeyUsage::Symmetric
+            || km.key_usage == KeyUsage::Symmetric
+            || km.key_kind.is_some_and(CoreKeyKind::is_symmetric);
         let (fingerprint, public_blob) = match format {
             KeyBodyFormat::Unified(u) => {
-                if u.key_kind.is_symmetric() {
+                if u.key_kind.is_symmetric() || is_sym {
                     ("0".repeat(64), None)
                 } else {
                     let fp = u
@@ -7752,7 +7757,7 @@ fn build_local_key_meta(
                 }
             }
             _ => {
-                if *key_usage == KeyUsage::Symmetric {
+                if is_sym {
                     ("0".repeat(64), None)
                 } else if let Some(ref blob) = km.public_blob {
                     if public_blob_has_private_markers(*key_usage, &blob.0) {
@@ -7771,7 +7776,7 @@ fn build_local_key_meta(
             tenant_id,
             vault_id,
             key_usage: km.key_usage,
-            key_kind: derived_key_kind,
+            key_kind: derived_key_kind.or(km.key_kind),
             visibility: km.visibility,
             algorithm: km.algorithm.clone(),
             fingerprint,
@@ -7791,7 +7796,9 @@ fn build_local_key_meta(
             (!comment.is_empty()).then(|| comment.clone()),
         ),
         // Never hash raw private/symmetric key bytes into plaintext vault_key_meta.fingerprint.
-        KeyBodyFormat::GenericRaw(raw) if *visibility == KeyVisibility::Public => {
+        KeyBodyFormat::GenericRaw(raw)
+            if *visibility == KeyVisibility::Public && *key_usage != KeyUsage::Symmetric =>
+        {
             (sha256_hex_lower(raw.expose()), None, None)
         }
         KeyBodyFormat::GenericRaw(_) => ("0".repeat(64), None, None),
@@ -8409,6 +8416,7 @@ mod tests {
         });
         let bad_km_in = KeyMetaInputDto {
             key_usage: KeyUsage::Pgp,
+            key_kind: None,
             visibility: KeyVisibility::Public,
             algorithm: "pgp".to_owned(),
             fingerprint: "a".repeat(64),

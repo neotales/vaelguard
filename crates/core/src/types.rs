@@ -3101,3 +3101,20 @@ pub fn validate_rp_id(rp_id: &str) -> Result<(), StoreError> {
     }
     Ok(())
 }
+
+/// Return `true` if `bytes` appear to contain private key material (PEM `PRIVATE KEY`,
+/// OpenSSH `openssh-key-v1` header, or `OpenPGP` secret/subkey packet tag for `KeyUsage::Pgp`).
+#[must_use]
+pub fn public_blob_has_private_markers(key_usage: KeyUsage, bytes: &[u8]) -> bool {
+    const PRIVATE_KEY_MARKER: &[u8] = b"PRIVATE KEY";
+    const OPENSSH_V1_MARKER: &[u8] = b"openssh-key-v1";
+    let has_text_marker = bytes
+        .windows(PRIVATE_KEY_MARKER.len())
+        .any(|w| w.eq_ignore_ascii_case(PRIVATE_KEY_MARKER))
+        || bytes
+            .windows(OPENSSH_V1_MARKER.len())
+            .any(|w| w == OPENSSH_V1_MARKER);
+    let has_pgp_secret_hdr = key_usage == KeyUsage::Pgp
+        && matches!(bytes.first(), Some(0x94..=0x97 | 0x9C..=0x9F | 0xC5 | 0xC7));
+    has_text_marker || has_pgp_secret_hdr
+}

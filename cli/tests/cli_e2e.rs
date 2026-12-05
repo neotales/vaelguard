@@ -1149,6 +1149,33 @@ fn live_server_lifecycle_and_bidirectional_sync() {
     );
     assert_ok(&out, "resolve pulled secret on local");
     assert_eq!(out.stdout, b"remote-v2");
+
+    // 9. Remote CLI `version-restore` (`--server`) restores v1 on remote server.
+    let out = run_cli(
+        &[
+            "--server",
+            &base_url,
+            "--vault",
+            "team-shared",
+            "secret",
+            "version-restore",
+            "cloud/token",
+            "1",
+            "--json",
+        ],
+        &[("VAELGUARD_API_KEY", api_key.as_str())],
+        None,
+    );
+    assert_ok(&out, "remote secret version-restore");
+    let restored_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(restored_json["current_version_num"], 3);
+    let out = run_cli(
+        &["resolve", "vg://team-shared/secrets/cloud/token"],
+        &srv_envs,
+        None,
+    );
+    assert_ok(&out, "resolve restored secret on remote");
+    assert_eq!(out.stdout, b"remote-v1");
 }
 
 #[test]

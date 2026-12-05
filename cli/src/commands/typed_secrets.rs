@@ -429,26 +429,32 @@ async fn handle_version_restore(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    ensure_local_only(root, "version-restore")?;
-    let TargetClient::Local(local) = target else {
-        return Err(CliError::InvalidArgs(
-            "version-restore operates on local .vgdb databases".to_owned(),
-        ));
-    };
     let name_or_id = required_str(args, "name-or-id")?;
     let version_raw = required_str(args, "version")?;
     let expected = args.get_one::<u64>("expected-row-version").copied();
-    let vault = resolve_local_vault(root, local).await?;
-    let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
-    let ver_num =
-        match parse_local_version(local, vault.id, detail.secret.id, Some(version_raw)).await? {
-            Some(n) => n,
-            None => detail.secret.current_version_num,
-        };
-    let row_ver = expected.unwrap_or(detail.secret.row_version);
-    let restored = local
-        .restore_secret_version(vault.id, detail.secret.id, ver_num, row_ver)
-        .await?;
+    let restored = match target {
+        TargetClient::Local(local) => {
+            let vault = resolve_local_vault(root, local).await?;
+            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
+            let ver_num =
+                match parse_local_version(local, vault.id, detail.secret.id, Some(version_raw))
+                    .await?
+                {
+                    Some(n) => n,
+                    None => detail.secret.current_version_num,
+                };
+            let row_ver = expected.unwrap_or(detail.secret.row_version);
+            local
+                .restore_secret_version(vault.id, detail.secret.id, ver_num, row_ver)
+                .await?
+        }
+        TargetClient::Remote(remote) => {
+            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
+            remote
+                .restore_version_by_name_or_id(&vault_ref, kind, name_or_id, version_raw, expected)
+                .await?
+        }
+    };
     emit_secret_summary(json, &restored)
 }
 

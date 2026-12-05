@@ -808,6 +808,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
             }),
             Some(&KeyMetaInputDto {
                 key_usage: KeyUsage::Ssh,
+                key_kind: None,
                 visibility: KeyVisibility::Private,
                 algorithm: "ssh-ed25519".to_owned(),
                 fingerprint: "0".repeat(64),
@@ -1103,6 +1104,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
                 }),
                 Some(&KeyMetaInputDto {
                     key_usage: KeyUsage::Signing,
+                    key_kind: None,
                     visibility: KeyVisibility::Private,
                     algorithm: "ed25519".to_owned(),
                     fingerprint: "a".repeat(64),
@@ -1140,6 +1142,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
                 }),
                 Some(&KeyMetaInputDto {
                     key_usage: KeyUsage::Signing,
+                    key_kind: None,
                     visibility: KeyVisibility::Private,
                     algorithm: "ed25519".to_owned(),
                     fingerprint: "a".repeat(64),
@@ -1376,6 +1379,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
             }),
             Some(&KeyMetaInputDto {
                 key_usage: KeyUsage::Signing,
+                key_kind: None,
                 visibility: KeyVisibility::Private,
                 algorithm: "ed25519".to_owned(),
                 fingerprint: "b".repeat(64),
@@ -1824,6 +1828,7 @@ async fn milestone_l4_5a_client_hardening_regressions() {
             }),
             Some(&KeyMetaInputDto {
                 key_usage: KeyUsage::Signing,
+                key_kind: None,
                 visibility: KeyVisibility::Public,
                 algorithm: "ed25519".to_owned(),
                 fingerprint: "0".repeat(64),

@@ -20,20 +20,22 @@ use vaelguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyResponseDto,
     CreateGrantRequestDto, CreateSecretLinkRequestDto, CreateSecretRequestDto,
     CreateVaultRequestDto, CustomFieldDto, CustomFieldKindDto, DbModeDto, FolderDto, KeyFormatDto,
-    KeyPayloadDto, ListAuditResponseDto, ListChangesResponseDto, ListItemsResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginPayloadDto, MeResponseDto, NotePayloadDto, RevealSecretResponseDto,
-    SecretDetailDto, SecretFieldDto, SecretLinkDto, SecretPayloadDto, SecretSummaryDto,
-    SecretVersionMetaDto, SshKeyAlgDto, SshPrivateKeyDto, SyncSeqResponseDto, SystemStatusDto,
-    UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireKeyBytes, WireSecretBytes,
-    WireSecretText,
+    KeyMetaInputDto, KeyPayloadDto, ListAuditResponseDto, ListChangesResponseDto,
+    ListItemsResponseDto, ListMembersResponseDto, ListRolesResponseDto,
+    ListSecretVersionsResponseDto, ListVaultsResponseDto, LoginPayloadDto, MeResponseDto,
+    NotePayloadDto, ParentIdPatch, RevealSecretResponseDto, SecretDetailDto, SecretFieldDto,
+    SecretLinkDto, SecretPayloadDto, SecretSummaryDto, SecretVersionMetaDto, SshKeyAlgDto,
+    SshPrivateKeyDto, SyncSeqResponseDto, SystemStatusDto, UpdateFolderCascadeItemDto,
+    UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireKeyBytes,
+    WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    ActorKind, CertEncoding, CreateSecretRequest, EncryptionMode, GrantEffect, GrantPrincipalKind,
-    GrantScopeKind, Id, KeyBytes, KeyKind as CoreKeyKind, KeyUsage, KeyVisibility, LoginMatchKind,
-    Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SecretLinkKind,
-    SecretMetadataBody, SecretText, SlotLayer, Timestamp, VaultCapability, VaultPath, VaultSecret,
-    VaultSecretKind, VaultSecretVersion, VaultStore as _, WrappedDekBody, floor_micros,
+    ActorKind, CertEncoding, CreateSecretRequest, EncryptionMode, FolderLabelBody, GrantEffect,
+    GrantPrincipalKind, GrantScopeKind, Id, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage,
+    KeyVisibility, LoginMatchKind, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes,
+    SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, Timestamp, VaultCapability,
+    VaultKeySlot, VaultPath, VaultSecret, VaultSecretKind, VaultSecretVersion, VaultStore as _,
+    WrappedDekBody, floor_micros,
 };
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope, generate_key,
@@ -3906,4 +3908,1248 @@ fn test_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     h2.update(op);
     h2.update(d1);
     h2.finalize().into()
+}
+
+#[tokio::test]
+async fn m5_reviewer_security_and_api_regressions() {
+    use sha2::{Digest as _, Sha256};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("vaelguard.sqlite");
+    let server_kek = KeyBytes::new([0x66u8; 32]);
+    let router = app_with(
+        Settings::new(&db)
+            .with_key(random_key())
+            .with_initial_vault_kek(KeyBytes::new(*server_kek.expose()))
+            .with_admin("owner@m5.test", "owner-m5-password-123"),
+    )
+    .await
+    .expect("app");
+    let mut owner = TestClient::new(router.clone());
+    owner
+        .sign_in("owner@m5.test", "owner-m5-password-123")
+        .await;
+
+    // Sign up a non-owner member for ACL tests.
+    let (_, su_mem) = owner
+        .req(
+            Method::POST,
+            "/sign-up",
+            &json!({ "email": "member@m5.test", "password": "member-m5-password-1" }).to_string(),
+        )
+        .await;
+    let member_id = Id::parse_str(
+        serde_json::from_str::<Json>(&su_mem).unwrap()["user"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/memberships",
+            &json!({ "user_id": member_id.to_string(), "status": "active" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{member_id}/roles"),
+            &json!({ "role": "member" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let mut member = TestClient::new(router.clone());
+    member
+        .sign_in("member@m5.test", "member-m5-password-1")
+        .await;
+
+    // Create ServerSealed vault.
+    let (st, v_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: None,
+                slug: "m5-srv".to_owned(),
+                name: "M5 ServerSealed".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ServerSealed),
+                dek_id: None,
+                initial_slots: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{v_body}");
+    let vault: VaultDto = serde_json::from_str(&v_body).unwrap();
+
+    // -----------------------------------------------------------------------
+    // 1. High 1: build_key_meta GenericRaw fingerprint & key_meta_in validation
+    // -----------------------------------------------------------------------
+    let zero_fp = "0".repeat(64);
+    // 1a. GenericRaw private key must NOT hash raw secret bytes into fingerprint.
+    let raw_priv = b"super-secret-raw-private-key-material";
+    let (st, priv_key_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "raw/priv".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Signing,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ed25519".to_owned(),
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(SecretBytes::from_slice(raw_priv)),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{priv_key_body}");
+    let priv_key_sum: SecretSummaryDto = serde_json::from_str(&priv_key_body).unwrap();
+    let (st, priv_key_det_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m5-srv/keys/{}", priv_key_sum.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{priv_key_det_body}");
+    let priv_key_det: SecretDetailDto = serde_json::from_str(&priv_key_det_body).unwrap();
+    assert_eq!(priv_key_det.key_meta.unwrap().fingerprint, zero_fp);
+
+    // 1b. GenericRaw symmetric key (even with Public visibility) must NOT hash raw key bytes.
+    let (st, sym_raw_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "raw/sym".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Symmetric,
+                    visibility: KeyVisibility::Public,
+                    algorithm: "aes-256".to_owned(),
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(SecretBytes::from_slice(
+                            b"raw-aes-key-bytes-32-bytes-long!",
+                        )),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sym_raw_body}");
+    let sym_raw_sum: SecretSummaryDto = serde_json::from_str(&sym_raw_body).unwrap();
+    let (st, sym_raw_det_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m5-srv/keys/{}", sym_raw_sum.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let sym_raw_det: SecretDetailDto = serde_json::from_str(&sym_raw_det_body).unwrap();
+    assert_eq!(sym_raw_det.key_meta.unwrap().fingerprint, zero_fp);
+
+    // 1c. GenericRaw public non-symmetric key DOES hash raw public bytes.
+    let raw_pub = b"public-signing-key-bytes";
+    let expected_pub_fp =
+        Sha256::digest(raw_pub)
+            .iter()
+            .fold(String::with_capacity(64), |mut acc, b| {
+                use std::fmt::Write as _;
+                let _ = write!(&mut acc, "{b:02x}");
+                acc
+            });
+    let (st, pub_raw_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "raw/pub".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Signing,
+                    visibility: KeyVisibility::Public,
+                    algorithm: "ed25519".to_owned(),
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(SecretBytes::from_slice(raw_pub)),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{pub_raw_body}");
+    let pub_raw_sum: SecretSummaryDto = serde_json::from_str(&pub_raw_body).unwrap();
+    let (st, pub_raw_det_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m5-srv/keys/{}", pub_raw_sum.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let pub_raw_det: SecretDetailDto = serde_json::from_str(&pub_raw_det_body).unwrap();
+    assert_eq!(pub_raw_det.key_meta.unwrap().fingerprint, expected_pub_fp);
+
+    // 1d. key_meta_in rejects visibility mismatch and private markers in public_blob,
+    // and masks symmetric key_meta_in.
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "raw/vis-mismatch".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Signing,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ed25519".to_owned(),
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(SecretBytes::from_slice(b"secret")),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: KeyUsage::Signing,
+                    key_kind: None,
+                    visibility: KeyVisibility::Public,
+                    algorithm: "ed25519".to_owned(),
+                    fingerprint: "a".repeat(64),
+                    public_blob: None,
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "raw/priv-marker".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Pgp,
+                    visibility: KeyVisibility::Public,
+                    algorithm: "pgp".to_owned(),
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(SecretBytes::from_slice(b"pub")),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: KeyUsage::Pgp,
+                    key_kind: None,
+                    visibility: KeyVisibility::Public,
+                    algorithm: "pgp".to_owned(),
+                    fingerprint: "a".repeat(64),
+                    public_blob: Some(Base64Bytes(
+                        b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nsecret".to_vec(),
+                    )),
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, sym_masked_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/keys",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "raw/sym-masked".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Key(KeyPayloadDto {
+                    key_usage: KeyUsage::Symmetric,
+                    visibility: KeyVisibility::Private,
+                    algorithm: "aes-256".to_owned(),
+                    body: KeyFormatDto::GenericRaw {
+                        bytes: WireSecretBytes::new(SecretBytes::from_slice(b"sym-secret")),
+                    },
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: KeyUsage::Symmetric,
+                    key_kind: Some(CoreKeyKind::Symmetric256),
+                    visibility: KeyVisibility::Private,
+                    algorithm: "aes-256".to_owned(),
+                    fingerprint: "b".repeat(64),
+                    public_blob: Some(Base64Bytes(b"should-be-masked".to_vec())),
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sym_masked_body}");
+    let sym_masked_sum: SecretSummaryDto = serde_json::from_str(&sym_masked_body).unwrap();
+    let (st, sym_masked_det_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m5-srv/keys/{}", sym_masked_sum.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let sym_masked_det: SecretDetailDto = serde_json::from_str(&sym_masked_det_body).unwrap();
+    let sym_masked_km = sym_masked_det.key_meta.unwrap();
+    assert_eq!(sym_masked_km.fingerprint, zero_fp);
+    assert_eq!(sym_masked_km.public_blob, None);
+    assert_eq!(sym_masked_km.key_kind, Some(CoreKeyKind::Symmetric256));
+
+    // -----------------------------------------------------------------------
+    // 2. Medium 3: KvFields + Extended (urls/notes/custom_fields) field_manifest
+    // -----------------------------------------------------------------------
+    let (st, kv_v1_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/secrets",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Secret,
+                path: "kv/extended".to_owned(),
+                folder_id: None,
+                title: Some("KV Extended".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
+                    fields: vec![
+                        SecretFieldDto {
+                            name: "api_key".to_owned(),
+                            value: WireSecretBytes::new(SecretBytes::from_slice(b"k1")),
+                        },
+                        SecretFieldDto {
+                            name: "endpoint".to_owned(),
+                            value: WireSecretBytes::new(SecretBytes::from_slice(b"https://v1")),
+                        },
+                    ],
+                    urls: vec![WireSecretText::from_str_slice("https://example.com")],
+                    notes: WireSecretText::from_str_slice("v1 notes"),
+                    custom_fields: vec![CustomFieldDto {
+                        name: "env".to_owned(),
+                        kind: CustomFieldKindDto::Text,
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"prod")),
+                    }],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{kv_v1_body}");
+    let kv_v1: SecretSummaryDto = serde_json::from_str(&kv_v1_body).unwrap();
+    let (st, kv_det1_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m5-srv/secrets/{}", kv_v1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let kv_det1: SecretDetailDto = serde_json::from_str(&kv_det1_body).unwrap();
+    assert_eq!(
+        kv_det1.field_manifest.as_deref(),
+        Some(&["api_key".to_owned(), "endpoint".to_owned()][..])
+    );
+
+    let (st, kv_v2_body) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/m5-srv/secrets/{}", kv_v1.id),
+            &serde_json::to_string(&UpdateSecretRequestDto {
+                expected_row_version: kv_v1.row_version,
+                version_id: None,
+                path: kv_v1.path.clone(),
+                folder_id: None,
+                title: kv_v1.title.clone(),
+                tags: vec![],
+                summary: None,
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
+                    fields: vec![SecretFieldDto {
+                        name: "token".to_owned(),
+                        value: WireSecretBytes::new(SecretBytes::from_slice(b"t2")),
+                    }],
+                    urls: vec![],
+                    notes: WireSecretText::from_str_slice("v2 notes"),
+                    custom_fields: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{kv_v2_body}");
+    let kv_v2: SecretSummaryDto = serde_json::from_str(&kv_v2_body).unwrap();
+
+    // Stale expected_row_version on restore_typed_secret_version must return 409 Conflict!
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/m5-srv/secrets/{}/1/restore", kv_v1.id),
+            &json!({ "expected_row_version": kv_v1.row_version }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Valid restore preserves v1's field_manifest!
+    let (st, kv_v3_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/m5-srv/secrets/{}/1/restore", kv_v1.id),
+            &json!({ "expected_row_version": kv_v2.row_version }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{kv_v3_body}");
+    let (st, kv_det3_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/m5-srv/secrets/{}", kv_v1.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let kv_det3: SecretDetailDto = serde_json::from_str(&kv_det3_body).unwrap();
+    assert_eq!(
+        kv_det3.field_manifest.as_deref(),
+        Some(&["api_key".to_owned(), "endpoint".to_owned()][..])
+    );
+
+    // -----------------------------------------------------------------------
+    // 3. High 2: update_folder rejects Deny(Write) on descendant subfolder / item
+    // -----------------------------------------------------------------------
+    let (st, parent_f_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "ParentFolder" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{parent_f_body}");
+    let parent_f: FolderDto = serde_json::from_str(&parent_f_body).unwrap();
+
+    let (st, child_f_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", vault.id),
+            &json!({ "name": "ChildFolder", "parent_id": parent_f.id }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{child_f_body}");
+    let child_f: FolderDto = serde_json::from_str(&child_f_body).unwrap();
+
+    let (st, child_item_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults/m5-srv/secrets",
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Secret,
+                path: "parentfolder/childfolder/item".to_owned(),
+                folder_id: Some(child_f.id),
+                title: Some("Item".to_owned()),
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: Some(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
+                    value: WireSecretBytes::new(SecretBytes::from_slice(b"val")),
+                    urls: vec![],
+                    notes: WireSecretText::default(),
+                    custom_fields: vec![],
+                })),
+                inner_ciphertext: None,
+                inner_metadata_cipher: None,
+                dek_id: None,
+                dek_epoch: None,
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{child_item_body}");
+    let child_item: SecretSummaryDto = serde_json::from_str(&child_item_body).unwrap();
+
+    // Grant member Allow(Write + ReadMeta) on parent_f, but Deny(Write) on child_f!
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member_id,
+                scope_kind: GrantScopeKind::Folder,
+                folder_id: Some(parent_f.id),
+                secret_id: None,
+                effect: GrantEffect::Allow,
+                permissions: vec![VaultCapability::ReadMeta, VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, deny_child_f_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member_id,
+                scope_kind: GrantScopeKind::Folder,
+                folder_id: Some(child_f.id),
+                secret_id: None,
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{deny_child_f_body}");
+    let deny_child_f_id = Id::parse_str(
+        serde_json::from_str::<Json>(&deny_child_f_body).unwrap()["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Missing expected_row_version must fail 400 (Medium 7 mandatory CAS).
+    let (st, _) = member
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/folders/{}", vault.id, parent_f.id),
+            &json!({ "name": "Renamed" }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Member attempting to rename parent_f must fail 403 because child_f has Deny(Write)!
+    let (st, deny_resp) = member
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/folders/{}", vault.id, parent_f.id),
+            &serde_json::to_string(&UpdateFolderRequestDto {
+                expected_row_version: parent_f.row_version,
+                parent_id: ParentIdPatch::Keep,
+                name: Some("Hijacked".to_owned()),
+                icon: None,
+                notes: None,
+                inner_label_cipher: None,
+                descendant_items: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{deny_resp}");
+
+    // Verify denied audit was recorded and parent_f + child_item were untouched.
+    let (st, audit_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/audit?vault_id={}", vault.id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let audit: ListAuditResponseDto = serde_json::from_str(&audit_body).unwrap();
+    assert!(
+        audit.audit.iter().any(|e| {
+            e.action == "folder.update"
+                && e.outcome == vaelguard_core::AuditOutcome::Denied
+                && e.detail_code.as_deref() == Some("explicit_deny")
+        }),
+        "expected denied audit entry for child folder explicit_deny"
+    );
+
+    // Revoke child_f deny, add Deny(Write) on child_item -> must STILL fail 403!
+    let (st, _) = owner
+        .req(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{}/grants/{}", vault.id, deny_child_f_id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/grants", vault.id),
+            &serde_json::to_string(&CreateGrantRequestDto {
+                principal_kind: GrantPrincipalKind::User,
+                principal_id: member_id,
+                scope_kind: GrantScopeKind::Item,
+                folder_id: None,
+                secret_id: Some(child_item.id),
+                effect: GrantEffect::Deny,
+                permissions: vec![VaultCapability::Write],
+                expires_at: None,
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, deny_item_resp) = member
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/folders/{}", vault.id, parent_f.id),
+            &serde_json::to_string(&UpdateFolderRequestDto {
+                expected_row_version: parent_f.row_version,
+                parent_id: ParentIdPatch::Keep,
+                name: Some("Hijacked2".to_owned()),
+                icon: None,
+                notes: None,
+                inner_label_cipher: None,
+                descendant_items: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{deny_item_resp}");
+
+    // -----------------------------------------------------------------------
+    // 4. Medium 4 & 7: ClientE2eeDouble key_kind + update_folder icon & OuterServerDek slot ID
+    // -----------------------------------------------------------------------
+    let tenant_id = me_tenant_id(&mut owner).await;
+    let e2ee_vault_id = Id::now_v7();
+    let client_dek_id = Id::now_v7();
+    let slot_id = Id::now_v7();
+    let client_dek = KeyBytes::new([0x33u8; 32]);
+    let rec_pw = SecretBytes::from_slice(b"m5-e2ee-recovery-pw");
+    let wrapped_dek_pt = PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {
+        dek: KeyBytes::new(*client_dek.expose()),
+    }))
+    .unwrap();
+    let owner_uid = me_user_id(&mut owner).await;
+    let slot_blob = VgEnvelope::seal(
+        &SealConfig::passphrase_default(),
+        KeyMaterial::Passphrase(&rec_pw),
+        &HeaderExt {
+            dek_id: Some(client_dek_id),
+            dek_epoch: Some(1),
+            slot_id: Some(slot_id),
+            ..HeaderExt::default()
+        },
+        &ContextAad::key_slot(
+            tenant_id,
+            e2ee_vault_id,
+            SlotLayer::VaultDek,
+            slot_id,
+            client_dek_id,
+            1,
+            PrincipalKind::Recovery,
+            owner_uid,
+            None,
+        )
+        .unwrap(),
+        wrapped_dek_pt.expose(),
+    )
+    .unwrap();
+    let (st, e2ee_v_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            &serde_json::to_string(&CreateVaultRequestDto {
+                id: Some(e2ee_vault_id),
+                slug: "m5-e2ee".to_owned(),
+                name: "M5 E2EE".to_owned(),
+                description: None,
+                vault_kind: None,
+                owner_kind: None,
+                encryption_mode: Some(EncryptionMode::ClientE2eeDouble),
+                dek_id: Some(client_dek_id),
+                initial_slots: vec![vaelguard_core::api::InitialKeySlotInputDto {
+                    id: Some(slot_id),
+                    principal_kind: PrincipalKind::Recovery,
+                    principal_id: owner_uid,
+                    recipient_key_id: None,
+                    wrapped_dek: Base64Bytes(slot_blob),
+                }],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{e2ee_v_body}");
+    let e2ee_vault: VaultDto = serde_json::from_str(&e2ee_v_body).unwrap();
+    let epoch1_outer_dek_id = e2ee_vault.outer_dek_id.expect("outer_dek_id");
+
+    // 4a. ClientE2eeDouble key with key_kind persisted & returned in KeyMetaDto.
+    let e2ee_key_id = Id::now_v7();
+    let e2ee_key_ver_id = Id::now_v7();
+    let e2ee_key_inner_ct = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt {
+            dek_id: Some(client_dek_id),
+            dek_epoch: Some(1),
+            ..HeaderExt::default()
+        },
+        &ContextAad::secret_version(
+            tenant_id,
+            e2ee_vault.id,
+            VaultSecretKind::Key,
+            e2ee_key_id,
+            e2ee_key_ver_id,
+            1,
+            client_dek_id,
+            1,
+        )
+        .unwrap(),
+        PayloadCodec::encode(&Payload::Key(
+            generate_key(CoreKeyKind::Ed25519, KeyUsage::Ssh, "e2ee", false).unwrap(),
+        ))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let e2ee_key_inner_meta = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt::default(),
+        &ContextAad::secret_metadata(
+            tenant_id,
+            e2ee_vault.id,
+            None,
+            VaultSecretKind::Key,
+            e2ee_key_id,
+            1,
+            1,
+        )
+        .unwrap(),
+        PayloadCodec::encode(&Payload::SecretMetadata(SecretMetadataBody {
+            path: VaultPath::parse("ssh/e2ee-ed").unwrap(),
+            folder_id: None,
+            title: SecretText::new("E2EE Key"),
+            tags: vec![],
+            summary: SecretText::new(""),
+        }))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let (st, e2ee_key_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/keys", e2ee_vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: Some(e2ee_key_id),
+                version_id: Some(e2ee_key_ver_id),
+                secret_kind: VaultSecretKind::Key,
+                path: "ssh/e2ee-ed".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: None,
+                inner_ciphertext: Some(Base64Bytes(e2ee_key_inner_ct)),
+                inner_metadata_cipher: Some(Base64Bytes(e2ee_key_inner_meta)),
+                dek_id: Some(client_dek_id),
+                dek_epoch: Some(1),
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: KeyUsage::Ssh,
+                    key_kind: Some(CoreKeyKind::Ed25519),
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ed25519".to_owned(),
+                    fingerprint: "c".repeat(64),
+                    public_blob: Some(Base64Bytes(b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5".to_vec())),
+                    comment: Some("e2ee".to_owned()),
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{e2ee_key_body}");
+    let (st, e2ee_key_det_body) = owner
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{}/keys/{}", e2ee_vault.id, e2ee_key_id),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{e2ee_key_det_body}");
+    let e2ee_key_det: SecretDetailDto = serde_json::from_str(&e2ee_key_det_body).unwrap();
+    assert_eq!(
+        e2ee_key_det.key_meta.as_ref().and_then(|k| k.key_kind),
+        Some(CoreKeyKind::Ed25519)
+    );
+    assert_eq!(e2ee_key_det.secret.key_kind, Some(CoreKeyKind::Ed25519));
+
+    // Reject incompatible key_kind vs key_usage in ClientE2eeDouble.
+    let (st, _) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/keys", e2ee_vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: None,
+                version_id: None,
+                secret_kind: VaultSecretKind::Key,
+                path: "ssh/bad-kind".to_owned(),
+                folder_id: None,
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: None,
+                inner_ciphertext: Some(Base64Bytes(vec![0x11u8; 80])),
+                inner_metadata_cipher: Some(Base64Bytes(vec![0x22u8; 80])),
+                dek_id: Some(client_dek_id),
+                dek_epoch: Some(1),
+                key_meta: Some(KeyMetaInputDto {
+                    key_usage: KeyUsage::Ssh,
+                    key_kind: Some(CoreKeyKind::Symmetric256),
+                    visibility: KeyVisibility::Private,
+                    algorithm: "ed25519".to_owned(),
+                    fingerprint: "c".repeat(64),
+                    public_blob: None,
+                    comment: None,
+                }),
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 4b. ClientE2eeDouble update_folder: icon_id update allowed, and OuterServerDek slot ID matches epoch 1
+    // even after a newer OuterServerDek epoch 2 slot exists on the vault!
+    let e2ee_folder_id = Id::now_v7();
+    let inner_lbl1 = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt::default(),
+        &ContextAad::folder_label(tenant_id, e2ee_vault.id, e2ee_folder_id, 1, 1).unwrap(),
+        PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
+            name: SecretText::new("Apps"),
+            icon: SecretText::new(""),
+            notes: SecretText::new(""),
+        }))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let (st, e2ee_f_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/folders", e2ee_vault.id),
+            &serde_json::to_string(&vaelguard_core::api::CreateFolderRequestDto {
+                id: Some(e2ee_folder_id),
+                parent_id: None,
+                name: None,
+                icon: None,
+                notes: None,
+                inner_label_cipher: Some(Base64Bytes(inner_lbl1)),
+                dek_epoch: Some(1),
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{e2ee_f_body}");
+    let e2ee_f: FolderDto = serde_json::from_str(&e2ee_f_body).unwrap();
+
+    // Add a descendant item inside e2ee_folder_id at epoch 1.
+    let e2ee_f_item_id = Id::now_v7();
+    let e2ee_f_ver_id = Id::now_v7();
+    let inner_f_ct1 = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt {
+            dek_id: Some(client_dek_id),
+            dek_epoch: Some(1),
+            ..HeaderExt::default()
+        },
+        &ContextAad::secret_version(
+            tenant_id,
+            e2ee_vault.id,
+            VaultSecretKind::Secret,
+            e2ee_f_item_id,
+            e2ee_f_ver_id,
+            1,
+            client_dek_id,
+            1,
+        )
+        .unwrap(),
+        PayloadCodec::encode(&Payload::Secret(SecretBody::Opaque(
+            SecretBytes::from_slice(b"e2ee-db-pw"),
+        )))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let inner_f_meta1 = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt::default(),
+        &ContextAad::secret_metadata(
+            tenant_id,
+            e2ee_vault.id,
+            Some(e2ee_folder_id),
+            VaultSecretKind::Secret,
+            e2ee_f_item_id,
+            1,
+            1,
+        )
+        .unwrap(),
+        PayloadCodec::encode(&Payload::SecretMetadata(SecretMetadataBody {
+            path: VaultPath::parse("apps/db").unwrap(),
+            folder_id: Some(e2ee_folder_id),
+            title: SecretText::new("DB"),
+            tags: vec![],
+            summary: SecretText::new(""),
+        }))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let (st, e2ee_fi_body) = owner
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{}/secrets", e2ee_vault.id),
+            &serde_json::to_string(&CreateSecretRequestDto {
+                id: Some(e2ee_f_item_id),
+                version_id: Some(e2ee_f_ver_id),
+                secret_kind: VaultSecretKind::Secret,
+                path: "apps/db".to_owned(),
+                folder_id: Some(e2ee_folder_id),
+                title: None,
+                tags: vec![],
+                summary: None,
+                disabled: false,
+                expires_at: None,
+                payload: None,
+                inner_ciphertext: Some(Base64Bytes(inner_f_ct1)),
+                inner_metadata_cipher: Some(Base64Bytes(inner_f_meta1)),
+                dek_id: Some(client_dek_id),
+                dek_epoch: Some(1),
+                key_meta: None,
+                cert_meta: None,
+                login_index: vec![],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{e2ee_fi_body}");
+    let e2ee_fi: SecretSummaryDto = serde_json::from_str(&e2ee_fi_body).unwrap();
+
+    // Rotate OuterServerDek on the vault to epoch 2 (with a distinct outer_dek_id) while leaving
+    // e2ee_f and e2ee_fi at outer_dek_epoch = 1.
+    let epoch2_outer_dek_id = Id::now_v7();
+    let epoch2_outer_dek = KeyBytes::new([0x77u8; 32]);
+    let epoch2_outer_slot_id = Id::now_v7();
+    {
+        use neotales_dbapi::{QueryOptions, SqlitePool as _};
+        let store = vaelguard_store_sqlite::open_with_options(
+            &db,
+            vaelguard_store_sqlite::OpenOptions {
+                store_kind: vaelguard_core::StoreKind::Server,
+                ..vaelguard_store_sqlite::OpenOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let now = floor_micros(Timestamp::now_utc()).unwrap();
+        let wrapped2 = VgEnvelope::seal(
+            &SealConfig::symmetric_default(),
+            KeyMaterial::Symmetric(&server_kek),
+            &HeaderExt {
+                kek_id: Some("default".to_owned()),
+                dek_id: Some(epoch2_outer_dek_id),
+                dek_epoch: Some(2),
+                slot_id: Some(epoch2_outer_slot_id),
+                ..HeaderExt::default()
+            },
+            &ContextAad::key_slot(
+                tenant_id,
+                e2ee_vault.id,
+                SlotLayer::OuterServerDek,
+                epoch2_outer_slot_id,
+                epoch2_outer_dek_id,
+                2,
+                PrincipalKind::ServerKek,
+                Id::nil(),
+                None,
+            )
+            .unwrap(),
+            PayloadCodec::encode(&Payload::WrappedDek(WrappedDekBody {
+                dek: epoch2_outer_dek,
+            }))
+            .unwrap()
+            .expose(),
+        )
+        .unwrap();
+        let mut sess = store.provider().acquire_sqlite_async().await.unwrap();
+        let params = [
+            neotales_dbapi::Parameter::new(
+                neotales_dbapi::DbType::Bytes,
+                neotales_dbapi::Value::Bytes(epoch2_outer_dek_id.as_bytes().to_vec()),
+            )
+            .unwrap(),
+            neotales_dbapi::Parameter::new(
+                neotales_dbapi::DbType::Bytes,
+                neotales_dbapi::Value::Bytes(e2ee_vault.id.as_bytes().to_vec()),
+            )
+            .unwrap(),
+        ];
+        sess.execute_async(
+            "UPDATE vault SET outer_dek_id = ?, outer_dek_epoch = 2 WHERE id = ?",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .unwrap();
+        drop(sess);
+        store
+            .upsert_key_slot(
+                &VaultKeySlot {
+                    id: epoch2_outer_slot_id,
+                    tenant_id,
+                    vault_id: e2ee_vault.id,
+                    slot_layer: SlotLayer::OuterServerDek,
+                    dek_id: epoch2_outer_dek_id,
+                    dek_epoch: 2,
+                    principal_kind: PrincipalKind::ServerKek,
+                    principal_id: Id::nil(),
+                    recipient_key_id: None,
+                    wrapped_dek: wrapped2,
+                    status: KeyStatus::Active,
+                    expires_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    revoked_at: None,
+                    row_version: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Update ClientE2eeDouble folder icon ("shield") + inner label + descendant item.
+    let inner_lbl2 = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt::default(),
+        &ContextAad::folder_label(tenant_id, e2ee_vault.id, e2ee_folder_id, 1, 2).unwrap(),
+        PayloadCodec::encode(&Payload::FolderLabel(FolderLabelBody {
+            name: SecretText::new("Services"),
+            icon: SecretText::new("shield"),
+            notes: SecretText::new(""),
+        }))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let inner_f_meta2 = VgEnvelope::seal(
+        &SealConfig::symmetric_default(),
+        KeyMaterial::Symmetric(&client_dek),
+        &HeaderExt::default(),
+        &ContextAad::secret_metadata(
+            tenant_id,
+            e2ee_vault.id,
+            Some(e2ee_folder_id),
+            VaultSecretKind::Secret,
+            e2ee_f_item_id,
+            1,
+            2,
+        )
+        .unwrap(),
+        PayloadCodec::encode(&Payload::SecretMetadata(SecretMetadataBody {
+            path: VaultPath::parse("services/db").unwrap(),
+            folder_id: Some(e2ee_folder_id),
+            title: SecretText::new("DB"),
+            tags: vec![],
+            summary: SecretText::new(""),
+        }))
+        .unwrap()
+        .expose(),
+    )
+    .unwrap();
+    let (st, upd_e2ee_f_body) = owner
+        .req(
+            Method::PUT,
+            &format!("/api/v1/vaults/{}/folders/{}", e2ee_vault.id, e2ee_f.id),
+            &serde_json::to_string(&UpdateFolderRequestDto {
+                expected_row_version: e2ee_f.row_version,
+                parent_id: ParentIdPatch::Keep,
+                name: None,
+                icon: Some("shield".to_owned()),
+                notes: None,
+                inner_label_cipher: Some(Base64Bytes(inner_lbl2)),
+                descendant_items: vec![UpdateFolderCascadeItemDto {
+                    secret_id: e2ee_fi.id,
+                    new_path: "services/db".to_owned(),
+                    inner_metadata_cipher: Base64Bytes(inner_f_meta2),
+                    expected_row_version: e2ee_fi.row_version,
+                }],
+            })
+            .unwrap(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{upd_e2ee_f_body}");
+    let upd_e2ee_f: FolderDto = serde_json::from_str(&upd_e2ee_f_body).unwrap();
+    assert_eq!(upd_e2ee_f.icon.as_deref(), Some("shield"));
+
+    // Verify stored outer envelopes for folder and item carry epoch 1's outer_dek_id (NOT epoch 2's)!
+    let store = vaelguard_store_sqlite::open_with_options(
+        &db,
+        vaelguard_store_sqlite::OpenOptions {
+            store_kind: vaelguard_core::StoreKind::Server,
+            ..vaelguard_store_sqlite::OpenOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let stored_f = store
+        .get_folder(tenant_id, e2ee_vault.id, e2ee_folder_id)
+        .await
+        .unwrap();
+    let f_hdr = VgEnvelope::parse_header(
+        &stored_f.label_cipher,
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+    )
+    .unwrap();
+    assert_eq!(f_hdr.header_ext.dek_id, Some(epoch1_outer_dek_id));
+    assert_eq!(f_hdr.header_ext.dek_epoch, Some(1));
+    let stored_i = store
+        .get_secret(tenant_id, e2ee_vault.id, e2ee_f_item_id)
+        .await
+        .unwrap();
+    let i_hdr = VgEnvelope::parse_header(
+        &stored_i.metadata_cipher,
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+    )
+    .unwrap();
+    assert_eq!(i_hdr.header_ext.dek_id, Some(epoch1_outer_dek_id));
+    assert_eq!(i_hdr.header_ext.dek_epoch, Some(1));
+}
+
+async fn me_user_id(client: &mut TestClient) -> Id {
+    let (_, body) = client.req(Method::GET, "/api/v1/me", "").await;
+    serde_json::from_str::<MeResponseDto>(&body)
+        .unwrap()
+        .user_id
 }

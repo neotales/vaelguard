@@ -150,8 +150,6 @@ export type VaultDto = {
 	created_at: string;
 	updated_at: string;
 	row_version: number;
-	key_usage?: KeyUsage;
-	key_kind?: KeyKind;
 };
 
 export type CreateVaultRequestDto = {
@@ -177,8 +175,26 @@ export type FolderDto = {
 	row_version: number;
 };
 
+export type UpdateFolderCascadeItemDto = {
+	secret_id: string;
+	new_path: string;
+	inner_metadata_cipher: string;
+	expected_row_version: number;
+};
+
+export type UpdateFolderRequestDto = {
+	expected_row_version: number;
+	parent_id?: string | null;
+	name?: string;
+	icon?: string;
+	notes?: string;
+	inner_label_cipher?: string;
+	descendant_items?: UpdateFolderCascadeItemDto[];
+};
+
 export type KeyMetaDto = {
 	key_usage: KeyUsage;
+	key_kind?: KeyKind;
 	visibility: KeyVisibility;
 	algorithm: string;
 	fingerprint: string;
@@ -190,6 +206,7 @@ export type KeyMetaDto = {
 
 export type KeyMetaInputDto = {
 	key_usage: KeyUsage;
+	key_kind?: KeyKind;
 	visibility: KeyVisibility;
 	algorithm: string;
 	fingerprint: string;
@@ -361,9 +378,6 @@ export type KeyPayloadDto = {
 	visibility: KeyVisibility;
 	algorithm: string;
 	body: KeyFormatDto;
-	key_kind?: KeyKind;
-	public_key?: string;
-	private_key?: string;
 };
 
 export type NotePayloadDto = {
@@ -713,6 +727,18 @@ export async function listFolders(vaultId: string): Promise<FolderDto[]> {
 	return res.folders;
 }
 
+export async function updateFolder(
+	vaultId: string,
+	folderId: string,
+	req: UpdateFolderRequestDto
+): Promise<FolderDto> {
+	return requestJson<FolderDto>(
+		'PUT',
+		`/api/v1/vaults/${encodeURIComponent(vaultId)}/folders/${encodeURIComponent(folderId)}`,
+		req
+	);
+}
+
 // ---------------------------------------------------------------------------
 // Generic Cross-Kind List & Typed Secret Resources
 // ---------------------------------------------------------------------------
@@ -861,6 +887,21 @@ export async function revealTypedSecretVersion(
 	return requestJson<RevealSecretResponseDto>(
 		'POST',
 		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}/${encodeURIComponent(String(version))}/reveal`
+	);
+}
+
+export async function restoreTypedSecretVersion(
+	vaultId: string,
+	kind: VaultSecretKind,
+	nameOrId: string,
+	version: number | string,
+	expectedRowVersion?: number
+): Promise<SecretSummaryDto> {
+	const prefix = resourcePrefixForKind(kind);
+	return requestJson<SecretSummaryDto>(
+		'POST',
+		`/api/v1/vaults/${encodeURIComponent(vaultId)}/${prefix}/${encodeURIComponent(nameOrId)}/${encodeURIComponent(String(version))}/restore`,
+		expectedRowVersion !== undefined ? { expected_row_version: expectedRowVersion } : undefined
 	);
 }
 

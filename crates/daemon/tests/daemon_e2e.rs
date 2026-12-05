@@ -765,6 +765,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
             expected_row_version: None,
             key_meta: Some(KeyMetaInputDto {
                 key_usage: KeyUsage::Signing,
+                key_kind: None,
                 visibility: KeyVisibility::Private,
                 algorithm: "ed25519".to_owned(),
                 fingerprint: "c".repeat(64),
