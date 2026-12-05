@@ -42,8 +42,16 @@ fuzz_target!(|data: &[u8]| {
             assert!(PayloadCodec::decode_for_secret_kind(data, kind).is_ok());
         }
 
-        if let Payload::Login(ref login) = payload {
-            assert!(!login.username.is_empty() && login.username.len() <= 1024);
+        match &payload {
+            Payload::Login(login) => {
+                assert!(!login.username.is_empty() && login.username.len() <= 1024);
+            }
+            Payload::Extended { inner, .. } => {
+                if let Payload::Login(login) = inner.as_ref() {
+                    assert!(!login.username.is_empty() && login.username.len() <= 1024);
+                }
+            }
+            _ => {}
         }
         if let Payload::Extended {
             ref inner,

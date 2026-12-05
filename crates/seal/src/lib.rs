@@ -90,7 +90,7 @@ pub use pkcs12::{
     DEFAULT_PKCS8_PBKDF2_ITERATIONS, MAX_CRYPTO_FILE_BYTES, MAX_KDF_SALT_BYTES,
     MAX_PBKDF2_ITERATIONS, MAX_SAFE_BAGS, PfxContents, create_pfx, create_pfx_with_iterations,
     decrypt_pkcs8_encrypted_der, decrypt_pkcs8_encrypted_pem, encrypt_pkcs8_pem,
-    encrypt_pkcs8_pem_with_iterations, open_pfx,
+    encrypt_pkcs8_pem_with_iterations, open_pfx, validate_pkcs8_fips,
 };
 pub use pwgen::{
     GeneratedSecret, PassphraseGenConfig, PasswordGenConfig, WORDLIST, generate_passphrase,

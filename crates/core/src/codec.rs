@@ -1320,6 +1320,16 @@ const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.
 const OID_SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 
+fn unsigned_be_bit_width(mut bytes: &[u8]) -> usize {
+    while let Some((&0, rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
+    (bytes.len() - 1) * 8 + (8 - bytes[0].leading_zeros() as usize)
+}
+
 fn ssh_mpint_bit_width(trimmed_positive: &[u8]) -> usize {
     if trimmed_positive.is_empty() || trimmed_positive[0] == 0 {
         return 0;
@@ -1346,6 +1356,21 @@ fn parse_spki_public_key(kind: KeyKind, spki_der: &[u8]) -> Result<ParsedPublicK
     match kind {
         KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
             let expected = expected_rsa_bits(kind).ok_or(CodecError::Refused)?;
+            let spki =
+                SubjectPublicKeyInfoRef::from_der(spki_der).map_err(|_| CodecError::Refused)?;
+            if spki.algorithm.oid != pkcs1::ALGORITHM_OID
+                || spki.subject_public_key.unused_bits() != 0
+            {
+                return Err(CodecError::Refused);
+            }
+            let rsa_pub = pkcs1::RsaPublicKeyRef::from_der(spki.subject_public_key.raw_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            if unsigned_be_bit_width(rsa_pub.modulus.as_bytes()) != expected
+                || rsa_pub.public_exponent.as_bytes().is_empty()
+                || rsa_pub.public_exponent.as_bytes().len() > 8
+            {
+                return Err(CodecError::Refused);
+            }
             let pk =
                 RsaPublicKey::from_public_key_der(spki_der).map_err(|_| CodecError::Refused)?;
             if pk.n().bit_width() as usize != expected {
@@ -1466,7 +1491,7 @@ fn parse_ssh_wire_public_key(
             let expected = expected_rsa_bits(kind).ok_or(CodecError::Refused)?;
             let pub_e = validate_positive_ssh_mpint(r.read_string()?)?;
             let pub_n = validate_positive_ssh_mpint(r.read_string()?)?;
-            if ssh_mpint_bit_width(pub_n) != expected {
+            if pub_e.len() > 8 || ssh_mpint_bit_width(pub_n) != expected {
                 return Err(CodecError::Refused);
             }
             ParsedPublicKey::Rsa {
@@ -1486,6 +1511,21 @@ fn derive_public_from_pkcs8(kind: KeyKind, priv_der: &[u8]) -> Result<ParsedPubl
     match kind {
         KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
             let expected = expected_rsa_bits(kind).ok_or(CodecError::Refused)?;
+            let pki = PrivateKeyInfoRef::from_der(priv_der).map_err(|_| CodecError::Refused)?;
+            if pki.algorithm.oid != pkcs1::ALGORITHM_OID {
+                return Err(CodecError::Refused);
+            }
+            let rsa_priv = pkcs1::RsaPrivateKeyRef::from_der(pki.private_key.as_bytes())
+                .map_err(|_| CodecError::Refused)?;
+            if unsigned_be_bit_width(rsa_priv.modulus.as_bytes()) != expected
+                || rsa_priv.public_exponent.as_bytes().is_empty()
+                || rsa_priv.public_exponent.as_bytes().len() > 8
+                || rsa_priv.private_exponent.as_bytes().len() > 512
+                || rsa_priv.prime1.as_bytes().len() > 512
+                || rsa_priv.prime2.as_bytes().len() > 512
+            {
+                return Err(CodecError::Refused);
+            }
             let sk = RsaPrivateKey::from_pkcs8_der(priv_der).map_err(|_| CodecError::Refused)?;
             if sk.n().bit_width() as usize != expected {
                 return Err(CodecError::Refused);
@@ -1611,7 +1651,8 @@ fn validate_age_unified(u: &UnifiedKeyMaterial) -> Result<(), CodecError> {
         {
             return Err(CodecError::Refused);
         }
-        let (sk_hrp, sk_data) = bech32::decode(priv_str).map_err(|_| CodecError::Refused)?;
+        let (sk_hrp, sk_data_raw) = bech32::decode(priv_str).map_err(|_| CodecError::Refused)?;
+        let sk_data = Zeroizing::new(sk_data_raw);
         if sk_hrp.as_str() != "AGE-SECRET-KEY-" || sk_data.len() != 32 {
             return Err(CodecError::Refused);
         }
@@ -1663,8 +1704,11 @@ fn validate_unified_key(
         KeyUsage::Symmetric => Err(CodecError::Refused),
         KeyUsage::Age => validate_age_unified(u),
         KeyUsage::Pgp => {
-            if visibility == KeyVisibility::Public && u.public_key.is_none() {
-                return Err(CodecError::Refused);
+            if visibility == KeyVisibility::Public {
+                let pub_bytes = u.public_key.as_deref().ok_or(CodecError::Refused)?;
+                if contains_private_key_markers(pub_bytes) {
+                    return Err(CodecError::Refused);
+                }
             }
             Ok(())
         }
@@ -1733,6 +1777,9 @@ fn measure_key(body: &KeyBody) -> Result<usize, CodecError> {
             }
         }
         KeyBodyFormat::Unified(u) => {
+            if body.algorithm != u.key_kind.as_str() {
+                return Err(CodecError::Refused);
+            }
             validate_unified_key(body.key_usage, body.visibility, u)?;
             len = len
                 .checked_add(
@@ -2370,7 +2417,15 @@ fn decode_key(r: &mut Reader<'_>) -> Result<KeyBody, CodecError> {
                 private,
             }
         }
-        0x03 => decode_unified_key(r, key_usage, visibility)?,
+        0x03 => {
+            let fmt = decode_unified_key(r, key_usage, visibility)?;
+            if let KeyBodyFormat::Unified(ref u) = fmt
+                && algorithm != u.key_kind.as_str()
+            {
+                return Err(CodecError::Refused);
+            }
+            fmt
+        }
         _ => return Err(CodecError::UnsupportedVersionOrTag),
     };
     Ok(KeyBody {

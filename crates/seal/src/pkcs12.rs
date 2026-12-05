@@ -66,6 +66,13 @@ const OID_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.10
 const OID_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
 const OID_SHA512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
 
+const OID_EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_SECP256R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const OID_SECP521R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+
 /// Decrypted contents extracted from an RFC 7292 PKCS#12 / PFX container.
 pub struct PfxContents {
     /// Decrypted private key in PKCS#8 `PrivateKeyInfo` DER format (if present).
@@ -137,6 +144,69 @@ pub fn decrypt_pkcs8_encrypted_pem(
     decrypt_pkcs8_encrypted_der(der, passphrase, fips_mode)
 }
 
+/// Validate that a DER-encoded PKCS#8 `PrivateKeyInfo` uses a FIPS-approved algorithm and key size.
+///
+/// Rejects `Ed25519`, `X25519`, unknown/non-FIPS key OIDs, non-FIPS EC curves (only P-256, P-384,
+/// and P-521 are permitted), and RSA keys with modulus bit-width `< 2048` (or `> 8192`).
+///
+/// # Errors
+/// Returns [`SealError::Corrupt`] on malformed DER/PKCS#1 structure, [`SealError::Oversized`] for
+/// RSA modulus bit-width `> 8192`, or [`SealError::FipsDisallowed`] for disallowed algorithms or
+/// RSA keys under 2048 bits.
+pub fn validate_pkcs8_fips(pkcs8_der: &[u8]) -> Result<(), SealError> {
+    let pki = PrivateKeyInfoRef::from_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
+    match pki.algorithm.oid {
+        o if o == OID_ED25519 => Err(SealError::FipsDisallowed(
+            "Ed25519 is disallowed in FIPS mode",
+        )),
+        o if o == OID_X25519 => Err(SealError::FipsDisallowed(
+            "X25519 is disallowed in FIPS mode",
+        )),
+        o if o == pkcs1::ALGORITHM_OID => {
+            let rsa_priv = pkcs1::RsaPrivateKeyRef::from_der(pki.private_key.as_bytes())
+                .map_err(|_| SealError::Corrupt)?;
+            let mod_bits = unsigned_be_bit_width(rsa_priv.modulus.as_bytes());
+            if mod_bits == 0 || rsa_priv.public_exponent.as_bytes().len() > 8 {
+                return Err(SealError::Corrupt);
+            }
+            if mod_bits < 2048 {
+                return Err(SealError::FipsDisallowed(
+                    "RSA key under 2048 bits is disallowed in FIPS mode",
+                ));
+            }
+            if mod_bits > 8192 {
+                return Err(SealError::Oversized);
+            }
+            Ok(())
+        }
+        o if o == OID_EC_PUBLIC_KEY => {
+            let curve = pki.algorithm.parameters_oid().map_err(|_| {
+                SealError::FipsDisallowed("non-FIPS elliptic curve is disallowed in FIPS mode")
+            })?;
+            if curve == OID_SECP256R1 || curve == OID_SECP384R1 || curve == OID_SECP521R1 {
+                Ok(())
+            } else {
+                Err(SealError::FipsDisallowed(
+                    "non-FIPS elliptic curve is disallowed in FIPS mode",
+                ))
+            }
+        }
+        _ => Err(SealError::FipsDisallowed(
+            "non-FIPS key algorithm is disallowed in FIPS mode",
+        )),
+    }
+}
+
+fn unsigned_be_bit_width(mut bytes: &[u8]) -> usize {
+    while let Some((&0, rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
+    (bytes.len() - 1) * 8 + (8 - bytes[0].leading_zeros() as usize)
+}
+
 /// Decrypt an ASN.1 DER `EncryptedPrivateKeyInfo` into validated PKCS#8 `PrivateKeyInfo` DER.
 ///
 /// # Errors
@@ -146,6 +216,16 @@ pub fn decrypt_pkcs8_encrypted_der(
     der_bytes: &[u8],
     passphrase: &[u8],
     fips_mode: bool,
+) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    let mut kdf_budget = u64::from(MAX_PBKDF2_ITERATIONS);
+    decrypt_pkcs8_encrypted_der_with_budget(der_bytes, passphrase, fips_mode, &mut kdf_budget)
+}
+
+fn decrypt_pkcs8_encrypted_der_with_budget(
+    der_bytes: &[u8],
+    passphrase: &[u8],
+    fips_mode: bool,
+    kdf_budget: &mut u64,
 ) -> Result<Zeroizing<Vec<u8>>, SealError> {
     if der_bytes.is_empty() {
         return Err(SealError::InvalidInput);
@@ -159,8 +239,12 @@ pub fn decrypt_pkcs8_encrypted_der(
         epki.encrypted_data,
         passphrase,
         fips_mode,
+        kdf_budget,
     )?;
     PrivateKeyInfoRef::from_der(&pt).map_err(|_| SealError::AuthenticationFailed)?;
+    if fips_mode {
+        validate_pkcs8_fips(&pt)?;
+    }
     Ok(pt)
 }
 
@@ -186,12 +270,13 @@ pub fn encrypt_pkcs8_pem(
 /// explicit PBKDF2 iteration count (`1..=5_000_000`).
 ///
 /// # Errors
-/// Returns [`SealError::InvalidInput`], [`SealError::Corrupt`], or [`SealError::RngFailure`].
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], [`SealError::FipsDisallowed`],
+/// [`SealError::Corrupt`], or [`SealError::RngFailure`].
 pub fn encrypt_pkcs8_pem_with_iterations(
     pkcs8_der: &[u8],
     passphrase: &[u8],
     iterations: u32,
-    _fips_mode: bool,
+    fips_mode: bool,
 ) -> Result<Zeroizing<String>, SealError> {
     if pkcs8_der.is_empty()
         || passphrase.is_empty()
@@ -204,6 +289,9 @@ pub fn encrypt_pkcs8_pem_with_iterations(
         return Err(SealError::Oversized);
     }
     PrivateKeyInfoRef::from_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
+    if fips_mode {
+        validate_pkcs8_fips(pkcs8_der)?;
+    }
 
     let der = Zeroizing::new(encrypt_pbes2_epki_der(pkcs8_der, passphrase, iterations)?);
     let pem =
@@ -253,8 +341,12 @@ pub fn open_pfx(
     let mut auth_reader = SliceReader::new(auth_safe_bytes).map_err(|_| SealError::Corrupt)?;
     let infos: Vec<ContentInfoRef<'_>> = auth_reader.decode().map_err(|_| SealError::Corrupt)?;
     auth_reader.finish().map_err(|_| SealError::Corrupt)?;
+    if infos.len() > MAX_SAFE_BAGS {
+        return Err(SealError::Oversized);
+    }
 
     let mut total_bags = 0usize;
+    let mut kdf_budget = u64::from(MAX_PBKDF2_ITERATIONS);
     let mut private_key_der: Option<Zeroizing<Vec<u8>>> = None;
     let mut certs: Vec<Vec<u8>> = Vec::new();
 
@@ -269,6 +361,7 @@ pub fn open_pfx(
                 passphrase,
                 fips_mode,
                 &mut total_bags,
+                &mut kdf_budget,
                 &mut private_key_der,
                 &mut certs,
             )?;
@@ -287,12 +380,14 @@ pub fn open_pfx(
                 enc_data.encrypted_content_info.encrypted_content,
                 passphrase,
                 fips_mode,
+                &mut kdf_budget,
             )?;
             parse_safe_contents(
                 &pt,
                 passphrase,
                 fips_mode,
                 &mut total_bags,
+                &mut kdf_budget,
                 &mut private_key_der,
                 &mut certs,
             )?;
@@ -339,15 +434,15 @@ pub fn create_pfx(
 /// Create a PKCS#12 / PFX bundle with an explicit PBKDF2 / MAC iteration count (`1..=5_000_000`).
 ///
 /// # Errors
-/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], [`SealError::Corrupt`], or
-/// [`SealError::RngFailure`].
+/// Returns [`SealError::InvalidInput`], [`SealError::Oversized`], [`SealError::FipsDisallowed`],
+/// [`SealError::Corrupt`], or [`SealError::RngFailure`].
 pub fn create_pfx_with_iterations(
     private_key_pkcs8_der: &[u8],
     leaf_cert_der: &[u8],
     chain_certs_der: &[Vec<u8>],
     passphrase: &[u8],
     iterations: u32,
-    _fips_mode: bool,
+    fips_mode: bool,
 ) -> Result<Zeroizing<Vec<u8>>, SealError> {
     if private_key_pkcs8_der.is_empty()
         || leaf_cert_der.is_empty()
@@ -359,7 +454,23 @@ pub fn create_pfx_with_iterations(
         return Err(SealError::InvalidInput);
     }
 
+    let mut total_input_bytes = private_key_pkcs8_der
+        .len()
+        .saturating_add(leaf_cert_der.len());
+    for cert in chain_certs_der {
+        if cert.is_empty() {
+            return Err(SealError::InvalidInput);
+        }
+        total_input_bytes = total_input_bytes.saturating_add(cert.len());
+    }
+    if total_input_bytes > MAX_CRYPTO_FILE_BYTES {
+        return Err(SealError::Oversized);
+    }
+
     PrivateKeyInfoRef::from_der(private_key_pkcs8_der).map_err(|_| SealError::Corrupt)?;
+    if fips_mode {
+        validate_pkcs8_fips(private_key_pkcs8_der)?;
+    }
     let leaf_spki = extract_leaf_spki_der(leaf_cert_der, Some(vaelguard_core::CertEncoding::Der))?;
     if !spki_matches_private_key_der(&leaf_spki, private_key_pkcs8_der)? {
         return Err(SealError::InvalidInput);
@@ -477,6 +588,7 @@ fn parse_safe_contents(
     passphrase: &[u8],
     fips_mode: bool,
     total_bags: &mut usize,
+    kdf_budget: &mut u64,
     private_key_der: &mut Option<Zeroizing<Vec<u8>>>,
     certs: &mut Vec<Vec<u8>>,
 ) -> Result<(), SealError> {
@@ -488,11 +600,19 @@ fn parse_safe_contents(
         }
         if bag.bag_id == OID_PKCS12_KEY_BAG {
             PrivateKeyInfoRef::from_der(&bag.bag_value_der).map_err(|_| SealError::Corrupt)?;
+            if fips_mode {
+                validate_pkcs8_fips(&bag.bag_value_der)?;
+            }
             if private_key_der.is_none() {
-                *private_key_der = Some(Zeroizing::new(bag.bag_value_der));
+                *private_key_der = Some(bag.bag_value_der);
             }
         } else if bag.bag_id == OID_PKCS12_SHROUDED_KEY_BAG {
-            let decrypted = decrypt_pkcs8_encrypted_der(&bag.bag_value_der, passphrase, fips_mode)?;
+            let decrypted = decrypt_pkcs8_encrypted_der_with_budget(
+                &bag.bag_value_der,
+                passphrase,
+                fips_mode,
+                kdf_budget,
+            )?;
             if private_key_der.is_none() {
                 *private_key_der = Some(decrypted);
             }
@@ -512,6 +632,7 @@ fn decrypt_pbes2_alg_and_data(
     ciphertext: &[u8],
     passphrase: &[u8],
     fips_mode: bool,
+    kdf_budget: &mut u64,
 ) -> Result<Zeroizing<Vec<u8>>, SealError> {
     if alg.oid != OID_PBES2 {
         if fips_mode {
@@ -603,6 +724,12 @@ fn decrypt_pbes2_alg_and_data(
     {
         return Err(SealError::Corrupt);
     }
+
+    let iter_cost = u64::from(pbkdf2_params.iteration_count);
+    if iter_cost > *kdf_budget {
+        return Err(SealError::Oversized);
+    }
+    *kdf_budget -= iter_cost;
 
     let key = derive_pbkdf2_key(
         prf,
@@ -805,10 +932,14 @@ fn verify_pfx_mac(
 }
 
 fn encode_bmp_password(passphrase: &[u8]) -> Zeroizing<Vec<u8>> {
-    let text = String::from_utf8_lossy(passphrase);
-    let mut out = Zeroizing::new(Vec::with_capacity(text.len() * 2 + 2));
-    for unit in text.encode_utf16() {
-        out.extend_from_slice(&unit.to_be_bytes());
+    let mut out = Zeroizing::new(Vec::with_capacity(passphrase.len() * 2 + 2));
+    for chunk in passphrase.utf8_chunks() {
+        for unit in chunk.valid().encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice(&0xFFFDu16.to_be_bytes());
+        }
     }
     out.extend_from_slice(&[0x00, 0x00]);
     out
@@ -1256,7 +1387,7 @@ impl<'a> Sequence<'a> for EncryptedContentInfoRef<'a> {}
 
 struct SafeBagRef {
     bag_id: ObjectIdentifier,
-    bag_value_der: Vec<u8>,
+    bag_value_der: Zeroizing<Vec<u8>>,
 }
 
 impl<'a> DecodeValue<'a> for SafeBagRef {
@@ -1277,7 +1408,7 @@ impl<'a> DecodeValue<'a> for SafeBagRef {
         let _attrs: Option<AnyRef<'a>> = reader.decode()?;
         Ok(Self {
             bag_id,
-            bag_value_der: ctx.value.to_der()?,
+            bag_value_der: Zeroizing::new(ctx.value.to_der()?),
         })
     }
 }
@@ -1638,4 +1769,22 @@ fn encode_pfx_der(
     }
     .to_der()
     .map_err(|_| SealError::Corrupt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmp_password_non_utf8_matches_utf16_be_lossy() {
+        let raw = b"pw-\xff-test-\x80";
+        let bmp = encode_bmp_password(raw);
+        let lossy = String::from_utf8_lossy(raw);
+        let mut expected = Vec::new();
+        for u in lossy.encode_utf16() {
+            expected.extend_from_slice(&u.to_be_bytes());
+        }
+        expected.extend_from_slice(&[0x00, 0x00]);
+        assert_eq!(bmp.as_slice(), expected.as_slice());
+    }
 }

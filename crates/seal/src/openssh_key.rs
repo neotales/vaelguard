@@ -107,6 +107,9 @@ pub fn decrypt_openssh_private_key(
     let key_type = pr.read_utf8()?;
     let (key_kind, pkcs8_der, comment) =
         parse_private_key_fields(key_type, &mut pr, &pub_blob, fips_mode)?;
+    if comment.len() > 256 || comment.bytes().any(|b| b == 0) {
+        return Err(SealError::Corrupt);
+    }
 
     // Strictly verify OpenSSH padding bytes (1, 2, 3, ..., k).
     let pad = pr.take_remaining();
@@ -180,8 +183,12 @@ pub fn encrypt_openssh_private_key_with_rounds(
         .as_ref()
         .ok_or(SealError::InvalidInput)?;
 
-    let (pub_blob, mut priv_section) =
-        build_openssh_blobs_from_pkcs8(material.key_kind, priv_bytes.expose(), &material.comment)?;
+    let (pub_blob, mut priv_section) = build_openssh_blobs_from_pkcs8(
+        material.key_kind,
+        priv_bytes.expose(),
+        &material.comment,
+        fips_mode,
+    )?;
 
     let (ciphername, kdfname, kdfoptions, encrypted_section, tag_opt) = match passphrase {
         None => {
@@ -250,6 +257,12 @@ pub fn encrypt_openssh_private_key_with_rounds(
 /// [`SealError::Corrupt`] if the public key encoding is invalid.
 pub fn format_openssh_public_key(material: &UnifiedKeyMaterial) -> Result<String, SealError> {
     if material.key_kind.is_symmetric() || matches!(material.key_kind, KeyKind::X25519) {
+        return Err(SealError::InvalidInput);
+    }
+    if material.comment.len() > 256
+        || material.comment.bytes().any(|b| b < 0x20 || b == 0x7F)
+        || material.comment.chars().any(char::is_control)
+    {
         return Err(SealError::InvalidInput);
     }
     let raw_pub = material
@@ -516,6 +529,25 @@ fn parse_openssh_rsa_fields(
     let q_be = Zeroizing::new(strip_leading_zero_bytes(pr.read_bytes()?).to_vec());
     let comment = pr.read_utf8()?.to_owned();
 
+    if n_be.is_empty() || e_be.is_empty() || d_be.is_empty() || p_be.is_empty() || q_be.is_empty() {
+        return Err(SealError::Corrupt);
+    }
+    let pre_bits = unsigned_be_bit_width(n_be);
+    if pre_bits == 0 {
+        return Err(SealError::Corrupt);
+    }
+    if fips_mode && pre_bits < 2048 {
+        return Err(SealError::FipsDisallowed(
+            "RSA key under 2048 bits is disallowed in FIPS mode",
+        ));
+    }
+    if !matches!(pre_bits, 2048 | 3072 | 4096) || e_be.len() > 8 {
+        return Err(SealError::UnsupportedFormat);
+    }
+    if d_be.len() > 512 || p_be.len() > 512 || q_be.len() > 512 {
+        return Err(SealError::Corrupt);
+    }
+
     let bits_u32 = u32::try_from(n_be.len())
         .ok()
         .and_then(|l| l.checked_mul(8))
@@ -540,11 +572,6 @@ fn parse_openssh_rsa_fields(
         2048 => KeyKind::Rsa2048,
         3072 => KeyKind::Rsa3072,
         4096 => KeyKind::Rsa4096,
-        bits if fips_mode && bits < 2048 => {
-            return Err(SealError::FipsDisallowed(
-                "RSA key under 2048 bits is disallowed in FIPS mode",
-            ));
-        }
         _ => return Err(SealError::UnsupportedFormat),
     };
     let pk = sk.to_public_key();
@@ -568,6 +595,7 @@ fn build_openssh_blobs_from_pkcs8(
     key_kind: KeyKind,
     pkcs8_der: &[u8],
     comment: &str,
+    fips_mode: bool,
 ) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), SealError> {
     let mut check = [0u8; 4];
     getrandom::fill(&mut check).map_err(|_| SealError::RngFailure)?;
@@ -585,8 +613,11 @@ fn build_openssh_blobs_from_pkcs8(
             }
             let seed_octets = <&OctetStringRef>::from_der(pki.private_key.as_bytes())
                 .map_err(|_| SealError::Corrupt)?;
-            let mut seed = Zeroizing::new([0u8; 32]);
-            seed.copy_from_slice(seed_octets.as_bytes());
+            let seed_arr: [u8; 32] = seed_octets
+                .as_bytes()
+                .try_into()
+                .map_err(|_| SealError::Corrupt)?;
+            let seed = Zeroizing::new(seed_arr);
             let vk = SigningKey::from_bytes(&seed).verifying_key();
             let vk_bytes = vk.to_bytes();
 
@@ -602,19 +633,46 @@ fn build_openssh_blobs_from_pkcs8(
             push_ssh_string(&mut priv_sec, &*sk_64)?;
             push_ssh_string(&mut priv_sec, comment.as_bytes())?;
         }
+        KeyKind::EcP256 | KeyKind::EcP384 | KeyKind::EcP521 => {
+            build_openssh_ec_blobs(key_kind, pkcs8_der, comment, &mut pub_blob, &mut priv_sec)?;
+        }
+        KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
+            build_openssh_rsa_blobs(
+                key_kind,
+                fips_mode,
+                pkcs8_der,
+                comment,
+                &mut pub_blob,
+                &mut priv_sec,
+            )?;
+        }
+        _ => return Err(SealError::InvalidInput),
+    }
+
+    Ok((pub_blob, priv_sec))
+}
+
+fn build_openssh_ec_blobs(
+    key_kind: KeyKind,
+    pkcs8_der: &[u8],
+    comment: &str,
+    pub_blob: &mut Vec<u8>,
+    priv_sec: &mut Zeroizing<Vec<u8>>,
+) -> Result<(), SealError> {
+    match key_kind {
         KeyKind::EcP256 => {
             let sk = P256SecretKey::from_pkcs8_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
             let sec1 = sk.public_key().to_sec1_bytes();
             let d = Zeroizing::new(sk.to_bytes());
-            push_ssh_string(&mut pub_blob, b"ecdsa-sha2-nistp256")?;
-            push_ssh_string(&mut pub_blob, b"nistp256")?;
-            push_ssh_string(&mut pub_blob, &sec1)?;
-
-            push_ssh_string(&mut priv_sec, b"ecdsa-sha2-nistp256")?;
-            push_ssh_string(&mut priv_sec, b"nistp256")?;
-            push_ssh_string(&mut priv_sec, &sec1)?;
-            push_ssh_mpint(&mut priv_sec, d.as_slice())?;
-            push_ssh_string(&mut priv_sec, comment.as_bytes())?;
+            push_openssh_ec_blobs(
+                b"ecdsa-sha2-nistp256",
+                b"nistp256",
+                &sec1,
+                d.as_slice(),
+                comment,
+                pub_blob,
+                priv_sec,
+            )
         }
         KeyKind::EcP384 => {
             let pki = PrivateKeyInfoRef::from_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
@@ -629,16 +687,15 @@ fn build_openssh_blobs_from_pkcs8(
                 P384SecretKey::from_slice(ec_priv.private_key).map_err(|_| SealError::Corrupt)?;
             let sec1 = sk.public_key().to_sec1_bytes();
             let d = Zeroizing::new(sk.to_bytes());
-
-            push_ssh_string(&mut pub_blob, b"ecdsa-sha2-nistp384")?;
-            push_ssh_string(&mut pub_blob, b"nistp384")?;
-            push_ssh_string(&mut pub_blob, &sec1)?;
-
-            push_ssh_string(&mut priv_sec, b"ecdsa-sha2-nistp384")?;
-            push_ssh_string(&mut priv_sec, b"nistp384")?;
-            push_ssh_string(&mut priv_sec, &sec1)?;
-            push_ssh_mpint(&mut priv_sec, d.as_slice())?;
-            push_ssh_string(&mut priv_sec, comment.as_bytes())?;
+            push_openssh_ec_blobs(
+                b"ecdsa-sha2-nistp384",
+                b"nistp384",
+                &sec1,
+                d.as_slice(),
+                comment,
+                pub_blob,
+                priv_sec,
+            )
         }
         KeyKind::EcP521 => {
             let pki = PrivateKeyInfoRef::from_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
@@ -653,33 +710,98 @@ fn build_openssh_blobs_from_pkcs8(
                 P521SecretKey::from_slice(ec_priv.private_key).map_err(|_| SealError::Corrupt)?;
             let sec1 = sk.public_key().to_sec1_bytes();
             let d = Zeroizing::new(sk.to_bytes());
-
-            push_ssh_string(&mut pub_blob, b"ecdsa-sha2-nistp521")?;
-            push_ssh_string(&mut pub_blob, b"nistp521")?;
-            push_ssh_string(&mut pub_blob, &sec1)?;
-
-            push_ssh_string(&mut priv_sec, b"ecdsa-sha2-nistp521")?;
-            push_ssh_string(&mut priv_sec, b"nistp521")?;
-            push_ssh_string(&mut priv_sec, &sec1)?;
-            push_ssh_mpint(&mut priv_sec, d.as_slice())?;
-            push_ssh_string(&mut priv_sec, comment.as_bytes())?;
+            push_openssh_ec_blobs(
+                b"ecdsa-sha2-nistp521",
+                b"nistp521",
+                &sec1,
+                d.as_slice(),
+                comment,
+                pub_blob,
+                priv_sec,
+            )
         }
-        KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
-            build_openssh_rsa_blobs(pkcs8_der, comment, &mut pub_blob, &mut priv_sec)?;
-        }
-        _ => return Err(SealError::InvalidInput),
+        _ => Err(SealError::InvalidInput),
     }
+}
 
-    Ok((pub_blob, priv_sec))
+fn push_openssh_ec_blobs(
+    key_type: &[u8],
+    curve_name: &[u8],
+    sec1: &[u8],
+    scalar: &[u8],
+    comment: &str,
+    pub_blob: &mut Vec<u8>,
+    priv_sec: &mut Zeroizing<Vec<u8>>,
+) -> Result<(), SealError> {
+    push_ssh_string(pub_blob, key_type)?;
+    push_ssh_string(pub_blob, curve_name)?;
+    push_ssh_string(pub_blob, sec1)?;
+
+    push_ssh_string(priv_sec, key_type)?;
+    push_ssh_string(priv_sec, curve_name)?;
+    push_ssh_string(priv_sec, sec1)?;
+    push_ssh_mpint(priv_sec, scalar)?;
+    push_ssh_string(priv_sec, comment.as_bytes())?;
+    Ok(())
+}
+
+const fn expected_rsa_bits(kind: KeyKind) -> Option<usize> {
+    match kind {
+        KeyKind::Rsa2048 => Some(2048),
+        KeyKind::Rsa3072 => Some(3072),
+        KeyKind::Rsa4096 => Some(4096),
+        _ => None,
+    }
+}
+
+fn unsigned_be_bit_width(mut bytes: &[u8]) -> usize {
+    while let Some((&0, rest)) = bytes.split_first() {
+        bytes = rest;
+    }
+    if bytes.is_empty() {
+        return 0;
+    }
+    (bytes.len() - 1) * 8 + (8 - bytes[0].leading_zeros() as usize)
 }
 
 fn build_openssh_rsa_blobs(
+    key_kind: KeyKind,
+    fips_mode: bool,
     pkcs8_der: &[u8],
     comment: &str,
     pub_blob: &mut Vec<u8>,
     priv_sec: &mut Zeroizing<Vec<u8>>,
 ) -> Result<(), SealError> {
+    let expected_bits = expected_rsa_bits(key_kind).ok_or(SealError::InvalidInput)?;
+    let pki = PrivateKeyInfoRef::from_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
+    if pki.algorithm.oid != pkcs1::ALGORITHM_OID {
+        return Err(SealError::Corrupt);
+    }
+    let rsa_priv = pkcs1::RsaPrivateKeyRef::from_der(pki.private_key.as_bytes())
+        .map_err(|_| SealError::Corrupt)?;
+    let mod_bits = unsigned_be_bit_width(rsa_priv.modulus.as_bytes());
+    if mod_bits == 0 || rsa_priv.public_exponent.as_bytes().len() > 8 {
+        return Err(SealError::Corrupt);
+    }
+    if mod_bits != expected_bits {
+        if fips_mode && mod_bits < 2048 {
+            return Err(SealError::FipsDisallowed(
+                "RSA key under 2048 bits is disallowed in FIPS mode",
+            ));
+        }
+        return Err(SealError::InvalidInput);
+    }
+    if rsa_priv.private_exponent.as_bytes().len() > 512
+        || rsa_priv.prime1.as_bytes().len() > 512
+        || rsa_priv.prime2.as_bytes().len() > 512
+    {
+        return Err(SealError::Corrupt);
+    }
+
     let sk = RsaPrivateKey::from_pkcs8_der(pkcs8_der).map_err(|_| SealError::Corrupt)?;
+    if sk.n().bit_width() as usize != expected_bits {
+        return Err(SealError::InvalidInput);
+    }
     let pk = sk.to_public_key();
     let mod_n = pk.n_bytes();
     let exp_e = pk.e_bytes();
@@ -711,6 +833,79 @@ fn build_openssh_rsa_blobs(
     Ok(())
 }
 
+fn validate_openssh_pub_wire(key_kind: KeyKind, raw_pub: &[u8]) -> Result<&'static str, SealError> {
+    let mut r = SshCursor::new(raw_pub);
+    let key_type = r.read_utf8()?;
+    let expected = match key_kind {
+        KeyKind::Ed25519 => {
+            if key_type != "ssh-ed25519" {
+                return Err(SealError::Corrupt);
+            }
+            let pk = r.read_bytes()?;
+            if pk.len() != 32 {
+                return Err(SealError::Corrupt);
+            }
+            "ssh-ed25519"
+        }
+        KeyKind::EcP256 => {
+            if key_type != "ecdsa-sha2-nistp256" || r.read_utf8()? != "nistp256" {
+                return Err(SealError::Corrupt);
+            }
+            let q = r.read_bytes()?;
+            if q.len() != 65 || q[0] != 0x04 {
+                return Err(SealError::Corrupt);
+            }
+            P256PublicKey::from_sec1_bytes(q).map_err(|_| SealError::Corrupt)?;
+            "ecdsa-sha2-nistp256"
+        }
+        KeyKind::EcP384 => {
+            if key_type != "ecdsa-sha2-nistp384" || r.read_utf8()? != "nistp384" {
+                return Err(SealError::Corrupt);
+            }
+            let q = r.read_bytes()?;
+            if q.len() != 97 || q[0] != 0x04 {
+                return Err(SealError::Corrupt);
+            }
+            P384PublicKey::from_sec1_bytes(q).map_err(|_| SealError::Corrupt)?;
+            "ecdsa-sha2-nistp384"
+        }
+        KeyKind::EcP521 => {
+            if key_type != "ecdsa-sha2-nistp521" || r.read_utf8()? != "nistp521" {
+                return Err(SealError::Corrupt);
+            }
+            let q = r.read_bytes()?;
+            if q.len() != 133 || q[0] != 0x04 {
+                return Err(SealError::Corrupt);
+            }
+            P521PublicKey::from_sec1_bytes(q).map_err(|_| SealError::Corrupt)?;
+            "ecdsa-sha2-nistp521"
+        }
+        KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
+            if key_type != "ssh-rsa" {
+                return Err(SealError::Corrupt);
+            }
+            let expected_bits = expected_rsa_bits(key_kind).ok_or(SealError::InvalidInput)?;
+            let e = r.read_bytes()?;
+            let n = r.read_bytes()?;
+            if e.is_empty()
+                || (e[0] & 0x80) != 0
+                || strip_leading_zero_bytes(e).len() > 8
+                || n.is_empty()
+                || (n[0] & 0x80) != 0
+                || unsigned_be_bit_width(n) != expected_bits
+            {
+                return Err(SealError::Corrupt);
+            }
+            "ssh-rsa"
+        }
+        _ => return Err(SealError::InvalidInput),
+    };
+    if r.remaining() != 0 {
+        return Err(SealError::Corrupt);
+    }
+    Ok(expected)
+}
+
 fn ensure_openssh_pub_blob(
     key_kind: KeyKind,
     raw_pub: &[u8],
@@ -725,6 +920,7 @@ fn ensure_openssh_pub_blob(
             _ => return Err(SealError::InvalidInput),
         };
         if cur == expected {
+            validate_openssh_pub_wire(key_kind, raw_pub)?;
             return Ok((expected, raw_pub.to_vec()));
         }
         let _ = &mut cur;
@@ -770,6 +966,21 @@ fn ensure_openssh_pub_blob(
             Ok(("ecdsa-sha2-nistp521", out))
         }
         KeyKind::Rsa2048 | KeyKind::Rsa3072 | KeyKind::Rsa4096 => {
+            let expected_bits = expected_rsa_bits(key_kind).ok_or(SealError::InvalidInput)?;
+            let spki =
+                SubjectPublicKeyInfoRef::from_der(raw_pub).map_err(|_| SealError::Corrupt)?;
+            if spki.algorithm.oid != pkcs1::ALGORITHM_OID
+                || spki.subject_public_key.unused_bits() != 0
+            {
+                return Err(SealError::Corrupt);
+            }
+            let rsa_pub = pkcs1::RsaPublicKeyRef::from_der(spki.subject_public_key.raw_bytes())
+                .map_err(|_| SealError::Corrupt)?;
+            if unsigned_be_bit_width(rsa_pub.modulus.as_bytes()) != expected_bits
+                || rsa_pub.public_exponent.as_bytes().len() > 8
+            {
+                return Err(SealError::Corrupt);
+            }
             let pk = RsaPublicKey::from_public_key_der(raw_pub).map_err(|_| SealError::Corrupt)?;
             push_ssh_string(&mut out, b"ssh-rsa")?;
             push_ssh_mpint(&mut out, &pk.e_bytes())?;
