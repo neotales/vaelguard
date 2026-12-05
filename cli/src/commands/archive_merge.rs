@@ -5,15 +5,15 @@ use std::path::PathBuf;
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
-use vaelsguard_client::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
+use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, LocalVaultClient, MAX_ARCHIVE_BYTES,
     MergeReport, MergeStrategy, decode_vga1_archive, decrypt_age_bytes, export_vault_age,
     merge_vga1_archive, merge_vgdb_with_options, validate_config_path,
 };
-use vaelsguard_core::SecretText;
-use vaelsguard_seal::MAX_LOCAL_FACTORS;
+use vaelguard_core::SecretText;
+use vaelguard_seal::MAX_LOCAL_FACTORS;
 
 use crate::commands::{SlotOverride, ensure_local_only, open_local, resolve_local_vault};
 use crate::factors::{
@@ -77,7 +77,7 @@ impl From<MergeReport> for MergeReportOut {
     }
 }
 
-/// Handle `vaelsguard export <out.age>`.
+/// Handle `vaelguard export <out.age>`.
 pub async fn handle_export(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -161,7 +161,7 @@ pub async fn handle_export(
     })
 }
 
-/// Handle `vaelsguard import <in.age>`.
+/// Handle `vaelguard import <in.age>`.
 pub async fn handle_import(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -249,7 +249,7 @@ pub async fn handle_import(
     emit_merge_report(json, report)
 }
 
-/// Handle `vaelsguard merge <other.vgdb>` and `vaelsguard db merge <other.vgdb>`.
+/// Handle `vaelguard merge <other.vgdb>` and `vaelguard db merge <other.vgdb>`.
 pub async fn handle_merge(
     root: &ArgMatches,
     args: &ArgMatches,

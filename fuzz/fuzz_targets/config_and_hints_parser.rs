@@ -4,15 +4,15 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_client::local::parse_and_hash_agent_token;
-use vaelsguard_client::providers::{
+use vaelguard_client::local::parse_and_hash_agent_token;
+use vaelguard_client::providers::{
     decode_hex_bytes, is_safe_dbus_unix_address, parse_hex_20_response,
 };
-use vaelsguard_client::{
+use vaelguard_client::{
     MAX_CLIPBOARD_TTL_SECS, MAX_CONFIG_BYTES, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS,
     MIN_IDLE_LOCK_SECS, parse_config_json, validate_config,
 };
-use vaelsguard_core::{LocalFactorKind, SecretText, validate_local_factor_hint_json};
+use vaelguard_core::{LocalFactorKind, SecretText, validate_local_factor_hint_json};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(cfg) = parse_config_json(data) {

@@ -16,6 +16,8 @@ use crate::uri::{VaultPath, VaultSlug};
 pub type Timestamp = OffsetDateTime;
 /// Canonical 16-byte `UUIDv7` identifier alias.
 pub type Id = Uuid;
+/// Maximum folder nesting depth (`8`).
+pub const MAX_FOLDER_DEPTH: usize = 8;
 
 /// Floor `ts` to microsecond boundaries in UTC so SQLite, PostgreSQL, and MySQL agree identically.
 ///
@@ -202,7 +204,7 @@ pub enum PrincipalKind {
     ServiceAccount,
     /// Organization escrow public key (`principal_id == tenant_id`).
     OrgEscrow,
-    /// Server master KEK (`VAELSGUARD_VAULT_KEK`).
+    /// Server master KEK (`VAELGUARD_VAULT_KEK`).
     ServerKek,
     /// Passphrase/Argon2id recovery slot.
     Recovery,
@@ -292,7 +294,7 @@ impl ActorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncryptionMode {
-    /// Single-layer encryption under `server_dek` wrapped by `VAELSGUARD_VAULT_KEK`.
+    /// Single-layer encryption under `server_dek` wrapped by `VAELGUARD_VAULT_KEK`.
     ServerSealed,
     /// Client E2EE inner `VG01(client_vault_dek, payload)` wrapped at rest by `VG01(server_dek, inner_env)` on server stores.
     ClientE2eeDouble,
@@ -1726,7 +1728,7 @@ impl VaultAudit {
         prev_hash: &[u8; 32],
     ) -> Result<[u8; 32], StoreError> {
         let mut hasher = Sha256::new();
-        hasher.update(b"vaelsguard-audit-v1\0");
+        hasher.update(b"vaelguard-audit-v1\0");
         hasher.update(prev_hash);
         hasher.update(chain_scope.as_bytes());
         hasher.update(chain_seq.to_le_bytes());
@@ -2203,7 +2205,7 @@ pub struct VaultPrincipalKey {
     pub identity_pub: [u8; 32],
     /// X25519 encryption public key.
     pub encryption_pub: [u8; 32],
-    /// Ed25519 self-signature (`vaelsguard-key-bind-v1`).
+    /// Ed25519 self-signature (`vaelguard-key-bind-v1`).
     pub self_sig: [u8; 64],
     /// Optional prior key ID in rotation chain.
     pub prev_key_id: Option<Id>,

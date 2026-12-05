@@ -47,11 +47,11 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(text) = std::str::from_utf8(data) {
-        let decoded = vaelsguard_server::decode_hex(text);
+        let decoded = vaelguard_server::decode_hex(text);
         let valid_hex = text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
         assert_eq!(decoded.is_some(), valid_hex);
         if let Some(key) = decoded {
-            assert_eq!(key.as_bytes().len(), vaelsguard_server::KEY_LEN);
+            assert_eq!(key.as_bytes().len(), vaelguard_server::KEY_LEN);
             assert_eq!(format!("{key:?}"), "DigestKey([redacted])");
         }
 

@@ -59,7 +59,7 @@
 <div class="mx-auto flex w-full max-w-md flex-col gap-6 pt-8">
 	<Card.Root>
 		<Card.Header>
-			<Card.Title class="text-lg">Sign in to vaelsguard</Card.Title>
+			<Card.Title class="text-lg">Sign in to vaelguard</Card.Title>
 			<Card.Description>
 				Session authentication uses an HttpOnly first-party cookie. Nothing sensitive is persisted
 				in browser storage.

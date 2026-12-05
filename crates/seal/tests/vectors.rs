@@ -1,12 +1,12 @@
-//! Cryptographic contract and vector tests for `vaelsguard-seal`.
+//! Cryptographic contract and vector tests for `vaelguard-seal`.
 
 use std::fmt::Write as _;
 
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, KeyBytes, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SlotLayer,
     VaultSecretKind,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor,
     LocalFactorInput, LocalPasswordParams, MAX_ATTACHMENT_ENVELOPE_BYTES, MAX_DECODED_INNER_BYTES,
     OpenLimits, OtpAlgorithm, OtpAuthUri, OtpKind, PassphraseGenConfig, PasswordGenConfig,
@@ -17,7 +17,7 @@ use vaelsguard_seal::{
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const SENTINEL: &str = "VAELSGUARD_SEAL_SENTINEL_998877";
+const SENTINEL: &str = "VAELGUARD_SEAL_SENTINEL_998877";
 
 #[test]
 fn symmetric_config_switch_still_opens_historical_blobs() {
@@ -115,7 +115,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
             salt_len: 16,
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
-        max_envelope_bytes: vaelsguard_seal::MAX_ENVELOPE_BYTES,
+        max_envelope_bytes: vaelguard_seal::MAX_ENVELOPE_BYTES,
         fips_only: false,
     };
     let blob_argon = VgEnvelope::seal(
@@ -135,7 +135,7 @@ fn passphrase_kdf_switch_argon2id_and_pbkdf2_both_open_via_header() {
             salt_len: 16,
         },
         max_plaintext_len: MAX_DECODED_INNER_BYTES,
-        max_envelope_bytes: vaelsguard_seal::MAX_ENVELOPE_BYTES,
+        max_envelope_bytes: vaelguard_seal::MAX_ENVELOPE_BYTES,
         fips_only: false,
     };
     let blob_pbkdf2 = VgEnvelope::seal(
@@ -813,7 +813,7 @@ fn rfc4226_hotp_and_rfc6238_totp_vectors_and_otpauth_uri() {
         parsed
             .issuer
             .as_ref()
-            .map(vaelsguard_core::SecretText::as_str),
+            .map(vaelguard_core::SecretText::as_str),
         Some("Example")
     );
     let uri_dbg = format!("{parsed:?}");
@@ -1125,7 +1125,7 @@ fn large_attachment_envelope_roundtrip() {
     assert_eq!(unwrapped_256k.expose(), sealed_att.as_slice());
 
     // Full 16 MiB double-layer attachment roundtrip
-    let max_payload = vec![0xA5u8; vaelsguard_seal::MAX_ATTACHMENT_PLAINTEXT_BYTES];
+    let max_payload = vec![0xA5u8; vaelguard_seal::MAX_ATTACHMENT_PLAINTEXT_BYTES];
     let inner_16m = VgEnvelope::seal(
         &SealConfig::attachment_default(),
         KeyMaterial::Symmetric(&dek),

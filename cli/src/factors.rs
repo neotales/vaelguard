@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::{read_bounded_reader, read_bounded_regular_file};
-use vaelsguard_core::{KeyBytes, SecretBytes, SecretText};
-use vaelsguard_seal::{LocalFactorInput, MAX_LOCAL_FACTORS};
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::{read_bounded_reader, read_bounded_regular_file};
+use vaelguard_core::{KeyBytes, SecretBytes, SecretText};
+use vaelguard_seal::{LocalFactorInput, MAX_LOCAL_FACTORS};
 use zeroize::{Zeroize as _, Zeroizing};
 
 /// Maximum API key file size (`4 KiB`).
@@ -23,7 +23,7 @@ pub const MAX_SECRET_STDIN_BYTES: usize = 256 * 1024;
 pub enum OwnedFactor {
     /// Passphrase bytes.
     Password(SecretBytes),
-    /// Keyfile path on disk (streamed via BLAKE3 by `vaelsguard-seal`).
+    /// Keyfile path on disk (streamed via BLAKE3 by `vaelguard-seal`).
     KeyFilePath(PathBuf),
     /// 32-byte OS Keyring secret.
     OsKeyring(KeyBytes),
@@ -193,9 +193,9 @@ pub fn prompt_secret_bytes(prompt: &str) -> Result<SecretBytes, CliError> {
     Ok(SecretBytes::from_slice(text.as_bytes()))
 }
 
-/// Read an API key from `--api-key`, `--api-key-file`, or `VAELSGUARD_API_KEY` env var.
+/// Read an API key from `--api-key`, `--api-key-file`, or `VAELGUARD_API_KEY` env var.
 ///
-/// `VAELSGUARD_API_KEY` is read directly from `std::env::var` into [`Zeroizing`] so `clap`
+/// `VAELGUARD_API_KEY` is read directly from `std::env::var` into [`Zeroizing`] so `clap`
 /// never retains the key as a bare `String`.
 pub fn resolve_api_key(matches: &ArgMatches) -> Result<Option<SecretText>, CliError> {
     let api_key_cli = matches
@@ -222,19 +222,19 @@ pub fn resolve_api_key(matches: &ArgMatches) -> Result<Option<SecretText>, CliEr
         return Ok(Some(SecretText::new(raw.as_str())));
     }
 
-    match std::env::var("VAELSGUARD_API_KEY") {
+    match std::env::var("VAELGUARD_API_KEY") {
         Ok(val) => {
             let wrapped = Zeroizing::new(val);
             if wrapped.is_empty() {
                 return Err(CliError::EnvVar(
-                    "env var VAELSGUARD_API_KEY must not be empty".to_owned(),
+                    "env var VAELGUARD_API_KEY must not be empty".to_owned(),
                 ));
             }
             Ok(Some(SecretText::new(wrapped.as_str())))
         }
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(CliError::EnvVar(
-            "env var VAELSGUARD_API_KEY is not valid Unicode".to_owned(),
+            "env var VAELGUARD_API_KEY is not valid Unicode".to_owned(),
         )),
     }
 }

@@ -14,13 +14,13 @@ use neotales_x_auth_store_sqlite::SqliteStore;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-use vaelsguard_core::api::{DbModeDto, SystemStatusDto};
-use vaelsguard_core::{
+use vaelguard_core::api::{DbModeDto, SystemStatusDto};
+use vaelguard_core::{
     AuditOutcome, Id, KeyBytes, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
     VaultAuditInput, VaultStore, floor_micros,
 };
-use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
-use vaelsguard_store_sqlite::SqliteVaultStore;
+use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelguard_store_sqlite::SqliteVaultStore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::auth::DigestKey;
@@ -59,7 +59,7 @@ pub struct VaultServerState {
     pub auth_store: Arc<SqliteStore>,
     /// Vault store (`vault_*` tables, either shared SQLite file or separate SQLite file).
     pub vault_store: Arc<SqliteVaultStore>,
-    /// Tenant UUID (`vaelsguard`).
+    /// Tenant UUID (`vaelguard`).
     pub tenant_id: Id,
     /// 32-byte digest key used by `neotales-x-auth`.
     pub digest_key: DigestKey,
@@ -177,7 +177,7 @@ impl VaultServerState {
 
     /// Deterministically derive a 32-byte server KEK from a passphrase via Argon2id.
     ///
-    /// Salt is `SHA256("vaelsguard-server-kek-salt-v1\0" || tenant_id || kek_id)` so restarts
+    /// Salt is `SHA256("vaelguard-server-kek-salt-v1\0" || tenant_id || kek_id)` so restarts
     /// with the same passphrase re-derive the identical KEK without extra schema columns.
     ///
     /// # Errors
@@ -193,7 +193,7 @@ impl VaultServerState {
             return Err(UnlockError::InvalidInput);
         }
         let mut hasher = Sha256::new();
-        hasher.update(b"vaelsguard-server-kek-salt-v1\0");
+        hasher.update(b"vaelguard-server-kek-salt-v1\0");
         hasher.update(tenant_id.as_bytes());
         hasher.update(kek_id.as_bytes());
         let salt: [u8; 32] = hasher.finalize().into();

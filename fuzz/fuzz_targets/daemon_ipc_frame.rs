@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_daemon::{DaemonRequest, DaemonResponse, decode_frame, decode_request};
+use vaelguard_daemon::{DaemonRequest, DaemonResponse, decode_frame, decode_request};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(frame) = decode_frame(data) {

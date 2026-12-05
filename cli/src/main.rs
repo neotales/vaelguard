@@ -1,4 +1,4 @@
-//! `vaelsguard` CLI binary entry point.
+//! `vaelguard` CLI binary entry point.
 
 #![forbid(unsafe_code)]
 
@@ -8,8 +8,8 @@ mod output;
 
 use std::process::ExitCode;
 
-use vaelsguard::cli::parse_cli_from;
-use vaelsguard::error::CliError;
+use vaelguard::cli::parse_cli_from;
+use vaelguard::error::CliError;
 
 #[tokio::main]
 async fn main() -> ExitCode {

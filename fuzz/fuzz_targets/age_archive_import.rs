@@ -3,11 +3,11 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_client::archive::decrypt_age_bytes_with_max_work_factor;
-use vaelsguard_client::{
+use vaelguard_client::archive::decrypt_age_bytes_with_max_work_factor;
+use vaelguard_client::{
     AgeImportIdentity, decode_vga1_archive, decrypt_age_bytes, encode_vga1_archive,
 };
-use vaelsguard_core::SecretText;
+use vaelguard_core::SecretText;
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(archive) = decode_vga1_archive(data) {

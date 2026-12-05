@@ -12,13 +12,13 @@ import {
 import type { StepResult } from './lib.ts';
 
 const WORKSPACE_CRATES: readonly string[] = [
-	'vaelsguard-core',
-	'vaelsguard-seal',
-	'vaelsguard-store-sqlite',
-	'vaelsguard-client',
-	'vaelsguard-daemon',
-	'vaelsguard-server',
-	'vaelsguard',
+	'vaelguard-core',
+	'vaelguard-seal',
+	'vaelguard-store-sqlite',
+	'vaelguard-client',
+	'vaelguard-daemon',
+	'vaelguard-server',
+	'vaelguard',
 	'neotales-x-auth-core',
 	'neotales-x-auth',
 	'neotales-x-auth-store-sqlite',
@@ -26,20 +26,20 @@ const WORKSPACE_CRATES: readonly string[] = [
 ];
 
 const RUSTDOC_CRATES: readonly string[] = [
-	'vaelsguard-core',
-	'vaelsguard-seal',
-	'vaelsguard-store-sqlite',
-	'vaelsguard-client',
-	'vaelsguard-daemon',
-	'vaelsguard-server',
-	'vaelsguard'
+	'vaelguard-core',
+	'vaelguard-seal',
+	'vaelguard-store-sqlite',
+	'vaelguard-client',
+	'vaelguard-daemon',
+	'vaelguard-server',
+	'vaelguard'
 ];
 
 function printHelp(): void {
 	console.log(`Usage: node --experimental-strip-types eng/test.ts [options]
 
 Options:
-  --offline       Pass --offline to Cargo (also enabled by VAELSGUARD_OFFLINE=1)
+  --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
   --with-docker   Run full cargo test --workspace --locked (includes Docker-backed tests)
   --skip-desktop  Skip Rune desktop clippy and tests
   -h, --help      Show this help message
@@ -89,7 +89,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	results.push(
 		await runStep('Web UI static build', 'pnpm', ['build'], {
 			cwd: webDir,
-			env: { VAELSGUARD_UI: 'static' }
+			env: { VAELGUARD_UI: 'static' }
 		})
 	);
 
@@ -155,7 +155,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		await runStep('Tests (server embed-ui)', 'cargo', [
 			'test',
 			'-p',
-			'vaelsguard-server',
+			'vaelguard-server',
 			'--features',
 			'embed-ui',
 			'--locked',

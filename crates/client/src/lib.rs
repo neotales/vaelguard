@@ -1,7 +1,7 @@
-//! Unified `vaelsguard` Client SDK.
+//! Unified `vaelguard` Client SDK.
 //!
 //! Supports:
-//! - [`RemoteClient`]: async HTTP client for `vaelsguard-server` using session+CSRF or Bearer API key auth.
+//! - [`RemoteClient`]: async HTTP client for `vaelguard-server` using session+CSRF or Bearer API key auth.
 //! - [`LocalVaultClient`]: standalone 1-file SQLite (`StoreKind::LocalSingleUser`) multi-vault client
 //!   with composite multi-factor unlock (`1..=8` AND-combined factors), rich local CRUD (groups,
 //!   KV tags, icons, attachments, custom fields, passkeys, TOTP/HOTP, agent policies), `VACUUM INTO`
@@ -43,7 +43,7 @@ pub use clipboard::{
 pub use config::{
     DEFAULT_CLIPBOARD_TTL_SECS, DEFAULT_IDLE_LOCK_SECS, DbProfile, MAX_CLIPBOARD_TTL_SECS,
     MAX_CONFIG_BYTES, MAX_IDLE_LOCK_SECS, MIN_CLIPBOARD_TTL_SECS, MIN_IDLE_LOCK_SECS,
-    VaelsguardConfig, default_config_path, default_vgdb_path, ensure_secure_dir_0700, load_config,
+    VaelguardConfig, default_config_path, default_vgdb_path, ensure_secure_dir_0700, load_config,
     parse_config_json, save_config, validate_config, validate_config_path,
 };
 pub use dotenv::{

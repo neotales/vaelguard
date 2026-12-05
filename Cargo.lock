@@ -5031,7 +5031,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelsguard"
+name = "vaelguard"
 version = "0.0.0-alpha.0"
 dependencies = [
  "age",
@@ -5050,17 +5050,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "vaelsguard-client",
- "vaelsguard-core",
- "vaelsguard-daemon",
- "vaelsguard-seal",
- "vaelsguard-server",
- "vaelsguard-store-sqlite",
+ "vaelguard-client",
+ "vaelguard-core",
+ "vaelguard-daemon",
+ "vaelguard-seal",
+ "vaelguard-server",
+ "vaelguard-store-sqlite",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelsguard-client"
+name = "vaelguard-client"
 version = "0.0.0-alpha.0"
 dependencies = [
  "age",
@@ -5088,16 +5088,16 @@ dependencies = [
  "toml",
  "url",
  "uuid",
- "vaelsguard-core",
- "vaelsguard-seal",
- "vaelsguard-server",
- "vaelsguard-store-sqlite",
+ "vaelguard-core",
+ "vaelguard-seal",
+ "vaelguard-server",
+ "vaelguard-store-sqlite",
  "zbus",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelsguard-core"
+name = "vaelguard-core"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
@@ -5118,7 +5118,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelsguard-daemon"
+name = "vaelguard-daemon"
 version = "0.0.0-alpha.0"
 dependencies = [
  "base64 0.22.1",
@@ -5132,14 +5132,14 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
- "vaelsguard-client",
- "vaelsguard-core",
- "vaelsguard-seal",
+ "vaelguard-client",
+ "vaelguard-core",
+ "vaelguard-seal",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelsguard-seal"
+name = "vaelguard-seal"
 version = "0.0.0-alpha.0"
 dependencies = [
  "aes",
@@ -5158,13 +5158,13 @@ dependencies = [
  "sha2 0.11.1",
  "subtle",
  "tempfile",
- "vaelsguard-core",
+ "vaelguard-core",
  "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelsguard-server"
+name = "vaelguard-server"
 version = "0.0.0-alpha.0"
 dependencies = [
  "argon2",
@@ -5187,14 +5187,14 @@ dependencies = [
  "tokio",
  "tower",
  "uuid",
- "vaelsguard-core",
- "vaelsguard-seal",
- "vaelsguard-store-sqlite",
+ "vaelguard-core",
+ "vaelguard-seal",
+ "vaelguard-store-sqlite",
  "zeroize",
 ]
 
 [[package]]
-name = "vaelsguard-store-sqlite"
+name = "vaelguard-store-sqlite"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
@@ -5212,8 +5212,8 @@ dependencies = [
  "time",
  "tokio",
  "uuid",
- "vaelsguard-core",
- "vaelsguard-seal",
+ "vaelguard-core",
+ "vaelguard-seal",
  "zeroize",
 ]
 

@@ -1,4 +1,4 @@
-//! `SqliteVaultStore` implementing [`vaelsguard_core::VaultStore`] over `neotales-dbapi`.
+//! `SqliteVaultStore` implementing [`vaelguard_core::VaultStore`] over `neotales-dbapi`.
 
 #[cfg(feature = "sqlx-compat")]
 use std::path::Path;
@@ -9,7 +9,7 @@ use neotales_dbapi::{
 };
 #[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::SqlitePoolProvider;
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
     AgentTokenConsumeResult, AuditOutcome, ChangeEntityKind, ChangeOp, CreateSecretRequest,
     EncryptionMode, EvalGrantRequest, GrantEffect, Id, KeyBytes, KeyStatus, KeyUsage,
@@ -26,7 +26,7 @@ use vaelsguard_core::{
     encode_field_manifest, evaluate_agent_policies, resolve_mode, validate_agent_policy,
     validate_icon_id, validate_tag_key, validate_tag_value, validate_token_prefix,
 };
-use vaelsguard_seal::{KeyKind, OpenLimits, VgEnvelope};
+use vaelguard_seal::{KeyKind, OpenLimits, VgEnvelope};
 
 use crate::open::configure_session;
 use crate::params::{
@@ -2690,7 +2690,7 @@ impl<P: SqlitePool> VaultStore for SqliteVaultStore<P> {
             secret_id: Id::nil(),
             token_prefix: token_prefix.to_owned(),
             presented_token_hash: KeyBytes::new(*presented_token_hash.expose()),
-            capability: vaelsguard_core::AgentCapability::UseSecret,
+            capability: vaelguard_core::AgentCapability::UseSecret,
             field_name: None,
             command: None,
             now,

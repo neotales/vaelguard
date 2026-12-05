@@ -1,6 +1,6 @@
-# vaelsguard-seal
+# vaelguard-seal
 
-Self-describing `VG01` authenticated binary envelope, `VGDB1` whole-file encrypted SQLite container codec, composite local unlock combiner, and secret generation/OTP/breach primitives for `vaelsguard`.
+Self-describing `VG01` authenticated binary envelope, `VGDB1` whole-file encrypted SQLite container codec, composite local unlock combiner, and secret generation/OTP/breach primitives for `vaelguard`.
 
 ## Responsibilities & Key Modules
 
@@ -21,8 +21,8 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints and keeps all cryptograph
 ## Example
 
 ```rust
-use vaelsguard_core::{Id, KeyBytes, VaultSecretKind};
-use vaelsguard_seal::{ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope};
+use vaelguard_core::{Id, KeyBytes, VaultSecretKind};
+use vaelguard_seal::{ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope};
 
 let dek = KeyBytes::new([0x42; 32]);
 let aad = ContextAad::secret_version(
@@ -49,15 +49,15 @@ No runtime environment variables are read directly by this crate.
 ## Verification
 
 ```sh
-cargo test -p vaelsguard-seal --locked
-cargo clippy -p vaelsguard-seal --all-targets --all-features --locked -- -D warnings
-cargo doc --no-deps -p vaelsguard-seal --locked
+cargo test -p vaelguard-seal --locked
+cargo clippy -p vaelguard-seal --all-targets --all-features --locked -- -D warnings
+cargo doc --no-deps -p vaelguard-seal --locked
 ```
 
 ## Related Crates
 
 - Root overview: [`README.md`](../../README.md)
-- Pure domain types & codecs: [`vaelsguard-core`](../core/README.md)
-- SQLite `VaultStore` adapter: [`vaelsguard-store-sqlite`](../store-sqlite/README.md)
-- Unified client SDK: [`vaelsguard-client`](../client/README.md)
+- Pure domain types & codecs: [`vaelguard-core`](../core/README.md)
+- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../store-sqlite/README.md)
+- Unified client SDK: [`vaelguard-client`](../client/README.md)
 - Fuzz targets (`envelope_decoder`, `local_unlock_slot_codec`, `vgdb1_container_parser`, `otpauth_uri_parser`, `hibp_range_parser`): [`fuzz/README.md`](../../fuzz/README.md)

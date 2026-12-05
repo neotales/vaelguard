@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `vaelsguard-client`:
+//! End-to-end integration tests for `vaelguard-client`:
 //! - `RemoteClient` over a live Axum `TcpListener` (session+CSRF & API key auth, `vg://` resolution)
 //! - `LocalVaultClient` composite 2FA unlock, multi-vault & all 5 kinds, slot lifecycle, `lock()`
 //! - `backup_to` (`VACUUM INTO`) & `generate_litestream_config`
@@ -16,22 +16,22 @@ use std::time::Duration;
 use ed25519_dalek::SigningKey;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
-use vaelsguard_client::{
+use vaelguard_client::{
     ClientError, LocalVaultClient, RemoteClient, generate_litestream_config, sync_vault,
 };
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyRequestDto,
     CreateSecretRequestDto, CreateVaultRequestDto, KeyFormatDto, KeyPayloadDto, LoginPayloadDto,
     NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretPayloadDto, SshKeyAlgDto,
     SshPrivateKeyDto, UpdateSecretRequestDto, VaultPayloadDto, WireKeyBytes, WireSecretBytes,
     WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes, SecretText, VaultKind,
     VaultOwnerKind, VaultSecretKind, VgUri,
 };
-use vaelsguard_seal::{LocalFactorInput, LocalPasswordParams};
-use vaelsguard_server::{KEY_LEN, Settings, app_with};
+use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelguard_server::{KEY_LEN, Settings, app_with};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -359,7 +359,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
         .await
         .unwrap()
         .into_iter()
-        .filter(|s| s.status == vaelsguard_core::KeyStatus::Active)
+        .filter(|s| s.status == vaelguard_core::KeyStatus::Active)
         .collect();
     assert_eq!(active_slots.len(), 1);
     assert!(
@@ -565,7 +565,7 @@ async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts
     assert_eq!(first_sync.pushed, 1);
     assert_eq!(
         first_sync.conflicts,
-        [] as [vaelsguard_client::SyncConflict; 0]
+        [] as [vaelguard_client::SyncConflict; 0]
     );
 
     // Confirm both sides now hold both secrets.
@@ -741,9 +741,9 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         Err(ClientError::InvalidInput(_))
     ));
     let good_yaml =
-        generate_litestream_config(std::path::Path::new("/tmp/vaelsguard.sqlite"), "s3://b/k")
+        generate_litestream_config(std::path::Path::new("/tmp/vaelguard.sqlite"), "s3://b/k")
             .unwrap();
-    assert!(good_yaml.contains("\"/tmp/vaelsguard.sqlite\""));
+    assert!(good_yaml.contains("\"/tmp/vaelguard.sqlite\""));
     assert!(good_yaml.contains("\"s3://b/k\""));
 
     // 3. Live server: RemoteClient API key scopes, expires_at, RSA scalar error, and sync hardening
@@ -892,7 +892,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     let remote_folder = read_write_client
         .create_folder(
             v1.id,
-            &vaelsguard_core::api::CreateFolderRequestDto {
+            &vaelguard_core::api::CreateFolderRequestDto {
                 id: Some(local_infra_folder.id),
                 parent_id: None,
                 name: Some("infra".to_owned()),
@@ -1033,7 +1033,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
                 inner_metadata_cipher: None,
                 dek_id: None,
                 dek_epoch: None,
-                key_meta: Some(vaelsguard_core::api::KeyMetaInputDto {
+                key_meta: Some(vaelguard_core::api::KeyMetaInputDto {
                     key_usage: KeyUsage::Ssh,
                     visibility: KeyVisibility::Private,
                     algorithm: "ssh-rsa".to_owned(),

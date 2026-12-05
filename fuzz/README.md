@@ -2,15 +2,15 @@
 
 `cargo-fuzz` targets live in `fuzz/fuzz_targets/`:
 
-1. `cookie_origin` — cookie and origin handling (`vaelsguard-server` / `neotales-x-auth`).
+1. `cookie_origin` — cookie and origin handling (`vaelguard-server` / `neotales-x-auth`).
 2. `auth_token_and_hex` — auth token and hex decoding.
 3. `envelope_decoder` — `VG01` header parsing, pre-KDF DoS bounds, X25519/double-layer (`outer -> inner`) open, `OpenLimits::for_key_backup()`, and bit-flip tamper rejection.
 4. `secret_body_codec` — `PayloadCodec` binary decoding, canonical round-trip stability, SSH/cert validation, and `Debug` `[redacted]` sentinel checks.
 5. `vg_uri_and_path` — `VaultSlug`, `VaultPath` (including `.`/`..` traversal rejection), and `VgUri` parsing and key/certificate fragment refusal.
 6. `local_unlock_slot_codec` — `FactorManifest::decode` and pre-KDF `unlock_local_mk` rejection.
 7. `grant_permissions_and_manifest` — `parse_canonical_permissions`, `parse_field_manifest`, RFC3339 microsecond timestamp parsing, and `validate_sqlite_open_path` (including arbitrary non-UTF-8 `OsStr` bytes on Unix).
-8. `api_filter_and_bounds` — `vaelsguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_delete_secret_query`, `parse_optional_secret_id_query`).
-9. `key_import_parsers` — `vaelsguard::key_import` certificate and SSH key untrusted byte parsers (`detect_cert_encoding`, `split_pem_cert_blocks`, `decode_openssh_cert_bytes`, `parse_openssh_public_blob`, `parse_openssh_private_key`).
+8. `api_filter_and_bounds` — `vaelguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_delete_secret_query`, `parse_optional_secret_id_query`).
+9. `key_import_parsers` — `vaelguard::key_import` certificate and SSH key untrusted byte parsers (`detect_cert_encoding`, `split_pem_cert_blocks`, `decode_openssh_cert_bytes`, `parse_openssh_public_blob`, `parse_openssh_private_key`).
 10. `otpauth_uri_parser` — strict `&str`-slicing `OtpAuthUri::parse`, Base32 secret/period/counter bounds, and `[redacted]` `Debug`.
 11. `icon_image_validator` — `validate_and_normalize_icon` (PNG `zTXt` bomb / JPEG dimension bounds, RGBA8 canonical PNG re-encode stability).
 12. `agent_policy_matcher` — `parse_agent_allowed_fields`, `parse_agent_allowed_commands`, `parse_agent_policy_ids`, `validate_local_factor_hint_json`, and `evaluate_agent_policies` invariants.
@@ -20,7 +20,7 @@
 16. `config_and_hints_parser` — strict XDG `config.json` parser (`parse_config_json`) and local unlock slot factor hint JSON validator (`validate_local_factor_hint_json`).
 17. `vgdb1_container_parser` — `VGDB1` container header parsing (`verify_vgdb1_header_only`, `Vgdb1Header::decode_unverified`), `FIPS_MODE` gating, `FactorManifest` FIPS descriptors (`PasswordPbkdf2` / `KeyFileSha256`, `password_count <= 1`), and Suite 1/2/3 round-trips & tamper rejection.
 18. `dotenv_parser` — pure byte-cursor `.env` parser (`parse_dotenv_bytes`), variable key validation (`validate_dotenv_key`), size/entry/value bounds, and redacted `Debug` sentinel checks.
-19. `shell_config_parser` — `.vaelsguard.toml` parser (`parse_shell_config_toml`), `shell_trust.json` parser (`parse_shell_trust_json`), `__VAELSGUARD_EXPORTED` parser (`parse_exported_env_names`), and unified `validate_shell_env_var` blocklist enforcement.
+19. `shell_config_parser` — `.vaelguard.toml` parser (`parse_shell_config_toml`), `shell_trust.json` parser (`parse_shell_trust_json`), `__VAELGUARD_EXPORTED` parser (`parse_exported_env_names`), and unified `validate_shell_env_var` blocklist enforcement.
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

@@ -1,10 +1,10 @@
 # neotales-x-auth-core
 
-Vendored, I/O-independent authentication contracts and `AuthStore` persistence port for `vaelsguard` (`publish = false`).
+Vendored, I/O-independent authentication contracts and `AuthStore` persistence port for `vaelguard` (`publish = false`).
 
 ## Role in Workspace
 
-All `auth/*` crates are vendored inside this repository with `publish = false` (inherited from workspace) to supply tenant/user/service-account identity, RBAC, and session primitives to `vaelsguard-server` without external crates.io coupling. Enforces `#![forbid(unsafe_code)]` via workspace lints.
+All `auth/*` crates are vendored inside this repository with `publish = false` (inherited from workspace) to supply tenant/user/service-account identity, RBAC, and session primitives to `vaelguard-server` without external crates.io coupling. Enforces `#![forbid(unsafe_code)]` via workspace lints.
 
 ## Responsibilities & Key Types
 

@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{
+use vaelguard_core::{
     MAX_VAULT_PATH_BYTES, MAX_VAULT_SLUG_BYTES, VaultPath, VaultSecretKind, VaultSlug, VgUri,
 };
 

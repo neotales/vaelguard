@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use vaelsguard_core::{CodecError, StoreError, UriError};
-use vaelsguard_seal::SealError;
-use vaelsguard_store_sqlite::OpenError;
+use vaelguard_core::{CodecError, StoreError, UriError};
+use vaelguard_seal::SealError;
+use vaelguard_store_sqlite::OpenError;
 
 /// Sanitized client SDK error; never echoes secrets, keys, or passphrases.
 #[derive(Debug)]

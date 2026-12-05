@@ -16,15 +16,15 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, KeyBytes, KeyStatus, LocalFactorKind, SecretBytes, StoreKind, VaultLocalFactorHint,
     VaultStore, validate_local_factor_hint_json,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vgdb1Header,
     Vgdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
 };
-use vaelsguard_store_sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
+use vaelguard_store_sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
@@ -320,7 +320,7 @@ impl Fido2PrfProvider for SoftwareFido2Provider {
             ));
         }
         let mut hasher = Sha256::new();
-        hasher.update(b"vaelsguard-sw-fido2-prf-v1\0");
+        hasher.update(b"vaelguard-sw-fido2-prf-v1\0");
         hasher.update(self.secret.expose());
         let cred_len = u32::try_from(credential_id.len())
             .map_err(|_| ClientError::InvalidInput("invalid fido2 credential_id length"))?;
@@ -535,9 +535,9 @@ fn is_safe_executable(path: &Path) -> bool {
 /// Purpose namespace for OS keyring storage, strictly keyed by `(db_id, slot_id, purpose)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyringPurpose {
-    /// 32-byte `OsKeyring` composite unlock factor (`service = "vaelsguard.factor"`).
+    /// 32-byte `OsKeyring` composite unlock factor (`service = "vaelguard.factor"`).
     Factor,
-    /// Opt-in unlock password cache (`service = "vaelsguard.unlock"`).
+    /// Opt-in unlock password cache (`service = "vaelguard.unlock"`).
     UnlockPassword,
 }
 
@@ -546,8 +546,8 @@ impl KeyringPurpose {
     #[must_use]
     pub const fn service_name(self) -> &'static str {
         match self {
-            Self::Factor => "vaelsguard.factor",
-            Self::UnlockPassword => "vaelsguard.unlock",
+            Self::Factor => "vaelguard.factor",
+            Self::UnlockPassword => "vaelguard.unlock",
         }
     }
 }
@@ -1305,7 +1305,7 @@ fn build_factor_hint_info(
 
 async fn list_unlock_slot_hints_from_store(
     store: &SqliteVaultStore<VaultSqlitePool>,
-    slots: &[vaelsguard_core::VaultLocalUnlockSlot],
+    slots: &[vaelguard_core::VaultLocalUnlockSlot],
 ) -> Result<Vec<UnlockSlotHint>, ClientError> {
     let root_slot = slots
         .iter()
@@ -1845,7 +1845,7 @@ async fn resolve_matching_slot_mk(
 
         match unlock_res {
             Ok(mk) => return Ok((target_slot_id, mk)),
-            Err(vaelsguard_seal::SealError::FipsDisallowed(msg)) => {
+            Err(vaelguard_seal::SealError::FipsDisallowed(msg)) => {
                 return Err(ClientError::FipsDisallowed(msg));
             }
             Err(_) if slot_id.is_some() => return Err(ClientError::AuthFailed),

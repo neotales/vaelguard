@@ -63,7 +63,7 @@
 				>
 					VG
 				</span>
-				<h1 class="text-lg font-semibold tracking-tight">vaelsguard</h1>
+				<h1 class="text-lg font-semibold tracking-tight">vaelguard</h1>
 			</div>
 
 			{#if health.kind === 'down'}

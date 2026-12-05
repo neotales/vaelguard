@@ -186,7 +186,7 @@ pub struct EvalGrantRequest {
     pub now: Timestamp,
 }
 
-/// Async persistence port implemented by every database backend (`vaelsguard-store-sqlite`, etc.).
+/// Async persistence port implemented by every database backend (`vaelguard-store-sqlite`, etc.).
 #[async_trait]
 pub trait VaultStore: Send + Sync {
     /// Operating mode recorded in `vault_meta.store_kind`.
@@ -255,7 +255,7 @@ pub trait VaultStore: Send + Sync {
         folder_id: Id,
     ) -> Result<VaultFolder, StoreError>;
 
-    /// Move a folder to a new parent (enforcing cycle-freedom and depth <= 64); returns `sync_seq`.
+    /// Move a folder to a new parent (enforcing cycle-freedom and depth <= 8); returns `sync_seq`.
     #[allow(clippy::too_many_arguments)]
     async fn move_folder(
         &self,

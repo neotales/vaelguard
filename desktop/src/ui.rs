@@ -1,4 +1,4 @@
-//! Native Rune UI hierarchy for `vaelsguard-desktop`.
+//! Native Rune UI hierarchy for `vaelguard-desktop`.
 //!
 //! Renders a 3-pane desktop layout (`.vgdb` switcher + vaults + nested groups + KV tags + 6
 //! resource kind tabs, searchable entry list, and rich inspector/action pane) under a unified top
@@ -27,20 +27,20 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Card, Checkbox, ControlSize, Divider, Field, Kit,
     SegmentedControl, Select, SelectAppearance, TextInput, glyphs, root,
 };
-use vaelsguard_client::{
+use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy, VgdbContainerMode,
 };
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     Base64Bytes, CertMetaInputDto, FolderDto, KeyFormatDto, KeyMetaInputDto, KeyPayloadDto,
     LoginPayloadDto, NotePayloadDto, SecretPayloadDto, VaultPayloadDto, WireSecretBytes,
     WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, Id,
     KeyBytes, KeyUsage, KeyVisibility, PasskeyAlg, Payload, SecretBytes, SecretText, SshKeyAlg,
     TotpConfig, VaultIconKind, VaultKind, VaultSecretKind,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     LocalPasswordParams, OtpAuthUri, OtpKind, PassphraseGenConfig, PasswordGenConfig,
 };
 
@@ -52,7 +52,7 @@ use crate::theme::{ThemePreset, ThemeState};
 
 const DEFAULT_SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 
-// 16 curated built-in SVG icons matching `vaelsguard_core::BUILTIN_ICONS`.
+// 16 curated built-in SVG icons matching `vaelguard_core::BUILTIN_ICONS`.
 static ICON_DRAGON: Icon = Icon {
     name: "vg-dragon",
     view: 16.0,
@@ -174,7 +174,7 @@ pub enum RightPaneView {
 const MAX_CACHED_ICON_PIXELS: usize = 128;
 const PNG_DECODE_LIMIT_BYTES: usize = 256 * 256 * 8;
 
-/// Complete Rune application state for `vaelsguard-desktop`.
+/// Complete Rune application state for `vaelguard-desktop`.
 pub struct DesktopApp {
     /// Dedicated Tokio runtime for executing async `DesktopBackend` operations.
     tokio_rt: Arc<tokio::runtime::Runtime>,
@@ -405,7 +405,7 @@ impl DesktopApp {
             RightPaneView::LocalUnlock
         };
         let initial_db_path = backend.local_db_path().map_or_else(
-            || "vaelsguard-local.vgdb".to_owned(),
+            || "vaelguard-local.vgdb".to_owned(),
             |p| p.display().to_string(),
         );
         let mut app = Self {
@@ -463,7 +463,7 @@ impl DesktopApp {
             entry_url_edit: TextEdit::new(""),
             entry_totp_uri_edit: TextEdit::new("").secure(),
             cert_subject_edit: TextEdit::new("CN=service.internal"),
-            cert_issuer_edit: TextEdit::new("CN=vaelsguard-ca"),
+            cert_issuer_edit: TextEdit::new("CN=vaelguard-ca"),
             cert_serial_edit: TextEdit::new("01"),
             cert_not_before_edit: TextEdit::new("2026-01-01T00:00:00.000000Z"),
             cert_not_after_edit: TextEdit::new("2027-01-01T00:00:00.000000Z"),
@@ -525,8 +525,8 @@ impl DesktopApp {
             selected_policy_ids: Vec::new(),
             agent_token_label_edit: TextEdit::new("agent-ci"),
             agent_token_max_uses_edit: TextEdit::new(""),
-            backup_dest_edit: TextEdit::new("vaelsguard-backup.vgdb"),
-            litestream_url_edit: TextEdit::new("s3://vaelsguard-backups/local-vault"),
+            backup_dest_edit: TextEdit::new("vaelguard-backup.vgdb"),
+            litestream_url_edit: TextEdit::new("s3://vaelguard-backups/local-vault"),
             selected_sync_remote_vault_id: None,
             remote_url_edit: TextEdit::new("http://127.0.0.1:8787"),
             remote_email_edit: TextEdit::new("owner@example.com"),
@@ -694,7 +694,7 @@ impl DesktopApp {
         ));
     }
 
-    /// Disconnect from the shared `vaelsguard-daemon` via the unified session wipe.
+    /// Disconnect from the shared `vaelguard-daemon` via the unified session wipe.
     pub fn disconnect_daemon(&mut self, tx: Option<&mut Tx>) {
         self.wipe_session_and_caches(tx);
         self.backend.disconnect_daemon();
@@ -706,7 +706,7 @@ impl DesktopApp {
         self.set_info("Disconnected from shared daemon.");
     }
 
-    /// Disconnect from the remote `vaelsguard-server` via the unified session wipe.
+    /// Disconnect from the remote `vaelguard-server` via the unified session wipe.
     pub fn disconnect_remote(&mut self, tx: Option<&mut Tx>) {
         self.wipe_session_and_caches(tx);
         self.backend.disconnect_remote();
@@ -944,7 +944,7 @@ impl DesktopApp {
                     self.pane = RightPaneView::Detail;
                 }
                 self.set_info(format!(
-                    "Connected to vaelsguard-daemon ({} unlocked DB(s)).",
+                    "Connected to vaelguard-daemon ({} unlocked DB(s)).",
                     ping.unlocked_dbs.len()
                 ));
             }
@@ -978,7 +978,7 @@ impl DesktopApp {
         let fido2_cred_id = if fido2_cred_trimmed.is_empty() {
             None
         } else {
-            let Some(bytes) = vaelsguard_client::providers::decode_hex_bytes(&fido2_cred_trimmed)
+            let Some(bytes) = vaelguard_client::providers::decode_hex_bytes(&fido2_cred_trimmed)
             else {
                 self.set_error("FIDO2 credential ID must be valid even-length hex.");
                 return;
@@ -1661,7 +1661,7 @@ impl DesktopApp {
 
         match self.entry_kind {
             VaultSecretKind::Secret => Ok((
-                Payload::Secret(vaelsguard_core::SecretBody::Opaque(secret_bytes)),
+                Payload::Secret(vaelguard_core::SecretBody::Opaque(secret_bytes)),
                 None,
                 None,
             )),
@@ -1674,7 +1674,7 @@ impl DesktopApp {
                         self.backend.is_fips_mode(),
                     )
                     .map_err(|e| match e {
-                        vaelsguard_seal::SealError::FipsDisallowed(msg) => {
+                        vaelguard_seal::SealError::FipsDisallowed(msg) => {
                             ClientError::FipsDisallowed(msg).to_string()
                         }
                         _ => "Invalid otpauth:// TOTP/HOTP URI.".to_owned(),
@@ -1703,7 +1703,7 @@ impl DesktopApp {
                 self.entry_username_edit.replace_text("");
                 let url_trimmed = self.entry_url_edit.text.trim().to_owned();
                 self.entry_url_edit.replace_text("");
-                let login = Payload::Login(vaelsguard_core::LoginBody {
+                let login = Payload::Login(vaelguard_core::LoginBody {
                     username,
                     password: SecretBytes::from_slice(secret_text.as_bytes()),
                     totp: totp_cfg,
@@ -1751,7 +1751,7 @@ impl DesktopApp {
                     not_after: self.cert_not_after_edit.text.trim().to_owned(),
                 };
                 Ok((
-                    Payload::Certificate(vaelsguard_core::CertificateBody {
+                    Payload::Certificate(vaelguard_core::CertificateBody {
                         encoding,
                         leaf: leaf_bytes,
                         chain: Vec::new(),
@@ -1802,18 +1802,18 @@ impl DesktopApp {
                     .to_string());
                 }
                 Ok((
-                    Payload::Key(vaelsguard_core::KeyBody {
+                    Payload::Key(vaelguard_core::KeyBody {
                         key_usage: self.key_usage,
                         visibility: KeyVisibility::Private,
                         algorithm: alg,
-                        format: vaelsguard_core::KeyBodyFormat::GenericRaw(secret_bytes),
+                        format: vaelguard_core::KeyBodyFormat::GenericRaw(secret_bytes),
                     }),
                     None,
                     None,
                 ))
             }
             VaultSecretKind::Note => Ok((
-                Payload::Note(vaelsguard_core::NoteBody {
+                Payload::Note(vaelguard_core::NoteBody {
                     body: SecretBytes::from_slice(secret_text.as_bytes()),
                     tags: Vec::new(),
                     custom_fields: Vec::new(),
@@ -1906,7 +1906,7 @@ impl DesktopApp {
                     not_after: self.cert_not_after_edit.text.trim().to_owned(),
                 };
                 Ok((
-                    VaultPayloadDto::Certificate(vaelsguard_core::api::CertificatePayloadDto {
+                    VaultPayloadDto::Certificate(vaelguard_core::api::CertificatePayloadDto {
                         encoding,
                         leaf: Base64Bytes(leaf_bytes),
                         chain: Vec::new(),
@@ -1974,7 +1974,7 @@ impl DesktopApp {
             let expires_at = if exp_raw.is_empty() {
                 None
             } else {
-                match vaelsguard_core::parse_rfc3339_micros(&exp_raw) {
+                match vaelguard_core::parse_rfc3339_micros(&exp_raw) {
                     Ok(t) => Some(t),
                     Err(e) => {
                         self.set_error(e);
@@ -2067,7 +2067,7 @@ impl DesktopApp {
             };
             let secret_id = detail.secret.id;
             let row_version = detail.secret.row_version;
-            let req = vaelsguard_core::api::UpdateSecretRequestDto {
+            let req = vaelguard_core::api::UpdateSecretRequestDto {
                 expected_row_version: row_version,
                 version_id: None,
                 path,
@@ -2092,7 +2092,7 @@ impl DesktopApp {
                 Err(e) => self.set_error(e),
             }
         } else {
-            let req = vaelsguard_core::api::CreateSecretRequestDto {
+            let req = vaelguard_core::api::CreateSecretRequestDto {
                 id: None,
                 version_id: None,
                 secret_kind: self.entry_kind,
@@ -2500,7 +2500,7 @@ impl DesktopApp {
             }
         });
         match res {
-            Ok(()) => self.set_info("Connected to remote vaelsguard-server."),
+            Ok(()) => self.set_info("Connected to remote vaelguard-server."),
             Err(e) => self.set_error(e),
         }
     }
@@ -2651,13 +2651,13 @@ fn litestream_yaml_is_safe(yaml: &str) -> bool {
     true
 }
 
-/// Build the Rune [`AppSpec`] for `vaelsguard-desktop`.
+/// Build the Rune [`AppSpec`] for `vaelguard-desktop`.
 #[must_use]
 pub fn app_spec() -> AppSpec<DesktopApp> {
     AppSpec {
         min_size: Some((900.0, 620.0)),
         on_key: Some(handle_global_key),
-        ..AppSpec::new("Vaelsguard", (1280.0, 820.0), DesktopApp::new, view)
+        ..AppSpec::new("Vaelguard", (1280.0, 820.0), DesktopApp::new, view)
     }
 }
 
@@ -2673,7 +2673,7 @@ fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Root Rune view builder for `vaelsguard-desktop`.
+/// Root Rune view builder for `vaelguard-desktop`.
 pub fn view(s: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
     let k = s.theme.kit();
     let mut overlays = Vec::new();
@@ -2824,7 +2824,7 @@ fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
     let mut bar = row()
         .key("header-bar")
         .role("toolbar")
-        .label("Vaelsguard Toolbar")
+        .label("Vaelguard Toolbar")
         .w_full()
         .h(52.0)
         .px(12.0)
@@ -2832,7 +2832,7 @@ fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> El {
         .center_y()
         .fill(c.bg_base)
         .child(
-            text("vaelsguard")
+            text("vaelguard")
                 .key("app-title")
                 .role("heading")
                 .level(1)
@@ -4452,7 +4452,7 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text("Shared Local Daemon (vaelsguard-daemon)")
+                            text("Shared Local Daemon (vaelguard-daemon)")
                                 .font(k.ty.ui_medium)
                                 .color(c.text_base)
                                 .grow(1.0),
@@ -4489,7 +4489,7 @@ fn build_local_unlock_panel(s: &DesktopApp, k: &Kit) -> El {
                         .child(
                             TextInput::new(&s.daemon_runtime_dir_edit)
                                 .label("Daemon Runtime Dir (optional)")
-                                .placeholder("Default $XDG_RUNTIME_DIR/vaelsguard")
+                                .placeholder("Default $XDG_RUNTIME_DIR/vaelguard")
                                 .width(None)
                                 .on_edit(|s: &mut DesktopApp| &mut s.daemon_runtime_dir_edit)
                                 .build(k)
@@ -6723,7 +6723,7 @@ fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
         .w_full()
         .gap(12.0)
         .child(
-            text("Remote vaelsguard-server")
+            text("Remote vaelguard-server")
                 .role("heading")
                 .level(2)
                 .font(heading_style())

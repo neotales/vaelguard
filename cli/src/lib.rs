@@ -1,4 +1,4 @@
-//! Shared library exports for `vaelsguard` CLI and its `cargo-fuzz` targets.
+//! Shared library exports for `vaelguard` CLI and its `cargo-fuzz` targets.
 
 #![forbid(unsafe_code)]
 

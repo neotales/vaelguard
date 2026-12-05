@@ -14,11 +14,11 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest, Sha256};
 use time::Duration;
 use url::Url;
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     CertMetaDto, CertMetaInputDto, CreateSecretRequestDto, FolderDto, KeyMetaDto, KeyMetaInputDto,
     SecretDetailDto, SecretLinkDto, SecretSummaryDto, UpdateSecretRequestDto, VaultPayloadDto,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AgentTokenConsumeResult,
     AttachmentMetaBody, AuditOutcome, CreateSecretRequest, CustomField, EncryptionMode,
     FolderLabelBody, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
@@ -32,7 +32,7 @@ use vaelsguard_core::{
     floor_micros, format_rfc3339_micros, parse_rfc3339_micros, validate_and_normalize_icon,
     validate_icon_id, validate_rp_id,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     BreachResult, CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE,
     FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor, LocalFactorInput,
     LocalPasswordParams, MAX_VGDB1_SLOTS, OpenLimits, SealConfig, TotpCode, VGDB1_FLAG_FIPS_MODE,
@@ -41,7 +41,7 @@ use vaelsguard_seal::{
     compute_totp_fips, open_vgdb1_container, seal_local_mk_with_manifest_fips, unlock_local_mk,
     validate_slot_label, validate_totp_alg_fips,
 };
-use vaelsguard_store_sqlite::{
+use vaelguard_store_sqlite::{
     BatchPersistGuard, FipsResealBatch, OpenOptions, RamSqlitePool, SqliteVaultStore,
     VaultSqlitePool, Vgdb1Persister, apply_fips_reseal_batch, list_raw_secret_versions_for_reseal,
     open_with_options, open_with_pool, verify_store_integrity_and_audit,
@@ -859,7 +859,7 @@ impl LocalVaultClient {
 
     pub(crate) async fn open_unlocked_vgdb1(
         path_ref: &Path,
-        header: vaelsguard_seal::Vgdb1Header,
+        header: vaelguard_seal::Vgdb1Header,
         container_bytes: Zeroizing<Vec<u8>>,
         matched_slot_id: Id,
         local_mk: KeyBytes,
@@ -1019,7 +1019,7 @@ impl LocalVaultClient {
                 let meta = f
                     .metadata()
                     .map_err(|_| ClientError::Io("failed stating plaintext .vgdb"))?;
-                if meta.len() < 100 || meta.len() > vaelsguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
+                if meta.len() < 100 || meta.len() > vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
                     return Err(ClientError::InvalidInput(
                         "plaintext .vgdb size out of bounds",
                     ));
@@ -1028,10 +1028,10 @@ impl LocalVaultClient {
                     .map_err(|_| ClientError::InvalidInput("plaintext .vgdb size overflow"))?;
                 let mut buf = Zeroizing::new(Vec::with_capacity(len_usize + 1));
                 std::io::Read::by_ref(&mut f)
-                    .take(vaelsguard_seal::MAX_VGDB1_PLAINTEXT_BYTES + 1)
+                    .take(vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES + 1)
                     .read_to_end(&mut buf)
                     .map_err(|_| ClientError::Io("failed reading plaintext .vgdb"))?;
-                if buf.len() as u64 > vaelsguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
+                if buf.len() as u64 > vaelguard_seal::MAX_VGDB1_PLAINTEXT_BYTES {
                     return Err(ClientError::InvalidInput(
                         "plaintext .vgdb exceeds 256 MiB limit",
                     ));
@@ -2482,7 +2482,7 @@ impl LocalVaultClient {
                     visibility: km.visibility,
                     algorithm: km.algorithm,
                     fingerprint: km.fingerprint,
-                    public_blob: km.public_blob.map(vaelsguard_core::api::Base64Bytes),
+                    public_blob: km.public_blob.map(vaelguard_core::api::Base64Bytes),
                     comment: km.comment,
                     revoked_at: km.revoked_at.map(format_rfc3339_micros).transpose()?,
                     row_version: km.row_version,
@@ -3484,7 +3484,7 @@ impl LocalVaultClient {
             plaintext.expose(),
         )?;
 
-        let meta_row = vaelsguard_core::VaultAttachmentMeta {
+        let meta_row = vaelguard_core::VaultAttachmentMeta {
             id: attachment_id,
             tenant_id: self.local_tenant_id,
             vault_id,
@@ -3622,7 +3622,7 @@ impl LocalVaultClient {
     }
 
     fn decrypt_attachment_meta(
-        m: &vaelsguard_core::VaultAttachmentMeta,
+        m: &vaelguard_core::VaultAttachmentMeta,
         dek: &KeyBytes,
         limits: &OpenLimits,
     ) -> Result<AttachmentMetaSummary, ClientError> {
@@ -4165,7 +4165,7 @@ impl LocalVaultClient {
                 visibility: km.visibility,
                 algorithm: km.algorithm,
                 fingerprint: km.fingerprint,
-                public_blob: km.public_blob.map(vaelsguard_core::api::Base64Bytes),
+                public_blob: km.public_blob.map(vaelguard_core::api::Base64Bytes),
                 comment: km.comment,
             })
         } else {
@@ -4445,7 +4445,7 @@ impl LocalVaultClient {
         let updated_payload = Payload::Extended {
             inner: Box::new(Payload::Login(login_body)),
             custom_fields,
-            hotp: Some(vaelsguard_core::HotpConfig {
+            hotp: Some(vaelguard_core::HotpConfig {
                 alg: hotp.alg,
                 digits: hotp.digits,
                 counter: hotp.counter,
@@ -5068,7 +5068,7 @@ pub fn parse_and_hash_agent_token(
     let prefix = std::str::from_utf8(&bytes[..16])
         .map_err(|_| ClientError::Forbidden)?
         .to_owned();
-    if vaelsguard_core::validate_token_prefix(&prefix).is_err() {
+    if vaelguard_core::validate_token_prefix(&prefix).is_err() {
         return Err(ClientError::Forbidden);
     }
     let hash = KeyBytes::new(Sha256::digest(bytes).into());
@@ -5093,7 +5093,7 @@ pub(crate) fn compute_passkey_blind_hmac(
 ) -> Result<[u8; 32], ClientError> {
     let hk = Hkdf::<Sha256>::new(None, dek.expose());
     let mut index_key = KeyBytes::zeroed();
-    hk.expand(b"vaelsguard-passkey-index-v1", index_key.expose_mut())
+    hk.expand(b"vaelguard-passkey-index-v1", index_key.expose_mut())
         .map_err(|_| ClientError::InvalidInput("hkdf expand failed"))?;
     let mut mac = Hmac::<Sha256>::new_from_slice(index_key.expose())
         .map_err(|_| ClientError::InvalidInput("hmac init failed"))?;
@@ -5160,7 +5160,7 @@ async fn unlock_slot_blocking(
 
 async fn unlock_vgdb1_slot_blocking(
     db_id: [u8; 16],
-    slot: &vaelsguard_seal::Vgdb1UnlockSlot,
+    slot: &vaelguard_seal::Vgdb1UnlockSlot,
     factors: &[LocalFactorInput<'_>],
     limits: OpenLimits,
 ) -> Result<KeyBytes, ClientError> {
@@ -5187,7 +5187,7 @@ async fn unlock_vgdb1_slot_blocking(
     .await
     .map_err(|_| ClientError::Io("local mk unlock task failed"))?
     .map_err(|e| match e {
-        vaelsguard_seal::SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
+        vaelguard_seal::SealError::FipsDisallowed(msg) => ClientError::FipsDisallowed(msg),
         _ => ClientError::AuthFailed,
     })
 }
@@ -5446,7 +5446,7 @@ fn is_unsafe_yaml_scalar_char(c: char) -> bool {
 }
 
 /// Generate a valid Litestream YAML configuration for continuous WAL replication of `db_path`
-/// to `replica_url` (e.g. `s3://bucket/path`, `file:///backups/vaelsguard`).
+/// to `replica_url` (e.g. `s3://bucket/path`, `file:///backups/vaelguard`).
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if `db_path` is non-UTF-8/empty/contains control bytes,

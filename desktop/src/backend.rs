@@ -1,6 +1,6 @@
 //! Unified async-backed desktop controller (`DesktopBackend`) bridging Rune UI state
-//! to [`vaelsguard_client::LocalVaultClient`], [`vaelsguard_daemon::DaemonClient`],
-//! [`vaelsguard_client::RemoteClient`], and [`vaelsguard_client::sync_vault`].
+//! to [`vaelguard_client::LocalVaultClient`], [`vaelguard_daemon::DaemonClient`],
+//! [`vaelguard_client::RemoteClient`], and [`vaelguard_client::sync_vault`].
 //!
 //! All decrypted secret payloads, passphrases, OTP codes, generated secrets, passkey private
 //! keys, `vgc_*` tokens, and API keys are stored strictly in zeroizing, `Debug`-redacted
@@ -18,12 +18,12 @@ use ed25519_dalek::SigningKey;
 use p256::SecretKey as P256SecretKey;
 use zeroize::Zeroizing;
 
-use vaelsguard_client::{
+use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, AttachmentMetaSummary, ClientError, ClipboardBackend,
     ClipboardDigestMode, DbProfile, DetectedContainer, Fido2PrfProvider, Fido2TokenCliProvider,
     InMemoryClipboard, InitVgdbOptions, KeyringPurpose, LocalVaultClient, MergeReport,
     MergeStrategy, OsKeyringProvider, ProviderUnlockInputs, RemoteClient, SyncReport,
-    SystemKeyringProvider, TimedClipboard, UnlockSlotHint, VaelsguardConfig, VgdbContainerMode,
+    SystemKeyringProvider, TimedClipboard, UnlockSlotHint, VaelguardConfig, VgdbContainerMode,
     YkmanCliProvider, YubiKeyProvider, check_password_offline_for_mode, default_config_path,
     export_vault_age as client_export_vault_age, generate_litestream_config,
     import_vault_age as client_import_vault_age, list_unlock_slot_hints,
@@ -32,14 +32,14 @@ use vaelsguard_client::{
     store_unlock_password_in_keyring, sync_vault, unlock_with_required_providers_with_options,
     upsert_slot_factor_hint, validate_config_path,
 };
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     ApiKeyMetaDto, AuditEntryDto, CertMetaInputDto, CreateApiKeyRequestDto, CreateSecretRequestDto,
     CreateVaultRequestDto, CustomFieldKindDto, FolderDto, KeyFormatDto, KeyMetaInputDto,
     MeResponseDto, MemberDto, RevealSecretResponseDto, RoleDto, SecretDetailDto, SecretSummaryDto,
     SecretVersionMetaDto, SshKeyAlgDto, SshPrivateKeyDto, SystemStatusDto, TotpAlgDto,
     UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AuditOutcome, CertEncoding, CustomField, CustomFieldKind, EncryptionMode,
     GrantEffect, HotpConfig, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage,
     KeyVisibility, LocalFactorKind, MAX_ATTACHMENT_BYTES, MAX_ICON_BYTES, PasskeyAlg, PasskeyBody,
@@ -48,17 +48,17 @@ use vaelsguard_core::{
     VaultLocalUnlockSlot, VaultSecretKind, VaultSecretTag, VaultSlug, VaultStore, floor_micros,
     format_rfc3339_micros, parse_rfc3339_micros, validate_agent_policy,
 };
-use vaelsguard_daemon::{
+use vaelguard_daemon::{
     AgentPolicyDto, DaemonClient, DaemonError, DaemonRequest, DaemonResponse, PingStatus,
     PolicyUpsertInput, UnlockedDbDto, WireFactorInput,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     BreachResult, CipherId, FactorManifest, GeneratedSecret, LocalFactorDescriptor,
     LocalFactorInput, LocalPasswordParams, PassphraseGenConfig, PasswordGenConfig, TotpCode,
     Vgdb1CipherSuite, generate_passphrase, generate_password, seal_local_mk_with_manifest,
     yubikey_domain_challenge,
 };
-use vaelsguard_store_sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
+use vaelguard_store_sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
 
 /// Maximum permitted `.vgdb` source file size (`256 MiB`) for `merge_vgdb_file`.
 const MAX_MERGE_VGDB_BYTES: usize = 256 * 1024 * 1024;
@@ -68,10 +68,10 @@ const READ_CHUNK_BYTES: usize = 8192;
 /// Active backend target mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendMode {
-    /// Local-first `.vgdb` SQLite vault mode (direct or via shared `vaelsguard-daemon`).
+    /// Local-first `.vgdb` SQLite vault mode (direct or via shared `vaelguard-daemon`).
     #[default]
     Local,
-    /// Remote `vaelsguard-server` HTTP API mode.
+    /// Remote `vaelguard-server` HTTP API mode.
     Remote,
 }
 
@@ -361,10 +361,10 @@ impl RevealedSecret {
             Payload::Secret(s) => (
                 VaultSecretKind::Secret,
                 match s {
-                    vaelsguard_core::SecretBody::Opaque(value) => {
+                    vaelguard_core::SecretBody::Opaque(value) => {
                         RevealedPayload::SecretOpaque { value }
                     }
-                    vaelsguard_core::SecretBody::KvFields(fields) => RevealedPayload::SecretKv {
+                    vaelguard_core::SecretBody::KvFields(fields) => RevealedPayload::SecretKv {
                         fields: fields
                             .into_iter()
                             .map(|f| RevealedSecretField {
@@ -402,7 +402,7 @@ impl RevealedSecret {
             ),
             Payload::Key(k) => {
                 let revealed_key = match k.format {
-                    vaelsguard_core::KeyBodyFormat::GenericRaw(bytes) => RevealedPayload::Key {
+                    vaelguard_core::KeyBodyFormat::GenericRaw(bytes) => RevealedPayload::Key {
                         key_usage: k.key_usage,
                         visibility: k.visibility,
                         algorithm: k.algorithm,
@@ -410,20 +410,20 @@ impl RevealedSecret {
                         comment: None,
                         private_material: Some(bytes),
                     },
-                    vaelsguard_core::KeyBodyFormat::SshParsed {
+                    vaelguard_core::KeyBodyFormat::SshParsed {
                         pub_blob,
                         comment,
                         private,
                         ..
                     } => {
                         let private_material = private.map(|p| match p {
-                            vaelsguard_core::SshPrivateKey::Ed25519 { seed } => {
+                            vaelguard_core::SshPrivateKey::Ed25519 { seed } => {
                                 SecretBytes::from_slice(seed.expose())
                             }
-                            vaelsguard_core::SshPrivateKey::EcdsaNistP256 { scalar } => {
+                            vaelguard_core::SshPrivateKey::EcdsaNistP256 { scalar } => {
                                 SecretBytes::from_slice(scalar.expose())
                             }
-                            vaelsguard_core::SshPrivateKey::Rsa { p_be, .. } => p_be,
+                            vaelguard_core::SshPrivateKey::Rsa { p_be, .. } => p_be,
                         });
                         RevealedPayload::Key {
                             key_usage: k.key_usage,
@@ -500,12 +500,12 @@ impl RevealedSecret {
         let mut custom_fields_raw: Vec<RevealedCustomField> = Vec::new();
         let payload = match dto {
             VaultPayloadDto::Secret(s) => match s {
-                vaelsguard_core::api::SecretPayloadDto::Opaque { value } => {
+                vaelguard_core::api::SecretPayloadDto::Opaque { value } => {
                     RevealedPayload::SecretOpaque {
                         value: value.into_inner(),
                     }
                 }
-                vaelsguard_core::api::SecretPayloadDto::KvFields { fields } => {
+                vaelguard_core::api::SecretPayloadDto::KvFields { fields } => {
                     RevealedPayload::SecretKv {
                         fields: fields
                             .into_iter()
@@ -539,7 +539,7 @@ impl RevealedSecret {
                     urls: l
                         .urls
                         .into_iter()
-                        .map(vaelsguard_core::api::WireSecretText::into_inner)
+                        .map(vaelguard_core::api::WireSecretText::into_inner)
                         .collect(),
                     totp_secret: l.totp.map(|t| t.secret.into_inner()),
                     notes: l.notes.into_inner(),
@@ -604,7 +604,7 @@ impl RevealedSecret {
                     tags: n
                         .tags
                         .into_iter()
-                        .map(vaelsguard_core::api::WireSecretText::into_inner)
+                        .map(vaelguard_core::api::WireSecretText::into_inner)
                         .collect(),
                 }
             }
@@ -900,8 +900,8 @@ pub struct VaultSummary {
     pub sync_seq: u64,
 }
 
-impl From<vaelsguard_core::Vault> for VaultSummary {
-    fn from(v: vaelsguard_core::Vault) -> Self {
+impl From<vaelguard_core::Vault> for VaultSummary {
+    fn from(v: vaelguard_core::Vault) -> Self {
         Self {
             id: v.id,
             slug: v.slug.as_str().to_owned(),
@@ -946,7 +946,7 @@ pub struct AuditSummary {
 }
 
 impl AuditSummary {
-    fn from_local(a: vaelsguard_core::VaultAudit) -> Result<Self, ClientError> {
+    fn from_local(a: vaelguard_core::VaultAudit) -> Result<Self, ClientError> {
         Ok(Self {
             chain_seq: a.chain_seq,
             action: a.action,
@@ -991,7 +991,7 @@ pub fn classify_expiry(expires_at: Option<&str>) -> ExpiryState {
     let Ok(exp) = parse_rfc3339_micros(raw) else {
         return ExpiryState::None;
     };
-    let now = vaelsguard_core::Timestamp::now_utc();
+    let now = vaelguard_core::Timestamp::now_utc();
     if exp <= now {
         ExpiryState::Expired
     } else if exp <= now + time::Duration::days(30) {
@@ -1541,12 +1541,12 @@ fn current_unix_secs() -> u64 {
         .as_secs()
 }
 
-/// Unified desktop controller bridging Local `.vgdb` vaults, shared `vaelsguard-daemon`,
+/// Unified desktop controller bridging Local `.vgdb` vaults, shared `vaelguard-daemon`,
 /// Remote HTTP server, `age` export/import, `.vgdb` merge, and Agent Policies.
 pub struct DesktopBackend {
     mode: BackendMode,
     config_path: Option<PathBuf>,
-    config: VaelsguardConfig,
+    config: VaelguardConfig,
     active_db_alias: Option<String>,
     local: Option<LocalVaultClient>,
     local_db_path: Option<PathBuf>,
@@ -1944,13 +1944,13 @@ impl DesktopBackend {
         self.local.as_ref().is_some_and(|c| !c.is_locked())
     }
 
-    /// Returns `true` if connected to a local `vaelsguard-daemon`.
+    /// Returns `true` if connected to a local `vaelguard-daemon`.
     #[must_use]
     pub const fn is_daemon_connected(&self) -> bool {
         self.daemon.is_some()
     }
 
-    /// Returns `true` if an unlocked database session is held via the connected `vaelsguard-daemon`.
+    /// Returns `true` if an unlocked database session is held via the connected `vaelguard-daemon`.
     #[must_use]
     pub fn is_daemon_unlocked(&self) -> bool {
         self.use_daemon && self.daemon.is_some() && self.daemon_unlocked
@@ -1967,7 +1967,7 @@ impl DesktopBackend {
         self.use_daemon = enabled;
     }
 
-    /// Most recent `PingStatus` from `vaelsguard-daemon`.
+    /// Most recent `PingStatus` from `vaelguard-daemon`.
     #[must_use]
     pub const fn daemon_ping(&self) -> Option<&PingStatus> {
         self.daemon_ping.as_ref()
@@ -2362,7 +2362,7 @@ impl DesktopBackend {
         self.wipe_active_view_cache();
     }
 
-    /// Lock the active database session in the shared `vaelsguard-daemon` (if connected) and
+    /// Lock the active database session in the shared `vaelguard-daemon` (if connected) and
     /// clear the daemon clipboard before locking local state.
     ///
     /// # Errors
@@ -2486,7 +2486,7 @@ impl DesktopBackend {
     pub fn load_config_from(
         &mut self,
         path: impl AsRef<Path>,
-    ) -> Result<&VaelsguardConfig, ClientError> {
+    ) -> Result<&VaelguardConfig, ClientError> {
         let p = path.as_ref();
         validate_config_path(p)?;
         let cfg = load_config(p)?;
@@ -2502,9 +2502,9 @@ impl DesktopBackend {
         Ok(&self.config)
     }
 
-    /// Borrow the loaded non-secret [`VaelsguardConfig`].
+    /// Borrow the loaded non-secret [`VaelguardConfig`].
     #[must_use]
-    pub const fn config(&self) -> &VaelsguardConfig {
+    pub const fn config(&self) -> &VaelguardConfig {
         &self.config
     }
 
@@ -2520,7 +2520,7 @@ impl DesktopBackend {
         self.active_db_alias.as_deref()
     }
 
-    /// Persist current [`VaelsguardConfig`] to `config_path` (creating `0700` dir / `0600` file).
+    /// Persist current [`VaelguardConfig`] to `config_path` (creating `0700` dir / `0600` file).
     ///
     /// # Errors
     /// Returns [`ClientError`] if no config path is resolvable or saving fails.
@@ -2532,7 +2532,7 @@ impl DesktopBackend {
         save_config(&path, &self.config)
     }
 
-    /// Attach an existing `.vgdb` file under `alias` in [`VaelsguardConfig`] and persist `config.json`.
+    /// Attach an existing `.vgdb` file under `alias` in [`VaelguardConfig`] and persist `config.json`.
     ///
     /// # Errors
     /// Returns [`ClientError`] if alias/path is invalid or saving fails.
@@ -2573,7 +2573,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Remove a `.vgdb` profile alias from [`VaelsguardConfig`].
+    /// Remove a `.vgdb` profile alias from [`VaelguardConfig`].
     ///
     /// # Errors
     /// Returns [`ClientError::NotFound`] if the alias does not exist, or [`ClientError`] on save error.
@@ -2635,10 +2635,10 @@ impl DesktopBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Shared Local Daemon Connection (`vaelsguard-daemon`)
+    // Shared Local Daemon Connection (`vaelguard-daemon`)
     // -----------------------------------------------------------------------
 
-    /// Connect to a running `vaelsguard-daemon` via `DaemonClient::connect_human` (or `connect_human_default`).
+    /// Connect to a running `vaelguard-daemon` via `DaemonClient::connect_human` (or `connect_human_default`).
     ///
     /// # Errors
     /// Returns [`ClientError`] on missing `daemon.token`, socket unavailability, or peer UID mismatch.
@@ -2682,7 +2682,7 @@ impl DesktopBackend {
         Ok(ping)
     }
 
-    /// Disconnect from `vaelsguard-daemon` (without shutting down the daemon itself) and lock
+    /// Disconnect from `vaelguard-daemon` (without shutting down the daemon itself) and lock
     /// the local session so all cached vault/policy/icon state is cleared.
     pub fn disconnect_daemon(&mut self) {
         self.daemon = None;
@@ -2717,7 +2717,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Place a secret on the shared `vaelsguard-daemon` timed clipboard (`daemon.sock`).
+    /// Place a secret on the shared `vaelguard-daemon` timed clipboard (`daemon.sock`).
     ///
     /// # Errors
     /// Returns [`ClientError`] if daemon is disconnected or IPC fails.
@@ -2740,7 +2740,7 @@ impl DesktopBackend {
         Ok(())
     }
 
-    /// Clear the shared `vaelsguard-daemon` timed clipboard immediately.
+    /// Clear the shared `vaelguard-daemon` timed clipboard immediately.
     ///
     /// # Errors
     /// Returns [`ClientError`] if daemon is disconnected or IPC fails.
@@ -3093,7 +3093,7 @@ impl DesktopBackend {
             let salt = push_salt()?;
             let cli_fido = if self.fido2_provider.is_none() {
                 Some(Fido2TokenCliProvider::new(
-                    "vaelsguard.local",
+                    "vaelguard.local",
                     "/dev/hidraw0",
                 )?)
             } else {
@@ -3263,7 +3263,7 @@ impl DesktopBackend {
                         slot_id,
                         f_idx,
                         LocalFactorKind::Fido2HmacSecret,
-                        &format!(r#"{{"rp_id":"vaelsguard.local","credential_id":"{cred_hex}"}}"#),
+                        &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
                     )
                     .await?;
                 }
@@ -3310,7 +3310,7 @@ impl DesktopBackend {
                         client.active_slot_id(),
                         f_idx,
                         LocalFactorKind::Fido2HmacSecret,
-                        &format!(r#"{{"rp_id":"vaelsguard.local","credential_id":"{cred_hex}"}}"#),
+                        &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
                     )
                     .await
                     {
@@ -3511,7 +3511,7 @@ impl DesktopBackend {
     }
 
     /// Unlock an existing `.vgdb` database using multi-factor providers (`Password`, `KeyFile`,
-    /// `OsKeyring`, `YubiKey`, `Fido2Prf`, `Recovery`) OR through the connected `vaelsguard-daemon`.
+    /// `OsKeyring`, `YubiKey`, `Fido2Prf`, `Recovery`) OR through the connected `vaelguard-daemon`.
     ///
     /// # Errors
     /// Returns [`ClientError`] on discovery, provider, or authentication failure.
@@ -3547,7 +3547,7 @@ impl DesktopBackend {
         .await
     }
 
-    /// Unlock an existing `.vgdb` database using multi-factor providers or `vaelsguard-daemon`
+    /// Unlock an existing `.vgdb` database using multi-factor providers or `vaelguard-daemon`
     /// with optional strict `require_fips` policy enforcement.
     ///
     /// Automatically inspects `Vgdb1Header::decode_unverified` (via
@@ -3661,7 +3661,7 @@ impl DesktopBackend {
 
         let cli_fido = if use_fido2 && self.fido2_provider.is_none() {
             Some(Fido2TokenCliProvider::new(
-                "vaelsguard.local",
+                "vaelguard.local",
                 "/dev/hidraw0",
             )?)
         } else {
@@ -3977,7 +3977,7 @@ impl DesktopBackend {
             .create_group(vault_id, parent_id, name, icon, notes)
             .await?;
         if let Some(icon_id) = icon
-            && vaelsguard_core::validate_icon_id(icon_id).is_ok()
+            && vaelguard_core::validate_icon_id(icon_id).is_ok()
             && local
                 .set_group_icon(vault_id, created.id, Some(icon_id), created.row_version)
                 .await
@@ -5174,7 +5174,7 @@ impl DesktopBackend {
     // Remote Server Mode
     // -----------------------------------------------------------------------
 
-    /// Connect to a remote `vaelsguard-server` using email and password (`session + CSRF`).
+    /// Connect to a remote `vaelguard-server` using email and password (`session + CSRF`).
     ///
     /// # Errors
     /// Returns [`ClientError`] if URL is invalid, credentials fail, or server is unreachable.
@@ -5189,7 +5189,7 @@ impl DesktopBackend {
         self.finish_remote_connect(client).await
     }
 
-    /// Connect to a remote `vaelsguard-server` using a Bearer API key.
+    /// Connect to a remote `vaelguard-server` using a Bearer API key.
     ///
     /// # Errors
     /// Returns [`ClientError`] if URL/API key is invalid or server rejects authentication.
@@ -5837,7 +5837,7 @@ impl DesktopBackend {
     }
 
     /// Create a local entry directly from a domain [`Payload`] (supporting all 6 kinds, custom
-    /// fields, HOTP, group assignment, and icon ID) — routed through `vaelsguard-daemon`
+    /// fields, HOTP, group assignment, and icon ID) — routed through `vaelguard-daemon`
     /// (`DaemonRequest::PutSecret`) when connected in daemon-only mode.
     ///
     /// # Errors
@@ -5960,7 +5960,7 @@ impl DesktopBackend {
     }
 
     /// Update a local entry directly from a domain [`Payload`], appending a new encrypted version
-    /// — routed through `vaelsguard-daemon` (`DaemonRequest::PutSecret`) when connected in
+    /// — routed through `vaelguard-daemon` (`DaemonRequest::PutSecret`) when connected in
     /// daemon-only mode.
     ///
     /// # Errors

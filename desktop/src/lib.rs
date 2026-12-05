@@ -1,7 +1,7 @@
-//! Native Rust themeable desktop client (`vaelsguard-desktop`) powered by Rune (`anomalyco/rune`).
+//! Native Rust themeable desktop client (`vaelguard-desktop`) powered by Rune (`anomalyco/rune`).
 //!
 //! Provides:
-//! - [`theme`]: OKLCH-driven theme engine with **Vaelsguard Dark**, **Vaelsguard Light**,
+//! - [`theme`]: OKLCH-driven theme engine with **Vaelguard Dark**, **Vaelguard Light**,
 //!   **High Contrast**, and validated custom JSON theme loading.
 //! - [`backend`]: Unified async-backed [`DesktopBackend`] bridging `LocalVaultClient`,
 //!   `RemoteClient`, and `sync_vault` with strict zeroization.

@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use time::Duration;
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
     CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
     CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
@@ -32,7 +32,7 @@ use vaelsguard_core::api::{
     SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto, UnlockRequestDto,
     UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AuditOutcome, CreateSecretRequest, EncryptionMode, EvalGrantRequest,
     FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyBody, KeyBodyFormat,
     KeyBytes, KeyStatus, Payload, PayloadCodec, PrincipalKind, PutSecretVersionRequest, SecretBody,
@@ -42,7 +42,7 @@ use vaelsguard_core::{
     VaultSecretKind, VaultSecretLink, VaultSecretVersion, VaultSlug, VaultStore, floor_micros,
     format_rfc3339_micros, parse_rfc3339_micros, validate_uuid_v7,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 };
 use zeroize::Zeroizing;
@@ -1385,7 +1385,7 @@ fn make_server_kek_slot(
     now: Timestamp,
 ) -> Result<VaultKeySlot, Response> {
     let slot_id = Id::now_v7();
-    let body = PayloadCodec::encode(&Payload::WrappedDek(vaelsguard_core::WrappedDekBody {
+    let body = PayloadCodec::encode(&Payload::WrappedDek(vaelguard_core::WrappedDekBody {
         dek: KeyBytes::new(*dek.expose()),
     }))
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
@@ -2682,7 +2682,7 @@ fn build_key_meta(
     vault_id: Id,
     secret_id: Id,
     payload: Option<&Payload>,
-    key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
+    key_meta_in: Option<&vaelguard_core::api::KeyMetaInputDto>,
     now: Timestamp,
 ) -> Result<VaultKeyMeta, Response> {
     if let Some(km) = key_meta_in {
@@ -2741,7 +2741,7 @@ fn build_cert_meta(
     vault_id: Id,
     secret_id: Id,
     payload: Option<&Payload>,
-    cm: &vaelsguard_core::api::CertMetaInputDto,
+    cm: &vaelguard_core::api::CertMetaInputDto,
     now: Timestamp,
 ) -> Result<VaultCertMeta, Response> {
     let (encoding, default_fp) = match payload {
@@ -2786,8 +2786,8 @@ fn build_aux_meta_from_payload(
     secret_id: Id,
     secret_kind: VaultSecretKind,
     payload: Option<&Payload>,
-    key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
-    cert_meta_in: Option<&vaelsguard_core::api::CertMetaInputDto>,
+    key_meta_in: Option<&vaelguard_core::api::KeyMetaInputDto>,
+    cert_meta_in: Option<&vaelguard_core::api::CertMetaInputDto>,
     now: Timestamp,
 ) -> Result<(Option<VaultKeyMeta>, Option<VaultCertMeta>), Response> {
     let key_meta = match secret_kind {
@@ -2816,7 +2816,7 @@ fn convert_login_index(
     tenant_id: Id,
     vault_id: Id,
     secret_id: Id,
-    entries: Vec<vaelsguard_core::api::LoginIndexInputDto>,
+    entries: Vec<vaelguard_core::api::LoginIndexInputDto>,
 ) -> Result<Vec<VaultLoginIndex>, Response> {
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
@@ -2879,8 +2879,8 @@ async fn prepare_secret_crypto(
     inner_metadata_cipher: Option<Base64Bytes>,
     req_dek_id: Option<Id>,
     req_dek_epoch: Option<u32>,
-    key_meta_in: Option<&vaelsguard_core::api::KeyMetaInputDto>,
-    cert_meta_in: Option<&vaelsguard_core::api::CertMetaInputDto>,
+    key_meta_in: Option<&vaelguard_core::api::KeyMetaInputDto>,
+    cert_meta_in: Option<&vaelguard_core::api::CertMetaInputDto>,
     now: Timestamp,
 ) -> Result<SealedSecretParts, Response> {
     match vault.encryption_mode {
@@ -4057,7 +4057,7 @@ async fn reveal_typed_secret_version(
 }
 
 fn version_meta_to_dto(
-    m: vaelsguard_core::VaultSecretVersionMeta,
+    m: vaelguard_core::VaultSecretVersionMeta,
 ) -> Result<SecretVersionMetaDto, Response> {
     let Ok(created_at) = fmt_ts(m.created_at) else {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));

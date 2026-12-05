@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
-use vaelsguard_client::{
+use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, ClipboardBackend as _, ClipboardDigestMode,
     DetectedContainer, DotenvValue, InMemoryClipboard, InitVgdbOptions, LocalVaultClient,
     MergeStrategy, ProviderUnlockInputs, SHELL_CONFIG_FILENAME, ShellTrustStatus, ShellTrustStore,
@@ -16,12 +16,12 @@ use vaelsguard_client::{
     save_shell_trust_store, sidecar_lock_path, sniff_container_format, sync_vault,
     unlock_with_required_providers_with_options, validate_shell_env_var,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, KeyBody, KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LocalFactorKind, LoginBody,
     PasskeyAlg, PasskeyBody, Payload, SecretBody, SecretBytes, SecretText, SshKeyAlg,
     SshPrivateKey, Timestamp, TotpAlg, TotpConfig, VaultKind, VaultSecretKind, floor_micros,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     LocalFactorInput, LocalPasswordParams, OtpAuthUri, SealConfig, SealError, VGDB1_FLAG_FIPS_MODE,
     VGDB1_MAGIC, Vgdb1CipherSuite, Vgdb1KdfPolicy, combine_factors_and_seal_local_mk_fips,
     compute_totp_fips,
@@ -168,20 +168,20 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
 
     // 1. Disallow Argon2id & XChaCha20 at seal boundary + FIPS KDF combinator.
     let sealed_nonfips = SealConfig::symmetric_default();
-    let test_aad = vaelsguard_seal::ContextAad::local_mk(&[1u8; 16], Id::now_v7(), &[2u8; 32], 1)
-        .expect("aad");
-    let fips_open_err = vaelsguard_seal::VgEnvelope::seal(
+    let test_aad =
+        vaelguard_seal::ContextAad::local_mk(&[1u8; 16], Id::now_v7(), &[2u8; 32], 1).expect("aad");
+    let fips_open_err = vaelguard_seal::VgEnvelope::seal(
         &sealed_nonfips,
-        vaelsguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7u8; 32])),
-        &vaelsguard_seal::HeaderExt::default(),
+        vaelguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7u8; 32])),
+        &vaelguard_seal::HeaderExt::default(),
         &test_aad,
         b"hello",
     )
     .expect("seal standard");
-    let open_fips_res = vaelsguard_seal::VgEnvelope::open(
-        vaelsguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7u8; 32])),
-        vaelsguard_seal::KeyKind::SymmetricKey,
-        &vaelsguard_seal::OpenLimits::fips(),
+    let open_fips_res = vaelguard_seal::VgEnvelope::open(
+        vaelguard_seal::KeyMaterial::Symmetric(&KeyBytes::new([7u8; 32])),
+        vaelguard_seal::KeyKind::SymmetricKey,
+        &vaelguard_seal::OpenLimits::fips(),
         &test_aad,
         &fips_open_err,
     );
@@ -410,7 +410,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
         Err(ClientError::FipsDisallowed(_))
     ));
 
-    let remote = vaelsguard_client::RemoteClient::new("http://127.0.0.1:9").unwrap();
+    let remote = vaelguard_client::RemoteClient::new("http://127.0.0.1:9").unwrap();
     let sync_err = sync_vault(&fips_client, vault.id, &remote, Id::now_v7())
         .await
         .expect_err("sync_vault must be rejected in FIPS");
@@ -666,7 +666,7 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
         .expect_err("stale writer2 commit must fail with Conflict");
     assert!(matches!(
         err,
-        ClientError::Conflict | ClientError::Store(vaelsguard_core::StoreError::Conflict)
+        ClientError::Conflict | ClientError::Store(vaelguard_core::StoreError::Conflict)
     ));
 
     // Sidecar lockfile path matches spec `<parent>/.<name>.vgdb.lock`.
@@ -769,7 +769,7 @@ EMPTY_VAL=\n";
 
     // NUL bytes and oversized files must be rejected.
     assert!(parse_dotenv_bytes(b"FOO=bar\0baz\n").is_err());
-    let oversized = vec![b'A'; vaelsguard_client::MAX_DOTENV_BYTES + 1];
+    let oversized = vec![b'A'; vaelguard_client::MAX_DOTENV_BYTES + 1];
     assert!(parse_dotenv_bytes(&oversized).is_err());
 }
 
@@ -795,16 +795,16 @@ APP_ENV = "staging"
     assert_eq!(parsed.vault.as_deref(), Some("app"));
     assert_eq!(parsed.env.len(), 2);
 
-    // Unknown fields and blocked env vars in `.vaelsguard.toml` must fail closed.
+    // Unknown fields and blocked env vars in `.vaelguard.toml` must fail closed.
     assert!(parse_shell_config_toml(b"unknown_key = 1\n").is_err());
-    assert!(parse_shell_config_toml(b"[env]\n__VAELSGUARD_X = '1'\n").is_err());
+    assert!(parse_shell_config_toml(b"[env]\n__VAELGUARD_X = '1'\n").is_err());
 
     // Blocked env vars: spec §3.3 full matrix.
     for blocked in [
         "PATH",
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
-        "__VAELSGUARD_EXPORTED",
+        "__VAELGUARD_EXPORTED",
         "BASH_FUNC_foo",
         "LC_ALL",
         "NU_PLUGIN",
@@ -861,7 +861,7 @@ APP_ENV = "staging"
     assert_eq!(loaded, store);
     assert!(parse_shell_trust_json(b"{\"entries\":[{\"config_path\":\"/a\",\"sha256_hex\":\"bad\",\"trusted_at\":\"2026-01-01T00:00:00Z\"}]}").is_err());
 
-    // Item 6: untrust_path works even after `.vaelsguard.toml` has been deleted, and duplicate config_path is rejected.
+    // Item 6: untrust_path works even after `.vaelguard.toml` has been deleted, and duplicate config_path is rejected.
     std::fs::remove_file(&cfg_path).unwrap();
     assert!(store.untrust_path(&cfg_dir));
     assert_eq!(store.entries, Vec::new());
@@ -888,7 +888,7 @@ fn dotenv_rejects_bare_cr_in_comments_and_bounds_64kib_without_realloc() {
     ));
 
     // Exact 64 KiB value accepted; 64 KiB + 1 rejected.
-    let max_val = "A".repeat(vaelsguard_client::MAX_DOTENV_VALUE_BYTES);
+    let max_val = "A".repeat(vaelguard_client::MAX_DOTENV_VALUE_BYTES);
     let ok_buf = format!("BIG=\"{max_val}\"\n");
     let entries = parse_dotenv_bytes(ok_buf.as_bytes()).expect("exact 64 KiB value allowed");
     assert_eq!(entries.len(), 1);
@@ -902,13 +902,13 @@ fn dotenv_rejects_bare_cr_in_comments_and_bounds_64kib_without_realloc() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_and_cas() {
-    use vaelsguard_client::vgdb1_io::{Vgdb1DiskPersister, build_vgdb1_slots_from_rows};
-    use vaelsguard_core::{KeyStatus, StoreError, VaultLocalUnlockSlot};
-    use vaelsguard_seal::{
+    use vaelguard_client::vgdb1_io::{Vgdb1DiskPersister, build_vgdb1_slots_from_rows};
+    use vaelguard_core::{KeyStatus, StoreError, VaultLocalUnlockSlot};
+    use vaelguard_seal::{
         DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest, MAX_VGDB1_HEADER_BYTES, OpenLimits,
         VGDB1_FIXED_HEADER_LEN, VGDB1_HEADER_MAC_LEN, Vgdb1CipherSuite, YubiKeyResponse,
     };
-    use vaelsguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
+    use vaelguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
 
     let dir = tempfile::tempdir().unwrap();
 
@@ -921,7 +921,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let fido_inputs: [LocalFactorInput<'_>; 8] =
         std::array::from_fn(|idx| LocalFactorInput::Fido2HmacSecret(&fido_keys[idx]));
     let fido_descs =
-        vec![vaelsguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt: [0x11u8; 32] }; 8];
+        vec![vaelguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt: [0x11u8; 32] }; 8];
     let fido_manifest = FactorManifest {
         descriptors: fido_descs,
     };
@@ -936,7 +936,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let avail = MAX_VGDB1_HEADER_BYTES;
     for i in 0..64u8 {
         let slot_id = if i == 0 { root_id } else { Id::now_v7() };
-        let (m_bytes, w_bytes) = vaelsguard_seal::seal_local_mk_with_manifest_fips(
+        let (m_bytes, w_bytes) = vaelguard_seal::seal_local_mk_with_manifest_fips(
             &db_id,
             slot_id,
             1,
@@ -952,7 +952,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
             let h_cost = 4 + big_hint_json.len();
             if total_bytes + slot_cost + h_cost <= avail {
                 slot_cost += h_cost;
-                slot_hints.push(vaelsguard_core::VaultLocalFactorHint {
+                slot_hints.push(vaelguard_core::VaultLocalFactorHint {
                     slot_id,
                     factor_idx: f_idx,
                     factor_kind: LocalFactorKind::Fido2HmacSecret,
@@ -993,7 +993,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
                 "b".repeat(cred_len)
             );
             assert_eq!(exact_hint.len(), hint_overhead + cred_len);
-            hint_rows.push(vaelsguard_core::VaultLocalFactorHint {
+            hint_rows.push(vaelguard_core::VaultLocalFactorHint {
                 slot_id: target_slot_id,
                 factor_idx: u8::try_from(used_idx).unwrap(),
                 factor_kind: LocalFactorKind::Fido2HmacSecret,
@@ -1017,8 +1017,8 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let (_, built_slots) =
         build_vgdb1_slots_from_rows(&rows, &hint_rows, Some(db_id), true, Vgdb1KdfPolicy::Fips)
             .expect("header at == MAX_VGDB1_HEADER_BYTES must build");
-    let sealed_exact = vaelsguard_seal::seal_vgdb1_container(
-        &vaelsguard_seal::Vgdb1SealParams {
+    let sealed_exact = vaelguard_seal::seal_vgdb1_container(
+        &vaelguard_seal::Vgdb1SealParams {
             flags: VGDB1_FLAG_FIPS_MODE,
             cipher_suite: Vgdb1CipherSuite::Aes256CtrHmacSha256,
             kdf_policy: Vgdb1KdfPolicy::Fips,
@@ -1031,7 +1031,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         b"SQLite format 3\0",
     )
     .expect("seal_vgdb1_container must accept exact 28-byte budget");
-    let hdr_exact = vaelsguard_seal::Vgdb1Header::decode_unverified(&sealed_exact).unwrap();
+    let hdr_exact = vaelguard_seal::Vgdb1Header::decode_unverified(&sealed_exact).unwrap();
     assert_eq!(hdr_exact.header_len as usize, MAX_VGDB1_HEADER_BYTES);
 
     let mut overflow_rows = rows;
@@ -1072,7 +1072,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let orig_manifest =
         FactorManifest::decode(&orig_slots[0].factor_manifest, &OpenLimits::standard()).unwrap();
     let orig_fido_salt = match &orig_manifest.descriptors[1] {
-        vaelsguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt } => *salt,
+        vaelguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt } => *salt,
         other => panic!("expected Fido2HmacSecret, got {other:?}"),
     };
     let v_plain = c_plain
@@ -1118,7 +1118,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     let upgraded_manifest =
         FactorManifest::decode(&hdr.unlock_slots[0].factor_manifest, &OpenLimits::fips()).unwrap();
     let upgraded_fido_salt = match &upgraded_manifest.descriptors[1] {
-        vaelsguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt } => *salt,
+        vaelguard_seal::LocalFactorDescriptor::Fido2HmacSecret { salt } => *salt,
         other => panic!("expected Fido2HmacSecret, got {other:?}"),
     };
     assert_eq!(
@@ -1206,7 +1206,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
 
 #[tokio::test]
 async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
-    use vaelsguard_client::generate_litestream_config;
+    use vaelguard_client::generate_litestream_config;
 
     // 1. TimedClipboard always uses HMAC-SHA256 regardless of constructor or set_digest_mode.
     let backend = Arc::new(InMemoryClipboard::new());

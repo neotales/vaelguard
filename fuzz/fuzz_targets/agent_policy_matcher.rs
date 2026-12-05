@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{
+use vaelguard_core::{
     AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, GrantEffect, Id, KeyBytes,
     LocalFactorKind, VaultAgentPolicy, VaultAgentToken, VaultPath, evaluate_agent_policies,
     parse_agent_allowed_commands, parse_agent_allowed_fields, parse_agent_policy_ids,

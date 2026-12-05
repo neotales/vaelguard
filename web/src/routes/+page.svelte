@@ -1,6 +1,6 @@
 <script lang="ts">
 	/**
-	 * Vaelsguard Web UI MVP:
+	 * Vaelguard Web UI MVP:
 	 * - Top header bar (brand, lock status, identity/role badges, theme toggle, sign out)
 	 * - Prominent Locked Banner / Unlock Card when server KEK is locked
 	 * - Workspace tabs: Vaults & Entries, API Keys, Access & Roles, Audit Log
@@ -250,7 +250,7 @@
 </script>
 
 <svelte:head>
-	<title>vaelsguard</title>
+	<title>vaelguard</title>
 </svelte:head>
 
 <div class="min-h-screen bg-background text-foreground">

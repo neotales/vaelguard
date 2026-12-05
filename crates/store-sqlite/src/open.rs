@@ -17,8 +17,8 @@ use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
 #[cfg(feature = "sqlx-compat")]
-use vaelsguard_core::Id;
-use vaelsguard_core::{StoreError, StoreKind};
+use vaelguard_core::Id;
+use vaelguard_core::{StoreError, StoreKind};
 
 use crate::params::{map_db_error, text};
 use crate::rows::row_to_audit;
@@ -32,7 +32,7 @@ pub const SCHEMA_V2: &str = include_str!("../migrations/0002_local_rich_features
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
 
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "vaelsguard-vault/sqlite/v1";
+const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/v1";
 const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
@@ -310,7 +310,7 @@ fn current_unix_uid() -> Result<u32, OpenError> {
     if let Ok(meta) = std::fs::metadata("/proc/self") {
         return Ok(meta.uid());
     }
-    let probe = std::env::temp_dir().join(format!(".vaelsguard-uid-probe-{}", Id::now_v7()));
+    let probe = std::env::temp_dir().join(format!(".vaelguard-uid-probe-{}", Id::now_v7()));
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -808,7 +808,7 @@ pub(crate) async fn backup_sqlite_to(
     let parent = dest_parent_dir(dest_path);
     ensure_dir_0700(parent)?;
 
-    let staging_dir = parent.join(format!(".vaelsguard-backup-{}", Id::now_v7()));
+    let staging_dir = parent.join(format!(".vaelguard-backup-{}", Id::now_v7()));
     create_dir_0700(&staging_dir)?;
     let _cleanup = StagingCleanupGuard(&staging_dir);
     let staging_file = staging_dir.join("backup.sqlite");
@@ -1082,17 +1082,17 @@ async fn verify_backup_audit_chains(session: &mut dyn DbSession) -> Result<(), S
 #[derive(Debug, Default)]
 pub struct FipsResealBatch {
     /// Optional updated `(slot_id, factor_manifest, wrapped_local_mk)` for the active unlock slot.
-    pub active_slot_seal: Option<(vaelsguard_core::Id, Vec<u8>, Vec<u8>)>,
+    pub active_slot_seal: Option<(vaelguard_core::Id, Vec<u8>, Vec<u8>)>,
     /// Updated `(key_slot_id, wrapped_dek)` pairs.
-    pub key_slot_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    pub key_slot_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
     /// Updated `(folder_id, label_cipher)` pairs.
-    pub folder_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    pub folder_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
     /// Updated `(secret_id, metadata_cipher)` pairs.
-    pub secret_meta_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    pub secret_meta_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
     /// Updated `(version_id, ciphertext)` pairs.
-    pub version_updates: Vec<(vaelsguard_core::Id, Vec<u8>)>,
+    pub version_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
     /// Updated `(attachment_id, meta_cipher, blob_cipher)` triples.
-    pub attachment_updates: Vec<(vaelsguard_core::Id, Vec<u8>, Vec<u8>)>,
+    pub attachment_updates: Vec<(vaelguard_core::Id, Vec<u8>, Vec<u8>)>,
 }
 
 /// Read all raw `vault_secret_versions` rows for `secret_id` (including revoked keys) strictly for
@@ -1102,10 +1102,10 @@ pub struct FipsResealBatch {
 /// Returns [`StoreError::Store`] or [`StoreError::Corrupt`] on DB or row decode errors.
 pub async fn list_raw_secret_versions_for_reseal(
     pool: &crate::ram_pool::VaultSqlitePool,
-    tenant_id: vaelsguard_core::Id,
-    vault_id: vaelsguard_core::Id,
-    secret_id: vaelsguard_core::Id,
-) -> Result<Vec<vaelsguard_core::VaultSecretVersion>, StoreError> {
+    tenant_id: vaelguard_core::Id,
+    vault_id: vaelguard_core::Id,
+    secret_id: vaelguard_core::Id,
+) -> Result<Vec<vaelguard_core::VaultSecretVersion>, StoreError> {
     let mut session = pool
         .acquire_sqlite_async()
         .await

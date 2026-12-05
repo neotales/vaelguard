@@ -7,11 +7,11 @@ use clap::ArgMatches;
 use ed25519_dalek::SigningKey;
 use p256::SecretKey as P256SecretKey;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::{read_bounded_regular_file, write_regular_file_0600};
-use vaelsguard_client::{ClientError, LocalVaultClient};
-use vaelsguard_core::api::{FolderDto, WireSecretBytes};
-use vaelsguard_core::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::{read_bounded_regular_file, write_regular_file_0600};
+use vaelguard_client::{ClientError, LocalVaultClient};
+use vaelguard_core::api::{FolderDto, WireSecretBytes};
+use vaelguard_core::{
     BUILTIN_ICONS, CustomField, CustomFieldKind, Id, KeyBytes, MAX_ATTACHMENT_BYTES,
     MAX_ICON_BYTES, MAX_PAYLOAD_BYTES, PasskeyAlg, PasskeyBody, Payload, SecretBytes, SecretText,
     Vault, VaultIconKind, VaultPath, VaultSecretKind,
@@ -165,7 +165,7 @@ struct RmPkOut {
     sync_seq: u64,
 }
 
-/// Handle `vaelsguard group <subcommand>`.
+/// Handle `vaelguard group <subcommand>`.
 pub async fn handle_group(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "group")?;
     let local = open_local(
@@ -354,7 +354,7 @@ async fn create_nested_groups(
     last_created.ok_or(CliError::Client(ClientError::Conflict))
 }
 
-/// Handle `vaelsguard tag <subcommand>`.
+/// Handle `vaelguard tag <subcommand>`.
 pub async fn handle_tag(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "tag")?;
     let local = open_local(
@@ -500,7 +500,7 @@ async fn handle_tag_rm(
     )
 }
 
-/// Handle `vaelsguard field <subcommand>`.
+/// Handle `vaelguard field <subcommand>`.
 pub async fn handle_field(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "field")?;
     let local = open_local(
@@ -719,7 +719,7 @@ async fn handle_field_rm(
     )
 }
 
-/// Handle `vaelsguard files <subcommand>`.
+/// Handle `vaelguard files <subcommand>`.
 pub async fn handle_files(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "files")?;
     let local = open_local(
@@ -914,7 +914,7 @@ fn guess_mime(filename: &str) -> &'static str {
     }
 }
 
-/// Handle `vaelsguard icon <subcommand>`.
+/// Handle `vaelguard icon <subcommand>`.
 pub async fn handle_icon(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "icon")?;
     let local = open_local(
@@ -1101,7 +1101,7 @@ pub async fn resolve_icon_ref(
     Ok(icon_ref.to_owned())
 }
 
-/// Handle `vaelsguard passkey <subcommand>`.
+/// Handle `vaelguard passkey <subcommand>`.
 pub async fn handle_passkey(
     root: &ArgMatches,
     sub: &ArgMatches,

@@ -16,7 +16,7 @@ function printHelp(): void {
 	console.log(`Usage: node --experimental-strip-types eng/build.ts [options]
 
 Options:
-  --offline       Pass --offline to Cargo (also enabled by VAELSGUARD_OFFLINE=1)
+  --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
   --release       Build Cargo targets with --release
   --skip-web      Skip building web/ static assets
   --skip-desktop  Skip building desktop/ Rune application
@@ -57,7 +57,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		results.push(
 			await runStep('Web UI static build', 'pnpm', ['build'], {
 				cwd: path.join(REPO_ROOT, 'web'),
-				env: { VAELSGUARD_UI: 'static' }
+				env: { VAELGUARD_UI: 'static' }
 			})
 		);
 	}
@@ -78,7 +78,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			await runStep('Embedded UI server build', 'cargo', [
 				'build',
 				'-p',
-				'vaelsguard-server',
+				'vaelguard-server',
 				'--features',
 				'embed-ui',
 				'--locked',
@@ -88,7 +88,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		);
 	} else if (skipWeb) {
 		console.log(
-			'\n[note] Skipping vaelsguard-server --features embed-ui because web/build/index.html does not exist.'
+			'\n[note] Skipping vaelguard-server --features embed-ui because web/build/index.html does not exist.'
 		);
 	} else {
 		throw new Error('Expected web/build/index.html after static web build, but it is missing.');
@@ -109,11 +109,11 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	printStepSummary('Build Summary', results);
 
 	console.log('\nCompiled Artifacts:');
-	console.log(`  - server:  ${formatArtifactStatus(`target/${profileDir}/vaelsguard-server`)}`);
-	console.log(`  - cli:     ${formatArtifactStatus(`target/${profileDir}/vaelsguard`)}`);
+	console.log(`  - server:  ${formatArtifactStatus(`target/${profileDir}/vaelguard-server`)}`);
+	console.log(`  - cli:     ${formatArtifactStatus(`target/${profileDir}/vaelguard`)}`);
 	if (!skipDesktop) {
 		console.log(
-			`  - desktop: ${formatArtifactStatus(`desktop/target/${profileDir}/vaelsguard-desktop`)}`
+			`  - desktop: ${formatArtifactStatus(`desktop/target/${profileDir}/vaelguard-desktop`)}`
 		);
 	}
 	console.log(`  - web ui:  ${formatArtifactStatus('web/build/index.html')}`);

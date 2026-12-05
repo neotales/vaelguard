@@ -1,10 +1,10 @@
 //! Self-describing `VG01` authenticated binary envelope, double-layer E2EE AAD builders,
-//! pre-KDF `DoS` bounds, and composite local unlock combiner for `vaelsguard`.
+//! pre-KDF `DoS` bounds, and composite local unlock combiner for `vaelguard`.
 //!
 //! # Example
 //! ```
-//! use vaelsguard_core::{Id, KeyBytes, VaultSecretKind};
-//! use vaelsguard_seal::{
+//! use vaelguard_core::{Id, KeyBytes, VaultSecretKind};
+//! use vaelguard_seal::{
 //!     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 //! };
 //!

@@ -1,4 +1,4 @@
-//! Comprehensive integration tests for the `vaelsguard-server` `/api/v1/**` Vault HTTP API.
+//! Comprehensive integration tests for the `vaelguard-server` `/api/v1/**` Vault HTTP API.
 
 #![allow(
     clippy::similar_names,
@@ -16,7 +16,7 @@ use ed25519_dalek::SigningKey;
 use http_body_util::BodyExt;
 use serde_json::{Value as Json, json};
 use tower::ServiceExt;
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateApiKeyResponseDto,
     CreateGrantRequestDto, CreateSecretLinkRequestDto, CreateSecretRequestDto,
     CreateVaultRequestDto, DbModeDto, KeyFormatDto, KeyPayloadDto, ListAuditResponseDto,
@@ -27,16 +27,16 @@ use vaelsguard_core::api::{
     SystemStatusDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto, WireKeyBytes,
     WireSecretBytes, WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     CertEncoding, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyBytes,
     KeyUsage, KeyVisibility, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes,
     SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer, VaultCapability, VaultPath,
     VaultSecretKind, WrappedDekBody,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 };
-use vaelsguard_server::{KEY_LEN, Settings, app_with};
+use vaelguard_server::{KEY_LEN, Settings, app_with};
 
 fn random_key() -> [u8; KEY_LEN] {
     let mut k = [0u8; KEY_LEN];
@@ -197,7 +197,7 @@ fn build_minimal_x509_der() -> Vec<u8> {
 #[tokio::test]
 async fn dual_channel_auth_roles_api_keys_and_mixed_auth_rejection() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = dir.path().join("vaelsguard.sqlite");
+    let db = dir.path().join("vaelguard.sqlite");
     let router = app_with(
         Settings::new(&db)
             .with_key(random_key())
@@ -1084,7 +1084,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     let changes: ListChangesResponseDto = serde_json::from_str(&ch_body).unwrap();
     assert_ne!(
         changes.changes,
-        [] as [vaelsguard_core::api::ChangeLogEntryDto; 0]
+        [] as [vaelguard_core::api::ChangeLogEntryDto; 0]
     );
 
     let (st, audit_body) = owner
@@ -1101,7 +1101,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
         audit
             .audit
             .iter()
-            .any(|a| a.outcome == vaelsguard_core::AuditOutcome::Denied)
+            .any(|a| a.outcome == vaelguard_core::AuditOutcome::Denied)
     );
 
     // Client E2EE Double vault roundtrip: server wraps outer envelope and unwraps outer on reveal
@@ -1153,7 +1153,7 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
                 owner_kind: None,
                 encryption_mode: Some(EncryptionMode::ClientE2eeDouble),
                 dek_id: Some(client_dek_id),
-                initial_slots: vec![vaelsguard_core::api::InitialKeySlotInputDto {
+                initial_slots: vec![vaelguard_core::api::InitialKeySlotInputDto {
                     id: Some(slot_id),
                     principal_kind: PrincipalKind::Recovery,
                     principal_id: member_id,
@@ -1170,12 +1170,12 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
 
     // Verify the stored ClientE2eeDouble slot actually unwraps with VgEnvelope::open using the persisted vault ID
     {
-        use vaelsguard_core::{StoreKind, VaultStore as _};
-        let store = vaelsguard_store_sqlite::open_with_options(
+        use vaelguard_core::{StoreKind, VaultStore as _};
+        let store = vaelguard_store_sqlite::open_with_options(
             &db,
-            vaelsguard_store_sqlite::OpenOptions {
+            vaelguard_store_sqlite::OpenOptions {
                 store_kind: StoreKind::Server,
-                ..vaelsguard_store_sqlite::OpenOptions::default()
+                ..vaelguard_store_sqlite::OpenOptions::default()
             },
         )
         .await
@@ -1823,7 +1823,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
-    let f1: vaelsguard_core::api::FolderDto = serde_json::from_str(&f1_body).unwrap();
+    let f1: vaelguard_core::api::FolderDto = serde_json::from_str(&f1_body).unwrap();
 
     let (st, f2_body) = owner
         .req(
@@ -1833,7 +1833,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
-    let f2: vaelsguard_core::api::FolderDto = serde_json::from_str(&f2_body).unwrap();
+    let f2: vaelguard_core::api::FolderDto = serde_json::from_str(&f2_body).unwrap();
 
     let make_item = |path: &str, folder_id: Id| CreateSecretRequestDto {
         id: None,
@@ -1941,7 +1941,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let mf: vaelsguard_core::api::ListFoldersResponseDto = serde_json::from_str(&mf_body).unwrap();
+    let mf: vaelguard_core::api::ListFoldersResponseDto = serde_json::from_str(&mf_body).unwrap();
     assert_eq!(mf.folders.len(), 1);
     assert_eq!(mf.folders[0].id, f1.id);
 
@@ -1965,7 +1965,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         )
         .await;
     assert_eq!(st, StatusCode::OK);
-    let ml: vaelsguard_core::api::ListLinksResponseDto = serde_json::from_str(&ml_body).unwrap();
+    let ml: vaelguard_core::api::ListLinksResponseDto = serde_json::from_str(&ml_body).unwrap();
     assert_eq!(ml.links, Vec::new());
 
     // create_link & delete_link check Write on BOTH source and target (explicit Deny(Write) on i2)
@@ -2099,7 +2099,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
         )
         .await;
     assert_eq!(st, StatusCode::CREATED);
-    let self_deny: vaelsguard_core::api::GrantDto = serde_json::from_str(&self_deny_body).unwrap();
+    let self_deny: vaelguard_core::api::GrantDto = serde_json::from_str(&self_deny_body).unwrap();
     let (st, _) = admin2
         .req(
             Method::DELETE,
@@ -2228,7 +2228,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
                 owner_kind: None,
                 encryption_mode: Some(EncryptionMode::ClientE2eeDouble),
                 dek_id: Some(e2ee_dek_id),
-                initial_slots: vec![vaelsguard_core::api::InitialKeySlotInputDto {
+                initial_slots: vec![vaelguard_core::api::InitialKeySlotInputDto {
                     id: Some(e2ee_slot_id),
                     principal_kind: PrincipalKind::Recovery,
                     principal_id: owner_id,

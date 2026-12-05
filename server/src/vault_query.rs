@@ -1,6 +1,6 @@
 //! Pure query-string parsers with strict bounds for `/api/v1/**` endpoints.
 
-use vaelsguard_core::{Id, VaultSecretKind};
+use vaelguard_core::{Id, VaultSecretKind};
 
 /// Maximum UTF-8 byte length for item substring search (`?q=...`).
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;

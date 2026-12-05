@@ -6,7 +6,7 @@
 //! - Calls `cmd.env_clear()` and injects ONLY pinned safe `PATH`, allowlisted safe env vars, and
 //!   explicitly authorized `vg://` secret bindings.
 //! - Rejects any loader/interpreter/vault env var (`LD_*`, `DYLD_*`, `BASH_ENV`, `ENV`, `PYTHONPATH`,
-//!   `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `PSQLRC`, `VAELSGUARD_*`, `VG_*`, etc.) in both
+//!   `NODE_OPTIONS`, `PERL5OPT`, `RUBYOPT`, `PSQLRC`, `VAELGUARD_*`, `VG_*`, etc.) in both
 //!   `extra_env` AND `-e` secret bindings.
 //! - Evaluates `vgc_*` policy + increments `used_count` + writes `vault_audit` BEFORE spawning.
 //! - Enforces `kill_on_drop(true)`, bounded timeout (`<= 300s`), and bounded stdout/stderr (`<= 256 KiB` each).
@@ -20,9 +20,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use vaelsguard_client::{LocalVaultClient, extract_vg_field_from_payload};
-use vaelsguard_core::api::SecretDetailDto;
-use vaelsguard_core::{
+use vaelguard_client::{LocalVaultClient, extract_vg_field_from_payload};
+use vaelguard_core::api::SecretDetailDto;
+use vaelguard_core::{
     AgentCapability, AgentPolicyMatcher, Id, KeyBodyFormat, KeyVisibility, Payload, SecretBytes,
     SecretText, Timestamp, VaultSecretKind, VaultStore, VgUri, floor_micros,
 };
@@ -120,8 +120,8 @@ const BLOCKED_ENV_PREFIXES: &[&str] = &[
     "PHP_",
     "LUA_",
     "GIT_",
-    "VAELSGUARD_",
-    "__VAELSGUARD_",
+    "VAELGUARD_",
+    "__VAELGUARD_",
     "BASH_FUNC_",
     "VG_",
     "VGC_",
@@ -738,7 +738,7 @@ pub async fn execute_agent_reveal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelsguard_core::{KeyBody, KeyBytes, KeyUsage, SshKeyAlg, SshPrivateKey};
+    use vaelguard_core::{KeyBody, KeyBytes, KeyUsage, SshKeyAlg, SshPrivateKey};
 
     #[test]
     fn payload_contains_private_key_checks_decrypted_payload() {

@@ -135,7 +135,7 @@ pub struct AgentPolicyEvalContext<'a> {
     pub secret_id: Option<Id>,
     /// Target secret path (`None` only when `secret_id` is `None`).
     pub secret_path: Option<&'a VaultPath>,
-    /// Target secret's direct `folder_id` followed by all upward ancestor folder IDs (`depth <= 64`,
+    /// Target secret's direct `folder_id` followed by all upward ancestor folder IDs (`depth <= 8`,
     /// including trashed ancestors so trashing cannot detach a parent `deny`).
     pub folder_ancestors: &'a [Id],
     /// Indexed `(tag_key, tag_value)` pairs for the target secret (`""` for plain tags).

@@ -13,11 +13,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use sha2::{Digest, Sha256};
-use vaelsguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
-use vaelsguard_core::{
-    Id, KeyBytes, MAX_VAULT_PATH_BYTES, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
-    VaultIconKind, VaultPath, VaultSecret, VaultSecretKind, VaultSlug, VaultStore, floor_micros,
-    format_rfc3339_micros, is_builtin_icon,
+use vaelguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
+use vaelguard_core::{
+    Id, KeyBytes, MAX_FOLDER_DEPTH, MAX_VAULT_PATH_BYTES, Payload, PayloadCodec, SecretText,
+    StoreError, Timestamp, VaultIconKind, VaultPath, VaultSecret, VaultSecretKind, VaultSlug,
+    VaultStore, floor_micros, format_rfc3339_micros, is_builtin_icon,
 };
 
 use crate::archive::{
@@ -640,7 +640,7 @@ async fn merge_icons(
                 let Some(raw) = &ic.bytes else {
                     continue;
                 };
-                let norm = vaelsguard_core::validate_and_normalize_icon(raw)
+                let norm = vaelguard_core::validate_and_normalize_icon(raw)
                     .map_err(|_| ClientError::Decode)?;
                 if let Some(found) = existing.iter().find(|e| e.sha256 == Some(norm.sha256)) {
                     map.insert(ic.id.clone(), found.id.clone());
@@ -714,7 +714,7 @@ async fn merge_folders(
         let mut cur = Some(fid);
         let mut visited = HashSet::new();
         while let Some(id) = cur {
-            if visited.len() >= 64 || !visited.insert(id) {
+            if visited.len() >= MAX_FOLDER_DEPTH || !visited.insert(id) {
                 return Err(ClientError::Store(StoreError::Corrupt));
             }
             if let Some((parent, name)) = dst_by_id.get(&id) {
@@ -733,8 +733,8 @@ async fn merge_folders(
     let mut folder_map: HashMap<Id, Id> = HashMap::new();
     let mut remaining: Vec<&Vga1FolderRecord> = archive.folders.iter().collect();
 
-    // Topological pass (max 64 depth).
-    for _ in 0..64 {
+    // Topological pass (max `MAX_FOLDER_DEPTH` depth).
+    for _ in 0..MAX_FOLDER_DEPTH {
         if remaining.is_empty() {
             break;
         }
@@ -807,7 +807,7 @@ fn folder_segments_src<'a>(
     let mut cur = Some(id);
     let mut visited = HashSet::new();
     while let Some(fid) = cur {
-        if visited.len() >= 64 || !visited.insert(fid) {
+        if visited.len() >= MAX_FOLDER_DEPTH || !visited.insert(fid) {
             return Err(ClientError::InvalidInput(
                 "folder cycle or max depth exceeded in archive",
             ));
@@ -866,10 +866,10 @@ async fn create_merged_secret(
 #[allow(clippy::too_many_arguments)]
 fn secrets_metadata_equal(
     dst_item: &VaultSecret,
-    dst_summary: &vaelsguard_core::api::SecretSummaryDto,
-    dst_tags: &[vaelsguard_core::VaultSecretTag],
-    dst_key_meta: Option<&vaelsguard_core::VaultKeyMeta>,
-    dst_cert_meta: Option<&vaelsguard_core::VaultCertMeta>,
+    dst_summary: &vaelguard_core::api::SecretSummaryDto,
+    dst_tags: &[vaelguard_core::VaultSecretTag],
+    dst_key_meta: Option<&vaelguard_core::VaultKeyMeta>,
+    dst_cert_meta: Option<&vaelguard_core::VaultCertMeta>,
     src_item: &Vga1SecretRecord,
     mapped_folder_id: Option<Id>,
     mapped_icon_id: Option<&str>,
@@ -890,7 +890,7 @@ fn secrets_metadata_equal(
     let mut src_meta_tags: Vec<&str> = src_item
         .meta_tags
         .iter()
-        .map(vaelsguard_core::SecretText::as_str)
+        .map(vaelguard_core::SecretText::as_str)
         .collect();
     dst_meta_tags.sort_unstable();
     src_meta_tags.sort_unstable();

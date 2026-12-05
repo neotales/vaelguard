@@ -1,7 +1,7 @@
 //! SQLite row-to-domain mappers.
 
 use neotales_dbapi::Row;
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, KeyBytes, KeyStatus, KeyUsage, KeyVisibility,
     LocalFactorKind, LoginMatchKind, ModePolicy, PolicyScopeKind, PrincipalKind, SecretLinkKind,
@@ -127,7 +127,7 @@ pub fn row_to_secret(row: &Row) -> Result<VaultSecret, StoreError> {
 }
 
 pub fn parse_field_manifest(raw: Option<String>) -> Result<Option<Vec<String>>, StoreError> {
-    raw.map(|json| vaelsguard_core::parse_field_manifest(&json))
+    raw.map(|json| vaelguard_core::parse_field_manifest(&json))
         .transpose()
 }
 

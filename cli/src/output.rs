@@ -3,7 +3,7 @@
 use std::io::Write as _;
 
 use serde::Serialize;
-use vaelsguard::error::CliError;
+use vaelguard::error::CliError;
 
 /// Stream `value` as pretty JSON directly to locked `stdout` when `json` is `true`,
 /// otherwise run `text_fn`.

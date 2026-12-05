@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{MAX_ICON_BYTES, MAX_ICON_DIMENSION, validate_and_normalize_icon};
+use vaelguard_core::{MAX_ICON_BYTES, MAX_ICON_DIMENSION, validate_and_normalize_icon};
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(normalized) = validate_and_normalize_icon(data) {

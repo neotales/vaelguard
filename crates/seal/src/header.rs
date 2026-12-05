@@ -1,7 +1,7 @@
 //! `VG01` binary header parsing, pre-KDF `DoS` bounds, `KeyKind` gating, and canonical TLV `header_ext`.
 
 use subtle::ConstantTimeEq;
-use vaelsguard_core::{Id, PrincipalKind, validate_uuid_v7};
+use vaelguard_core::{Id, PrincipalKind, validate_uuid_v7};
 
 use crate::error::SealError;
 

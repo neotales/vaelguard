@@ -1,10 +1,10 @@
-# vaelsguard-server
+# vaelguard-server
 
-Loopback Axum HTTP API server (`vaelsguard-server`) for multi-user envelope-encrypted vaults, tenant RBAC, API keys, audit logging, and optional embedded web UI.
+Loopback Axum HTTP API server (`vaelguard-server`) for multi-user envelope-encrypted vaults, tenant RBAC, API keys, audit logging, and optional embedded web UI.
 
 ## Responsibilities & Endpoints
 
-Enforces `#![forbid(unsafe_code)]` via workspace lints and binds loopback `127.0.0.1:8787` (`LISTEN_ADDR`; `VAELSGUARD_LISTEN` is not read).
+Enforces `#![forbid(unsafe_code)]` via workspace lints and binds loopback `127.0.0.1:8787` (`LISTEN_ADDR`; `VAELGUARD_LISTEN` is not read).
 
 - **Health & Embedded UI** — `GET /health` (full `app()` reports `vault: true` and `locked` state; bare `router()` reports `vault: false`). With `--features embed-ui`, serves the static SvelteKit bundle from `../web/build` as a fallback (`/` and `/index.html`; unknown paths return `404`).
 - **Identity & Auth Routes** — Mounted via [`neotales-x-auth-axum`](../auth/axum/README.md) (`/sign-up`, `/sign-in`, `/sign-out`, `/session`, `/sessions`, `/roles`, `/permissions`, `/groups`, `/memberships`, `/invitations`, `/email/verify`, `/password/reset`, `/users`) backed by [`neotales-x-auth-store-sqlite`](../auth/store-sqlite/README.md).
@@ -15,39 +15,39 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints and binds loopback `127.0
 
 ## Storage & Security Invariants
 
-- **Single-DB or Split-DB SQLite**: Opens `vaelsguard.sqlite` by default, or stores `vault_*` tables in a separate SQLite file via `VAELSGUARD_VAULT_DB` using [`vaelsguard-store-sqlite`](../crates/store-sqlite/README.md) with zero cross-DB SQL foreign keys into `auth_*`.
-- **Envelope Encryption**: Wraps vault payloads in `VG01` envelopes via [`vaelsguard-seal`](../crates/seal/README.md) and server KEK unlock (`VAELSGUARD_VAULT_KEK` or `/api/v1/system/unlock`).
+- **Single-DB or Split-DB SQLite**: Opens `vaelguard.sqlite` by default, or stores `vault_*` tables in a separate SQLite file via `VAELGUARD_VAULT_DB` using [`vaelguard-store-sqlite`](../crates/store-sqlite/README.md) with zero cross-DB SQL foreign keys into `auth_*`.
+- **Envelope Encryption**: Wraps vault payloads in `VG01` envelopes via [`vaelguard-seal`](../crates/seal/README.md) and server KEK unlock (`VAELGUARD_VAULT_KEK` or `/api/v1/system/unlock`).
 - **Host & Header Hardening**: `host_allowlist` and `security_headers` middleware wrap the full `app()` router.
 
 ## Feature Flags & Environment Variables
 
-- **`embed-ui`** — Embeds `../web/build` via `include_dir` (build `web/` with `VAELSGUARD_UI=static` first).
-- **`VAELSGUARD_ADMIN_EMAIL` / `VAELSGUARD_ADMIN_PASSWORD`** — Required on first boot before any user exists in `vaelsguard.sqlite` to bootstrap the initial administrator.
-- **`VAELSGUARD_AUTH_KEY`** — Optional 64-hex 32-byte digest key (otherwise `auth.key` is created beside `vaelsguard.sqlite`).
-- **`VAELSGUARD_VAULT_DB`** — Optional path to a separate SQLite database for `vault_*` tables.
-- **`VAELSGUARD_VAULT_KEK`** — Optional 64-hex 32-byte server KEK at startup (otherwise boots locked).
-- **`VAELSGUARD_LITESTREAM`** — Set to `1` or `true` for Litestream-managed WAL mode.
-- **`VAELSGUARD_VITE_DEV_ORIGIN`** — Set to `1` or `true` to allow Vite loopback dev origins (`5173`).
+- **`embed-ui`** — Embeds `../web/build` via `include_dir` (build `web/` with `VAELGUARD_UI=static` first).
+- **`VAELGUARD_ADMIN_EMAIL` / `VAELGUARD_ADMIN_PASSWORD`** — Required on first boot before any user exists in `vaelguard.sqlite` to bootstrap the initial administrator.
+- **`VAELGUARD_AUTH_KEY`** — Optional 64-hex 32-byte digest key (otherwise `auth.key` is created beside `vaelguard.sqlite`).
+- **`VAELGUARD_VAULT_DB`** — Optional path to a separate SQLite database for `vault_*` tables.
+- **`VAELGUARD_VAULT_KEK`** — Optional 64-hex 32-byte server KEK at startup (otherwise boots locked).
+- **`VAELGUARD_LITESTREAM`** — Set to `1` or `true` for Litestream-managed WAL mode.
+- **`VAELGUARD_VITE_DEV_ORIGIN`** — Set to `1` or `true` to allow Vite loopback dev origins (`5173`).
 
 ## Running & Verification
 
 Start the loopback listener (`127.0.0.1:8787`) and run verification suites:
 
 ```sh
-VAELSGUARD_ADMIN_EMAIL=admin@example.com VAELSGUARD_ADMIN_PASSWORD='change-me-1234' cargo run -p vaelsguard-server
-cargo test -p vaelsguard-server --locked
-cargo test -p vaelsguard-server --features embed-ui --locked   # requires web/build
-cargo clippy -p vaelsguard-server --all-targets --locked -- -D warnings
-cargo doc --no-deps -p vaelsguard-server --locked
+VAELGUARD_ADMIN_EMAIL=admin@example.com VAELGUARD_ADMIN_PASSWORD='change-me-1234' cargo run -p vaelguard-server
+cargo test -p vaelguard-server --locked
+cargo test -p vaelguard-server --features embed-ui --locked   # requires web/build
+cargo clippy -p vaelguard-server --all-targets --locked -- -D warnings
+cargo doc --no-deps -p vaelguard-server --locked
 ```
 
-Note: `vaelsguard-server` exposes `router()` for health-only checks (`vault: false`) and `app()` / `app_with()` for the full authenticated vault API (`vault: true`).
+Note: `vaelguard-server` exposes `router()` for health-only checks (`vault: false`) and `app()` / `app_with()` for the full authenticated vault API (`vault: true`).
 
 ## Related Crates
 
 - Root overview: [`README.md`](../README.md)
-- Pure domain model & API DTOs: [`vaelsguard-core`](../crates/core/README.md)
-- SQLite `VaultStore` adapter: [`vaelsguard-store-sqlite`](../crates/store-sqlite/README.md)
+- Pure domain model & API DTOs: [`vaelguard-core`](../crates/core/README.md)
+- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../crates/store-sqlite/README.md)
 - Auth router & SQLite store: [`neotales-x-auth-axum`](../auth/axum/README.md), [`neotales-x-auth-store-sqlite`](../auth/store-sqlite/README.md)
 - Web client: [`web/README.md`](../web/README.md)
 - Fuzz targets (`cookie_origin`, `auth_token_and_hex`, `api_filter_and_bounds`): [`fuzz/README.md`](../fuzz/README.md)

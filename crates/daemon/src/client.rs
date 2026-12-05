@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 #[cfg(windows)]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-use vaelsguard_core::KeyBytes;
+use vaelguard_core::KeyBytes;
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
@@ -31,7 +31,7 @@ enum ClientRole {
     Agent,
 }
 
-/// Async IPC client for `vaelsguard-daemon` (`daemon.sock` or `agent.sock`).
+/// Async IPC client for `vaelguard-daemon` (`daemon.sock` or `agent.sock`).
 ///
 /// Verifies `peer_cred().uid() == current_unix_uid()` on Unix before sending any credential,
 /// `daemon.token`, or `vgc_*` token over the wire.
@@ -40,7 +40,7 @@ enum ClientRole {
 ///
 /// On Windows, [`crate::DaemonServer`] binds local Named Pipes with `reject_remote_clients(true)` and
 /// authenticates human channel requests with the per-instance 32-byte `daemon.token` (and agent
-/// channel requests with `vgc_*` tokens). Because `vaelsguard-daemon` operates under
+/// channel requests with `vgc_*` tokens). Because `vaelguard-daemon` operates under
 /// `#![forbid(unsafe_code)]`, this forms a single-user local security boundary; multi-user
 /// SID/DACL enforcement requires a dedicated audited Win32 FFI wrapper.
 pub struct DaemonClient {

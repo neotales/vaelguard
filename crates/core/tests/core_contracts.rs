@@ -1,10 +1,10 @@
-//! Integration contract tests for `vaelsguard-core`.
+//! Integration contract tests for `vaelguard-core`.
 
 use ed25519_dalek::SigningKey;
 use p256::SecretKey as P256SecretKey;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, AttachmentMetaBody,
     AuditOutcome, BUILTIN_ICONS, CODEC_VERSION, CODEC_VERSION_V2, CertEncoding, CertificateBody,
     CodecError, CustomField, CustomFieldKind, EncryptionMode, FolderLabelBody, GrantEffect,
@@ -20,7 +20,7 @@ use vaelsguard_core::{
     resolve_mode, validate_and_normalize_icon, validate_rp_id, validate_uuid_v7,
 };
 
-const SENTINEL: &str = "VAELSGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
+const SENTINEL: &str = "VAELGUARD_TEST_SENTINEL_DO_NOT_LEAK_991122";
 
 #[test]
 fn secret_wrappers_redact_debug_and_use_ct_eq() {
@@ -1106,7 +1106,7 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     bad_sha_icon.sha256 = Some([0xFF; 32]);
     assert_eq!(bad_sha_icon.validate(), Err(StoreError::Invalid));
 
-    let pk_idx = vaelsguard_core::VaultPasskeyIndex {
+    let pk_idx = vaelguard_core::VaultPasskeyIndex {
         secret_id: iid,
         tenant_id: tid,
         vault_id: vid,

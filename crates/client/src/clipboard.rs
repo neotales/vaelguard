@@ -10,7 +10,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
-use vaelsguard_core::{KeyBytes, SecretText};
+use vaelguard_core::{KeyBytes, SecretText};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;

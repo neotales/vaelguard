@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use age::armor::{ArmoredReader, ArmoredWriter, Format};
 use age::secrecy::SecretString;
 use sha2::{Digest, Sha256};
-use vaelsguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
-use vaelsguard_core::{
+use vaelguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
+use vaelguard_core::{
     AttachmentMetaBody, CertEncoding, FolderLabelBody, Id, KeyBody, KeyBodyFormat, KeyBytes,
     KeyUsage, KeyVisibility, MAX_ATTACHMENT_BYTES, Payload, PayloadCodec, SecretBytes,
     SecretLinkKind, SecretText, StoreError, Timestamp, VaultIcon, VaultIconKind, VaultKind,
@@ -24,7 +24,7 @@ use vaelsguard_core::{
     timestamp_to_unix_micros, validate_and_normalize_icon, validate_icon_id, validate_tag_key,
     validate_tag_value,
 };
-use vaelsguard_seal::{ContextAad, KeyKind, KeyMaterial, VgEnvelope};
+use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, VgEnvelope};
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -546,13 +546,13 @@ pub async fn build_vga1_archive_from_vault(
                     KeyUsage::Ssh => {
                         let ssh_parsed = km.public_blob.as_ref().and_then(|blob| {
                             let alg = if km.algorithm.contains("ed25519") {
-                                Some(vaelsguard_core::SshKeyAlg::Ed25519)
+                                Some(vaelguard_core::SshKeyAlg::Ed25519)
                             } else if km.algorithm.contains("ecdsa")
                                 || km.algorithm.contains("nistp256")
                             {
-                                Some(vaelsguard_core::SshKeyAlg::EcdsaNistP256)
+                                Some(vaelguard_core::SshKeyAlg::EcdsaNistP256)
                             } else if km.algorithm.contains("rsa") {
-                                Some(vaelsguard_core::SshKeyAlg::Rsa)
+                                Some(vaelguard_core::SshKeyAlg::Rsa)
                             } else {
                                 None
                             }?;

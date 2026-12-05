@@ -1,4 +1,4 @@
-//! Directory-scoped `.vaelsguard.toml` parser, dedicated `shell_trust.json` store (`0o600`,
+//! Directory-scoped `.vaelguard.toml` parser, dedicated `shell_trust.json` store (`0o600`,
 //! `<= 64 KiB`, `<= 128` entries), and unified `validate_shell_env_var` blocklist enforcement.
 
 use std::collections::BTreeMap;
@@ -11,26 +11,26 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaelsguard_core::{Timestamp, VaultSlug, VgUri, format_rfc3339_micros, parse_rfc3339_micros};
+use vaelguard_core::{Timestamp, VaultSlug, VgUri, format_rfc3339_micros, parse_rfc3339_micros};
 
 use crate::config::{default_config_path, ensure_secure_dir_0700, validate_config_path};
 use crate::dotenv::MAX_DOTENV_VALUE_BYTES;
 use crate::error::ClientError;
 
-/// Maximum permitted `.vaelsguard.toml` size (`64 KiB`).
+/// Maximum permitted `.vaelguard.toml` size (`64 KiB`).
 pub const MAX_SHELL_CONFIG_BYTES: usize = 65_536;
 /// Maximum permitted `shell_trust.json` size (`64 KiB`).
 pub const MAX_SHELL_TRUST_BYTES: usize = 65_536;
 /// Maximum number of trusted directories persisted in `shell_trust.json` (`128`).
 pub const MAX_SHELL_TRUST_ENTRIES: usize = 128;
-/// Maximum byte length of `__VAELSGUARD_EXPORTED` (`16 KiB`).
+/// Maximum byte length of `__VAELGUARD_EXPORTED` (`16 KiB`).
 pub const MAX_EXPORTED_VARS_BYTES: usize = 16_384;
 /// Maximum number of tracked exported variable names (`256`).
 pub const MAX_EXPORTED_VARS_COUNT: usize = 256;
-/// Maximum upward directory traversal depth when discovering `.vaelsguard.toml` (`64`).
+/// Maximum upward directory traversal depth when discovering `.vaelguard.toml` (`64`).
 pub const MAX_SHELL_DISCOVERY_DEPTH: usize = 64;
-/// Directory configuration file name (`.vaelsguard.toml`).
-pub const SHELL_CONFIG_FILENAME: &str = ".vaelsguard.toml";
+/// Directory configuration file name (`.vaelguard.toml`).
+pub const SHELL_CONFIG_FILENAME: &str = ".vaelguard.toml";
 /// Dedicated shell trust store file name (`shell_trust.json`).
 pub const SHELL_TRUST_FILENAME: &str = "shell_trust.json";
 
@@ -44,12 +44,12 @@ const BLOCKED_SHELL_ENV_PREFIXES: &[&str] = &[
     "PHP_",
     "LUA_",
     "GIT_",
-    "VAELSGUARD_",
+    "VAELGUARD_",
     "VG_",
     "VGC_",
     "AWS_",
     "NPM_CONFIG_",
-    "__VAELSGUARD_",
+    "__VAELGUARD_",
     "LC_",
     "NU_",
     "BASH_FUNC_",
@@ -187,7 +187,7 @@ pub fn validate_shell_env_var(name: &str) -> Result<(), ClientError> {
     Ok(())
 }
 
-/// Parse and validate `__VAELSGUARD_EXPORTED` (`<= 16_384` bytes, `<= 256` comma-separated names,
+/// Parse and validate `__VAELGUARD_EXPORTED` (`<= 16_384` bytes, `<= 256` comma-separated names,
 /// every name validated via [`validate_shell_env_var`]).
 ///
 /// # Errors
@@ -195,7 +195,7 @@ pub fn validate_shell_env_var(name: &str) -> Result<(), ClientError> {
 pub fn parse_exported_env_names(raw: &str) -> Result<Vec<String>, ClientError> {
     if raw.len() > MAX_EXPORTED_VARS_BYTES {
         return Err(ClientError::InvalidInput(
-            "__VAELSGUARD_EXPORTED exceeds 16 KiB",
+            "__VAELGUARD_EXPORTED exceeds 16 KiB",
         ));
     }
     if raw.trim().is_empty() {
@@ -209,7 +209,7 @@ pub fn parse_exported_env_names(raw: &str) -> Result<Vec<String>, ClientError> {
         }
         if out.len() >= MAX_EXPORTED_VARS_COUNT {
             return Err(ClientError::InvalidInput(
-                "__VAELSGUARD_EXPORTED exceeds 256 keys",
+                "__VAELGUARD_EXPORTED exceeds 256 keys",
             ));
         }
         validate_shell_env_var(name)?;
@@ -220,7 +220,7 @@ pub fn parse_exported_env_names(raw: &str) -> Result<Vec<String>, ClientError> {
     Ok(out)
 }
 
-/// Directory-scoped `.vaelsguard.toml` configuration.
+/// Directory-scoped `.vaelguard.toml` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShellDirConfig {
@@ -235,7 +235,7 @@ pub struct ShellDirConfig {
     pub env: BTreeMap<String, String>,
 }
 
-/// Parse and validate `.vaelsguard.toml` bytes (`<= 64 KiB`, `deny_unknown_fields`, NUL/control
+/// Parse and validate `.vaelguard.toml` bytes (`<= 64 KiB`, `deny_unknown_fields`, NUL/control
 /// checks, [`validate_shell_env_var`] on all `[env]` keys, and [`VgUri::parse`] on `vg://` values).
 ///
 /// # Errors
@@ -244,7 +244,7 @@ pub struct ShellDirConfig {
 pub fn parse_shell_config_toml(bytes: &[u8]) -> Result<ShellDirConfig, ClientError> {
     if bytes.len() > MAX_SHELL_CONFIG_BYTES {
         return Err(ClientError::InvalidInput(
-            ".vaelsguard.toml exceeds 64 KiB limit",
+            ".vaelguard.toml exceeds 64 KiB limit",
         ));
     }
     if bytes
@@ -252,11 +252,11 @@ pub fn parse_shell_config_toml(bytes: &[u8]) -> Result<ShellDirConfig, ClientErr
         .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
     {
         return Err(ClientError::InvalidInput(
-            ".vaelsguard.toml contains disallowed control or NUL byte",
+            ".vaelguard.toml contains disallowed control or NUL byte",
         ));
     }
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| ClientError::InvalidInput(".vaelsguard.toml must be valid UTF-8"))?;
+        .map_err(|_| ClientError::InvalidInput(".vaelguard.toml must be valid UTF-8"))?;
     let cfg: ShellDirConfig = toml::from_str(text).map_err(|_| ClientError::Decode)?;
 
     if let Some(ref db) = cfg.db {
@@ -267,14 +267,14 @@ pub fn parse_shell_config_toml(bytes: &[u8]) -> Result<ShellDirConfig, ClientErr
     }
     if cfg.env.len() > MAX_EXPORTED_VARS_COUNT {
         return Err(ClientError::InvalidInput(
-            ".vaelsguard.toml [env] exceeds 256 entries",
+            ".vaelguard.toml [env] exceeds 256 entries",
         ));
     }
     for (k, v) in &cfg.env {
         validate_shell_env_var(k)?;
         if v.as_bytes().contains(&0) || v.len() > MAX_DOTENV_VALUE_BYTES {
             return Err(ClientError::InvalidInput(
-                ".vaelsguard.toml [env] value contains NUL or exceeds 64 KiB",
+                ".vaelguard.toml [env] value contains NUL or exceeds 64 KiB",
             ));
         }
         if v.starts_with("vg://") {
@@ -288,15 +288,15 @@ pub fn parse_shell_config_toml(bytes: &[u8]) -> Result<ShellDirConfig, ClientErr
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustedShellDir {
-    /// Canonical path to the trusted `.vaelsguard.toml` file.
+    /// Canonical path to the trusted `.vaelguard.toml` file.
     pub config_path: PathBuf,
-    /// Lowercase SHA-256 hex digest (`64` hex chars) of the exact trusted `.vaelsguard.toml` bytes.
+    /// Lowercase SHA-256 hex digest (`64` hex chars) of the exact trusted `.vaelguard.toml` bytes.
     pub sha256_hex: String,
     /// RFC3339 microsecond timestamp when trusted.
     pub trusted_at: String,
 }
 
-/// Trust check outcome for a discovered `.vaelsguard.toml`.
+/// Trust check outcome for a discovered `.vaelguard.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellTrustStatus {
     /// Exact SHA-256 match against `shell_trust.json`.
@@ -311,7 +311,7 @@ pub enum ShellTrustStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShellTrustStore {
-    /// Trusted `.vaelsguard.toml` entries (`<= 128`).
+    /// Trusted `.vaelguard.toml` entries (`<= 128`).
     pub entries: Vec<TrustedShellDir>,
 }
 
@@ -334,7 +334,7 @@ impl ShellTrustStore {
         }
     }
 
-    /// Trust a `.vaelsguard.toml` file after verifying ancestor symlinks, canonicalizing the
+    /// Trust a `.vaelguard.toml` file after verifying ancestor symlinks, canonicalizing the
     /// containing directory, opening with `O_NOFOLLOW | O_NONBLOCK` + `(dev, ino)` verification,
     /// parsing, and hashing that exact in-memory buffer (zero TOCTOU).
     ///
@@ -385,7 +385,7 @@ impl ShellTrustStore {
     }
 
     /// Remove any entry matching `config_or_dir_path` (canonicalized if possible, including the
-    /// parent directory when `.vaelsguard.toml` was already removed, or exact match).
+    /// parent directory when `.vaelguard.toml` was already removed, or exact match).
     pub fn untrust_path(&mut self, config_or_dir_path: &Path) -> bool {
         let target_cfg = if config_or_dir_path.file_name().and_then(|n| n.to_str())
             == Some(SHELL_CONFIG_FILENAME)
@@ -484,12 +484,12 @@ pub fn validate_shell_trust_store(store: &ShellTrustStore) -> Result<(), ClientE
 /// # Errors
 /// Returns [`ClientError`] if the config directory cannot be resolved or fails safety checks.
 pub fn default_shell_trust_path() -> Result<PathBuf, ClientError> {
-    if let Some(override_dir) = std::env::var_os("VAELSGUARD_CONFIG_DIR")
+    if let Some(override_dir) = std::env::var_os("VAELGUARD_CONFIG_DIR")
         && !override_dir.is_empty()
         && !Path::new(&override_dir).is_absolute()
     {
         return Err(ClientError::InvalidInput(
-            "VAELSGUARD_CONFIG_DIR must be an absolute path",
+            "VAELGUARD_CONFIG_DIR must be an absolute path",
         ));
     }
     let cfg_path = default_config_path()?;
@@ -666,12 +666,12 @@ pub fn save_shell_trust_store(path: &Path, store: &ShellTrustStore) -> Result<()
     Ok(())
 }
 
-/// Walk upward from `start_dir` (max `64` levels) looking for `.vaelsguard.toml`.
+/// Walk upward from `start_dir` (max `64` levels) looking for `.vaelguard.toml`.
 ///
-/// Rejects symlinked ancestors or a symlinked `.vaelsguard.toml`.
+/// Rejects symlinked ancestors or a symlinked `.vaelguard.toml`.
 ///
 /// # Errors
-/// Returns [`ClientError::InvalidInput`] if any traversed directory or `.vaelsguard.toml` is a symlink.
+/// Returns [`ClientError::InvalidInput`] if any traversed directory or `.vaelguard.toml` is a symlink.
 pub fn discover_shell_config(start_dir: &Path) -> Result<Option<PathBuf>, ClientError> {
     ensure_no_symlinks_to_dir(start_dir)?;
     let mut cur = std::fs::canonicalize(start_dir).map_err(|_| ClientError::NotFound)?;
@@ -681,14 +681,14 @@ pub fn discover_shell_config(start_dir: &Path) -> Result<Option<PathBuf>, Client
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     return Err(ClientError::InvalidInput(
-                        ".vaelsguard.toml must be a regular non-symlink file",
+                        ".vaelguard.toml must be a regular non-symlink file",
                     ));
                 }
                 return Ok(Some(candidate));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
-                return Err(ClientError::Io("failed inspecting .vaelsguard.toml"));
+                return Err(ClientError::Io("failed inspecting .vaelguard.toml"));
             }
         }
         let Some(parent) = cur.parent() else {
@@ -701,7 +701,7 @@ pub fn discover_shell_config(start_dir: &Path) -> Result<Option<PathBuf>, Client
             .map_err(|_| ClientError::Io("failed inspecting ancestor directory"))?;
         if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
             return Err(ClientError::InvalidInput(
-                "refusing symlinked ancestor during .vaelsguard.toml discovery",
+                "refusing symlinked ancestor during .vaelguard.toml discovery",
             ));
         }
         cur = parent.to_path_buf();
@@ -709,7 +709,7 @@ pub fn discover_shell_config(start_dir: &Path) -> Result<Option<PathBuf>, Client
     Ok(None)
 }
 
-/// Safely read bounded `.vaelsguard.toml` bytes (`O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` verified,
+/// Safely read bounded `.vaelguard.toml` bytes (`O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` verified,
 /// `<= 64 KiB`).
 ///
 /// # Errors
@@ -717,11 +717,11 @@ pub fn discover_shell_config(start_dir: &Path) -> Result<Option<PathBuf>, Client
 pub fn read_bounded_shell_config_bytes(path: &Path) -> Result<Vec<u8>, ClientError> {
     let pre_meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ClientError::NotFound,
-        _ => ClientError::Io("failed stating .vaelsguard.toml"),
+        _ => ClientError::Io("failed stating .vaelguard.toml"),
     })?;
     if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
         return Err(ClientError::InvalidInput(
-            ".vaelsguard.toml must be a regular non-symlink file",
+            ".vaelguard.toml must be a regular non-symlink file",
         ));
     }
     let mut opts = OpenOptions::new();
@@ -733,14 +733,14 @@ pub fn read_bounded_shell_config_bytes(path: &Path) -> Result<Vec<u8>, ClientErr
     }
     let mut file = opts.open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ClientError::NotFound,
-        _ => ClientError::Io("failed opening .vaelsguard.toml"),
+        _ => ClientError::Io("failed opening .vaelguard.toml"),
     })?;
     let fd_meta = file
         .metadata()
-        .map_err(|_| ClientError::Io("failed stating open .vaelsguard.toml"))?;
+        .map_err(|_| ClientError::Io("failed stating open .vaelguard.toml"))?;
     if !fd_meta.file_type().is_file() {
         return Err(ClientError::InvalidInput(
-            ".vaelsguard.toml is not a regular file",
+            ".vaelguard.toml is not a regular file",
         ));
     }
     #[cfg(unix)]
@@ -751,20 +751,20 @@ pub fn read_bounded_shell_config_bytes(path: &Path) -> Result<Vec<u8>, ClientErr
             || fd_meta.ino() != pre_meta.ino()
         {
             return Err(ClientError::InvalidInput(
-                ".vaelsguard.toml ownership or device/inode mismatch",
+                ".vaelguard.toml ownership or device/inode mismatch",
             ));
         }
     }
     if fd_meta.len() > MAX_SHELL_CONFIG_BYTES as u64 {
-        return Err(ClientError::InvalidInput(".vaelsguard.toml exceeds 64 KiB"));
+        return Err(ClientError::InvalidInput(".vaelguard.toml exceeds 64 KiB"));
     }
     let mut buf = Vec::with_capacity(MAX_SHELL_CONFIG_BYTES + 1);
     std::io::Read::by_ref(&mut file)
         .take((MAX_SHELL_CONFIG_BYTES + 1) as u64)
         .read_to_end(&mut buf)
-        .map_err(|_| ClientError::Io("failed reading .vaelsguard.toml"))?;
+        .map_err(|_| ClientError::Io("failed reading .vaelguard.toml"))?;
     if buf.len() > MAX_SHELL_CONFIG_BYTES {
-        return Err(ClientError::InvalidInput(".vaelsguard.toml exceeds 64 KiB"));
+        return Err(ClientError::InvalidInput(".vaelguard.toml exceeds 64 KiB"));
     }
     Ok(buf)
 }

@@ -1,10 +1,10 @@
 # neotales-x-auth
 
-Vendored authentication, session, MFA, passkey, RBAC, and API-key workflows over `AuthStore` for `vaelsguard` (`publish = false`).
+Vendored authentication, session, MFA, passkey, RBAC, and API-key workflows over `AuthStore` for `vaelguard` (`publish = false`).
 
 ## Role in Workspace
 
-Vendored workflow engine used by `vaelsguard-server` (`publish = false` inherited from workspace). Enforces `#![forbid(unsafe_code)]` via workspace lints and clears bearer tokens and `[u8; 32]` digest keys with `Zeroizing` and redacted `Debug` output.
+Vendored workflow engine used by `vaelguard-server` (`publish = false` inherited from workspace). Enforces `#![forbid(unsafe_code)]` via workspace lints and clears bearer tokens and `[u8; 32]` digest keys with `Zeroizing` and redacted `Debug` output.
 
 ## Responsibilities & Key Types
 

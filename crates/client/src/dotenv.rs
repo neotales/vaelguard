@@ -6,7 +6,7 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 
-use vaelsguard_core::{SecretText, VgUri};
+use vaelguard_core::{SecretText, VgUri};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;

@@ -25,7 +25,7 @@ use neotales_dbapi_sqlite::SqlitePoolProvider;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::ValueRef;
 use rusqlite::{Batch, Connection, MAIN_DB, Statement};
-use vaelsguard_core::{StoreError, VaultLocalFactorHint, VaultLocalUnlockSlot};
+use vaelguard_core::{StoreError, VaultLocalFactorHint, VaultLocalUnlockSlot};
 use zeroize::Zeroizing;
 
 use crate::open::{OpenError, verify_ram_pragmas_on_conn};
@@ -79,10 +79,10 @@ pub trait Vgdb1Persister: Send + Sync {
 }
 
 /// Unified SQLite pool abstraction supporting both legacy file-backed `SqlitePoolProvider`
-/// (`vaelsguard-server` / `--plain-sqlite`) and RAM-only encrypted `VGDB1` containers.
+/// (`vaelguard-server` / `--plain-sqlite`) and RAM-only encrypted `VGDB1` containers.
 #[derive(Clone, Debug)]
 pub enum VaultSqlitePool {
-    /// Legacy disk-backed or `SQLx` `:memory:` pool (`vaelsguard-server` / `--plain-sqlite` / `--litestream`).
+    /// Legacy disk-backed or `SQLx` `:memory:` pool (`vaelguard-server` / `--plain-sqlite` / `--litestream`).
     #[cfg(feature = "sqlx-compat")]
     File(SqlitePoolProvider),
     /// RAM-only `rusqlite::Connection::open_in_memory()` pool backed by an encrypted `VGDB1` file.
@@ -374,7 +374,7 @@ impl RamSqlitePool {
     ) -> Result<Arc<Self>, OpenError> {
         if sqlite_bytes.len() < 100
             || sqlite_bytes.len() > MAX_RAM_SQLITE_BYTES
-            || !sqlite_bytes.starts_with(vaelsguard_seal::SQLITE3_MAGIC.as_slice())
+            || !sqlite_bytes.starts_with(vaelguard_seal::SQLITE3_MAGIC.as_slice())
         {
             return Err(OpenError::CorruptSchema);
         }

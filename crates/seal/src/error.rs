@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Sanitized error returned by `vaelsguard-seal` operations.
+/// Sanitized error returned by `vaelguard-seal` operations.
 ///
 /// Never includes secret material, keys, passphrases, or decrypted bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

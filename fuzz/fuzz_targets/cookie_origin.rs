@@ -29,7 +29,7 @@ fn assert_strict_origin_rejections(text: &str) {
             let has_fragment = authority.contains('#');
             let has_userinfo = authority.contains('@');
             if has_path || has_query || has_fragment || has_userinfo {
-                assert!(!vaelsguard_server::origin_matches(allowed, text));
+                assert!(!vaelguard_server::origin_matches(allowed, text));
             }
         }
         // Zero port, leading-zero port, path, query, and suffix attacks must always fail.
@@ -42,14 +42,14 @@ fn assert_strict_origin_rejections(text: &str) {
             format!("{allowed}.evil.test"),
         ] {
             assert!(
-                !vaelsguard_server::origin_matches(allowed, &bad),
+                !vaelguard_server::origin_matches(allowed, &bad),
                 "accepted malformed origin {bad:?} for {allowed:?}"
             );
         }
         if allowed.ends_with(":8787") && !text.is_empty() {
             let suffixed = format!("{allowed}{text}");
             assert!(
-                !vaelsguard_server::origin_matches(allowed, &suffixed),
+                !vaelguard_server::origin_matches(allowed, &suffixed),
                 "accepted suffixed origin {suffixed:?} for {allowed:?}"
             );
         }
@@ -62,7 +62,7 @@ fuzz_target!(|data: &[u8]| {
             .header(header::COOKIE, value.clone())
             .body(Body::empty())
             .expect("a request with a valid header value");
-        if let Some(parsed) = vaelsguard_server::cookie(&single, "neotales.session") {
+        if let Some(parsed) = vaelguard_server::cookie(&single, "neotales.session") {
             assert!(!parsed.contains(';'));
             assert_eq!(parsed, parsed.trim());
         }
@@ -73,7 +73,7 @@ fuzz_target!(|data: &[u8]| {
             .header(header::COOKIE, value)
             .body(Body::empty())
             .expect("a request with split cookie headers");
-        if let Some(parsed) = vaelsguard_server::cookie(&split, "neotales.session") {
+        if let Some(parsed) = vaelguard_server::cookie(&split, "neotales.session") {
             assert!(!parsed.contains(';'));
             assert_eq!(parsed, parsed.trim());
         }
@@ -81,7 +81,7 @@ fuzz_target!(|data: &[u8]| {
 
     if let Ok(text) = std::str::from_utf8(data) {
         for allowed in ORIGIN_HOSTS {
-            if vaelsguard_server::origin_matches(allowed, text) {
+            if vaelguard_server::origin_matches(allowed, text) {
                 let rest = text
                     .strip_prefix("http://")
                     .or_else(|| text.strip_prefix("https://"))
@@ -96,22 +96,22 @@ fuzz_target!(|data: &[u8]| {
         assert_strict_origin_rejections(text);
 
         for allowed in ALLOWED_HOSTS {
-            let matched = vaelsguard_server::host_matches(allowed, text);
+            let matched = vaelguard_server::host_matches(allowed, text);
             assert_eq!(matched, text.eq_ignore_ascii_case(allowed));
-            assert!(!vaelsguard_server::host_matches(
+            assert!(!vaelguard_server::host_matches(
                 allowed,
                 &format!("{text}/path")
             ));
-            assert!(!vaelsguard_server::host_matches(
+            assert!(!vaelguard_server::host_matches(
                 allowed,
                 &format!("{text}?q=1")
             ));
-            assert!(!vaelsguard_server::host_matches(
+            assert!(!vaelguard_server::host_matches(
                 allowed,
                 &format!("user@{text}")
             ));
-            assert!(!vaelsguard_server::host_matches(allowed, "127.0.0.1:0"));
-            assert!(!vaelsguard_server::host_matches(allowed, "127.0.0.1:00080"));
+            assert!(!vaelguard_server::host_matches(allowed, "127.0.0.1:0"));
+            assert!(!vaelguard_server::host_matches(allowed, "127.0.0.1:00080"));
         }
     }
 });
