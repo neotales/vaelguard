@@ -5,7 +5,7 @@ export type Health =
 	| { kind: 'vault'; locked: boolean };
 
 /**
- * Parse the `/health` JSON response from `vaelsguard-server`.
+ * Parse the `/health` JSON response from `vaelguard-server`.
  *
  * Accepts either `{ "status": "ok", "vault": false }` (bare health router) or
  * `{ "status": "ok", "vault": true, "locked": boolean }` (vault-enabled server).

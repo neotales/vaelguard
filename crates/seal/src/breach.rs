@@ -7,7 +7,7 @@ use std::path::Path;
 
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
-use vaelsguard_core::SecretBytes;
+use vaelguard_core::SecretBytes;
 use zeroize::Zeroizing;
 
 use crate::error::SealError;

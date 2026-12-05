@@ -34,7 +34,7 @@ jobs:
       - name: Build static web UI
         working-directory: web
         env:
-          VAELSGUARD_UI: static
+          VAELGUARD_UI: static
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm build
@@ -126,20 +126,20 @@ jobs:
 
       - name: Build CLI and server
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelsguard -p vaelsguard-server
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelguard -p vaelguard-server
 
       - name: Stage CLI and server binaries
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "stage/${{ matrix.id }}" dist
-          cp "target/${{ matrix.rust_target }}/release/vaelsguard${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelsguard${{ matrix.bin_ext }}"
-          cp "target/${{ matrix.rust_target }}/release/vaelsguard-server${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelsguard-server${{ matrix.bin_ext }}"
+          cp "target/${{ matrix.rust_target }}/release/vaelguard${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelguard${{ matrix.bin_ext }}"
+          cp "target/${{ matrix.rust_target }}/release/vaelguard-server${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelguard-server${{ matrix.bin_ext }}"
 
       - name: Build server with embedded UI
         if: matrix.embed_ui
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelsguard-server --features embed-ui
+        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelguard-server --features embed-ui
 
       - name: Build Rune desktop client
         shell: bash
@@ -150,19 +150,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cp "desktop/target/${{ matrix.rust_target }}/release/vaelsguard-desktop" "stage/${{ matrix.id }}/vaelsguard-desktop"
-          tar -C stage -czf "dist/vaelsguard-${{ matrix.id }}.tar.gz" "${{ matrix.id }}"
+          cp "desktop/target/${{ matrix.rust_target }}/release/vaelguard-desktop" "stage/${{ matrix.id }}/vaelguard-desktop"
+          tar -C stage -czf "dist/vaelguard-${{ matrix.id }}.tar.gz" "${{ matrix.id }}"
 
           if [ "${{ matrix.embed_ui }}" = "true" ]; then
-            mkdir -p "stage-server-ui/vaelsguard-server-ui-${{ matrix.id }}"
-            cp "target/${{ matrix.rust_target }}/release/vaelsguard-server" "stage-server-ui/vaelsguard-server-ui-${{ matrix.id }}/vaelsguard-server"
-            tar -C stage-server-ui -czf "dist/vaelsguard-server-ui-${{ matrix.id }}.tar.gz" "vaelsguard-server-ui-${{ matrix.id }}"
+            mkdir -p "stage-server-ui/vaelguard-server-ui-${{ matrix.id }}"
+            cp "target/${{ matrix.rust_target }}/release/vaelguard-server" "stage-server-ui/vaelguard-server-ui-${{ matrix.id }}/vaelguard-server"
+            tar -C stage-server-ui -czf "dist/vaelguard-server-ui-${{ matrix.id }}.tar.gz" "vaelguard-server-ui-${{ matrix.id }}"
           fi
 
           if [ "${{ matrix.pack_ui }}" = "true" ]; then
-            mkdir -p stage-ui/vaelsguard-ui
-            cp -a web/build/. stage-ui/vaelsguard-ui/
-            tar -C stage-ui -czf "dist/vaelsguard-ui.tar.gz" vaelsguard-ui
+            mkdir -p stage-ui/vaelguard-ui
+            cp -a web/build/. stage-ui/vaelguard-ui/
+            tar -C stage-ui -czf "dist/vaelguard-ui.tar.gz" vaelguard-ui
           fi
 
           (
@@ -183,8 +183,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $targetId = '${{ matrix.id }}'
           $rustTarget = '${{ matrix.rust_target }}'
-          Copy-Item "desktop/target/$rustTarget/release/vaelsguard-desktop.exe" "stage/$targetId/vaelsguard-desktop.exe"
-          Compress-Archive -Path "stage/$targetId" -DestinationPath "dist/vaelsguard-$targetId.zip" -Force
+          Copy-Item "desktop/target/$rustTarget/release/vaelguard-desktop.exe" "stage/$targetId/vaelguard-desktop.exe"
+          Compress-Archive -Path "stage/$targetId" -DestinationPath "dist/vaelguard-$targetId.zip" -Force
 
           $lines = Get-ChildItem -Path dist -Filter *.zip | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -196,7 +196,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vaelsguard-${{ matrix.id }}-${{ github.sha }}
+          name: vaelguard-${{ matrix.id }}-${{ github.sha }}
           path: |
             dist/*.tar.gz
             dist/*.zip

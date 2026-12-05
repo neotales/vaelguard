@@ -1,5 +1,5 @@
 /**
- * Typed HTTP client for all `/api/v1/**` routes served by `vaelsguard-server`.
+ * Typed HTTP client for all `/api/v1/**` routes served by `vaelguard-server`.
  *
  * All calls use `credentials: 'same-origin'` and send `x-csrf-token` on
  * unsafe HTTP methods (`POST`, `PUT`, `DELETE`, `PATCH`). Error handling

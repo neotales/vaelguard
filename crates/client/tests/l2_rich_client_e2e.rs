@@ -14,24 +14,24 @@ use ed25519_dalek::SigningKey;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use tempfile::TempDir;
-use vaelsguard_client::{
+use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClipboardBackend, DbProfile, Fido2PrfProvider,
     InMemoryClipboard, InMemoryKeyringProvider, KeyringPurpose, LocalVaultClient, MergeStrategy,
     OsKeyringProvider, ProviderUnlockInputs, SoftwareFido2Provider, SoftwareYubiKeyProvider,
-    SystemKeyringProvider, TimedClipboard, VaelsguardConfig, YubiKeyProvider, build_conflict_path,
+    SystemKeyringProvider, TimedClipboard, VaelguardConfig, YubiKeyProvider, build_conflict_path,
     check_password_offline, decode_vga1_archive, decrypt_age_bytes, encode_vga1_archive,
     export_vault_age, import_vault_age, list_unlock_slot_hints, load_config, merge_vgdb,
     parse_config_json, save_config, store_unlock_password_in_keyring, unlock_with_providers,
     unlock_with_required_providers, upsert_slot_factor_hint,
 };
-use vaelsguard_core::api::KeyMetaInputDto;
-use vaelsguard_core::{
+use vaelguard_core::api::KeyMetaInputDto;
+use vaelguard_core::{
     ActorKind, AuditOutcome, CustomField, CustomFieldKind, GrantEffect, HotpConfig, Id, KeyBody,
     KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LocalFactorKind, LoginBody, NoteBody,
     PasskeyAlg, PasskeyBody, Payload, SecretBody, SecretBytes, SecretText, Timestamp, TotpAlg,
     TotpConfig, VaultAgentPolicy, VaultAuditInput, VaultStore,
 };
-use vaelsguard_seal::{LocalFactorInput, LocalPasswordParams, compute_hotp, compute_totp};
+use vaelguard_seal::{LocalFactorInput, LocalPasswordParams, compute_hotp, compute_totp};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -111,7 +111,7 @@ fn make_openssh_ed25519_keypair(seed: [u8; 32]) -> (String, SecretText, Vec<u8>)
     let mut pub_blob = Vec::new();
     push_ssh_bytes(&mut pub_blob, b"ssh-ed25519");
     push_ssh_bytes(&mut pub_blob, &pub_bytes);
-    let pub_line = format!("ssh-ed25519 {} test@vaelsguard", STANDARD.encode(&pub_blob));
+    let pub_line = format!("ssh-ed25519 {} test@vaelguard", STANDARD.encode(&pub_blob));
 
     let mut priv_section = Vec::new();
     let checkint: u32 = 0x1122_3344;
@@ -123,7 +123,7 @@ fn make_openssh_ed25519_keypair(seed: [u8; 32]) -> (String, SecretText, Vec<u8>)
     kp[..32].copy_from_slice(&seed);
     kp[32..].copy_from_slice(&pub_bytes);
     push_ssh_bytes(&mut priv_section, &kp);
-    push_ssh_bytes(&mut priv_section, b"test@vaelsguard");
+    push_ssh_bytes(&mut priv_section, b"test@vaelguard");
     let mut pad = 1u8;
     while !priv_section.len().is_multiple_of(8) {
         priv_section.push(pad);
@@ -352,7 +352,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect("compute_item_totp");
     let expected_totp = compute_totp(
-        vaelsguard_seal::OtpAlgorithm::Sha1,
+        vaelguard_seal::OtpAlgorithm::Sha1,
         &SecretBytes::from_slice(totp_secret_raw),
         1_700_000_010,
         30,
@@ -366,7 +366,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
         .await
         .expect("compute_and_advance_item_hotp");
     let expected_hotp_code = compute_hotp(
-        vaelsguard_seal::OtpAlgorithm::Sha1,
+        vaelguard_seal::OtpAlgorithm::Sha1,
         &SecretBytes::from_slice(totp_secret_raw),
         5,
         6,
@@ -532,15 +532,15 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
 #[tokio::test]
 async fn config_json_validation_atomic_save_and_permissions() {
     let dir = TempDir::new().expect("tempdir");
-    let cfg_path = dir.path().join("vaelsguard").join("config.json");
+    let cfg_path = dir.path().join("vaelguard").join("config.json");
 
-    let mut cfg = VaelsguardConfig {
+    let mut cfg = VaelguardConfig {
         active_db: Some("personal".to_owned()),
         active_vault: Some("default".to_owned()),
         daemon_socket_dir: None,
         clipboard_ttl_secs: 45,
         idle_lock_secs: 600,
-        ..VaelsguardConfig::default()
+        ..VaelguardConfig::default()
     };
     cfg.databases.insert(
         "personal".to_owned(),
@@ -629,7 +629,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
     let err = store_unlock_password_in_keyring(&client, primary_slot_id, &keyring, &pass)
         .await
         .expect_err("must refuse collapsing 2FA into 1FA");
-    assert!(matches!(err, vaelsguard_client::ClientError::Forbidden));
+    assert!(matches!(err, vaelguard_client::ClientError::Forbidden));
 
     // Persist FIDO2 hint JSON (rp_id + hex credential_id) so Phase-1 discovery picks it up automatically.
     let mut cred_hex = String::with_capacity(fido_cred_id.len() * 2);
@@ -642,7 +642,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
         primary_slot_id,
         1,
         LocalFactorKind::Fido2HmacSecret,
-        &format!(r#"{{"rp_id":"vaelsguard.local","credential_id":"{cred_hex}"}}"#),
+        &format!(r#"{{"rp_id":"vaelguard.local","credential_id":"{cred_hex}"}}"#),
     )
     .await
     .expect("upsert fido2 hint");
@@ -745,7 +745,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
     if !sys_kr.is_available() {
         assert!(matches!(
             sys_res,
-            Err(vaelsguard_client::ClientError::Unavailable(_))
+            Err(vaelguard_client::ClientError::Unavailable(_))
         ));
     }
 }
@@ -796,10 +796,10 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
                 visibility: KeyVisibility::Private,
                 algorithm: "ssh-ed25519".to_owned(),
                 format: KeyBodyFormat::SshParsed {
-                    alg: vaelsguard_core::SshKeyAlg::Ed25519,
+                    alg: vaelguard_core::SshKeyAlg::Ed25519,
                     pub_blob: pub_blob.clone(),
                     comment: "edge".to_owned(),
-                    private: Some(vaelsguard_core::SshPrivateKey::Ed25519 {
+                    private: Some(vaelguard_core::SshPrivateKey::Ed25519 {
                         seed: KeyBytes::new(key_seed),
                     }),
                 },
@@ -957,9 +957,9 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
         &AgeImportIdentity::Passphrase(SecretText::new("pw")),
     )
     .expect_err("must reject work factor > 20");
-    assert!(matches!(err, vaelsguard_client::ClientError::Age(_)));
+    assert!(matches!(err, vaelguard_client::ClientError::Age(_)));
 
-    let archive = vaelsguard_client::archive::build_vga1_archive_from_vault(&src, vault.id)
+    let archive = vaelguard_client::archive::build_vga1_archive_from_vault(&src, vault.id)
         .await
         .expect("build archive");
     let mut encoded = encode_vga1_archive(&archive).expect("encode").to_vec();
@@ -1233,7 +1233,7 @@ async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_p
     let conflict = build_conflict_path(&long_utf8, 1_700_000_000, &HashSet::new())
         .expect("utf8-safe conflict path");
     assert!(conflict.len() <= 1024);
-    assert!(vaelsguard_core::VaultPath::parse(&conflict).is_ok());
+    assert!(vaelguard_core::VaultPath::parse(&conflict).is_ok());
     let _ = Sha256::new();
 }
 
@@ -1313,8 +1313,8 @@ impl Fido2PrfProvider for FailingFido2 {
         &self,
         _credential_id: &[u8],
         _salt: &[u8; 32],
-    ) -> Result<KeyBytes, vaelsguard_client::ClientError> {
-        Err(vaelsguard_client::ClientError::Unavailable(
+    ) -> Result<KeyBytes, vaelguard_client::ClientError> {
+        Err(vaelguard_client::ClientError::Unavailable(
             "no fido2 token plugged in",
         ))
     }
@@ -1323,8 +1323,8 @@ impl Fido2PrfProvider for FailingFido2 {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_folder_cycle() {
-    use vaelsguard_client::{Vga1Archive, Vga1FolderRecord, Vga1VaultHeader, merge_vga1_archive};
-    use vaelsguard_core::{VaultKind, VaultSlug};
+    use vaelguard_client::{Vga1Archive, Vga1FolderRecord, Vga1VaultHeader, merge_vga1_archive};
+    use vaelguard_core::{VaultKind, VaultSlug};
 
     let dir = TempDir::new().expect("tempdir");
     let pass = SecretBytes::from_slice(b"l25-regress-pass");
@@ -1532,7 +1532,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
     assert!(matches!(
         dst.reveal_secret_payload(dv.id, merged_rev_key.id, None)
             .await,
-        Err(vaelsguard_client::ClientError::KeyRevoked)
+        Err(vaelguard_client::ClientError::KeyRevoked)
     ));
 
     let conflict_item = dst_items
@@ -1635,7 +1635,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn milestone_l4_5a_client_hardening_regressions() {
-    use vaelsguard_client::{ClientError, build_vga1_archive_from_vault};
+    use vaelguard_client::{ClientError, build_vga1_archive_from_vault};
 
     let dir = TempDir::new().expect("tempdir");
     let pass = SecretBytes::from_slice(b"l4-5a-strong-passphrase-2026");

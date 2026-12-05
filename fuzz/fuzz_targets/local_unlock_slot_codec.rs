@@ -3,8 +3,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{Id, KeyBytes, SecretBytes};
-use vaelsguard_seal::{
+use vaelguard_core::{Id, KeyBytes, SecretBytes};
+use vaelguard_seal::{
     CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
     OpenLimits, YubiKeyResponse, combine_factors_and_seal_local_mk, seal_local_mk_with_manifest,
     unlock_local_mk, yubikey_domain_challenge,

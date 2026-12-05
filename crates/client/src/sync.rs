@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     CertMetaInputDto, CreateSecretRequestDto, KeyMetaInputDto, RevealSecretResponseDto,
     SecretDetailDto, SecretSummaryDto, UpdateSecretRequestDto, VaultPayloadDto,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     ChangeEntityKind, ChangeOp, Id, StoreError, Timestamp, VaultChangeLog, VaultPath,
     VaultSecretKind, VaultStore as _, VaultSyncRemote, floor_micros,
 };
@@ -108,7 +108,7 @@ async fn collect_local_changes_since(
     Ok(all)
 }
 
-/// Synchronize a `local_single_user` vault with a `ServerSealed` remote vault on `vaelsguard-server`.
+/// Synchronize a `local_single_user` vault with a `ServerSealed` remote vault on `vaelguard-server`.
 ///
 /// - Pulls remote changes since `last_pulled_seq` and upserts/revokes/purges them locally.
 /// - Detects same-path dual modifications since the last sync, preserving both copies by

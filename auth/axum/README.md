@@ -4,7 +4,7 @@ Vendored Axum HTTP routes, `HttpOnly` cookie session handling, `Origin` allowlis
 
 ## Role in Workspace
 
-Vendored HTTP adapter mounted by `vaelsguard-server` (`publish = false` inherited from workspace). Enforces `#![forbid(unsafe_code)]` via workspace lints and never opens a database (receives `Arc<S: AuthStore>`).
+Vendored HTTP adapter mounted by `vaelguard-server` (`publish = false` inherited from workspace). Enforces `#![forbid(unsafe_code)]` via workspace lints and never opens a database (receives `Arc<S: AuthStore>`).
 
 ## Responsibilities & Endpoints
 
@@ -47,5 +47,5 @@ cargo doc --no-deps -p neotales-x-auth-axum --all-features --locked
 - Auth workflows: [`neotales-x-auth`](../auth/README.md)
 - Core contracts: [`neotales-x-auth-core`](../core/README.md)
 - SQLite `AuthStore` adapter: [`neotales-x-auth-store-sqlite`](../store-sqlite/README.md)
-- Server binary mounting this router: [`vaelsguard-server`](../../server/README.md)
+- Server binary mounting this router: [`vaelguard-server`](../../server/README.md)
 - Fuzz target (`cookie_origin`): [`fuzz/README.md`](../../fuzz/README.md)

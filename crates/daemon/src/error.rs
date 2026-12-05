@@ -2,10 +2,10 @@
 
 use std::fmt;
 
-use vaelsguard_client::ClientError;
-use vaelsguard_core::{CodecError, StoreError, UriError};
+use vaelguard_client::ClientError;
+use vaelguard_core::{CodecError, StoreError, UriError};
 
-/// Sanitized error returned by `vaelsguard-daemon` IPC, session keeper, and `AgentExec`.
+/// Sanitized error returned by `vaelguard-daemon` IPC, session keeper, and `AgentExec`.
 #[derive(Debug)]
 pub enum DaemonError {
     /// Invalid request parameter or path.

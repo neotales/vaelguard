@@ -1,4 +1,4 @@
-//! Async HTTP client for `vaelsguard-server` supporting both browser-session+CSRF and API key auth.
+//! Async HTTP client for `vaelguard-server` supporting both browser-session+CSRF and API key auth.
 
 use std::fmt;
 use std::sync::{Arc, RwLock};
@@ -8,7 +8,7 @@ use reqwest::{Client, Method, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use url::{Host, Url};
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     AssignMemberRoleRequestDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
     CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
     CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, ListApiKeysResponseDto,
@@ -19,7 +19,7 @@ use vaelsguard_core::api::{
     SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto, SystemStatusDto, UnlockRequestDto,
     UpdateSecretRequestDto, VaultDto, VaultHealthDto, WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, SecretBytes, SecretText, Timestamp, VaultSecretKind, VgUri, floor_micros,
     parse_rfc3339_micros,
 };
@@ -62,7 +62,7 @@ impl fmt::Debug for RemoteAuth {
     }
 }
 
-/// Async HTTP client for a remote `vaelsguard-server` instance.
+/// Async HTTP client for a remote `vaelguard-server` instance.
 ///
 /// Uses `reqwest` with `rustls-tls-webpki-roots` and redirects disabled by default.
 #[derive(Clone)]

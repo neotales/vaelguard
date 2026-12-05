@@ -1,4 +1,4 @@
-//! End-to-end integration tests invoking the compiled `vaelsguard` CLI binary.
+//! End-to-end integration tests invoking the compiled `vaelguard` CLI binary.
 
 #![allow(
     missing_docs,
@@ -15,19 +15,19 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
-use vaelsguard_server::{KEY_LEN, Settings, app_with};
+use vaelguard_server::{KEY_LEN, Settings, app_with};
 
 fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelsguard")
+    env!("CARGO_BIN_EXE_vaelguard")
 }
 
 fn run_cli(args: &[&str], envs: &[(&str, &str)], stdin_bytes: Option<&[u8]>) -> Output {
     let mut cmd = Command::new(vg_bin());
     cmd.args(args);
-    cmd.env_remove("VAELSGUARD_SERVER");
-    cmd.env_remove("VAELSGUARD_API_KEY");
-    cmd.env_remove("VAELSGUARD_LOCAL_DB");
-    cmd.env_remove("VAELSGUARD_VAULT");
+    cmd.env_remove("VAELGUARD_SERVER");
+    cmd.env_remove("VAELGUARD_API_KEY");
+    cmd.env_remove("VAELGUARD_LOCAL_DB");
+    cmd.env_remove("VAELGUARD_VAULT");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -35,16 +35,16 @@ fn run_cli(args: &[&str], envs: &[(&str, &str)], stdin_bytes: Option<&[u8]>) -> 
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn vaelsguard");
+        let mut child = cmd.spawn().expect("spawn vaelguard");
         child
             .stdin
             .as_mut()
             .expect("stdin")
             .write_all(input)
             .expect("write stdin");
-        child.wait_with_output().expect("wait vaelsguard")
+        child.wait_with_output().expect("wait vaelguard")
     } else {
-        cmd.output().expect("run vaelsguard")
+        cmd.output().expect("run vaelguard")
     }
 }
 
@@ -113,8 +113,8 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let recovery_hex = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
 
     let auth_envs = [
-        ("VAELSGUARD_TEST_PASS", pw),
-        ("VAELSGUARD_API_KEY", "should-be-scrubbed-in-child"),
+        ("VAELGUARD_TEST_PASS", pw),
+        ("VAELGUARD_API_KEY", "should-be-scrubbed-in-child"),
     ];
 
     // 1. local init with 2FA (password + keyfile)
@@ -127,7 +127,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--label",
             "yubikey+pw",
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--json",
@@ -147,7 +147,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             bad_kf.to_str().unwrap(),
             "vault",
@@ -165,7 +165,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             typo_db.to_str().unwrap(),
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "vault",
@@ -186,7 +186,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "vault",
@@ -205,7 +205,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "vault",
@@ -227,7 +227,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -252,7 +252,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -274,7 +274,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -299,7 +299,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -333,7 +333,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -358,7 +358,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -384,7 +384,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -406,7 +406,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -426,7 +426,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -445,7 +445,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -468,7 +468,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--unlock-password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -485,7 +485,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--notes",
             "work acct",
         ],
-        &[("VAELSGUARD_TEST_PASS", pw), ("LOGIN_ITEM_PW", "gh-pw-99")],
+        &[("VAELGUARD_TEST_PASS", pw), ("LOGIN_ITEM_PW", "gh-pw-99")],
         None,
     );
     assert_ok(&out, "login set");
@@ -495,7 +495,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -519,7 +519,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -541,7 +541,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "--vault",
@@ -562,7 +562,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "resolve",
@@ -578,7 +578,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let out = run_cli(
         &[
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "local",
@@ -591,7 +591,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "RECOVERY_HEX",
             "--json",
         ],
-        &[("VAELSGUARD_TEST_PASS", pw), ("RECOVERY_HEX", recovery_hex)],
+        &[("VAELGUARD_TEST_PASS", pw), ("RECOVERY_HEX", recovery_hex)],
         None,
     );
     assert_ok(&out, "local add-slot");
@@ -613,7 +613,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let out = run_cli(
         &[
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "local",
@@ -647,7 +647,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     let out = run_cli(
         &[
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "local",
@@ -688,7 +688,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 ls_db_str,
                 "--litestream",
                 "--password-env",
-                "VAELSGUARD_TEST_PASS",
+                "VAELGUARD_TEST_PASS",
                 "local",
                 "init",
             ],
@@ -714,7 +714,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://my-vault-bucket/replica"));
 
-    // 12. vaelsguard run --env ... -- sh -c ... (proves injection + VAELSGUARD_*/VG_*/VGC_* & factor env scrubbing!)
+    // 12. vaelguard run --env ... -- sh -c ... (proves injection + VAELGUARD_*/VG_*/VGC_* & factor env scrubbing!)
     let out = run_cli(
         &[
             "--local-db",
@@ -731,13 +731,13 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--",
             "sh",
             "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELSGUARD_API_KEY:-SCRUBBED}\" \"${VAELSGUARD_TEST_PASS:-SCRUBBED}\" \"${CUSTOM_UNLOCK_PASS:-SCRUBBED}\" \"${VG_SECRET:-SCRUBBED}\" \"${vg_lower:-SCRUBBED}\" \"${VGC_TOKEN:-SCRUBBED}\" \"${vgc_lower:-SCRUBBED}\"",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELGUARD_API_KEY:-SCRUBBED}\" \"${VAELGUARD_TEST_PASS:-SCRUBBED}\" \"${CUSTOM_UNLOCK_PASS:-SCRUBBED}\" \"${VG_SECRET:-SCRUBBED}\" \"${vg_lower:-SCRUBBED}\" \"${VGC_TOKEN:-SCRUBBED}\" \"${vgc_lower:-SCRUBBED}\"",
         ],
         &[
             ("CUSTOM_UNLOCK_PASS", pw),
-            ("VAELSGUARD_TEST_PASS", pw),
-            ("VAELSGUARD_API_KEY", "leak-check-api-key"),
-            ("VAELSGUARD_LOCAL_DB", db_str),
+            ("VAELGUARD_TEST_PASS", pw),
+            ("VAELGUARD_API_KEY", "leak-check-api-key"),
+            ("VAELGUARD_LOCAL_DB", db_str),
             ("VG_SECRET", "leak-vg-upper"),
             ("vg_lower", "leak-vg-lower"),
             ("VGC_TOKEN", "vgc_leak_upper"),
@@ -745,7 +745,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
         ],
         None,
     );
-    assert_ok(&out, "vaelsguard run");
+    assert_ok(&out, "vaelguard run");
     assert_eq!(
         out.stdout,
         b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
@@ -757,7 +757,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--local-db",
             db_str,
             "--password-env",
-            "VAELSGUARD_TEST_PASS",
+            "VAELGUARD_TEST_PASS",
             "--keyfile",
             kf_str,
             "run",
@@ -773,10 +773,10 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     );
     assert_eq!(exit_out.status.code(), Some(42));
 
-    // Reject --env destinations that start with VAELSGUARD_*/VG_*/VGC_* (case-insensitive) or match factor/token env vars.
+    // Reject --env destinations that start with VAELGUARD_*/VG_*/VGC_* (case-insensitive) or match factor/token env vars.
     for bad_dest in [
-        "VAELSGUARD_API_KEY=vg://personal/secrets/db/prod#password",
-        "vaelsguard_secret=vg://personal/secrets/db/prod#password",
+        "VAELGUARD_API_KEY=vg://personal/secrets/db/prod#password",
+        "vaelguard_secret=vg://personal/secrets/db/prod#password",
         "VG_SECRET=vg://personal/secrets/db/prod#password",
         "vg_secret=vg://personal/secrets/db/prod#password",
         "VGC_TOKEN=vg://personal/secrets/db/prod#password",
@@ -865,8 +865,8 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         .to_owned();
 
     let srv_envs = [
-        ("VAELSGUARD_SERVER", base_url.as_str()),
-        ("VAELSGUARD_API_KEY", api_key.as_str()),
+        ("VAELGUARD_SERVER", base_url.as_str()),
+        ("VAELGUARD_API_KEY", api_key.as_str()),
     ];
 
     // 3. server status (locked) -> server unlock -> server status (unlocked)
@@ -880,13 +880,13 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "server",
             "unlock",
             "--kek-hex-env",
-            "VAELSGUARD_KEK_HEX",
+            "VAELGUARD_KEK_HEX",
             "--json",
         ],
         &[
-            ("VAELSGUARD_SERVER", base_url.as_str()),
-            ("VAELSGUARD_API_KEY", api_key.as_str()),
-            ("VAELSGUARD_KEK_HEX", kek_hex),
+            ("VAELGUARD_SERVER", base_url.as_str()),
+            ("VAELGUARD_API_KEY", api_key.as_str()),
+            ("VAELGUARD_KEK_HEX", kek_hex),
         ],
         None,
     );
@@ -923,8 +923,8 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "SEC_VAL",
         ],
         &[
-            ("VAELSGUARD_SERVER", base_url.as_str()),
-            ("VAELSGUARD_API_KEY", api_key.as_str()),
+            ("VAELGUARD_SERVER", base_url.as_str()),
+            ("VAELGUARD_API_KEY", api_key.as_str()),
             ("SEC_VAL", "remote-v1"),
         ],
         None,
@@ -942,8 +942,8 @@ fn live_server_lifecycle_and_bidirectional_sync() {
             "SEC_VAL",
         ],
         &[
-            ("VAELSGUARD_SERVER", base_url.as_str()),
-            ("VAELSGUARD_API_KEY", api_key.as_str()),
+            ("VAELGUARD_SERVER", base_url.as_str()),
+            ("VAELGUARD_API_KEY", api_key.as_str()),
             ("SEC_VAL", "remote-v2"),
         ],
         None,
@@ -1116,7 +1116,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
         ],
         &[
             ("LOCAL_PW", local_pw),
-            ("VAELSGUARD_API_KEY", api_key.as_str()),
+            ("VAELGUARD_API_KEY", api_key.as_str()),
         ],
         None,
     );

@@ -4,14 +4,14 @@
 
 use ed25519_dalek::SigningKey;
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{
+use vaelguard_core::{
     AttachmentMetaBody, CustomField, CustomFieldKind, FolderLabelBody, HotpConfig, Id, KeyBody,
     KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, MAX_PAYLOAD_BYTES, NoteBody,
     PasskeyAlg, PasskeyBody, Payload, PayloadCodec, SecretBody, SecretBytes, SecretField,
     SecretMetadataBody, SecretText, SshKeyAlg, SshPrivateKey, TotpAlg, VaultPath, VaultSecretKind,
 };
 
-const FUZZ_SENTINEL: &str = "VAELSGUARD_FUZZ_SENTINEL_NEVER_LEAK";
+const FUZZ_SENTINEL: &str = "VAELGUARD_FUZZ_SENTINEL_NEVER_LEAK";
 
 fuzz_target!(|data: &[u8]| {
     if let Ok(payload) = PayloadCodec::decode(data) {

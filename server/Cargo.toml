@@ -1,15 +1,15 @@
 [package]
-name = "vaelsguard-server"
+name = "vaelguard-server"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 authors.workspace = true
-description = "Loopback health listener for vaelsguard. It does not store secrets."
+description = "Loopback health listener for vaelguard. It does not store secrets."
 
 [[bin]]
-name = "vaelsguard-server"
+name = "vaelguard-server"
 path = "src/main.rs"
 
 [features]
@@ -34,9 +34,9 @@ sha2 = "0.11"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
-vaelsguard-core = { path = "../crates/core" }
-vaelsguard-seal = { path = "../crates/seal" }
-vaelsguard-store-sqlite = { path = "../crates/store-sqlite" }
+vaelguard-core = { path = "../crates/core" }
+vaelguard-seal = { path = "../crates/seal" }
+vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
 zeroize.workspace = true
 
 [dev-dependencies]

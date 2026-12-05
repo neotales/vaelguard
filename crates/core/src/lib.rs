@@ -1,11 +1,11 @@
 //! Pure domain model, redacted secret buffers, URI/path validation, binary payload codecs,
-//! and the async [`VaultStore`] persistence trait for `vaelsguard`.
+//! and the async [`VaultStore`] persistence trait for `vaelguard`.
 //!
 //! This crate intentionally contains **no SQL**, **no HTTP**, and **no AEAD/KDF ciphers**.
 //!
 //! # Example
 //! ```
-//! use vaelsguard_core::{
+//! use vaelguard_core::{
 //!     Payload, PayloadCodec, SecretBody, SecretBytes, VaultPath, VaultSecretKind, VgUri,
 //! };
 //!
@@ -56,11 +56,11 @@ pub use store::{
 pub use types::{
     ActorKind, AuditOutcome, CaLevel, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode,
     GrantEffect, GrantPrincipalKind, GrantScopeKind, Id, KeyStatus, KeyUsage, KeyVisibility,
-    LocalFactorKind, LoginMatchKind, ModePolicy, PolicyError, PolicyScopeKind, PrincipalKind,
-    SecretLinkKind, SlotLayer, StoreKind, Timestamp, Vault, VaultAgentPolicy, VaultAgentToken,
-    VaultAttachment, VaultAttachmentMeta, VaultAudit, VaultAuditInput, VaultCapability,
-    VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant, VaultIcon,
-    VaultIconKind, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint,
+    LocalFactorKind, LoginMatchKind, MAX_FOLDER_DEPTH, ModePolicy, PolicyError, PolicyScopeKind,
+    PrincipalKind, SecretLinkKind, SlotLayer, StoreKind, Timestamp, Vault, VaultAgentPolicy,
+    VaultAgentToken, VaultAttachment, VaultAttachmentMeta, VaultAudit, VaultAuditInput,
+    VaultCapability, VaultCertMeta, VaultChangeLog, VaultEncryptionPolicy, VaultFolder, VaultGrant,
+    VaultIcon, VaultIconKind, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalFactorHint,
     VaultLocalUnlockSlot, VaultLoginIndex, VaultOrgCa, VaultOrgCaCrl, VaultOwnerKind,
     VaultPasskeyIndex, VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink,
     VaultSecretTag, VaultSecretVersion, VaultSecretVersionMeta, VaultSyncCursor, VaultSyncRemote,

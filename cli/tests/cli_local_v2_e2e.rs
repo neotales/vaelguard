@@ -1,4 +1,4 @@
-//! End-to-end integration tests for Milestone L3A succinct local-first `vaelsguard` CLI.
+//! End-to-end integration tests for Milestone L3A succinct local-first `vaelguard` CLI.
 
 #![allow(
     missing_docs,
@@ -15,13 +15,13 @@ use std::sync::Arc;
 use age::secrecy::ExposeSecret as _;
 use serde_json::Value;
 use tempfile::tempdir;
-use vaelsguard_client::{ClipboardBackend as _, InMemoryClipboard};
-use vaelsguard_core::SecretBytes;
-use vaelsguard_daemon::{DaemonConfig, DaemonServer};
-use vaelsguard_seal::sha1_prefix_and_suffix;
+use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
+use vaelguard_core::SecretBytes;
+use vaelguard_daemon::{DaemonConfig, DaemonServer};
+use vaelguard_seal::sha1_prefix_and_suffix;
 
 fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelsguard")
+    env!("CARGO_BIN_EXE_vaelguard")
 }
 
 struct IsolatedEnv<'a> {
@@ -37,13 +37,13 @@ fn run_vg(
 ) -> Output {
     let mut cmd = Command::new(vg_bin());
     cmd.args(args);
-    cmd.env_remove("VAELSGUARD_SERVER");
-    cmd.env_remove("VAELSGUARD_API_KEY");
-    cmd.env_remove("VAELSGUARD_LOCAL_DB");
-    cmd.env_remove("VAELSGUARD_VAULT");
-    cmd.env_remove("VAELSGUARD_RUNTIME_DIR");
-    cmd.env("VAELSGUARD_CONFIG_DIR", env.cfg_dir);
-    cmd.env("VAELSGUARD_DATA_DIR", env.data_dir);
+    cmd.env_remove("VAELGUARD_SERVER");
+    cmd.env_remove("VAELGUARD_API_KEY");
+    cmd.env_remove("VAELGUARD_LOCAL_DB");
+    cmd.env_remove("VAELGUARD_VAULT");
+    cmd.env_remove("VAELGUARD_RUNTIME_DIR");
+    cmd.env("VAELGUARD_CONFIG_DIR", env.cfg_dir);
+    cmd.env("VAELGUARD_DATA_DIR", env.data_dir);
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
@@ -51,16 +51,16 @@ fn run_vg(
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
-        let mut child = cmd.spawn().expect("spawn vaelsguard");
+        let mut child = cmd.spawn().expect("spawn vaelguard");
         child
             .stdin
             .as_mut()
             .expect("stdin")
             .write_all(input)
             .expect("write stdin");
-        child.wait_with_output().expect("wait vaelsguard")
+        child.wait_with_output().expect("wait vaelguard")
     } else {
-        cmd.output().expect("run vaelsguard")
+        cmd.output().expect("run vaelguard")
     }
 }
 
@@ -1212,7 +1212,7 @@ fn daemon_unlock_passwordless_agent_exec_and_lock() {
                 default_clipboard_ttl_secs: 30,
                 require_fips: false,
             },
-            Arc::clone(&clipboard) as Arc<dyn vaelsguard_client::ClipboardBackend>,
+            Arc::clone(&clipboard) as Arc<dyn vaelguard_client::ClipboardBackend>,
         )
         .expect("start daemon")
     });

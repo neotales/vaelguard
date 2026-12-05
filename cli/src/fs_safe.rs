@@ -22,7 +22,7 @@ pub fn ensure_existing_local_db_file(path: &Path) -> Result<(), CliError> {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(CliError::InvalidArgs(format!(
-                "local database does not exist: {} (run 'vaelsguard local init' first)",
+                "local database does not exist: {} (run 'vaelguard local init' first)",
                 path.display()
             )));
         }

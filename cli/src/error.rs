@@ -2,11 +2,11 @@
 
 use std::fmt;
 
-use vaelsguard_client::ClientError;
-use vaelsguard_core::{CodecError, StoreError, UriError};
-use vaelsguard_daemon::DaemonError;
-use vaelsguard_seal::SealError;
-use vaelsguard_store_sqlite::OpenError;
+use vaelguard_client::ClientError;
+use vaelguard_core::{CodecError, StoreError, UriError};
+use vaelguard_daemon::DaemonError;
+use vaelguard_seal::SealError;
+use vaelguard_store_sqlite::OpenError;
 
 /// Unified error type returned by CLI command handlers.
 #[derive(Debug)]
@@ -33,7 +33,7 @@ pub enum CliError {
     Uri(UriError),
     /// JSON serialization/deserialization error.
     Json(String),
-    /// Child process exited with a non-zero exit code (`vaelsguard run`).
+    /// Child process exited with a non-zero exit code (`vaelguard run`).
     ChildExit(i32),
 }
 

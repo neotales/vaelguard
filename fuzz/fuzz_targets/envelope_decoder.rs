@@ -3,8 +3,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{Id, KeyBytes, SecretBytes, VaultSecretKind};
-use vaelsguard_seal::{
+use vaelguard_core::{Id, KeyBytes, SecretBytes, VaultSecretKind};
+use vaelguard_seal::{
     AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, MAX_DECODED_INNER_BYTES,
     OpenLimits, SealConfig, VgEnvelope, WriteKdfConfig, parse_header,
 };

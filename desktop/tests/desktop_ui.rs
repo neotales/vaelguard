@@ -1,4 +1,4 @@
-//! Automated E2E, theme, AccessKit accessibility, and headless GPU render tests for `vaelsguard-desktop`.
+//! Automated E2E, theme, AccessKit accessibility, and headless GPU render tests for `vaelguard-desktop`.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
@@ -12,33 +12,33 @@ use rune::{Env, Runtime};
 use serde_json::Value;
 use tempfile::tempdir;
 use tokio::net::TcpListener;
-use vaelsguard_client::{
+use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, ClipboardDigestMode, DetectedContainer,
     Fido2PrfProvider as _, InMemoryClipboard, InMemoryKeyringProvider, MergeStrategy,
     SoftwareFido2Provider, SoftwareYubiKeyProvider, VgdbContainerMode, YubiKeyProvider as _,
     sniff_container_format,
 };
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     Base64Bytes, CertMetaInputDto, CertificatePayloadDto, CreateSecretRequestDto, KeyFormatDto,
     KeyPayloadDto, LoginPayloadDto, NotePayloadDto, SecretFieldDto, SecretPayloadDto,
     UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     BUILTIN_ICONS, CertEncoding, CustomField, CustomFieldKind, GrantEffect, HotpConfig, KeyBody,
     KeyBodyFormat, KeyBytes, KeyUsage, KeyVisibility, LoginBody, PasskeyAlg, Payload, SecretBody,
     SecretBytes, SecretText, SshKeyAlg, TotpAlg, TotpConfig, VaultKind, VaultSecretKind,
 };
-use vaelsguard_daemon::{DaemonConfig, DaemonServer};
-use vaelsguard_desktop::{
+use vaelguard_daemon::{DaemonConfig, DaemonServer};
+use vaelguard_desktop::{
     BackendMode, DesktopApp, DesktopBackend, ExpiryState, MAX_THEME_JSON_BYTES, RevealedPayload,
     ThemeLoadError, ThemePreset, ThemeState, app_spec, classify_expiry, generate_passkey_body,
     generate_ssh_key_body, load_theme_json, preset_theme_json, view,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     LocalPasswordParams, OtpAuthUri, PassphraseGenConfig, PasswordGenConfig, SealError,
     Vgdb1CipherSuite, compute_hotp, compute_hotp_fips, compute_totp_fips, sha1_prefix_and_suffix,
 };
-use vaelsguard_server::{KEY_LEN, Settings, app_with};
+use vaelguard_server::{KEY_LEN, Settings, app_with};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -104,14 +104,14 @@ async fn spawn_live_server(
 fn theme_presets_and_custom_json_validation() {
     let mut state = ThemeState::default();
     assert_eq!(state.preset(), Some(ThemePreset::Dark));
-    assert_eq!(state.active_label(), "Vaelsguard Dark");
+    assert_eq!(state.active_label(), "Vaelguard Dark");
     let dark_kit = state.kit();
     assert!(dark_kit.c.text_base.luminance() > dark_kit.c.bg_base.luminance());
 
     // Switch live to Light preset.
     state.set_preset(ThemePreset::Light);
     assert_eq!(state.preset(), Some(ThemePreset::Light));
-    assert_eq!(state.active_label(), "Vaelsguard Light");
+    assert_eq!(state.active_label(), "Vaelguard Light");
     let light_kit = state.kit();
     assert!(light_kit.c.bg_base.luminance() > light_kit.c.text_base.luminance());
 
@@ -384,7 +384,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
                     visibility: KeyVisibility::Public,
                     algorithm: "ssh-ed25519".to_owned(),
                     body: KeyFormatDto::SshParsed {
-                        alg: vaelsguard_core::api::SshKeyAlgDto::Ed25519,
+                        alg: vaelguard_core::api::SshKeyAlgDto::Ed25519,
                         pub_blob: Base64Bytes(ssh_ed25519_public_blob([0x22u8; 32])),
                         comment: "bastion@ops".to_owned(),
                         private: None,
@@ -554,7 +554,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(backup_path.exists());
 
     assert!(matches!(
-        backend.generate_litestream_config("s3://vaelsguard-bucket/desktop"),
+        backend.generate_litestream_config("s3://vaelguard-bucket/desktop"),
         Err(ClientError::InvalidInput(_))
     ));
 
@@ -574,10 +574,10 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .await
         .unwrap();
     let yaml = ls_backend
-        .generate_litestream_config("s3://vaelsguard-bucket/desktop")
+        .generate_litestream_config("s3://vaelguard-bucket/desktop")
         .unwrap();
     assert!(yaml.contains("dbs:"));
-    assert!(yaml.contains("s3://vaelsguard-bucket/desktop"));
+    assert!(yaml.contains("s3://vaelguard-bucket/desktop"));
     assert!(ls_backend.generate_litestream_config("ftp://bad").is_err());
     ls_backend.lock();
 
@@ -610,7 +610,7 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
     assert!(restored_backend.is_local_unlocked());
     assert_eq!(restored_backend.vaults().len(), 2);
 
-    // 7. Remote vaelsguard-server connect, lock/unlock, API keys, roles/members/audit & sync_vault!
+    // 7. Remote vaelguard-server connect, lock/unlock, API keys, roles/members/audit & sync_vault!
     let (base_url, kek, server_handle) = spawn_live_server(dir.path()).await;
     let admin_pw = SecretText::new("OwnerPassword#2026!");
     restored_backend
@@ -936,7 +936,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     rt.update(|s, _| s.theme.set_preset(ThemePreset::Light));
     rt.frame(0.0);
     assert_eq!(rt.state.theme.preset(), Some(ThemePreset::Light));
-    assert_eq!(rt.state.theme.active_label(), "Vaelsguard Light");
+    assert_eq!(rt.state.theme.active_label(), "Vaelguard Light");
 
     rt.update(|s, _| s.theme.set_preset(ThemePreset::HighContrast));
     rt.settle_all();
@@ -1009,7 +1009,7 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     );
 
     let spec = app_spec();
-    assert_eq!(spec.title, "Vaelsguard");
+    assert_eq!(spec.title, "Vaelguard");
     assert_eq!(spec.size, (1280.0, 820.0));
 }
 
@@ -1196,16 +1196,16 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
             vec![],
             None,
             None,
-            Payload::Certificate(vaelsguard_core::CertificateBody {
-                encoding: vaelsguard_core::CertEncoding::Der,
+            Payload::Certificate(vaelguard_core::CertificateBody {
+                encoding: vaelguard_core::CertEncoding::Der,
                 leaf: vec![
                     0x30, 0x0b, 0x30, 0x02, 0x05, 0x00, 0x30, 0x02, 0x05, 0x00, 0x03, 0x01, 0x00,
                 ],
                 chain: Vec::new(),
             }),
             None,
-            Some(&vaelsguard_core::api::CertMetaInputDto {
-                encoding: Some(vaelsguard_core::CertEncoding::Der),
+            Some(&vaelguard_core::api::CertMetaInputDto {
+                encoding: Some(vaelguard_core::CertEncoding::Der),
                 fingerprint: None,
                 subject: "CN=leaf.internal".to_owned(),
                 issuer: "CN=ca.internal".to_owned(),
@@ -1235,11 +1235,11 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
             vec![],
             None,
             None,
-            Payload::Key(vaelsguard_core::KeyBody {
-                key_usage: vaelsguard_core::KeyUsage::Symmetric,
-                visibility: vaelsguard_core::KeyVisibility::Private,
+            Payload::Key(vaelguard_core::KeyBody {
+                key_usage: vaelguard_core::KeyUsage::Symmetric,
+                visibility: vaelguard_core::KeyVisibility::Private,
                 algorithm: "aes-256-gcm".to_owned(),
-                format: vaelsguard_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
+                format: vaelguard_core::KeyBodyFormat::GenericRaw(SecretBytes::from_slice(
                     b"0123456789abcdef0123456789abcdef",
                 )),
             }),
@@ -1513,8 +1513,8 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
         .await
         .unwrap();
 
-    let expected_h0 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_secret, 0, 6).unwrap();
-    let expected_h1 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_secret, 1, 6).unwrap();
+    let expected_h0 = compute_hotp(vaelguard_seal::OtpAlgorithm::Sha1, &otp_secret, 0, 6).unwrap();
+    let expected_h1 = compute_hotp(vaelguard_seal::OtpAlgorithm::Sha1, &otp_secret, 1, 6).unwrap();
     let actual_h0 = backend
         .advance_hotp(default_vault_id, login_item.id)
         .await
@@ -2247,7 +2247,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     rt.frame(0.0);
     assert!(rt.accessibility_action("advance-hotp-btn", Ak::Click, None));
     rt.frame(0.0);
-    let h0 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_sec, 0, 6).unwrap();
+    let h0 = compute_hotp(vaelguard_seal::OtpAlgorithm::Sha1, &otp_sec, 0, 6).unwrap();
     let h0_actual = rt.state.backend.hotp_code().unwrap().as_str().to_owned();
     assert_eq!(h0_actual, h0.as_str());
     let hotp_tree = rt.accessibility_json();
@@ -2256,7 +2256,7 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
 
     assert!(rt.accessibility_action("advance-hotp-btn", Ak::Click, None));
     rt.frame(0.0);
-    let h1 = compute_hotp(vaelsguard_seal::OtpAlgorithm::Sha1, &otp_sec, 1, 6).unwrap();
+    let h1 = compute_hotp(vaelguard_seal::OtpAlgorithm::Sha1, &otp_sec, 1, 6).unwrap();
     assert_eq!(rt.state.backend.hotp_code().unwrap().as_str(), h1.as_str());
 
     // B. Wipe-on-switch checks (entry switch, kind filter change, pane switch, vault switch).
@@ -2526,7 +2526,7 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
                 vec![],
                 None,
                 None,
-                Payload::Note(vaelsguard_core::NoteBody {
+                Payload::Note(vaelguard_core::NoteBody {
                     body: SecretBytes::from_slice(b"step 1"),
                     tags: vec![],
                     custom_fields: vec![],
@@ -2617,9 +2617,9 @@ fn l45b_search_and_filters_are_purely_in_memory_without_redecryption() {
 
 #[test]
 fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade() {
-    use vaelsguard_client::list_unlock_slot_hints;
-    use vaelsguard_core::LocalFactorKind;
-    use vaelsguard_seal::LocalFactorInput;
+    use vaelguard_client::list_unlock_slot_hints;
+    use vaelguard_core::LocalFactorKind;
+    use vaelguard_seal::LocalFactorInput;
 
     let dir = tempdir().unwrap();
     let rt_tokio = Arc::new(
@@ -2820,10 +2820,10 @@ fn l45b_hardware_factor_enforcement_on_create_and_unlock_no_silent_1fa_downgrade
         unlock_b.lock();
 
         // Add a second 1FA password-only slot directly via LocalVaultClient + SoftwareYubiKey/Fido2
-        let client = vaelsguard_client::unlock_with_providers(
+        let client = vaelguard_client::unlock_with_providers(
             &hw_db,
             None,
-            &vaelsguard_client::ProviderUnlockInputs {
+            &vaelguard_client::ProviderUnlockInputs {
                 password: Some(&strong_pw),
                 yubikey: Some(yk.as_ref()),
                 fido2: Some(fido.as_ref()),
@@ -3229,7 +3229,7 @@ fn l45b_unified_wipe_across_disconnect_remote_lock_and_litestream_hygiene() {
 
     // Lock the remote server out-of-band, then refresh status in DesktopApp!
     rt_tokio.block_on(async {
-        let external = vaelsguard_client::RemoteClient::new(&base_url).unwrap();
+        let external = vaelguard_client::RemoteClient::new(&base_url).unwrap();
         external
             .sign_in("owner@example.com", &SecretText::new("OwnerPassword#2026!"))
             .await
@@ -4148,7 +4148,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
     ));
     // Remote Key entry editor keeps entry-secret-input visible!
     rt.update(|s, _| {
-        s.pane = vaelsguard_desktop::RightPaneView::NewEntry;
+        s.pane = vaelguard_desktop::RightPaneView::NewEntry;
         s.entry_kind = VaultSecretKind::Key;
     });
     rt.frame(0.0);
@@ -4401,7 +4401,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
     rt.frame(0.0);
     assert!(rt.state.backend.is_legacy_plaintext_open());
 
-    rt.update(|s, _| s.switch_pane(vaelsguard_desktop::RightPaneView::LocalUnlock));
+    rt.update(|s, _| s.switch_pane(vaelguard_desktop::RightPaneView::LocalUnlock));
     rt.frame(0.0);
     rt.update(|s, _| {
         s.local_passphrase_edit
@@ -4545,11 +4545,11 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
 
 #[test]
 fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
-    use vaelsguard_core::api::{
+    use vaelguard_core::api::{
         Base64Bytes, CreateSecretRequestDto, KeyFormatDto, KeyMetaInputDto, KeyPayloadDto,
         SshKeyAlgDto, UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes,
     };
-    use vaelsguard_core::{Id, KeyUsage, KeyVisibility};
+    use vaelguard_core::{Id, KeyUsage, KeyVisibility};
 
     let dir = tempdir().unwrap();
     let fips_db = dir.path().join("fips-remote-guard.vgdb");

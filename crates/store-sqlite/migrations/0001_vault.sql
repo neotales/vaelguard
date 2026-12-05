@@ -1,4 +1,4 @@
--- Vaelsguard SQLite Schema v1 (neotales-dbapi / neotales-migration-sqlite)
+-- Vaelguard SQLite Schema v1 (neotales-dbapi / neotales-migration-sqlite)
 -- Zero hard FKs into auth_* tables. All UUIDs are 16-byte big-endian UUIDv7.
 -- All timestamps are 9-digit UTC RFC3339 floored to microsecond resolution (*000Z).
 

@@ -4,7 +4,7 @@ Vendored SQLite [`AuthStore`](../core/README.md) adapter over `neotales-dbapi` a
 
 ## Role in Workspace
 
-Vendored identity persistence crate (`publish = false` inherited from workspace) backing `vaelsguard-server`. Enforces `#![forbid(unsafe_code)]` via workspace lints.
+Vendored identity persistence crate (`publish = false` inherited from workspace) backing `vaelguard-server`. Enforces `#![forbid(unsafe_code)]` via workspace lints.
 
 ## Responsibilities & Key Types
 
@@ -17,7 +17,7 @@ Vendored identity persistence crate (`publish = false` inherited from workspace)
 
 ## Architecture Invariants
 
-- **Split `auth_*` / `vault_*` Compatibility**: Owns `auth_*` tables (plus `vg_system_bootstrap`) independently of `vault_*` tables in [`vaelsguard-store-sqlite`](../../crates/store-sqlite/README.md). Neither schema defines hard SQL foreign keys across the `auth_*` / `vault_*` boundary, enabling single-DB and split-DB (`VAELSGUARD_VAULT_DB`) server modes with identical semantics.
+- **Split `auth_*` / `vault_*` Compatibility**: Owns `auth_*` tables (plus `vg_system_bootstrap`) independently of `vault_*` tables in [`vaelguard-store-sqlite`](../../crates/store-sqlite/README.md). Neither schema defines hard SQL foreign keys across the `auth_*` / `vault_*` boundary, enabling single-DB and split-DB (`VAELGUARD_VAULT_DB`) server modes with identical semantics.
 - **Sanitized failures**: `OpenError` never retains SQL driver text or submitted credential values.
 
 ## Feature Flags & Configuration
@@ -46,5 +46,5 @@ cargo doc --no-deps -p neotales-x-auth-store-sqlite --all-features --locked
 - Root overview: [`README.md`](../../README.md)
 - Core contracts & `AuthStore`: [`neotales-x-auth-core`](../core/README.md)
 - Auth workflows: [`neotales-x-auth`](../auth/README.md)
-- Vault SQLite adapter (`vault_*` schema): [`vaelsguard-store-sqlite`](../../crates/store-sqlite/README.md)
-- Server binary: [`vaelsguard-server`](../../server/README.md)
+- Vault SQLite adapter (`vault_*` schema): [`vaelguard-store-sqlite`](../../crates/store-sqlite/README.md)
+- Server binary: [`vaelguard-server`](../../server/README.md)

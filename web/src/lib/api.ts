@@ -1,8 +1,8 @@
 /**
- * Browser client for the `vaelsguard-server` API.
+ * Browser client for the `vaelguard-server` API.
  *
  * Every path here is same-origin: in development Vite proxies these paths to
- * `127.0.0.1:8787`, and in the embedded build `vaelsguard-server` serves this page
+ * `127.0.0.1:8787`, and in the embedded build `vaelguard-server` serves this page
  * itself. Keeping the calls relative is what keeps the session cookie
  * first-party.
  *

@@ -38,9 +38,9 @@ use neotales_x_auth_store_sqlite::{OpenError, SqliteStore};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use vaelsguard_core::api::{DbModeDto, VaultHealthDto};
-use vaelsguard_core::{KeyBytes, StoreKind};
-use vaelsguard_store_sqlite::{
+use vaelguard_core::api::{DbModeDto, VaultHealthDto};
+use vaelguard_core::{KeyBytes, StoreKind};
+use vaelguard_store_sqlite::{
     OpenError as VaultOpenError, OpenOptions as VaultOpenOptions, SqliteVaultStore,
     open_with_options as open_vault_with_options, open_with_pool as open_vault_with_pool,
     validate_sqlite_open_path,
@@ -53,29 +53,29 @@ use crate::vault_api::vault_api_router;
 use crate::vault_state::{VaultServerState, decode_key_hex};
 
 /// Database file the process opens when no other path is given.
-pub const DEFAULT_DATABASE: &str = "vaelsguard.sqlite";
+pub const DEFAULT_DATABASE: &str = "vaelguard.sqlite";
 
 /// File beside the database that holds the 32-byte digest key when
-/// `VAELSGUARD_AUTH_KEY` is not set.
+/// `VAELGUARD_AUTH_KEY` is not set.
 pub const KEY_FILE: &str = "auth.key";
 
 /// Length in bytes of the session and proof digest key.
 pub const KEY_LEN: usize = 32;
 
 /// Environment variable holding the digest key as 64 hexadecimal characters.
-const KEY_VARIABLE: &str = "VAELSGUARD_AUTH_KEY";
+const KEY_VARIABLE: &str = "VAELGUARD_AUTH_KEY";
 /// Environment variable holding the first administrator's email.
-const ADMIN_EMAIL_VARIABLE: &str = "VAELSGUARD_ADMIN_EMAIL";
+const ADMIN_EMAIL_VARIABLE: &str = "VAELGUARD_ADMIN_EMAIL";
 /// Environment variable holding the first administrator's password.
-const ADMIN_PASSWORD_VARIABLE: &str = "VAELSGUARD_ADMIN_PASSWORD";
+const ADMIN_PASSWORD_VARIABLE: &str = "VAELGUARD_ADMIN_PASSWORD";
 /// Optional environment toggle (`1`/`true`) to include Vite's loopback dev origins.
-const VITE_DEV_ORIGIN_VARIABLE: &str = "VAELSGUARD_VITE_DEV_ORIGIN";
+const VITE_DEV_ORIGIN_VARIABLE: &str = "VAELGUARD_VITE_DEV_ORIGIN";
 /// Environment variable specifying an optional separate SQLite file for `vault_*` tables.
-const VAULT_DB_VARIABLE: &str = "VAELSGUARD_VAULT_DB";
+const VAULT_DB_VARIABLE: &str = "VAELGUARD_VAULT_DB";
 /// Environment variable enabling Litestream WAL management (`1`/`true`).
-const LITESTREAM_VARIABLE: &str = "VAELSGUARD_LITESTREAM";
+const LITESTREAM_VARIABLE: &str = "VAELGUARD_LITESTREAM";
 /// Environment variable holding an optional initial 64-hex server KEK (boots locked if unset).
-const VAULT_KEK_VARIABLE: &str = "VAELSGUARD_VAULT_KEK";
+const VAULT_KEK_VARIABLE: &str = "VAELGUARD_VAULT_KEK";
 /// Default `Host` header values accepted by the loopback listener.
 const DEFAULT_ALLOWED_HOSTS: [&str; 3] = ["127.0.0.1:8787", "localhost:8787", "[::1]:8787"];
 /// Default exact `Origin` values accepted on state-changing requests.
@@ -84,14 +84,14 @@ const DEFAULT_ALLOWED_ORIGINS: [&str; 3] = [
     "http://localhost:8787",
     "http://[::1]:8787",
 ];
-/// Vite development origins enabled when `with_vite_dev_origin(true)` or `VAELSGUARD_VITE_DEV_ORIGIN` is set.
+/// Vite development origins enabled when `with_vite_dev_origin(true)` or `VAELGUARD_VITE_DEV_ORIGIN` is set.
 const VITE_DEV_ORIGINS: [&str; 3] = [
     "http://127.0.0.1:5173",
     "http://localhost:5173",
     "http://[::1]:5173",
 ];
 /// Tenant name used when the store has no tenant yet. Not a secret.
-const TENANT_NAME: &str = "vaelsguard";
+const TENANT_NAME: &str = "vaelguard";
 const CSP_HEADER_VALUE: &str =
     "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'";
 
@@ -200,14 +200,14 @@ impl Settings {
         }
     }
 
-    /// Use a separate SQLite file for `vault_*` tables (`VAELSGUARD_VAULT_DB`).
+    /// Use a separate SQLite file for `vault_*` tables (`VAELGUARD_VAULT_DB`).
     #[must_use]
     pub fn with_vault_database(mut self, path: impl Into<PathBuf>) -> Self {
         self.vault_database = Some(path.into());
         self
     }
 
-    /// Enable or disable Litestream-managed WAL checkpoints (`VAELSGUARD_LITESTREAM`).
+    /// Enable or disable Litestream-managed WAL checkpoints (`VAELGUARD_LITESTREAM`).
     #[must_use]
     pub fn with_litestream_managed(mut self, enabled: bool) -> Self {
         self.litestream_managed = enabled;
@@ -221,7 +221,7 @@ impl Settings {
         self
     }
 
-    /// Use `key` as the digest key instead of `VAELSGUARD_AUTH_KEY` or `auth.key`.
+    /// Use `key` as the digest key instead of `VAELGUARD_AUTH_KEY` or `auth.key`.
     #[must_use]
     pub fn with_key(mut self, mut key: [u8; KEY_LEN]) -> Self {
         self.key = Some(DigestKey::from_bytes(key));
@@ -330,7 +330,7 @@ impl fmt::Display for StartupError {
             Self::Auth(_) => "an auth workflow failed during startup",
             Self::Key(message) => message,
             Self::MissingAdmin => {
-                "VAELSGUARD_ADMIN_EMAIL and VAELSGUARD_ADMIN_PASSWORD are required before the first user exists"
+                "VAELGUARD_ADMIN_EMAIL and VAELGUARD_ADMIN_PASSWORD are required before the first user exists"
             }
             Self::Query => "a startup query failed",
             Self::Task => "the password hasher task failed",
@@ -361,7 +361,7 @@ impl From<AuthError> for StartupError {
     }
 }
 
-/// Build the application: open the store at `VAELSGUARD_AUTH_KEY`'s default location,
+/// Build the application: open the store at `VAELGUARD_AUTH_KEY`'s default location,
 /// bootstrap the tenant and administrator, and mount the auth and list routes.
 ///
 /// # Errors
@@ -393,12 +393,12 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
             Ok(value) => {
                 let value = Zeroizing::new(value);
                 decode_hex(&value).ok_or(StartupError::Key(
-                    "VAELSGUARD_AUTH_KEY must be 64 hexadecimal characters",
+                    "VAELGUARD_AUTH_KEY must be 64 hexadecimal characters",
                 ))?
             }
             Err(std::env::VarError::NotPresent) => load_or_create_key(&settings.database)?,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key("VAELSGUARD_AUTH_KEY is not valid text"));
+                return Err(StartupError::Key("VAELGUARD_AUTH_KEY is not valid text"));
             }
         },
     };
@@ -409,13 +409,13 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
             Ok(value) => {
                 let value = Zeroizing::new(value);
                 let decoded = decode_key_hex(&value).ok_or(StartupError::Key(
-                    "VAELSGUARD_VAULT_KEK must be 64 hexadecimal characters",
+                    "VAELGUARD_VAULT_KEK must be 64 hexadecimal characters",
                 ))?;
                 Some(decoded)
             }
             Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key("VAELSGUARD_VAULT_KEK is not valid text"));
+                return Err(StartupError::Key("VAELGUARD_VAULT_KEK is not valid text"));
             }
         },
     };
@@ -426,7 +426,7 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
             Ok(val) if !val.trim().is_empty() => Some(PathBuf::from(val)),
             Ok(_) | Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key("VAELSGUARD_VAULT_DB is not valid text"));
+                return Err(StartupError::Key("VAELGUARD_VAULT_DB is not valid text"));
             }
         },
     };
@@ -482,7 +482,7 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
             .is_err()
     {
         return Err(StartupError::Key(
-            "VAELSGUARD_VAULT_KEK failed verification against existing vault key slots",
+            "VAELGUARD_VAULT_KEK failed verification against existing vault key slots",
         ));
     }
 
@@ -1772,7 +1772,7 @@ mod tests {
 
     #[test]
     fn settings_debug_redacts_key_and_admin() {
-        let settings = Settings::new("vaelsguard.sqlite")
+        let settings = Settings::new("vaelguard.sqlite")
             .with_key([0xab; KEY_LEN])
             .with_admin("secret-admin@example.test", "secret-passphrase");
         let debug = format!("{settings:?}");
@@ -1791,7 +1791,7 @@ mod tests {
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
                 .expect("0700 dir");
         }
-        let database = directory.path().join("vaelsguard.sqlite");
+        let database = directory.path().join("vaelguard.sqlite");
         let first = load_or_create_key(&database).expect("created key");
         let second = load_or_create_key(&database).expect("reused key");
         assert_eq!(first.as_bytes(), second.as_bytes());
@@ -1807,7 +1807,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("0700 dir");
-        let db = directory.path().join("vaelsguard.sqlite");
+        let db = directory.path().join("vaelguard.sqlite");
         let key_path = directory.path().join("auth.key");
         let target = directory.path().join("other.key");
         std::fs::write(&target, [0x55u8; KEY_LEN]).expect("target");
@@ -1919,7 +1919,7 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("temp dir");
         let app = app_with(
-            Settings::new(directory.path().join("vaelsguard.sqlite"))
+            Settings::new(directory.path().join("vaelguard.sqlite"))
                 .with_key([0x11; KEY_LEN])
                 .with_admin("admin@example.test", "correct horse battery staple"),
         )

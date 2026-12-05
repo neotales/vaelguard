@@ -1,4 +1,4 @@
-//! End-to-end integration tests for split-socket `vaelsguard-daemon`.
+//! End-to-end integration tests for split-socket `vaelguard-daemon`.
 
 #![forbid(unsafe_code)]
 
@@ -8,17 +8,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use vaelsguard_client::{ClipboardBackend, InMemoryClipboard, LocalVaultClient};
-use vaelsguard_core::{
+use vaelguard_client::{ClipboardBackend, InMemoryClipboard, LocalVaultClient};
+use vaelguard_core::{
     GrantEffect, KeyBytes, Payload, PayloadCodec, SecretBody, SecretBytes, SecretText,
 };
-use vaelsguard_daemon::protocol::{AgentEnvBinding, PolicyUpsertInput};
-use vaelsguard_daemon::{
+use vaelguard_daemon::protocol::{AgentEnvBinding, PolicyUpsertInput};
+use vaelguard_daemon::{
     DaemonClient, DaemonConfig, DaemonError, DaemonRequest, DaemonResponse, DaemonServer,
     FLAG_DAEMON_TOKEN, Opcode, WireFactorInput, agent_socket_path, daemon_token_path,
     human_socket_path,
 };
-use vaelsguard_seal::{LocalFactorInput, LocalPasswordParams};
+use vaelguard_seal::{LocalFactorInput, LocalPasswordParams};
 
 const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     mem_kib: 19_456,
@@ -63,7 +63,7 @@ fn main() {
     let pass = std::env::var("DB_PASS").unwrap_or_default();
     let custom = std::env::var("TZ").unwrap_or_default();
     let ld = std::env::var("LD_PRELOAD").is_ok();
-    let vg = std::env::var("VAELSGUARD_DATA_DIR").is_ok();
+    let vg = std::env::var("VAELGUARD_DATA_DIR").is_ok();
     let leaked_tok = std::env::var("VGC_TOKEN").is_ok();
     let has_home = std::env::var("HOME").is_ok();
     println!("DB_PASS={pass}|TZ={custom}|LD={ld}|VG={vg}|TOK={leaked_tok}|HOME={has_home}");
@@ -438,7 +438,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
         .expect_err("AgentReveal must fail without can_reveal");
     assert!(matches!(reveal_err, DaemonError::Forbidden(_)));
 
-    // Hardened AgentExec rejects banned env var LD_PRELOAD or VAELSGUARD_*!
+    // Hardened AgentExec rejects banned env var LD_PRELOAD or VAELGUARD_*!
     let ld_err = agent
         .request(&DaemonRequest::AgentExec {
             db_path: db1_path.clone(),
@@ -484,7 +484,7 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
     assert!(matches!(sh_err, DaemonError::Forbidden(_)));
 
     // Hardened AgentExec succeeds for canonical allowlisted probe_bin!
-    // Injects DB_PASS and allows safe extra_env TZ, while clearing VAELSGUARD_*/LD_*.
+    // Injects DB_PASS and allows safe extra_env TZ, while clearing VAELGUARD_*/LD_*.
     let exec_out = match agent
         .request(&DaemonRequest::AgentExec {
             db_path: db1_path.clone(),
@@ -555,8 +555,8 @@ async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildcard_guard() {
-    use vaelsguard_core::api::KeyMetaInputDto;
-    use vaelsguard_core::{KeyBody, KeyBodyFormat, KeyUsage, KeyVisibility};
+    use vaelguard_core::api::KeyMetaInputDto;
+    use vaelguard_core::{KeyBody, KeyBodyFormat, KeyUsage, KeyVisibility};
 
     let dir = TempDir::new().expect("tempdir");
     let runtime_dir = dir.path().join("run");
@@ -671,8 +671,8 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         other => panic!("unexpected PutItem: {other:?}"),
     };
 
-    let exp_ts = vaelsguard_core::floor_micros(
-        vaelsguard_core::Timestamp::now_utc() + Duration::from_hours(24),
+    let exp_ts = vaelguard_core::floor_micros(
+        vaelguard_core::Timestamp::now_utc() + Duration::from_hours(24),
     )
     .expect("exp_ts");
     let put_toggle = match human
@@ -702,7 +702,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
     assert!(put_toggle.disabled);
     assert!(put_toggle.expires_at.is_some());
     {
-        use vaelsguard_core::VaultStore as _;
+        use vaelguard_core::VaultStore as _;
         let checker =
             LocalVaultClient::unlock(&db_path, None, &[LocalFactorInput::Password(&pw)], false)
                 .await
@@ -1020,7 +1020,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
         locked_err,
         DaemonError::Locked(_)
             | DaemonError::NotFound(_)
-            | DaemonError::Client(vaelsguard_client::ClientError::Locked)
+            | DaemonError::Client(vaelguard_client::ClientError::Locked)
     ));
 
     server.shutdown().await;
@@ -1029,10 +1029,10 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
-    use vaelsguard_core::{
+    use vaelguard_core::{
         Id, KeyBody, KeyBodyFormat, KeyUsage, KeyVisibility, VaultAgentPolicy, floor_micros,
     };
-    use vaelsguard_daemon::exec::{
+    use vaelguard_daemon::exec::{
         execute_agent_reveal, prepare_agent_exec, validate_target_env_var,
     };
 
@@ -1085,7 +1085,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         )
         .await
         .expect("create private key");
-    let now = floor_micros(vaelsguard_core::Timestamp::now_utc()).expect("now");
+    let now = floor_micros(vaelguard_core::Timestamp::now_utc()).expect("now");
     let pol_id = Id::now_v7();
     client
         .upsert_agent_policy(&VaultAgentPolicy {
@@ -1165,9 +1165,9 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
 
 #[tokio::test]
 async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
-    use vaelsguard_client::{InitVgdbOptions, VgdbContainerMode};
-    use vaelsguard_core::{Id, VaultAgentPolicy, floor_micros};
-    use vaelsguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
+    use vaelguard_client::{InitVgdbOptions, VgdbContainerMode};
+    use vaelguard_core::{Id, VaultAgentPolicy, floor_micros};
+    use vaelguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
 
     let tmp = TempDir::new().expect("tempdir");
     let probe_bin = build_probe_binary(tmp.path());
@@ -1216,7 +1216,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         )
         .await
         .expect("create secret");
-    let now = floor_micros(vaelsguard_core::Timestamp::now_utc()).unwrap();
+    let now = floor_micros(vaelguard_core::Timestamp::now_utc()).unwrap();
     let pol_id = Id::now_v7();
     c_fips
         .upsert_agent_policy(&VaultAgentPolicy {
@@ -1526,8 +1526,8 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
 
     // 4. Hardened exec.rs env rejections.
     for blocked in [
-        "__VAELSGUARD_EXPORTED",
-        "__VAELSGUARD_CUSTOM",
+        "__VAELGUARD_EXPORTED",
+        "__VAELGUARD_CUSTOM",
         "BASH_FUNC_myfn",
         "FPATH",
         "DOTNET_STARTUP_HOOKS",

@@ -1,7 +1,7 @@
 //! Shared `vg://<slug>/<kind>/<path>[#<field>]` field extraction from [`VaultPayloadDto`] and [`Payload`].
 
-use vaelsguard_core::api::{KeyFormatDto, SecretPayloadDto, SshPrivateKeyDto, VaultPayloadDto};
-use vaelsguard_core::{
+use vaelguard_core::api::{KeyFormatDto, SecretPayloadDto, SshPrivateKeyDto, VaultPayloadDto};
+use vaelguard_core::{
     KeyBodyFormat, KeyVisibility, Payload, SecretBody, SecretBytes, SshPrivateKey,
 };
 
@@ -79,7 +79,7 @@ pub(crate) fn extract_vg_field(
 }
 
 fn extract_vg_key_dto_field(
-    key: vaelsguard_core::api::KeyPayloadDto,
+    key: vaelguard_core::api::KeyPayloadDto,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {
     match field {
@@ -188,7 +188,7 @@ pub fn extract_vg_field_from_payload(
 }
 
 fn extract_passkey_field(
-    pk: vaelsguard_core::PasskeyBody,
+    pk: vaelguard_core::PasskeyBody,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {
     match field {
@@ -241,7 +241,7 @@ fn extract_secret_field(s: SecretBody, field: Option<&str>) -> Result<SecretByte
 }
 
 fn extract_key_field(
-    k: vaelsguard_core::KeyBody,
+    k: vaelguard_core::KeyBody,
     field: Option<&str>,
 ) -> Result<SecretBytes, ClientError> {
     match field {

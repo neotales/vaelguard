@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use neotales_dbapi::{QueryOptions, SqlitePool as _, Value};
-use vaelsguard_core::{EncryptionMode, Id, PrincipalKind, StoreError, StoreKind, VaultStore};
-use vaelsguard_seal::CipherId;
-use vaelsguard_store_sqlite::{
+use vaelguard_core::{EncryptionMode, Id, PrincipalKind, StoreError, StoreKind, VaultStore};
+use vaelguard_seal::CipherId;
+use vaelguard_store_sqlite::{
     OpenOptions, RamSnapshot, RamSqlitePool, VaultSqlitePool, Vgdb1Persister, open_with_pool,
 };
 
@@ -25,8 +25,8 @@ struct CountingPersister {
 impl Vgdb1Persister for CountingPersister {
     fn validate_pre_commit(
         &self,
-        _slots: &[vaelsguard_core::VaultLocalUnlockSlot],
-        _hints: &[vaelsguard_core::VaultLocalFactorHint],
+        _slots: &[vaelguard_core::VaultLocalUnlockSlot],
+        _hints: &[vaelguard_core::VaultLocalFactorHint],
     ) -> Result<(), StoreError> {
         Ok(())
     }
@@ -308,8 +308,8 @@ async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
     impl Vgdb1Persister for BlockingPersister {
         fn validate_pre_commit(
             &self,
-            _slots: &[vaelsguard_core::VaultLocalUnlockSlot],
-            _hints: &[vaelsguard_core::VaultLocalFactorHint],
+            _slots: &[vaelguard_core::VaultLocalUnlockSlot],
+            _hints: &[vaelguard_core::VaultLocalFactorHint],
         ) -> Result<(), StoreError> {
             Ok(())
         }

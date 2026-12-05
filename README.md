@@ -1,15 +1,15 @@
-# vaelsguard
+# vaelguard
 
-`vaelsguard` is a credential and secrets manager for people, service accounts,
+`vaelguard` is a credential and secrets manager for people, service accounts,
 and automation agents. It uses Rust 1.100 (edition 2024) and is licensed under
 MIT.
 
 ## Components
 
-- [**`vaelsguard-server`**](server/README.md) (`server/`): Loopback Axum HTTP API (`127.0.0.1:8787`)
+- [**`vaelguard-server`**](server/README.md) (`server/`): Loopback Axum HTTP API (`127.0.0.1:8787`)
   with envelope-encrypted vault storage, tenant RBAC, API keys, audit logging,
   and an optional embedded SvelteKit web client (`--features embed-ui`).
-- [**`vaelsguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
+- [**`vaelguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
   it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
   (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
   nested groups, KV tags, custom fields, encrypted attachments, icons, passkeys,
@@ -17,25 +17,25 @@ MIT.
   `age` archive `vg exp`/`imp`, and `.vgdb` `vg merge`), a shared split-socket
   daemon (`daemon.sock` + `agent.sock` via `vg daemon start`, `vg u`/`l`),
   scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), remote
-  `vaelsguard-server` access (`--server`), `vg://` URI resolution,
-  `vaelsguard sync`, `VACUUM INTO` backups, and Litestream config generation.
-- [**`vaelsguard-daemon`**](crates/daemon/README.md) (`crates/daemon/`): Split-socket local session daemon
+  `vaelguard-server` access (`--server`), `vg://` URI resolution,
+  `vaelguard sync`, `VACUUM INTO` backups, and Litestream config generation.
+- [**`vaelguard-daemon`**](crates/daemon/README.md) (`crates/daemon/`): Split-socket local session daemon
   (`daemon.sock` for unlocked human sessions + timed clipboard, `agent.sock`
   for `vgc_*` scoped `AgentExec` without revealing raw secrets to agents).
 - [**`web/`**](web/README.md): SvelteKit + Tailwind CSS + shadcn-svelte web client (built
-  statically via `VAELSGUARD_UI=static` for embedding in `vaelsguard-server` or
+  statically via `VAELGUARD_UI=static` for embedding in `vaelguard-server` or
   run via Vite dev/preview).
-- [**`vaelsguard-desktop`**](desktop/README.md) (`desktop/`): Standalone native Rust desktop client
+- [**`vaelguard-desktop`**](desktop/README.md) (`desktop/`): Standalone native Rust desktop client
   built with Rune.
 
 ### Crates & Fuzzing
 
 - **Workspace libraries (`crates/`)**:
-  [`vaelsguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
-  [`vaelsguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
-  [`vaelsguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
-  [`vaelsguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
-  [`vaelsguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
+  [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
+  [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
+  [`vaelguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
+  [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
+  [`vaelguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
 - **Vendored auth (`auth/`, `publish = false`)**:
   [`neotales-x-auth-core`](auth/core/README.md),
   [`neotales-x-auth`](auth/auth/README.md),
@@ -47,8 +47,8 @@ MIT.
 Typed vault items cover five resource kinds: **Secret** (opaque or KV fields
 with version history), **Certificate** (PEM/DER/OpenSSH with `cert_key` links),
 **Key** (SSH/TLS/generic), **Login**, and **Note**. Server storage supports
-single-DB SQLite (`vaelsguard.sqlite`) or split auth/vault SQLite via
-`VAELSGUARD_VAULT_DB`. Local single-user vaults support 1..=8 composite unlock
+single-DB SQLite (`vaelguard.sqlite`) or split auth/vault SQLite via
+`VAELGUARD_VAULT_DB`. Local single-user vaults support 1..=8 composite unlock
 factors (passphrase, keyfile, keyring, FIDO2 PRF, recovery key) and
 Litestream-managed WAL mode (`--litestream`).
 
@@ -56,7 +56,7 @@ Litestream-managed WAL mode (`--litestream`).
 
 Zero-dependency TypeScript automation scripts live in `eng/` and run directly
 with `pnpm`, `node` (`--experimental-strip-types`), or `bun`. Pass `--offline`
-(or set `VAELSGUARD_OFFLINE=1`) for air-gapped Cargo builds and tests.
+(or set `VAELGUARD_OFFLINE=1`) for air-gapped Cargo builds and tests.
 
 ```sh
 # Build web static bundle, Rust workspace, embed-ui server, CLI, and Rune desktop
@@ -114,24 +114,24 @@ Linux/macOS uses `cargo-xwin`; Linux `arm64` uses `cargo-zigbuild` or
 CI builds native release archives (`.tar.gz` on Linux/macOS, `.zip` on Windows)
 plus `SHA256SUMS.txt` across all 6 targets in
 [`.github/workflows/release-artifacts.yml`](.github/workflows/release-artifacts.yml),
-including `vaelsguard-server --features embed-ui` on Linux and the static web UI
+including `vaelguard-server --features embed-ui` on Linux and the static web UI
 bundle.
 
 ## Server Bootstrap & Configuration
 
-- **`VAELSGUARD_ADMIN_EMAIL` / `VAELSGUARD_ADMIN_PASSWORD`**: Required on first
-  run before any user exists in `vaelsguard.sqlite` to bootstrap the initial
+- **`VAELGUARD_ADMIN_EMAIL` / `VAELGUARD_ADMIN_PASSWORD`**: Required on first
+  run before any user exists in `vaelguard.sqlite` to bootstrap the initial
   administrator.
-- **`VAELSGUARD_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the
-  server creates `auth.key` beside `vaelsguard.sqlite`).
-- **`VAELSGUARD_VAULT_DB`**: Optional path to a separate SQLite database for
+- **`VAELGUARD_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the
+  server creates `auth.key` beside `vaelguard.sqlite`).
+- **`VAELGUARD_VAULT_DB`**: Optional path to a separate SQLite database for
   `vault_*` tables (split-DB mode).
-- **`VAELSGUARD_VAULT_KEK`**: Optional 64-hex 32-byte server KEK at startup
+- **`VAELGUARD_VAULT_KEK`**: Optional 64-hex 32-byte server KEK at startup
   (otherwise the server boots locked until unlocked via `/api/v1/system/unlock`
-  or `vaelsguard server unlock`).
-- **`VAELSGUARD_LITESTREAM`**: Set to `1` or `true` to enable Litestream-managed
+  or `vaelguard server unlock`).
+- **`VAELGUARD_LITESTREAM`**: Set to `1` or `true` to enable Litestream-managed
   WAL mode on the server database.
-- **`VAELSGUARD_VITE_DEV_ORIGIN`**: Set to `1` or `true` to allow Vite loopback
+- **`VAELGUARD_VITE_DEV_ORIGIN`**: Set to `1` or `true` to allow Vite loopback
   dev origins (`5173`).
 
 ## What this is not

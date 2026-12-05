@@ -1,4 +1,4 @@
-//! Fuzz `vaelsguard_server::parse_auth_channel` (dual-channel auth, mixed-auth rejection,
+//! Fuzz `vaelguard_server::parse_auth_channel` (dual-channel auth, mixed-auth rejection,
 //! exact redacted `Debug`), `/api/v1/**` query/filter parsers (`parse_items_query`,
 //! `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_row_version_query`,
 //! `parse_delete_secret_query`, `parse_optional_secret_id_query`), `parse_composite_link_id`,
@@ -9,8 +9,8 @@
 
 use axum::http::{HeaderMap, HeaderValue, header};
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::api::{Base64Bytes, MAX_WIRE_BYTES, WireSecretBytes};
-use vaelsguard_server::{
+use vaelguard_core::api::{Base64Bytes, MAX_WIRE_BYTES, WireSecretBytes};
+use vaelguard_server::{
     AuthChannel, AuthChannelError, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, VersionSelector,
     decode_key_hex, parse_audit_query, parse_auth_channel, parse_changes_query,
     parse_composite_link_id, parse_delete_secret_query, parse_items_query,

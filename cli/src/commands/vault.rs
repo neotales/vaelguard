@@ -1,15 +1,15 @@
-//! `vaelsguard vault ...` (`v ...`) command handlers (works with local DB, daemon, and `--server`).
+//! `vaelguard vault ...` (`v ...`) command handlers (works with local DB, daemon, and `--server`).
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard_client::save_config;
-use vaelsguard_core::api::{CreateVaultRequestDto, VaultDto};
-use vaelsguard_core::{
+use vaelguard::error::CliError;
+use vaelguard_client::save_config;
+use vaelguard_core::api::{CreateVaultRequestDto, VaultDto};
+use vaelguard_core::{
     Id, Timestamp, Vault, VaultKind, VaultSlug, VaultStore as _, floor_micros,
     format_rfc3339_micros,
 };
-use vaelsguard_daemon::{DaemonRequest, DaemonResponse};
+use vaelguard_daemon::{DaemonRequest, DaemonResponse};
 
 use crate::commands::{
     TargetClient, TargetMode, load_config_strict, open_target, resolve_local_db_context,
@@ -29,7 +29,7 @@ struct UseVaultOut {
     active_vault: String,
 }
 
-/// Handle `vaelsguard vault <subcommand>`.
+/// Handle `vaelguard vault <subcommand>`.
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     if let Some(("use", args)) = sub.subcommand() {
         return handle_use_vault(args, json);

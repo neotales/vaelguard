@@ -14,15 +14,15 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     CertMetaInputDto, KeyMetaInputDto, SecretDetailDto, SecretSummaryDto, VaultDto,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, SecretText, Timestamp,
     VaultAgentPolicy, VaultSecretKind, floor_micros, format_rfc3339_micros, parse_rfc3339_micros,
     timestamp_to_unix_micros,
 };
-use vaelsguard_seal::YubiKeyResponse;
+use vaelguard_seal::YubiKeyResponse;
 use zeroize::Zeroizing;
 
 use crate::error::DaemonError;
@@ -860,7 +860,7 @@ impl fmt::Debug for DaemonRequest {
     }
 }
 
-/// Non-secret metadata describing an unlocked `.vgdb` held by `vaelsguard-daemon`.
+/// Non-secret metadata describing an unlocked `.vgdb` held by `vaelguard-daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockedDbDto {
     /// Canonical `.vgdb` path.

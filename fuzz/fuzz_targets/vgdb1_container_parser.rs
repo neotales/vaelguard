@@ -4,8 +4,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_core::{Id, KeyBytes};
-use vaelsguard_seal::{
+use vaelguard_core::{Id, KeyBytes};
+use vaelguard_seal::{
     CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, MAX_VGDB1_HEADER_BYTES,
     MAX_VGDB1_PLAINTEXT_BYTES, MAX_VGDB1_SLOTS, MIN_VGDB1_HEADER_BYTES, MIN_VGDB1_SLOTS,
     OpenLimits, VGDB1_FLAG_FIPS_MODE, Vgdb1CipherSuite, Vgdb1Header, Vgdb1KdfPolicy,

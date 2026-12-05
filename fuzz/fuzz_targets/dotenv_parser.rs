@@ -4,7 +4,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard_client::{
+use vaelguard_client::{
     DotenvValue, MAX_DOTENV_BYTES, MAX_DOTENV_ENTRIES, MAX_DOTENV_VALUE_BYTES, parse_dotenv_bytes,
     validate_dotenv_key,
 };

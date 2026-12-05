@@ -1,4 +1,4 @@
-//! Integration and conformance suite for `vaelsguard-store-sqlite`.
+//! Integration and conformance suite for `vaelguard-store-sqlite`.
 #![cfg(feature = "sqlx-compat")]
 
 #[path = "../../conformance.rs"]
@@ -16,7 +16,7 @@ use neotales_x_auth_store_sqlite::{
 };
 use sqlx::{Connection, Row};
 use time::Duration;
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AuditOutcome, BUILTIN_ICONS,
     CreateSecretRequest, EncryptionMode, EvalGrantRequest, GrantEffect, GrantPrincipalKind,
     GrantScopeKind, Id, KeyBytes, KeyStatus, LocalFactorKind, Payload, PayloadCodec, PrincipalKind,
@@ -27,11 +27,11 @@ use vaelsguard_core::{
     VaultSecretKind, VaultSecretTag, VaultSecretVersion, VaultStore, VaultSyncRemote,
     WrappedDekBody,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
     OpenLimits, SealConfig, VgEnvelope, combine_factors_and_seal_local_mk, unlock_local_mk,
 };
-use vaelsguard_store_sqlite::{
+use vaelguard_store_sqlite::{
     OpenError, OpenOptions, SCHEMA, SqliteVaultStore, open, open_with_options, open_with_pool,
 };
 
@@ -42,7 +42,7 @@ fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
 #[tokio::test]
 async fn separate_db_conformance_and_double_layer_envelope() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let vault_db = dir.path().join("vaelsguard-vault.sqlite");
+    let vault_db = dir.path().join("vaelguard-vault.sqlite");
     let store = open(&vault_db).await.expect("open separate vault db");
     assert_eq!(store.store_kind(), StoreKind::Server);
 
@@ -267,7 +267,7 @@ async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
 async fn seed_two_local_unlock_slots(
     store: &SqliteVaultStore,
     db_id: &[u8; 16],
-    now: vaelsguard_core::Timestamp,
+    now: vaelguard_core::Timestamp,
     local_mk: &KeyBytes,
     pw: &SecretBytes,
     keyfile: &SecretBytes,
@@ -343,7 +343,7 @@ async fn seed_two_local_vaults(
     tenant_id: Id,
     owner_id: Id,
     slot1_id: Id,
-    now: vaelsguard_core::Timestamp,
+    now: vaelguard_core::Timestamp,
     local_mk: &KeyBytes,
 ) -> (shared::TestCtx, Id) {
     let mut ctx_personal = shared::TestCtx::new(1_780_003_000);
@@ -373,7 +373,7 @@ async fn seed_two_local_vaults(
         &p_secret,
         p_vid,
         1,
-        &Payload::Note(vaelsguard_core::NoteBody {
+        &Payload::Note(vaelguard_core::NoteBody {
             body: SecretBytes::from_slice(b"personal-secret-note"),
             tags: vec![],
             custom_fields: vec![],
@@ -487,7 +487,7 @@ async fn local_single_user_multi_vault_composite_unlock_and_backup_restore() {
     )
     .await;
     verify_restored_vault_decryption(
-        &dir.path().join("backup/vaelsguard-local-backup.sqlite"),
+        &dir.path().join("backup/vaelguard-local-backup.sqlite"),
         tenant_id,
         &ctx_personal,
         p_item_id,
@@ -505,7 +505,7 @@ async fn verify_local_backup_restore(
     tenant_id: Id,
     slot1_id: Id,
     slot2_id: Id,
-    now: vaelsguard_core::Timestamp,
+    now: vaelguard_core::Timestamp,
     local_mk: &KeyBytes,
     pw: &SecretBytes,
     keyfile: &SecretBytes,
@@ -545,7 +545,7 @@ async fn verify_local_backup_restore(
     );
     drop(conn);
 
-    let backup_path = base_dir.join("backup/vaelsguard-local-backup.sqlite");
+    let backup_path = base_dir.join("backup/vaelguard-local-backup.sqlite");
     store.backup_to(&backup_path).await.expect("backup_to");
 
     #[cfg(unix)]
@@ -810,7 +810,7 @@ async fn assert_purge_and_scan_db(
     assert!(
         changes
             .iter()
-            .any(|c| c.entity_id == secret_id && c.op == vaelsguard_core::ChangeOp::Delete)
+            .any(|c| c.entity_id == secret_id && c.op == vaelguard_core::ChangeOp::Delete)
     );
 
     let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8 path"))
@@ -963,7 +963,7 @@ async fn audit_triggers_abort_mutation_and_corrupt_acl_fails_closed() {
 async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sub = dir.path().join("vault-home");
-    let db_path = sub.join("vaelsguard-vault.sqlite");
+    let db_path = sub.join("vaelguard-vault.sqlite");
     let store: SqliteVaultStore = open_with_options(
         &db_path,
         OpenOptions {
@@ -1224,7 +1224,7 @@ async fn seed_populated_v1_db(db_path: &Path) -> (Id, Id, Id, Id, Vec<u8>) {
             &pool,
             "vault",
             &v1_migrations,
-            "vaelsguard-vault/sqlite/v1",
+            "vaelguard-vault/sqlite/v1",
             &[
                 "vault_meta",
                 "vault_encryption_policy",
@@ -1640,7 +1640,7 @@ async fn verify_v2_eqp_all_indexes(db_path: &Path) {
 }
 
 async fn verify_icons_and_passkey_index(store: &SqliteVaultStore, ctx: &shared::TestCtx) -> Id {
-    let norm = vaelsguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("normalize");
+    let norm = vaelguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("normalize");
     let icon_uuid = Id::now_v7();
     let icon_id_str = icon_uuid.hyphenated().to_string();
     let custom_icon =
@@ -2240,7 +2240,7 @@ async fn server_e2ee_blocks_tags_and_custom_icons() {
         .expect("create server e2ee vault");
     let (secret_id, _, _) = seed_double_layer_secret(&store, &ctx, outer_dek_id, &outer_dek).await;
 
-    let norm = vaelsguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("normalize");
+    let norm = vaelguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("normalize");
     let icon = VaultIcon::custom_png(
         Id::now_v7(),
         ctx.tenant_id,
@@ -2284,7 +2284,7 @@ async fn verify_icon_regressions(
         .is_err()
     );
 
-    let norm1 = vaelsguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("norm1");
+    let norm1 = vaelguard_core::validate_and_normalize_icon(&minimal_1x1_png()).expect("norm1");
     let icon_id = Id::now_v7();
     let icon1 = VaultIcon::custom_png(icon_id, ctx.tenant_id, ctx.vault_id, None, norm1, ctx.now);
     store.upsert_icon(&icon1).await.expect("upsert icon1");
@@ -2294,7 +2294,7 @@ async fn verify_icon_regressions(
     for i in (0..jpeg_hex.len()).step_by(2) {
         jpeg.push(u8::from_str_radix(&jpeg_hex[i..i + 2], 16).expect("hex"));
     }
-    let norm2 = vaelsguard_core::validate_and_normalize_icon(&jpeg).expect("norm2");
+    let norm2 = vaelguard_core::validate_and_normalize_icon(&jpeg).expect("norm2");
     let icon2 = VaultIcon::custom_png(icon_id, ctx.tenant_id, ctx.vault_id, None, norm2, ctx.now);
     assert_eq!(
         store.upsert_icon(&icon2).await.unwrap_err(),
@@ -2477,60 +2477,99 @@ async fn verify_agent_immutability_regressions(
     );
 }
 
+fn make_test_folder(
+    ctx: &shared::TestCtx,
+    id: Id,
+    parent_id: Option<Id>,
+    name: &str,
+) -> VaultFolder {
+    VaultFolder {
+        id,
+        tenant_id: ctx.tenant_id,
+        vault_id: ctx.vault_id,
+        parent_id,
+        icon_id: None,
+        label_cipher: shared::seal_folder_label(ctx, id, name, 1),
+        dek_epoch: ctx.dek_epoch,
+        outer_dek_epoch: None,
+        created_at: ctx.now,
+        updated_at: ctx.now,
+        deleted_at: None,
+        row_version: 1,
+    }
+}
+
 async fn verify_folder_depth_regression(
     store: &SqliteVaultStore,
     ctx: &shared::TestCtx,
     folder_id: Id,
 ) {
+    assert_eq!(vaelguard_core::MAX_FOLDER_DEPTH, 8);
+    let mut chain = vec![folder_id];
     let mut parent = Some(folder_id);
-    for depth in 2..=64 {
+    for depth in 2..=vaelguard_core::MAX_FOLDER_DEPTH {
         let fid = Id::now_v7();
         store
             .create_folder(
-                &VaultFolder {
-                    id: fid,
-                    tenant_id: ctx.tenant_id,
-                    vault_id: ctx.vault_id,
-                    parent_id: parent,
-                    icon_id: None,
-                    label_cipher: shared::seal_folder_label(ctx, fid, &format!("d{depth}"), 1),
-                    dek_epoch: ctx.dek_epoch,
-                    outer_dek_epoch: None,
-                    created_at: ctx.now,
-                    updated_at: ctx.now,
-                    deleted_at: None,
-                    row_version: 1,
-                },
+                &make_test_folder(ctx, fid, parent, &format!("d{depth}")),
                 None,
             )
             .await
-            .expect("create folder up to depth 64");
+            .expect("create folder up to depth 8");
+        chain.push(fid);
         parent = Some(fid);
     }
     let too_deep_id = Id::now_v7();
     assert_eq!(
         store
-            .create_folder(
-                &VaultFolder {
-                    id: too_deep_id,
-                    tenant_id: ctx.tenant_id,
-                    vault_id: ctx.vault_id,
-                    parent_id: parent,
-                    icon_id: None,
-                    label_cipher: shared::seal_folder_label(ctx, too_deep_id, "d65", 1),
-                    dek_epoch: ctx.dek_epoch,
-                    outer_dek_epoch: None,
-                    created_at: ctx.now,
-                    updated_at: ctx.now,
-                    deleted_at: None,
-                    row_version: 1,
-                },
+            .create_folder(&make_test_folder(ctx, too_deep_id, parent, "d9"), None)
+            .await
+            .unwrap_err(),
+        StoreError::Conflict
+    );
+
+    // Moving a 2-node subtree onto depth 7 (total depth 9) must be rejected, while depth 6 (total 8) succeeds.
+    let sub_root = Id::now_v7();
+    let sub_child = Id::now_v7();
+    for (fid, pid, name) in [
+        (sub_root, None, "sub-root"),
+        (sub_child, Some(sub_root), "sub-child"),
+    ] {
+        store
+            .create_folder(&make_test_folder(ctx, fid, pid, name), None)
+            .await
+            .expect("create subtree");
+    }
+    let sub_root_label = shared::seal_folder_label(ctx, sub_root, "sub-root", 1);
+    assert_eq!(
+        store
+            .move_folder(
+                ctx.tenant_id,
+                ctx.vault_id,
+                sub_root,
+                Some(chain[6]),
+                &sub_root_label,
+                1,
+                ctx.now,
                 None,
             )
             .await
             .unwrap_err(),
         StoreError::Conflict
     );
+    store
+        .move_folder(
+            ctx.tenant_id,
+            ctx.vault_id,
+            sub_root,
+            Some(chain[5]),
+            &sub_root_label,
+            1,
+            ctx.now,
+            None,
+        )
+        .await
+        .expect("move 2-node subtree to depth 6 (max depth 8) succeeds");
 }
 
 async fn verify_attachment_delete_change_log_regression(
@@ -2542,8 +2581,8 @@ async fn verify_attachment_delete_change_log_regression(
 ) {
     let att_id = Id::now_v7();
     let att_meta = PayloadCodec::encode(&Payload::AttachmentMeta(
-        vaelsguard_core::AttachmentMetaBody {
-            filename: vaelsguard_core::SecretText::new("a.bin"),
+        vaelguard_core::AttachmentMetaBody {
+            filename: vaelguard_core::SecretText::new("a.bin"),
             content_type: "application/octet-stream".to_owned(),
             byte_len: 4,
             sha256: [0x11; 32],

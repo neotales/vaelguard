@@ -123,7 +123,7 @@ const STASH_PREFIX = '/mnt/stash';
 function printHelp(): void {
 	console.log(`Usage: node --experimental-strip-types eng/cross.ts [options]
 
-Cross-compile Vaelsguard binaries into local target/<triple>/<profile>/ and
+Cross-compile Vaelguard binaries into local target/<triple>/<profile>/ and
 desktop/target/<triple>/<profile>/ (never inside /mnt/stash).
 
 Options:
@@ -136,7 +136,7 @@ Options:
                            Cargo build profile (default: release)
   --windows-gnu            Use x86_64-pc-windows-gnu instead of MSVC for windows-amd64
   --offline                Pass --offline to Cargo / cargo-xwin / cargo-zigbuild
-                           (also enabled by VAELSGUARD_OFFLINE=1)
+                           (also enabled by VAELGUARD_OFFLINE=1)
   --check-tools            Print installed rustup targets & cross-linkers for all 6 platforms
   -h, --help               Show this help message
 `);
@@ -671,7 +671,7 @@ function evaluateTargetToolchain(
 
 	if (inv.appleSdkRoot === null) {
 		const guiNote = wantsGui
-			? 'Building vaelsguard-desktop (GUI) requires a full macOS SDK for Metal, AppKit, QuartzCore, and CoreText frameworks.'
+			? 'Building vaelguard-desktop (GUI) requires a full macOS SDK for Metal, AppKit, QuartzCore, and CoreText frameworks.'
 			: 'Even CLI-only builds link macOS Foundation/AppKit/Security frameworks (clipboard/keyring) and require a macOS SDK.';
 		return {
 			plan: null,
@@ -836,21 +836,21 @@ function copyAndChecksumArtifacts(
 
 	const artifacts: Array<{ src: string; name: string }> = [];
 	if (only.includes('cli')) {
-		const name = `vaelsguard${spec.binExt}`;
+		const name = `vaelguard${spec.binExt}`;
 		artifacts.push({
 			src: path.join(REPO_ROOT, 'target', triple, profile, name),
 			name
 		});
 	}
 	if (only.includes('server')) {
-		const name = `vaelsguard-server${spec.binExt}`;
+		const name = `vaelguard-server${spec.binExt}`;
 		artifacts.push({
 			src: path.join(REPO_ROOT, 'target', triple, profile, name),
 			name
 		});
 	}
 	if (only.includes('gui')) {
-		const name = `vaelsguard-desktop${spec.binExt}`;
+		const name = `vaelguard-desktop${spec.binExt}`;
 		artifacts.push({
 			src: path.join(REPO_ROOT, 'desktop', 'target', triple, profile, name),
 			name
@@ -907,10 +907,10 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
 		const workspacePackages: string[] = [];
 		if (opts.only.includes('cli')) {
-			workspacePackages.push('-p', 'vaelsguard');
+			workspacePackages.push('-p', 'vaelguard');
 		}
 		if (opts.only.includes('server')) {
-			workspacePackages.push('-p', 'vaelsguard-server');
+			workspacePackages.push('-p', 'vaelguard-server');
 		}
 
 		if (workspacePackages.length > 0) {

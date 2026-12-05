@@ -1,5 +1,5 @@
 [package]
-name = "vaelsguard-fuzz"
+name = "vaelguard-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -12,13 +12,13 @@ axum = "0.8"
 ed25519-dalek = "3.0.0"
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
-vaelsguard = { path = "../cli" }
-vaelsguard-client = { path = "../crates/client" }
-vaelsguard-core = { path = "../crates/core" }
-vaelsguard-daemon = { path = "../crates/daemon" }
-vaelsguard-seal = { path = "../crates/seal", features = ["fuzzing"] }
-vaelsguard-store-sqlite = { path = "../crates/store-sqlite", default-features = false }
-vaelsguard-server = { path = "../server" }
+vaelguard = { path = "../cli" }
+vaelguard-client = { path = "../crates/client" }
+vaelguard-core = { path = "../crates/core" }
+vaelguard-daemon = { path = "../crates/daemon" }
+vaelguard-seal = { path = "../crates/seal", features = ["fuzzing"] }
+vaelguard-store-sqlite = { path = "../crates/store-sqlite", default-features = false }
+vaelguard-server = { path = "../server" }
 neotales-x-auth = { path = "../auth/auth" }
 neotales-x-auth-axum = { path = "../auth/axum", default-features = false, features = ["apikeys"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }

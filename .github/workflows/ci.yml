@@ -46,7 +46,7 @@ jobs:
       - name: Build static UI
         working-directory: web
         env:
-          VAELSGUARD_UI: static
+          VAELGUARD_UI: static
         run: pnpm build
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

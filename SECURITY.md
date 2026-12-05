@@ -2,7 +2,7 @@
 
 This repository does not store or encrypt secrets yet. Do not deploy it.
 Do not treat a clean scan of the placeholder crate, or a healthy
-`vaelsguard-server` process, as a review of a vault. `/health` is not a
+`vaelguard-server` process, as a review of a vault. `/health` is not a
 secret API.
 
 ## Gates

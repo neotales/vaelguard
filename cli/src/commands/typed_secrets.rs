@@ -7,20 +7,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::read_bounded_regular_file;
-use vaelsguard::key_import::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::read_bounded_regular_file;
+use vaelguard::key_import::{
     load_certificate_payload, load_key_payload, parse_cert_encoding, parse_key_usage,
     parse_key_visibility,
 };
-use vaelsguard_client::{ClientError, LocalVaultClient, RemoteClient};
-use vaelsguard_core::api::{
+use vaelguard_client::{ClientError, LocalVaultClient, RemoteClient};
+use vaelguard_core::api::{
     CertMetaInputDto, CreateSecretLinkRequestDto, CreateSecretRequestDto, KeyMetaInputDto,
     LoginPayloadDto, NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretLinkDto,
     SecretPayloadDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
     UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     CertEncoding, Id, KeyUsage, SecretLinkKind, SecretText, StoreError, VaultPath, VaultSecretKind,
     VaultStore as _, VgUri, format_rfc3339_micros,
 };
@@ -60,7 +60,7 @@ struct ResolveJsonOut {
     base64: WireSecretBytes,
 }
 
-/// Handle `vaelsguard secret <subcommand>`.
+/// Handle `vaelguard secret <subcommand>`.
 pub async fn handle_secret(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -126,7 +126,7 @@ async fn handle_secret_set(
             }
             fields.push(SecretFieldDto {
                 name: k.to_owned(),
-                value: WireSecretBytes::new(vaelsguard_core::SecretBytes::from_slice(v.as_bytes())),
+                value: WireSecretBytes::new(vaelguard_core::SecretBytes::from_slice(v.as_bytes())),
             });
         }
         SecretPayloadDto::KvFields { fields }
@@ -330,7 +330,7 @@ async fn handle_secret_delete(
     )
 }
 
-/// Handle `vaelsguard cert <subcommand>`.
+/// Handle `vaelguard cert <subcommand>`.
 pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
@@ -490,7 +490,7 @@ async fn handle_cert_link_key(
     })
 }
 
-/// Handle `vaelsguard key <subcommand>`.
+/// Handle `vaelguard key <subcommand>`.
 pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
@@ -540,8 +540,8 @@ async fn handle_key_import(
     if fips_active
         && matches!(
             key_payload.body,
-            vaelsguard_core::api::KeyFormatDto::SshParsed {
-                alg: vaelsguard_core::api::SshKeyAlgDto::Ed25519,
+            vaelguard_core::api::KeyFormatDto::SshParsed {
+                alg: vaelguard_core::api::SshKeyAlgDto::Ed25519,
                 ..
             }
         )
@@ -580,11 +580,11 @@ async fn handle_key_reveal(
         emit(true, &key, |_| {})
     } else {
         match key.body {
-            vaelsguard_core::api::KeyFormatDto::GenericRaw { bytes } => {
+            vaelguard_core::api::KeyFormatDto::GenericRaw { bytes } => {
                 write_raw_stdout(bytes.as_secret().expose())
             }
-            other @ vaelsguard_core::api::KeyFormatDto::SshParsed { .. } => {
-                let wrap = vaelsguard_core::api::KeyPayloadDto {
+            other @ vaelguard_core::api::KeyFormatDto::SshParsed { .. } => {
+                let wrap = vaelguard_core::api::KeyPayloadDto {
                     key_usage: key.key_usage,
                     visibility: key.visibility,
                     algorithm: key.algorithm,
@@ -645,7 +645,7 @@ async fn handle_key_revoke(
     )
 }
 
-/// Handle `vaelsguard login <subcommand>`.
+/// Handle `vaelguard login <subcommand>`.
 pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("list", args)) => {
@@ -813,7 +813,7 @@ fn split_login_set_passwords(
     }
 }
 
-/// Handle `vaelsguard note <subcommand>`.
+/// Handle `vaelguard note <subcommand>`.
 pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
@@ -875,7 +875,7 @@ pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
     }
 }
 
-/// Handle `vaelsguard resolve <vg://vault/kind/path[#field]>`.
+/// Handle `vaelguard resolve <vg://vault/kind/path[#field]>`.
 pub async fn handle_resolve(
     root: &ArgMatches,
     sub: &ArgMatches,

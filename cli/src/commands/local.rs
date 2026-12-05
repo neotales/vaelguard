@@ -1,18 +1,18 @@
-//! `vaelsguard local ...` command handlers for 1-file single-user SQLite vaults.
+//! `vaelguard local ...` command handlers for 1-file single-user SQLite vaults.
 
 use std::path::PathBuf;
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::ensure_existing_local_db_file;
-use vaelsguard_client::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::ensure_existing_local_db_file;
+use vaelguard_client::{
     ClientError, DetectedContainer, InitVgdbOptions, LocalVaultClient, VgdbContainerMode,
     generate_litestream_config, list_unlock_slot_hints_with_options, read_vgdb1_header_unverified,
     sniff_container_format,
 };
-use vaelsguard_core::{Id, format_rfc3339_micros};
-use vaelsguard_seal::{FactorManifest, LocalPasswordParams, OpenLimits};
+use vaelguard_core::{Id, format_rfc3339_micros};
+use vaelguard_seal::{FactorManifest, LocalPasswordParams, OpenLimits};
 
 use crate::commands::{SlotOverride, open_local, resolve_local_db_path};
 use crate::factors::{
@@ -58,7 +58,7 @@ struct RevokeSlotOut {
     revoked: bool,
 }
 
-/// Handle `vaelsguard local <subcommand>`.
+/// Handle `vaelguard local <subcommand>`.
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("init", args)) => handle_init(root, args, json).await,
@@ -319,7 +319,7 @@ fn handle_litestream(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result
 }
 
 fn slot_to_out(
-    slot: &vaelsguard_core::VaultLocalUnlockSlot,
+    slot: &vaelguard_core::VaultLocalUnlockSlot,
     fips_mode: bool,
 ) -> Result<UnlockSlotOut, CliError> {
     let limits = if fips_mode {

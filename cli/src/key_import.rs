@@ -5,11 +5,11 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
-use vaelsguard_core::api::{
+use vaelguard_core::api::{
     Base64Bytes, CertificatePayloadDto, KeyFormatDto, KeyPayloadDto, SshKeyAlgDto,
     SshPrivateKeyDto, WireKeyBytes, WireSecretBytes,
 };
-use vaelsguard_core::{CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes};
+use vaelguard_core::{CertEncoding, KeyBytes, KeyUsage, KeyVisibility, SecretBytes};
 use zeroize::Zeroizing;
 
 use crate::error::CliError;
@@ -579,7 +579,7 @@ fn strip_leading_zero_bytes(mut bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{decode_openssh_cert_bytes, detect_cert_encoding};
-    use vaelsguard_core::CertEncoding;
+    use vaelguard_core::CertEncoding;
 
     #[test]
     fn truncated_openssh_text_cert_is_rejected() {

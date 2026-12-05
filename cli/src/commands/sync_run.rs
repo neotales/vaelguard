@@ -1,4 +1,4 @@
-//! `vaelsguard sync` and `vaelsguard exec` (`x` / `run`) command handlers.
+//! `vaelguard sync` and `vaelguard exec` (`x` / `run`) command handlers.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -9,16 +9,16 @@ use std::process::{Command, ExitStatus};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard_client::{
+use vaelguard::error::CliError;
+use vaelguard_client::{
     ClientError, DotenvValue, extract_vg_field_from_payload, read_dotenv_file, sync_vault,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, PayloadCodec, SecretBytes, Timestamp, VgUri, floor_micros, parse_rfc3339_micros,
 };
-use vaelsguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
-use vaelsguard_daemon::protocol::AgentEnvBinding;
-use vaelsguard_daemon::{DaemonClient, DaemonError, DaemonRequest, DaemonResponse};
+use vaelguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
+use vaelguard_daemon::protocol::AgentEnvBinding;
+use vaelguard_daemon::{DaemonClient, DaemonError, DaemonRequest, DaemonResponse};
 
 use crate::commands::{
     LocalOrDaemon, SlotOverride, TargetClient, TargetMode, connect_remote, open_local,
@@ -58,7 +58,7 @@ struct ParsedExecTokens {
     args: Vec<String>,
 }
 
-/// Handle `vaelsguard sync`.
+/// Handle `vaelguard sync`.
 pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let local_vault_arg = sub
         .get_one::<String>("local-vault")
@@ -120,7 +120,7 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
     })
 }
 
-/// Handle `vaelsguard exec|x|run`.
+/// Handle `vaelguard exec|x|run`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliError> {
     let explicit_terminator = sub.get_flag("explicit-terminator");
@@ -204,7 +204,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
 
         let (db_path, _, _) = resolve_local_db_context(root)?;
         let vault_slug = if root.value_source("vault") == Some(ValueSource::CommandLine)
-            || std::env::var_os("VAELSGUARD_VAULT").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("VAELGUARD_VAULT").is_some_and(|v| !v.is_empty())
         {
             root.get_one::<String>("vault")
                 .cloned()
@@ -408,16 +408,16 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         }
     }
 
-    match std::env::var("__VAELSGUARD_EXPORTED") {
+    match std::env::var("__VAELGUARD_EXPORTED") {
         Ok(raw) => {
-            for tracked in vaelsguard_client::parse_exported_env_names(&raw)? {
+            for tracked in vaelguard_client::parse_exported_env_names(&raw)? {
                 child.env_remove(&tracked);
             }
         }
         Err(std::env::VarError::NotPresent) => {}
         Err(std::env::VarError::NotUnicode(_)) => {
             return Err(CliError::InvalidArgs(
-                "__VAELSGUARD_EXPORTED is not valid UTF-8".to_owned(),
+                "__VAELGUARD_EXPORTED is not valid UTF-8".to_owned(),
             ));
         }
     }
@@ -689,8 +689,8 @@ const SCRUBBED_INHERITED_PREFIXES: &[&str] = &[
     "PHP_",
     "LUA_",
     "GIT_",
-    "VAELSGUARD_",
-    "__VAELSGUARD_",
+    "VAELGUARD_",
+    "__VAELGUARD_",
     "BASH_FUNC_",
     "VG_",
     "VGC_",
@@ -818,7 +818,7 @@ mod tests {
         let factors = vec!["Custom_Pass"];
         assert!(is_scrubbed_env_dest("custom_pass", &factors));
         assert!(is_scrubbed_env_dest("CUSTOM_PASS", &factors));
-        assert!(is_scrubbed_env_dest("__VAELSGUARD_EXPORTED", &factors));
+        assert!(is_scrubbed_env_dest("__VAELGUARD_EXPORTED", &factors));
         assert!(is_scrubbed_env_dest("BASH_FUNC_foo", &factors));
         assert!(is_scrubbed_env_dest("DOTNET_STARTUP_HOOKS", &factors));
         assert!(is_scrubbed_inherited_env("PSModulePath"));

@@ -4,8 +4,8 @@ import adapterStatic from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
-/** The embedded build is a static site served by vaelsguard-server. */
-const embed = process.env.VAELSGUARD_UI === 'static';
+/** The embedded build is a static site served by vaelguard-server. */
+const embed = process.env.VAELGUARD_UI === 'static';
 
 const adapter = embed ? adapterStatic({ fallback: 'index.html', strict: false }) : adapterNode();
 

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashSet};
 
 use neotales_dbapi::{QueryOptions, RowLimit, Transaction};
-use vaelsguard_core::{
+use vaelguard_core::{
     ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, Id, StoreError, Timestamp,
     VaultAudit, VaultAuditInput, VaultCapability, VaultSecretKind, parse_canonical_permissions,
 };
@@ -14,8 +14,8 @@ use crate::params::{
     ts_p, u64_p,
 };
 
-/// Maximum folder nesting depth (`64`).
-pub const MAX_FOLDER_DEPTH: usize = 64;
+/// Maximum folder nesting depth (`8`).
+pub use vaelguard_core::MAX_FOLDER_DEPTH;
 
 /// Atomically increment `vault.sync_seq` inside an active `BEGIN IMMEDIATE` transaction.
 pub async fn bump_sync_seq(
@@ -156,7 +156,7 @@ pub async fn insert_audit_in_tx(
 }
 
 /// Verify destination `parent_id` exists in the same `(tenant_id, vault_id)` with `deleted_at IS NULL`,
-/// contains no cycle with `moving_folder_id`, and stays within `MAX_FOLDER_DEPTH = 64`.
+/// contains no cycle with `moving_folder_id`, and stays within `MAX_FOLDER_DEPTH = 8`.
 ///
 /// Returns the depth of `parent_id` (`1` for a top-level folder).
 pub async fn verify_folder_lineage(
@@ -215,7 +215,7 @@ async fn collect_ancestor_folders(
     )
 }
 
-/// Collect upward folder ancestor IDs (`[direct, parent, ..., root]`, depth `<= 64`) without
+/// Collect upward folder ancestor IDs (`[direct, parent, ..., root]`, depth `<= 8`) without
 /// filtering `deleted_at IS NULL` so trashed folders cannot detach parent `deny` policies.
 pub async fn collect_ordered_ancestor_folders(
     tx: &mut (dyn Transaction<'_> + '_),

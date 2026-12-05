@@ -1,16 +1,16 @@
-//! `clap` command-line definition for `vaelsguard`.
+//! `clap` command-line definition for `vaelguard`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
-/// Build the full `vaelsguard` CLI [`Command`].
+/// Build the full `vaelguard` CLI [`Command`].
 #[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn build_cli() -> Command {
-    Command::new("vaelsguard")
-        .about("Vaelsguard secret manager CLI (local-first .vgdb, daemon, and remote server)")
+    Command::new("vaelguard")
+        .about("Vaelguard secret manager CLI (local-first .vgdb, daemon, and remote server)")
         .subcommand_required(true)
         .arg_required_else_help(true)
         // Global connection / target flags
@@ -18,16 +18,16 @@ pub fn build_cli() -> Command {
             Arg::new("server")
                 .long("server")
                 .value_name("URL")
-                .env("VAELSGUARD_SERVER")
+                .env("VAELGUARD_SERVER")
                 .global(true)
-                .help("Remote vaelsguard-server base URL"),
+                .help("Remote vaelguard-server base URL"),
         )
         .arg(
             Arg::new("api-key")
                 .long("api-key")
                 .value_name("KEY")
                 .global(true)
-                .help("Remote API key (prefer VAELSGUARD_API_KEY env var or --api-key-file)"),
+                .help("Remote API key (prefer VAELGUARD_API_KEY env var or --api-key-file)"),
         )
         .arg(
             Arg::new("api-key-file")
@@ -41,7 +41,7 @@ pub fn build_cli() -> Command {
             Arg::new("local-db")
                 .long("local-db")
                 .value_name("PATH")
-                .env("VAELSGUARD_LOCAL_DB")
+                .env("VAELGUARD_LOCAL_DB")
                 .value_parser(clap::value_parser!(PathBuf))
                 .global(true)
                 .help("Local single-user SQLite vault file path"),
@@ -51,7 +51,7 @@ pub fn build_cli() -> Command {
                 .short('V')
                 .long("vault")
                 .value_name("SLUG_OR_ID")
-                .env("VAELSGUARD_VAULT")
+                .env("VAELGUARD_VAULT")
                 .global(true)
                 .help("Target vault slug or UUID"),
         )
@@ -151,7 +151,7 @@ pub fn build_cli() -> Command {
         .arg(
             Arg::new("fips")
                 .long("fips")
-                .env("VAELSGUARD_FIPS")
+                .env("VAELGUARD_FIPS")
                 .action(ArgAction::SetTrue)
                 .global(true)
                 .help("Enforce strict FIPS-approved cryptography (VGDB1 Suite 2/3, PBKDF2, SHA-256, AES-256-GCM, ES256)"),
@@ -1358,12 +1358,12 @@ fn shell_cmd() -> Command {
         )
         .subcommand(
             Command::new("trust")
-                .about("Verify and trust a .vaelsguard.toml directory configuration")
+                .about("Verify and trust a .vaelguard.toml directory configuration")
                 .arg(
                     Arg::new("path")
                         .value_name("PATH")
                         .value_parser(clap::value_parser!(PathBuf))
-                        .help("Directory or .vaelsguard.toml path (defaults to current directory)"),
+                        .help("Directory or .vaelguard.toml path (defaults to current directory)"),
                 ),
         )
         .subcommand(
@@ -1373,7 +1373,7 @@ fn shell_cmd() -> Command {
                     Arg::new("path")
                         .value_name("PATH")
                         .value_parser(clap::value_parser!(PathBuf))
-                        .help("Directory or .vaelsguard.toml path (defaults to current directory)"),
+                        .help("Directory or .vaelguard.toml path (defaults to current directory)"),
                 )
                 .arg(
                     Arg::new("all")
@@ -1384,7 +1384,7 @@ fn shell_cmd() -> Command {
         )
         .subcommand(
             Command::new("status")
-                .about("Show discovered .vaelsguard.toml trust state, daemon lock state, and exported var names")
+                .about("Show discovered .vaelguard.toml trust state, daemon lock state, and exported var names")
                 .arg(
                     Arg::new("path")
                         .value_name("PATH")
@@ -1395,7 +1395,7 @@ fn shell_cmd() -> Command {
         .subcommand(
             Command::new("completion")
                 .alias("comp")
-                .about("Emit shell completion script for vaelsguard, vg, vguard, and vgd")
+                .about("Emit shell completion script for vaelguard, vg, vguard, and vgd")
                 .arg(
                     Arg::new("shell")
                         .required(true)
@@ -1408,7 +1408,7 @@ fn shell_cmd() -> Command {
 fn daemon_cmd() -> Command {
     Command::new("daemon")
         .aliases(["dmn", "agent"])
-        .about("Manage the local split-socket Vaelsguard daemon (daemon.sock + agent.sock)")
+        .about("Manage the local split-socket Vaelguard daemon (daemon.sock + agent.sock)")
         .subcommand_required(true)
         .subcommand(
             Command::new("start")
@@ -1598,7 +1598,7 @@ fn local_add_slot_cmd() -> Command {
 
 fn server_cmd() -> Command {
     Command::new("server")
-        .about("Manage remote vaelsguard-server lifecycle and authentication")
+        .about("Manage remote vaelguard-server lifecycle and authentication")
         .subcommand_required(true)
         .subcommand(Command::new("health").about("Query GET /health"))
         .subcommand(Command::new("status").about("Query GET /api/v1/system/status"))
@@ -2278,7 +2278,7 @@ mod tests {
     #[test]
     fn parse_cli_from_preserves_explicit_terminator_for_kv_command() {
         let m =
-            try_parse_cli_from(["vaelsguard", "--fips", "exec", "--", "FOO=bar"]).expect("parse");
+            try_parse_cli_from(["vaelguard", "--fips", "exec", "--", "FOO=bar"]).expect("parse");
         assert!(m.get_flag("fips"));
         let ("exec", sub) = m.subcommand().expect("exec") else {
             panic!("expected exec");

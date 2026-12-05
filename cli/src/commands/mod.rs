@@ -20,17 +20,17 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use clap::parser::ValueSource;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::ensure_existing_local_db_file;
-use vaelsguard_client::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::ensure_existing_local_db_file;
+use vaelguard_client::{
     ClientError, DetectedContainer, LocalVaultClient, MAX_CLIPBOARD_TTL_SECS,
-    MIN_CLIPBOARD_TTL_SECS, RemoteClient, SystemClipboard, TimedClipboard, VaelsguardConfig,
+    MIN_CLIPBOARD_TTL_SECS, RemoteClient, SystemClipboard, TimedClipboard, VaelguardConfig,
     default_config_path, default_vgdb_path, load_config, read_vgdb1_header_unverified,
     sniff_container_format,
 };
-use vaelsguard_core::api::{FolderDto, SecretDetailDto, VaultDto};
-use vaelsguard_core::{Id, SecretText, Vault, VaultPath, VaultSecretKind, VaultStore as _};
-use vaelsguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
+use vaelguard_core::api::{FolderDto, SecretDetailDto, VaultDto};
+use vaelguard_core::{Id, SecretText, Vault, VaultPath, VaultSecretKind, VaultStore as _};
+use vaelguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
 
 use crate::factors::{
     UnlockPasswordOverride, collect_unlock_factors, has_any_unlock_factor_flags, resolve_api_key,
@@ -49,7 +49,7 @@ pub enum SlotOverride {
 pub enum TargetClient {
     /// Local single-user SQLite database (`StoreKind::LocalSingleUser`).
     Local(LocalVaultClient),
-    /// Remote `vaelsguard-server` HTTP API.
+    /// Remote `vaelguard-server` HTTP API.
     Remote(RemoteClient),
 }
 
@@ -57,7 +57,7 @@ pub enum TargetClient {
 pub enum LocalOrDaemon {
     /// Direct in-process unlocked database client.
     Local(LocalVaultClient),
-    /// Transparently routed through a running `vaelsguard-daemon` (`daemon.sock`).
+    /// Transparently routed through a running `vaelguard-daemon` (`daemon.sock`).
     Daemon {
         /// Connected human IPC client.
         client: DaemonClient,
@@ -73,27 +73,27 @@ pub enum TargetMode {
 }
 
 /// Load `config.json` from `default_config_path()`, returning defaults if missing or unresolvable.
-pub fn load_config_best_effort() -> VaelsguardConfig {
+pub fn load_config_best_effort() -> VaelguardConfig {
     let Ok(path) = default_config_path() else {
-        return VaelsguardConfig::default();
+        return VaelguardConfig::default();
     };
     load_config(&path).unwrap_or_default()
 }
 
 /// Load `config.json` strictly, returning errors if malformed or unsafe.
-pub fn load_config_strict() -> Result<(PathBuf, VaelsguardConfig), CliError> {
+pub fn load_config_strict() -> Result<(PathBuf, VaelguardConfig), CliError> {
     let path = default_config_path()?;
     let cfg = load_config(&path)?;
     Ok((path, cfg))
 }
 
 /// Resolve the daemon runtime socket directory:
-/// `--socket-dir` -> `VAELSGUARD_RUNTIME_DIR` -> `config.daemon_socket_dir` -> `default_runtime_dir()`.
+/// `--socket-dir` -> `VAELGUARD_RUNTIME_DIR` -> `config.daemon_socket_dir` -> `default_runtime_dir()`.
 pub fn resolve_runtime_dir(root: &ArgMatches) -> Result<PathBuf, CliError> {
     if let Some(dir) = root.get_one::<PathBuf>("socket-dir") {
         return Ok(dir.clone());
     }
-    if let Some(env_dir) = std::env::var_os("VAELSGUARD_RUNTIME_DIR")
+    if let Some(env_dir) = std::env::var_os("VAELGUARD_RUNTIME_DIR")
         && !env_dir.is_empty()
     {
         return Ok(PathBuf::from(env_dir));
@@ -128,7 +128,7 @@ pub fn resolve_alias_or_db_path(
 }
 
 /// Auto-resolve local DB path, litestream flag, and configured default vault:
-/// `--local-db` / `VAELSGUARD_LOCAL_DB` -> `config.json` `active_db` -> `default_vgdb_path()` if it exists.
+/// `--local-db` / `VAELGUARD_LOCAL_DB` -> `config.json` `active_db` -> `default_vgdb_path()` if it exists.
 pub fn resolve_local_db_context(
     root: &ArgMatches,
 ) -> Result<(PathBuf, bool, Option<String>), CliError> {
@@ -170,7 +170,7 @@ pub fn resolve_local_db_context(
     }
 
     Err(CliError::InvalidArgs(
-        "local database required: specify --local-db (VAELSGUARD_LOCAL_DB) or run 'vaelsguard init'"
+        "local database required: specify --local-db (VAELGUARD_LOCAL_DB) or run 'vaelguard init'"
             .to_owned(),
     ))
 }
@@ -198,7 +198,7 @@ pub fn resolve_target_mode(matches: &ArgMatches) -> Result<TargetMode, CliError>
                 Ok(TargetMode::Local)
             } else {
                 Err(CliError::InvalidArgs(
-                    "target required: specify --local-db (VAELSGUARD_LOCAL_DB), --server (VAELSGUARD_SERVER), or run 'vaelsguard init'".to_owned(),
+                    "target required: specify --local-db (VAELGUARD_LOCAL_DB), --server (VAELGUARD_SERVER), or run 'vaelguard init'".to_owned(),
                 ))
             }
         }
@@ -282,7 +282,7 @@ pub async fn open_local(
     .await?)
 }
 
-/// Attempt to connect to a running `vaelsguard-daemon` that already has `db_path` unlocked.
+/// Attempt to connect to a running `vaelguard-daemon` that already has `db_path` unlocked.
 pub async fn try_connect_unlocked_daemon(
     root: &ArgMatches,
     db_path: &Path,
@@ -357,17 +357,17 @@ fn parse_first_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
     Ok(Some(id))
 }
 
-/// Construct a [`RemoteClient`] targeting `--server` (`VAELSGUARD_SERVER`).
+/// Construct a [`RemoteClient`] targeting `--server` (`VAELGUARD_SERVER`).
 pub fn connect_remote(root: &ArgMatches, require_auth: bool) -> Result<RemoteClient, CliError> {
     let server_url = root.get_one::<String>("server").ok_or_else(|| {
-        CliError::InvalidArgs("--server (or VAELSGUARD_SERVER) is required".to_owned())
+        CliError::InvalidArgs("--server (or VAELGUARD_SERVER) is required".to_owned())
     })?;
     let api_key = resolve_api_key(root)?;
     match api_key {
         Some(key) => Ok(RemoteClient::with_api_key(server_url, key)?),
         None if !require_auth => Ok(RemoteClient::new(server_url)?),
         None => Err(CliError::InvalidArgs(
-            "authentication required: pass --api-key (VAELSGUARD_API_KEY) or --api-key-file"
+            "authentication required: pass --api-key (VAELGUARD_API_KEY) or --api-key-file"
                 .to_owned(),
         )),
     }
@@ -406,7 +406,7 @@ pub async fn resolve_local_vault(
         return Ok(vaults.into_iter().next().expect("single vault"));
     }
     Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELSGUARD_VAULT) is required".to_owned(),
+        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
     ))
 }
 
@@ -453,7 +453,7 @@ pub async fn resolve_daemon_vault_slug(
         return Ok(vaults.into_iter().next().expect("single vault").slug);
     }
     Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELSGUARD_VAULT) is required".to_owned(),
+        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
     ))
 }
 
@@ -470,7 +470,7 @@ pub async fn resolve_remote_vault_ref(
         return Ok(vaults.into_iter().next().expect("single vault").slug);
     }
     Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELSGUARD_VAULT) is required".to_owned(),
+        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
     ))
 }
 
@@ -497,7 +497,7 @@ pub async fn resolve_remote_vault(
                 Ok(vaults.into_iter().next().expect("single vault"))
             } else {
                 Err(CliError::InvalidArgs(
-                    "--vault <slug-or-id> (or VAELSGUARD_VAULT) is required".to_owned(),
+                    "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
                 ))
             }
         }
@@ -672,7 +672,7 @@ pub fn build_folder_path_map(folders: &[FolderDto]) -> HashMap<Id, String> {
         let mut cur = Some(f);
         let mut depth = 0usize;
         while let Some(node) = cur
-            && depth < 64
+            && depth < vaelguard_core::MAX_FOLDER_DEPTH
         {
             parts.push(node.name.as_deref().unwrap_or("?"));
             cur = node.parent_id.and_then(|pid| by_id.get(&pid).copied());
@@ -757,7 +757,7 @@ impl CopiedClipboard {
             return Ok(());
         };
         eprintln!(
-            "Copied to clipboard; auto-clearing in {}s (Ctrl+C to clear now; run 'vaelsguard daemon start' for background auto-clear)",
+            "Copied to clipboard; auto-clearing in {}s (Ctrl+C to clear now; run 'vaelguard daemon start' for background auto-clear)",
             self.ttl_secs
         );
         let ttl = Duration::from_secs(self.ttl_secs);
@@ -892,7 +892,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vaelsguard_client::{ClipboardBackend as _, InMemoryClipboard};
+    use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
 
     #[tokio::test]
     async fn local_timed_clipboard_clears_on_ttl_and_cancel() {

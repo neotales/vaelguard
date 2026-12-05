@@ -18,7 +18,7 @@ use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, KeyBytes, LocalFactorKind, validate_local_factor_hint_json, validate_uuid_v7,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -933,12 +933,10 @@ fn derive_container_keys(
     info_ctx[7..23].copy_from_slice(db_id);
 
     let hk = Hkdf::<Sha256>::new(Some(file_salt), local_mk.expose());
-    let header_mac_key =
-        expand_with_ctx::<32>(&hk, b"vaelsguard:vgdb1:header-mac-v1\0", &info_ctx)?;
-    let enc_key = expand_with_ctx::<32>(&hk, b"vaelsguard:vgdb1:chunk-enc-v1\0", &info_ctx)?;
-    let mac_key = expand_with_ctx::<32>(&hk, b"vaelsguard:vgdb1:chunk-mac-v1\0", &info_ctx)?;
-    let nonce_prefix =
-        expand_with_ctx::<16>(&hk, b"vaelsguard:vgdb1:nonce-prefix-v1\0", &info_ctx)?;
+    let header_mac_key = expand_with_ctx::<32>(&hk, b"vaelguard:vgdb1:header-mac-v1\0", &info_ctx)?;
+    let enc_key = expand_with_ctx::<32>(&hk, b"vaelguard:vgdb1:chunk-enc-v1\0", &info_ctx)?;
+    let mac_key = expand_with_ctx::<32>(&hk, b"vaelguard:vgdb1:chunk-mac-v1\0", &info_ctx)?;
+    let nonce_prefix = expand_with_ctx::<16>(&hk, b"vaelguard:vgdb1:nonce-prefix-v1\0", &info_ctx)?;
 
     Ok(ContainerKeys {
         header_mac_key,

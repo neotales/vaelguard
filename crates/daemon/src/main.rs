@@ -1,17 +1,17 @@
-//! Local Vaelsguard daemon binary (`vaelsguard-daemon`).
+//! Local Vaelguard daemon binary (`vaelguard-daemon`).
 
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
 
-use vaelsguard_daemon::{DaemonConfig, DaemonServer};
+use vaelguard_daemon::{DaemonConfig, DaemonServer};
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let config = match DaemonConfig::from_defaults() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("vaelsguard-daemon configuration error: {err}");
+            eprintln!("vaelguard-daemon configuration error: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -19,7 +19,7 @@ async fn main() -> ExitCode {
     let server = match DaemonServer::start(config) {
         Ok(s) => s,
         Err(err) => {
-            eprintln!("vaelsguard-daemon startup error: {err}");
+            eprintln!("vaelguard-daemon startup error: {err}");
             return ExitCode::FAILURE;
         }
     };

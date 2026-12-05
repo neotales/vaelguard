@@ -42,13 +42,13 @@ const V2_ATTACHMENT_PATH = path.join(FIXTURES_DIR, 'prod-db-ca.pem');
 const V2_HASHLIST_PATH = path.join(FIXTURES_DIR, 'demo-hibp-hashlist.txt');
 const V2_DOTENV_PATH = path.join(FIXTURES_DIR, 'demo.env');
 const TRUSTED_PROJECT_DIR = path.join(DEMO_DIR, 'trusted-project');
-const TRUSTED_PROJECT_TOML = path.join(TRUSTED_PROJECT_DIR, '.vaelsguard.toml');
+const TRUSTED_PROJECT_TOML = path.join(TRUSTED_PROJECT_DIR, '.vaelguard.toml');
 const V2_AGENT_PROBE_SRC = path.join(FIXTURES_DIR, 'agent-probe.rs');
 const V2_AGENT_PROBE_BIN = path.join(FIXTURES_DIR, 'agent-probe');
 
-const ADMIN_EMAIL = 'admin@demo.vaelsguard.local';
+const ADMIN_EMAIL = 'admin@demo.vaelguard.local';
 const ADMIN_PASS = 'DemoAdminPass!2026';
-const MEMBER_EMAIL = 'dev@demo.vaelsguard.local';
+const MEMBER_EMAIL = 'dev@demo.vaelguard.local';
 const MEMBER_PASS = 'DemoMemberPass!2026';
 const UNLOCK_PASSPHRASE = 'DemoUnlockPassphrase!2026';
 const LOCAL_PASSPHRASE = 'DemoLocalPassphrase!2026';
@@ -59,7 +59,7 @@ const AGE_ARCHIVE_PASS = 'DemoAgeExportPass!2026';
 const DEMO_AGENT_DB_SECRET = 'DemoLocalProdPgSecret!2026';
 const DEMO_LEAKED_PW = 'DemoBreachedSample!123';
 const DEMO_TOTP_URI =
-	'otpauth://totp/VaelsguardDemo:ops@vaelsguard.local?secret=JBSWY3DPEHPK3PXP&issuer=VaelsguardDemo';
+	'otpauth://totp/VaelguardDemo:ops@vaelguard.local?secret=JBSWY3DPEHPK3PXP&issuer=VaelguardDemo';
 
 interface DemoKeys {
 	cliKeyId: string;
@@ -284,8 +284,8 @@ function printHelp(): void {
 Options:
   --reset      Wipe .demo/ before starting and re-seed from scratch
   --smoke      Seed, run end-to-end verification, shut down server, clean .demo/, and exit 0
-  --split-db   Store auth_* in .demo/vaelsguard.sqlite and vault_* in .demo/vaelsguard-vault.sqlite
-  --offline    Pass --offline to Cargo if an auto-build is needed (also VAELSGUARD_OFFLINE=1)
+  --split-db   Store auth_* in .demo/vaelguard.sqlite and vault_* in .demo/vaelguard-vault.sqlite
+  --offline    Pass --offline to Cargo if an auto-build is needed (also VAELGUARD_OFFLINE=1)
   --no-build   Skip automatic build check for missing web/server/cli artifacts
   -h, --help   Show this help message
 `);
@@ -293,21 +293,21 @@ Options:
 
 async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 	const webIndex = path.join(REPO_ROOT, 'web', 'build', 'index.html');
-	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelsguard-server');
-	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelsguard');
+	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
+	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard');
 	const offlineArgs: string[] = offline ? ['--offline'] : [];
 
 	if (!fs.existsSync(webIndex)) {
 		await runStep('Demo preflight: Web UI static build', 'pnpm', ['build'], {
 			cwd: path.join(REPO_ROOT, 'web'),
-			env: { VAELSGUARD_UI: 'static' }
+			env: { VAELGUARD_UI: 'static' }
 		});
 	}
 	if (!fs.existsSync(serverBin)) {
-		await runStep('Demo preflight: vaelsguard-server (embed-ui)', 'cargo', [
+		await runStep('Demo preflight: vaelguard-server (embed-ui)', 'cargo', [
 			'build',
 			'-p',
-			'vaelsguard-server',
+			'vaelguard-server',
 			'--features',
 			'embed-ui',
 			'--locked',
@@ -315,10 +315,10 @@ async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 		]);
 	}
 	if (!fs.existsSync(cliBin)) {
-		await runStep('Demo preflight: vaelsguard CLI', 'cargo', [
+		await runStep('Demo preflight: vaelguard CLI', 'cargo', [
 			'build',
 			'-p',
-			'vaelsguard',
+			'vaelguard',
 			'--locked',
 			...offlineArgs
 		]);
@@ -340,19 +340,19 @@ function spawnServer(splitDb: boolean): {
 	earlyExit: Promise<never>;
 	stop: () => Promise<void>;
 } {
-	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelsguard-server');
+	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
 	const logFd = fs.openSync(SERVER_LOG, 'a', 0o600);
 
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		PATH: buildPathEnv(process.env.PATH),
-		VAELSGUARD_ADMIN_EMAIL: ADMIN_EMAIL,
-		VAELSGUARD_ADMIN_PASSWORD: ADMIN_PASS
+		VAELGUARD_ADMIN_EMAIL: ADMIN_EMAIL,
+		VAELGUARD_ADMIN_PASSWORD: ADMIN_PASS
 	};
 	if (splitDb) {
-		env.VAELSGUARD_VAULT_DB = path.join(DEMO_DIR, 'vaelsguard-vault.sqlite');
+		env.VAELGUARD_VAULT_DB = path.join(DEMO_DIR, 'vaelguard-vault.sqlite');
 	} else {
-		delete env.VAELSGUARD_VAULT_DB;
+		delete env.VAELGUARD_VAULT_DB;
 	}
 
 	const proc = spawn(serverBin, [], {
@@ -365,13 +365,13 @@ function spawnServer(splitDb: boolean): {
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
 		proc.once('error', (err) => {
-			reject(new Error(`vaelsguard-server failed to spawn: ${err.message}`));
+			reject(new Error(`vaelguard-server failed to spawn: ${err.message}`));
 		});
 		proc.once('exit', (code, signal) => {
 			if (!stopping) {
 				reject(
 					new Error(
-						`vaelsguard-server exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readServerLogTail()}`
+						`vaelguard-server exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readServerLogTail()}`
 					)
 				);
 			}
@@ -515,7 +515,7 @@ async function ensureFixtures(): Promise<{
 				'-days',
 				'730',
 				'-subj',
-				'/CN=api.demo.vaelsguard.local'
+				'/CN=api.demo.vaelguard.local'
 			]);
 			generated = true;
 		} catch {
@@ -528,7 +528,7 @@ async function ensureFixtures(): Promise<{
 				privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
 				publicKeyEncoding: { type: 'spki', format: 'pem' }
 			});
-			const placeholderDer = crypto.createHash('sha256').update('vaelsguard-demo-cert').digest();
+			const placeholderDer = crypto.createHash('sha256').update('vaelguard-demo-cert').digest();
 			const b64 = placeholderDer.toString('base64');
 			const certPem = `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
 			fs.writeFileSync(tlsKeyPemPath, privateKey, { mode: 0o600 });
@@ -582,7 +582,7 @@ async function ensureFixtures(): Promise<{
 		const noteBody = [
 			'# Incident Recovery Runbook (Demo)',
 			'',
-			'1. Check `GET /health` and `vaelsguard server status`.',
+			'1. Check `GET /health` and `vaelguard server status`.',
 			'2. If `locked: true`, unlock with the operator passphrase or recovery key.',
 			'3. Verify `prod-infra` TLS cert/key link (`tls/api-gateway` -> `tls/api-gateway-key`).',
 			'4. Restore local 1-file SQLite replica from `.demo/local-personal-backup.sqlite` if needed.',
@@ -621,15 +621,15 @@ function buildLocalV2Env(
 	extra?: Record<string, string | undefined>
 ): Record<string, string | undefined> {
 	return {
-		VAELSGUARD_SERVER: undefined,
-		VAELSGUARD_API_KEY: undefined,
-		VAELSGUARD_LOCAL_DB: undefined,
-		VAELSGUARD_VAULT: undefined,
-		VAELSGUARD_FIPS: undefined,
-		__VAELSGUARD_EXPORTED: undefined,
-		VAELSGUARD_CONFIG_DIR: LOCAL_V2_CONFIG_DIR,
-		VAELSGUARD_DATA_DIR: LOCAL_V2_DATA_DIR,
-		VAELSGUARD_RUNTIME_DIR: LOCAL_V2_SOCK_DIR,
+		VAELGUARD_SERVER: undefined,
+		VAELGUARD_API_KEY: undefined,
+		VAELGUARD_LOCAL_DB: undefined,
+		VAELGUARD_VAULT: undefined,
+		VAELGUARD_FIPS: undefined,
+		__VAELGUARD_EXPORTED: undefined,
+		VAELGUARD_CONFIG_DIR: LOCAL_V2_CONFIG_DIR,
+		VAELGUARD_DATA_DIR: LOCAL_V2_DATA_DIR,
+		VAELGUARD_RUNTIME_DIR: LOCAL_V2_SOCK_DIR,
 		...extra
 	};
 }
@@ -712,13 +712,13 @@ function spawnDaemon(cliBin: string): DaemonHandle {
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
 		proc.once('error', (err) => {
-			reject(new Error(`vaelsguard daemon failed to spawn: ${err.message}`));
+			reject(new Error(`vaelguard daemon failed to spawn: ${err.message}`));
 		});
 		proc.once('exit', (code, signal) => {
 			if (!stopping) {
 				reject(
 					new Error(
-						`vaelsguard daemon exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readDaemonLogTail()}`
+						`vaelguard daemon exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'})\n${readDaemonLogTail()}`
 					)
 				);
 			}
@@ -783,7 +783,7 @@ async function waitForDaemon(cliBin: string, earlyExit: Promise<never>): Promise
 			setTimeout(resolve, 100);
 		});
 	}
-	throw new Error(`Timed out waiting for vaelsguard daemon in ${LOCAL_V2_SOCK_DIR}: ${lastErr}`);
+	throw new Error(`Timed out waiting for vaelguard daemon in ${LOCAL_V2_SOCK_DIR}: ${lastErr}`);
 }
 
 async function ensureLocalV2Fixtures(): Promise<string> {
@@ -825,7 +825,7 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 			'        let u = k.to_ascii_uppercase();',
 			'        u.starts_with("VG_")',
 			'            || u.starts_with("VGC_")',
-			'            || u.starts_with("VAELSGUARD_")',
+			'            || u.starts_with("VAELGUARD_")',
 			'            || u == "DEMO_AGENT_TOK"',
 			'    });',
 			'    let mut hash: u64 = 0xcbf29ce484222325;',
@@ -862,7 +862,7 @@ function buildExecProbeScript(expectedLiteral: string, label: string): string {
 		`if (process.env.DEMO_LITERAL !== '${expectedLiteral}') process.exit(3);`,
 		"if (process.env.DEMO_ENV_REGION !== 'us-east-1') process.exit(4);",
 		"if (process.env.DEMO_ENV_LITERAL !== 'from-demo-env') process.exit(5);",
-		"if (Object.keys(process.env).some((k) => /^(VG|VGC|VAELSGUARD)_/i.test(k))) process.exit(6);",
+		"if (Object.keys(process.env).some((k) => /^(VG|VGC|VAELGUARD)_/i.test(k))) process.exit(6);",
 		`console.log('${label} ok');`
 	].join(' ');
 }
@@ -879,12 +879,12 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 			V2_DOTENV_PATH,
 			process.execPath,
 			'-e',
-			buildExecProbeScript('hello', 'vaelsguard x implicit')
+			buildExecProbeScript('hello', 'vaelguard x implicit')
 		],
 		{ env: buildLocalV2Env() }
 	);
-	if (implicitRes.stdout.trim() !== 'vaelsguard x implicit ok') {
-		throw new Error(`Implicit \`vaelsguard x\` verification failed: ${implicitRes.stdout}`);
+	if (implicitRes.stdout.trim() !== 'vaelguard x implicit ok') {
+		throw new Error(`Implicit \`vaelguard x\` verification failed: ${implicitRes.stdout}`);
 	}
 
 	const explicitRes = await runCapture(
@@ -901,12 +901,12 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 			V2_DOTENV_PATH,
 			process.execPath,
 			'-e',
-			buildExecProbeScript('hello-explicit', 'vaelsguard x explicit')
+			buildExecProbeScript('hello-explicit', 'vaelguard x explicit')
 		],
 		{ env: buildLocalV2Env() }
 	);
-	if (explicitRes.stdout.trim() !== 'vaelsguard x explicit ok') {
-		throw new Error(`Explicit \`vaelsguard x\` verification failed: ${explicitRes.stdout}`);
+	if (explicitRes.stdout.trim() !== 'vaelguard x explicit ok') {
+		throw new Error(`Explicit \`vaelguard x\` verification failed: ${explicitRes.stdout}`);
 	}
 }
 
@@ -922,10 +922,10 @@ async function verifyShellExportRoundtrip(cliBin: string): Promise<void> {
 	if (
 		!insideRes.stdout.includes(`export DEMO_DB_SECRET='${DEMO_AGENT_DB_SECRET}';`) ||
 		!insideRes.stdout.includes("export DEMO_PROJECT_ENV='demo-trusted';") ||
-		!insideRes.stdout.includes("export __VAELSGUARD_EXPORTED='DEMO_DB_SECRET,DEMO_PROJECT_ENV';")
+		!insideRes.stdout.includes("export __VAELGUARD_EXPORTED='DEMO_DB_SECRET,DEMO_PROJECT_ENV';")
 	) {
 		throw new Error(
-			'`vaelsguard shell export bash` inside trusted directory did not resolve expected env exports'
+			'`vaelguard shell export bash` inside trusted directory did not resolve expected env exports'
 		);
 	}
 
@@ -934,17 +934,17 @@ async function verifyShellExportRoundtrip(cliBin: string): Promise<void> {
 		['shell', 'export', 'bash', '--socket-dir', LOCAL_V2_SOCK_DIR],
 		{
 			cwd: DEMO_DIR,
-			env: buildLocalV2Env({ __VAELSGUARD_EXPORTED: 'DEMO_DB_SECRET,DEMO_PROJECT_ENV' })
+			env: buildLocalV2Env({ __VAELGUARD_EXPORTED: 'DEMO_DB_SECRET,DEMO_PROJECT_ENV' })
 		}
 	);
 	if (
 		!outsideRes.stdout.includes('unset DEMO_DB_SECRET;') ||
 		!outsideRes.stdout.includes('unset DEMO_PROJECT_ENV;') ||
-		!outsideRes.stdout.includes('unset __VAELSGUARD_EXPORTED;') ||
+		!outsideRes.stdout.includes('unset __VAELGUARD_EXPORTED;') ||
 		outsideRes.stdout.includes(DEMO_AGENT_DB_SECRET)
 	) {
 		throw new Error(
-			'`vaelsguard shell export bash` outside trusted directory did not cleanly unset exported vars'
+			'`vaelguard shell export bash` outside trusted directory did not cleanly unset exported vars'
 		);
 	}
 }
@@ -1168,7 +1168,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		personalPassEnv
 	);
 	if (!icons.some((ic) => ic.id === 'dragon')) {
-		throw new Error('Expected built-in icon "dragon" in `vaelsguard icon ls`');
+		throw new Error('Expected built-in icon "dragon" in `vaelguard icon ls`');
 	}
 
 	// Passkey
@@ -1190,7 +1190,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 				'--rp',
 				'github.com',
 				'--user',
-				'demo@vaelsguard.local'
+				'demo@vaelguard.local'
 			],
 			{ env: personalPassEnv }
 		);
@@ -1203,10 +1203,10 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		buildLocalV2Env()
 	);
 	if (generated.secret.split('-').length !== 4 || generated.entropy_bits <= 0) {
-		throw new Error('`vaelsguard gen --words 4` did not return 4-word Diceware passphrase');
+		throw new Error('`vaelguard gen --words 4` did not return 4-word Diceware passphrase');
 	}
 
-	// TOTP login seeding (verified passwordlessly via daemon `vaelsguard otp` in step 4)
+	// TOTP login seeding (verified passwordlessly via daemon `vaelguard otp` in step 4)
 	if (!localSecrets.some((i) => i.path === 'logins/demo-totp')) {
 		await runCapture(
 			cliBin,
@@ -1275,7 +1275,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	const leakedHit = leakResults.find((r) => r.path === 'logins/leaked-sample');
 	const cleanHit = leakResults.find((r) => r.path === 'prod/db/primary');
 	if (!leakedHit?.compromised || cleanHit?.compromised !== false) {
-		throw new Error('Offline `vaelsguard leak` check did not match expected breach results');
+		throw new Error('Offline `vaelguard leak` check did not match expected breach results');
 	}
 
 	// Encrypted `age` export + import into `work.vgdb` + `.vgdb` merge
@@ -1396,7 +1396,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 		throw new Error('Issued agent token did not start with vgc_');
 	}
 
-	// 3. Start split-socket daemon in background & unlock personal.vgdb once (`vaelsguard u`)
+	// 3. Start split-socket daemon in background & unlock personal.vgdb once (`vaelguard u`)
 	//    From here on, the daemon is the sole unlocked owner of personal.vgdb.
 	const daemon = spawnDaemon(cliBin);
 	try {
@@ -1420,7 +1420,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			buildLocalV2Env()
 		);
 		if (dStatus.unlocked_dbs.length === 0) {
-			throw new Error('Daemon status reported zero unlocked databases after `vaelsguard u`');
+			throw new Error('Daemon status reported zero unlocked databases after `vaelguard u`');
 		}
 
 		// 4. Passwordless daemon-backed operations while the daemon owns personal.vgdb
@@ -1477,14 +1477,14 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			buildLocalV2Env()
 		);
 		if (otpRes.kind !== 'totp' || otpRes.code.length !== 6) {
-			throw new Error('Passwordless `vaelsguard otp` via daemon returned invalid TOTP');
+			throw new Error('Passwordless `vaelguard otp` via daemon returned invalid TOTP');
 		}
 
-		// 5. Ergonomic `vaelsguard x` WITHOUT `--` (implicit KEY=vg:// / literal / .env, and explicit -e / -E)
+		// 5. Ergonomic `vaelguard x` WITHOUT `--` (implicit KEY=vg:// / literal / .env, and explicit -e / -E)
 		await verifyErgonomicExec(cliBin);
-		console.log('    vaelsguard x (implicit & explicit -e/-E without --) ok');
+		console.log('    vaelguard x (implicit & explicit -e/-E without --) ok');
 
-		// 6. Directory-scoped `vaelsguard shell` (.vaelsguard.toml, trust, bash export/unset)
+		// 6. Directory-scoped `vaelguard shell` (.vaelguard.toml, trust, bash export/unset)
 		ensureDir0700(TRUSTED_PROJECT_DIR);
 		const tomlContent = [
 			'db = "personal"',
@@ -1507,7 +1507,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			env: buildLocalV2Env()
 		});
 		await verifyShellExportRoundtrip(cliBin);
-		console.log('    vaelsguard shell (trust + export bash inside/outside trusted dir) ok');
+		console.log('    vaelguard shell (trust + export bash inside/outside trusted dir) ok');
 
 		// 7. AgentExec over agent.sock
 		const execRes = await runCapture(
@@ -1543,9 +1543,9 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 }
 
 function printCheatSheet(keys: DemoKeys, splitDb: boolean, probeBinCanon: string): void {
-	const authDbPath = path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelsguard.sqlite'));
+	const authDbPath = path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelguard.sqlite'));
 	const vaultDbPath = splitDb
-		? path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelsguard-vault.sqlite'))
+		? path.relative(REPO_ROOT, path.join(DEMO_DIR, 'vaelguard-vault.sqlite'))
 		: `${authDbPath} (shared)`;
 	const localDbRel = path.relative(REPO_ROOT, LOCAL_DB);
 	const backupRel = path.relative(REPO_ROOT, LOCAL_BACKUP_DB);
@@ -1566,7 +1566,7 @@ function printCheatSheet(keys: DemoKeys, splitDb: boolean, probeBinCanon: string
 
 	console.log(`
 ========================================================================
-vaelsguard Live Demo Cheat Sheet
+vaelguard Live Demo Cheat Sheet
 ========================================================================
 Web UI & API:        ${DEMO_URL}
 Admin Login:         ${ADMIN_EMAIL} / ${ADMIN_PASS}
@@ -1598,7 +1598,7 @@ Local-First .vgdb + Shared Daemon + age + Agent Policy:
   Vaults:           default, ops
   age Archive:      ${exportAgeRel} (armored VGA1)
   Dotenv Fixture:   ${demoEnvRel}
-  Trusted Project:  ${trustedProjRel} (.vaelsguard.toml)
+  Trusted Project:  ${trustedProjRel} (.vaelguard.toml)
   Passphrases/Tok:  <redacted>
   Agent Probe Bin:  ${probeBinRel}
   Seeded Local v2:  prod/db/primary (+ custom field 'region', attachment 'prod-db-ca.pem')
@@ -1617,34 +1617,34 @@ Seeded Remote Vaults & Typed Items:
     - Secret (KV):      personal-laptop -> laptop/wifi-recovery
 
 Sample Local-First CLI Commands (daemon-backed, passwordless while unlocked):
-  export VAELSGUARD_CONFIG_DIR=${v2CfgRel} VAELSGUARD_DATA_DIR=${v2DataRel} VAELSGUARD_RUNTIME_DIR=${v2SockRel}
-  ./target/debug/vaelsguard db ls
-  ./target/debug/vaelsguard ls
-  ./target/debug/vaelsguard show prod/db/primary
-  ./target/debug/vaelsguard otp logins/demo-totp
-  ./target/debug/vaelsguard pol ls
-  ./target/debug/vaelsguard daemon status
-  ./target/debug/vaelsguard x DEMO_DB_SECRET=vg://default/secrets/prod/db/primary DEMO_LITERAL=hello ${demoEnvRel} env
-  ./target/debug/vaelsguard x -e DEMO_DB_SECRET=vg://default/secrets/prod/db/primary -E ${demoEnvRel} env
-  (cd ${trustedProjRel} && ./target/debug/vaelsguard shell status && ./target/debug/vaelsguard shell export bash)
-  ./target/debug/vaelsguard shell hook pwsh
-  ./target/debug/vaelsguard shell completion nushell
-  DEMO_FIPS_VGDB_PASS='<redacted>' ./target/debug/vaelsguard --local-db ${fipsVgdbRel} --fips --password-env DEMO_FIPS_VGDB_PASS ls
-  ./target/debug/vaelsguard l
-  DEMO_AGENT_TOK='<redacted>' ./target/debug/vaelsguard x \\
+  export VAELGUARD_CONFIG_DIR=${v2CfgRel} VAELGUARD_DATA_DIR=${v2DataRel} VAELGUARD_RUNTIME_DIR=${v2SockRel}
+  ./target/debug/vaelguard db ls
+  ./target/debug/vaelguard ls
+  ./target/debug/vaelguard show prod/db/primary
+  ./target/debug/vaelguard otp logins/demo-totp
+  ./target/debug/vaelguard pol ls
+  ./target/debug/vaelguard daemon status
+  ./target/debug/vaelguard x DEMO_DB_SECRET=vg://default/secrets/prod/db/primary DEMO_LITERAL=hello ${demoEnvRel} env
+  ./target/debug/vaelguard x -e DEMO_DB_SECRET=vg://default/secrets/prod/db/primary -E ${demoEnvRel} env
+  (cd ${trustedProjRel} && ./target/debug/vaelguard shell status && ./target/debug/vaelguard shell export bash)
+  ./target/debug/vaelguard shell hook pwsh
+  ./target/debug/vaelguard shell completion nushell
+  DEMO_FIPS_VGDB_PASS='<redacted>' ./target/debug/vaelguard --local-db ${fipsVgdbRel} --fips --password-env DEMO_FIPS_VGDB_PASS ls
+  ./target/debug/vaelguard l
+  DEMO_AGENT_TOK='<redacted>' ./target/debug/vaelguard x \\
     -B DEMO_DB_SECRET=vg://default/secrets/prod/db/primary \\
     --token-env DEMO_AGENT_TOK -- ${probeBinRel}
 
 Sample Remote CLI Commands:
-  VAELSGUARD_API_KEY='${keys.cliKey}' ./target/debug/vaelsguard \\
+  VAELGUARD_API_KEY='${keys.cliKey}' ./target/debug/vaelguard \\
     --server ${DEMO_URL} --vault prod-infra secret list
 
-  VAELSGUARD_API_KEY='${keys.cliKey}' ./target/debug/vaelsguard \\
+  VAELGUARD_API_KEY='${keys.cliKey}' ./target/debug/vaelguard \\
     --server ${DEMO_URL} run \\
     --env DEMO_DB_PASS=vg://prod-infra/secrets/db/postgres#password \\
     -- env
 
-  DEMO_LOCAL_PASS='${LOCAL_PASSPHRASE}' ./target/debug/vaelsguard \\
+  DEMO_LOCAL_PASS='${LOCAL_PASSPHRASE}' ./target/debug/vaelguard \\
     --local-db ${localDbRel} --litestream --password-env DEMO_LOCAL_PASS \\
     --keyfile ${keyfileRel} --vault personal-laptop secret list
 
@@ -1780,11 +1780,11 @@ async function runSmokeChecks(
 	);
 	if (fipsLeakRes.code === 0 || !/fips/i.test(fipsLeakRes.stderr)) {
 		throw new Error(
-			`Smoke check failed: expected FIPS refusal on \`vaelsguard --fips leak\`, got code=${fipsLeakRes.code} stderr=${fipsLeakRes.stderr}`
+			`Smoke check failed: expected FIPS refusal on \`vaelguard --fips leak\`, got code=${fipsLeakRes.code} stderr=${fipsLeakRes.stderr}`
 		);
 	}
 
-	// Verify ergonomic `vaelsguard x` (implicit & explicit -e/-E without `--`), `shell` export/unset,
+	// Verify ergonomic `vaelguard x` (implicit & explicit -e/-E without `--`), `shell` export/unset,
 	// `shell hook pwsh` (ConvertFrom-Json, no Invoke-Expression), and `shell completion nushell`.
 	await verifyErgonomicExec(cliBin);
 	await verifyShellExportRoundtrip(cliBin);
@@ -1796,16 +1796,16 @@ async function runSmokeChecks(
 		pwshHookRes.stdout.includes('Invoke-Expression')
 	) {
 		throw new Error(
-			'Smoke check failed: `vaelsguard shell hook pwsh` must use ConvertFrom-Json and never Invoke-Expression'
+			'Smoke check failed: `vaelguard shell hook pwsh` must use ConvertFrom-Json and never Invoke-Expression'
 		);
 	}
 	const nuCompRes = await runCapture(cliBin, ['shell', 'completion', 'nushell'], {
 		env: buildLocalV2Env()
 	});
-	for (const binName of ['vaelsguard', 'vg', 'vguard', 'vgd']) {
+	for (const binName of ['vaelguard', 'vg', 'vguard', 'vgd']) {
 		if (!nuCompRes.stdout.includes(binName)) {
 			throw new Error(
-				`Smoke check failed: \`vaelsguard shell completion nushell\` missing completion for ${binName}`
+				`Smoke check failed: \`vaelguard shell completion nushell\` missing completion for ${binName}`
 			);
 		}
 	}
@@ -1860,7 +1860,7 @@ async function runSmokeChecks(
 		throw new Error('Smoke check failed: disallowed shell /bin/sh was not denied by AgentExec');
 	}
 
-	// Lock daemon session (`vaelsguard l`) and verify passwordless `ls` fails closed, then stop daemon.
+	// Lock daemon session (`vaelguard l`) and verify passwordless `ls` fails closed, then stop daemon.
 	await runCapture(
 		cliBin,
 		['--json', 'l', '--socket-dir', LOCAL_V2_SOCK_DIR],
@@ -1872,7 +1872,7 @@ async function runSmokeChecks(
 		{ env: buildLocalV2Env(), allowFailure: true }
 	);
 	if (lockedLs.code === 0) {
-		throw new Error('Smoke check failed: passwordless `ls` succeeded after `vaelsguard l`');
+		throw new Error('Smoke check failed: passwordless `ls` succeeded after `vaelguard l`');
 	}
 	await daemon.stop();
 
@@ -1898,8 +1898,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		await ensureArtifactsBuilt(offline);
 	}
 
-	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelsguard');
-	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelsguard-server');
+	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard');
+	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
 	if (!fs.existsSync(serverBin) || !fs.existsSync(cliBin)) {
 		throw new Error('Missing compiled binaries in target/debug/. Run without --no-build first.');
 	}
@@ -1913,7 +1913,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	ensureDir0700(FIXTURES_DIR);
 	await checkPortFree(DEMO_HOST, DEMO_PORT);
 
-	console.log(`==> Starting vaelsguard-server on ${DEMO_URL} (split-db=${splitDb})`);
+	console.log(`==> Starting vaelguard-server on ${DEMO_URL} (split-db=${splitDb})`);
 	const server = spawnServer(splitDb);
 	let daemon: DaemonHandle | undefined;
 
@@ -1944,7 +1944,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		await ensureDemoMember(session);
 
 		const remoteEnv: Record<string, string | undefined> = {
-			VAELSGUARD_API_KEY: keys.cliKey
+			VAELGUARD_API_KEY: keys.cliKey
 		};
 		const remoteGlobal = ['--server', DEMO_URL];
 
@@ -2016,7 +2016,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 						'--kv',
 						'port=5432',
 						'--kv',
-						'database=vaelsguard_prod',
+						'database=vaelguard_prod',
 						'--kv',
 						'username=app_rw',
 						'--kv',
@@ -2039,7 +2039,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 					'--kv',
 					'port=5432',
 					'--kv',
-					'database=vaelsguard_prod',
+					'database=vaelguard_prod',
 					'--kv',
 					'username=app_rw',
 					'--kv',
@@ -2085,9 +2085,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 					'--encoding',
 					'pem',
 					'--subject',
-					'CN=api.demo.vaelsguard.local',
+					'CN=api.demo.vaelguard.local',
 					'--issuer',
-					'CN=api.demo.vaelsguard.local',
+					'CN=api.demo.vaelguard.local',
 					'--serial',
 					'01A2B3C4',
 					'--not-before',
@@ -2192,7 +2192,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 					'--username',
 					'grafana-admin',
 					'--url',
-					'https://grafana.demo.vaelsguard.local',
+					'https://grafana.demo.vaelguard.local',
 					'--notes',
 					'Break-glass Grafana operator login',
 					'--title',
@@ -2290,7 +2290,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 					'--title',
 					'Office Backup Wi-Fi',
 					'--kv',
-					'ssid=Vaelsguard-Lab',
+					'ssid=Vaelguard-Lab',
 					'--kv',
 					'psk=DemoLocalWifi!2026'
 				],
@@ -2327,7 +2327,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			{ env: localEnv }
 		);
 
-		console.log('==> Verifying `vaelsguard run` secret injection and VAELSGUARD_* env scrubbing');
+		console.log('==> Verifying `vaelguard run` secret injection and VAELGUARD_* env scrubbing');
 		const runCheck = await runCapture(
 			cliBin,
 			[
@@ -2340,8 +2340,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 				'-e',
 				[
 					"if (process.env.DEMO_DB_PASS !== 'DemoPgPass!v2-rotated') process.exit(2);",
-					"if (Object.keys(process.env).some((k) => k.startsWith('VAELSGUARD_'))) process.exit(3);",
-					"console.log('vaelsguard run ok: injected DEMO_DB_PASS and scrubbed VAELSGUARD_*');"
+					"if (Object.keys(process.env).some((k) => k.startsWith('VAELGUARD_'))) process.exit(3);",
+					"console.log('vaelguard run ok: injected DEMO_DB_PASS and scrubbed VAELGUARD_*');"
 				].join(' ')
 			],
 			{ env: remoteEnv }

@@ -1,14 +1,14 @@
-//! Fuzz untrusted byte parsers in `vaelsguard::key_import`: certificate encoding detection,
+//! Fuzz untrusted byte parsers in `vaelguard::key_import`: certificate encoding detection,
 //! PEM block splitting, OpenSSH certificate/public-key decoding, and OpenSSH private-key parsing.
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelsguard::key_import::{
+use vaelguard::key_import::{
     decode_openssh_cert_bytes, detect_cert_encoding, parse_openssh_private_key,
     parse_openssh_public_blob, split_pem_cert_blocks,
 };
-use vaelsguard_core::CertEncoding;
+use vaelguard_core::CertEncoding;
 
 fuzz_target!(|data: &[u8]| {
     let encoding = detect_cert_encoding(data);

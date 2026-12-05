@@ -1,6 +1,6 @@
-# vaelsguard-core
+# vaelguard-core
 
-Pure domain model, redacted zeroizing secret wrappers, `vg://` URI/path validation, binary payload codecs, and the async `VaultStore` persistence trait for `vaelsguard`.
+Pure domain model, redacted zeroizing secret wrappers, `vg://` URI/path validation, binary payload codecs, and the async `VaultStore` persistence trait for `vaelguard`.
 
 ## Responsibilities & Key Modules
 
@@ -24,7 +24,7 @@ This crate intentionally contains **no SQL**, **no HTTP**, and **no AEAD/KDF cip
 ## Example
 
 ```rust
-use vaelsguard_core::{Payload, PayloadCodec, SecretBody, SecretBytes, VaultPath, VaultSecretKind, VgUri};
+use vaelguard_core::{Payload, PayloadCodec, SecretBody, SecretBytes, VaultPath, VaultSecretKind, VgUri};
 
 let uri = VgUri::parse("vg://prod-infra/secrets/db/password#token").unwrap();
 assert_eq!(uri.path, VaultPath::parse("db/password").unwrap());
@@ -42,16 +42,16 @@ No feature flags or runtime environment variables; pure library crate.
 ## Verification
 
 ```sh
-cargo test -p vaelsguard-core --locked
-cargo clippy -p vaelsguard-core --all-targets --locked -- -D warnings
-cargo doc --no-deps -p vaelsguard-core --locked
+cargo test -p vaelguard-core --locked
+cargo clippy -p vaelguard-core --all-targets --locked -- -D warnings
+cargo doc --no-deps -p vaelguard-core --locked
 ```
 
 ## Related Crates
 
 - Root overview: [`README.md`](../../README.md)
-- Envelope & `VGDB1` cryptography: [`vaelsguard-seal`](../seal/README.md)
-- SQLite `VaultStore` adapter: [`vaelsguard-store-sqlite`](../store-sqlite/README.md)
-- Unified client SDK: [`vaelsguard-client`](../client/README.md)
-- Split-socket local daemon: [`vaelsguard-daemon`](../daemon/README.md)
+- Envelope & `VGDB1` cryptography: [`vaelguard-seal`](../seal/README.md)
+- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../store-sqlite/README.md)
+- Unified client SDK: [`vaelguard-client`](../client/README.md)
+- Split-socket local daemon: [`vaelguard-daemon`](../daemon/README.md)
 - Fuzz targets (`secret_body_codec`, `vg_uri_and_path`, `grant_permissions_and_manifest`, `icon_image_validator`, `agent_policy_matcher`): [`fuzz/README.md`](../../fuzz/README.md)

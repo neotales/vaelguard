@@ -1,4 +1,4 @@
-//! Backend-agnostic conformance suite for [`vaelsguard_core::VaultStore`].
+//! Backend-agnostic conformance suite for [`vaelguard_core::VaultStore`].
 //!
 //! Included via `#[path = "../../conformance.rs"] mod shared;` inside each store backend's
 //! integration test crate so every SQLite/Postgres/etc. driver satisfies identical domain,
@@ -7,7 +7,7 @@
 #![allow(dead_code)]
 
 use time::Duration;
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AuditOutcome, CaLevel, CertEncoding, CertificateBody, ChangeEntityKind, ChangeOp,
     CreateSecretRequest, EncryptionMode, EvalGrantRequest, FolderLabelBody, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, Id, KeyBody, KeyBodyFormat, KeyBytes, KeyStatus, KeyUsage,
@@ -20,7 +20,7 @@ use vaelsguard_core::{
     VaultPrincipalKey, VaultSecret, VaultSecretKind, VaultSecretLink, VaultSecretVersion,
     VaultSlug, VaultStore, WrappedDekBody, floor_micros,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
     WriteKdfConfig,
 };
@@ -62,7 +62,7 @@ impl TestCtx {
     }
 }
 
-/// Wrap `dek` into `WrappedDekBody` inside a `VG01` envelope using `vaelsguard-slot-v1` AAD.
+/// Wrap `dek` into `WrappedDekBody` inside a `VG01` envelope using `vaelguard-slot-v1` AAD.
 pub fn seal_vault_dek_slot(
     ctx: &TestCtx,
     slot_id: Id,
@@ -148,7 +148,7 @@ pub fn seal_vault_dek_slot(
     }
 }
 
-/// Seal a domain [`Payload`] into `VG01` (`vaelsguard-v1` AAD) for storing in `vault_secret_versions`.
+/// Seal a domain [`Payload`] into `VG01` (`vaelguard-v1` AAD) for storing in `vault_secret_versions`.
 pub fn seal_secret_payload(
     ctx: &TestCtx,
     secret_kind: VaultSecretKind,
@@ -211,7 +211,7 @@ pub fn open_secret_payload(ctx: &TestCtx, version: &VaultSecretVersion) -> Paylo
     PayloadCodec::decode_for_secret_kind(pt.expose(), version.secret_kind).expect("decode payload")
 }
 
-/// Seal encrypted secret metadata (`0x10` `SecretMetadataBody`) with `vaelsguard-meta-v1` AAD.
+/// Seal encrypted secret metadata (`0x10` `SecretMetadataBody`) with `vaelguard-meta-v1` AAD.
 pub fn seal_secret_metadata(
     ctx: &TestCtx,
     folder_id: Option<Id>,
@@ -249,7 +249,7 @@ pub fn seal_secret_metadata(
     .expect("seal metadata")
 }
 
-/// Seal a folder label (`0x11` `FolderLabelBody`) with `vaelsguard-folder-v1` AAD.
+/// Seal a folder label (`0x11` `FolderLabelBody`) with `vaelguard-folder-v1` AAD.
 pub fn seal_folder_label(ctx: &TestCtx, folder_id: Id, name: &str, row_version: u64) -> Vec<u8> {
     let body = Payload::FolderLabel(FolderLabelBody {
         name: SecretText::new(name),

@@ -1,4 +1,4 @@
-//! Shared JSON wire DTOs for the `vaelsguard` HTTP API and client SDK.
+//! Shared JSON wire DTOs for the `vaelguard` HTTP API and client SDK.
 //!
 //! Secret, key, and token payloads use redacted zeroizing wrappers ([`WireSecretText`],
 //! [`WireSecretBytes`], [`WireKeyBytes`]) so no bare `String` ever holds secret material.
@@ -302,7 +302,7 @@ pub struct VaultHealthDto {
 pub enum DbModeDto {
     /// Auth and vault tables share a single SQLite file.
     Shared,
-    /// Vault tables live in a dedicated SQLite file (`VAELSGUARD_VAULT_DB`).
+    /// Vault tables live in a dedicated SQLite file (`VAELGUARD_VAULT_DB`).
     Separate,
 }
 

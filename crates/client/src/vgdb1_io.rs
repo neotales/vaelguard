@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use vaelsguard_core::{
+use vaelguard_core::{
     Id, KeyBytes, KeyStatus, LocalFactorKind, StoreError, VaultLocalFactorHint,
     VaultLocalUnlockSlot, validate_local_factor_hint_json, validate_uuid_v7,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest, KeyKind, MAX_VGDB1_HEADER_BYTES,
     MAX_VGDB1_PLAINTEXT_BYTES, MAX_VGDB1_SLOTS, MIN_VGDB1_HEADER_BYTES, OpenLimits,
     VGDB1_FIXED_HEADER_LEN, VGDB1_FLAG_FIPS_MODE, VGDB1_HEADER_MAC_LEN, VGDB1_SLOT_STATUS_ACTIVE,
@@ -20,7 +20,7 @@ use vaelsguard_seal::{
     Vgdb1UnlockSlot, is_sqlite3_magic, is_vgdb1_magic, seal_vgdb1_container, validate_slot_label,
     verify_vgdb1_header_only,
 };
-use vaelsguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
+use vaelguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;
@@ -417,13 +417,13 @@ pub fn build_vgdb1_slots_from_rows(
         validate_slot_label(&row.slot_label).map_err(|_| StoreError::Invalid)?;
         let manifest =
             FactorManifest::decode(&row.factor_manifest, &limits).map_err(|e| match e {
-                vaelsguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+                vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
                 _ => StoreError::Invalid,
             })?;
         let env_hdr =
             VgEnvelope::parse_header(&row.wrapped_local_mk, KeyKind::SymmetricKey, &limits)
                 .map_err(|e| match e {
-                    vaelsguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+                    vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
                     _ => StoreError::Invalid,
                 })?;
         if env_hdr.header_ext.slot_id != Some(row.id)
@@ -727,10 +727,10 @@ fn persist_snapshot_blocking(
     };
     let sealed = Zeroizing::new(
         seal_vgdb1_container(&params, mk, &snapshot.sqlite_bytes).map_err(|e| match e {
-            vaelsguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
-            vaelsguard_seal::SealError::InvalidInput
-            | vaelsguard_seal::SealError::InvalidConfig
-            | vaelsguard_seal::SealError::Oversized => StoreError::Invalid,
+            vaelguard_seal::SealError::FipsDisallowed(_) => StoreError::PolicyViolation,
+            vaelguard_seal::SealError::InvalidInput
+            | vaelguard_seal::SealError::InvalidConfig
+            | vaelguard_seal::SealError::Oversized => StoreError::Invalid,
             _ => StoreError::Store,
         })?,
     );

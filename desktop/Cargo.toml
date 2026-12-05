@@ -1,5 +1,5 @@
 [package]
-name = "vaelsguard-desktop"
+name = "vaelguard-desktop"
 version = "0.0.0-alpha.0"
 edition = "2024"
 rust-version = "1.100"
@@ -9,11 +9,11 @@ publish = false
 [workspace]
 
 [dependencies]
-vaelsguard-core = { path = "../crates/core" }
-vaelsguard-seal = { path = "../crates/seal" }
-vaelsguard-store-sqlite = { path = "../crates/store-sqlite" }
-vaelsguard-client = { path = "../crates/client" }
-vaelsguard-daemon = { path = "../crates/daemon" }
+vaelguard-core = { path = "../crates/core" }
+vaelguard-seal = { path = "../crates/seal" }
+vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
+vaelguard-client = { path = "../crates/client" }
+vaelguard-daemon = { path = "../crates/daemon" }
 ed25519-dalek = "3.0.0"
 getrandom = "0.3"
 p256 = "0.14.0"
@@ -34,7 +34,7 @@ libc = "0.2.191"
 age = { version = "0.13.0", default-features = false, features = ["armor", "legacy", "ssh"] }
 axum = "0.8.9"
 tempfile = "3.24"
-vaelsguard-server = { path = "../server" }
+vaelguard-server = { path = "../server" }
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be" }

@@ -22,7 +22,7 @@ rust-version = "1.100"
 license = "MIT"
 publish = false
 authors = ["Neotales"]
-repository = "https://github.com/neotales/vaelsguard"
+repository = "https://github.com/neotales/vaelguard"
 
 [workspace.dependencies]
 aes-gcm = "0.11.1"

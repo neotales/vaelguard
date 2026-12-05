@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use vaelsguard_core::VaultSlug;
+use vaelguard_core::VaultSlug;
 
 use crate::error::ClientError;
 
@@ -56,7 +56,7 @@ pub struct DbProfile {
 /// Non-secret client & local daemon configuration (`config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct VaelsguardConfig {
+pub struct VaelguardConfig {
     /// Named `.vgdb` profiles keyed by validated alias slug (`1..=64` `[a-z0-9-]`).
     pub databases: BTreeMap<String, DbProfile>,
     /// Currently selected database profile alias.
@@ -73,7 +73,7 @@ pub struct VaelsguardConfig {
     pub idle_lock_secs: u64,
 }
 
-impl Default for VaelsguardConfig {
+impl Default for VaelguardConfig {
     fn default() -> Self {
         Self {
             databases: BTreeMap::new(),
@@ -110,11 +110,11 @@ pub fn validate_config_path(path: &Path) -> Result<(), ClientError> {
     Ok(())
 }
 
-/// Validate all structural and safety bounds of a [`VaelsguardConfig`].
+/// Validate all structural and safety bounds of a [`VaelguardConfig`].
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if any alias, vault slug, path, or timeout bound is invalid.
-pub fn validate_config(cfg: &VaelsguardConfig) -> Result<(), ClientError> {
+pub fn validate_config(cfg: &VaelguardConfig) -> Result<(), ClientError> {
     if cfg.databases.len() > MAX_DB_PROFILES {
         return Err(ClientError::InvalidInput("too many database profiles"));
     }
@@ -154,7 +154,7 @@ pub fn validate_config(cfg: &VaelsguardConfig) -> Result<(), ClientError> {
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] or [`ClientError::Decode`] on malformed or unsafe input.
-pub fn parse_config_json(bytes: &[u8]) -> Result<VaelsguardConfig, ClientError> {
+pub fn parse_config_json(bytes: &[u8]) -> Result<VaelguardConfig, ClientError> {
     if bytes.is_empty() || bytes.len() > MAX_CONFIG_BYTES {
         return Err(ClientError::InvalidInput(
             "config payload empty or oversized",
@@ -168,19 +168,19 @@ pub fn parse_config_json(bytes: &[u8]) -> Result<VaelsguardConfig, ClientError> 
             "config contains disallowed control or NUL byte",
         ));
     }
-    let cfg: VaelsguardConfig = serde_json::from_slice(bytes).map_err(|_| ClientError::Decode)?;
+    let cfg: VaelguardConfig = serde_json::from_slice(bytes).map_err(|_| ClientError::Decode)?;
     validate_config(&cfg)?;
     Ok(cfg)
 }
 
-/// Resolve the default Vaelsguard configuration file path:
-/// `$VAELSGUARD_CONFIG_DIR/config.json` if `VAELSGUARD_CONFIG_DIR` is set and non-empty,
-/// otherwise `<XDG_CONFIG_HOME>/vaelsguard/config.json`.
+/// Resolve the default Vaelguard configuration file path:
+/// `$VAELGUARD_CONFIG_DIR/config.json` if `VAELGUARD_CONFIG_DIR` is set and non-empty,
+/// otherwise `<XDG_CONFIG_HOME>/vaelguard/config.json`.
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if the directory cannot be resolved or fails path safety checks.
 pub fn default_config_path() -> Result<PathBuf, ClientError> {
-    if let Some(override_dir) = std::env::var_os("VAELSGUARD_CONFIG_DIR")
+    if let Some(override_dir) = std::env::var_os("VAELGUARD_CONFIG_DIR")
         && !override_dir.is_empty()
     {
         let dir = PathBuf::from(override_dir);
@@ -190,19 +190,19 @@ pub fn default_config_path() -> Result<PathBuf, ClientError> {
     let dirs = directories::BaseDirs::new().ok_or(ClientError::Unavailable(
         "cannot resolve user config directory",
     ))?;
-    let path = dirs.config_dir().join("vaelsguard").join("config.json");
+    let path = dirs.config_dir().join("vaelguard").join("config.json");
     validate_config_path(&path)?;
     Ok(path)
 }
 
-/// Resolve the default Vaelsguard `.vgdb` database file path:
-/// `$VAELSGUARD_DATA_DIR/default.vgdb` if `VAELSGUARD_DATA_DIR` is set and non-empty,
-/// otherwise `<XDG_DATA_HOME>/vaelsguard/default.vgdb`.
+/// Resolve the default Vaelguard `.vgdb` database file path:
+/// `$VAELGUARD_DATA_DIR/default.vgdb` if `VAELGUARD_DATA_DIR` is set and non-empty,
+/// otherwise `<XDG_DATA_HOME>/vaelguard/default.vgdb`.
 ///
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if the directory cannot be resolved or fails path safety checks.
 pub fn default_vgdb_path() -> Result<PathBuf, ClientError> {
-    if let Some(override_dir) = std::env::var_os("VAELSGUARD_DATA_DIR")
+    if let Some(override_dir) = std::env::var_os("VAELGUARD_DATA_DIR")
         && !override_dir.is_empty()
     {
         let dir = PathBuf::from(override_dir);
@@ -212,22 +212,19 @@ pub fn default_vgdb_path() -> Result<PathBuf, ClientError> {
     let dirs = directories::BaseDirs::new().ok_or(ClientError::Unavailable(
         "cannot resolve user data directory",
     ))?;
-    let path = dirs
-        .data_local_dir()
-        .join("vaelsguard")
-        .join("default.vgdb");
+    let path = dirs.data_local_dir().join("vaelguard").join("default.vgdb");
     validate_config_path(&path)?;
     Ok(path)
 }
 
-/// Load and validate `config.json` from `path` (returning [`VaelsguardConfig::default()`] if the
+/// Load and validate `config.json` from `path` (returning [`VaelguardConfig::default()`] if the
 /// file does not exist).
 ///
 /// Enforces symlink rejection, owner/regular-file checks on Unix, and the `64 KiB` ceiling.
 ///
 /// # Errors
 /// Returns [`ClientError`] on invalid path, symlink, I/O error, or malformed config JSON.
-pub fn load_config(path: &Path) -> Result<VaelsguardConfig, ClientError> {
+pub fn load_config(path: &Path) -> Result<VaelguardConfig, ClientError> {
     validate_config_path(path)?;
     match open_regular_nofollow_readonly(path) {
         Ok(mut file) => {
@@ -247,7 +244,7 @@ pub fn load_config(path: &Path) -> Result<VaelsguardConfig, ClientError> {
             }
             parse_config_json(&buf)
         }
-        Err(ClientError::NotFound) => Ok(VaelsguardConfig::default()),
+        Err(ClientError::NotFound) => Ok(VaelguardConfig::default()),
         Err(e) => Err(e),
     }
 }
@@ -256,7 +253,7 @@ pub fn load_config(path: &Path) -> Result<VaelsguardConfig, ClientError> {
 ///
 /// # Errors
 /// Returns [`ClientError`] on validation failure, symlinked parent/target, or I/O error.
-pub fn save_config(path: &Path, cfg: &VaelsguardConfig) -> Result<(), ClientError> {
+pub fn save_config(path: &Path, cfg: &VaelguardConfig) -> Result<(), ClientError> {
     validate_config_path(path)?;
     validate_config(cfg)?;
     let encoded = serde_json::to_vec_pretty(cfg)

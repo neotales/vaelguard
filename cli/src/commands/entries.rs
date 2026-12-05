@@ -9,20 +9,20 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::read_bounded_regular_file;
-use vaelsguard_client::{ClientError, LocalVaultClient, extract_vg_field_from_payload};
-use vaelsguard_core::api::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::read_bounded_regular_file;
+use vaelguard_client::{ClientError, LocalVaultClient, extract_vg_field_from_payload};
+use vaelguard_core::api::{
     CertMetaDto, KeyMetaDto, RevealSecretResponseDto, SecretDetailDto, SecretLinkDto,
     SecretSummaryDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     CustomFieldKind, HotpConfig, Id, LoginBody, MAX_PAYLOAD_BYTES, NoteBody, Payload, PayloadCodec,
     SecretBody, SecretBytes, SecretField, SecretText, StoreError, TotpConfig, VaultPath,
     VaultSecretKind, VaultStore as _, parse_rfc3339_micros,
 };
-use vaelsguard_daemon::{DaemonError, DaemonRequest, DaemonResponse};
-use vaelsguard_seal::{
+use vaelguard_daemon::{DaemonError, DaemonRequest, DaemonResponse};
+use vaelguard_seal::{
     BreachHashSplit, BreachResult, MAX_HIBP_RANGE_BODY_BYTES, OtpAuthUri, OtpKind,
     PassphraseGenConfig, PasswordGenConfig, generate_passphrase, generate_password,
     parse_hibp_range_response, sha1_prefix_and_suffix,
@@ -142,7 +142,7 @@ struct RmOut {
     purged: bool,
 }
 
-/// Handle `vaelsguard ls [query]`.
+/// Handle `vaelguard ls [query]`.
 pub async fn handle_ls(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let query = args.get_one::<String>("query").map(String::as_str);
     let group_arg = args.get_one::<String>("group").map(String::as_str);
@@ -278,7 +278,7 @@ fn emit_secret_table(json: bool, items: &[SecretSummaryDto]) -> Result<(), CliEr
     })
 }
 
-/// Handle `vaelsguard show <path-or-id>` (complete redacted metadata, ZERO secret bytes).
+/// Handle `vaelguard show <path-or-id>` (complete redacted metadata, ZERO secret bytes).
 #[allow(clippy::too_many_lines)]
 pub async fn handle_show(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let secret_ref = required_str(args, "secret")?;
@@ -470,8 +470,8 @@ fn populate_redacted_payload_meta(out: &mut ShowMetadataOut, payload: Payload) {
                 rp_name: pk.rp_name.as_str().to_owned(),
                 user_name: pk.user_name.as_str().to_owned(),
                 alg: match pk.alg {
-                    vaelsguard_core::PasskeyAlg::Es256 => "es256",
-                    vaelsguard_core::PasskeyAlg::Ed25519 => "ed25519",
+                    vaelguard_core::PasskeyAlg::Es256 => "es256",
+                    vaelguard_core::PasskeyAlg::Ed25519 => "ed25519",
                 },
                 sign_count: pk.sign_count,
             });
@@ -602,7 +602,7 @@ async fn fetch_remote_payload(
     Ok(payload.into_payload()?)
 }
 
-/// Handle `vaelsguard get <path-or-id>`.
+/// Handle `vaelguard get <path-or-id>`.
 pub async fn handle_get(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let secret_ref = required_str(args, "secret")?;
     let field = args.get_one::<String>("field").map(String::as_str);
@@ -778,7 +778,7 @@ async fn emit_revealed_payload(
     write_raw_stdout(bytes.expose())
 }
 
-/// Handle `vaelsguard set <path>`.
+/// Handle `vaelguard set <path>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "set")?;
@@ -1142,7 +1142,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     })
 }
 
-/// Handle `vaelsguard rm <path-or-id>`.
+/// Handle `vaelguard rm <path-or-id>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "rm")?;
@@ -1258,7 +1258,7 @@ pub async fn handle_rm(root: &ArgMatches, args: &ArgMatches, json: bool) -> Resu
     )
 }
 
-/// Handle `vaelsguard gen` (password or diceware passphrase).
+/// Handle `vaelguard gen` (password or diceware passphrase).
 pub async fn handle_gen(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let clip = args.get_flag("clip");
     let ttl = args.get_one::<u64>("ttl").copied();
@@ -1338,7 +1338,7 @@ pub async fn handle_gen(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     Ok(())
 }
 
-/// Handle `vaelsguard otp <path-or-id>`.
+/// Handle `vaelguard otp <path-or-id>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_otp(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "otp")?;
@@ -1482,7 +1482,7 @@ async fn collect_leak_targets(
         .collect())
 }
 
-/// Handle `vaelsguard leak [path-or-id | --all]`.
+/// Handle `vaelguard leak [path-or-id | --all]`.
 pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "leak")?;
     if root.get_flag("fips") {
@@ -1588,7 +1588,7 @@ async fn check_split_online_hibp_cached(
         let mut resp = client
             .get(&url)
             .header("Add-Padding", "true")
-            .header("User-Agent", "vaelsguard-cli")
+            .header("User-Agent", "vaelguard-cli")
             .send()
             .await
             .map_err(|e| {

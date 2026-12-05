@@ -5,25 +5,25 @@ use std::path::{Path, PathBuf};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::ensure_existing_local_db_file;
-use vaelsguard_client::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::ensure_existing_local_db_file;
+use vaelguard_client::{
     ClientError, DbProfile, DetectedContainer, InitVgdbOptions, LocalVaultClient,
     OsKeyringProvider as _, SystemKeyringProvider, VgdbContainerMode, YkmanCliProvider,
     YubiKeyProvider as _, default_vgdb_path, read_vgdb1_header_unverified, save_config,
     sniff_container_format, store_unlock_password_in_keyring, upsert_slot_factor_hint,
     validate_config_path,
 };
-use vaelsguard_core::{
+use vaelguard_core::{
     ActorKind, AuditOutcome, Id, KeyBytes, KeyStatus, LocalFactorKind, SecretBytes, StoreKind,
     Timestamp, VaultAuditInput, VaultKind, VaultLocalUnlockSlot, VaultSlug, VaultStore as _,
     floor_micros,
 };
-use vaelsguard_seal::{
+use vaelguard_seal::{
     CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
     MAX_LOCAL_FACTORS, Vgdb1CipherSuite, seal_local_mk_with_manifest, yubikey_domain_challenge,
 };
-use vaelsguard_store_sqlite::{OpenOptions, open_with_options};
+use vaelguard_store_sqlite::{OpenOptions, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::commands::{
@@ -79,7 +79,7 @@ struct DbSealOut {
     fips_mode: bool,
 }
 
-/// Handle `vaelsguard init [FILE.vgdb]`.
+/// Handle `vaelguard init [FILE.vgdb]`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     ensure_local_only(root, "init")?;
@@ -479,7 +479,7 @@ async fn init_vgdb_with_yubikey(
     Ok(client)
 }
 
-/// Handle `vaelsguard use <alias-or-vgdb-path> [vault]`.
+/// Handle `vaelguard use <alias-or-vgdb-path> [vault]`.
 pub fn handle_use(args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = args
         .get_one::<String>("target")
@@ -552,7 +552,7 @@ pub fn handle_use(args: &ArgMatches, json: bool) -> Result<(), CliError> {
     })
 }
 
-/// Handle `vaelsguard db <subcommand>`.
+/// Handle `vaelguard db <subcommand>`.
 pub async fn handle_db(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("ls", _)) => handle_db_ls(json),

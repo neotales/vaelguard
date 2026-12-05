@@ -6,7 +6,7 @@ use std::fmt::{self, Write as _};
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
-use vaelsguard_core::{SecretBytes, SecretText, TotpAlg};
+use vaelguard_core::{SecretBytes, SecretText, TotpAlg};
 use zeroize::Zeroizing;
 
 use crate::error::SealError;

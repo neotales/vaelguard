@@ -1,4 +1,4 @@
-//! Split-socket local Vaelsguard daemon (`daemon.sock` + `agent.sock`) and IPC SDK.
+//! Split-socket local Vaelguard daemon (`daemon.sock` + `agent.sock`) and IPC SDK.
 
 #![forbid(unsafe_code)]
 

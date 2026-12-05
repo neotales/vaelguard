@@ -19,12 +19,12 @@ use neotales_x_auth::{ApiKeys, Auth, Policy};
 use neotales_x_auth_axum::{constant_time_eq, origin_matches};
 use neotales_x_auth_core::{ApiKeyOwner, AuthError, Timestamp};
 use serde_json::json;
-use vaelsguard_core::api::AuthChannelKind;
-use vaelsguard_core::{ActorKind, Id, SecretText};
+use vaelguard_core::api::AuthChannelKind;
+use vaelguard_core::{ActorKind, Id, SecretText};
 
 use crate::vault_state::VaultServerState;
 
-/// API key prefix used by `vaelsguard-server`.
+/// API key prefix used by `vaelguard-server`.
 pub const API_KEY_PREFIX: &str = "vg";
 
 /// Pure parsed authentication channel extracted from HTTP headers.

@@ -5,19 +5,19 @@ use std::time::Duration;
 
 use clap::ArgMatches;
 use serde::Serialize;
-use vaelsguard::error::CliError;
-use vaelsguard::fs_safe::ensure_existing_local_db_file;
-use vaelsguard_client::{
+use vaelguard::error::CliError;
+use vaelguard::fs_safe::ensure_existing_local_db_file;
+use vaelguard_client::{
     ClientError, Fido2PrfProvider as _, Fido2TokenCliProvider, KeyringPurpose,
     OsKeyringProvider as _, SystemKeyringProvider, YkmanCliProvider, YubiKeyProvider as _,
     validate_config_path,
 };
-use vaelsguard_core::api::WireSecretText;
-use vaelsguard_core::{
+use vaelguard_core::api::WireSecretText;
+use vaelguard_core::{
     GrantEffect, Id, KeyBytes, LocalFactorKind, SecretBytes, Timestamp, VaultAgentPolicy,
     floor_micros, format_rfc3339_micros,
 };
-use vaelsguard_daemon::{
+use vaelguard_daemon::{
     AgentPolicyDto, DaemonClient, DaemonConfig, DaemonRequest, DaemonResponse, DaemonServer,
     PingStatus, PolicyUpsertInput, WireFactorInput,
 };
@@ -118,7 +118,7 @@ struct RevokeTokOut {
     revoked: bool,
 }
 
-/// Handle `vaelsguard daemon <subcommand>`.
+/// Handle `vaelguard daemon <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_daemon(
     root: &ArgMatches,
@@ -154,7 +154,7 @@ pub async fn handle_daemon(
             };
             emit(json, &out, |v| {
                 println!(
-                    "vaelsguard daemon listening in {} (idle={}s, clip_ttl={}s, fips_only={})",
+                    "vaelguard daemon listening in {} (idle={}s, clip_ttl={}s, fips_only={})",
                     v.runtime_dir, v.idle_lock_secs, v.clipboard_ttl_secs, v.fips_only
                 );
             })?;
@@ -263,7 +263,7 @@ async fn wait_for_termination_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Handle `vaelsguard unlock [alias-or-db]`.
+/// Handle `vaelguard unlock [alias-or-db]`.
 pub async fn handle_unlock(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -534,7 +534,7 @@ async fn collect_provider_wire_factors(
                         && let (Some(salt), Some(cid)) =
                             (f.fido2_salt, f.fido2_credential_id.as_deref())
                     {
-                        let rp_id = f.fido2_rp_id.as_deref().unwrap_or("vaelsguard.local");
+                        let rp_id = f.fido2_rp_id.as_deref().unwrap_or("vaelguard.local");
                         let fido = Fido2TokenCliProvider::new(rp_id, "/dev/hidraw0")?;
                         let prf = fido.evaluate_prf(cid, &salt).await?;
                         out.push(WireFactorInput::Fido2HmacSecret(prf));
@@ -590,7 +590,7 @@ fn parse_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
         .transpose()
 }
 
-/// Handle `vaelsguard lock [alias-or-db | --all]`.
+/// Handle `vaelguard lock [alias-or-db | --all]`.
 pub async fn handle_lock(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
     let runtime_dir = resolve_runtime_dir(root)?;
     let mut client = DaemonClient::connect_human(&runtime_dir).await?;
@@ -629,7 +629,7 @@ pub async fn handle_lock(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     }
 }
 
-/// Handle `vaelsguard policy <subcommand>`.
+/// Handle `vaelguard policy <subcommand>`.
 #[allow(clippy::too_many_lines)]
 pub async fn handle_policy(
     root: &ArgMatches,

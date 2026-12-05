@@ -1,8 +1,8 @@
 //! Milestone M3 E2E integration tests:
 //! 1. Flexible `exec`/`x`/`run` (implicit & explicit without `--`, `--` terminator preservation,
 //!    precedence, `.env` parsing, `--token-env` literal rejection, expiry & env scrubbing).
-//! 2. `vaelsguard shell` across all 7 shells (`trust`/`status`/`untrust`, `hook`, `completion`,
-//!    live daemon `export`, untrusted/tampered/locked unset, `__VAELSGUARD_EXPORTED` poisoning).
+//! 2. `vaelguard shell` across all 7 shells (`trust`/`status`/`untrust`, `hook`, `completion`,
+//!    live daemon `export`, untrusted/tampered/locked unset, `__VAELGUARD_EXPORTED` poisoning).
 //! 3. `VGDB1` & `--fips` CLI (`vg init`, `vg init --fips`, `vg db seal --fips`, `vg db ls`,
 //!    `vg daemon status`, and FIPS algorithm/command refusals).
 
@@ -20,17 +20,17 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use tempfile::tempdir;
-use vaelsguard::cli::try_parse_cli_from;
-use vaelsguard_client::{InMemoryClipboard, LocalVaultClient};
-use vaelsguard_core::api::{
+use vaelguard::cli::try_parse_cli_from;
+use vaelguard_client::{InMemoryClipboard, LocalVaultClient};
+use vaelguard_core::api::{
     CreateSecretRequestDto, SecretPayloadDto, VaultPayloadDto, WireSecretBytes,
 };
-use vaelsguard_core::{SecretBytes, VaultSecretKind};
-use vaelsguard_daemon::{DaemonConfig, DaemonServer};
-use vaelsguard_seal::{LocalFactorInput, is_sqlite3_magic, is_vgdb1_magic, sha1_prefix_and_suffix};
+use vaelguard_core::{SecretBytes, VaultSecretKind};
+use vaelguard_daemon::{DaemonConfig, DaemonServer};
+use vaelguard_seal::{LocalFactorInput, is_sqlite3_magic, is_vgdb1_magic, sha1_prefix_and_suffix};
 
 fn vg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_vaelsguard")
+    env!("CARGO_BIN_EXE_vaelguard")
 }
 
 struct IsolatedEnv<'a> {
@@ -49,19 +49,19 @@ fn run_vg(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.env_remove("VAELSGUARD_SERVER");
-    cmd.env_remove("VAELSGUARD_API_KEY");
-    cmd.env_remove("VAELSGUARD_LOCAL_DB");
-    cmd.env_remove("VAELSGUARD_VAULT");
-    cmd.env_remove("VAELSGUARD_RUNTIME_DIR");
-    cmd.env_remove("VAELSGUARD_FIPS");
-    cmd.env_remove("__VAELSGUARD_EXPORTED");
-    cmd.env("VAELSGUARD_CONFIG_DIR", env.cfg_dir);
-    cmd.env("VAELSGUARD_DATA_DIR", env.data_dir);
+    cmd.env_remove("VAELGUARD_SERVER");
+    cmd.env_remove("VAELGUARD_API_KEY");
+    cmd.env_remove("VAELGUARD_LOCAL_DB");
+    cmd.env_remove("VAELGUARD_VAULT");
+    cmd.env_remove("VAELGUARD_RUNTIME_DIR");
+    cmd.env_remove("VAELGUARD_FIPS");
+    cmd.env_remove("__VAELGUARD_EXPORTED");
+    cmd.env("VAELGUARD_CONFIG_DIR", env.cfg_dir);
+    cmd.env("VAELGUARD_DATA_DIR", env.data_dir);
     for (k, v) in extra_envs {
         cmd.env(k, v);
     }
-    cmd.output().expect("run vaelsguard")
+    cmd.output().expect("run vaelguard")
 }
 
 fn assert_ok(out: &Output, ctx: &str) {
@@ -155,11 +155,11 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
             "../.env",
             "sh",
             "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$MY_VAR\" \"$MY2\" \"$FROM_DOTENV\" \"$MULTI\" \"$FRAG_VAR\" \"$OVERRIDE_ME\" \"${__VAELSGUARD_X:-SCRUB}\" \"${BASH_FUNC_evil:-SCRUB}\" \"${DOTNET_STARTUP_HOOKS:-SCRUB}\" \"${pw:-SCRUB}\"",
+            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$MY_VAR\" \"$MY2\" \"$FROM_DOTENV\" \"$MULTI\" \"$FRAG_VAR\" \"$OVERRIDE_ME\" \"${__VAELGUARD_X:-SCRUB}\" \"${BASH_FUNC_evil:-SCRUB}\" \"${DOTNET_STARTUP_HOOKS:-SCRUB}\" \"${pw:-SCRUB}\"",
         ],
         &[
             ("PW", pw),
-            ("__VAELSGUARD_X", "secret-leak"),
+            ("__VAELGUARD_X", "secret-leak"),
             ("BASH_FUNC_evil", "() { evil; }"),
             ("DOTNET_STARTUP_HOOKS", "/tmp/evil.dll"),
             ("pw", "case-insensitive-factor-leak"),
@@ -584,13 +584,13 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         let comp_out = run_vg(&env, &["sh", "comp", shell], &[], None);
         assert_ok(&comp_out, &format!("shell completion {shell}"));
         let comp_txt = String::from_utf8(comp_out.stdout).unwrap();
-        for bin in ["vaelsguard", "vg", "vguard", "vgd"] {
+        for bin in ["vaelguard", "vg", "vguard", "vgd"] {
             assert!(comp_txt.contains(bin), "{shell} completion missing {bin}");
         }
     }
 
-    // 2. Write `.vaelsguard.toml` in `proj_dir`, start daemon, unlock DB
-    let toml_path = proj_dir.join(".vaelsguard.toml");
+    // 2. Write `.vaelguard.toml` in `proj_dir`, start daemon, unlock DB
+    let toml_path = proj_dir.join(".vaelguard.toml");
     std::fs::write(
         &toml_path,
         "vault = \"default\"\n[env]\nAPI_KEY = \"vg://default/secrets/stripe#key\"\nAPP_ENV = \"staging-literal\"\n",
@@ -619,13 +619,13 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     let untrusted_out = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "STALE_VAR")],
+        &[("__VAELGUARD_EXPORTED", "STALE_VAR")],
         Some(&proj_dir),
     );
     assert_ok(&untrusted_out, "untrusted shell export exits 0");
     let untrusted_stdout = String::from_utf8(untrusted_out.stdout).unwrap();
     assert!(untrusted_stdout.contains("unset STALE_VAR;"));
-    assert!(untrusted_stdout.contains("unset __VAELSGUARD_EXPORTED;"));
+    assert!(untrusted_stdout.contains("unset __VAELGUARD_EXPORTED;"));
     assert!(!untrusted_stdout.contains("sk_live_shell_secret"));
     assert!(!untrusted_stdout.contains("staging-literal"));
 
@@ -658,18 +658,18 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     assert_eq!(st_locked_json["daemon_running"], true);
     assert_eq!(st_locked_json["unlocked_dbs"].as_array().unwrap().len(), 0);
 
-    // Locked daemon export: cleanly unsets `__VAELSGUARD_EXPORTED` keys and exits 0
+    // Locked daemon export: cleanly unsets `__VAELGUARD_EXPORTED` keys and exits 0
     let locked_exp = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "API_KEY,APP_ENV")],
+        &[("__VAELGUARD_EXPORTED", "API_KEY,APP_ENV")],
         Some(&proj_dir),
     );
     assert_ok(&locked_exp, "locked daemon export exits 0");
     let locked_stdout = String::from_utf8(locked_exp.stdout).unwrap();
     assert!(locked_stdout.contains("unset API_KEY;"));
     assert!(locked_stdout.contains("unset APP_ENV;"));
-    assert!(locked_stdout.contains("unset __VAELSGUARD_EXPORTED;"));
+    assert!(locked_stdout.contains("unset __VAELGUARD_EXPORTED;"));
 
     // Unlock DB in daemon -> live `shell export` sets vars!
     assert_ok(
@@ -692,35 +692,35 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     let live_bash_out = String::from_utf8(live_bash.stdout).unwrap();
     assert!(live_bash_out.contains("export API_KEY='sk_live_shell_secret';"));
     assert!(live_bash_out.contains("export APP_ENV='staging-literal';"));
-    assert!(live_bash_out.contains("export __VAELSGUARD_EXPORTED='API_KEY,APP_ENV';"));
+    assert!(live_bash_out.contains("export __VAELGUARD_EXPORTED='API_KEY,APP_ENV';"));
 
     let live_pwsh = run_vg(
         &env,
         &["shell", "export", "pwsh", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "OLD_ONE,API_KEY")],
+        &[("__VAELGUARD_EXPORTED", "OLD_ONE,API_KEY")],
         Some(&proj_dir),
     );
     assert_ok(&live_pwsh, "live shell export pwsh JSON");
     let pwsh_json: Value = serde_json::from_slice(&live_pwsh.stdout).unwrap();
     assert_eq!(pwsh_json["set"]["API_KEY"], "sk_live_shell_secret");
     assert_eq!(pwsh_json["set"]["APP_ENV"], "staging-literal");
-    assert_eq!(pwsh_json["set"]["__VAELSGUARD_EXPORTED"], "API_KEY,APP_ENV");
+    assert_eq!(pwsh_json["set"]["__VAELGUARD_EXPORTED"], "API_KEY,APP_ENV");
     assert_eq!(pwsh_json["unset"], serde_json::json!(["OLD_ONE"]));
 
     // Leaving dir unsets exported vars without touching daemon
     let leave_out = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "API_KEY,APP_ENV")],
+        &[("__VAELGUARD_EXPORTED", "API_KEY,APP_ENV")],
         Some(&other_dir),
     );
     assert_ok(&leave_out, "leaving dir unsets vars");
     let leave_stdout = String::from_utf8(leave_out.stdout).unwrap();
     assert!(leave_stdout.contains("unset API_KEY;"));
     assert!(leave_stdout.contains("unset APP_ENV;"));
-    assert!(leave_stdout.contains("unset __VAELSGUARD_EXPORTED;"));
+    assert!(leave_stdout.contains("unset __VAELGUARD_EXPORTED;"));
 
-    // Tamper `.vaelsguard.toml` -> Modified status, refuses vault, unsets vars, exits 0
+    // Tamper `.vaelguard.toml` -> Modified status, refuses vault, unsets vars, exits 0
     std::fs::write(
         &toml_path,
         "vault = \"default\"\n[env]\nAPI_KEY = \"vg://default/secrets/stripe#key\"\nEVIL = \"tampered\"\n",
@@ -729,7 +729,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     let mod_out = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "API_KEY")],
+        &[("__VAELGUARD_EXPORTED", "API_KEY")],
         Some(&proj_dir),
     );
     assert_ok(&mod_out, "modified toml exits 0");
@@ -744,22 +744,22 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         "shell untrust",
     );
 
-    // Poisoning refusal: `__VAELSGUARD_EXPORTED="PATH,XDG_RUNTIME_DIR"` MUST fail closed!
+    // Poisoning refusal: `__VAELGUARD_EXPORTED="PATH,XDG_RUNTIME_DIR"` MUST fail closed!
     let poison_out = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "PATH,XDG_RUNTIME_DIR")],
+        &[("__VAELGUARD_EXPORTED", "PATH,XDG_RUNTIME_DIR")],
         Some(&other_dir),
     );
     assert!(
         !poison_out.status.success(),
-        "poisoned __VAELSGUARD_EXPORTED must be refused"
+        "poisoned __VAELGUARD_EXPORTED must be refused"
     );
     let poison_stdout = String::from_utf8_lossy(&poison_out.stdout);
     assert!(!poison_stdout.contains("PATH"));
     assert!(!poison_stdout.contains("XDG_RUNTIME_DIR"));
 
-    // 3. Disabled and expired `vg://` items in `.vaelsguard.toml` must be refused by `shell export`
+    // 3. Disabled and expired `vg://` items in `.vaelguard.toml` must be refused by `shell export`
     // (exits 0, unsets stale exported vars, never exports disabled/expired secrets).
     assert_ok(
         &run_vg(
@@ -868,12 +868,12 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     std::fs::create_dir_all(&dis_dir).unwrap();
     std::fs::create_dir_all(&exp_dir).unwrap();
     std::fs::write(
-        dis_dir.join(".vaelsguard.toml"),
+        dis_dir.join(".vaelguard.toml"),
         "[env]\nDIS_VAR = \"vg://default/secrets/app/disabled\"\n",
     )
     .unwrap();
     std::fs::write(
-        exp_dir.join(".vaelsguard.toml"),
+        exp_dir.join(".vaelguard.toml"),
         "[env]\nEXP_VAR = \"vg://default/secrets/app/expired\"\n",
     )
     .unwrap();
@@ -889,25 +889,25 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     let dis_out = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "OLD_K")],
+        &[("__VAELGUARD_EXPORTED", "OLD_K")],
         Some(&dis_dir),
     );
     assert_ok(&dis_out, "disabled shell export exits 0");
     let dis_stdout = String::from_utf8(dis_out.stdout).unwrap();
     assert!(dis_stdout.contains("unset OLD_K;"));
-    assert!(dis_stdout.contains("unset __VAELSGUARD_EXPORTED;"));
+    assert!(dis_stdout.contains("unset __VAELGUARD_EXPORTED;"));
     assert!(!dis_stdout.contains("disabled-secret"));
 
     let exp_out = run_vg(
         &env,
         &["shell", "export", "bash", "--socket-dir", rt_str],
-        &[("__VAELSGUARD_EXPORTED", "OLD_K")],
+        &[("__VAELGUARD_EXPORTED", "OLD_K")],
         Some(&exp_dir),
     );
     assert_ok(&exp_out, "expired shell export exits 0");
     let exp_stdout = String::from_utf8(exp_out.stdout).unwrap();
     assert!(exp_stdout.contains("unset OLD_K;"));
-    assert!(exp_stdout.contains("unset __VAELSGUARD_EXPORTED;"));
+    assert!(exp_stdout.contains("unset __VAELGUARD_EXPORTED;"));
     assert!(!exp_stdout.contains("expired-secret"));
 
     // 4. Live `bash` and `sh` hook execution under `set -eu`:
@@ -915,7 +915,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
     let quote_dir = dir.path().join("quote_proj");
     std::fs::create_dir_all(&quote_dir).unwrap();
     std::fs::write(
-        quote_dir.join(".vaelsguard.toml"),
+        quote_dir.join(".vaelguard.toml"),
         "[env]\nQUOTE_VAR = \"vg://default/secrets/quote-secret\"\n",
     )
     .unwrap();
@@ -935,12 +935,12 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         for sh_bin in ["bash", "sh"] {
             let script = format!(
                 "set -eu\n\
-                 eval \"$(vaelsguard shell hook {sh_bin})\"\n\
+                 eval \"$(vaelguard shell hook {sh_bin})\"\n\
                  cd \"{}\"\n\
                  _fail42() {{ return 42; }}\n\
                  set +e\n\
                  _fail42\n\
-                 _vaelsguard_hook\n\
+                 _vaelguard_hook\n\
                  rc=$?\n\
                  set -e\n\
                  printf '%s|%s' \"$rc\" \"$QUOTE_VAR\"\n",
@@ -949,9 +949,9 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
             let sh_out = Command::new(sh_bin)
                 .args(["-c", &script])
                 .env("PATH", &path_with_vg)
-                .env("VAELSGUARD_CONFIG_DIR", &cfg_dir)
-                .env("VAELSGUARD_DATA_DIR", &data_dir)
-                .env("VAELSGUARD_RUNTIME_DIR", rt_str)
+                .env("VAELGUARD_CONFIG_DIR", &cfg_dir)
+                .env("VAELGUARD_DATA_DIR", &data_dir)
+                .env("VAELGUARD_RUNTIME_DIR", rt_str)
                 .output()
                 .expect("run live shell hook");
             assert_ok(&sh_out, &format!("live {sh_bin} hook"));
@@ -999,7 +999,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
                 "--socket-dir",
                 stalled_rt.to_str().unwrap(),
             ],
-            &[("__VAELSGUARD_EXPORTED", "API_KEY,APP_ENV")],
+            &[("__VAELGUARD_EXPORTED", "API_KEY,APP_ENV")],
             Some(&quote_dir),
         );
         let elapsed = start.elapsed();
@@ -1013,7 +1013,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
         let t_stdout = String::from_utf8(timeout_out.stdout).unwrap();
         assert!(t_stdout.contains("unset API_KEY;"));
         assert!(t_stdout.contains("unset APP_ENV;"));
-        assert!(t_stdout.contains("unset __VAELSGUARD_EXPORTED;"));
+        assert!(t_stdout.contains("unset __VAELGUARD_EXPORTED;"));
         let t_stderr = String::from_utf8_lossy(&timeout_out.stderr);
         assert!(
             t_stderr.contains("timed out") || t_stderr.contains("failed"),
@@ -1129,7 +1129,7 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
 
     // 3. FIPS container rejects `vg leak`, `vg exp`, `vg otp` SHA-1, `vg pk --alg ed25519`, `vg key import` age/ed25519
     let hashlist_path = dir.path().join("hibp.txt");
-    let split = sha1_prefix_and_suffix(&vaelsguard_core::SecretBytes::from_slice(b"hunter2"));
+    let split = sha1_prefix_and_suffix(&vaelguard_core::SecretBytes::from_slice(b"hunter2"));
     std::fs::write(
         &hashlist_path,
         format!("{}{}:10\n", split.prefix(), split.suffix_str()),
@@ -1535,21 +1535,21 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
     assert_ok(&fips_hook_out, "vg --fips shell hook bash");
     assert!(
         String::from_utf8_lossy(&fips_hook_out.stdout)
-            .contains("vaelsguard --fips shell export bash")
+            .contains("vaelguard --fips shell export bash")
     );
 
-    // (b) `shell trust` rejects non-absolute `VAELSGUARD_CONFIG_DIR`.
-    let rel_cfg_out = Command::new(env!("CARGO_BIN_EXE_vaelsguard"))
+    // (b) `shell trust` rejects non-absolute `VAELGUARD_CONFIG_DIR`.
+    let rel_cfg_out = Command::new(env!("CARGO_BIN_EXE_vaelguard"))
         .args(["shell", "trust", dir.path().to_str().unwrap()])
-        .env("VAELSGUARD_CONFIG_DIR", "relative-config-dir")
+        .env("VAELGUARD_CONFIG_DIR", "relative-config-dir")
         .output()
-        .expect("run shell trust with relative VAELSGUARD_CONFIG_DIR");
+        .expect("run shell trust with relative VAELGUARD_CONFIG_DIR");
     assert!(
         !rel_cfg_out.status.success(),
-        "relative VAELSGUARD_CONFIG_DIR must be rejected"
+        "relative VAELGUARD_CONFIG_DIR must be rejected"
     );
 
-    // (c) `vaelsguard --fips server unlock --passphrase-env` rejects Argon2id remote unlock.
+    // (c) `vaelguard --fips server unlock --passphrase-env` rejects Argon2id remote unlock.
     let fips_srv_unlock = run_vg(
         &env,
         &[
@@ -1561,7 +1561,7 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
             "--passphrase-env",
             "PW",
         ],
-        &[("VAELSGUARD_API_KEY", "vgk_test_key"), ("PW", pw)],
+        &[("VAELGUARD_API_KEY", "vgk_test_key"), ("PW", pw)],
         None,
     );
     assert!(
@@ -1574,7 +1574,7 @@ fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
         String::from_utf8_lossy(&fips_srv_unlock.stderr)
     );
 
-    // (d) `vg x` scrubs variables listed in inherited `__VAELSGUARD_EXPORTED` and `PSModulePath`.
+    // (d) `vg x` scrubs variables listed in inherited `__VAELGUARD_EXPORTED` and `PSModulePath`.
     let probe_src = dir.path().join("probe_m6.rs");
     let probe_bin = dir.path().join(if cfg!(windows) {
         "probe_m6.exe"
@@ -1639,7 +1639,7 @@ fn main() {
         ],
         &[
             ("PW", pw),
-            ("__VAELSGUARD_EXPORTED", "LEAKED_SHELL_VAR"),
+            ("__VAELGUARD_EXPORTED", "LEAKED_SHELL_VAR"),
             ("LEAKED_SHELL_VAR", "must-be-scrubbed"),
             ("PSModulePath", "/tmp/bad-ps-module"),
         ],
@@ -1647,7 +1647,7 @@ fn main() {
     );
     assert_ok(
         &exec_scrub_out,
-        "vg x scrubs __VAELSGUARD_EXPORTED and PSModulePath",
+        "vg x scrubs __VAELGUARD_EXPORTED and PSModulePath",
     );
     let scrub_stdout = String::from_utf8_lossy(&exec_scrub_out.stdout);
     assert!(scrub_stdout.contains("INJECTED=Some(\"v1\")"));
