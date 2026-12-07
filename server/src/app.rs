@@ -590,13 +590,27 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     Ok(app)
 }
 
-/// Build the booted Laravel Rust application and return its Axum [`Router`] merged with
-/// `/api/v1/**`, host allowlist, strict security headers, and optional embedded UI fallback.
+/// Booted HTTP router together with lifecycle handles registered in Laravel's container.
+pub struct BuiltApp {
+    /// Complete Axum HTTP router (Laravel auth/health/UI + `/api/v1/**` + security middleware).
+    pub router: Router,
+    /// Shared vault/auth state (used for KEK lock/zeroization and idle auto-lock).
+    pub vault_state: VaultServerState,
+    /// Secondary `vaelx-audit` pipeline (flushed with bounded deadline on shutdown).
+    pub audit_pipeline: Arc<AuditPipeline>,
+    /// Non-blocking alert dispatcher handle (drained with bounded deadline on shutdown).
+    pub alert_handle: AlertHandle,
+    /// Parsed trusted-proxy CIDR set shared across rate limiting and request metadata extraction.
+    pub trusted_proxies: Arc<TrustedProxySet>,
+}
+
+/// Build the booted Laravel Rust application and return both its Axum [`Router`] and
+/// lifecycle handles (`VaultServerState`, `AuditPipeline`, `AlertHandle`, `TrustedProxySet`).
 ///
 /// # Errors
 /// Returns [`StartupError`] when the store cannot be opened, the key is malformed, or
 /// bootstrap/recovery fails closed.
-pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
+pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupError> {
     let allowed_hosts: Arc<[String]> = Arc::from(settings.allowed_hosts().to_vec());
     let trusted_proxies = Arc::new(
         TrustedProxySet::parse_list(settings.trusted_proxies())
@@ -605,16 +619,18 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
     let rate_limit_settings = settings.rate_limits().clone();
     let laravel_app = build_laravel_app(settings).await?;
     let vault_state = (*laravel_app.resolve::<VaultServerState>().await).clone();
+    let audit_pipeline = (*laravel_app.resolve::<Arc<AuditPipeline>>().await).clone();
+    let alert_handle = (*laravel_app.resolve::<AlertHandle>().await).clone();
     let rate_limit_state = RateLimitState::new(
         &rate_limit_settings,
-        trusted_proxies,
-        vault_state.alert_handle.clone(),
+        Arc::clone(&trusted_proxies),
+        alert_handle.clone(),
     );
-    let vault_router = vault_api_router(vault_state);
+    let vault_router = vault_api_router(vault_state.clone());
 
-    let router = laravel_app.into_router().merge(vault_router);
-
-    Ok(router
+    let router = laravel_app
+        .into_router()
+        .merge(vault_router)
         .layer(middleware::from_fn_with_state(
             rate_limit_state,
             gcra_rate_limit_middleware,
@@ -623,5 +639,23 @@ pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
             allowed_hosts,
             host_allowlist,
         ))
-        .layer(middleware::from_fn(security_headers)))
+        .layer(middleware::from_fn(security_headers));
+
+    Ok(BuiltApp {
+        router,
+        vault_state,
+        audit_pipeline,
+        alert_handle,
+        trusted_proxies,
+    })
+}
+
+/// Build the booted Laravel Rust application and return its Axum [`Router`] merged with
+/// `/api/v1/**`, host allowlist, strict security headers, and optional embedded UI fallback.
+///
+/// # Errors
+/// Returns [`StartupError`] when the store cannot be opened, the key is malformed, or
+/// bootstrap/recovery fails closed.
+pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
+    Ok(app_with_handles(settings).await?.router)
 }

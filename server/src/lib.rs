@@ -20,7 +20,9 @@ mod vault_auth;
 mod vault_query;
 mod vault_state;
 
-pub use app::{AUTH_MIGRATION_LEDGER, VaultServiceProvider, build_laravel_app};
+pub use app::{
+    AUTH_MIGRATION_LEDGER, BuiltApp, VaultServiceProvider, app_with_handles, build_laravel_app,
+};
 pub use audit::{
     AuditChainVerificationDto, VaelxAuditHook, build_alert_handle, build_alert_handle_from_config,
     build_audit_pipeline, flush_audit_bounded, notify_security_event, verify_tenant_audit_chain,
