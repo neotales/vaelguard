@@ -17,17 +17,18 @@ embed-ui = ["dep:include_dir"]
 
 [dependencies]
 argon2 = "0.6"
+async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.22.1"
-getrandom = "0.3"
+getrandom = "0.4"
 include_dir = { version = "0.7.4", optional = true }
-# The auth store and its routes. The store opens SQLite through `neotales-dbapi`;
-# this crate does not keep a second pool.
-neotales-dbapi = "=0.0.0-alpha.0"
-neotales-x-auth = { path = "../auth/auth", features = ["apikeys"] }
-neotales-x-auth-axum = { path = "../auth/axum", features = ["apikeys"] }
-neotales-x-auth-core = { path = "../auth/core" }
-neotales-x-auth-store-sqlite = { path = "../auth/store-sqlite" }
+laravel-rust.workspace = true
+neotales-config.workspace = true
+neotales-dbapi.workspace = true
+neotales-dbapi-sqlite.workspace = true
+neotales-migration.workspace = true
+neotales-migration-sqlite.workspace = true
+neotales-notification-sinks = { workspace = true, features = ["webhook"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11"
@@ -37,6 +38,16 @@ uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vaelguard-core = { path = "../crates/core" }
 vaelguard-seal = { path = "../crates/seal" }
 vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
+vaelx-audit.workspace = true
+vaelx-audit-core.workspace = true
+vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite"] }
+vaelx-auth = { workspace = true, features = ["password", "session", "apikeys"] }
+vaelx-auth-core = { workspace = true, features = ["password", "session"] }
+vaelx-auth-store-sqlite.workspace = true
+vaelx-laravel-auth = { workspace = true, features = ["sqlite", "password", "session", "apikeys"] }
+vaelx-laravel-config.workspace = true
+vaelx-laravel-dbapi = { workspace = true, features = ["sqlite"] }
+vaelx-laravel-resilience.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

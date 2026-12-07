@@ -1,4 +1,4 @@
-//! `VGA1` binary portable vault archive format and `age` (`0.13.0`) encrypted import/export.
+//! `VGA1` binary portable vault archive format and `neotales-age` encrypted import/export.
 //!
 //! Supports:
 //! - Native `age` X25519 recipients/identities (`age1...` / `AGE-SECRET-KEY-1...`)
@@ -12,8 +12,9 @@ use std::fs::OpenOptions;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-use age::armor::{ArmoredReader, ArmoredWriter, Format};
-use age::secrecy::SecretString;
+use neotales_age::{
+    AgeArmor, AgeDecryptReader, AgeEncryptWriter, AgeIdentity, AgeReadOptions, AgeRecipient,
+};
 use sha2::{Digest, Sha256};
 use vaelguard_core::api::{Base64Bytes, CertMetaInputDto, KeyMetaInputDto};
 use vaelguard_core::{
@@ -1466,80 +1467,68 @@ fn write_encrypted_age_stream<W: Write>(
     plaintext: &[u8],
     target: &AgeExportTarget,
     armored: bool,
-    sink: W,
+    mut sink: W,
 ) -> Result<W, ClientError> {
-    let encryptor = build_age_encryptor(target)?;
-    let format = if armored {
-        Format::AsciiArmor
+    let recipients = build_age_recipients(target)?;
+    if armored {
+        let mut stream_writer = AgeEncryptWriter::new(Vec::new(), &recipients)
+            .map_err(|_| ClientError::Age("failed initializing age encryptor"))?;
+        stream_writer
+            .write_all(plaintext)
+            .map_err(|_| ClientError::Age("failed writing age ciphertext stream"))?;
+        let binary = stream_writer
+            .finish_and_get()
+            .map_err(|_| ClientError::Age("failed finishing age ciphertext stream"))?;
+        let text = AgeArmor::encode(&binary);
+        sink.write_all(text.as_bytes())
+            .map_err(|_| ClientError::Age("failed writing age armor stream"))?;
+        Ok(sink)
     } else {
-        Format::Binary
-    };
-    let armor_writer = ArmoredWriter::wrap_output(sink, format)
-        .map_err(|_| ClientError::Age("failed initializing age armor writer"))?;
-    let mut stream_writer = encryptor
-        .wrap_output(armor_writer)
-        .map_err(|_| ClientError::Age("failed initializing age encryptor"))?;
-    stream_writer
-        .write_all(plaintext)
-        .map_err(|_| ClientError::Age("failed writing age ciphertext stream"))?;
-    let armor_writer = stream_writer
-        .finish()
-        .map_err(|_| ClientError::Age("failed finishing age ciphertext stream"))?;
-    armor_writer
-        .finish()
-        .map_err(|_| ClientError::Age("failed finishing age armor stream"))
+        let mut stream_writer = AgeEncryptWriter::new(sink, &recipients)
+            .map_err(|_| ClientError::Age("failed initializing age encryptor"))?;
+        stream_writer
+            .write_all(plaintext)
+            .map_err(|_| ClientError::Age("failed writing age ciphertext stream"))?;
+        stream_writer
+            .finish_and_get()
+            .map_err(|_| ClientError::Age("failed finishing age ciphertext stream"))
+    }
 }
 
-fn build_age_encryptor(target: &AgeExportTarget) -> Result<age::Encryptor, ClientError> {
+fn build_age_recipients(target: &AgeExportTarget) -> Result<Vec<AgeRecipient>, ClientError> {
     match target {
         AgeExportTarget::X25519Recipients(recips) => {
             if recips.is_empty() || recips.len() > 64 {
                 return Err(ClientError::InvalidInput("invalid recipient count"));
             }
-            // `age` 0.13 deprecates classic X25519 recipients in favor of `age::pq`; retained for compatibility.
-            #[allow(deprecated)]
             let mut parsed = Vec::with_capacity(recips.len());
             for s in recips {
-                #[allow(deprecated)]
-                let r: age::x25519::Recipient = s
-                    .trim()
-                    .parse()
+                let r = AgeRecipient::from_public_key(s.trim())
                     .map_err(|_| ClientError::InvalidInput("invalid age X25519 recipient"))?;
                 parsed.push(r);
             }
-            let refs = parsed.iter().map(|r| r as &dyn age::Recipient);
-            age::Encryptor::with_recipients(refs)
-                .map_err(|_| ClientError::Age("failed constructing X25519 age encryptor"))
+            Ok(parsed)
         }
         AgeExportTarget::SshRecipients(recips) => {
             if recips.is_empty() || recips.len() > 64 {
                 return Err(ClientError::InvalidInput("invalid SSH recipient count"));
             }
-            // `age` 0.13 deprecates SSH recipients in favor of `age::pq`; retained for compatibility.
-            #[allow(deprecated)]
             let mut parsed = Vec::with_capacity(recips.len());
             for s in recips {
-                #[allow(deprecated)]
-                let r: age::ssh::Recipient = s
-                    .trim()
-                    .parse()
+                let r = AgeRecipient::from_ssh_public_key(s.trim())
                     .map_err(|_| ClientError::InvalidInput("invalid age SSH recipient"))?;
                 parsed.push(r);
             }
-            let refs = parsed.iter().map(|r| r as &dyn age::Recipient);
-            age::Encryptor::with_recipients(refs)
-                .map_err(|_| ClientError::Age("failed constructing SSH age encryptor"))
+            Ok(parsed)
         }
         AgeExportTarget::Passphrase(pass) => {
             if pass.is_empty() {
                 return Err(ClientError::InvalidInput("empty age passphrase"));
             }
-            let secret = SecretString::from(Box::<str>::from(pass.as_str()));
-            let mut recip = age::scrypt::Recipient::new(secret);
-            // Cap work factor at <= 18 for fast, DoS-safe portable exports (decryptor caps at 20).
-            recip.set_work_factor(16);
-            age::Encryptor::with_recipients(std::iter::once(&recip as &dyn age::Recipient))
-                .map_err(|_| ClientError::Age("failed constructing passphrase age encryptor"))
+            // Cap work factor at 16 for fast, DoS-safe portable exports (decryptor caps at 20).
+            let recip = AgeRecipient::from_passphrase(pass.as_str(), 16)
+                .map_err(|_| ClientError::Age("failed constructing passphrase age encryptor"))?;
+            Ok(vec![recip])
         }
     }
 }
@@ -1575,48 +1564,57 @@ pub fn decrypt_age_bytes_with_max_work_factor(
 }
 
 fn decrypt_age_reader<R: Read>(
-    raw_reader: R,
+    mut raw_reader: R,
     identity: &AgeImportIdentity,
     max_work_factor: u8,
 ) -> Result<SecretBytes, ClientError> {
     const CHUNK_CAP: usize = 65_536;
-    let reader = ArmoredReader::new(raw_reader);
-    let decryptor =
-        age::Decryptor::new(reader).map_err(|_| ClientError::Age("invalid age header or armor"))?;
+    let max_enc = MAX_ARCHIVE_BYTES + 24 * 1024 * 1024;
+    let mut raw = Vec::new();
+    raw_reader
+        .by_ref()
+        .take((max_enc + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| ClientError::Age("failed reading encrypted age input"))?;
+    if raw.is_empty() || raw.len() > max_enc {
+        return Err(ClientError::Age("encrypted age input empty or oversized"));
+    }
 
-    let mut plain_reader = match identity {
+    let read_options = AgeReadOptions::new().with_max_payload_bytes(MAX_ARCHIVE_BYTES);
+    let binary = if raw
+        .trim_ascii_start()
+        .starts_with(AgeArmor::BEGIN.as_bytes())
+    {
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| ClientError::Age("invalid age header or armor"))?;
+        AgeArmor::decode_with_options(text, read_options)
+            .map_err(|_| ClientError::Age("invalid age header or armor"))?
+    } else {
+        raw
+    };
+
+    let age_id = match identity {
         AgeImportIdentity::X25519Identity(sec) => {
-            let id: age::x25519::Identity = sec
-                .as_str()
-                .trim()
-                .parse()
-                .map_err(|_| ClientError::Age("invalid age X25519 identity"))?;
-            decryptor
-                .decrypt(std::iter::once(&id as &dyn age::Identity))
-                .map_err(|_| ClientError::Age("age X25519 decryption failed"))?
+            AgeIdentity::from_private_key(sec.as_str().trim())
+                .map_err(|_| ClientError::Age("invalid age X25519 identity"))?
         }
-        AgeImportIdentity::Passphrase(pass) => {
-            let secret = SecretString::from(Box::<str>::from(pass.as_str()));
-            let mut id = age::scrypt::Identity::new(secret);
-            id.set_max_work_factor(max_work_factor.min(MAX_SCRYPT_WORK_FACTOR));
-            decryptor
-                .decrypt(std::iter::once(&id as &dyn age::Identity))
-                .map_err(|_| ClientError::Age("age passphrase decryption failed"))?
-        }
-        AgeImportIdentity::SshIdentityText(pem) => {
-            let id = parse_ssh_identity_str(pem.as_str(), None)?;
-            decryptor
-                .decrypt(std::iter::once(&id as &dyn age::Identity))
-                .map_err(|_| ClientError::Age("age SSH decryption failed"))?
-        }
+        AgeImportIdentity::Passphrase(pass) => AgeIdentity::from_passphrase(pass.as_str())
+            .and_then(|id| {
+                id.with_max_scrypt_work_factor(u32::from(
+                    max_work_factor.min(MAX_SCRYPT_WORK_FACTOR),
+                ))
+            })
+            .map_err(|_| ClientError::Age("age passphrase decryption failed"))?,
+        AgeImportIdentity::SshIdentityText(pem) => parse_ssh_identity_str(pem.as_str())?,
         AgeImportIdentity::SshIdentityFile(path) => {
             let pem = read_bounded_ssh_identity_file(path)?;
-            let id = parse_ssh_identity_str(&pem, None)?;
-            decryptor
-                .decrypt(std::iter::once(&id as &dyn age::Identity))
-                .map_err(|_| ClientError::Age("age SSH decryption failed"))?
+            parse_ssh_identity_str(&pem)?
         }
     };
+
+    let mut plain_reader =
+        AgeDecryptReader::new_with_options(std::io::Cursor::new(binary), &[age_id], read_options)
+            .map_err(|_| ClientError::Age("age decryption failed"))?;
 
     // Stage into fixed-capacity Zeroizing boxed chunks so no secret-bearing buffer ever reallocates,
     // then assemble into one exact-sized Zeroizing<Vec<u8>>.
@@ -1652,22 +1650,12 @@ fn decrypt_age_reader<R: Read>(
     Ok(SecretBytes::from_zeroizing(out))
 }
 
-fn parse_ssh_identity_str(
-    pem: &str,
-    filename: Option<String>,
-) -> Result<age::ssh::Identity, ClientError> {
+fn parse_ssh_identity_str(pem: &str) -> Result<AgeIdentity, ClientError> {
     if pem.len() > MAX_SSH_IDENTITY_FILE_BYTES {
         return Err(ClientError::InvalidInput("SSH identity exceeds 64 KiB"));
     }
-    let id = age::ssh::Identity::from_buffer(
-        BufReader::new(std::io::Cursor::new(pem.as_bytes())),
-        filename,
-    )
-    .map_err(|_| ClientError::Age("invalid SSH private key identity"))?;
-    if matches!(id, age::ssh::Identity::Unsupported(_)) {
-        return Err(ClientError::Age("unsupported SSH private key type"));
-    }
-    Ok(id)
+    AgeIdentity::from_ssh_private_key(pem)
+        .map_err(|_| ClientError::Age("invalid or unsupported SSH private key identity"))
 }
 
 fn read_bounded_ssh_identity_file(path: &Path) -> Result<Zeroizing<String>, ClientError> {

@@ -36,11 +36,9 @@ assert_eq!(opts.store_kind, StoreKind::LocalSingleUser);
 - **Fail-closed tainting**: Abnormal `BatchPersistGuard` drop or persistence failure taints `RamSqlitePool` against subsequent writes.
 - **Sanitized errors**: `OpenError` and `StoreError` never leak raw SQL driver errors, file paths, or secret material.
 
-## Feature Flags & Configuration
+## Configuration
 
-- **`sqlx-compat`** (enabled by default) — Enables `neotales-dbapi-sqlite` (`open`, `open_with_options`, `migrate`). Disable default features (`--no-default-features`) to supply a custom `neotales_dbapi::SqlitePool` via `open_with_pool` and `migrate_with_pool`.
-
-Store mode (`StoreKind`), Litestream WAL mode, and lock budgets are configured through `OpenOptions`; no environment variables are read directly.
+`vaelguard-store-sqlite` uses pure `rusqlite` via `neotales-dbapi-sqlite` (`0.0.0-alpha.3`, zero `sqlx` dependency). Store mode (`StoreKind`), Litestream WAL mode, and lock budgets are configured through `OpenOptions`; no environment variables are read directly.
 
 ## Verification
 
@@ -56,5 +54,5 @@ cargo doc --no-deps -p vaelguard-store-sqlite --locked
 - Pure domain model & `VaultStore` trait: [`vaelguard-core`](../core/README.md)
 - `VG01` / `VGDB1` cryptography: [`vaelguard-seal`](../seal/README.md)
 - Unified client SDK: [`vaelguard-client`](../client/README.md)
-- Auth SQLite adapter (`auth_*` schema): [`neotales-x-auth-store-sqlite`](../../auth/store-sqlite/README.md)
+- Auth SQLite adapter (`auth_*` schema): `vaelx-auth-store-sqlite`
 - Fuzz target (`grant_permissions_and_manifest`): [`fuzz/README.md`](../../fuzz/README.md)

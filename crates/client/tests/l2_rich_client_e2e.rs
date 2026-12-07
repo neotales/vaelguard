@@ -6,11 +6,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use age::secrecy::ExposeSecret as _;
 use axum as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
+use neotales_age::AgeKey;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use tempfile::TempDir;
@@ -838,10 +838,9 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
     .expect("put attachment");
 
     // 1. X25519 armored roundtrip.
-    #[allow(deprecated)]
-    let x25519_id = age::x25519::Identity::generate();
-    let x25519_recip = x25519_id.to_public().to_string();
-    let x25519_sec = SecretText::new(x25519_id.to_string().expose_secret());
+    let x25519_id = AgeKey::generate().expect("generate age key");
+    let x25519_recip = x25519_id.public_key.clone();
+    let x25519_sec = SecretText::new(&x25519_id.private_key);
 
     let x_out = dir.path().join("vault-x25519.vga.age");
     export_vault_age(

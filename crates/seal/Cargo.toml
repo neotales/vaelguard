@@ -25,7 +25,7 @@ const-oid = "0.10.3"
 ctr = { version = "0.10.1", features = ["zeroize"] }
 der = { version = "0.8.3", features = ["alloc", "pem", "zeroize"] }
 ed25519-dalek = "3.0.0"
-getrandom = "0.3"
+getrandom = "0.4"
 hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 p256.workspace = true

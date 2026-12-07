@@ -13,7 +13,7 @@ fuzz_target!(|data: &[u8]| {
             .header(header::AUTHORIZATION, value.clone())
             .body(Body::empty())
             .expect("a request with a valid authorization header");
-        if let Some(key) = neotales_x_auth_axum::presented_key(&auth_request) {
+        if let Some(key) = vaelguard_server::presented_key(&auth_request) {
             let raw = value.to_str().expect("presented_key requires valid utf-8");
             assert!(raw.starts_with("Bearer ") || raw.starts_with("bearer "));
             assert!(!key.is_empty());
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
             .header("x-api-key", value.clone())
             .body(Body::empty())
             .expect("a request with a valid x-api-key header");
-        if let Some(key) = neotales_x_auth_axum::presented_key(&api_key_request) {
+        if let Some(key) = vaelguard_server::presented_key(&api_key_request) {
             let raw = value.to_str().expect("presented_key requires valid utf-8");
             assert!(!key.is_empty());
             assert!(
@@ -43,7 +43,7 @@ fuzz_target!(|data: &[u8]| {
             .header("x-api-key", value)
             .body(Body::empty())
             .expect("a request with both headers");
-        assert!(neotales_x_auth_axum::presented_key(&dual_request).is_none());
+        assert!(vaelguard_server::presented_key(&dual_request).is_none());
     }
 
     if let Ok(text) = std::str::from_utf8(data) {
@@ -55,7 +55,7 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(format!("{key:?}"), "DigestKey([redacted])");
         }
 
-        if let Ok(normalized) = neotales_x_auth::normalized_email(text) {
+        if let Ok(normalized) = vaelguard_server::normalized_email(text) {
             assert!(normalized.len() <= 254);
             assert!(
                 !normalized
@@ -67,7 +67,7 @@ fuzz_target!(|data: &[u8]| {
             assert!(!domain.is_empty());
             assert!(!domain.contains('@'));
             assert_eq!(
-                neotales_x_auth::normalized_email(&normalized),
+                vaelguard_server::normalized_email(&normalized),
                 Ok(normalized.clone())
             );
         }

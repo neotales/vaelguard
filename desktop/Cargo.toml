@@ -15,7 +15,7 @@ vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
 vaelguard-client = { path = "../crates/client" }
 vaelguard-daemon = { path = "../crates/daemon" }
 ed25519-dalek = "3.0.0"
-getrandom = "0.3"
+getrandom = "0.4"
 p256 = "0.14.0"
 png = "0.18.1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "svg"] }
@@ -25,14 +25,14 @@ serde_json = "1.0.154"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync"] }
 uuid = { version = "1.29.3", features = ["v7"] }
-zeroize = { version = "=1.9.0", features = ["derive"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [dev-dependencies]
-age = { version = "0.13.0", default-features = false, features = ["armor", "legacy", "ssh"] }
 axum = "0.8.9"
+neotales-age = "0.0.0-alpha.4"
 tempfile = "3.24"
 vaelguard-server = { path = "../server" }
 

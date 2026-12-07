@@ -1,13 +1,11 @@
 //! `SqliteVaultStore` implementing [`vaelguard_core::VaultStore`] over `neotales-dbapi`.
 
-#[cfg(feature = "sqlx-compat")]
 use std::path::Path;
 
 use async_trait::async_trait;
 use neotales_dbapi::{
     ImmediateTransaction, QueryOptions, RowLimit, SqlitePool, Transaction, TxOptions,
 };
-#[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use vaelguard_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
@@ -48,10 +46,7 @@ use crate::tx_helpers::{
     eval_grants_with_denies_in_tx, insert_audit_in_tx, insert_change_log, verify_folder_lineage,
 };
 
-#[cfg(feature = "sqlx-compat")]
 type DefaultProvider = SqlitePoolProvider;
-#[cfg(not(feature = "sqlx-compat"))]
-type DefaultProvider = ();
 
 /// Cloneable SQLite [`VaultStore`] handle.
 #[derive(Debug, Clone)]
@@ -162,7 +157,6 @@ impl<P: SqlitePool> SqliteVaultStore<P> {
     /// Returns [`StoreError::Invalid`] if `dest_path` is empty, `:memory:`, `file:`, or a
     /// symlink, [`StoreError::Corrupt`] if `PRAGMA integrity_check` fails, or [`StoreError::Store`]
     /// on filesystem/database I/O failures.
-    #[cfg(feature = "sqlx-compat")]
     pub async fn backup_to(&self, dest_path: &Path) -> Result<(), StoreError> {
         crate::open::backup_sqlite_to(&self.pool, dest_path, self.is_disk, self.litestream_managed)
             .await

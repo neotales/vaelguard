@@ -1,5 +1,4 @@
 //! Integration and conformance suite for `vaelguard-store-sqlite`.
-#![cfg(feature = "sqlx-compat")]
 
 #[path = "../../conformance.rs"]
 mod shared;
@@ -10,11 +9,7 @@ use neotales_dbapi::SqlitePool;
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
-use neotales_x_auth_core::{AuthStore, User};
-use neotales_x_auth_store_sqlite::{
-    SqliteStore as AuthSqliteStore, migrate_with_pool as migrate_auth,
-};
-use sqlx::{Connection, Row};
+use rusqlite::{Connection as RusqliteConn, params};
 use time::Duration;
 use vaelguard_core::{
     ActorKind, AgentCapability, AgentTokenConsumeRequest, AuditOutcome, BUILTIN_ICONS,
@@ -35,6 +30,8 @@ use vaelguard_store_sqlite::{
     OpenError, OpenOptions, SCHEMA, SCHEMA_V2, SqliteVaultStore, open, open_with_options,
     open_with_pool,
 };
+use vaelx_auth_core::{AuthStore, User};
+use vaelx_auth_store_sqlite::{SqliteStore as AuthSqliteStore, migrate_with_pool as migrate_auth};
 
 fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
@@ -234,15 +231,18 @@ async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
 
     // Inspect SQLite schema: confirm both auth_* and vault_* coexist and NO vault_* table
     // has any hard SQL foreign key targeting an auth_* table.
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8 path"))
-        .await
-        .expect("sqlx connect");
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    )
-    .fetch_all(&mut conn)
-    .await
-    .expect("query sqlite_master");
+    let conn = RusqliteConn::open(&db_path).expect("rusqlite connect");
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            )
+            .expect("prepare sqlite_master");
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .expect("query sqlite_master")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect tables")
+    };
     assert!(tables.iter().any(|t| t == "auth_user"));
     assert!(tables.iter().any(|t| t == "vault_secrets"));
     assert!(tables.iter().any(|t| t == "vault_secret_versions"));
@@ -250,12 +250,13 @@ async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
 
     for table in tables.iter().filter(|t| t.starts_with("vault_")) {
         let pragma_sql = format!("PRAGMA foreign_key_list(\"{table}\")");
-        let fks = sqlx::query(sqlx::AssertSqlSafe(pragma_sql))
-            .fetch_all(&mut conn)
-            .await
-            .expect("query fk list");
-        for fk in fks {
-            let target_table: String = fk.get("table");
+        let mut stmt = conn.prepare(&pragma_sql).expect("prepare fk list");
+        let target_tables: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(2))
+            .expect("query fk list")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect fks");
+        for target_table in target_tables {
             assert!(
                 !target_table.starts_with("auth_"),
                 "forbidden SQL FK from {table} into {target_table}"
@@ -533,13 +534,11 @@ async fn verify_local_backup_restore(
 
     // Revoked local unlock slots cannot be deleted (prevents slot ID reuse).
     let local_db = base_dir.join("local-vault.sqlite");
-    let mut conn = sqlx::SqliteConnection::connect(local_db.to_str().expect("utf8"))
-        .await
-        .expect("sqlx connect local db");
-    let delete_revoked_local_err = sqlx::query("DELETE FROM vault_local_unlock_slot WHERE id = ?")
-        .bind(slot2_id.as_bytes().as_slice())
-        .execute(&mut conn)
-        .await;
+    let conn = RusqliteConn::open(&local_db).expect("rusqlite connect local db");
+    let delete_revoked_local_err = conn.execute(
+        "DELETE FROM vault_local_unlock_slot WHERE id = ?",
+        params![slot2_id.as_bytes().as_slice()],
+    );
     assert!(
         delete_revoked_local_err.is_err(),
         "deleting a revoked vault_local_unlock_slot must be aborted by trigger"
@@ -814,15 +813,14 @@ async fn assert_purge_and_scan_db(
             .any(|c| c.entity_id == secret_id && c.op == vaelguard_core::ChangeOp::Delete)
     );
 
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8 path"))
-        .await
-        .expect("sqlx connect");
-    let cnt: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM vault_secret_versions WHERE item_id = ?")
-            .bind(secret_id.as_bytes().as_slice())
-            .fetch_one(&mut conn)
-            .await
-            .expect("count versions");
+    let conn = RusqliteConn::open(db_path).expect("rusqlite connect");
+    let cnt: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM vault_secret_versions WHERE item_id = ?",
+            params![secret_id.as_bytes().as_slice()],
+            |r| r.get(0),
+        )
+        .expect("count versions");
     assert_eq!(cnt, 0);
     drop(conn);
 
@@ -893,22 +891,20 @@ async fn audit_triggers_abort_mutation_and_corrupt_acl_fails_closed() {
         .await
         .expect("append audit");
 
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8 path"))
-        .await
-        .expect("sqlx connect");
+    let conn = RusqliteConn::open(&db_path).expect("rusqlite connect");
     assert!(
-        sqlx::query("UPDATE vault_audit SET action = 'tampered' WHERE id = ?")
-            .bind(row.id.as_bytes().as_slice())
-            .execute(&mut conn)
-            .await
-            .is_err()
+        conn.execute(
+            "UPDATE vault_audit SET action = 'tampered' WHERE id = ?",
+            params![row.id.as_bytes().as_slice()],
+        )
+        .is_err()
     );
     assert!(
-        sqlx::query("DELETE FROM vault_audit WHERE id = ?")
-            .bind(row.id.as_bytes().as_slice())
-            .execute(&mut conn)
-            .await
-            .is_err()
+        conn.execute(
+            "DELETE FROM vault_audit WHERE id = ?",
+            params![row.id.as_bytes().as_slice()],
+        )
+        .is_err()
     );
 
     // Inject malformed ACL JSON and verify evaluate_permissions fails closed with CorruptAcl.
@@ -937,12 +933,13 @@ async fn audit_triggers_abort_mutation_and_corrupt_acl_fails_closed() {
         )
         .await
         .expect("create grant");
-    let res = sqlx::query("UPDATE vault_grant SET permissions = '{not-valid-json' WHERE id = ?")
-        .bind(grant_id.as_bytes().as_slice())
-        .execute(&mut conn)
-        .await
+    let rows_affected = conn
+        .execute(
+            "UPDATE vault_grant SET permissions = '{not-valid-json' WHERE id = ?",
+            params![grant_id.as_bytes().as_slice()],
+        )
         .expect("corrupt grant json");
-    assert_eq!(res.rows_affected(), 1);
+    assert_eq!(rows_affected, 1);
 
     let eval_err = store
         .evaluate_permissions(&EvalGrantRequest {
@@ -1114,20 +1111,18 @@ async fn offline_replica_conformance_and_sql_trigger_guards() {
     shared::run_vault_store_conformance(&store, tenant_id, owner_id).await;
 
     // SQL trigger guards: audit chain guard and slot no-unrevoke.
-    let mut conn = sqlx::SqliteConnection::connect(replica_db.to_str().expect("utf8"))
-        .await
-        .expect("sqlx connect");
-    let bad_seq = sqlx::query(
+    let conn = RusqliteConn::open(&replica_db).expect("rusqlite connect");
+    let bad_seq = conn.execute(
         "INSERT INTO vault_audit \
          (id, chain_scope, chain_seq, tenant_id, vault_id, actor_kind, action, outcome, prev_hash, entry_hash, created_at) \
          VALUES (?, ?, 99, NULL, NULL, 'system', 'bad.seq', 'ok', ?, ?, '2026-01-01T00:00:00.000000000Z')",
-    )
-    .bind(Id::now_v7().as_bytes().as_slice())
-    .bind([0u8; 16].as_slice())
-    .bind([0u8; 32].as_slice())
-    .bind([1u8; 32].as_slice())
-    .execute(&mut conn)
-    .await;
+        params![
+            Id::now_v7().as_bytes().as_slice(),
+            [0u8; 16].as_slice(),
+            [0u8; 32].as_slice(),
+            [1u8; 32].as_slice(),
+        ],
+    );
     assert!(bad_seq.is_err());
 
     let ctx = shared::TestCtx::new(1_780_007_000);
@@ -1158,16 +1153,16 @@ async fn offline_replica_conformance_and_sql_trigger_guards() {
         )
         .await
         .expect("revoke key slot");
-    let unrevoke_err = sqlx::query("UPDATE vault_key_slot SET status = 'active' WHERE id = ?")
-        .bind(slot_id.as_bytes().as_slice())
-        .execute(&mut conn)
-        .await;
+    let unrevoke_err = conn.execute(
+        "UPDATE vault_key_slot SET status = 'active' WHERE id = ?",
+        params![slot_id.as_bytes().as_slice()],
+    );
     assert!(unrevoke_err.is_err());
 
-    let delete_revoked_err = sqlx::query("DELETE FROM vault_key_slot WHERE id = ?")
-        .bind(slot_id.as_bytes().as_slice())
-        .execute(&mut conn)
-        .await;
+    let delete_revoked_err = conn.execute(
+        "DELETE FROM vault_key_slot WHERE id = ?",
+        params![slot_id.as_bytes().as_slice()],
+    );
     assert!(
         delete_revoked_err.is_err(),
         "deleting a revoked vault_key_slot must be aborted by trigger"
@@ -1186,13 +1181,14 @@ fn minimal_1x1_png() -> Vec<u8> {
     raw.to_vec()
 }
 
-async fn assert_eqp_uses_index(conn: &mut sqlx::SqliteConnection, eqp_sql: &'static str) {
-    let rows = sqlx::query(eqp_sql)
-        .fetch_all(conn)
-        .await
-        .expect("explain query plan");
-    assert!(!rows.is_empty(), "empty EQP for: {eqp_sql}");
-    let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+fn assert_eqp_uses_index(conn: &RusqliteConn, eqp_sql: &'static str) {
+    let mut stmt = conn.prepare(eqp_sql).expect("prepare eqp");
+    let details: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .expect("explain query plan")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect eqp");
+    assert!(!details.is_empty(), "empty EQP for: {eqp_sql}");
     for d in &details {
         assert!(
             !d.contains("SCAN "),
@@ -1253,29 +1249,25 @@ async fn seed_populated_v1_db(db_path: &Path) -> (Id, Id, Id, Id, Vec<u8>) {
         .expect("apply v1 schema");
     drop(pool);
 
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("sqlx connect v1");
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut conn)
-        .await
-        .expect("fk");
-    sqlx::query("UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1")
-        .execute(&mut conn)
-        .await
-        .expect("set local_single_user");
+    let conn = RusqliteConn::open(db_path).expect("rusqlite connect v1");
+    conn.execute("PRAGMA foreign_keys = ON", []).expect("fk");
+    conn.execute(
+        "UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1",
+        [],
+    )
+    .expect("set local_single_user");
 
     let tid = Id::now_v7();
     let vid = Id::now_v7();
     let fid = Id::now_v7();
     let iid = Id::now_v7();
     let dummy_cipher = vec![0x56u8; 80];
-    insert_legacy_v1_rows(&mut conn, tid, vid, fid, iid, &dummy_cipher).await;
+    insert_legacy_v1_rows(&conn, tid, vid, fid, iid, &dummy_cipher);
     (tid, vid, fid, iid, dummy_cipher)
 }
 
-async fn insert_legacy_v1_rows(
-    conn: &mut sqlx::SqliteConnection,
+fn insert_legacy_v1_rows(
+    conn: &RusqliteConn,
     tid: Id,
     vid: Id,
     fid: Id,
@@ -1286,60 +1278,60 @@ async fn insert_legacy_v1_rows(
     let dek_id = Id::now_v7();
     let ts = "2026-01-01T00:00:00.000000000Z";
 
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault (id, tenant_id, vault_kind, owner_kind, owner_id, slug, name, encryption_mode, current_dek_id, current_dek_epoch, sync_seq, min_sync_seq, created_by_kind, created_at, updated_at, row_version) \
          VALUES (?, ?, 'personal', 'user', ?, 'legacy-v1', 'Legacy V1', 'client_e2ee_double', ?, 1, 2, 0, 'user', ?, ?, 1)",
+        params![
+            vid.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            dek_id.as_bytes().as_slice(),
+            ts,
+            ts,
+        ],
     )
-    .bind(vid.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(dek_id.as_bytes().as_slice())
-    .bind(ts)
-    .bind(ts)
-    .execute(&mut *conn)
-    .await
     .expect("insert v1 vault");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_folder (id, tenant_id, vault_id, parent_id, label_cipher, dek_epoch, created_at, updated_at, row_version) \
          VALUES (?, ?, ?, NULL, ?, 1, ?, ?, 1)",
+        params![
+            fid.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            dummy_cipher,
+            ts,
+            ts,
+        ],
     )
-    .bind(fid.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(dummy_cipher)
-    .bind(ts)
-    .bind(ts)
-    .execute(&mut *conn)
-    .await
     .expect("insert v1 folder");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secrets (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, current_version_num, dek_epoch, disabled, created_by_kind, updated_by_kind, created_at, updated_at, row_version) \
          VALUES (?, ?, ?, ?, 'secret', 'legacy/key', NULL, ?, ?, 1, 1, 0, 'user', 'user', ?, ?, 1)",
+        params![
+            iid.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            fid.as_bytes().as_slice(),
+            dummy_cipher,
+            ver_id.as_bytes().as_slice(),
+            ts,
+            ts,
+        ],
     )
-    .bind(iid.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(fid.as_bytes().as_slice())
-    .bind(dummy_cipher)
-    .bind(ver_id.as_bytes().as_slice())
-    .bind(ts)
-    .bind(ts)
-    .execute(&mut *conn)
-    .await
     .expect("insert v1 secret");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secret_versions (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, ciphertext, created_by_kind, created_at) \
          VALUES (?, ?, ?, ?, 'secret', 1, ?, 1, ?, 'user', ?)",
+        params![
+            ver_id.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            iid.as_bytes().as_slice(),
+            dek_id.as_bytes().as_slice(),
+            dummy_cipher,
+            ts,
+        ],
     )
-    .bind(ver_id.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(iid.as_bytes().as_slice())
-    .bind(dek_id.as_bytes().as_slice())
-    .bind(dummy_cipher)
-    .bind(ts)
-    .execute(&mut *conn)
-    .await
     .expect("insert v1 version");
 }
 
@@ -1379,17 +1371,16 @@ async fn populated_v1_to_v2_migration_preserves_data_and_upgrades_cleanly() {
         .expect("get upgraded version");
     assert_eq!(ver.ciphertext, dummy_cipher);
 
-    let mut conn2 = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("reconnect sqlx");
-    let meta_row = sqlx::query(
-        "SELECT schema_version, min_reader_version FROM vault_meta WHERE singleton = 1",
-    )
-    .fetch_one(&mut conn2)
-    .await
-    .expect("vault_meta");
-    assert_eq!(meta_row.get::<i64, _>("schema_version"), 3);
-    assert_eq!(meta_row.get::<i64, _>("min_reader_version"), 3);
+    let conn2 = RusqliteConn::open(&db_path).expect("reconnect rusqlite");
+    let (schema_version, min_reader_version): (i64, i64) = conn2
+        .query_row(
+            "SELECT schema_version, min_reader_version FROM vault_meta WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("vault_meta");
+    assert_eq!(schema_version, 3);
+    assert_eq!(min_reader_version, 3);
 }
 
 async fn create_rich_passkey_secret(
@@ -1620,10 +1611,8 @@ async fn verify_local_factor_hints(store: &SqliteVaultStore, ctx: &shared::TestC
     );
 }
 
-async fn verify_v2_eqp_all_indexes(db_path: &Path) {
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("connect eqp");
+fn verify_v2_eqp_all_indexes(db_path: &Path) {
+    let conn = RusqliteConn::open(db_path).expect("connect eqp");
     for eqp_sql in [
         "EXPLAIN QUERY PLAN SELECT 1 FROM vault_secrets WHERE tenant_id = X'00' AND vault_id = X'00' AND icon_id = 'dragon' AND icon_id IS NOT NULL",
         "EXPLAIN QUERY PLAN SELECT 1 FROM vault_folder WHERE tenant_id = X'00' AND vault_id = X'00' AND icon_id = 'dragon' AND icon_id IS NOT NULL",
@@ -1636,7 +1625,7 @@ async fn verify_v2_eqp_all_indexes(db_path: &Path) {
         "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_token WHERE token_prefix = 'vgc_aaaaaaaaaaaa'",
         "EXPLAIN QUERY PLAN SELECT id FROM vault_agent_token WHERE tenant_id = X'00' AND vault_id = X'00'",
     ] {
-        assert_eqp_uses_index(&mut conn, eqp_sql).await;
+        assert_eqp_uses_index(&conn, eqp_sql);
     }
 }
 
@@ -1795,7 +1784,7 @@ async fn rich_v2_features_triggers_and_explain_query_plan_no_scan() {
 
     verify_256kib_attachment_and_hints(&store, &ctx, pk_id).await;
     verify_local_factor_hints(&store, &ctx).await;
-    verify_v2_eqp_all_indexes(&db_path).await;
+    verify_v2_eqp_all_indexes(&db_path);
 
     store
         .purge_secret(ctx.tenant_id, ctx.vault_id, pk_id, 1, ctx.now, None)
@@ -2084,27 +2073,27 @@ fn make_consume_req(
     }
 }
 
-async fn assert_agent_trigger_guards(conn: &mut sqlx::SqliteConnection, p_allow: Id, tok_id: Id) {
+fn assert_agent_trigger_guards(conn: &RusqliteConn, p_allow: Id, tok_id: Id) {
     assert!(
-        sqlx::query("DELETE FROM vault_agent_policy WHERE id = ?")
-            .bind(p_allow.as_bytes().as_slice())
-            .execute(&mut *conn)
-            .await
-            .is_err()
+        conn.execute(
+            "DELETE FROM vault_agent_policy WHERE id = ?",
+            params![p_allow.as_bytes().as_slice()],
+        )
+        .is_err()
     );
     assert!(
-        sqlx::query("UPDATE vault_agent_token SET used_count = 0 WHERE id = ?")
-            .bind(tok_id.as_bytes().as_slice())
-            .execute(&mut *conn)
-            .await
-            .is_err()
+        conn.execute(
+            "UPDATE vault_agent_token SET used_count = 0 WHERE id = ?",
+            params![tok_id.as_bytes().as_slice()],
+        )
+        .is_err()
     );
     assert!(
-        sqlx::query("DELETE FROM vault_agent_token WHERE id = ?")
-            .bind(tok_id.as_bytes().as_slice())
-            .execute(&mut *conn)
-            .await
-            .is_err()
+        conn.execute(
+            "DELETE FROM vault_agent_token WHERE id = ?",
+            params![tok_id.as_bytes().as_slice()],
+        )
+        .is_err()
     );
 }
 
@@ -2126,15 +2115,11 @@ async fn agent_policy_trashed_folder_deny_atomic_token_consume_and_server_e2ee_g
     let (denied_item_id, clean_item_id, f_mid, p_allow, tok_id, token_hash, token_prefix) =
         setup_agent_policy_and_token(&store, &ctx).await;
 
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("connect");
-    sqlx::query(
+    let conn = RusqliteConn::open(&db_path).expect("connect");
+    conn.execute(
         "UPDATE vault_folder SET deleted_at = '2026-01-01T00:00:01.000000000Z' WHERE id = ?",
+        params![f_mid.as_bytes().as_slice()],
     )
-    .bind(f_mid.as_bytes().as_slice())
-    .execute(&mut conn)
-    .await
     .expect("mark mid folder trashed");
 
     for (iid, cap, cmd, h) in [
@@ -2213,7 +2198,7 @@ async fn agent_policy_trashed_folder_deny_atomic_token_consume_and_server_e2ee_g
         audits.iter().filter(|a| a.token_id == Some(tok_id)).count(),
         2
     );
-    assert_agent_trigger_guards(&mut conn, p_allow, tok_id).await;
+    assert_agent_trigger_guards(&conn, p_allow, tok_id);
 }
 
 #[tokio::test]
@@ -2270,18 +2255,18 @@ async fn server_e2ee_blocks_tags_and_custom_icons() {
 
 async fn verify_icon_regressions(
     store: &SqliteVaultStore,
-    conn: &mut sqlx::SqliteConnection,
+    conn: &RusqliteConn,
     ctx: &shared::TestCtx,
 ) {
     assert!(
-        sqlx::query(
+        conn.execute(
             "INSERT INTO vault_icons (id, tenant_id, vault_id, kind, slug, created_at) \
-             VALUES ('evil', ?, ?, 'built_in', 'evil', '2026-01-01T00:00:00.000000000Z')"
+             VALUES ('evil', ?, ?, 'built_in', 'evil', '2026-01-01T00:00:00.000000000Z')",
+            params![
+                ctx.tenant_id.as_bytes().as_slice(),
+                ctx.vault_id.as_bytes().as_slice()
+            ],
         )
-        .bind(ctx.tenant_id.as_bytes().as_slice())
-        .bind(ctx.vault_id.as_bytes().as_slice())
-        .execute(&mut *conn)
-        .await
         .is_err()
     );
 
@@ -2379,7 +2364,7 @@ async fn verify_passkey_index_regressions(
 
 async fn verify_agent_immutability_regressions(
     store: &SqliteVaultStore,
-    conn: &mut sqlx::SqliteConnection,
+    conn: &RusqliteConn,
     ctx: &shared::TestCtx,
 ) {
     let pol_id = Id::now_v7();
@@ -2447,10 +2432,7 @@ async fn verify_agent_immutability_regressions(
         "UPDATE vault_agent_token SET expires_at = NULL WHERE id = ?",
     ] {
         assert!(
-            sqlx::query(q)
-                .bind(tok_id.as_bytes().as_slice())
-                .execute(&mut *conn)
-                .await
+            conn.execute(q, params![tok_id.as_bytes().as_slice()])
                 .is_err()
         );
     }
@@ -2459,22 +2441,22 @@ async fn verify_agent_immutability_regressions(
         .await
         .expect("revoke token");
     assert!(
-        sqlx::query("UPDATE vault_agent_token SET label = 'tampered' WHERE id = ?")
-            .bind(tok_id.as_bytes().as_slice())
-            .execute(&mut *conn)
-            .await
-            .is_err()
+        conn.execute(
+            "UPDATE vault_agent_token SET label = 'tampered' WHERE id = ?",
+            params![tok_id.as_bytes().as_slice()],
+        )
+        .is_err()
     );
     store
         .revoke_agent_policy(ctx.tenant_id, ctx.vault_id, pol_id, 0, ctx.now, None)
         .await
         .expect("revoke policy");
     assert!(
-        sqlx::query("UPDATE vault_agent_policy SET name = 'tampered' WHERE id = ?")
-            .bind(pol_id.as_bytes().as_slice())
-            .execute(&mut *conn)
-            .await
-            .is_err()
+        conn.execute(
+            "UPDATE vault_agent_policy SET name = 'tampered' WHERE id = ?",
+            params![pol_id.as_bytes().as_slice()],
+        )
+        .is_err()
     );
 }
 
@@ -2575,7 +2557,7 @@ async fn verify_folder_depth_regression(
 
 async fn verify_attachment_delete_change_log_regression(
     store: &SqliteVaultStore,
-    conn: &mut sqlx::SqliteConnection,
+    conn: &RusqliteConn,
     ctx: &shared::TestCtx,
     folder_id: Id,
     pk_id: Id,
@@ -2658,14 +2640,16 @@ async fn verify_attachment_delete_change_log_regression(
         .delete_secret_attachment(ctx.tenant_id, ctx.vault_id, att_id, ctx.now, None)
         .await
         .expect("delete attachment");
-    let logged_folder: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT folder_id FROM vault_change_log WHERE vault_id = ? AND sync_seq = ?",
-    )
-    .bind(ctx.vault_id.as_bytes().as_slice())
-    .bind(i64::try_from(del_seq).expect("seq"))
-    .fetch_one(&mut *conn)
-    .await
-    .expect("change log folder");
+    let logged_folder: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT folder_id FROM vault_change_log WHERE vault_id = ? AND sync_seq = ?",
+            params![
+                ctx.vault_id.as_bytes().as_slice(),
+                i64::try_from(del_seq).expect("seq"),
+            ],
+            |r| r.get(0),
+        )
+        .expect("change log folder");
     assert_eq!(
         logged_folder.as_deref(),
         Some(folder_id.as_bytes().as_slice())
@@ -2703,18 +2687,16 @@ async fn milestone_l1_5_store_hardening_regressions() {
         .await
         .expect("create vault");
 
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("connect");
-    verify_icon_regressions(&store, &mut conn, &ctx).await;
+    let conn = RusqliteConn::open(&db_path).expect("connect");
+    verify_icon_regressions(&store, &conn, &ctx).await;
     let (folder_id, pk_id) = verify_passkey_index_regressions(&store, &ctx).await;
-    verify_agent_immutability_regressions(&store, &mut conn, &ctx).await;
+    verify_agent_immutability_regressions(&store, &conn, &ctx).await;
     verify_folder_depth_regression(&store, &ctx, folder_id).await;
-    verify_attachment_delete_change_log_regression(&store, &mut conn, &ctx, folder_id, pk_id).await;
-    verify_find_item_ids_by_tag_eqp_regression(&mut conn).await;
+    verify_attachment_delete_change_log_regression(&store, &conn, &ctx, folder_id, pk_id).await;
+    verify_find_item_ids_by_tag_eqp_regression(&conn);
 }
 
-async fn verify_find_item_ids_by_tag_eqp_regression(conn: &mut sqlx::SqliteConnection) {
+fn verify_find_item_ids_by_tag_eqp_regression(conn: &RusqliteConn) {
     for eqp_sql in [
         "EXPLAIN QUERY PLAN \
          SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
@@ -2727,11 +2709,12 @@ async fn verify_find_item_ids_by_tag_eqp_regression(conn: &mut sqlx::SqliteConne
          WHERE t.tenant_id = X'00000000000000000000000000000000' AND t.vault_id = X'00000000000000000000000000000000' \
            AND t.tag_key = 'team' AND i.deleted_at IS NULL",
     ] {
-        let rows = sqlx::query(eqp_sql)
-            .fetch_all(&mut *conn)
-            .await
-            .expect("explain query plan");
-        let details: Vec<String> = rows.iter().map(|r| r.get::<String, _>("detail")).collect();
+        let mut stmt = conn.prepare(eqp_sql).expect("prepare eqp");
+        let details: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .expect("explain query plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect eqp");
         assert!(
             details
                 .iter()
@@ -2804,24 +2787,20 @@ async fn migration_v2_to_v3_and_m2b_store_contracts() {
         .expect("apply v1+v2");
     drop(pool);
 
-    let mut conn = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("sqlx connect v2");
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(&mut conn)
-        .await
-        .expect("fk");
-    sqlx::query("UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1")
-        .execute(&mut conn)
-        .await
-        .expect("set local_single_user");
+    let conn = RusqliteConn::open(&db_path).expect("rusqlite connect v2");
+    conn.execute("PRAGMA foreign_keys = ON", []).expect("fk");
+    conn.execute(
+        "UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1",
+        [],
+    )
+    .expect("set local_single_user");
 
     let tid = Id::now_v7();
     let vid = Id::now_v7();
     let fid = Id::now_v7();
     let iid = Id::now_v7();
     let dummy_cipher = vec![0x56u8; 80];
-    insert_legacy_v1_rows(&mut conn, tid, vid, fid, iid, &dummy_cipher).await;
+    insert_legacy_v1_rows(&conn, tid, vid, fid, iid, &dummy_cipher);
 
     // Also insert a v2 key + cert + cert_key link to verify preservation across v2 -> v3 copy-swap.
     let ts_str = "2026-01-01T00:00:00.000000000Z";
@@ -2830,91 +2809,91 @@ async fn migration_v2_to_v3_and_m2b_store_contracts() {
     let cert_id = Id::now_v7();
     let cert_ver_id = Id::now_v7();
     let dek_id = Id::now_v7();
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secrets (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, current_version_num, dek_epoch, disabled, created_by_kind, updated_by_kind, created_at, updated_at, row_version) \
          VALUES (?, ?, ?, ?, 'key', 'legacy/ssh-key', NULL, ?, ?, 1, 1, 0, 'user', 'user', ?, ?, 1)",
+        params![
+            key_id.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            fid.as_bytes().as_slice(),
+            &dummy_cipher,
+            key_ver_id.as_bytes().as_slice(),
+            ts_str,
+            ts_str,
+        ],
     )
-    .bind(key_id.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(fid.as_bytes().as_slice())
-    .bind(&dummy_cipher)
-    .bind(key_ver_id.as_bytes().as_slice())
-    .bind(ts_str)
-    .bind(ts_str)
-    .execute(&mut conn)
-    .await
     .expect("insert v2 key");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secret_versions (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, ciphertext, created_by_kind, created_at) \
          VALUES (?, ?, ?, ?, 'key', 1, ?, 1, ?, 'user', ?)",
+        params![
+            key_ver_id.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            key_id.as_bytes().as_slice(),
+            dek_id.as_bytes().as_slice(),
+            &dummy_cipher,
+            ts_str,
+        ],
     )
-    .bind(key_ver_id.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(key_id.as_bytes().as_slice())
-    .bind(dek_id.as_bytes().as_slice())
-    .bind(&dummy_cipher)
-    .bind(ts_str)
-    .execute(&mut conn)
-    .await
     .expect("insert v2 key ver");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_key_meta (item_id, tenant_id, vault_id, item_kind, key_usage, visibility, algorithm, fingerprint, public_blob, updated_at, row_version) \
          VALUES (?, ?, ?, 'key', 'tls', 'private', 'rsa-2048', ?, ?, ?, 1)",
+        params![
+            key_id.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            "a".repeat(64),
+            vec![0x11u8; 64],
+            ts_str,
+        ],
     )
-    .bind(key_id.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind("a".repeat(64))
-    .bind(vec![0x11u8; 64])
-    .bind(ts_str)
-    .execute(&mut conn)
-    .await
     .expect("insert v2 key meta");
 
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secrets (id, tenant_id, vault_id, folder_id, item_kind, path, title, metadata_cipher, current_version_id, current_version_num, dek_epoch, disabled, created_by_kind, updated_by_kind, created_at, updated_at, row_version) \
          VALUES (?, ?, ?, ?, 'certificate', 'legacy/tls-cert', NULL, ?, ?, 1, 1, 0, 'user', 'user', ?, ?, 1)",
+        params![
+            cert_id.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            fid.as_bytes().as_slice(),
+            &dummy_cipher,
+            cert_ver_id.as_bytes().as_slice(),
+            ts_str,
+            ts_str,
+        ],
     )
-    .bind(cert_id.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(fid.as_bytes().as_slice())
-    .bind(&dummy_cipher)
-    .bind(cert_ver_id.as_bytes().as_slice())
-    .bind(ts_str)
-    .bind(ts_str)
-    .execute(&mut conn)
-    .await
     .expect("insert v2 cert");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secret_versions (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, ciphertext, created_by_kind, created_at) \
          VALUES (?, ?, ?, ?, 'certificate', 1, ?, 1, ?, 'user', ?)",
+        params![
+            cert_ver_id.as_bytes().as_slice(),
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            cert_id.as_bytes().as_slice(),
+            dek_id.as_bytes().as_slice(),
+            &dummy_cipher,
+            ts_str,
+        ],
     )
-    .bind(cert_ver_id.as_bytes().as_slice())
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(cert_id.as_bytes().as_slice())
-    .bind(dek_id.as_bytes().as_slice())
-    .bind(&dummy_cipher)
-    .bind(ts_str)
-    .execute(&mut conn)
-    .await
     .expect("insert v2 cert ver");
-    sqlx::query(
+    conn.execute(
         "INSERT INTO vault_secret_links (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
          VALUES (?, ?, 'cert_key', ?, 'certificate', ?, 'key', ?)",
+        params![
+            tid.as_bytes().as_slice(),
+            vid.as_bytes().as_slice(),
+            cert_id.as_bytes().as_slice(),
+            key_id.as_bytes().as_slice(),
+            ts_str,
+        ],
     )
-    .bind(tid.as_bytes().as_slice())
-    .bind(vid.as_bytes().as_slice())
-    .bind(cert_id.as_bytes().as_slice())
-    .bind(key_id.as_bytes().as_slice())
-    .bind(ts_str)
-    .execute(&mut conn)
-    .await
     .expect("insert v2 cert_key link");
-    conn.close().await.expect("close sqlx");
+    conn.close().expect("close rusqlite");
 
     // Step 2: Reopen with v3 binary -> automatic v2 -> v3 upgrade!
     let store = open_with_options(
@@ -2942,18 +2921,17 @@ async fn migration_v2_to_v3_and_m2b_store_contracts() {
         vaelguard_core::SecretLinkKind::CertKey
     );
 
-    let mut conn3 = sqlx::SqliteConnection::connect(db_path.to_str().expect("utf8"))
-        .await
-        .expect("reconnect sqlx v3");
-    let meta_row = sqlx::query(
-        "SELECT schema_version, min_reader_version FROM vault_meta WHERE singleton = 1",
-    )
-    .fetch_one(&mut conn3)
-    .await
-    .expect("vault_meta v3");
-    assert_eq!(meta_row.get::<i64, _>("schema_version"), 3);
-    assert_eq!(meta_row.get::<i64, _>("min_reader_version"), 3);
-    conn3.close().await.expect("close conn3");
+    let conn3 = RusqliteConn::open(&db_path).expect("reconnect rusqlite v3");
+    let (schema_version, min_reader_version): (i64, i64) = conn3
+        .query_row(
+            "SELECT schema_version, min_reader_version FROM vault_meta WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("vault_meta v3");
+    assert_eq!(schema_version, 3);
+    assert_eq!(min_reader_version, 3);
+    conn3.close().expect("close conn3");
 
     // Step 3: Exercise key_kind persistence, Passphrase/LoginPasskey constraints, cascade depth,
     // update_secret_metadata, and commit_import_bundle atomic rollback on a fresh v3 vault.

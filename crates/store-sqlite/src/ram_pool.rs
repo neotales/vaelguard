@@ -16,11 +16,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use neotales_dbapi::{
-    BufferedReader as AsyncBufferedReader, Capabilities, DbError, DbFuture, DbType, ErrorKind,
-    ExecuteOptions, ImmediateTransaction, Pool, PoolDefaults, QueryOptions, Reader, Row, RowLimit,
-    Session, SqlitePool, Transaction, TxOptions, Value,
+    BufferedReader as AsyncBufferedReader, Capabilities, DbError, DbFuture, DbType, Dialect,
+    ErrorKind, ExecuteOptions, ImmediateTransaction, Pool, PoolDefaults, QueryOptions, Reader, Row,
+    RowLimit, Session, SqlitePool, Transaction, TxOptions, Value,
 };
-#[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::ValueRef;
@@ -78,12 +77,11 @@ pub trait Vgdb1Persister: Send + Sync {
     async fn persist_snapshot(&self, snapshot: RamSnapshot) -> Result<(), StoreError>;
 }
 
-/// Unified SQLite pool abstraction supporting both legacy file-backed `SqlitePoolProvider`
+/// Unified SQLite pool abstraction supporting both file-backed `SqlitePoolProvider`
 /// (`vaelguard-server` / `--plain-sqlite`) and RAM-only encrypted `VGDB1` containers.
 #[derive(Clone, Debug)]
 pub enum VaultSqlitePool {
-    /// Legacy disk-backed or `SQLx` `:memory:` pool (`vaelguard-server` / `--plain-sqlite` / `--litestream`).
-    #[cfg(feature = "sqlx-compat")]
+    /// Disk-backed or `:memory:` pool (`vaelguard-server` / `--plain-sqlite` / `--litestream`).
     File(SqlitePoolProvider),
     /// RAM-only `rusqlite::Connection::open_in_memory()` pool backed by an encrypted `VGDB1` file.
     RamEncrypted(Arc<RamSqlitePool>),
@@ -94,7 +92,6 @@ impl VaultSqlitePool {
     #[must_use]
     pub const fn as_ram(&self) -> Option<&Arc<RamSqlitePool>> {
         match self {
-            #[cfg(feature = "sqlx-compat")]
             Self::File(_) => None,
             Self::RamEncrypted(ram) => Some(ram),
         }
@@ -107,7 +104,6 @@ impl VaultSqlitePool {
     }
 }
 
-#[cfg(feature = "sqlx-compat")]
 impl From<SqlitePoolProvider> for VaultSqlitePool {
     fn from(provider: SqlitePoolProvider) -> Self {
         Self::File(provider)
@@ -123,15 +119,31 @@ impl From<Arc<RamSqlitePool>> for VaultSqlitePool {
 impl Pool for VaultSqlitePool {
     fn capabilities(&self) -> Capabilities {
         match self {
-            #[cfg(feature = "sqlx-compat")]
             Self::File(p) => p.capabilities(),
             Self::RamEncrypted(p) => p.capabilities(),
         }
     }
 
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Sqlite)
+    }
+
+    fn close(&self) {
+        match self {
+            Self::File(p) => p.close(),
+            Self::RamEncrypted(p) => p.close(),
+        }
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        match self {
+            Self::File(p) => p.wait_for_cleanup_async(),
+            Self::RamEncrypted(p) => p.wait_for_cleanup_async(),
+        }
+    }
+
     fn defaults(&self) -> PoolDefaults {
         match self {
-            #[cfg(feature = "sqlx-compat")]
             Self::File(p) => p.defaults(),
             Self::RamEncrypted(p) => p.defaults(),
         }
@@ -139,7 +151,6 @@ impl Pool for VaultSqlitePool {
 
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
         match self {
-            #[cfg(feature = "sqlx-compat")]
             Self::File(p) => p.acquire_async(),
             Self::RamEncrypted(p) => p.acquire_async(),
         }
@@ -149,7 +160,6 @@ impl Pool for VaultSqlitePool {
 impl SqlitePool for VaultSqlitePool {
     fn busy_timeout(&self) -> Duration {
         match self {
-            #[cfg(feature = "sqlx-compat")]
             Self::File(p) => p.busy_timeout(),
             Self::RamEncrypted(p) => p.busy_timeout(),
         }
@@ -157,7 +167,6 @@ impl SqlitePool for VaultSqlitePool {
 
     fn acquire_sqlite_async(&self) -> DbFuture<'_, Box<dyn ImmediateTransaction>> {
         match self {
-            #[cfg(feature = "sqlx-compat")]
             Self::File(p) => p.acquire_sqlite_async(),
             Self::RamEncrypted(p) => p.acquire_sqlite_async(),
         }
@@ -577,6 +586,14 @@ impl Pool for RamSqlitePool {
         }
     }
 
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Sqlite)
+    }
+
+    fn close(&self) {
+        self.close_and_zeroize();
+    }
+
     fn acquire_async(&self) -> DbFuture<'_, Box<dyn Session>> {
         Box::pin(async move {
             let session = acquire_ram_session(&self.shared).await?;
@@ -843,6 +860,10 @@ impl RamSession {
 }
 
 impl Session for RamSession {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Sqlite)
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -946,6 +967,14 @@ impl Drop for RamTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for RamTransaction<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Sqlite)
+    }
+
+    fn poison(&mut self) {
+        self.session.invalidated = true;
+    }
+
     fn execute_async<'a>(
         &'a mut self,
         sql: &'a str,
@@ -2072,6 +2101,7 @@ fn is_busy_timeout_assignment(sql: &str) -> bool {
 }
 
 fn bind_parameters(statement: &mut Statement<'_>, parameters: &[Value]) -> Result<(), DbError> {
+    use neotales_dbapi::wire;
     for (offset, value) in parameters.iter().enumerate() {
         let index = offset + 1;
         let result = match value {
@@ -2079,8 +2109,28 @@ fn bind_parameters(statement: &mut Statement<'_>, parameters: &[Value]) -> Resul
             Value::Bool(v) => statement.raw_bind_parameter(index, i64::from(*v)),
             Value::I64(v) => statement.raw_bind_parameter(index, *v),
             Value::F64(v) => statement.raw_bind_parameter(index, *v),
-            Value::Text(v) => statement.raw_bind_parameter(index, v.as_str()),
+            Value::Text(v) | Value::Decimal(v) | Value::Json(v) => {
+                statement.raw_bind_parameter(index, v.as_str())
+            }
             Value::Bytes(v) => statement.raw_bind_parameter(index, v.as_slice()),
+            Value::Uuid(bytes) => {
+                statement.raw_bind_parameter(index, wire::format_uuid_bytes(bytes))
+            }
+            Value::Date(days) => {
+                let text = wire::format_unix_date(*days)
+                    .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+                statement.raw_bind_parameter(index, text)
+            }
+            Value::Timestamp(micros) => {
+                let text = wire::format_unix_timestamp(*micros)
+                    .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+                statement.raw_bind_parameter(index, text)
+            }
+            Value::TimestampTz(micros) => {
+                let text = wire::format_unix_timestamptz(*micros)
+                    .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
+                statement.raw_bind_parameter(index, text)
+            }
         };
         result.map_err(|e| map_sqlite_error(&e))?;
     }
