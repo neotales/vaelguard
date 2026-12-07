@@ -1,16 +1,15 @@
-//! Process entry for the loopback health listener and auth routes.
+//! Process entry for `vaelguard-server`.
 //!
-//! Starting this binary does not create a vault. It does open the auth store and
-//! ensure a tenant and administrator exist.
+//! Loads optional `VAELGUARD_CONFIG` (`neotales-config`), initializes structured logging
+//! (`pretty` or `json`), binds loopback HTTP or native `rustls` TLS, and handles graceful
+//! `SIGTERM`/`SIGINT` shutdown with immediate KEK zeroization.
 
 use std::process::ExitCode;
 
-use vaelguard_server::{LISTEN_ADDR, serve};
+use vaelguard_server::serve;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    eprintln!("vaelguard-server listening on {LISTEN_ADDR}");
-    eprintln!("this process is not a vault and does not store secrets");
     match serve().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
