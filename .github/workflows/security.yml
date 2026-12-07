@@ -102,11 +102,12 @@ jobs:
             echo "no fuzz targets found in fuzz/fuzz_targets" >&2
             exit 1
           fi
-          cargo fuzz build
+          host_target="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo fuzz build --target "$host_target"
           for file in "${targets[@]}"; do
             target="$(basename "$file" .rs)"
             echo "::group::Fuzz $target (${FUZZ_SECONDS}s)"
-            cargo fuzz run "$target" -- -max_total_time="$FUZZ_SECONDS"
+            cargo fuzz run --target "$host_target" "$target" -- -max_total_time="$FUZZ_SECONDS"
             echo "::endgroup::"
           done
 
