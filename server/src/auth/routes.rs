@@ -235,11 +235,16 @@ pub(super) struct RequestMeta {
     tracestate: Option<String>,
 }
 
-pub(super) fn extract_request_meta(request: &Request) -> RequestMeta {
+pub(super) fn extract_request_meta(state: &VaultServerState, request: &Request) -> RequestMeta {
     let ip = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .and_then(|ConnectInfo(addr)| sanitize_header(&addr.ip().to_string(), 64));
+        .and_then(|ConnectInfo(addr)| {
+            let resolved = state
+                .trusted_proxies
+                .resolve_client_ip(addr.ip(), request.headers());
+            sanitize_header(&resolved.to_string(), 64)
+        });
     let user_agent = request
         .headers()
         .get(header::USER_AGENT)
@@ -249,12 +254,13 @@ pub(super) fn extract_request_meta(request: &Request) -> RequestMeta {
         .headers()
         .get("traceparent")
         .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
+        .filter(|raw| crate::otel::parse_traceparent(raw).is_some())
+        .map(|s| s.trim().to_owned());
     let tracestate = request
         .headers()
         .get("tracestate")
         .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
+        .and_then(crate::otel::parse_tracestate);
     RequestMeta {
         ip,
         user_agent,
@@ -435,7 +441,7 @@ pub(super) async fn record_management_audit(
 pub(super) async fn get_session(state: Inject<VaultServerState>, request: Request) -> Response {
     let had_csrf = cookie(&request, state.csrf_cookie_name()).is_some();
     let token = session_token(&request, state.session_cookie_name());
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
 
     let mut response = match token {
         Some(token) => match require_session(&state, Some(&token)).await {
@@ -482,7 +488,7 @@ pub(super) async fn sign_in(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let body: Credentials = match json_body(request).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -573,7 +579,7 @@ pub(super) async fn sign_out(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let Some(token) = token else {
         return fail(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -610,7 +616,7 @@ pub(super) async fn create_user(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let _session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -648,7 +654,7 @@ pub(super) async fn create_role(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -691,7 +697,7 @@ pub(super) async fn create_permission(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -734,7 +740,7 @@ pub(super) async fn create_group(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -778,7 +784,7 @@ pub(super) async fn add_group_member(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -825,7 +831,7 @@ pub(super) async fn remove_group_member(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -864,7 +870,7 @@ pub(super) async fn create_membership(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     let _session = match require_admin(&state, &vael_auth, &meta, token).await {
         Ok(session) => session,
@@ -912,7 +918,7 @@ pub(super) async fn accept_invitation(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
@@ -950,7 +956,7 @@ pub(super) async fn email_verify(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
@@ -976,7 +982,7 @@ pub(super) async fn password_reset(
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     if let Err(response) = require_session(&state, token.as_deref().map(String::as_str)).await {
         return response;
@@ -1007,7 +1013,7 @@ pub(super) async fn list_users(
     dbapi: Inject<DbapiManager>,
     request: Request,
 ) -> Response {
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     if let Err(response) = require_admin(&state, &vael_auth, &meta, token).await {
         return response;
@@ -1036,7 +1042,7 @@ pub(super) async fn list_groups(
     dbapi: Inject<DbapiManager>,
     request: Request,
 ) -> Response {
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     if let Err(response) = require_admin(&state, &vael_auth, &meta, token).await {
         return response;
@@ -1066,7 +1072,7 @@ pub(super) async fn list_permissions(
     dbapi: Inject<DbapiManager>,
     request: Request,
 ) -> Response {
-    let meta = extract_request_meta(&request);
+    let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
     if let Err(response) = require_admin(&state, &vael_auth, &meta, token).await {
         return response;

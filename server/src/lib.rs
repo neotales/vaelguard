@@ -10,11 +10,13 @@ mod app;
 mod audit;
 mod auth;
 pub mod config;
+pub mod lifecycle;
 pub mod models;
 pub mod otel;
 pub mod proxy;
 pub mod schema;
 pub mod throttle;
+pub mod tls;
 mod vault_api;
 mod vault_auth;
 mod vault_query;
@@ -40,12 +42,17 @@ pub use auth::{
     constant_time_eq, cookie, decode_hex, host_matches, normalized_email, origin_matches,
     presented_key,
 };
+pub use lifecycle::{
+    SHUTDOWN_ALERT_DRAIN_DEADLINE, SHUTDOWN_AUDIT_FLUSH_DEADLINE, init_logging,
+    run_graceful_shutdown, serve_with_config, shutdown_signal,
+};
 pub use otel::{TraceParent, extract_otel_context, parse_traceparent, parse_tracestate};
 pub use proxy::{
     CidrNet, TrustedProxySet, parse_forwarded_for_str, parse_forwarded_ip_token,
     parse_forwarded_proto, parse_x_forwarded_for_str,
 };
 pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
+pub use tls::{load_rustls_server_config, serve_tls_with_shutdown};
 pub use vault_api::parse_composite_link_id;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
 pub use vault_query::{
@@ -63,7 +70,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde::Serialize;
 
-/// Address the process binds. Loopback only. `VAELGUARD_LISTEN` is not read.
+/// Default loopback address the process binds when `VAELGUARD_CONFIG` / `VAELGUARD_LISTEN`
+/// do not specify another address.
 pub const LISTEN_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787);
 
 /// Health body. `vault` is always false. There is no constructor that says otherwise.
@@ -149,25 +157,18 @@ pub(crate) async fn health() -> Json<Health> {
     Json(Health::not_a_vault())
 }
 
-/// Open the store, bootstrap the tenant and administrator, bind [`LISTEN_ADDR`],
-/// and serve [`app`].
+/// Load [`ServerConfig`], initialize structured logging, bind the configured address (HTTP or
+/// native `rustls` TLS), serve the application, and run graceful `SIGTERM`/`SIGINT` shutdown
+/// with immediate KEK zeroization and bounded audit/alert flushing.
 ///
 /// # Errors
 ///
-/// Returns [`StartupError`] when the store, key, bootstrap, or listener fails.
-/// No error message contains a password or a digest key.
+/// Returns [`StartupError`] when config, TLS, store, key, bootstrap, or listener setup fails.
+/// No error message contains a password, secret, or digest key.
 pub async fn serve() -> Result<(), StartupError> {
-    let listener = tokio::net::TcpListener::bind(LISTEN_ADDR)
-        .await
-        .map_err(StartupError::Listen)?;
-    axum::serve(
-        listener,
-        app()
-            .await?
-            .into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .map_err(StartupError::Listen)
+    let cfg = ServerConfig::load(None)
+        .map_err(|_| StartupError::Key("invalid VAELGUARD_CONFIG or environment settings"))?;
+    serve_with_config(cfg, shutdown_signal()).await
 }
 
 #[cfg(test)]

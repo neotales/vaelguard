@@ -525,6 +525,10 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool));
     let alert_handle = build_alert_handle_from_config(settings.alerts())
         .map_err(|_| StartupError::Key("invalid alert sink configuration"))?;
+    let trusted_proxies = Arc::new(
+        TrustedProxySet::parse_list(settings.trusted_proxies())
+            .map_err(|_| StartupError::Key("invalid trusted_proxies CIDR configuration"))?,
+    );
 
     let allowed_origins: Arc<[String]> = Arc::from(settings.allowed_origins().to_vec());
     let vault_state = VaultServerState::new(
@@ -540,6 +544,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         initial_vault_kek,
         Arc::clone(&audit_pipeline),
         alert_handle.clone(),
+        trusted_proxies,
     );
     if let Some(k) = vault_state.lock_key.read().await.as_ref()
         && vault_state
@@ -612,15 +617,12 @@ pub struct BuiltApp {
 /// bootstrap/recovery fails closed.
 pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupError> {
     let allowed_hosts: Arc<[String]> = Arc::from(settings.allowed_hosts().to_vec());
-    let trusted_proxies = Arc::new(
-        TrustedProxySet::parse_list(settings.trusted_proxies())
-            .map_err(|_| StartupError::Key("invalid trusted_proxies CIDR configuration"))?,
-    );
     let rate_limit_settings = settings.rate_limits().clone();
     let laravel_app = build_laravel_app(settings).await?;
     let vault_state = (*laravel_app.resolve::<VaultServerState>().await).clone();
     let audit_pipeline = (*laravel_app.resolve::<Arc<AuditPipeline>>().await).clone();
     let alert_handle = (*laravel_app.resolve::<AlertHandle>().await).clone();
+    let trusted_proxies = Arc::clone(&vault_state.trusted_proxies);
     let rate_limit_state = RateLimitState::new(
         &rate_limit_settings,
         Arc::clone(&trusted_proxies),

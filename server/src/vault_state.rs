@@ -26,6 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::audit::notify_security_event;
 use crate::auth::{DigestKey, constant_time_eq};
+use crate::proxy::TrustedProxySet;
 use crate::vault_auth::CallerContext;
 
 /// Default `kek_id` used when `unlock` omits an explicit key label.
@@ -81,6 +82,8 @@ pub struct VaultServerState {
     pub audit_pipeline: Arc<AuditPipeline>,
     /// Non-blocking security notification handle (`neotales-notification-sinks`).
     pub alert_handle: AlertHandle,
+    /// Validated reverse-proxy CIDR allowlist for safe client IP resolution.
+    pub trusted_proxies: Arc<TrustedProxySet>,
 }
 
 impl fmt::Debug for VaultServerState {
@@ -121,6 +124,7 @@ impl VaultServerState {
         initial_kek: Option<KeyBytes>,
         audit_pipeline: Arc<AuditPipeline>,
         alert_handle: AlertHandle,
+        trusted_proxies: Arc<TrustedProxySet>,
     ) -> Self {
         let initial = initial_kek.map(|kek| ServerLockKey {
             kek_id: DEFAULT_KEK_ID.to_owned(),
@@ -139,6 +143,7 @@ impl VaultServerState {
             lock_key: Arc::new(RwLock::new(initial)),
             audit_pipeline,
             alert_handle,
+            trusted_proxies,
         }
     }
 
@@ -497,6 +502,13 @@ impl VaultServerState {
             "Server master KEK dropped and zeroized from memory",
         );
         Ok(())
+    }
+
+    /// Immediately drop and zeroize the in-memory server KEK during process shutdown or
+    /// idle auto-lock. Returns `true` if a KEK was active before locking.
+    pub async fn lock_on_shutdown(&self) -> bool {
+        let mut guard = self.lock_key.write().await;
+        guard.take().is_some()
     }
 
     /// Name of the session cookie (`neotales.session` or `__Host-neotales.session`).

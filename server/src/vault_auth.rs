@@ -19,6 +19,7 @@ use neotales_dbapi::{DbType, Parameter, QueryOptions, Value};
 use serde_json::json;
 use vaelguard_core::api::AuthChannelKind;
 use vaelguard_core::{ActorKind, Id, SecretText};
+use vaelx_audit_core::{AuditOutcome as VaelxAuditOutcome, AuditRecord, OtelContext};
 use vaelx_auth::{ApiKeys, Auth, Policy};
 use vaelx_auth_core::{AuthError, MembershipStatus, Timestamp};
 
@@ -224,10 +225,12 @@ pub struct CallerContext {
     pub is_admin: bool,
     /// Channel used to authenticate this request.
     pub channel: AuthChannelKind,
-    /// Client peer IP address when available from connection info.
+    /// Client peer IP address when available from connection info (resolved via `trusted_proxies`).
     pub ip: Option<String>,
     /// Sanitized `User-Agent` header when present.
     pub user_agent: Option<String>,
+    /// Validated W3C Trace Context (`traceparent`/`tracestate`) when present.
+    pub otel: Option<OtelContext>,
 }
 
 impl CallerContext {
@@ -324,11 +327,16 @@ fn sanitize_audit_header(raw: &str, max_bytes: usize) -> Option<String> {
     (!cleaned[..end].is_empty()).then(|| cleaned[..end].to_owned())
 }
 
-fn extract_peer_ip(request: &Request) -> Option<String> {
+fn extract_peer_ip(state: &VaultServerState, request: &Request) -> Option<String> {
     request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .and_then(|ConnectInfo(addr)| sanitize_audit_header(&addr.ip().to_string(), 64))
+        .and_then(|ConnectInfo(addr)| {
+            let resolved = state
+                .trusted_proxies
+                .resolve_client_ip(addr.ip(), request.headers());
+            sanitize_audit_header(&resolved.to_string(), 64)
+        })
 }
 
 fn extract_user_agent(request: &Request) -> Option<String> {
@@ -360,8 +368,11 @@ pub async fn vault_auth_middleware(
     };
 
     let unsafe_method = is_unsafe_method(request.method());
-    let peer_ip = extract_peer_ip(&request);
+    let req_method = request.method().as_str().to_owned();
+    let req_path = request.uri().path().to_owned();
+    let peer_ip = extract_peer_ip(&state, &request);
     let user_agent = extract_user_agent(&request);
+    let otel = crate::otel::extract_otel_context(request.headers());
     let now = Timestamp::now_utc();
     let policy = Policy::default();
     let audit_hook = Arc::new(VaelxAuditHook::new(Arc::clone(&state.audit_pipeline)));
@@ -445,6 +456,7 @@ pub async fn vault_auth_middleware(
                     channel: AuthChannelKind::Session,
                     ip: peer_ip,
                     user_agent,
+                    otel: otel.clone(),
                 },
                 rotated_csrf,
             )
@@ -500,16 +512,47 @@ pub async fn vault_auth_middleware(
                 channel: AuthChannelKind::ApiKey,
                 ip: peer_ip,
                 user_agent,
+                otel: otel.clone(),
             };
             (caller, None)
         }
     };
+
+    let audit_caller_tenant = caller.tenant_id;
+    let audit_caller_user = caller.user_id;
+    let audit_caller_ip = caller.ip.clone();
+    let audit_caller_ua = caller.user_agent.clone();
 
     request.extensions_mut().insert(caller);
     let mut response = next.run(request).await;
     if let Some(hdr) = rotated_csrf_hdr {
         response.headers_mut().append(header::SET_COOKIE, hdr);
     }
+
+    if let Some(otel_ctx) = otel {
+        let outcome = if response.status().is_success() {
+            VaelxAuditOutcome::Ok
+        } else if response.status() == StatusCode::UNAUTHORIZED
+            || response.status() == StatusCode::FORBIDDEN
+        {
+            VaelxAuditOutcome::Denied
+        } else {
+            VaelxAuditOutcome::Error
+        };
+        let mut record = AuditRecord::new(format!("api.{req_method}.{req_path}"))
+            .with_outcome(outcome)
+            .with_tenant_id(audit_caller_tenant.to_string())
+            .with_user_id(audit_caller_user.to_string())
+            .with_otel(otel_ctx);
+        if let Some(ip) = audit_caller_ip {
+            record = record.with_ip(ip);
+        }
+        if let Some(ua) = audit_caller_ua {
+            record = record.with_user_agent(ua);
+        }
+        let _ = state.audit_pipeline.emit(record).await;
+    }
+
     response
 }
 
