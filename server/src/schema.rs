@@ -113,7 +113,11 @@ impl ColumnDef {
             let _ = write!(&mut out, " CHECK({check})");
         }
         if let Some((ref_table, ref_col)) = &self.references {
-            let _ = write!(&mut out, " REFERENCES {ref_table}({ref_col})");
+            if dialect == Dialect::Postgres {
+                let _ = write!(&mut out, " REFERENCES public.{ref_table}({ref_col})");
+            } else {
+                let _ = write!(&mut out, " REFERENCES {ref_table}({ref_col})");
+            }
         }
         out
     }
@@ -237,17 +241,20 @@ impl TableBlueprint {
         for check in &self.table_checks {
             parts.push(format!("CHECK({check})"));
         }
+        let table_ident = if dialect == Dialect::Postgres {
+            format!("public.{}", self.name)
+        } else {
+            self.name.clone()
+        };
         let mut sql = format!(
-            "CREATE TABLE {}(\n    {}\n);",
-            self.name,
+            "CREATE TABLE {table_ident}(\n    {}\n);",
             parts.join(",\n    ")
         );
         for (idx_name, cols, unique) in &self.indexes {
             let unique_kw = if *unique { "UNIQUE " } else { "" };
             let _ = write!(
                 &mut sql,
-                "\nCREATE {unique_kw}INDEX {idx_name} ON {}({});",
-                self.name,
+                "\nCREATE {unique_kw}INDEX {idx_name} ON {table_ident}({});",
                 cols.join(", ")
             );
         }
@@ -262,6 +269,7 @@ impl TableBlueprint {
                 "IF OBJECT_ID('{}', 'U') IS NOT NULL DROP TABLE {};",
                 self.name, self.name
             ),
+            Dialect::Postgres => format!("DROP TABLE IF EXISTS public.{};", self.name),
             _ => format!("DROP TABLE IF EXISTS {};", self.name),
         }
     }
@@ -321,8 +329,7 @@ pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
     let bp = vg_system_bootstrap_blueprint();
     let mut module = MigrationModule::new("vaelguard_bootstrap", "vaelguard-bootstrap/v1")
         .map_err(|_| "invalid bootstrap module")?
-        .managed_objects(["vg_system_bootstrap"])
-        .depends_on("auth_core");
+        .managed_objects(["vg_system_bootstrap"]);
 
     for dialect in PORTABLE_DIALECTS {
         let up = if dialect == Dialect::Sqlite {
@@ -361,9 +368,26 @@ pub fn vaelguard_audit_sink_module() -> Result<MigrationModule, &'static str> {
     for dialect in PORTABLE_DIALECTS {
         let spec = AuditMigrationSpec::new(dialect, VAELX_AUDIT_TABLE)
             .map_err(|_| "invalid audit migration spec")?;
-        let migrations = spec
-            .into_migrations()
-            .map_err(|_| "invalid audit migrations")?;
+        let migrations = if dialect == Dialect::Postgres {
+            // `neotales-migration-postgres` runs with `search_path = ''`, so schema-qualify `public.`.
+            let qualified_up = spec
+                .sql
+                .replace(
+                    &format!("CREATE TABLE IF NOT EXISTS {VAELX_AUDIT_TABLE}"),
+                    &format!("CREATE TABLE IF NOT EXISTS public.{VAELX_AUDIT_TABLE}"),
+                )
+                .replace(
+                    &format!("ON {VAELX_AUDIT_TABLE}"),
+                    &format!("ON public.{VAELX_AUDIT_TABLE}"),
+                );
+            let qualified_down = format!("DROP TABLE IF EXISTS public.{VAELX_AUDIT_TABLE};");
+            let mig = Migration::new(1, "vaelx_audit_events", qualified_up, Some(qualified_down))
+                .map_err(|_| "invalid audit postgres migration")?;
+            Migrations::new(vec![mig]).map_err(|_| "invalid audit migrations")?
+        } else {
+            spec.into_migrations()
+                .map_err(|_| "invalid audit migrations")?
+        };
         module = module.dialect(dialect, migrations);
     }
     Ok(module)
@@ -378,11 +402,22 @@ mod tests {
         let bp = vg_system_bootstrap_blueprint();
         for dialect in PORTABLE_DIALECTS {
             let sql = bp.render_create(dialect);
-            assert!(sql.contains("CREATE TABLE vg_system_bootstrap("));
+            assert!(
+                sql.contains("CREATE TABLE vg_system_bootstrap(")
+                    || sql.contains("CREATE TABLE public.vg_system_bootstrap(")
+            );
             assert!(sql.contains("singleton"));
             assert!(sql.contains("user_id"));
             assert!(sql.contains("completed_at"));
         }
+        assert!(
+            bp.render_create(Dialect::Sqlite)
+                .contains("CREATE TABLE vg_system_bootstrap(")
+        );
+        assert!(
+            bp.render_create(Dialect::Postgres)
+                .contains("CREATE TABLE public.vg_system_bootstrap(")
+        );
         assert!(bp.render_create(Dialect::Postgres).contains("BYTEA"));
         assert!(bp.render_create(Dialect::Mssql).contains("BINARY(16)"));
         assert!(bp.render_create(Dialect::MySql).contains("VARCHAR(64)"));

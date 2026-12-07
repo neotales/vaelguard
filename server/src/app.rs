@@ -6,6 +6,9 @@
 //! - [`vaelx_laravel_auth`] (`vaelx-auth` Argon2id / BLAKE3 / RBAC / audit)
 //! - [`vaelx_laravel_resilience`] (`neotales-resilience` / `neotales-retry` GCRA + HTTP retries)
 //! - [`vaelx_audit`] + [`neotales_notification_sinks`] for secondary audit & security alerts
+//!
+//! Supports both **SQLite** and **PostgreSQL** in single-DB (`shared`) and split-DB (`separate`)
+//! topologies with zero cross-schema foreign keys between `vault_*` and `auth_*`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -17,20 +20,25 @@ use laravel::Application;
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 use neotales_config::Value as ConfigValue;
-use neotales_dbapi::SqlitePool;
+use neotales_dbapi::{Pool as DbPool, SqlitePool};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use neotales_notification_sinks::AlertHandle;
 use vaelguard_core::api::DbModeDto;
-use vaelguard_core::{KeyBytes, StoreKind};
+use vaelguard_core::{KeyBytes, StoreKind, VaultStore};
+use vaelguard_store_dbapi::SqlDialect;
+use vaelguard_store_postgres::{
+    OpenOptions as PgVaultOpenOptions, connect_postgres_url, open_url as open_pg_vault_url,
+    open_with_pool as open_pg_vault_with_pool,
+};
 use vaelguard_store_sqlite::{
-    OpenOptions as VaultOpenOptions, SqliteVaultStore,
-    open_with_options as open_vault_with_options, open_with_pool as open_vault_with_pool,
-    validate_sqlite_open_path,
+    OpenOptions as VaultOpenOptions, open_with_options as open_vault_with_options,
+    open_with_pool as open_vault_with_pool, validate_sqlite_open_path,
 };
 use vaelx_audit::AuditPipeline;
-use vaelx_auth_core::AuthModules;
+use vaelx_auth_core::{AuthModules, Id};
+use vaelx_auth_store_postgres::PostgresStore as PgAuthStore;
 use vaelx_auth_store_sqlite::{OpenError, SqliteStore};
-use vaelx_laravel_auth::{VaelAuthConfig, VaelAuthExt, auth_migration_modules};
+use vaelx_laravel_auth::{SharedAuthStore, VaelAuthConfig, VaelAuthExt, auth_migration_modules};
 use vaelx_laravel_config::{LaravelConfigBridge, NeotalesConfigExt};
 use vaelx_laravel_dbapi::{DbapiConfig, DbapiConnectionConfig, DbapiExt, DbapiManager};
 use vaelx_laravel_resilience::ResilienceServiceProvider;
@@ -38,8 +46,9 @@ use zeroize::Zeroizing;
 
 use crate::audit::{VaelxAuditHook, build_alert_handle, build_audit_pipeline};
 use crate::auth::{
-    DigestKey, KEY_VARIABLE, Settings, StartupError, VAULT_DB_VARIABLE, VAULT_KEK_VARIABLE,
-    bootstrap, decode_hex, host_allowlist, load_or_create_key, mount_hardened_auth_routes,
+    DATABASE_URL_VARIABLE, DigestKey, KEY_VARIABLE, Settings, StartupError,
+    VAULT_DATABASE_URL_VARIABLE, VAULT_DB_VARIABLE, VAULT_KEK_VARIABLE, bootstrap_postgres,
+    bootstrap_sqlite, decode_hex, host_allowlist, load_or_create_key, mount_hardened_auth_routes,
     security_headers,
 };
 use crate::schema::{vaelguard_audit_sink_module, vaelguard_bootstrap_module};
@@ -47,7 +56,7 @@ use crate::vault_api::vault_api_router;
 use crate::vault_auth::API_KEY_PREFIX;
 use crate::vault_state::{VaultServerState, decode_key_hex};
 
-/// Shared migration ledger table used by `vaelx-auth-store-sqlite` and `MigrationRegistry`.
+/// Shared migration ledger table used by `vaelx-auth-store-*` and `MigrationRegistry`.
 pub const AUTH_MIGRATION_LEDGER: &str = "auth_schema_history";
 
 /// Optional TOML configuration file path loaded into `neotales-config` (non-secret values only).
@@ -108,9 +117,13 @@ impl ServiceProvider for VaultServiceProvider {
 
 /// Build the non-secret `neotales-config` bridge for Laravel Rust.
 ///
-/// Secrets (`VAELGUARD_AUTH_KEY`, `VAELGUARD_VAULT_KEK`, `VAELGUARD_ADMIN_PASSWORD`) are NEVER
-/// placed into `neotales-config` snapshots.
-fn build_config_bridge(settings: &Settings, db_mode: DbModeDto) -> LaravelConfigBridge {
+/// Secrets (`VAELGUARD_AUTH_KEY`, `VAELGUARD_VAULT_KEK`, `VAELGUARD_ADMIN_PASSWORD`,
+/// database URLs carrying credentials) are NEVER placed into `neotales-config` snapshots.
+fn build_config_bridge(
+    settings: &Settings,
+    db_mode: DbModeDto,
+    dialect: SqlDialect,
+) -> LaravelConfigBridge {
     let mut app_section = BTreeMap::new();
     app_section.insert(
         "name".to_owned(),
@@ -142,6 +155,16 @@ fn build_config_bridge(settings: &Settings, db_mode: DbModeDto) -> LaravelConfig
     );
 
     let mut vaelguard_section = BTreeMap::new();
+    vaelguard_section.insert(
+        "db_driver".to_owned(),
+        ConfigValue::String(
+            match dialect {
+                SqlDialect::Sqlite => "sqlite",
+                SqlDialect::Postgres => "postgres",
+            }
+            .to_owned(),
+        ),
+    );
     vaelguard_section.insert(
         "db_mode".to_owned(),
         ConfigValue::String(
@@ -208,35 +231,231 @@ fn build_config_bridge(settings: &Settings, db_mode: DbModeDto) -> LaravelConfig
 }
 
 fn build_dbapi_config(
-    auth_pool: Arc<dyn SqlitePool>,
-    vault_pool: Option<Arc<dyn SqlitePool>>,
+    default_name: &str,
+    auth_conn: DbapiConnectionConfig,
+    vault_conn: Option<DbapiConnectionConfig>,
+    include_auth_modules: bool,
 ) -> Result<DbapiConfig, StartupError> {
-    let auth_modules =
-        auth_migration_modules(AuthModules::all()).map_err(|_| StartupError::Query)?;
     let bootstrap_module = vaelguard_bootstrap_module().map_err(|_| StartupError::Query)?;
     let audit_module = vaelguard_audit_sink_module().map_err(|_| StartupError::Query)?;
 
-    let mut cfg =
-        DbapiConfig::with_default("sqlite", DbapiConnectionConfig::custom_sqlite(auth_pool))
-            .migration_ledger(AUTH_MIGRATION_LEDGER)
-            .replace_session_driver(false)
-            .replace_cache_driver(false)
-            .replace_queue_driver(false)
-            .auto_migrate(true)
-            .with_migration_modules(auth_modules)
-            .with_migration_module(bootstrap_module)
-            .with_migration_module(audit_module);
+    let mut cfg = DbapiConfig::with_default(default_name, auth_conn)
+        .migration_ledger(AUTH_MIGRATION_LEDGER)
+        .replace_session_driver(false)
+        .replace_cache_driver(false)
+        .replace_queue_driver(false)
+        .auto_migrate(true)
+        .with_migration_module(bootstrap_module)
+        .with_migration_module(audit_module);
 
-    if let Some(vp) = vault_pool {
-        cfg = cfg.connection("vault", DbapiConnectionConfig::custom_sqlite(vp));
+    if include_auth_modules {
+        let auth_modules =
+            auth_migration_modules(AuthModules::all()).map_err(|_| StartupError::Query)?;
+        cfg = cfg.with_migration_modules(auth_modules);
+    }
+
+    if let Some(vc) = vault_conn {
+        cfg = cfg.connection("vault", vc);
     }
 
     Ok(cfg)
 }
 
+struct OpenedStores {
+    auth_store: SharedAuthStore,
+    auth_pool: Arc<dyn DbPool>,
+    auth_dialect: SqlDialect,
+    vault_store: Arc<dyn VaultStore>,
+    db_mode: DbModeDto,
+    tenant: Id,
+    dbapi_cfg: DbapiConfig,
+}
+
+async fn open_sqlite_stores(settings: &Settings) -> Result<OpenedStores, StartupError> {
+    let vault_database = match settings.vault_database() {
+        Some(path) => Some(path.to_path_buf()),
+        None => match std::env::var(VAULT_DB_VARIABLE) {
+            Ok(val) if !val.trim().is_empty() => Some(PathBuf::from(val)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(StartupError::Key("VAELGUARD_VAULT_DB is not valid text"));
+            }
+        },
+    };
+
+    let auth_pool_provider = SqlitePoolProvider::connect(SqliteConfig::new(settings.database()))
+        .await
+        .map_err(OpenError::Database)?;
+
+    let auth_pool_sqlite: Arc<dyn SqlitePool> = Arc::new(auth_pool_provider.clone());
+    let preflight_dbapi_cfg = build_dbapi_config(
+        "sqlite",
+        DbapiConnectionConfig::custom_sqlite(Arc::clone(&auth_pool_sqlite)),
+        None,
+        true,
+    )?;
+    let preflight_manager = DbapiManager::connect(&preflight_dbapi_cfg)
+        .await
+        .map_err(|_| StartupError::Query)?;
+    let preflight_registry = preflight_dbapi_cfg
+        .build_migration_registry()
+        .map_err(|_| StartupError::Query)?;
+    preflight_registry
+        .migrate_up(&preflight_manager, None)
+        .await
+        .map_err(|_| StartupError::Query)?;
+
+    let tenant = bootstrap_sqlite(&auth_pool_provider, settings).await?;
+
+    let (vault_store, db_mode, separate_vault_conn): (
+        Arc<dyn VaultStore>,
+        DbModeDto,
+        Option<DbapiConnectionConfig>,
+    ) = if let Some(vault_path) = vault_database {
+        let s = open_vault_with_options(
+            vault_path,
+            VaultOpenOptions {
+                store_kind: StoreKind::Server,
+                litestream_managed: settings.litestream_managed(),
+                ..VaultOpenOptions::default()
+            },
+        )
+        .await?;
+        let vp: Arc<dyn SqlitePool> = Arc::new(s.provider().clone());
+        (
+            Arc::new(s),
+            DbModeDto::Separate,
+            Some(DbapiConnectionConfig::custom_sqlite(vp)),
+        )
+    } else {
+        let is_disk = validate_sqlite_open_path(settings.database())?;
+        let s = open_vault_with_pool(
+            auth_pool_provider.clone(),
+            VaultOpenOptions {
+                store_kind: StoreKind::Server,
+                litestream_managed: settings.litestream_managed(),
+                ..VaultOpenOptions::default()
+            },
+            is_disk,
+        )
+        .await?;
+        (Arc::new(s), DbModeDto::Shared, None)
+    };
+
+    let auth_store = SharedAuthStore(Arc::new(SqliteStore::new(auth_pool_provider.clone())));
+    let auth_pool: Arc<dyn DbPool> = Arc::new(auth_pool_provider);
+    let dbapi_cfg = build_dbapi_config(
+        "sqlite",
+        DbapiConnectionConfig::custom_sqlite(auth_pool_sqlite),
+        separate_vault_conn,
+        true,
+    )?;
+
+    Ok(OpenedStores {
+        auth_store,
+        auth_pool,
+        auth_dialect: SqlDialect::Sqlite,
+        vault_store,
+        db_mode,
+        tenant,
+        dbapi_cfg,
+    })
+}
+
+async fn open_postgres_stores(
+    settings: &Settings,
+    database_url: &str,
+) -> Result<OpenedStores, StartupError> {
+    let vault_database_url = match settings.vault_database_url() {
+        Some(url) if !url.trim().is_empty() => Some(Zeroizing::new(url.to_owned())),
+        Some(_) => None,
+        None => match std::env::var(VAULT_DATABASE_URL_VARIABLE) {
+            Ok(val) if !val.trim().is_empty() => Some(Zeroizing::new(val)),
+            Ok(_) | Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(StartupError::Key(
+                    "VAELGUARD_VAULT_DATABASE_URL is not valid text",
+                ));
+            }
+        },
+    };
+
+    let pg_opts = PgVaultOpenOptions::default();
+    let auth_pg_pool = connect_postgres_url(database_url, &pg_opts)?;
+
+    // Run native PostgreSQL auth migrations first so ledger fingerprints match
+    // `vaelx-auth-store-postgres` (`neotales-auth/postgres/*`), then run vaelguard's own
+    // DB-agnostic modules (`vg_system_bootstrap`, `vaelx_audit_events`).
+    vaelx_auth_store_postgres::migrate_with_modules_and_ledger(
+        &auth_pg_pool,
+        AuthModules::all(),
+        AUTH_MIGRATION_LEDGER,
+    )
+    .await
+    .map_err(|_| StartupError::Query)?;
+
+    let preflight_dbapi_cfg = build_dbapi_config(
+        "postgres",
+        DbapiConnectionConfig::postgres_pool(auth_pg_pool.clone()),
+        None,
+        false,
+    )?;
+    let preflight_manager = DbapiManager::connect(&preflight_dbapi_cfg)
+        .await
+        .map_err(|_| StartupError::Query)?;
+    let preflight_registry = preflight_dbapi_cfg
+        .build_migration_registry()
+        .map_err(|_| StartupError::Query)?;
+    preflight_registry
+        .migrate_up(&preflight_manager, None)
+        .await
+        .map_err(|_| StartupError::Query)?;
+
+    let tenant = bootstrap_postgres(&auth_pg_pool, settings).await?;
+
+    let (vault_store, db_mode, separate_vault_conn): (
+        Arc<dyn VaultStore>,
+        DbModeDto,
+        Option<DbapiConnectionConfig>,
+    ) = if let Some(vault_url) = vault_database_url {
+        let s = open_pg_vault_url(&vault_url, pg_opts).await?;
+        let vp = s.pool().clone();
+        (
+            Arc::new(s),
+            DbModeDto::Separate,
+            Some(DbapiConnectionConfig::postgres_pool(vp)),
+        )
+    } else {
+        let s = open_pg_vault_with_pool(auth_pg_pool.clone(), pg_opts).await?;
+        (Arc::new(s), DbModeDto::Shared, None)
+    };
+
+    let auth_store = SharedAuthStore(Arc::new(PgAuthStore::new(auth_pg_pool.clone())));
+    let auth_pool: Arc<dyn DbPool> = Arc::new(auth_pg_pool.clone());
+    let dbapi_cfg = build_dbapi_config(
+        "postgres",
+        DbapiConnectionConfig::postgres_pool(auth_pg_pool),
+        separate_vault_conn,
+        false,
+    )?;
+
+    Ok(OpenedStores {
+        auth_store,
+        auth_pool,
+        auth_dialect: SqlDialect::Postgres,
+        vault_store,
+        db_mode,
+        tenant,
+        dbapi_cfg,
+    })
+}
+
 /// Build and boot a native Laravel Rust [`Application`] configured with `vaelx-laravel-config`,
 /// `vaelx-laravel-dbapi`, `vaelx-laravel-auth`, `vaelx-laravel-resilience`, and
 /// [`VaultServiceProvider`].
+///
+/// Selects PostgreSQL when [`Settings::with_database_url`] or `VAELGUARD_DATABASE_URL` supplies a
+/// `postgres://` / `postgresql://` URL, otherwise uses SQLite (`settings.database()`).
 ///
 /// # Errors
 /// Returns [`StartupError`] when the digest key, KEK, store, migrations, bootstrap, or Laravel
@@ -276,87 +495,47 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         },
     };
 
-    let vault_database = match settings.vault_database() {
-        Some(path) => Some(path.to_path_buf()),
-        None => match std::env::var(VAULT_DB_VARIABLE) {
-            Ok(val) if !val.trim().is_empty() => Some(PathBuf::from(val)),
+    let database_url = match settings.database_url() {
+        Some(url) if !url.trim().is_empty() => Some(Zeroizing::new(url.to_owned())),
+        Some(_) => None,
+        None => match std::env::var(DATABASE_URL_VARIABLE) {
+            Ok(val) if !val.trim().is_empty() => Some(Zeroizing::new(val)),
             Ok(_) | Err(std::env::VarError::NotPresent) => None,
             Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(StartupError::Key("VAELGUARD_VAULT_DB is not valid text"));
+                return Err(StartupError::Key(
+                    "VAELGUARD_DATABASE_URL is not valid text",
+                ));
             }
         },
     };
 
-    // Open the primary SQLite auth pool via `neotales-dbapi-sqlite` (pure rusqlite, zero sqlx).
-    let auth_pool_provider = SqlitePoolProvider::connect(SqliteConfig::new(settings.database()))
-        .await
-        .map_err(OpenError::Database)?;
-
-    // Run all DB-agnostic migration modules (auth_*, vg_system_bootstrap, vaelx_audit_events)
-    // through `vaelx-laravel-dbapi::MigrationRegistry` on the shared `auth_schema_history` ledger.
-    let auth_pool_arc: Arc<dyn SqlitePool> = Arc::new(auth_pool_provider.clone());
-    let preflight_dbapi_cfg = build_dbapi_config(Arc::clone(&auth_pool_arc), None)?;
-    let preflight_manager = DbapiManager::connect(&preflight_dbapi_cfg)
-        .await
-        .map_err(|_| StartupError::Query)?;
-    let preflight_registry = preflight_dbapi_cfg
-        .build_migration_registry()
-        .map_err(|_| StartupError::Query)?;
-    preflight_registry
-        .migrate_up(&preflight_manager, None)
-        .await
-        .map_err(|_| StartupError::Query)?;
-
-    let store = SqliteStore::new(auth_pool_provider.clone());
-    let tenant = bootstrap(&store, &settings).await?;
-
-    let (vault_store, db_mode, separate_vault_pool): (
-        SqliteVaultStore,
-        DbModeDto,
-        Option<Arc<dyn SqlitePool>>,
-    ) = if let Some(vault_path) = vault_database {
-        let s = open_vault_with_options(
-            vault_path,
-            VaultOpenOptions {
-                store_kind: StoreKind::Server,
-                litestream_managed: settings.litestream_managed(),
-                ..VaultOpenOptions::default()
-            },
-        )
-        .await?;
-        let vp: Arc<dyn SqlitePool> = Arc::new(s.provider().clone());
-        (s, DbModeDto::Separate, Some(vp))
+    let opened = if let Some(url) = database_url {
+        let trimmed = url.trim();
+        if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+            open_postgres_stores(&settings, trimmed).await?
+        } else {
+            return Err(StartupError::Key(
+                "VAELGUARD_DATABASE_URL must start with postgres:// or postgresql://",
+            ));
+        }
     } else {
-        let is_disk = validate_sqlite_open_path(settings.database())?;
-        let s = open_vault_with_pool(
-            auth_pool_provider.clone(),
-            VaultOpenOptions {
-                store_kind: StoreKind::Server,
-                litestream_managed: settings.litestream_managed(),
-                ..VaultOpenOptions::default()
-            },
-            is_disk,
-        )
-        .await?;
-        (s, DbModeDto::Shared, None)
+        open_sqlite_stores(&settings).await?
     };
 
-    let store = Arc::new(store);
-    let vault_store = Arc::new(vault_store);
-
-    let audit_pool: Arc<dyn neotales_dbapi::Pool> = Arc::new(auth_pool_provider.clone());
-    let audit_pipeline = build_audit_pipeline(audit_pool);
+    let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool));
     let alert_handle = build_alert_handle();
 
     let allowed_origins: Arc<[String]> = Arc::from(settings.allowed_origins().to_vec());
     let vault_state = VaultServerState::new(
-        Arc::clone(&store),
-        vault_store,
-        tenant,
+        opened.auth_store,
+        Arc::clone(&opened.auth_pool),
+        opened.auth_dialect,
+        opened.vault_store,
+        opened.tenant,
         key.clone(),
         Arc::clone(&allowed_origins),
         settings.cookie_secure(),
-        db_mode,
+        opened.db_mode,
         initial_vault_kek,
         Arc::clone(&audit_pipeline),
         alert_handle.clone(),
@@ -372,11 +551,10 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         ));
     }
 
-    let config_bridge = build_config_bridge(&settings, db_mode);
-    let dbapi_cfg = build_dbapi_config(auth_pool_arc, separate_vault_pool)?;
+    let config_bridge = build_config_bridge(&settings, opened.db_mode, opened.auth_dialect);
 
     let mut vael_auth_cfg = VaelAuthConfig::from_dbapi("vaelguard", *key.as_bytes())
-        .tenant_id(tenant)
+        .tenant_id(opened.tenant)
         .migration_ledger(AUTH_MIGRATION_LEDGER)
         .modules(AuthModules::all())
         .cookie_secure(settings.cookie_secure())
@@ -399,7 +577,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     let app = Application::configure()
         .with_neotales_config(config_bridge)
         .map_err(|_| StartupError::Query)?
-        .with_dbapi(dbapi_cfg)
+        .with_dbapi(opened.dbapi_cfg)
         .with_vael_auth(vael_auth_cfg)
         .with_providers(move |providers| {
             providers.add(ResilienceServiceProvider::default());

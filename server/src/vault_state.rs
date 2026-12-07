@@ -19,9 +19,9 @@ use vaelguard_core::{
     VaultAuditInput, VaultStore, floor_micros,
 };
 use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
-use vaelguard_store_sqlite::SqliteVaultStore;
+use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
 use vaelx_audit::AuditPipeline;
-use vaelx_auth_store_sqlite::SqliteStore;
+use vaelx_laravel_auth::SharedAuthStore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::audit::notify_security_event;
@@ -57,10 +57,14 @@ impl fmt::Debug for ServerLockKey {
 /// Shared application state for `/api/v1/**` and `/health`.
 #[derive(Clone)]
 pub struct VaultServerState {
-    /// Identity store (`auth_*` tables).
-    pub auth_store: Arc<SqliteStore>,
-    /// Vault store (`vault_*` tables, either shared SQLite file or separate SQLite file).
-    pub vault_store: Arc<SqliteVaultStore>,
+    /// Dialect-neutral identity store (`auth_*` tables: SQLite or PostgreSQL).
+    pub auth_store: SharedAuthStore,
+    /// Underlying `neotales-dbapi` pool for `auth_*` transactional admin queries.
+    pub auth_pool: Arc<dyn neotales_dbapi::Pool>,
+    /// Active SQL dialect of `auth_pool`.
+    pub auth_dialect: SqlDialect,
+    /// Dialect-neutral vault store (`vault_*` tables: SQLite or PostgreSQL, shared or separate).
+    pub vault_store: Arc<dyn VaultStore>,
     /// Tenant UUID (`vaelguard`).
     pub tenant_id: Id,
     /// 32-byte digest key used by `vaelx-auth`.
@@ -105,8 +109,10 @@ impl VaultServerState {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        auth_store: Arc<SqliteStore>,
-        vault_store: Arc<SqliteVaultStore>,
+        auth_store: SharedAuthStore,
+        auth_pool: Arc<dyn neotales_dbapi::Pool>,
+        auth_dialect: SqlDialect,
+        vault_store: Arc<dyn VaultStore>,
         tenant_id: Id,
         digest_key: DigestKey,
         allowed_origins: Arc<[String]>,
@@ -122,6 +128,8 @@ impl VaultServerState {
         });
         Self {
             auth_store,
+            auth_pool,
+            auth_dialect,
             vault_store,
             tenant_id,
             digest_key,
@@ -132,6 +140,45 @@ impl VaultServerState {
             audit_pipeline,
             alert_handle,
         }
+    }
+
+    /// Execute a dialect-rewritten query returning the first row on `auth_pool`.
+    ///
+    /// # Errors
+    /// Returns [`neotales_dbapi::DbError`] on failure.
+    pub async fn auth_fetch_first(
+        &self,
+        sql: &str,
+        opts: neotales_dbapi::QueryOptions,
+    ) -> Result<Option<neotales_dbapi::Row>, neotales_dbapi::DbError> {
+        let sql = rewrite_sql(self.auth_dialect, sql);
+        self.auth_pool.fetch_first_async(&sql, opts).await
+    }
+
+    /// Execute a dialect-rewritten query returning all rows on `auth_pool`.
+    ///
+    /// # Errors
+    /// Returns [`neotales_dbapi::DbError`] on failure.
+    pub async fn auth_fetch_all(
+        &self,
+        sql: &str,
+        opts: neotales_dbapi::QueryOptions,
+    ) -> Result<Vec<neotales_dbapi::Row>, neotales_dbapi::DbError> {
+        let sql = rewrite_sql(self.auth_dialect, sql);
+        self.auth_pool.fetch_all_async(&sql, opts).await
+    }
+
+    /// Execute a dialect-rewritten statement on `auth_pool`.
+    ///
+    /// # Errors
+    /// Returns [`neotales_dbapi::DbError`] on failure.
+    pub async fn auth_execute(
+        &self,
+        sql: &str,
+        opts: neotales_dbapi::QueryOptions,
+    ) -> Result<u64, neotales_dbapi::DbError> {
+        let sql = rewrite_sql(self.auth_dialect, sql);
+        self.auth_pool.execute_async(&sql, opts).await
     }
 
     /// Return `true` while the server KEK is absent (locked).

@@ -134,3 +134,48 @@ jobs:
 
       - name: Run server tests with embedded UI (--all-features)
         run: cargo nextest run -p vaelguard-server --all-features --locked
+
+  postgres-conformance:
+    name: postgres 17 conformance and server E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: vaelguard_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.90.16
+        with:
+          shared-key: rust-postgres
+
+      - name: Create split-DB vault database
+        env:
+          PGPASSWORD: postgres
+        run: psql -h 127.0.0.1 -U postgres -c "CREATE DATABASE vaelguard_vault_test;"
+
+      - name: Run PostgreSQL VaultStore conformance suite
+        env:
+          VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
+        run: cargo test -p vaelguard-store-postgres --locked -- --test-threads=1
+
+      - name: Run PostgreSQL vaelguard-server E2E tests (shared + split-DB)
+        env:
+          VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
+          VAELGUARD_TEST_POSTGRES_VAULT_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_vault_test?sslmode=disable
+        run: cargo test -p vaelguard-server --test postgres_server --locked -- --test-threads=1

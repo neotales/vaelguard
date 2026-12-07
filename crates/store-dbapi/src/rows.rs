@@ -1,4 +1,6 @@
-//! SQLite row-to-domain mappers.
+//! Dialect-neutral row-to-domain mappers over `neotales-dbapi`.
+
+#![allow(missing_docs, clippy::missing_errors_doc)]
 
 use neotales_dbapi::Row;
 use vaelguard_core::{

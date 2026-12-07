@@ -25,8 +25,10 @@ include_dir = { version = "0.7.4", optional = true }
 laravel-rust.workspace = true
 neotales-config.workspace = true
 neotales-dbapi.workspace = true
+neotales-dbapi-postgres.workspace = true
 neotales-dbapi-sqlite.workspace = true
 neotales-migration.workspace = true
+neotales-migration-postgres.workspace = true
 neotales-migration-sqlite.workspace = true
 neotales-notification-sinks = { workspace = true, features = ["webhook"] }
 serde = { version = "1.0.229", features = ["derive"] }
@@ -37,16 +39,19 @@ tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vaelguard-core = { path = "../crates/core" }
 vaelguard-seal = { path = "../crates/seal" }
+vaelguard-store-dbapi = { path = "../crates/store-dbapi" }
+vaelguard-store-postgres = { path = "../crates/store-postgres" }
 vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
 vaelx-audit.workspace = true
 vaelx-audit-core.workspace = true
-vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite"] }
+vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite", "postgres"] }
 vaelx-auth = { workspace = true, features = ["password", "session", "apikeys"] }
 vaelx-auth-core = { workspace = true, features = ["password", "session"] }
+vaelx-auth-store-postgres = { workspace = true, features = ["password", "session"] }
 vaelx-auth-store-sqlite.workspace = true
-vaelx-laravel-auth = { workspace = true, features = ["sqlite", "password", "session", "apikeys"] }
+vaelx-laravel-auth = { workspace = true, features = ["sqlite", "postgres", "password", "session", "apikeys"] }
 vaelx-laravel-config.workspace = true
-vaelx-laravel-dbapi = { workspace = true, features = ["sqlite"] }
+vaelx-laravel-dbapi = { workspace = true, features = ["sqlite", "postgres"] }
 vaelx-laravel-resilience.workspace = true
 zeroize.workspace = true
 

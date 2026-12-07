@@ -12,7 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, Pool as _, QueryOptions, SqlitePool as _, Value};
+use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -41,14 +41,15 @@ use vaelguard_core::{
     StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
     VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
     VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, VaultStore, derive_canonical_path, floor_micros,
-    format_rfc3339_micros, parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment,
-    validate_icon_id, validate_uuid_v7,
+    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
+    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
+    validate_uuid_v7,
 };
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
     parse_cert_metadata,
 };
+use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
 use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
 use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;
@@ -667,9 +668,7 @@ async fn list_api_keys(
     }
     let rows = if caller.is_admin {
         state
-            .auth_store
-            .provider()
-            .fetch_all_async(
+            .auth_fetch_all(
                 "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
                  FROM auth_api_key WHERE tenant_id = ? ORDER BY created_at DESC, id DESC",
                 QueryOptions::new().bind(id_param(caller.tenant_id)),
@@ -677,9 +676,7 @@ async fn list_api_keys(
             .await
     } else {
         state
-            .auth_store
-            .provider()
-            .fetch_all_async(
+            .auth_fetch_all(
                 "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
                  FROM auth_api_key WHERE tenant_id = ? AND user_id = ? ORDER BY created_at DESC, id DESC",
                 QueryOptions::new()
@@ -702,6 +699,30 @@ async fn list_api_keys(
     Json(ListApiKeysResponseDto { api_keys }).into_response()
 }
 
+fn read_auth_ts_opt(row: &neotales_dbapi::Row, col: &str) -> Result<Option<String>, Response> {
+    if let Ok(opt) = row.read::<Option<String>>(col) {
+        return Ok(opt);
+    }
+    let micros = row
+        .read::<Option<i64>>(col)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    match micros {
+        None => Ok(None),
+        Some(us) => {
+            let ts = Timestamp::from_unix_timestamp_nanos(i128::from(us) * 1_000)
+                .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+            format_rfc3339_micros(ts)
+                .map(Some)
+                .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+        }
+    }
+}
+
+fn read_auth_ts_req(row: &neotales_dbapi::Row, col: &str) -> Result<String, Response> {
+    read_auth_ts_opt(row, col)?
+        .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+}
+
 fn row_to_api_key_meta(row: &neotales_dbapi::Row) -> Result<ApiKeyMetaDto, Response> {
     let scopes_json: String = row
         .read("scopes")
@@ -720,18 +741,10 @@ fn row_to_api_key_meta(row: &neotales_dbapi::Row) -> Result<ApiKeyMetaDto, Respo
             .read("prefix")
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
         scopes,
-        expires_at: row
-            .read("expires_at")
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
-        last_used_at: row
-            .read("last_used_at")
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
-        revoked_at: row
-            .read("revoked_at")
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
-        created_at: row
-            .read("created_at")
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?,
+        expires_at: read_auth_ts_req(row, "expires_at")?,
+        last_used_at: read_auth_ts_opt(row, "last_used_at")?,
+        revoked_at: read_auth_ts_opt(row, "revoked_at")?,
+        created_at: read_auth_ts_req(row, "created_at")?,
     })
 }
 
@@ -763,7 +776,7 @@ async fn create_api_key(
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
     let auth_check = Auth::new(
-        &*state.auth_store,
+        &state.auth_store,
         *state.digest_key.as_bytes(),
         Policy::default(),
     );
@@ -793,7 +806,7 @@ async fn create_api_key(
     }
 
     let Ok(keys) = ApiKeys::new(
-        &*state.auth_store,
+        &state.auth_store,
         *state.digest_key.as_bytes(),
         Some(API_KEY_PREFIX),
     ) else {
@@ -823,9 +836,7 @@ async fn create_api_key(
     let digest_param = Parameter::new(DbType::Bytes, Value::Bytes(versioned_digest.clone()))
         .expect("digest bytes parameter");
     if state
-        .auth_store
-        .provider()
-        .execute_async(
+        .auth_execute(
             "UPDATE auth_api_key SET name = ? WHERE tenant_id = ? AND secret_digest = ?",
             QueryOptions::new()
                 .bind(text_param(trimmed_name))
@@ -840,9 +851,7 @@ async fn create_api_key(
     let digest_param = Parameter::new(DbType::Bytes, Value::Bytes(versioned_digest))
         .expect("digest bytes parameter");
     let Ok(Some(row)) = state
-        .auth_store
-        .provider()
-        .fetch_first_async(
+        .auth_fetch_first(
             "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
              FROM auth_api_key WHERE tenant_id = ? AND secret_digest = ?",
             QueryOptions::new()
@@ -879,9 +888,7 @@ async fn delete_api_key(
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
     let row = match state
-        .auth_store
-        .provider()
-        .fetch_first_async(
+        .auth_fetch_first(
             "SELECT user_id, service_account_id FROM auth_api_key \
              WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL",
             QueryOptions::new()
@@ -942,9 +949,7 @@ async fn list_roles(
         return resp;
     }
     let Ok(rows) = state
-        .auth_store
-        .provider()
-        .fetch_all_async(
+        .auth_fetch_all(
             "SELECT id, name FROM auth_role WHERE tenant_id = ? ORDER BY name ASC",
             QueryOptions::new().bind(id_param(caller.tenant_id)),
         )
@@ -976,9 +981,7 @@ async fn list_members(
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
     let Ok(member_rows) = state
-        .auth_store
-        .provider()
-        .fetch_all_async(
+        .auth_fetch_all(
             "SELECT m.id AS membership_id, m.user_id, u.email, m.status \
              FROM auth_membership m \
              JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
@@ -992,9 +995,7 @@ async fn list_members(
     };
 
     let Ok(role_rows) = state
-        .auth_store
-        .provider()
-        .fetch_all_async(
+        .auth_fetch_all(
             "SELECT mr.membership_id, r.name \
              FROM auth_membership_role mr \
              JOIN auth_membership m ON m.id = mr.membership_id \
@@ -1080,7 +1081,7 @@ async fn assign_member_role(
     }
 
     let auth = Auth::new(
-        &*state.auth_store,
+        &state.auth_store,
         *state.digest_key.as_bytes(),
         Policy::default(),
     )
@@ -1090,9 +1091,7 @@ async fn assign_member_role(
         Err(err) => return map_auth_error(err),
     };
     let Ok(Some(role_row)) = state
-        .auth_store
-        .provider()
-        .fetch_first_async(
+        .auth_fetch_first(
             "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
             QueryOptions::new()
                 .bind(id_param(caller.tenant_id))
@@ -1140,22 +1139,49 @@ async fn deny_with_audit(
     fail(StatusCode::FORBIDDEN, "forbidden")
 }
 
+#[allow(clippy::too_many_lines)]
 async fn remove_member_role_tx(
     state: &VaultServerState,
     tenant_id: Id,
     user_id: Id,
     role_name: &str,
 ) -> Result<(), Response> {
-    let Ok(mut conn) = state.auth_store.provider().acquire_sqlite_async().await else {
+    let dialect = state.auth_dialect;
+    let Ok(mut conn) = state.auth_pool.acquire_async().await else {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
-    let Ok(mut tx) = conn.begin_immediate_async().await else {
+    let Ok(mut tx) = conn.begin_async(TxOptions::default()).await else {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
 
+    if dialect == SqlDialect::Postgres {
+        // Serialize last-owner check per tenant under READ COMMITTED.
+        let lock_key = i64::from_le_bytes(
+            tenant_id.as_bytes()[..8]
+                .try_into()
+                .expect("8 bytes of uuid"),
+        );
+        let lock_param =
+            Parameter::new(DbType::I64, Value::I64(lock_key)).expect("i64 lock parameter");
+        if tx
+            .fetch_first_async(
+                "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock($1)) AS _l",
+                QueryOptions::new().bind(lock_param),
+            )
+            .await
+            .is_err()
+        {
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+        }
+    }
+
+    let q_member = rewrite_sql(
+        dialect,
+        "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
+    );
     let Ok(Some(m_row)) = tx
         .fetch_first_async(
-            "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
+            &q_member,
             QueryOptions::new()
                 .bind(id_param(tenant_id))
                 .bind(id_param(user_id)),
@@ -1167,9 +1193,13 @@ async fn remove_member_role_tx(
     let membership_id = read_id_col(&m_row, "id")
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
+    let q_role = rewrite_sql(
+        dialect,
+        "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
+    );
     let Ok(Some(r_row)) = tx
         .fetch_first_async(
-            "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
+            &q_role,
             QueryOptions::new()
                 .bind(id_param(tenant_id))
                 .bind(text_param(role_name)),
@@ -1182,13 +1212,17 @@ async fn remove_member_role_tx(
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
     if role_name == "owner" {
+        let q_cnt = rewrite_sql(
+            dialect,
+            "SELECT COUNT(*) AS n FROM auth_membership_role mr \
+             JOIN auth_membership m ON m.id = mr.membership_id \
+             JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
+             WHERE m.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
+               AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
+        );
         let Ok(Some(cnt_row)) = tx
             .fetch_first_async(
-                "SELECT COUNT(*) AS n FROM auth_membership_role mr \
-                 JOIN auth_membership m ON m.id = mr.membership_id \
-                 JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
-                 WHERE m.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
-                   AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
+                &q_cnt,
                 QueryOptions::new()
                     .bind(id_param(tenant_id))
                     .bind(id_param(role_id))
@@ -1203,9 +1237,13 @@ async fn remove_member_role_tx(
         }
     }
 
+    let q_del = rewrite_sql(
+        dialect,
+        "DELETE FROM auth_membership_role WHERE membership_id = ? AND role_id = ?",
+    );
     let Ok(affected) = tx
         .execute_async(
-            "DELETE FROM auth_membership_role WHERE membership_id = ? AND role_id = ?",
+            &q_del,
             QueryOptions::new()
                 .bind(id_param(membership_id))
                 .bind(id_param(role_id)),

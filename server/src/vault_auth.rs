@@ -365,7 +365,7 @@ pub async fn vault_auth_middleware(
     let now = Timestamp::now_utc();
     let policy = Policy::default();
     let audit_hook = Arc::new(VaelxAuditHook::new(Arc::clone(&state.audit_pipeline)));
-    let auth = Auth::new(&*state.auth_store, *state.digest_key.as_bytes(), policy)
+    let auth = Auth::new(&state.auth_store, *state.digest_key.as_bytes(), policy)
         .auditing(true)
         .audit_hook(Arc::clone(&audit_hook) as Arc<dyn vaelx_auth_core::AuditHook>);
 
@@ -451,7 +451,7 @@ pub async fn vault_auth_middleware(
         }
         AuthChannel::ApiKey { token, .. } => {
             let Ok(keys) = ApiKeys::new(
-                &*state.auth_store,
+                &state.auth_store,
                 *state.digest_key.as_bytes(),
                 Some(API_KEY_PREFIX),
             ) else {
@@ -518,11 +518,8 @@ fn id_param(id: Id) -> Parameter {
 }
 
 async fn query_user_group_ids(state: &VaultServerState, user_id: Id) -> Result<Vec<Id>, ()> {
-    use neotales_dbapi::Pool as _;
     let rows = state
-        .auth_store
-        .provider()
-        .fetch_all_async(
+        .auth_fetch_all(
             "SELECT gm.group_id FROM auth_group_member gm \
              JOIN auth_membership m ON m.id = gm.membership_id \
              JOIN auth_group g ON g.id = gm.group_id \

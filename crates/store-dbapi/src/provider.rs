@@ -1,0 +1,268 @@
+//! Dialect-aware `neotales-dbapi` session/transaction wrappers and provider trait.
+
+use async_trait::async_trait;
+use neotales_dbapi::{DbError, QueryOptions, Row, Session, Transaction, TxOptions, Value};
+use vaelguard_core::{StoreError, StoreKind};
+
+use crate::dialect::{SqlDialect, rewrite_sql};
+use crate::params::map_db_error;
+
+/// Abstraction over a write-capable `neotales-dbapi` session.
+///
+/// SQLite implementations start `BEGIN IMMEDIATE` transactions; PostgreSQL implementations
+/// start standard `READ COMMITTED` transactions (with advisory locks where strict serialization
+/// is required, e.g. `vault_audit` chain appends).
+#[async_trait]
+pub trait VaultWriteSession: Send {
+    /// Start a write transaction on this session.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if beginning the transaction fails.
+    async fn begin_write_tx(&mut self) -> Result<Box<dyn Transaction<'_> + '_>, DbError>;
+
+    /// Start a read transaction on this session.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if beginning the transaction fails.
+    async fn begin_read_tx(&mut self) -> Result<Box<dyn Transaction<'_> + '_>, DbError>;
+
+    /// Borrow the underlying [`Session`] for direct read queries outside a transaction.
+    fn as_session_mut(&mut self) -> &mut dyn Session;
+}
+
+/// Backend provider supplying configured `neotales-dbapi` sessions to [`crate::DbapiVaultStore`].
+#[async_trait]
+pub trait VaultSessionProvider: Send + Sync {
+    /// SQL dialect spoken by this backend (`Sqlite` or `Postgres`).
+    fn dialect(&self) -> SqlDialect;
+
+    /// Vault operating topology (`Server`, `OfflineReplica`, or `LocalSingleUser`).
+    fn store_kind(&self) -> StoreKind;
+
+    /// Acquire a session ready for read queries or write/read transactions.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if connection acquisition or session configuration fails.
+    async fn acquire_session(&self) -> Result<Box<dyn VaultWriteSession>, StoreError>;
+
+    /// Optional backend hook invoked after hard-purge operations (e.g., SQLite WAL truncation).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if post-purge maintenance fails.
+    async fn post_purge_hook(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// Dialect-aware wrapper over [`VaultWriteSession`] that automatically rewrites `?` placeholders
+/// according to [`SqlDialect`].
+pub struct DialectSession {
+    dialect: SqlDialect,
+    inner: Box<dyn VaultWriteSession>,
+}
+
+impl DialectSession {
+    /// Wrap a backend session with dialect-aware query execution.
+    #[must_use]
+    pub fn new(dialect: SqlDialect, inner: Box<dyn VaultWriteSession>) -> Self {
+        Self { dialect, inner }
+    }
+
+    /// Active SQL dialect.
+    #[must_use]
+    pub const fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
+    /// Begin a write transaction (`BEGIN IMMEDIATE` on SQLite, `BEGIN` on PostgreSQL).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if transaction startup fails.
+    pub async fn begin_write_tx(&mut self) -> Result<DialectTx<'_>, DbError> {
+        let tx = self.inner.begin_write_tx().await?;
+        Ok(DialectTx {
+            dialect: self.dialect,
+            inner: tx,
+        })
+    }
+
+    /// Begin a read transaction (`BEGIN` with default options).
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if transaction startup fails.
+    pub async fn begin_read_tx(&mut self) -> Result<DialectTx<'_>, DbError> {
+        let tx = self.inner.begin_read_tx().await?;
+        Ok(DialectTx {
+            dialect: self.dialect,
+            inner: tx,
+        })
+    }
+
+    /// Execute a statement outside a transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn execute_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<u64, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner
+            .as_session_mut()
+            .execute_async(&sql, options)
+            .await
+    }
+
+    /// Fetch the first row of a query outside a transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn fetch_first_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Option<Row>, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner
+            .as_session_mut()
+            .fetch_first_async(&sql, options)
+            .await
+    }
+
+    /// Fetch all rows of a query outside a transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn fetch_all_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Vec<Row>, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner
+            .as_session_mut()
+            .fetch_all_async(&sql, options)
+            .await
+    }
+
+    /// Fetch a scalar value outside a transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn fetch_scalar_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Value, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner
+            .as_session_mut()
+            .fetch_scalar_async(&sql, options)
+            .await
+    }
+}
+
+/// Dialect-aware wrapper over [`Transaction`] that automatically rewrites `?` placeholders.
+pub struct DialectTx<'a> {
+    dialect: SqlDialect,
+    inner: Box<dyn Transaction<'a> + 'a>,
+}
+
+impl DialectTx<'_> {
+    /// Active SQL dialect.
+    #[must_use]
+    pub const fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
+    /// Execute a statement inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn execute_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<u64, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner.execute_async(&sql, options).await
+    }
+
+    /// Fetch the first row of a query inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn fetch_first_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Option<Row>, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner.fetch_first_async(&sql, options).await
+    }
+
+    /// Fetch all rows of a query inside this transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on failure.
+    pub async fn fetch_all_async(
+        &mut self,
+        sql: &str,
+        options: QueryOptions,
+    ) -> Result<Vec<Row>, DbError> {
+        let sql = rewrite_sql(self.dialect, sql);
+        self.inner.fetch_all_async(&sql, options).await
+    }
+
+    /// Commit this transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on commit failure.
+    pub async fn commit_async(self) -> Result<(), DbError> {
+        self.inner.commit_async().await
+    }
+
+    /// Roll back this transaction.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rollback failure.
+    pub async fn rollback_async(self) -> Result<(), DbError> {
+        self.inner.rollback_async().await
+    }
+}
+
+/// Standard [`VaultWriteSession`] adapter for any generic `Box<dyn Session>` (used by PostgreSQL).
+pub struct GenericWriteSession(pub Box<dyn Session>);
+
+#[async_trait]
+impl VaultWriteSession for GenericWriteSession {
+    async fn begin_write_tx(&mut self) -> Result<Box<dyn Transaction<'_> + '_>, DbError> {
+        self.0.begin_async(TxOptions::default()).await
+    }
+
+    async fn begin_read_tx(&mut self) -> Result<Box<dyn Transaction<'_> + '_>, DbError> {
+        self.0.begin_async(TxOptions::default()).await
+    }
+
+    fn as_session_mut(&mut self) -> &mut dyn Session {
+        &mut *self.0
+    }
+}
+
+/// Helper to acquire a [`DialectSession`] from a [`VaultSessionProvider`].
+///
+/// # Errors
+/// Returns [`StoreError`] on acquisition failure.
+pub async fn acquire_dialect_session<P: VaultSessionProvider>(
+    provider: &P,
+) -> Result<DialectSession, StoreError> {
+    let raw = provider.acquire_session().await?;
+    Ok(DialectSession::new(provider.dialect(), raw))
+}
+
+/// Helper mapping [`DbError`] via [`map_db_error`].
+#[must_use]
+pub fn db_err(err: DbError) -> StoreError {
+    map_db_error(err)
+}

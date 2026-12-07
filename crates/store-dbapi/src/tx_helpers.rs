@@ -1,25 +1,43 @@
-//! Transactional helpers: `sync_seq` increments, `vault_change_log`, `vault_audit` chaining,
+//! Dialect-neutral transactional helpers: `sync_seq` increments, `vault_change_log`,
+//! `vault_audit` chaining (with PostgreSQL advisory transaction lock serialization),
 //! folder ancestor lineage checks, and `vault_grant` ACL evaluation.
+
+#![allow(missing_docs, clippy::missing_errors_doc)]
 
 use std::collections::{BTreeSet, HashSet};
 
-use neotales_dbapi::{QueryOptions, RowLimit, Transaction};
+use neotales_dbapi::{QueryOptions, RowLimit};
+use sha2::{Digest, Sha256};
 use vaelguard_core::{
     ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, Id, StoreError, Timestamp,
     VaultAudit, VaultAuditInput, VaultCapability, VaultSecretKind, parse_canonical_permissions,
 };
 
+use crate::dialect::SqlDialect;
 use crate::params::{
-    bytes, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_opt_ts, read_u64, text,
-    ts_p, u64_p,
+    bytes, i64_p, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_opt_ts, read_u64,
+    text, ts_p, u64_p,
 };
+use crate::provider::DialectTx;
 
 /// Maximum folder nesting depth (`8`).
 pub use vaelguard_core::MAX_FOLDER_DEPTH;
 
-/// Atomically increment `vault.sync_seq` inside an active `BEGIN IMMEDIATE` transaction.
+/// Stable 64-bit PostgreSQL transaction advisory lock key for serializing `vault_audit` appends
+/// per `chain_scope` (including the all-zeroes global scope).
+fn pg_audit_lock_key(chain_scope: Id) -> i64 {
+    let mut h = Sha256::new();
+    h.update(b"vaelguard:pg_audit_chain_lock:v1:");
+    h.update(chain_scope.as_bytes());
+    let digest = h.finalize();
+    let mut bytes8 = [0u8; 8];
+    bytes8.copy_from_slice(&digest[..8]);
+    i64::from_le_bytes(bytes8)
+}
+
+/// Atomically increment `vault.sync_seq` inside an active write transaction.
 pub async fn bump_sync_seq(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     tenant_id: Id,
     vault_id: Id,
     now: Timestamp,
@@ -43,7 +61,7 @@ pub async fn bump_sync_seq(
 /// Insert a metadata-only entry or tombstone into `vault_change_log`.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_change_log(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     vault_id: Id,
     sync_seq: u64,
     tenant_id: Id,
@@ -75,13 +93,31 @@ pub async fn insert_change_log(
     Ok(())
 }
 
-/// Append a hash-chained row to `vault_audit` inside an active `BEGIN IMMEDIATE` transaction.
+/// Append a hash-chained row to `vault_audit` inside an active write transaction.
+///
+/// On PostgreSQL (`READ COMMITTED`), acquires `pg_advisory_xact_lock` on the stable domain-keyed
+/// `chain_scope` BEFORE reading the current chain tail so concurrent appends serialize cleanly
+/// without `chain_seq` conflicts.
 pub async fn insert_audit_in_tx(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     input: VaultAuditInput,
 ) -> Result<VaultAudit, StoreError> {
     input.validate()?;
     let chain_scope = input.chain_scope();
+
+    if tx.dialect() == SqlDialect::Postgres {
+        let lock_params = [i64_p(pg_audit_lock_key(chain_scope))];
+        let _ = tx
+            .fetch_first_async(
+                "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _lock",
+                QueryOptions::new()
+                    .bind_all(&lock_params)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+    }
+
     let scope_params = [id(chain_scope)];
     let tail = tx
         .fetch_first_async(
@@ -160,7 +196,7 @@ pub async fn insert_audit_in_tx(
 ///
 /// Returns the depth of `parent_id` (`1` for a top-level folder).
 pub async fn verify_folder_lineage(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     tenant_id: Id,
     vault_id: Id,
     parent_id: Id,
@@ -202,7 +238,7 @@ pub async fn verify_folder_lineage(
 }
 
 async fn collect_ancestor_folders(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     tenant_id: Id,
     vault_id: Id,
     start_folder_id: Option<Id>,
@@ -218,7 +254,7 @@ async fn collect_ancestor_folders(
 /// Collect upward folder ancestor IDs (`[direct, parent, ..., root]`, depth `<= 8`) without
 /// filtering `deleted_at IS NULL` so trashed folders cannot detach parent `deny` policies.
 pub async fn collect_ordered_ancestor_folders(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     tenant_id: Id,
     vault_id: Id,
     start_folder_id: Option<Id>,
@@ -253,7 +289,7 @@ pub async fn collect_ordered_ancestor_folders(
 /// cannot detach a parent `deny` grant. Fails closed with [`StoreError::CorruptAcl`] if any
 /// matching grant row carries unparseable or unknown permission JSON.
 pub async fn eval_grants_in_tx(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     req: &EvalGrantRequest,
 ) -> Result<Vec<VaultCapability>, StoreError> {
     let (allowed, _denied) = eval_grants_with_denies_in_tx(tx, req).await?;
@@ -262,7 +298,7 @@ pub async fn eval_grants_in_tx(
 
 /// Evaluate effective permissions AND return explicitly denied capabilities (`(allowed_minus_denied, denied)`).
 pub async fn eval_grants_with_denies_in_tx(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     req: &EvalGrantRequest,
 ) -> Result<(Vec<VaultCapability>, Vec<VaultCapability>), StoreError> {
     let vault_lookup = [id(req.tenant_id), id(req.vault_id)];
@@ -369,7 +405,7 @@ pub async fn eval_grants_with_denies_in_tx(
 
 /// Helper to bind an `i64` count from a scalar query.
 pub async fn count_rows(
-    tx: &mut (dyn Transaction<'_> + '_),
+    tx: &mut DialectTx<'_>,
     sql: &str,
     params: &[neotales_dbapi::Parameter],
 ) -> Result<i64, StoreError> {

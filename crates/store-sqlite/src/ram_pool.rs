@@ -28,7 +28,7 @@ use vaelguard_core::{StoreError, VaultLocalFactorHint, VaultLocalUnlockSlot};
 use zeroize::Zeroizing;
 
 use crate::open::{OpenError, verify_ram_pragmas_on_conn};
-use crate::rows::{row_to_local_factor_hint, row_to_local_unlock_slot};
+use vaelguard_store_dbapi::rows::{row_to_local_factor_hint, row_to_local_unlock_slot};
 
 /// Default busy timeout applied to RAM-only SQLite connections (`5000 ms`).
 const RAM_BUSY_TIMEOUT_MS: u64 = 5_000;
