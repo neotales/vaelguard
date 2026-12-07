@@ -1,11 +1,19 @@
-# Advisory, licence, and source checks. cargo-deny 0.20.2.
-# A yanked or advisory-hit crate fails the build. Unknown git sources fail.
+# Advisory, license, ban, and source policy for cargo-deny 0.22.x (root workspace).
+# Any vulnerability, unsound crate, yanked crate, banned crate, or non-crates.io source fails.
+
+[graph]
+all-features = true
 
 [advisories]
+version = 2
 yanked = "deny"
+unsound = "all"
 unmaintained = "workspace"
+ignore = []
 
 [licenses]
+version = 2
+confidence-threshold = 0.8
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -20,14 +28,33 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+deny = [
+    # Database access must go through neotales-dbapi (zero sqlx).
+    { crate = "sqlx", reason = "Use neotales-dbapi / vaelx-laravel-dbapi; sqlx is banned." },
+    { crate = "sqlx-core", reason = "Use neotales-dbapi / vaelx-laravel-dbapi; sqlx is banned." },
+    { crate = "sqlx-sqlite", reason = "Use neotales-dbapi-sqlite; sqlx is banned." },
+    { crate = "sqlx-postgres", reason = "Use neotales-dbapi-postgres; sqlx is banned." },
+    { crate = "sqlx-mysql", reason = "Use neotales-dbapi-mysql; sqlx is banned." },
+    # Pure-Rust TLS (rustls) only — never link OpenSSL or native-tls.
+    { crate = "openssl", reason = "Use rustls; OpenSSL is banned." },
+    { crate = "openssl-sys", reason = "Use rustls; OpenSSL is banned." },
+    { crate = "native-tls", reason = "Use rustls; native-tls is banned." },
+    # Standardize on neotales-age and published vaelx-auth* crates.
+    { crate = "age", reason = "Use neotales-age." },
+    { crate = "age-core", reason = "Use neotales-age." },
+    { crate = "neotales-x-auth", reason = "Use published vaelx-auth crates." },
+    { crate = "neotales-x-auth-core", reason = "Use published vaelx-auth-core." },
+    { crate = "neotales-x-auth-axum", reason = "Use vaelx-laravel-auth." },
+    { crate = "neotales-x-auth-store-sqlite", reason = "Use vaelx-auth-store-sqlite." },
+]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

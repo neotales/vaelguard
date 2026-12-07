@@ -1,0 +1,60 @@
+# cargo-deny 0.22.x policy for the standalone fuzz/ workspace.
+# Mirrors root deny.toml and scopes the LLVM/libFuzzer NCSA exception to libfuzzer-sys only.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unsound = "all"
+unmaintained = "workspace"
+ignore = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    { crate = "sqlx", reason = "Use neotales-dbapi / vaelx-laravel-dbapi; sqlx is banned." },
+    { crate = "sqlx-core", reason = "Use neotales-dbapi / vaelx-laravel-dbapi; sqlx is banned." },
+    { crate = "sqlx-sqlite", reason = "Use neotales-dbapi-sqlite; sqlx is banned." },
+    { crate = "sqlx-postgres", reason = "Use neotales-dbapi-postgres; sqlx is banned." },
+    { crate = "sqlx-mysql", reason = "Use neotales-dbapi-mysql; sqlx is banned." },
+    { crate = "openssl", reason = "Use rustls; OpenSSL is banned." },
+    { crate = "openssl-sys", reason = "Use rustls; OpenSSL is banned." },
+    { crate = "native-tls", reason = "Use rustls; native-tls is banned." },
+    { crate = "age", reason = "Use neotales-age." },
+    { crate = "age-core", reason = "Use neotales-age." },
+    { crate = "neotales-x-auth", reason = "Use published vaelx-auth crates." },
+    { crate = "neotales-x-auth-core", reason = "Use published vaelx-auth-core." },
+    { crate = "neotales-x-auth-axum", reason = "Use vaelx-laravel-auth." },
+    { crate = "neotales-x-auth-store-sqlite", reason = "Use vaelx-auth-store-sqlite." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

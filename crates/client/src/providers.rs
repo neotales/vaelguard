@@ -852,8 +852,8 @@ const DBUS_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(target_os = "linux")]
 async fn open_dbus_secret_session(
     conn: &zbus::Connection,
-) -> Result<zbus::zvariant::OwnedObjectPath, ClientError> {
-    let (_output, session_path): (zbus::zvariant::OwnedValue, zbus::zvariant::OwnedObjectPath) =
+) -> Result<zbus::OwnedObjectPath, ClientError> {
+    let (_output, session_path): (zbus::OwnedVariant, zbus::OwnedObjectPath) =
         tokio::time::timeout(
             DBUS_TIMEOUT,
             conn.call_method(
@@ -861,7 +861,7 @@ async fn open_dbus_secret_session(
                 "/org/freedesktop/secrets",
                 Some("org.freedesktop.Secret.Service"),
                 "OpenSession",
-                &("plain", zbus::zvariant::Value::from("")),
+                &("plain", zbus::Variant::from("")),
             ),
         )
         .await
@@ -874,10 +874,7 @@ async fn open_dbus_secret_session(
 }
 
 #[cfg(target_os = "linux")]
-async fn close_dbus_secret_session(
-    conn: &zbus::Connection,
-    session_path: &zbus::zvariant::OwnedObjectPath,
-) {
+async fn close_dbus_secret_session(conn: &zbus::Connection, session_path: &zbus::OwnedObjectPath) {
     let _ = tokio::time::timeout(
         DBUS_TIMEOUT,
         conn.call_method(
@@ -899,7 +896,7 @@ async fn linux_secret_service_store(
     secret: &SecretBytes,
 ) -> Result<(), ClientError> {
     use std::collections::HashMap;
-    use zbus::zvariant::{ObjectPath, Value};
+    use zbus::{ObjectPath, Variant};
 
     let conn = tokio::time::timeout(DBUS_TIMEOUT, zbus::Connection::session())
         .await
@@ -912,13 +909,16 @@ async fn linux_secret_service_store(
     attrs.insert("service", purpose.service_name());
     attrs.insert("account", &account);
 
-    let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+    let mut props: HashMap<&str, Variant<'_>> = HashMap::new();
     let label = format!("{}:{}", purpose.service_name(), account);
     props.insert(
         "org.freedesktop.Secret.Item.Label",
-        Value::from(label.as_str()),
+        Variant::from(label.as_str()),
     );
-    props.insert("org.freedesktop.Secret.Item.Attributes", Value::from(attrs));
+    props.insert(
+        "org.freedesktop.Secret.Item.Attributes",
+        Variant::from(attrs),
+    );
 
     let secret_struct: (ObjectPath<'_>, &[u8], &[u8], &str) = (
         session_path.as_ref(),
@@ -941,10 +941,7 @@ async fn linux_secret_service_store(
 
     close_dbus_secret_session(&conn, &session_path).await;
 
-    let (_item_path, prompt_path): (
-        zbus::zvariant::OwnedObjectPath,
-        zbus::zvariant::OwnedObjectPath,
-    ) = call_res
+    let (_item_path, prompt_path): (zbus::OwnedObjectPath, zbus::OwnedObjectPath) = call_res
         .map_err(|_| ClientError::Timeout("D-Bus CreateItem timed out"))?
         .map_err(|_| ClientError::Unavailable("D-Bus CreateItem failed"))?
         .body()
@@ -964,32 +961,30 @@ async fn linux_secret_service_search(
     db_id: [u8; 16],
     slot_id: Id,
     purpose: KeyringPurpose,
-) -> Result<Option<zbus::zvariant::OwnedObjectPath>, ClientError> {
+) -> Result<Option<zbus::OwnedObjectPath>, ClientError> {
     use std::collections::HashMap;
     let account = canonical_keyring_account(&db_id, slot_id);
     let mut attrs: HashMap<&str, &str> = HashMap::new();
     attrs.insert("service", purpose.service_name());
     attrs.insert("account", &account);
 
-    let (unlocked, _locked): (
-        Vec<zbus::zvariant::OwnedObjectPath>,
-        Vec<zbus::zvariant::OwnedObjectPath>,
-    ) = tokio::time::timeout(
-        DBUS_TIMEOUT,
-        conn.call_method(
-            Some("org.freedesktop.secrets"),
-            "/org/freedesktop/secrets",
-            Some("org.freedesktop.Secret.Service"),
-            "SearchItems",
-            &(attrs,),
-        ),
-    )
-    .await
-    .map_err(|_| ClientError::Timeout("D-Bus SearchItems timed out"))?
-    .map_err(|_| ClientError::Unavailable("D-Bus SearchItems failed"))?
-    .body()
-    .deserialize()
-    .map_err(|_| ClientError::Decode)?;
+    let (unlocked, _locked): (Vec<zbus::OwnedObjectPath>, Vec<zbus::OwnedObjectPath>) =
+        tokio::time::timeout(
+            DBUS_TIMEOUT,
+            conn.call_method(
+                Some("org.freedesktop.secrets"),
+                "/org/freedesktop/secrets",
+                Some("org.freedesktop.Secret.Service"),
+                "SearchItems",
+                &(attrs,),
+            ),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout("D-Bus SearchItems timed out"))?
+        .map_err(|_| ClientError::Unavailable("D-Bus SearchItems failed"))?
+        .body()
+        .deserialize()
+        .map_err(|_| ClientError::Decode)?;
     Ok(unlocked.into_iter().next())
 }
 
@@ -1021,13 +1016,12 @@ async fn linux_secret_service_load(
 
     close_dbus_secret_session(&conn, &session_path).await;
 
-    let (_session, _params, val, _ct): (zbus::zvariant::OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
-        call_res
-            .map_err(|_| ClientError::Timeout("D-Bus GetSecret timed out"))?
-            .map_err(|_| ClientError::Unavailable("D-Bus GetSecret failed"))?
-            .body()
-            .deserialize()
-            .map_err(|_| ClientError::Decode)?;
+    let (_session, _params, val, _ct): (zbus::OwnedObjectPath, Vec<u8>, Vec<u8>, String) = call_res
+        .map_err(|_| ClientError::Timeout("D-Bus GetSecret timed out"))?
+        .map_err(|_| ClientError::Unavailable("D-Bus GetSecret failed"))?
+        .body()
+        .deserialize()
+        .map_err(|_| ClientError::Decode)?;
     Ok(Some(SecretBytes::from_zeroizing(Zeroizing::new(val))))
 }
 
@@ -1044,7 +1038,7 @@ async fn linux_secret_service_delete(
     let Some(item_path) = linux_secret_service_search(&conn, db_id, slot_id, purpose).await? else {
         return Ok(());
     };
-    let prompt_path: zbus::zvariant::OwnedObjectPath = tokio::time::timeout(
+    let prompt_path: zbus::OwnedObjectPath = tokio::time::timeout(
         DBUS_TIMEOUT,
         conn.call_method(
             Some("org.freedesktop.secrets"),
