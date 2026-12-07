@@ -51,6 +51,7 @@ use vaelx_laravel_auth::models::{VaelGroupModel, VaelUserModel, id_query_value};
 use vaelx_laravel_dbapi::{DbModel as _, DbapiManager};
 use zeroize::Zeroizing;
 
+use crate::config::{AlertsSettings, RateLimitSettings, ServerConfig};
 use crate::models::VaelPermissionModel;
 use crate::vault_state::VaultServerState;
 
@@ -151,6 +152,10 @@ pub struct Settings {
     allowed_hosts: Vec<String>,
     allowed_origins: Vec<String>,
     cookie_secure: bool,
+    trusted_proxies: Vec<String>,
+    rate_limits: RateLimitSettings,
+    alerts: AlertsSettings,
+    auto_lock_secs: u64,
 }
 
 impl fmt::Debug for Settings {
@@ -177,6 +182,10 @@ impl fmt::Debug for Settings {
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
             .field("cookie_secure", &self.cookie_secure)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("rate_limits", &self.rate_limits)
+            .field("alerts", &self.alerts)
+            .field("auto_lock_secs", &self.auto_lock_secs)
             .finish()
     }
 }
@@ -220,7 +229,61 @@ impl Settings {
                 .collect(),
             allowed_origins,
             cookie_secure: false,
+            trusted_proxies: Vec::new(),
+            rate_limits: RateLimitSettings {
+                enabled: true,
+                auth_per_minute: 60,
+                api_per_minute: 600,
+            },
+            alerts: AlertsSettings::default(),
+            auto_lock_secs: 0,
         }
+    }
+
+    /// Apply non-secret configuration loaded via `neotales-config` ([`ServerConfig`]).
+    #[must_use]
+    pub fn with_server_config(mut self, cfg: ServerConfig) -> Self {
+        self.allowed_hosts = cfg.allowed_hosts;
+        self.allowed_origins = cfg.allowed_origins;
+        self.cookie_secure = cfg.cookie_secure || cfg.tls.enabled;
+        self.litestream_managed = cfg.litestream_managed;
+        self.trusted_proxies = cfg.trusted_proxies;
+        self.rate_limits = cfg.rate_limits;
+        self.alerts = cfg.alerts;
+        self.auto_lock_secs = cfg.auto_lock_secs;
+        self
+    }
+
+    /// Override GCRA HTTP rate-limit settings.
+    #[must_use]
+    pub const fn with_rate_limits(mut self, rate_limits: RateLimitSettings) -> Self {
+        self.rate_limits = rate_limits;
+        self
+    }
+
+    /// Configure trusted reverse-proxy CIDRs for `Forwarded` / `X-Forwarded-For` resolution.
+    #[must_use]
+    pub fn with_trusted_proxies<I, S>(mut self, proxies: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.trusted_proxies = proxies.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Configure multi-sink alert routing (`LogSink` + optional `WebhookSink`s).
+    #[must_use]
+    pub fn with_alerts(mut self, alerts: AlertsSettings) -> Self {
+        self.alerts = alerts;
+        self
+    }
+
+    /// Configure idle auto-lock timeout in seconds (`0` = disabled).
+    #[must_use]
+    pub const fn with_auto_lock_secs(mut self, secs: u64) -> Self {
+        self.auto_lock_secs = secs;
+        self
     }
 
     /// Connect to a PostgreSQL (or URL-addressed) database for `auth_*` (and default `vault_*`).
@@ -365,6 +428,24 @@ impl Settings {
 
     pub(crate) const fn cookie_secure(&self) -> bool {
         self.cookie_secure
+    }
+
+    pub(crate) fn trusted_proxies(&self) -> &[String] {
+        &self.trusted_proxies
+    }
+
+    pub(crate) const fn rate_limits(&self) -> &RateLimitSettings {
+        &self.rate_limits
+    }
+
+    pub(crate) const fn alerts(&self) -> &AlertsSettings {
+        &self.alerts
+    }
+
+    /// Configured idle auto-lock timeout in seconds (`0` disables auto-lock).
+    #[must_use]
+    pub const fn auto_lock_secs(&self) -> u64 {
+        self.auto_lock_secs
     }
 }
 

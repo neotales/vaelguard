@@ -87,6 +87,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "proxy_and_trace_headers"
+path = "fuzz_targets/proxy_and_trace_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "key_import_parsers"
 path = "fuzz_targets/key_import_parsers.rs"
 test = false
