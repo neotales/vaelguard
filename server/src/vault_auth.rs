@@ -8,6 +8,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
@@ -15,13 +16,16 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use neotales_dbapi::{DbType, Parameter, QueryOptions, Value};
-use neotales_x_auth::{ApiKeys, Auth, Policy};
-use neotales_x_auth_axum::{constant_time_eq, origin_matches};
-use neotales_x_auth_core::{ApiKeyOwner, AuthError, Timestamp};
 use serde_json::json;
 use vaelguard_core::api::AuthChannelKind;
 use vaelguard_core::{ActorKind, Id, SecretText};
+use vaelx_auth::{ApiKeys, Auth, Policy};
+use vaelx_auth_core::{AuthError, MembershipStatus, Timestamp};
 
+use crate::audit::VaelxAuditHook;
+use crate::auth::{
+    constant_time_eq, extend_session_if_sliding, origin_matches, resolve_session_readonly,
+};
 use crate::vault_state::VaultServerState;
 
 /// API key prefix used by `vaelguard-server`.
@@ -359,12 +363,11 @@ pub async fn vault_auth_middleware(
     let peer_ip = extract_peer_ip(&request);
     let user_agent = extract_user_agent(&request);
     let now = Timestamp::now_utc();
-    let auth = Auth::new(
-        &*state.auth_store,
-        *state.digest_key.as_bytes(),
-        Policy::default(),
-    )
-    .auditing(true);
+    let policy = Policy::default();
+    let audit_hook = Arc::new(VaelxAuditHook::new(Arc::clone(&state.audit_pipeline)));
+    let auth = Auth::new(&*state.auth_store, *state.digest_key.as_bytes(), policy)
+        .auditing(true)
+        .audit_hook(Arc::clone(&audit_hook) as Arc<dyn vaelx_auth_core::AuditHook>);
 
     let (caller, rotated_csrf_hdr) = match channel {
         AuthChannel::Session { token, .. } => {
@@ -379,7 +382,15 @@ pub async fn vault_auth_middleware(
             } else {
                 None
             };
-            let mut session = match auth.resolve_session_readonly(token.as_str(), now).await {
+            let mut session = match resolve_session_readonly(
+                &state.auth_store,
+                state.digest_key.as_bytes(),
+                &policy,
+                token.as_str(),
+                now,
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(AuthError::Unauthorized) => {
                     return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -389,23 +400,37 @@ pub async fn vault_auth_middleware(
             if session.tenant_id != state.tenant_id {
                 return fail_json(StatusCode::FORBIDDEN, "forbidden");
             }
-            if auth
-                .require_active_membership(state.tenant_id, session.user_id)
-                .await
-                .is_err()
-            {
-                return fail_json(StatusCode::FORBIDDEN, "forbidden");
+            match auth.membership(state.tenant_id, session.user_id).await {
+                Ok(m) if m.status == MembershipStatus::Active => {}
+                Ok(m) if m.status == MembershipStatus::Suspended => {
+                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                }
+                Ok(_) | Err(AuthError::NotFound | AuthError::Unauthorized) => {
+                    return fail_json(StatusCode::FORBIDDEN, "forbidden");
+                }
+                Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             }
-            let Ok(roles) = auth.user_roles(state.tenant_id, session.user_id).await else {
+            let Ok(access) = auth
+                .effective_access(state.tenant_id, session.user_id)
+                .await
+            else {
                 return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
             };
+            let roles = access.roles;
             let Ok(group_ids) = query_user_group_ids(&state, session.user_id).await else {
                 return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
             };
-            let _ = auth
-                .call()
-                .extend_session_if_sliding(token.as_str(), &mut session, now)
-                .await;
+            let _ = extend_session_if_sliding(
+                &state.auth_store,
+                state.digest_key.as_bytes(),
+                &policy,
+                token.as_str(),
+                &mut session,
+                peer_ip.as_deref(),
+                user_agent.as_deref(),
+                now,
+            )
+            .await;
             let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
             (
                 CallerContext {
@@ -434,67 +459,47 @@ pub async fn vault_auth_middleware(
             };
             let api_key = match keys
                 .auditing(true)
-                .lookup_in_tenant(state.tenant_id, token.as_str(), now)
+                .audit_hook(audit_hook as Arc<dyn vaelx_auth_core::AuditHook>)
+                .lookup(token.as_str(), now)
                 .await
             {
-                Ok(k) => k,
-                Err(AuthError::Unauthorized) => {
+                Ok(k) if k.tenant_id == state.tenant_id => k,
+                Ok(_) | Err(AuthError::Unauthorized) => {
                     return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
                 }
                 Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
             };
-            let caller = match api_key.owner {
-                ApiKeyOwner::User(user_id) => {
-                    if auth
-                        .require_active_membership(state.tenant_id, user_id)
-                        .await
-                        .is_err()
-                    {
-                        return fail_json(StatusCode::FORBIDDEN, "forbidden");
-                    }
-                    let Ok(roles) = auth.user_roles(state.tenant_id, user_id).await else {
-                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                    };
-                    let Ok(group_ids) = query_user_group_ids(&state, user_id).await else {
-                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                    };
-                    let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
-                    CallerContext {
-                        tenant_id: state.tenant_id,
-                        user_id,
-                        principal_kind: ActorKind::User,
-                        roles,
-                        group_ids,
-                        token_id: Some(api_key.id),
-                        scopes: Some(api_key.scopes),
-                        is_admin,
-                        channel: AuthChannelKind::ApiKey,
-                        ip: peer_ip,
-                        user_agent,
-                    }
+            let user_id = api_key.user_id;
+            match auth.membership(state.tenant_id, user_id).await {
+                Ok(m) if m.status == MembershipStatus::Active => {}
+                Ok(m) if m.status == MembershipStatus::Suspended => {
+                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
                 }
-                ApiKeyOwner::ServiceAccount(sa_id) => {
-                    let Ok(roles) = query_service_account_roles(&state, sa_id).await else {
-                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                    };
-                    let Ok(group_ids) = query_service_account_group_ids(&state, sa_id).await else {
-                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-                    };
-                    let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
-                    CallerContext {
-                        tenant_id: state.tenant_id,
-                        user_id: sa_id,
-                        principal_kind: ActorKind::ServiceAccount,
-                        roles,
-                        group_ids,
-                        token_id: Some(api_key.id),
-                        scopes: Some(api_key.scopes),
-                        is_admin,
-                        channel: AuthChannelKind::ApiKey,
-                        ip: peer_ip,
-                        user_agent,
-                    }
+                Ok(_) | Err(AuthError::NotFound | AuthError::Unauthorized) => {
+                    return fail_json(StatusCode::FORBIDDEN, "forbidden");
                 }
+                Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            }
+            let Ok(access) = auth.effective_access(state.tenant_id, user_id).await else {
+                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let roles = access.roles;
+            let Ok(group_ids) = query_user_group_ids(&state, user_id).await else {
+                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            };
+            let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
+            let caller = CallerContext {
+                tenant_id: state.tenant_id,
+                user_id,
+                principal_kind: ActorKind::User,
+                roles,
+                group_ids,
+                token_id: Some(api_key.id),
+                scopes: Some(api_key.scopes),
+                is_admin,
+                channel: AuthChannelKind::ApiKey,
+                ip: peer_ip,
+                user_agent,
             };
             (caller, None)
         }
@@ -519,9 +524,11 @@ async fn query_user_group_ids(state: &VaultServerState, user_id: Id) -> Result<V
         .provider()
         .fetch_all_async(
             "SELECT gm.group_id FROM auth_group_member gm \
-             JOIN auth_membership m ON m.id = gm.membership_id AND m.tenant_id = gm.tenant_id \
-             WHERE gm.tenant_id = ? AND m.user_id = ? AND m.status = 'active'",
+             JOIN auth_membership m ON m.id = gm.membership_id \
+             JOIN auth_group g ON g.id = gm.group_id \
+             WHERE m.tenant_id = ? AND g.tenant_id = ? AND m.user_id = ? AND m.status = 'active'",
             QueryOptions::new()
+                .bind(id_param(state.tenant_id))
                 .bind(id_param(state.tenant_id))
                 .bind(id_param(user_id)),
         )
@@ -531,58 +538,6 @@ async fn query_user_group_ids(state: &VaultServerState, user_id: Id) -> Result<V
     for row in rows {
         let raw: Vec<u8> = row.read("group_id").map_err(|_| ())?;
         out.push(Id::from_slice(&raw).map_err(|_| ())?);
-    }
-    Ok(out)
-}
-
-async fn query_service_account_group_ids(
-    state: &VaultServerState,
-    sa_id: Id,
-) -> Result<Vec<Id>, ()> {
-    use neotales_dbapi::Pool as _;
-    let rows = state
-        .auth_store
-        .provider()
-        .fetch_all_async(
-            "SELECT group_id FROM auth_group_service_account WHERE tenant_id = ? AND service_account_id = ?",
-            QueryOptions::new()
-                .bind(id_param(state.tenant_id))
-                .bind(id_param(sa_id)),
-        )
-        .await
-        .map_err(|_| ())?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let raw: Vec<u8> = row.read("group_id").map_err(|_| ())?;
-        out.push(Id::from_slice(&raw).map_err(|_| ())?);
-    }
-    Ok(out)
-}
-
-async fn query_service_account_roles(
-    state: &VaultServerState,
-    sa_id: Id,
-) -> Result<Vec<String>, ()> {
-    use neotales_dbapi::Pool as _;
-    let rows = state
-        .auth_store
-        .provider()
-        .fetch_all_async(
-            "SELECT DISTINCT r.name FROM auth_role r \
-             WHERE r.tenant_id = ? AND ( \
-                 EXISTS (SELECT 1 FROM auth_service_account_role sr WHERE sr.tenant_id = r.tenant_id AND sr.service_account_id = ? AND sr.role_id = r.id) \
-                 OR EXISTS (SELECT 1 FROM auth_group_role gr JOIN auth_group_service_account gsa ON gsa.tenant_id = gr.tenant_id AND gsa.group_id = gr.group_id WHERE gr.tenant_id = r.tenant_id AND gsa.service_account_id = ? AND gr.role_id = r.id) \
-             ) ORDER BY r.name",
-            QueryOptions::new()
-                .bind(id_param(state.tenant_id))
-                .bind(id_param(sa_id))
-                .bind(id_param(sa_id)),
-        )
-        .await
-        .map_err(|_| ())?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        out.push(row.read("name").map_err(|_| ())?);
     }
     Ok(out)
 }

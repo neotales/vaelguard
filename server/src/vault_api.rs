@@ -3,6 +3,7 @@
 #![allow(clippy::result_large_err)]
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
@@ -12,8 +13,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use neotales_dbapi::{DbType, Parameter, Pool as _, QueryOptions, SqlitePool as _, Value};
-use neotales_x_auth::{ApiKeys, Auth, Policy, token_digest};
-use neotales_x_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -50,7 +49,11 @@ use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
     parse_cert_metadata,
 };
+use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
+use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;
+
+use crate::audit::VaelxAuditHook;
 
 use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
 use crate::vault_query::{
@@ -732,6 +735,7 @@ fn row_to_api_key_meta(row: &neotales_dbapi::Row) -> Result<ApiKeyMetaDto, Respo
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn create_api_key(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
@@ -780,6 +784,14 @@ async fn create_api_key(
         None => now + Duration::days(90),
     };
 
+    let trimmed_name = req.name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > 128
+        || trimmed_name.chars().any(char::is_control)
+    {
+        return fail(StatusCode::BAD_REQUEST, "invalid_input");
+    }
+
     let Ok(keys) = ApiKeys::new(
         &*state.auth_store,
         *state.digest_key.as_bytes(),
@@ -787,15 +799,17 @@ async fn create_api_key(
     ) else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     };
-    let user = neotales_x_auth_core::User {
+    let user = vaelx_auth_core::User {
         id: target_user_id,
         tenant_id: caller.tenant_id,
         email: String::new(),
     };
     let secret = match keys
         .auditing(true)
-        .actor(caller.user_id)
-        .issue_named(&user, &req.name, req.scopes, expires_at, now)
+        .audit_hook(Arc::new(VaelxAuditHook::new(Arc::clone(
+            &state.audit_pipeline,
+        ))))
+        .issue(&user, req.scopes, expires_at, now)
         .await
     {
         Ok(s) => s,
@@ -806,6 +820,23 @@ async fn create_api_key(
     let mut versioned_digest = Vec::with_capacity(digest.len() + 1);
     versioned_digest.push(1);
     versioned_digest.extend_from_slice(&digest);
+    let digest_param = Parameter::new(DbType::Bytes, Value::Bytes(versioned_digest.clone()))
+        .expect("digest bytes parameter");
+    if state
+        .auth_store
+        .provider()
+        .execute_async(
+            "UPDATE auth_api_key SET name = ? WHERE tenant_id = ? AND secret_digest = ?",
+            QueryOptions::new()
+                .bind(text_param(trimmed_name))
+                .bind(id_param(caller.tenant_id))
+                .bind(digest_param),
+        )
+        .await
+        .is_err()
+    {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    }
     let digest_param = Parameter::new(DbType::Bytes, Value::Bytes(versioned_digest))
         .expect("digest bytes parameter");
     let Ok(Some(row)) = state
@@ -880,13 +911,11 @@ async fn delete_api_key(
     }
 
     let now = Timestamp::now_utc();
-    let audit = neotales_x_auth_core::AuditEvent {
+    let audit = vaelx_auth_core::AuditEvent {
         id: Id::now_v7(),
         tenant_id: Some(caller.tenant_id),
         actor_id: Some(caller.user_id),
         action: "auth.api_key.revoked".to_owned(),
-        subject_kind: Some("api_key".to_owned()),
-        subject_id: Some(key_id),
         outcome: "ok".to_owned(),
         fields: Vec::new(),
     };
@@ -895,12 +924,6 @@ async fn delete_api_key(
             state
                 .auth_store
                 .revoke_api_key(uid, key_id, Some(audit), now)
-                .await
-        }
-        (None, Some(sa_id)) => {
-            state
-                .auth_store
-                .revoke_service_account_api_key(caller.tenant_id, sa_id, key_id, Some(audit), now)
                 .await
         }
         _ => return fail(StatusCode::NOT_FOUND, "not_found"),
@@ -974,9 +997,12 @@ async fn list_members(
         .fetch_all_async(
             "SELECT mr.membership_id, r.name \
              FROM auth_membership_role mr \
-             JOIN auth_role r ON r.id = mr.role_id AND r.tenant_id = mr.tenant_id \
-             WHERE mr.tenant_id = ? ORDER BY r.name ASC",
-            QueryOptions::new().bind(id_param(caller.tenant_id)),
+             JOIN auth_membership m ON m.id = mr.membership_id \
+             JOIN auth_role r ON r.id = mr.role_id \
+             WHERE m.tenant_id = ? AND r.tenant_id = ? ORDER BY r.name ASC",
+            QueryOptions::new()
+                .bind(id_param(caller.tenant_id))
+                .bind(id_param(caller.tenant_id)),
         )
         .await
     else {
@@ -1081,7 +1107,6 @@ async fn assign_member_role(
     };
     match auth
         .call()
-        .actor(caller.user_id)
         .assign_role(membership.id, role_id, Timestamp::now_utc())
         .await
     {
@@ -1160,9 +1185,9 @@ async fn remove_member_role_tx(
         let Ok(Some(cnt_row)) = tx
             .fetch_first_async(
                 "SELECT COUNT(*) AS n FROM auth_membership_role mr \
-                 JOIN auth_membership m ON m.id = mr.membership_id AND m.tenant_id = mr.tenant_id \
+                 JOIN auth_membership m ON m.id = mr.membership_id \
                  JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
-                 WHERE mr.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
+                 WHERE m.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
                    AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
                 QueryOptions::new()
                     .bind(id_param(tenant_id))
@@ -1180,9 +1205,8 @@ async fn remove_member_role_tx(
 
     let Ok(affected) = tx
         .execute_async(
-            "DELETE FROM auth_membership_role WHERE tenant_id = ? AND membership_id = ? AND role_id = ?",
+            "DELETE FROM auth_membership_role WHERE membership_id = ? AND role_id = ?",
             QueryOptions::new()
-                .bind(id_param(tenant_id))
                 .bind(id_param(membership_id))
                 .bind(id_param(role_id)),
         )

@@ -2,23 +2,17 @@
 //! migration execution, `vault_meta` checks, and crash-safe `VACUUM INTO` backups.
 
 use std::fmt;
-use std::path::Path;
-#[cfg(feature = "sqlx-compat")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[cfg(feature = "sqlx-compat")]
-use neotales_dbapi::Pool as DbPool;
 use neotales_dbapi::{
-    DbError, ErrorKind, QueryOptions, RowLimit, Session as DbSession, SqlitePool, Value,
+    DbError, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession, SqlitePool,
+    Value,
 };
-#[cfg(feature = "sqlx-compat")]
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
-#[cfg(feature = "sqlx-compat")]
-use vaelguard_core::Id;
-use vaelguard_core::{StoreError, StoreKind};
+use vaelguard_core::{Id, StoreError, StoreKind};
 
 use crate::params::{map_db_error, text};
 use crate::rows::row_to_audit;
@@ -279,11 +273,10 @@ pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), OpenErro
         .map_err(OpenError::Migration)
 }
 
-/// Apply or verify the vault migration using the default SQLx-backed pool provider.
+/// Apply or verify the vault migration using the default `neotales-dbapi-sqlite` pool provider.
 ///
 /// # Errors
 /// Returns [`OpenError::Migration`] on failure.
-#[cfg(feature = "sqlx-compat")]
 pub async fn migrate(provider: &SqlitePoolProvider) -> Result<(), OpenError> {
     migrate_with_pool(provider).await
 }
@@ -309,7 +302,7 @@ pub fn validate_sqlite_open_path(path: &Path) -> Result<bool, OpenError> {
     Ok(true)
 }
 
-#[cfg(all(unix, feature = "sqlx-compat"))]
+#[cfg(unix)]
 fn current_unix_uid() -> Result<u32, OpenError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     if let Ok(meta) = std::fs::metadata("/proc/self") {
@@ -331,7 +324,7 @@ fn current_unix_uid() -> Result<u32, OpenError> {
     Ok(uid)
 }
 
-#[cfg(all(unix, feature = "sqlx-compat"))]
+#[cfg(unix)]
 fn verify_unix_dir_owner_and_0700(dir: &Path, expected_uid: u32) -> Result<(), OpenError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = std::fs::symlink_metadata(dir).map_err(|_| OpenError::InvalidPath)?;
@@ -345,7 +338,7 @@ fn verify_unix_dir_owner_and_0700(dir: &Path, expected_uid: u32) -> Result<(), O
     Ok(())
 }
 
-#[cfg(all(unix, feature = "sqlx-compat"))]
+#[cfg(unix)]
 fn verify_unix_file_owner_and_0600(path: &Path, expected_uid: u32) -> Result<(), OpenError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = std::fs::symlink_metadata(path).map_err(|_| OpenError::InvalidPath)?;
@@ -356,7 +349,7 @@ fn verify_unix_file_owner_and_0600(path: &Path, expected_uid: u32) -> Result<(),
         .map_err(|_| OpenError::Database(DbError::new(ErrorKind::Connection)))
 }
 
-#[cfg(all(unix, feature = "sqlx-compat"))]
+#[cfg(unix)]
 pub(crate) fn prepare_unix_sqlite_path(path: &Path) -> Result<(), OpenError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
@@ -443,7 +436,7 @@ pub(crate) fn prepare_unix_sqlite_path(path: &Path) -> Result<(), OpenError> {
     Ok(())
 }
 
-#[cfg(all(not(unix), feature = "sqlx-compat"))]
+#[cfg(not(unix))]
 pub(crate) fn prepare_non_unix_sqlite_path(path: &Path) -> Result<(), OpenError> {
     if !validate_sqlite_open_path(path)? {
         return Ok(());
@@ -524,18 +517,24 @@ pub(crate) async fn configure_session(
         session
             .execute_async("PRAGMA synchronous = FULL", QueryOptions::new())
             .await?;
-        let wal_pragma = if litestream_managed {
-            "PRAGMA wal_autocheckpoint = 0"
+        let (wal_pragma, expected_wal) = if litestream_managed {
+            ("PRAGMA wal_autocheckpoint = 0", 0_i64)
         } else {
-            "PRAGMA wal_autocheckpoint = 1000"
+            ("PRAGMA wal_autocheckpoint = 1000", 1000_i64)
         };
-        session
-            .execute_async(wal_pragma, QueryOptions::new())
+        let wal_val = session
+            .fetch_scalar_async(wal_pragma, QueryOptions::new())
             .await?;
+        if wal_val != Value::I64(expected_wal) {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
     }
 
-    session
-        .execute_async("PRAGMA busy_timeout = 5000", QueryOptions::new())
+    let _ = session
+        .fetch_first_async(
+            "PRAGMA busy_timeout = 5000",
+            QueryOptions::new().limit(RowLimit::new(1, 64)?),
+        )
         .await?;
     Ok(())
 }
@@ -677,7 +676,6 @@ pub(crate) async fn verify_and_init_vault_meta(
 /// # Errors
 /// Returns [`OpenError`] on invalid/symlinked paths, permission errors, migration conflicts,
 /// or schema mismatches.
-#[cfg(feature = "sqlx-compat")]
 pub async fn open(path: impl Into<PathBuf>) -> Result<SqliteVaultStore, OpenError> {
     open_with_options(path, OpenOptions::default()).await
 }
@@ -687,7 +685,6 @@ pub async fn open(path: impl Into<PathBuf>) -> Result<SqliteVaultStore, OpenErro
 /// # Errors
 /// Returns [`OpenError`] on invalid/symlinked paths, permission errors, migration conflicts,
 /// `vault_meta` mode mismatches, or unsupported schema versions.
-#[cfg(feature = "sqlx-compat")]
 pub async fn open_with_options(
     path: impl Into<PathBuf>,
     options: OpenOptions,
@@ -776,17 +773,14 @@ pub async fn open_with_pool<P: SqlitePool>(
     ))
 }
 
-#[cfg(feature = "sqlx-compat")]
 struct StagingCleanupGuard<'a>(&'a Path);
 
-#[cfg(feature = "sqlx-compat")]
 impl Drop for StagingCleanupGuard<'_> {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(self.0);
     }
 }
 
-#[cfg(feature = "sqlx-compat")]
 fn dest_parent_dir(dest_path: &Path) -> &Path {
     dest_path
         .parent()
@@ -798,7 +792,6 @@ fn dest_parent_dir(dest_path: &Path) -> &Path {
 /// enforce `0o600` file permissions, verify `PRAGMA integrity_check`, `PRAGMA foreign_key_check`,
 /// and the `vault_audit` hash chain, `sync_all()` the backup file, atomically rename into
 /// `dest_path`, and fsync the destination directory.
-#[cfg(feature = "sqlx-compat")]
 pub(crate) async fn backup_sqlite_to(
     pool: &dyn SqlitePool,
     dest_path: &Path,
@@ -821,7 +814,6 @@ pub(crate) async fn backup_sqlite_to(
     run_staged_backup(pool, &staging_file, dest_path, is_disk, litestream_managed).await
 }
 
-#[cfg(feature = "sqlx-compat")]
 async fn run_staged_backup(
     pool: &dyn SqlitePool,
     staging_file: &Path,
@@ -876,7 +868,6 @@ async fn run_staged_backup(
     Ok(())
 }
 
-#[cfg(feature = "sqlx-compat")]
 fn verify_staged_backup_sync(staging_file: &Path) -> Result<(), StoreError> {
     let conn = rusqlite::Connection::open_with_flags(
         staging_file,
@@ -918,7 +909,6 @@ fn verify_staged_backup_sync(staging_file: &Path) -> Result<(), StoreError> {
     close_res.map_err(|_| StoreError::Store)
 }
 
-#[cfg(feature = "sqlx-compat")]
 fn verify_backup_audit_chains_rusqlite(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     let mut last_scope: Option<Vec<u8>> = None;
     let mut prev_hash = [0u8; 32];
@@ -1220,7 +1210,6 @@ pub async fn apply_fips_reseal_batch(
     Ok(())
 }
 
-#[cfg(feature = "sqlx-compat")]
 fn check_no_symlinks_on_existing(path: &Path) -> Result<(), StoreError> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
@@ -1246,7 +1235,6 @@ fn check_no_symlinks_on_existing(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(feature = "sqlx-compat")]
 fn ensure_dir_0700(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
@@ -1282,7 +1270,6 @@ fn ensure_dir_0700(dir: &Path) -> Result<(), StoreError> {
     }
 }
 
-#[cfg(feature = "sqlx-compat")]
 fn create_dir_0700(dir: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
@@ -1300,7 +1287,7 @@ fn create_dir_0700(dir: &Path) -> Result<(), StoreError> {
     }
 }
 
-#[cfg(all(test, feature = "sqlx-compat"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

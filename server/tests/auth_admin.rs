@@ -6,10 +6,10 @@ use axum::http::request::Builder;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use neotales_dbapi::{DbType, Parameter, Pool as _, QueryOptions, Value};
-use neotales_x_auth::{Auth, Policy, hash_password};
-use neotales_x_auth_core::{AuthError, AuthStore as _, Id, MembershipStatus, Timestamp};
 use serde_json::Value as Json;
 use tower::ServiceExt;
+use vaelx_auth::{Auth, Policy, hash_password};
+use vaelx_auth_core::{AuthError, AuthStore as _, Id, MembershipStatus, Timestamp};
 
 use vaelguard_server::{KEY_LEN, Settings, app_with};
 
@@ -175,7 +175,7 @@ fn users(body: &str) -> Vec<Json> {
 
 /// The tenant and the first account, read directly from `database`.
 async fn tenant_and_first_user(database: &std::path::Path) -> (Id, Id) {
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     let tenant = store
@@ -210,7 +210,7 @@ async fn stored_membership(
     tenant: Id,
     user: Id,
 ) -> Option<MembershipStatus> {
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     let auth = Auth::new(&store, key, Policy::default());
@@ -223,7 +223,7 @@ async fn stored_membership(
 
 /// Mark `user` deleted, the way deleting the account leaves the row.
 async fn soft_delete_user(database: &std::path::Path, user: Id) {
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     let deleted_at = Parameter::new(
@@ -246,7 +246,7 @@ async fn soft_delete_user(database: &std::path::Path, user: Id) {
 
 /// Remove the completion row, as a store that predates the table has none.
 async fn clear_bootstrap_row(database: &std::path::Path) {
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     store
@@ -258,7 +258,7 @@ async fn clear_bootstrap_row(database: &std::path::Path) {
 
 /// The rows the bootstrap table records. A completed start leaves exactly one.
 async fn bootstrap_rows(database: &std::path::Path) -> Vec<Id> {
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     let table = store
@@ -290,7 +290,7 @@ async fn bootstrap_rows(database: &std::path::Path) -> Vec<Id> {
 
 /// How many `admin` role assignments `user` holds in `tenant`.
 async fn admin_roles(database: &std::path::Path, tenant: Id, user: Id) -> i64 {
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     let tenant = Parameter::new(DbType::Bytes, Value::Bytes(tenant.as_bytes().to_vec()))
@@ -444,7 +444,7 @@ async fn a_start_that_stopped_after_sign_up_finishes_the_administrator_once() {
     // A first start that stopped after `sign_up`: the account exists, but the
     // membership, the admin role, and the completion row were never written.
     let stopped = {
-        let store = neotales_x_auth_store_sqlite::open(&database)
+        let store = vaelx_auth_store_sqlite::open(&database)
             .await
             .expect("store");
         let tenant = Id::now_v7();
@@ -547,7 +547,7 @@ async fn a_revoked_membership_stays_revoked_on_the_next_open() {
     );
 
     {
-        let store = neotales_x_auth_store_sqlite::open(&database)
+        let store = vaelx_auth_store_sqlite::open(&database)
             .await
             .expect("store");
         let auth = Auth::new(&store, key, Policy::default());
@@ -645,7 +645,7 @@ async fn a_deleted_bootstrap_user_is_not_replaced() {
 
     // A second live account with no membership at all.
     let second = {
-        let store = neotales_x_auth_store_sqlite::open(&database)
+        let store = vaelx_auth_store_sqlite::open(&database)
             .await
             .expect("store");
         let hash = hash_password(random_password().as_bytes()).expect("hash");
@@ -702,7 +702,7 @@ async fn a_start_that_stopped_after_membership_grants_the_role_once() {
     // A first start that stopped after the membership: the account and an active
     // membership exist, but the admin role and the completion row do not.
     let stopped = {
-        let store = neotales_x_auth_store_sqlite::open(&database)
+        let store = vaelx_auth_store_sqlite::open(&database)
             .await
             .expect("store");
         let tenant = Id::now_v7();
@@ -896,7 +896,7 @@ async fn create_non_admin_fixtures(
     .expect("uuid");
 
     let (tenant, _) = tenant_and_first_user(database).await;
-    let store = neotales_x_auth_store_sqlite::open(database)
+    let store = vaelx_auth_store_sqlite::open(database)
         .await
         .expect("store");
     let auth = Auth::new(&store, key, Policy::default());
@@ -1007,7 +1007,7 @@ async fn non_admin_unassigned_and_suspended_users_are_denied_all_admin_and_list_
         let peer: SocketAddr = format!("127.0.0.{}:4000", 10 + idx).parse().expect("addr");
         let client = signed_in_client_for_ip(&router, email, &password, peer).await;
         if email == "suspended@example.test" {
-            let store = neotales_x_auth_store_sqlite::open(&database)
+            let store = vaelx_auth_store_sqlite::open(&database)
                 .await
                 .expect("store");
             Auth::new(&store, key, Policy::default())
@@ -1332,7 +1332,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
     assert_eq!(group_res.status(), StatusCode::CREATED);
 
     let (_, admin_id) = tenant_and_first_user(&database).await;
-    let store = neotales_x_auth_store_sqlite::open(&database)
+    let store = vaelx_auth_store_sqlite::open(&database)
         .await
         .expect("store");
     let rows = store
@@ -1382,7 +1382,7 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
     let admin_password = random_password();
 
     let stopped = {
-        let store = neotales_x_auth_store_sqlite::open(&database)
+        let store = vaelx_auth_store_sqlite::open(&database)
             .await
             .expect("store");
         let tenant = Id::now_v7();
@@ -1421,7 +1421,7 @@ async fn bootstrap_refuses_suspended_single_user() {
     let key = random_key();
     let admin_password = random_password();
     {
-        let store = neotales_x_auth_store_sqlite::open(&database)
+        let store = vaelx_auth_store_sqlite::open(&database)
             .await
             .expect("store");
         let tenant = Id::now_v7();
@@ -1470,7 +1470,7 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     drop(router);
     let (tenant2, admin_id) = tenant_and_first_user(&database2).await;
     {
-        let store = neotales_x_auth_store_sqlite::open(&database2)
+        let store = vaelx_auth_store_sqlite::open(&database2)
             .await
             .expect("store");
         let auth = Auth::new(&store, key, Policy::default());
@@ -1508,7 +1508,7 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     let directory3 = tempfile::tempdir().expect("temp dir");
     let database3 = directory3.path().join("vaelguard.sqlite");
     {
-        let store = neotales_x_auth_store_sqlite::open(&database3)
+        let store = vaelx_auth_store_sqlite::open(&database3)
             .await
             .expect("store");
         let tenant3 = Id::now_v7();
@@ -1596,7 +1596,7 @@ async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
     jar.remember(&sign_in_res);
 
     // Push the admin session inside the sliding renewal window.
-    let store = neotales_x_auth_store_sqlite::open(&database)
+    let store = vaelx_auth_store_sqlite::open(&database)
         .await
         .expect("store");
     store
@@ -1636,4 +1636,77 @@ async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
         row.read::<Option<String>>("user_agent").unwrap().as_deref(),
         Some("vaelguard-admin-list/2.0")
     );
+}
+
+#[tokio::test]
+async fn laravel_app_container_registers_vaelx_services_and_db_models_without_leaking_secrets() {
+    use std::sync::Arc;
+    use vaelguard_server::models::{
+        VaelGroupModel, VaelPermissionModel, VaelUserModel, VaultBootstrapModel,
+    };
+    use vaelguard_server::{Settings, build_laravel_app};
+    use vaelx_audit::AuditPipeline;
+    use vaelx_laravel_auth::VaelAuth;
+    use vaelx_laravel_config::NeotalesConfig;
+    use vaelx_laravel_dbapi::{DbModel as _, DbapiManager, MigrationRegistry};
+    use vaelx_laravel_resilience::ResilientHttpClient;
+
+    let directory = tempfile::tempdir().expect("temp dir");
+    let database = directory.path().join("vaelguard.sqlite");
+    let key = random_key();
+    let admin_password = random_password();
+
+    let app = build_laravel_app(
+        Settings::new(&database)
+            .with_key(key)
+            .with_admin("laravel-admin@example.test", &admin_password),
+    )
+    .await
+    .expect("laravel app boots");
+
+    // 1. neotales-config snapshot is registered and contains non-secret app config only.
+    let cfg = app.resolve::<NeotalesConfig>().await;
+    assert_eq!(
+        cfg.get::<String>("app.name").expect("app.name"),
+        "vaelguard"
+    );
+    assert_eq!(
+        cfg.get::<String>("vaelguard.db_mode").expect("db_mode"),
+        "shared"
+    );
+    assert!(!cfg.has("vaelguard.auth_key").unwrap_or(false));
+    assert!(!cfg.has("vaelguard.vault_kek").unwrap_or(false));
+    assert!(!cfg.has("vaelguard.admin_password").unwrap_or(false));
+
+    // 2. DbapiManager, MigrationRegistry, VaelAuth, AuditPipeline, and ResilientHttpClient resolve.
+    let dbapi = app.resolve::<DbapiManager>().await;
+    let _registry = app.resolve::<MigrationRegistry>().await;
+    let vael_auth = app.resolve::<VaelAuth>().await;
+    let _audit = app.resolve::<Arc<AuditPipeline>>().await;
+    let _http = app.resolve::<ResilientHttpClient>().await;
+
+    // 3. Laravel DbModel projections query identity and bootstrap tables over neotales-dbapi.
+    let pool = dbapi.pool(None).expect("default sqlite pool");
+    let bootstrap = VaultBootstrapModel::find(pool.as_ref(), 1)
+        .await
+        .expect("bootstrap query")
+        .expect("bootstrap row exists");
+    let users = VaelUserModel::for_tenant(pool.as_ref(), vael_auth.tenant_id())
+        .get()
+        .await
+        .expect("users model query");
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].id, bootstrap.user_id);
+    assert_eq!(users[0].email, "laravel-admin@example.test");
+
+    let groups = VaelGroupModel::query(pool.as_ref())
+        .get()
+        .await
+        .expect("groups model query");
+    assert_eq!(groups.len(), 0);
+
+    let perms = VaelPermissionModel::list_for_tenant(pool.as_ref(), vael_auth.tenant_id())
+        .await
+        .expect("permissions model query");
+    assert_eq!(perms.len(), 0);
 }

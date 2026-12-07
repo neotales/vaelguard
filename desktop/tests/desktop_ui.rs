@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use age::secrecy::ExposeSecret as _;
+use neotales_age::AgeKey;
 use rune::accesskit::Action as Ak;
 use rune::render::{Gpu, OFFSCREEN_FORMAT, Offscreen, Renderer};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -1644,10 +1644,9 @@ async fn backend_e2e_local_first_v2_multi_vgdb_rich_features_and_daemon() {
     assert!(backend.agent_policies()[0].revoked_at.is_some());
 
     // 7. age Export / Import + .vgdb Merge into personal.vgdb.
-    #[allow(deprecated)]
-    let age_id = age::x25519::Identity::generate();
-    let age_recip = age_id.to_public().to_string();
-    let age_sec = SecretText::new(age_id.to_string().expose_secret());
+    let age_id = AgeKey::generate().expect("generate age key");
+    let age_recip = age_id.public_key.clone();
+    let age_sec = SecretText::new(&age_id.private_key);
     let age_path = dir.path().join("work-default.vga1.age");
     backend
         .export_vault_age(

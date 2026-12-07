@@ -9,8 +9,7 @@ use argon2::{Algorithm, Argon2, Block, Params, Version};
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use neotales_x_auth_axum::constant_time_eq;
-use neotales_x_auth_store_sqlite::SqliteStore;
+use neotales_notification_sinks::{AlertHandle, Severity};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -21,9 +20,12 @@ use vaelguard_core::{
 };
 use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
 use vaelguard_store_sqlite::SqliteVaultStore;
+use vaelx_audit::AuditPipeline;
+use vaelx_auth_store_sqlite::SqliteStore;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::auth::DigestKey;
+use crate::audit::notify_security_event;
+use crate::auth::{DigestKey, constant_time_eq};
 use crate::vault_auth::CallerContext;
 
 /// Default `kek_id` used when `unlock` omits an explicit key label.
@@ -61,7 +63,7 @@ pub struct VaultServerState {
     pub vault_store: Arc<SqliteVaultStore>,
     /// Tenant UUID (`vaelguard`).
     pub tenant_id: Id,
-    /// 32-byte digest key used by `neotales-x-auth`.
+    /// 32-byte digest key used by `vaelx-auth`.
     pub digest_key: DigestKey,
     /// Exact allowed browser `Origin` strings.
     pub allowed_origins: Arc<[String]>,
@@ -71,6 +73,10 @@ pub struct VaultServerState {
     pub db_mode: DbModeDto,
     /// In-memory server KEK (`None` when locked).
     pub lock_key: Arc<RwLock<Option<ServerLockKey>>>,
+    /// Secondary multi-sink audit pipeline (`vaelx-audit`).
+    pub audit_pipeline: Arc<AuditPipeline>,
+    /// Non-blocking security notification handle (`neotales-notification-sinks`).
+    pub alert_handle: AlertHandle,
 }
 
 impl fmt::Debug for VaultServerState {
@@ -107,6 +113,8 @@ impl VaultServerState {
         cookie_secure: bool,
         db_mode: DbModeDto,
         initial_kek: Option<KeyBytes>,
+        audit_pipeline: Arc<AuditPipeline>,
+        alert_handle: AlertHandle,
     ) -> Self {
         let initial = initial_kek.map(|kek| ServerLockKey {
             kek_id: DEFAULT_KEK_ID.to_owned(),
@@ -121,6 +129,8 @@ impl VaultServerState {
             cookie_secure,
             db_mode,
             lock_key: Arc::new(RwLock::new(initial)),
+            audit_pipeline,
+            alert_handle,
         }
     }
 
@@ -266,6 +276,13 @@ impl VaultServerState {
                 && let Some(slot_kek_id) = hdr.header_ext.kek_id.as_deref()
                 && slot_kek_id != expected
             {
+                notify_security_event(
+                    &self.alert_handle,
+                    Severity::Warn,
+                    "vault.unlock.denied",
+                    "Vault unlock denied",
+                    "Presented KEK failed verification against active server lock key",
+                );
                 return Err(UnlockError::InvalidKey);
             }
             if !matches!(
@@ -284,6 +301,7 @@ impl VaultServerState {
     /// # Errors
     /// Returns [`UnlockError`] if `kek_id` is invalid, the server is already unlocked with a
     /// different key, verification fails against existing slots, or audit persistence fails.
+    #[allow(clippy::too_many_lines)]
     pub async fn unlock(
         &self,
         kek_id: String,
@@ -317,6 +335,13 @@ impl VaultServerState {
                     })
                     .await
                     .map_err(|_| UnlockError::Internal)?;
+                notify_security_event(
+                    &self.alert_handle,
+                    Severity::Warn,
+                    "vault.unlock.denied",
+                    "Vault unlock denied",
+                    "Presented KEK failed verification against active server lock key",
+                );
                 return Err(UnlockError::InvalidKey);
             }
         }
@@ -326,6 +351,13 @@ impl VaultServerState {
             .await
         {
             if err == UnlockError::InvalidKey {
+                notify_security_event(
+                    &self.alert_handle,
+                    Severity::Warn,
+                    "vault.unlock.denied",
+                    "Vault unlock denied",
+                    "Presented KEK failed verification against existing vault key slots",
+                );
                 self.vault_store
                     .append_audit(VaultAuditInput {
                         id: Id::now_v7(),
@@ -373,6 +405,13 @@ impl VaultServerState {
             kek_id,
             kek: candidate_kek,
         });
+        notify_security_event(
+            &self.alert_handle,
+            Severity::Info,
+            "vault.unlocked",
+            "Vault unlocked",
+            "Server master KEK installed in memory",
+        );
         Ok(())
     }
 
@@ -403,6 +442,13 @@ impl VaultServerState {
             })
             .await?;
         let _dropped = guard.take();
+        notify_security_event(
+            &self.alert_handle,
+            Severity::Info,
+            "vault.locked",
+            "Vault locked",
+            "Server master KEK dropped and zeroized from memory",
+        );
         Ok(())
     }
 

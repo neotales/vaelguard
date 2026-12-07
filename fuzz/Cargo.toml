@@ -17,12 +17,10 @@ vaelguard-client = { path = "../crates/client" }
 vaelguard-core = { path = "../crates/core" }
 vaelguard-daemon = { path = "../crates/daemon" }
 vaelguard-seal = { path = "../crates/seal", features = ["fuzzing"] }
-vaelguard-store-sqlite = { path = "../crates/store-sqlite", default-features = false }
+vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
 vaelguard-server = { path = "../server" }
-neotales-x-auth = { path = "../auth/auth" }
-neotales-x-auth-axum = { path = "../auth/axum", default-features = false, features = ["apikeys"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
-zeroize = { version = "=1.9.0", features = ["derive"] }
+zeroize = { version = "=1.9.2", features = ["derive"] }
 
 [lints.rust]
 unsafe_code = "forbid"

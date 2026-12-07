@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
-use age::secrecy::ExposeSecret as _;
+use neotales_age::AgeKey;
 use serde_json::Value;
 use tempfile::tempdir;
 use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
@@ -984,15 +984,10 @@ fn age_export_import_and_vgdb_merge() {
     );
 
     // 1. Export with X25519 recipient + Export with passphrase
-    #[allow(deprecated)]
-    let x_id = age::x25519::Identity::generate();
-    let x_recip = x_id.to_public().to_string();
+    let x_id = AgeKey::generate().expect("generate age key");
+    let x_recip = x_id.public_key.clone();
     let x_id_file = dir.path().join("age.key");
-    std::fs::write(
-        &x_id_file,
-        format!("{}\n", x_id.to_string().expose_secret()),
-    )
-    .unwrap();
+    std::fs::write(&x_id_file, format!("{}\n", x_id.private_key)).unwrap();
 
     let age_x_path = dir.path().join("vault-x25519.age");
     assert_ok(

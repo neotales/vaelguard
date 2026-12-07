@@ -1,23 +1,31 @@
-//! Loopback health listener for vaelguard.
+//! Loopback health listener and Laravel Rust API server for `vaelguard`.
 //!
-//! This crate does not store, encrypt, wrap, or return secrets. A successful
-//! health response means the process is running. It does not mean a vault exists.
-//!
-//! [`app`] adds the authenticated application: accounts, groups, permissions,
-//! and memberships kept in SQLite through `neotales-x-auth-store-sqlite`. That
-//! is identity data, not secret material; the store is not a vault either.
+//! [`build_laravel_app`] and [`app`] mount the authenticated application on
+//! `laravel-rust` using `vaelx-laravel-config` (`neotales-config`),
+//! `vaelx-laravel-dbapi` (`neotales-dbapi` + `MigrationRegistry`, zero `sqlx`),
+//! `vaelx-laravel-auth` (`vaelx-auth`), `vaelx-laravel-resilience`, `vaelx-audit`,
+//! and `neotales-notification-sinks`.
 
+mod app;
+mod audit;
 mod auth;
+pub mod models;
+pub mod schema;
 mod vault_api;
 mod vault_auth;
 mod vault_query;
 mod vault_state;
 
+pub use app::{AUTH_MIGRATION_LEDGER, VaultServiceProvider, build_laravel_app};
+pub use audit::{VaelxAuditHook, build_alert_handle, build_audit_pipeline, notify_security_event};
 pub use auth::{
     DEFAULT_DATABASE, DigestKey, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with,
 };
-// The header, auth-channel, query, and hex parsers are public so the fuzz targets can call them.
-pub use auth::{cookie, decode_hex, host_matches, origin_matches};
+// The header, auth-channel, query, email, and hex parsers are public so the fuzz targets can call them.
+pub use auth::{
+    constant_time_eq, cookie, decode_hex, host_matches, normalized_email, origin_matches,
+    presented_key,
+};
 pub use vault_api::parse_composite_link_id;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
 pub use vault_query::{
