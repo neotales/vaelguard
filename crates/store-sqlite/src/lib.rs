@@ -23,11 +23,8 @@
 #![forbid(unsafe_code)]
 
 mod open;
-mod params;
 mod ram_pool;
-mod rows;
 mod store_impl;
-mod tx_helpers;
 
 pub use open::{
     FipsResealBatch, OpenError, OpenOptions, SCHEMA, SCHEMA_V2, SCHEMA_V3,

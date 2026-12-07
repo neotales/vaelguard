@@ -1,0 +1,29 @@
+[package]
+name = "vaelguard-store-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "PostgreSQL VaultStore adapter over neotales-dbapi-postgres and neotales-migration-postgres for vaelguard."
+
+[dependencies]
+async-trait = "0.1.92"
+neotales-dbapi.workspace = true
+neotales-dbapi-postgres.workspace = true
+neotales-migration.workspace = true
+neotales-migration-postgres.workspace = true
+url.workspace = true
+vaelguard-core = { path = "../core" }
+vaelguard-store-dbapi = { path = "../store-dbapi" }
+
+[dev-dependencies]
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+vaelguard-seal = { path = "../seal" }
+vaelx-auth-core.workspace = true
+vaelx-auth-store-postgres = { workspace = true, features = ["password", "session"] }
+
+[lints]
+workspace = true

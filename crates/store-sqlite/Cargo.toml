@@ -12,6 +12,7 @@ description = "SQLite VaultStore adapter over neotales-dbapi and neotales-migrat
 async-trait = "0.1.92"
 vaelguard-core = { path = "../core" }
 vaelguard-seal = { path = "../seal" }
+vaelguard-store-dbapi = { path = "../store-dbapi" }
 neotales-dbapi.workspace = true
 neotales-dbapi-sqlite.workspace = true
 neotales-migration.workspace = true

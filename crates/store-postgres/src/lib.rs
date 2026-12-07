@@ -1,0 +1,17 @@
+//! PostgreSQL [`vaelguard_core::VaultStore`] adapter over `neotales-dbapi-postgres` and
+//! `neotales-migration-postgres`.
+//!
+//! Supports server single-DB (coexisting alongside `auth_*` tables in PostgreSQL with zero
+//! hard SQL foreign keys into `auth_*`) and server split-DB topologies. All `VaultStore`
+//! queries execute through the shared dialect-neutral [`vaelguard_store_dbapi::DbapiVaultStore`].
+
+#![forbid(unsafe_code)]
+
+mod open;
+mod store_impl;
+
+pub use open::{
+    OpenError, OpenOptions, SCHEMA, SUPPORTED_SCHEMA_VERSION, connect_postgres_url, migrate,
+    open_url, open_with_pool,
+};
+pub use store_impl::PostgresVaultStore;

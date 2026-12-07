@@ -14,9 +14,9 @@ use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
 use vaelguard_core::{Id, StoreError, StoreKind};
 
-use crate::params::{map_db_error, text};
-use crate::rows::row_to_audit;
 use crate::store_impl::SqliteVaultStore;
+use vaelguard_store_dbapi::params::{map_db_error, text};
+use vaelguard_store_dbapi::rows::row_to_audit;
 
 /// Embedded initial SQLite vault schema (`0001_vault.sql`).
 pub const SCHEMA: &str = include_str!("../migrations/0001_vault.sql");
@@ -1021,9 +1021,9 @@ async fn verify_backup_audit_chains(session: &mut dyn DbSession) -> Result<(), S
     loop {
         let rows = if let Some(scope) = &last_scope {
             let params = [
-                crate::params::bytes(scope),
-                crate::params::u64_p(after_seq)?,
-                crate::params::bytes(scope),
+                vaelguard_store_dbapi::params::bytes(scope),
+                vaelguard_store_dbapi::params::u64_p(after_seq)?,
+                vaelguard_store_dbapi::params::bytes(scope),
             ];
             session
                 .fetch_all_async(
@@ -1106,9 +1106,9 @@ pub async fn list_raw_secret_versions_for_reseal(
         .await
         .map_err(|_| StoreError::Store)?;
     let params = [
-        crate::params::id(tenant_id),
-        crate::params::id(vault_id),
-        crate::params::id(secret_id),
+        vaelguard_store_dbapi::params::id(tenant_id),
+        vaelguard_store_dbapi::params::id(vault_id),
+        vaelguard_store_dbapi::params::id(secret_id),
     ];
     let rows = session
         .fetch_all_async(
@@ -1121,7 +1121,7 @@ pub async fn list_raw_secret_versions_for_reseal(
         .map_err(map_db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(crate::rows::row_to_secret_version(row)?);
+        out.push(vaelguard_store_dbapi::rows::row_to_secret_version(row)?);
     }
     Ok(out)
 }
@@ -1145,9 +1145,9 @@ pub async fn apply_fips_reseal_batch(
 
     if let Some((sid, new_manifest, new_wrapped)) = batch.active_slot_seal {
         let params = [
-            crate::params::bytes(&new_manifest),
-            crate::params::bytes(&new_wrapped),
-            crate::params::id(sid),
+            vaelguard_store_dbapi::params::bytes(&new_manifest),
+            vaelguard_store_dbapi::params::bytes(&new_wrapped),
+            vaelguard_store_dbapi::params::id(sid),
         ];
         tx.execute_async(
             "UPDATE vault_local_unlock_slot SET factor_manifest = ?, wrapped_local_mk = ? WHERE id = ?",
@@ -1157,7 +1157,10 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (ks_id, wrapped) in batch.key_slot_updates {
-        let params = [crate::params::bytes(&wrapped), crate::params::id(ks_id)];
+        let params = [
+            vaelguard_store_dbapi::params::bytes(&wrapped),
+            vaelguard_store_dbapi::params::id(ks_id),
+        ];
         tx.execute_async(
             "UPDATE vault_key_slot SET wrapped_dek = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1166,7 +1169,10 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (fid, label_cipher) in batch.folder_updates {
-        let params = [crate::params::bytes(&label_cipher), crate::params::id(fid)];
+        let params = [
+            vaelguard_store_dbapi::params::bytes(&label_cipher),
+            vaelguard_store_dbapi::params::id(fid),
+        ];
         tx.execute_async(
             "UPDATE vault_folder SET label_cipher = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1175,7 +1181,10 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (sid, meta_cipher) in batch.secret_meta_updates {
-        let params = [crate::params::bytes(&meta_cipher), crate::params::id(sid)];
+        let params = [
+            vaelguard_store_dbapi::params::bytes(&meta_cipher),
+            vaelguard_store_dbapi::params::id(sid),
+        ];
         tx.execute_async(
             "UPDATE vault_secrets SET metadata_cipher = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1184,7 +1193,10 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (vid, ct) in batch.version_updates {
-        let params = [crate::params::bytes(&ct), crate::params::id(vid)];
+        let params = [
+            vaelguard_store_dbapi::params::bytes(&ct),
+            vaelguard_store_dbapi::params::id(vid),
+        ];
         tx.execute_async(
             "UPDATE vault_secret_versions SET ciphertext = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1194,9 +1206,9 @@ pub async fn apply_fips_reseal_batch(
     }
     for (aid, meta_c, blob_c) in batch.attachment_updates {
         let params = [
-            crate::params::bytes(&meta_c),
-            crate::params::bytes(&blob_c),
-            crate::params::id(aid),
+            vaelguard_store_dbapi::params::bytes(&meta_c),
+            vaelguard_store_dbapi::params::bytes(&blob_c),
+            vaelguard_store_dbapi::params::id(aid),
         ];
         tx.execute_async(
             "UPDATE vault_secret_files SET meta_cipher = ?, blob_cipher = ? WHERE id = ?",
