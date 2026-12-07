@@ -240,6 +240,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         // System status (accessible to authenticated vault:read users) and admin lock/unlock
         .route("/system/status", get(get_system_status))
         .route("/audit", get(list_audit))
+        .route("/audit/verify", get(verify_audit_chain))
         .merge(system_admin_router)
         .merge(vaults_router)
         .layer(middleware::from_fn_with_state(
@@ -6804,4 +6805,33 @@ async fn list_audit(
         }
     }
     Json(ListAuditResponseDto { audit }).into_response()
+}
+
+async fn verify_audit_chain(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "audit:read") {
+        return resp;
+    }
+    if !caller.is_admin {
+        if let Err(resp) = record_denied_audit(
+            &state,
+            &caller,
+            None,
+            "audit.verify",
+            None,
+            None,
+            "admin_required",
+        )
+        .await
+        {
+            return resp;
+        }
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    match crate::audit::verify_tenant_audit_chain(&*state.vault_store, caller.tenant_id).await {
+        Ok(report) => Json(report).into_response(),
+        Err(err) => map_store_error(err),
+    }
 }

@@ -9,23 +9,41 @@
 mod app;
 mod audit;
 mod auth;
+pub mod config;
 pub mod models;
+pub mod otel;
+pub mod proxy;
 pub mod schema;
+pub mod throttle;
 mod vault_api;
 mod vault_auth;
 mod vault_query;
 mod vault_state;
 
 pub use app::{AUTH_MIGRATION_LEDGER, VaultServiceProvider, build_laravel_app};
-pub use audit::{VaelxAuditHook, build_alert_handle, build_audit_pipeline, notify_security_event};
+pub use audit::{
+    AuditChainVerificationDto, VaelxAuditHook, build_alert_handle, build_alert_handle_from_config,
+    build_audit_pipeline, flush_audit_bounded, notify_security_event, verify_tenant_audit_chain,
+};
 pub use auth::{
     DEFAULT_DATABASE, DigestKey, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with,
 };
-// The header, auth-channel, query, email, and hex parsers are public so the fuzz targets can call them.
+pub use config::{
+    AlertsSettings, CONFIG_FILE_VARIABLE, ExternalBackendSettings, LISTEN_ADDR_VARIABLE,
+    LoggingSettings, RateLimitSettings, ServerConfig, TlsSettings, WebhookSinkSettings,
+    validate_outbound_url,
+};
+// The header, auth-channel, query, email, proxy, trace, and hex parsers are public so the fuzz targets can call them.
 pub use auth::{
     constant_time_eq, cookie, decode_hex, host_matches, normalized_email, origin_matches,
     presented_key,
 };
+pub use otel::{TraceParent, extract_otel_context, parse_traceparent, parse_tracestate};
+pub use proxy::{
+    CidrNet, TrustedProxySet, parse_forwarded_for_str, parse_forwarded_ip_token,
+    parse_forwarded_proto, parse_x_forwarded_for_str,
+};
+pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
 pub use vault_api::parse_composite_link_id;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
 pub use vault_query::{

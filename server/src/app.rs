@@ -44,23 +44,23 @@ use vaelx_laravel_dbapi::{DbapiConfig, DbapiConnectionConfig, DbapiExt, DbapiMan
 use vaelx_laravel_resilience::ResilienceServiceProvider;
 use zeroize::Zeroizing;
 
-use crate::audit::{VaelxAuditHook, build_alert_handle, build_audit_pipeline};
+use crate::audit::{VaelxAuditHook, build_alert_handle_from_config, build_audit_pipeline};
 use crate::auth::{
     DATABASE_URL_VARIABLE, DigestKey, KEY_VARIABLE, Settings, StartupError,
     VAULT_DATABASE_URL_VARIABLE, VAULT_DB_VARIABLE, VAULT_KEK_VARIABLE, bootstrap_postgres,
     bootstrap_sqlite, decode_hex, host_allowlist, load_or_create_key, mount_hardened_auth_routes,
     security_headers,
 };
+use crate::config::CONFIG_FILE_VARIABLE;
+use crate::proxy::TrustedProxySet;
 use crate::schema::{vaelguard_audit_sink_module, vaelguard_bootstrap_module};
+use crate::throttle::{RateLimitState, gcra_rate_limit_middleware};
 use crate::vault_api::vault_api_router;
 use crate::vault_auth::API_KEY_PREFIX;
 use crate::vault_state::{VaultServerState, decode_key_hex};
 
 /// Shared migration ledger table used by `vaelx-auth-store-*` and `MigrationRegistry`.
 pub const AUTH_MIGRATION_LEDGER: &str = "auth_schema_history";
-
-/// Optional TOML configuration file path loaded into `neotales-config` (non-secret values only).
-const CONFIG_FILE_VARIABLE: &str = "VAELGUARD_CONFIG";
 
 /// Laravel [`ServiceProvider`] registering `vaelguard`'s vault state, audit pipeline, alert
 /// handle, health route, and hardened root auth routes into Laravel's container and router.
@@ -523,7 +523,8 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     };
 
     let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool));
-    let alert_handle = build_alert_handle();
+    let alert_handle = build_alert_handle_from_config(settings.alerts())
+        .map_err(|_| StartupError::Key("invalid alert sink configuration"))?;
 
     let allowed_origins: Arc<[String]> = Arc::from(settings.allowed_origins().to_vec());
     let vault_state = VaultServerState::new(
@@ -597,13 +598,27 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
 /// bootstrap/recovery fails closed.
 pub async fn app_with(settings: Settings) -> Result<Router, StartupError> {
     let allowed_hosts: Arc<[String]> = Arc::from(settings.allowed_hosts().to_vec());
+    let trusted_proxies = Arc::new(
+        TrustedProxySet::parse_list(settings.trusted_proxies())
+            .map_err(|_| StartupError::Key("invalid trusted_proxies CIDR configuration"))?,
+    );
+    let rate_limit_settings = settings.rate_limits().clone();
     let laravel_app = build_laravel_app(settings).await?;
     let vault_state = (*laravel_app.resolve::<VaultServerState>().await).clone();
+    let rate_limit_state = RateLimitState::new(
+        &rate_limit_settings,
+        trusted_proxies,
+        vault_state.alert_handle.clone(),
+    );
     let vault_router = vault_api_router(vault_state);
 
     let router = laravel_app.into_router().merge(vault_router);
 
     Ok(router
+        .layer(middleware::from_fn_with_state(
+            rate_limit_state,
+            gcra_rate_limit_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             allowed_hosts,
             host_allowlist,
