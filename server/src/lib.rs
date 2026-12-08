@@ -14,6 +14,7 @@ pub mod lifecycle;
 pub mod models;
 pub mod otel;
 pub mod proxy;
+pub mod quorum;
 pub mod schema;
 pub mod throttle;
 pub mod tls;
@@ -51,6 +52,10 @@ pub use proxy::{
     CidrNet, TrustedProxySet, parse_forwarded_for_str, parse_forwarded_ip_token,
     parse_forwarded_proto, parse_x_forwarded_for_str,
 };
+pub use quorum::{
+    QUORUM_SHARE_PREFIX, QuorumError, QuorumShare, QuorumSubmission, QuorumUnlockSession,
+    parse_quorum_share, reconstruct_kek_from_shares, split_kek_into_shares,
+};
 pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
 pub use tls::{load_rustls_server_config, serve_tls_with_shutdown};
 pub use vault_api::parse_composite_link_id;
@@ -62,7 +67,7 @@ pub use vault_query::{
     parse_optional_secret_id_query, parse_purge_query, parse_row_version_query,
     parse_version_selector,
 };
-pub use vault_state::decode_key_hex;
+pub use vault_state::{RotateKekError, decode_key_hex};
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
