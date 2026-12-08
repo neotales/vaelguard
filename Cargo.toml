@@ -32,6 +32,7 @@ neotales-migration = "0.0.0-alpha.3"
 neotales-migration-postgres = "0.0.0-alpha.3"
 neotales-migration-sqlite = "0.0.0-alpha.3"
 neotales-notification-sinks = "0.0.0-alpha.1"
+neotales-vaults = "0.0.0-alpha.2"
 p256 = "0.14.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

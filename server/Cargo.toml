@@ -34,6 +34,7 @@ neotales-migration.workspace = true
 neotales-migration-postgres.workspace = true
 neotales-migration-sqlite.workspace = true
 neotales-notification-sinks = { workspace = true, features = ["webhook"] }
+neotales-vaults.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.14"
