@@ -113,6 +113,15 @@ pub(crate) fn mount_hardened_auth_routes(route: &mut LaravelRouter) {
     route.get("/health", vault_health);
     route.get("/session", get_session);
     route.post("/sign-in", sign_in);
+    route.post("/mfa/verify", crate::mfa_passkey::post_root_mfa_verify);
+    route.post(
+        "/passkeys/login/begin",
+        crate::mfa_passkey::post_root_passkey_login_begin,
+    );
+    route.post(
+        "/passkeys/login/finish",
+        crate::mfa_passkey::post_root_passkey_login_finish,
+    );
     route.post("/sign-out", sign_out);
     route.post("/sign-up", create_user);
     route.post("/roles", create_role);

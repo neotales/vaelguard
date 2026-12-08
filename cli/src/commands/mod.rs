@@ -4,6 +4,7 @@ pub mod archive_merge;
 pub mod context;
 pub mod daemon_cmd;
 pub mod entries;
+pub mod inject_cmd;
 pub mod local;
 pub mod rich;
 pub mod server;
@@ -871,6 +872,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("merge", sub)) => archive_merge::handle_merge(matches, sub, json).await,
         Some(("policy", sub)) => daemon_cmd::handle_policy(matches, sub, json).await,
         Some(("exec", sub)) => sync_run::handle_run(matches, sub).await,
+        Some(("inject", sub)) => inject_cmd::handle_inject(matches, sub).await,
         Some(("shell", sub)) => shell_cmd::handle_shell(matches, sub, json).await,
         Some(("daemon", sub)) => daemon_cmd::handle_daemon(matches, sub, json).await,
         Some(("unlock", sub)) => daemon_cmd::handle_unlock(matches, sub, json).await,

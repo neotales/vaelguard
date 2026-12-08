@@ -30,6 +30,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::audit::notify_security_event;
 use crate::auth::{DigestKey, constant_time_eq};
+use crate::backends::BackendRegistry;
+use crate::config::AgentProxySettings;
 use crate::proxy::TrustedProxySet;
 use crate::quorum::QuorumUnlockSession;
 use crate::vault_auth::CallerContext;
@@ -95,6 +97,10 @@ pub struct VaultServerState {
     last_activity_unix_secs: Arc<AtomicU64>,
     /// In-memory bounded-TTL Shamir quorum unlock accumulator.
     pub quorum: Arc<Mutex<QuorumUnlockSession>>,
+    /// Explicitly allowlisted external `vg://` secret backends.
+    pub backends: Arc<BackendRegistry>,
+    /// Outbound agent credential-injection HTTP proxy configuration.
+    pub agent_proxy: AgentProxySettings,
 }
 
 impl fmt::Debug for VaultServerState {
@@ -158,6 +164,8 @@ impl VaultServerState {
         alert_handle: AlertHandle,
         trusted_proxies: Arc<TrustedProxySet>,
         auto_lock_secs: u64,
+        backends: Arc<BackendRegistry>,
+        agent_proxy: AgentProxySettings,
     ) -> Self {
         let initial = initial_kek.map(|kek| ServerLockKey {
             kek_id: DEFAULT_KEK_ID.to_owned(),
@@ -180,6 +188,8 @@ impl VaultServerState {
             auto_lock_secs,
             last_activity_unix_secs: Arc::new(AtomicU64::new(unix_secs_now())),
             quorum: Arc::new(Mutex::new(QuorumUnlockSession::default())),
+            backends,
+            agent_proxy,
         }
     }
 

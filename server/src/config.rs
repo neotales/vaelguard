@@ -143,6 +143,36 @@ pub struct ExternalBackendSettings {
     pub allow_writes: bool,
 }
 
+/// Outbound agent credential-injection HTTP proxy configuration (`POST /api/v1/agent/proxy`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AgentProxySettings {
+    /// Whether the outbound credential-injection proxy is enabled (`false` by default).
+    pub enabled: bool,
+    /// Explicit allowlist of upstream target hostnames (lowercase DNS names, e.g. `"api.github.com"`).
+    /// Fails closed when empty.
+    pub allowed_hosts: Vec<String>,
+    /// Per-request upstream timeout in seconds (`1..=60`).
+    pub timeout_secs: u64,
+    /// Maximum upstream response body bytes returned (`1..=4_194_304`).
+    pub max_response_bytes: usize,
+    /// Test-only escape hatch permitting loopback HTTP targets (MUST stay `false` in production).
+    #[serde(skip)]
+    pub allow_loopback_http_for_test: bool,
+}
+
+impl Default for AgentProxySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_hosts: Vec::new(),
+            timeout_secs: 15,
+            max_response_bytes: 1024 * 1024,
+            allow_loopback_http_for_test: false,
+        }
+    }
+}
+
 /// Validated non-secret server configuration loaded from `neotales-config`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -171,6 +201,8 @@ pub struct ServerConfig {
     pub logging: LoggingSettings,
     /// Explicitly allowlisted external secret backends behind `vg://`.
     pub backends: Vec<ExternalBackendSettings>,
+    /// Outbound agent credential-injection HTTP proxy configuration.
+    pub agent_proxy: AgentProxySettings,
 }
 
 impl Default for ServerConfig {
@@ -196,6 +228,7 @@ impl Default for ServerConfig {
             tls: TlsSettings::default(),
             logging: LoggingSettings::default(),
             backends: Vec::new(),
+            agent_proxy: AgentProxySettings::default(),
         }
     }
 }

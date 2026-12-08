@@ -41,7 +41,11 @@ use vaelx_laravel_auth::models::{VaelGroupModel, VaelUserModel, id_query_value};
 use vaelx_laravel_dbapi::{DbModel as _, DbapiManager};
 use zeroize::Zeroizing;
 
-use crate::config::{AlertsSettings, RateLimitSettings, ServerConfig};
+use crate::backends::ExternalSecretBackend;
+use crate::config::{
+    AgentProxySettings, AlertsSettings, ExternalBackendSettings, RateLimitSettings, ServerConfig,
+};
+use crate::mfa_passkey::{ProofDelivery, SharedProofDelivery};
 use crate::models::VaelPermissionModel;
 use crate::vault_state::VaultServerState;
 
@@ -99,6 +103,10 @@ pub struct Settings {
     rate_limits: RateLimitSettings,
     alerts: AlertsSettings,
     auto_lock_secs: u64,
+    backends: Vec<ExternalBackendSettings>,
+    extra_backends: Vec<Arc<dyn ExternalSecretBackend>>,
+    agent_proxy: AgentProxySettings,
+    proof_delivery: Option<SharedProofDelivery>,
 }
 
 impl fmt::Debug for Settings {
@@ -129,6 +137,10 @@ impl fmt::Debug for Settings {
             .field("rate_limits", &self.rate_limits)
             .field("alerts", &self.alerts)
             .field("auto_lock_secs", &self.auto_lock_secs)
+            .field("backends", &self.backends)
+            .field("extra_backends_count", &self.extra_backends.len())
+            .field("agent_proxy", &self.agent_proxy)
+            .field("proof_delivery", &self.proof_delivery)
             .finish()
     }
 }
@@ -180,6 +192,10 @@ impl Settings {
             },
             alerts: AlertsSettings::default(),
             auto_lock_secs: 0,
+            backends: Vec::new(),
+            extra_backends: Vec::new(),
+            agent_proxy: AgentProxySettings::default(),
+            proof_delivery: None,
         }
     }
 
@@ -194,6 +210,29 @@ impl Settings {
         self.rate_limits = cfg.rate_limits;
         self.alerts = cfg.alerts;
         self.auto_lock_secs = cfg.auto_lock_secs;
+        self.backends = cfg.backends;
+        self.agent_proxy = cfg.agent_proxy;
+        self
+    }
+
+    /// Configure outbound agent credential-injection HTTP proxy settings.
+    #[must_use]
+    pub fn with_agent_proxy(mut self, proxy: AgentProxySettings) -> Self {
+        self.agent_proxy = proxy;
+        self
+    }
+
+    /// Register an in-process external `vg://` secret backend adapter.
+    #[must_use]
+    pub fn with_external_backend(mut self, backend: Arc<dyn ExternalSecretBackend>) -> Self {
+        self.extra_backends.push(backend);
+        self
+    }
+
+    /// Configure an optional outbound proof/email delivery hook.
+    #[must_use]
+    pub fn with_proof_delivery(mut self, delivery: Arc<dyn ProofDelivery>) -> Self {
+        self.proof_delivery = Some(SharedProofDelivery(delivery));
         self
     }
 
@@ -389,6 +428,24 @@ impl Settings {
     #[must_use]
     pub const fn auto_lock_secs(&self) -> u64 {
         self.auto_lock_secs
+    }
+
+    pub(crate) fn backends(&self) -> &[ExternalBackendSettings] {
+        &self.backends
+    }
+
+    pub(crate) fn extra_backends(&self) -> &[Arc<dyn ExternalSecretBackend>] {
+        &self.extra_backends
+    }
+
+    pub(crate) const fn agent_proxy(&self) -> &AgentProxySettings {
+        &self.agent_proxy
+    }
+
+    /// Optional configured proof/email delivery sink.
+    #[must_use]
+    pub fn proof_delivery(&self) -> Option<&SharedProofDelivery> {
+        self.proof_delivery.as_ref()
     }
 }
 

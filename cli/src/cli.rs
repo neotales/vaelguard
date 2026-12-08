@@ -182,6 +182,7 @@ pub fn build_cli() -> Command {
         .subcommand(merge_cmd())
         .subcommand(policy_cmd())
         .subcommand(exec_cmd())
+        .subcommand(inject_cmd())
         .subcommand(shell_cmd())
         .subcommand(daemon_cmd())
         .subcommand(unlock_cmd())
@@ -1402,6 +1403,41 @@ fn exec_cmd() -> Command {
                 .allow_hyphen_values(true)
                 .value_name("CMD")
                 .help("Optional leading KEY=VAL / .env files followed by command and arguments"),
+        )
+}
+
+fn inject_cmd() -> Command {
+    Command::new("inject")
+        .about("Render a script or config template by injecting {{ vg://... }} secret references")
+        .arg(
+            Arg::new("in")
+                .short('i')
+                .long("in")
+                .value_parser(clap::value_parser!(PathBuf))
+                .value_name("PATH")
+                .help("Input template file path (reads stdin when omitted)"),
+        )
+        .arg(
+            Arg::new("out")
+                .short('o')
+                .long("out")
+                .value_parser(clap::value_parser!(PathBuf))
+                .value_name("PATH")
+                .help("Output file path written atomically with restricted permissions (writes stdout when omitted)"),
+        )
+        .arg(
+            Arg::new("force")
+                .short('f')
+                .long("force")
+                .action(ArgAction::SetTrue)
+                .help("Overwrite --out if it already exists"),
+        )
+        .arg(
+            Arg::new("file-mode")
+                .long("file-mode")
+                .default_value("0600")
+                .value_name("OCTAL")
+                .help("Unix permission bits for --out (default 0600, e.g. 0700 for executable scripts)"),
         )
 }
 
