@@ -6,9 +6,16 @@ MIT.
 
 ## Components
 
-- [**`vaelguard-server`**](server/README.md) (`server/`): Loopback Axum HTTP API (`127.0.0.1:8787`)
-  with envelope-encrypted vault storage, tenant RBAC, API keys, audit logging,
-  and an optional embedded SvelteKit web client (`--features embed-ui`).
+- [**`vaelguard-server`**](server/README.md) (`server/`): Production Laravel Rust + Axum API server
+  (default loopback `127.0.0.1:8787`, configurable bind + native `rustls` TLS)
+  with SQLite and PostgreSQL storage (shared or split auth/vault DB modes),
+  envelope-encrypted vault storage, tenant RBAC, API keys, TOTP MFA, pure-Rust
+  Ed25519 passkeys, atomic KEK rotation, idle auto-lock, M-of-N GF(256) Shamir
+  quorum unlock, GCRA rate limiting, trusted reverse-proxy CIDRs, W3C OTel audit
+  correlation, cryptographic audit hash-chain verification, scoped `vgc_*` agent
+  policies/tokens, SSRF-hardened agent credential-injection HTTP proxy, `vg://`
+  external secret backends, and an optional embedded SvelteKit web client
+  (`--features embed-ui`).
 - [**`vaelguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
   it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
   (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
@@ -16,7 +23,8 @@ MIT.
   Diceware/CSPRNG `vg gen`, TOTP/HOTP `vg otp`, offline HIBP `vg leak`,
   `age` archive `vg exp`/`imp`, and `.vgdb` `vg merge`), a shared split-socket
   daemon (`daemon.sock` + `agent.sock` via `vg daemon start`, `vg u`/`l`),
-  scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), remote
+  scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), script/template
+  secret injection (`vaelguard inject` with `{{ vg://... }}`), remote
   `vaelguard-server` access (`--server`), `vg://` URI resolution,
   `vaelguard sync`, `VACUUM INTO` backups, and Litestream config generation.
 - [**`vaelguard-daemon`**](crates/daemon/README.md) (`crates/daemon/`): Split-socket local session daemon
@@ -33,15 +41,14 @@ MIT.
 - **Workspace libraries (`crates/`)**:
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
+  [`vaelguard-store-dbapi`](crates/store-dbapi) (dialect-neutral `neotales-dbapi` `VaultStore` core),
   [`vaelguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
+  [`vaelguard-store-postgres`](crates/store-postgres) (PostgreSQL `VaultStore` with dialect-native schema & triggers),
   [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
   [`vaelguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
-- **Vendored auth (`auth/`, `publish = false`)**:
-  [`neotales-x-auth-core`](auth/core/README.md),
-  [`neotales-x-auth`](auth/auth/README.md),
-  [`neotales-x-auth-axum`](auth/axum/README.md),
-  [`neotales-x-auth-email`](auth/email/README.md),
-  [`neotales-x-auth-store-sqlite`](auth/store-sqlite/README.md).
+- **Published auth & platform crates**: Uses published `vaelx-auth*`, `vaelx-laravel-*`,
+  `vaelx-audit*`, `neotales-dbapi*`, `neotales-config`, and `neotales-notification-sinks`
+  crates on top of `laravel-rust` (zero `sqlx`, zero OpenSSL).
 - **Fuzz targets**: [`fuzz/README.md`](fuzz/README.md) (`cargo-fuzz` targets for all untrusted byte parsers).
 
 Typed vault items cover five resource kinds: **Secret** (opaque or KV fields
@@ -119,16 +126,24 @@ bundle.
 
 ## Server Bootstrap & Configuration
 
+- **`VAELGUARD_CONFIG`**: Optional TOML configuration file loaded via
+  `neotales-config` (bind address, native `rustls` TLS, `trusted_proxies`,
+  `rate_limits`, `alerts.webhooks`, `logging`, `auto_lock_secs`, `backends`,
+  and `agent_proxy`).
+- **`VAELGUARD_LISTEN`**: Optional bind address override (defaults to
+  `127.0.0.1:8787`).
+- **`VAELGUARD_DATABASE_URL` / `VAELGUARD_VAULT_DATABASE_URL`**: Optional
+  PostgreSQL connection URLs for shared or split auth/vault PostgreSQL mode.
 - **`VAELGUARD_ADMIN_EMAIL` / `VAELGUARD_ADMIN_PASSWORD`**: Required on first
-  run before any user exists in `vaelguard.sqlite` to bootstrap the initial
-  administrator.
+  run before any user exists to bootstrap the initial administrator.
 - **`VAELGUARD_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the
   server creates `auth.key` beside `vaelguard.sqlite`).
 - **`VAELGUARD_VAULT_DB`**: Optional path to a separate SQLite database for
   `vault_*` tables (split-DB mode).
 - **`VAELGUARD_VAULT_KEK`**: Optional 64-hex 32-byte server KEK at startup
-  (otherwise the server boots locked until unlocked via `/api/v1/system/unlock`
-  or `vaelguard server unlock`).
+  (otherwise the server boots locked until unlocked via `/api/v1/system/unlock`,
+  quorum unlock `/api/v1/system/quorum/share`, or `vaelguard server unlock`).
+- **`VAELGUARD_AUTO_LOCK_SECS`**: Optional idle auto-lock timeout in seconds.
 - **`VAELGUARD_LITESTREAM`**: Set to `1` or `true` to enable Litestream-managed
   WAL mode on the server database.
 - **`VAELGUARD_VITE_DEV_ORIGIN`**: Set to `1` or `true` to allow Vite loopback

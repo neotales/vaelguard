@@ -96,15 +96,21 @@ pub fn derive_mfa_key(digest_key: &DigestKey) -> Zeroizing<[u8; 32]> {
 }
 
 /// Compute the canonical signing payload for pure-Rust Ed25519 passkey ceremonies:
-/// `SHA-256("vaelguard-passkey-v1\0" || rp_id || "\0" || kind || "\0" || challenge_bytes)`.
+/// `SHA-256("vaelguard-passkey-v1\0" || rp_id || "\0" || kind || "\0" || sign_count_be || challenge_bytes)`.
 #[must_use]
-pub fn passkey_signing_digest(rp_id: &str, kind: &str, challenge: &[u8]) -> [u8; 32] {
+pub fn passkey_signing_digest(
+    rp_id: &str,
+    kind: &str,
+    challenge: &[u8],
+    sign_count: i64,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"vaelguard-passkey-v1\0");
     hasher.update(rp_id.as_bytes());
     hasher.update([0u8]);
     hasher.update(kind.as_bytes());
     hasher.update([0u8]);
+    hasher.update(sign_count.to_be_bytes());
     hasher.update(challenge);
     hasher.finalize().into()
 }
@@ -169,11 +175,13 @@ fn verify_origin_and_csrf_headers(
     state: &VaultServerState,
     request: &Request,
 ) -> Result<(), Response> {
-    let origin = request
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| fail_json(StatusCode::FORBIDDEN, "origin"))?;
+    let mut origin_headers = request.headers().get_all(header::ORIGIN).iter();
+    let origin = match (origin_headers.next(), origin_headers.next()) {
+        (Some(v), None) => v
+            .to_str()
+            .map_err(|_| fail_json(StatusCode::FORBIDDEN, "origin"))?,
+        _ => return Err(fail_json(StatusCode::FORBIDDEN, "origin")),
+    };
     if !state
         .allowed_origins
         .iter()
@@ -183,11 +191,13 @@ fn verify_origin_and_csrf_headers(
     }
     let cookie_csrf = crate::auth::cookie(request, state.csrf_cookie_name())
         .ok_or_else(|| fail_json(StatusCode::FORBIDDEN, "csrf"))?;
-    let header_csrf = request
-        .headers()
-        .get("x-csrf-token")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| fail_json(StatusCode::FORBIDDEN, "csrf"))?;
+    let mut csrf_headers = request.headers().get_all("x-csrf-token").iter();
+    let header_csrf = match (csrf_headers.next(), csrf_headers.next()) {
+        (Some(v), None) => v
+            .to_str()
+            .map_err(|_| fail_json(StatusCode::FORBIDDEN, "csrf"))?,
+        _ => return Err(fail_json(StatusCode::FORBIDDEN, "csrf")),
+    };
     if cookie_csrf.is_empty()
         || !crate::auth::constant_time_eq(cookie_csrf.as_bytes(), header_csrf.as_bytes())
     {
@@ -392,6 +402,17 @@ pub(crate) async fn post_root_mfa_verify(
     let Ok(session) = engine.resolve_session(token, now).await else {
         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     };
+    // Enforce configured tenant and active membership before returning a session cookie;
+    // immediately revoke the session if the account is suspended, revoked, or wrong tenant.
+    let active_member = session.tenant_id == state.tenant_id
+        && matches!(
+            engine.membership(state.tenant_id, session.user_id).await,
+            Ok(m) if m.status == MembershipStatus::Active
+        );
+    if !active_member {
+        let _ = engine.sign_out(token, now).await;
+        return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
     let mut resp = (
         StatusCode::OK,
         Json(json!({
@@ -545,7 +566,7 @@ pub(crate) async fn post_passkey_register_finish(
         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     };
 
-    let digest = passkey_signing_digest(&ceremony.rp_id, "register", &challenge);
+    let digest = passkey_signing_digest(&ceremony.rp_id, "register", &challenge, 0);
     if verifying_key.verify(&digest, &signature).is_err() {
         return fail_json(StatusCode::UNAUTHORIZED, "invalid_passkey_signature");
     }
@@ -657,6 +678,16 @@ pub(crate) async fn post_root_passkey_login_begin(
     let Ok(user) = state.auth_store.find_user(state.tenant_id, &email).await else {
         return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
     };
+    // Require active tenant membership BEFORE revealing registered credential IDs or saving a challenge.
+    let engine = vaelx_auth::Auth::new(
+        &state.auth_store,
+        *state.digest_key.as_bytes(),
+        Policy::default(),
+    );
+    match engine.membership(state.tenant_id, user.id).await {
+        Ok(m) if m.status == MembershipStatus::Active => {}
+        _ => return fail_json(StatusCode::UNAUTHORIZED, "unauthorized"),
+    }
     let Ok(passkeys) = state.auth_store.list_passkeys(user.id).await else {
         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     };
@@ -735,6 +766,9 @@ pub(crate) async fn post_root_passkey_login_finish(
     };
     let signature = Signature::from_bytes(&sig_arr);
 
+    // Serialize passkey counter verification & completion to prevent concurrent ceremony races.
+    let _passkey_guard = state.passkey_lock.lock().await;
+
     let now = Timestamp::now_utc();
     let (user_id, ceremony_json) = match state
         .auth_store
@@ -765,7 +799,7 @@ pub(crate) async fn post_root_passkey_login_finish(
     let Some(mut matched) = passkeys.into_iter().find(|p| p.credential_id == cred_id) else {
         return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    // Enforce strictly monotonic sign_count (replay protection).
+    // Enforce strictly monotonic sign_count (replay protection) covered by the Ed25519 signature.
     if req.sign_count <= matched.sign_count {
         return fail_json(StatusCode::UNAUTHORIZED, "passkey_replay_detected");
     }
@@ -782,7 +816,7 @@ pub(crate) async fn post_root_passkey_login_finish(
         return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
     };
 
-    let digest = passkey_signing_digest(&ceremony.rp_id, "login", &challenge);
+    let digest = passkey_signing_digest(&ceremony.rp_id, "login", &challenge, req.sign_count);
     if verifying_key.verify(&digest, &signature).is_err() {
         return fail_json(StatusCode::UNAUTHORIZED, "invalid_passkey_signature");
     }

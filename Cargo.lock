@@ -5553,7 +5553,7 @@ dependencies = [
  "rcgen",
  "reqwest 0.12.28",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",

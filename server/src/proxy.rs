@@ -212,7 +212,10 @@ impl TrustedProxySet {
     }
 }
 
-/// Parse all `X-Forwarded-For` header values into a bounded list of validated [`IpAddr`]s.
+/// Parse an `X-Forwarded-For` header value into a bounded list of validated [`IpAddr`]s.
+///
+/// Fails closed (returns empty `Vec`) on malformed hops, control chars, or hop overflow
+/// (`> MAX_FORWARDED_HOPS`) so nearest untrusted hops can never be silently truncated.
 #[must_use]
 pub fn parse_x_forwarded_for_str(raw: &str) -> Vec<IpAddr> {
     if raw.len() > MAX_FORWARDED_HEADER_BYTES || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -221,12 +224,11 @@ pub fn parse_x_forwarded_for_str(raw: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for part in raw.split(',') {
         if out.len() >= MAX_FORWARDED_HOPS {
-            break;
+            return Vec::new();
         }
         if let Some(ip) = parse_forwarded_ip_token(part) {
             out.push(normalize_ip(ip));
         } else {
-            // Stop trusting chain on malformed hop.
             return Vec::new();
         }
     }
@@ -248,17 +250,19 @@ fn parse_x_forwarded_for_headers(headers: &HeaderMap) -> Vec<IpAddr> {
         if parsed.is_empty() {
             return Vec::new();
         }
-        for ip in parsed {
-            if out.len() >= MAX_FORWARDED_HOPS {
-                break;
-            }
-            out.push(ip);
+        if out.len().saturating_add(parsed.len()) > MAX_FORWARDED_HOPS {
+            return Vec::new();
         }
+        out.extend(parsed);
     }
     out
 }
 
 /// Parse an RFC 7239 `Forwarded` header value into a bounded list of `for=` [`IpAddr`]s.
+///
+/// Requires every comma-separated element to carry exactly one unambiguous, valid `for=` IP
+/// and fails closed (returns empty `Vec`) on malformed elements or hop overflow
+/// (`> MAX_FORWARDED_HOPS`).
 #[must_use]
 pub fn parse_forwarded_for_str(raw: &str) -> Vec<IpAddr> {
     if raw.len() > MAX_FORWARDED_HEADER_BYTES || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
@@ -267,18 +271,31 @@ pub fn parse_forwarded_for_str(raw: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for element in raw.split(',') {
         if out.len() >= MAX_FORWARDED_HOPS {
-            break;
+            return Vec::new();
         }
+        let mut found_for: Option<IpAddr> = None;
         for param in element.split(';') {
-            let Some((k, v)) = param.split_once('=') else {
+            let trimmed = param.trim();
+            if trimmed.is_empty() {
                 continue;
+            }
+            let Some((k, v)) = trimmed.split_once('=') else {
+                return Vec::new();
             };
-            if k.trim().eq_ignore_ascii_case("for")
-                && let Some(ip) = parse_forwarded_ip_token(v)
-            {
-                out.push(normalize_ip(ip));
+            if k.trim().eq_ignore_ascii_case("for") {
+                if found_for.is_some() {
+                    return Vec::new();
+                }
+                let Some(ip) = parse_forwarded_ip_token(v) else {
+                    return Vec::new();
+                };
+                found_for = Some(normalize_ip(ip));
             }
         }
+        let Some(ip) = found_for else {
+            return Vec::new();
+        };
+        out.push(ip);
     }
     out
 }
@@ -294,12 +311,11 @@ fn parse_forwarded_for_headers(headers: &HeaderMap) -> Vec<IpAddr> {
         if total_bytes > MAX_FORWARDED_HEADER_BYTES {
             return Vec::new();
         }
-        for ip in parse_forwarded_for_str(s) {
-            if out.len() >= MAX_FORWARDED_HOPS {
-                break;
-            }
-            out.push(ip);
+        let parsed = parse_forwarded_for_str(s);
+        if parsed.is_empty() || out.len().saturating_add(parsed.len()) > MAX_FORWARDED_HOPS {
+            return Vec::new();
         }
+        out.extend(parsed);
     }
     out
 }

@@ -159,6 +159,7 @@ impl HttpJsonBackend {
             None
         };
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()

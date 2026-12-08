@@ -273,7 +273,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
         .expect("challenge")
         .to_owned();
     let reg_chal = URL_SAFE_NO_PAD.decode(&reg_chal_b64).expect("decode chal");
-    let reg_digest = passkey_signing_digest("vaelguard.local", "register", &reg_chal);
+    let reg_digest = passkey_signing_digest("vaelguard.local", "register", &reg_chal, 0);
     let reg_sig = signing_key.sign(&reg_digest);
 
     let reg_finish = admin
@@ -328,7 +328,7 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
     let login_chal = URL_SAFE_NO_PAD
         .decode(&login_chal_b64)
         .expect("decode login chal");
-    let login_digest = passkey_signing_digest("vaelguard.local", "login", &login_chal);
+    let login_digest = passkey_signing_digest("vaelguard.local", "login", &login_chal, 1);
     let login_sig = signing_key.sign(&login_digest);
 
     let login_finish = app
@@ -386,7 +386,12 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
         .expect("chal2")
         .to_owned();
     let chal2 = URL_SAFE_NO_PAD.decode(&chal2_b64).expect("decode chal2");
-    let sig2 = signing_key.sign(&passkey_signing_digest("vaelguard.local", "login", &chal2));
+    let sig2 = signing_key.sign(&passkey_signing_digest(
+        "vaelguard.local",
+        "login",
+        &chal2,
+        1,
+    ));
     let replay = app
         .clone()
         .oneshot(

@@ -70,7 +70,8 @@ pub use proxy::{
 };
 pub use quorum::{
     QUORUM_SHARE_PREFIX, QuorumError, QuorumShare, QuorumSubmission, QuorumUnlockSession,
-    parse_quorum_share, reconstruct_kek_from_shares, split_kek_into_shares,
+    derive_quorum_mac_key, parse_quorum_share, parse_quorum_share_authenticated,
+    reconstruct_kek_from_shares, split_kek_into_shares, split_kek_into_shares_authenticated,
 };
 pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
 pub use tls::{load_rustls_server_config, serve_tls_with_shutdown};
