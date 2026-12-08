@@ -34,7 +34,7 @@ async fn body_json(resp: axum::response::Response) -> Value {
 
 #[tokio::test]
 async fn native_rustls_tls_serves_health_and_rejects_bad_pem() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
 
     // 1. Missing/malformed PEM fails closed.
     let bad_cert = tmp.path().join("bad.crt");
@@ -121,7 +121,7 @@ async fn trusted_proxy_ip_otel_trace_and_graceful_shutdown_zeroize_kek() {
         level: "warn".to_owned(),
     });
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("track3.sqlite"))
         .with_key([0x44u8; 32])
         .with_admin("track3@example.com", "CorrectHorseBatteryStaple!42")
@@ -249,4 +249,15 @@ async fn trusted_proxy_ip_otel_trace_and_graceful_shutdown_zeroize_kek() {
         .expect("health resp");
     let body = body_json(status_resp).await;
     assert_eq!(body["locked"], true);
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

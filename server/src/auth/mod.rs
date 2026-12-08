@@ -149,6 +149,18 @@ async fn vault_health(state: Inject<VaultServerState>) -> Json<VaultHealthDto> {
 
 #[cfg(test)]
 mod tests {
+
+    fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_os = "macos")]
+        {
+            tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
     use super::{
         KEY_LEN, Settings, StartupError, app_with, decode_hex, host_matches, load_or_create_key,
     };
@@ -187,7 +199,7 @@ mod tests {
 
     #[test]
     fn the_key_file_is_created_once_and_reused() {
-        let directory = tempfile::tempdir().expect("temp dir");
+        let directory = canonical_tempdir().expect("temp dir");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -207,7 +219,7 @@ mod tests {
     fn auth_key_refuses_symlinks_and_group_or_world_permissions() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
 
-        let directory = tempfile::tempdir().expect("temp dir");
+        let directory = canonical_tempdir().expect("temp dir");
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
             .expect("0700 dir");
         let db = directory.path().join("vaelguard.sqlite");
@@ -320,7 +332,7 @@ mod tests {
         use tower::ServiceExt as _;
         use vaelx_auth_core::Id;
 
-        let directory = tempfile::tempdir().expect("temp dir");
+        let directory = canonical_tempdir().expect("temp dir");
         let app = app_with(
             Settings::new(directory.path().join("vaelguard.sqlite"))
                 .with_key([0x11; KEY_LEN])

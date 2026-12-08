@@ -24,7 +24,7 @@ async fn body_json(resp: axum::response::Response) -> Value {
 
 #[test]
 fn server_config_loads_toml_and_validates_fail_closed() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let cfg_path = tmp.path().join("vaelguard.toml");
     std::fs::write(
         &cfg_path,
@@ -84,7 +84,7 @@ url = "http://alerts.example.com/hook"
 
 #[tokio::test]
 async fn gcra_rate_limits_auth_and_respects_trusted_proxies_only() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let rl = RateLimitSettings {
         enabled: true,
         auth_per_minute: 2,
@@ -170,7 +170,7 @@ async fn gcra_rate_limits_auth_and_respects_trusted_proxies_only() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn audit_verify_endpoint_validates_tenant_hash_chain() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("audit.sqlite"))
         .with_key([0x33u8; 32])
         .with_admin("audit-admin@example.com", "CorrectHorseBatteryStaple!42");
@@ -287,4 +287,15 @@ async fn audit_verify_endpoint_validates_tenant_hash_chain() {
             .is_some_and(|h| h.len() == 64)
     );
     assert!(report.get("first_invalid_seq").is_none());
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

@@ -184,7 +184,7 @@ jobs:
           prefix-key: cross-platform-${{ matrix.id }}
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   postgres-conformance:
     name: postgres 17 conformance and server E2E

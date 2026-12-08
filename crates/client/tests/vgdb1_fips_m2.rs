@@ -866,15 +866,18 @@ APP_ENV = "staging"
     assert!(store.untrust_path(&cfg_dir));
     assert_eq!(store.entries, Vec::new());
 
-    let dup_json = format!(
-        "{{\"entries\":[{{\"config_path\":\"{}\",\"sha256_hex\":\"{}\",\"trusted_at\":\"2026-01-01T00:00:00Z\"}},{{\"config_path\":\"{}\",\"sha256_hex\":\"{}\",\"trusted_at\":\"2026-01-01T00:00:00Z\"}}]}}",
-        cfg_path.display(),
-        "a".repeat(64),
-        cfg_path.display(),
-        "b".repeat(64)
-    );
+    let entry = serde_json::json!({
+        "config_path": cfg_path,
+        "sha256_hex": "a".repeat(64),
+        "trusted_at": "2026-01-01T00:00:00Z"
+    });
+    let single_json = serde_json::to_vec(&serde_json::json!({"entries": [entry.clone()]})).unwrap();
+    assert!(parse_shell_trust_json(&single_json).is_ok());
+    let mut duplicate = entry.clone();
+    duplicate["sha256_hex"] = serde_json::json!("b".repeat(64));
+    let dup_json = serde_json::to_vec(&serde_json::json!({"entries": [entry, duplicate]})).unwrap();
     assert!(matches!(
-        parse_shell_trust_json(dup_json.as_bytes()),
+        parse_shell_trust_json(&dup_json),
         Err(ClientError::InvalidInput(_))
     ));
 }

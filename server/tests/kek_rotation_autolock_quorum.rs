@@ -121,7 +121,7 @@ impl AdminSession {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn kek_rotation_idle_autolock_and_quorum_unlock_end_to_end() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("track4a.sqlite"))
         .with_key([0x55u8; 32])
         .with_admin("kek-admin@example.com", "CorrectHorseBatteryStaple!42")
@@ -342,4 +342,15 @@ async fn kek_rotation_idle_autolock_and_quorum_unlock_end_to_end() {
     let verify = admin.get(app, "/api/v1/audit/verify").await;
     assert_eq!(verify.status(), StatusCode::OK);
     assert_eq!(body_json(verify).await["valid"], true);
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }
