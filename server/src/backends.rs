@@ -36,7 +36,7 @@ pub enum BackendError {
 pub struct BackendSummaryDto {
     /// Logical backend slug mounted under `vg://<name>/<path>`.
     pub name: String,
-    /// Adapter kind (`"memory"` or `"http_json"`).
+    /// Adapter kind (`"memory"`, `"http_json"`, or `"neotales_vaults"`).
     pub kind: String,
     /// Whether write-through mutations are enabled (`false` by default).
     pub allow_writes: bool,
@@ -227,6 +227,141 @@ impl ExternalSecretBackend for HttpJsonBackend {
     }
 }
 
+/// Standalone adapter bridging any [`neotales_vaults::Client`] / [`neotales_vaults::Driver`]
+/// into `vaelguard`'s server-side `vg://<name>/<path>` external backend registry.
+///
+/// Synchronous `neotales-vaults` reads execute on Tokio's blocking pool with a 10 s ceiling
+/// and a 256 KiB payload bound, and provider errors are normalized into [`BackendError`] so
+/// upstream diagnostics never leak to clients.
+pub struct NeotalesVaultsBackend {
+    name: String,
+    vault_name: String,
+    client: neotales_vaults::Client,
+}
+
+impl std::fmt::Debug for NeotalesVaultsBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeotalesVaultsBackend")
+            .field("name", &self.name)
+            .field("vault_name", &self.vault_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NeotalesVaultsBackend {
+    /// Wrap an existing [`neotales_vaults::Client`] under canonical `vg://<name>/...` slug.
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        vault_name: impl Into<String>,
+        client: neotales_vaults::Client,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            vault_name: vault_name.into(),
+            client,
+        }
+    }
+
+    /// Wrap any [`neotales_vaults::Driver`] with default client settings.
+    #[must_use]
+    pub fn from_driver(
+        name: impl Into<String>,
+        vault_name: impl Into<String>,
+        driver: impl neotales_vaults::Driver + 'static,
+    ) -> Self {
+        Self::new(name, vault_name, neotales_vaults::Client::new(driver))
+    }
+
+    /// Wrap a shared [`neotales_vaults::Driver`] with default client settings.
+    #[must_use]
+    pub fn from_shared_driver(
+        name: impl Into<String>,
+        vault_name: impl Into<String>,
+        driver: Arc<dyn neotales_vaults::Driver>,
+    ) -> Self {
+        Self::new(
+            name,
+            vault_name,
+            neotales_vaults::Client::from_shared(driver),
+        )
+    }
+}
+
+#[async_trait]
+impl ExternalSecretBackend for NeotalesVaultsBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> &'static str {
+        "neotales_vaults"
+    }
+
+    async fn resolve(
+        &self,
+        path: &str,
+        field: Option<&str>,
+    ) -> Result<Zeroizing<String>, BackendError> {
+        if path.is_empty()
+            || path.len() > 256
+            || path.starts_with('/')
+            || path.ends_with('/')
+            || path.contains("..")
+            || path.contains('?')
+            || path.contains('#')
+            || path.contains('\0')
+        {
+            return Err(BackendError::Invalid);
+        }
+        if let Some(f) = field
+            && (f.is_empty()
+                || f.len() > 128
+                || f.chars()
+                    .any(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.'))
+        {
+            return Err(BackendError::Invalid);
+        }
+
+        let client = self.client.clone();
+        let vault_name = self.vault_name.clone();
+        let owned_path = path.to_owned();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || client.get(&vault_name, &owned_path)),
+        )
+        .await
+        .map_err(|_| BackendError::Unavailable)?
+        .map_err(|_| BackendError::Unavailable)?
+        .map_err(|err| match err.kind {
+            neotales_vaults::ErrorKind::NotFound => BackendError::NotFound,
+            neotales_vaults::ErrorKind::InvalidInput => BackendError::Invalid,
+            _ => BackendError::Unavailable,
+        })?;
+
+        let raw_bytes = response.value.expose();
+        if raw_bytes.len() > 256 * 1024 {
+            return Err(BackendError::Unavailable);
+        }
+        let raw_text = std::str::from_utf8(raw_bytes)
+            .map(|s| Zeroizing::new(s.to_owned()))
+            .map_err(|_| BackendError::Invalid)?;
+
+        if let Some(f) = field {
+            let parsed: serde_json::Value =
+                serde_json::from_str(raw_text.as_str()).map_err(|_| BackendError::NotFound)?;
+            let selected = parsed
+                .as_object()
+                .and_then(|obj| obj.get(f))
+                .and_then(serde_json::Value::as_str)
+                .ok_or(BackendError::NotFound)?;
+            Ok(Zeroizing::new(selected.to_owned()))
+        } else {
+            Ok(raw_text)
+        }
+    }
+}
+
 /// Explicit server-side allowlist of external secret backends behind `vg://`.
 #[derive(Clone, Default)]
 pub struct BackendRegistry {
@@ -266,9 +401,45 @@ impl BackendRegistry {
         Ok(reg)
     }
 
-    /// Register an in-process backend instance (e.g. [`MemoryBackend`] in tests or adapters).
+    /// Register an in-process backend instance (e.g. [`MemoryBackend`] or [`NeotalesVaultsBackend`]).
     pub fn register(&mut self, backend: Arc<dyn ExternalSecretBackend>) {
         self.backends.insert(backend.name().to_owned(), backend);
+    }
+
+    /// Mount every vault registered in a [`neotales_vaults::Registry`] into this backend registry.
+    ///
+    /// Rejects invalid slugs or duplicate backend names so an external registry cannot silently
+    /// shadow an already-configured backend.
+    ///
+    /// # Errors
+    /// Returns an error string if any vault name is not a valid [`VaultSlug`] or collides with an
+    /// existing backend.
+    pub fn register_neotales_vaults(
+        &mut self,
+        registry: &neotales_vaults::Registry,
+    ) -> Result<usize, String> {
+        let names = registry.vault_names();
+        for name in &names {
+            if VaultSlug::parse(name).is_err() {
+                return Err(format!("invalid neotales-vaults slug '{name}'"));
+            }
+            if self.backends.contains_key(*name) {
+                return Err(format!("duplicate external backend '{name}'"));
+            }
+        }
+        let mut count = 0usize;
+        for name in names {
+            let client = registry
+                .client(name)
+                .map_err(|_| format!("missing neotales-vaults client '{name}'"))?
+                .clone();
+            self.backends.insert(
+                name.to_owned(),
+                Arc::new(NeotalesVaultsBackend::new(name, name, client)),
+            );
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Look up an explicitly configured backend by canonical slug.

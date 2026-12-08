@@ -43,7 +43,7 @@ pub use auth::{
 };
 pub use backends::{
     BackendError, BackendRegistry, BackendSummaryDto, ExternalSecretBackend, HttpJsonBackend,
-    MemoryBackend,
+    MemoryBackend, NeotalesVaultsBackend,
 };
 pub use config::{
     AgentProxySettings, AlertsSettings, CONFIG_FILE_VARIABLE, ExternalBackendSettings,

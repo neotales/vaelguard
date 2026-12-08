@@ -2851,6 +2851,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "metrics"
+version = "0.24.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
+dependencies = [
+ "portable-atomic",
+ "rapidhash",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3201,6 +3211,21 @@ dependencies = [
  "tokio",
  "tokio-util",
  "whoami",
+]
+
+[[package]]
+name = "neotales-vaults"
+version = "0.0.0-alpha.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f8540f7d34f259101768d76d8cd2ba59afeed542c6ae8cd59870d3f88cd5ee6"
+dependencies = [
+ "getrandom 0.4.4",
+ "metrics",
+ "neotales-resilience",
+ "neotales-retry",
+ "percent-encoding",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3933,6 +3958,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rapidhash"
+version = "4.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -5566,6 +5600,7 @@ dependencies = [
  "neotales-migration-postgres",
  "neotales-migration-sqlite",
  "neotales-notification-sinks",
+ "neotales-vaults",
  "reqwest 0.12.28",
  "rustls",
  "rustls-pki-types",

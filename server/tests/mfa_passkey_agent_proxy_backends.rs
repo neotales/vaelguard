@@ -694,3 +694,141 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
     assert_eq!(local_json["source"], "local_vault");
     assert_eq!(local_json["value"], raw_api_secret);
 }
+
+struct StubNeotalesDriver {
+    secrets: std::collections::BTreeMap<(String, String), String>,
+}
+
+impl neotales_vaults::Driver for StubNeotalesDriver {
+    fn supports(&self, capability: neotales_vaults::Capability) -> bool {
+        capability == neotales_vaults::Capability::GetSecret
+    }
+
+    fn get_secret(
+        &self,
+        vault: &str,
+        name: &str,
+        _options: &neotales_vaults::GetOptions,
+    ) -> neotales_vaults::Result<neotales_vaults::Response<neotales_vaults::SecretValue>> {
+        if name == "broken/upstream" {
+            return Err(neotales_vaults::Error::new(
+                neotales_vaults::ErrorKind::Provider,
+                "internal upstream provider stack trace",
+            ));
+        }
+        let Some(raw) = self.secrets.get(&(vault.to_owned(), name.to_owned())) else {
+            return Err(neotales_vaults::Error::new(
+                neotales_vaults::ErrorKind::NotFound,
+                "secret not found",
+            ));
+        };
+        Ok(neotales_vaults::Response {
+            value: neotales_vaults::SecretValue::new(raw.as_bytes().to_vec()),
+            metadata: neotales_vaults::Metadata::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
+    let mut secrets = std::collections::BTreeMap::new();
+    secrets.insert(
+        ("nv-ext".to_owned(), "db/password".to_owned()),
+        "nv-raw-secret-123".to_owned(),
+    );
+    secrets.insert(
+        ("nv-ext".to_owned(), "stripe/creds".to_owned()),
+        r#"{"api_key":"sk_nv_999","webhook":"whsec_nv_888"}"#.to_owned(),
+    );
+
+    let mut nv_registry = neotales_vaults::Registry::new();
+    nv_registry
+        .register(
+            "nv-ext",
+            neotales_vaults::Client::new(StubNeotalesDriver { secrets }),
+        )
+        .expect("register neotales-vaults driver");
+
+    let mut backend_reg = vaelguard_server::BackendRegistry::default();
+    assert_eq!(
+        backend_reg
+            .register_neotales_vaults(&nv_registry)
+            .expect("mount registry"),
+        1
+    );
+    let mounted = backend_reg.get("nv-ext").expect("mounted backend");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let settings = Settings::new(tmp.path().join("nv-adapter.sqlite"))
+        .with_key([0x88u8; 32])
+        .with_admin("nv@example.com", "CorrectHorseBatteryStaple!42")
+        .with_external_backend(mounted);
+    let app = app_with(settings).await.expect("boot app");
+    let mut admin =
+        SessionClient::sign_in(&app, "nv@example.com", "CorrectHorseBatteryStaple!42").await;
+
+    // 1. Listed with kind = "neotales_vaults", allow_writes = false.
+    let list = admin.get(&app, "/api/v1/backends").await;
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_json = body_json(list).await;
+    assert_eq!(list_json["backends"][0]["name"], "nv-ext");
+    assert_eq!(list_json["backends"][0]["kind"], "neotales_vaults");
+    assert_eq!(list_json["backends"][0]["allow_writes"], false);
+
+    // 2. Raw secret resolution through `vg://`.
+    let raw_resp = admin
+        .post(
+            &app,
+            "/api/v1/vg/resolve",
+            &json!({"uri": "vg://nv-ext/secrets/db/password"}),
+        )
+        .await;
+    assert_eq!(raw_resp.status(), StatusCode::OK);
+    let raw_json = body_json(raw_resp).await;
+    assert_eq!(raw_json["source"], "external_backend");
+    assert_eq!(raw_json["value"], "nv-raw-secret-123");
+
+    // 3. JSON field extraction via `#field`.
+    let field_resp = admin
+        .post(
+            &app,
+            "/api/v1/vg/resolve",
+            &json!({"uri": "vg://nv-ext/secrets/stripe/creds#api_key"}),
+        )
+        .await;
+    assert_eq!(field_resp.status(), StatusCode::OK);
+    assert_eq!(body_json(field_resp).await["value"], "sk_nv_999");
+
+    // 4. Missing field & missing secret map cleanly to 404.
+    let missing_field = admin
+        .post(
+            &app,
+            "/api/v1/vg/resolve",
+            &json!({"uri": "vg://nv-ext/secrets/stripe/creds#nope"}),
+        )
+        .await;
+    assert_eq!(missing_field.status(), StatusCode::NOT_FOUND);
+
+    let missing_secret = admin
+        .post(
+            &app,
+            "/api/v1/vg/resolve",
+            &json!({"uri": "vg://nv-ext/secrets/does/not/exist"}),
+        )
+        .await;
+    assert_eq!(missing_secret.status(), StatusCode::NOT_FOUND);
+
+    // 5. Upstream provider error returns 502 without leaking internal provider error text.
+    let broken = admin
+        .post(
+            &app,
+            "/api/v1/vg/resolve",
+            &json!({"uri": "vg://nv-ext/secrets/broken/upstream"}),
+        )
+        .await;
+    assert_eq!(broken.status(), StatusCode::BAD_GATEWAY);
+    let broken_body = axum::body::to_bytes(broken.into_body(), 64 * 1024)
+        .await
+        .expect("broken body");
+    assert!(!String::from_utf8_lossy(&broken_body).contains("stack trace"));
+}
