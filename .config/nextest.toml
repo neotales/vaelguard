@@ -1,0 +1,7 @@
+[profile.default]
+# Keep fast feedback while giving timing-sensitive 500ms daemon IPC tests exclusive runner cores
+# so sibling CPU-bound tests cannot starve the 500ms shell-export deadline on 2-vCPU CI runners.
+
+[[profile.default.overrides]]
+filter = 'test(=shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal)'
+threads-required = "num-cpus"

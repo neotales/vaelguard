@@ -56,3 +56,29 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = "warn"
 pedantic = "warn"
+
+# Optimize pure-Rust KDF and crypto primitives in dev/test builds so Argon2id/scrypt/PBKDF2/RSA
+# tests do not take minutes or starve timing-sensitive IPC tests on 2-vCPU CI runners.
+[profile.dev.package.argon2]
+opt-level = 2
+
+[profile.dev.package.blake2]
+opt-level = 2
+
+[profile.dev.package.scrypt]
+opt-level = 2
+
+[profile.dev.package.pbkdf2]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 2
+
+[profile.dev.package.aes-gcm]
+opt-level = 2
+
+[profile.dev.package.rsa]
+opt-level = 2
