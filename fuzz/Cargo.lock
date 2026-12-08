@@ -2970,9 +2970,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "neotales-age"
-version = "0.0.0-alpha.4"
+version = "0.0.0-alpha.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87fce14cfee449f248d0df2e9b1d97919427a5e7330eb88199fe3b19f6d519ee"
+checksum = "dde1f71d2bfab354e78f301430149db8a5c2b13fdf9878338ef82b64fff9e6a1"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -5701,9 +5701,9 @@ dependencies = [
 
 [[package]]
 name = "vaelx-auth"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37a4a9c74ea3c4e8549c2d96b8b7dc977bf30f1d3355bca7fa8dc12edc4ae8d1"
+checksum = "d0718fbc1c6caed10192de87f4359eb5bbcff717b7f8dd9631f4564f9be70ee3"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -5768,9 +5768,9 @@ dependencies = [
 
 [[package]]
 name = "vaelx-laravel-auth"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52a5c62cb7f1049516055fb47c5be1329a60425ac5bd4d85f3a0598b7d86b19e"
+checksum = "49a1c7e229d6d7f184f2f6222728e5dd3895796c3652a443bf99b6c86577b3a0"
 dependencies = [
  "async-trait",
  "laravel-rust",

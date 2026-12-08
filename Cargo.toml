@@ -23,7 +23,7 @@ authors = ["Neotales"]
 [workspace.dependencies]
 base64 = "0.22"
 laravel-rust = { version = "=0.2.0", default-features = false }
-neotales-age = "0.0.0-alpha.4"
+neotales-age = "0.0.0-alpha.5"
 neotales-config = "0.0.0-alpha.0"
 neotales-dbapi = { version = "0.0.0-alpha.3", features = ["macros", "time", "uuid"] }
 neotales-dbapi-postgres = "0.0.0-alpha.3"
@@ -39,11 +39,11 @@ url = "2.5.9"
 vaelx-audit = "0.0.0-alpha.1"
 vaelx-audit-core = "0.0.0-alpha.1"
 vaelx-audit-sink-dbapi = "0.0.0-alpha.1"
-vaelx-auth = "0.0.0-alpha.1"
+vaelx-auth = "0.0.0-alpha.2"
 vaelx-auth-core = "0.0.0-alpha.1"
 vaelx-auth-store-postgres = "0.0.0-alpha.1"
 vaelx-auth-store-sqlite = "0.0.0-alpha.1"
-vaelx-laravel-auth = "0.0.0-alpha.1"
+vaelx-laravel-auth = "0.0.0-alpha.2"
 vaelx-laravel-config = "0.0.0-alpha.1"
 vaelx-laravel-dbapi = "0.0.0-alpha.1"
 vaelx-laravel-resilience = "0.0.0-alpha.1"
