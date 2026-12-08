@@ -6,11 +6,14 @@
 //! `vaelx-laravel-auth` (`vaelx-auth`), `vaelx-laravel-resilience`, `vaelx-audit`,
 //! and `neotales-notification-sinks`.
 
+pub mod agent_proxy;
 mod app;
 mod audit;
 mod auth;
+pub mod backends;
 pub mod config;
 pub mod lifecycle;
+pub mod mfa_passkey;
 pub mod models;
 pub mod otel;
 pub mod proxy;
@@ -23,6 +26,11 @@ mod vault_auth;
 mod vault_query;
 mod vault_state;
 
+pub use agent_proxy::{
+    AgentProxyRequest, ProxyHeaderInjection, REDACTED_MARKER, ValidatedProxyTarget,
+    is_forbidden_upstream_ip, parse_agent_proxy_request, scrub_secrets_from_text,
+    validate_proxy_target_url,
+};
 pub use app::{
     AUTH_MIGRATION_LEDGER, BuiltApp, VaultServiceProvider, app_with_handles, build_laravel_app,
 };
@@ -33,10 +41,18 @@ pub use audit::{
 pub use auth::{
     DEFAULT_DATABASE, DigestKey, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with,
 };
+pub use backends::{
+    BackendError, BackendRegistry, BackendSummaryDto, ExternalSecretBackend, HttpJsonBackend,
+    MemoryBackend,
+};
 pub use config::{
-    AlertsSettings, CONFIG_FILE_VARIABLE, ExternalBackendSettings, LISTEN_ADDR_VARIABLE,
-    LoggingSettings, RateLimitSettings, ServerConfig, TlsSettings, WebhookSinkSettings,
-    validate_outbound_url,
+    AgentProxySettings, AlertsSettings, CONFIG_FILE_VARIABLE, ExternalBackendSettings,
+    LISTEN_ADDR_VARIABLE, LoggingSettings, RateLimitSettings, ServerConfig, TlsSettings,
+    WebhookSinkSettings, validate_outbound_url,
+};
+pub use mfa_passkey::{
+    MFA_KEY_ID, ProofDelivery, ProofDeliveryEvent, ProofPurpose, SharedProofDelivery,
+    derive_mfa_key, passkey_signing_digest,
 };
 // The header, auth-channel, query, email, proxy, trace, and hex parsers are public so the fuzz targets can call them.
 pub use auth::{

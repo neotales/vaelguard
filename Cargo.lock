@@ -2226,7 +2226,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "shlex",
  "signal-hook",
@@ -2491,7 +2491,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "subtle",
  "sync_wrapper",
@@ -4514,6 +4514,17 @@ dependencies = [
 
 [[package]]
 name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -5402,7 +5413,7 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "subtle",
  "tempfile",
@@ -5505,7 +5516,7 @@ dependencies = [
  "poly1305",
  "rsa",
  "sec1",
- "sha1",
+ "sha1 0.11.0",
  "sha2 0.11.3",
  "spki",
  "subtle",
@@ -5540,6 +5551,7 @@ dependencies = [
  "neotales-migration-sqlite",
  "neotales-notification-sinks",
  "rcgen",
+ "reqwest 0.12.28",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -5688,12 +5700,16 @@ version = "0.0.0-alpha.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37a4a9c74ea3c4e8549c2d96b8b7dc977bf30f1d3355bca7fa8dc12edc4ae8d1"
 dependencies = [
+ "aes-gcm",
  "argon2",
  "base64 0.22.1",
  "bcrypt",
  "blake3",
  "getrandom 0.4.4",
+ "hmac 0.12.1",
  "serde_json",
+ "sha1 0.10.7",
+ "subtle",
  "time",
  "tokio",
  "uuid",

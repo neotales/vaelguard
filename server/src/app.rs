@@ -44,6 +44,7 @@ use vaelx_laravel_dbapi::{DbapiConfig, DbapiConnectionConfig, DbapiExt, DbapiMan
 use vaelx_laravel_resilience::ResilienceServiceProvider;
 use zeroize::Zeroizing;
 
+use crate::agent_proxy::{MAX_AGENT_PROXY_BODY_BYTES, post_agent_http_proxy};
 use crate::audit::{VaelxAuditHook, build_alert_handle_from_config, build_audit_pipeline};
 use crate::auth::{
     DATABASE_URL_VARIABLE, DigestKey, KEY_VARIABLE, Settings, StartupError,
@@ -51,6 +52,7 @@ use crate::auth::{
     bootstrap_sqlite, decode_hex, host_allowlist, load_or_create_key, mount_hardened_auth_routes,
     security_headers,
 };
+use crate::backends::BackendRegistry;
 use crate::config::CONFIG_FILE_VARIABLE;
 use crate::proxy::TrustedProxySet;
 use crate::schema::{vaelguard_audit_sink_module, vaelguard_bootstrap_module};
@@ -529,6 +531,12 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         TrustedProxySet::parse_list(settings.trusted_proxies())
             .map_err(|_| StartupError::Key("invalid trusted_proxies CIDR configuration"))?,
     );
+    let mut backend_registry = BackendRegistry::from_settings(settings.backends())
+        .map_err(|_| StartupError::Key("invalid external backend configuration"))?;
+    for extra in settings.extra_backends() {
+        backend_registry.register(Arc::clone(extra));
+    }
+    let backends = Arc::new(backend_registry);
 
     let allowed_origins: Arc<[String]> = Arc::from(settings.allowed_origins().to_vec());
     let vault_state = VaultServerState::new(
@@ -546,6 +554,8 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         alert_handle.clone(),
         trusted_proxies,
         settings.auto_lock_secs(),
+        backends,
+        settings.agent_proxy().clone(),
     );
     if let Some(k) = vault_state.lock_key.read().await.as_ref()
         && vault_state
@@ -630,10 +640,20 @@ pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupErr
         alert_handle.clone(),
     );
     let vault_router = vault_api_router(vault_state.clone());
+    let agent_proxy_router = Router::new()
+        .route(
+            "/api/v1/agent/proxy",
+            axum::routing::post(post_agent_http_proxy),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            MAX_AGENT_PROXY_BODY_BYTES,
+        ))
+        .with_state(vault_state.clone());
 
     let router = laravel_app
         .into_router()
         .merge(vault_router)
+        .merge(agent_proxy_router)
         .layer(middleware::from_fn_with_state(
             rate_limit_state,
             gcra_rate_limit_middleware,

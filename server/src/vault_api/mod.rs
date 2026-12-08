@@ -64,6 +64,7 @@ use crate::vault_query::{
 };
 use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
 
+mod agent;
 mod audit_sync;
 mod common;
 mod folders;
@@ -73,6 +74,10 @@ mod links_grants;
 mod system;
 mod vaults;
 
+use agent::{
+    create_agent_token, delete_agent_policy, delete_agent_token, list_agent_policies,
+    list_agent_tokens, list_backends, post_vg_resolve, upsert_agent_policy,
+};
 use audit_sync::{list_audit, list_changes, verify_audit_chain};
 use common::{
     authorize_vault, fail, fmt_ts, has_effective_capability, id_param, is_role_owner,
@@ -257,6 +262,22 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
             get(list_grants).post(create_grant),
         )
         .route("/vaults/{vault_id}/grants/{grant_id}", delete(delete_grant))
+        .route(
+            "/vaults/{vault_id}/agent-policies",
+            get(list_agent_policies).post(upsert_agent_policy),
+        )
+        .route(
+            "/vaults/{vault_id}/agent-policies/{policy_id}",
+            delete(delete_agent_policy),
+        )
+        .route(
+            "/vaults/{vault_id}/agent-tokens",
+            get(list_agent_tokens).post(create_agent_token),
+        )
+        .route(
+            "/vaults/{vault_id}/agent-tokens/{token_id}",
+            delete(delete_agent_token),
+        )
         .route("/vaults/{vault_id}/changes", get(list_changes));
 
     let vaults_router = mount_typed_routes(vaults_router).layer(middleware::from_fn_with_state(
@@ -285,6 +306,22 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/members", get(list_members))
         .route("/members/{user_id}/roles", post(assign_member_role))
         .route("/members/{user_id}/roles/{role}", delete(remove_member_role))
+        // TOTP MFA and Pure-Rust Passkeys
+        .route("/mfa/enroll", post(crate::mfa_passkey::post_mfa_enroll))
+        .route("/mfa/confirm", post(crate::mfa_passkey::post_mfa_confirm))
+        .route("/mfa/recovery", post(crate::mfa_passkey::post_mfa_recovery))
+        .route("/passkeys", get(crate::mfa_passkey::get_list_passkeys))
+        .route(
+            "/passkeys/register/begin",
+            post(crate::mfa_passkey::post_passkey_register_begin),
+        )
+        .route(
+            "/passkeys/register/finish",
+            post(crate::mfa_passkey::post_passkey_register_finish),
+        )
+        // External vg:// backends and canonical resolver
+        .route("/backends", get(list_backends))
+        .route("/vg/resolve", post(post_vg_resolve))
         // System status (accessible to authenticated vault:read users) and admin lock/unlock
         .route("/system/status", get(get_system_status))
         .route("/audit", get(list_audit))

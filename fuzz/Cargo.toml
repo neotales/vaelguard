@@ -101,6 +101,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "agent_proxy_and_inject_parser"
+path = "fuzz_targets/agent_proxy_and_inject_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "key_import_parsers"
 path = "fuzz_targets/key_import_parsers.rs"
 test = false

@@ -85,6 +85,7 @@ fn is_auth_sensitive_path(path: &str) -> bool {
             | "/api/v1/passkey/login/finish"
     ) || path.starts_with("/mfa/")
         || path.starts_with("/passkey/")
+        || path.starts_with("/passkeys/")
 }
 
 fn is_rate_limited_path(path: &str) -> bool {

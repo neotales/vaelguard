@@ -20,6 +20,7 @@ argon2 = "0.6"
 async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.22.1"
+ed25519-dalek = "3.0.0"
 getrandom = "0.4"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
@@ -33,6 +34,7 @@ neotales-migration.workspace = true
 neotales-migration-postgres.workspace = true
 neotales-migration-sqlite.workspace = true
 neotales-notification-sinks = { workspace = true, features = ["webhook"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2.2"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -55,18 +57,17 @@ vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
 vaelx-audit.workspace = true
 vaelx-audit-core.workspace = true
 vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite", "postgres"] }
-vaelx-auth = { workspace = true, features = ["password", "session", "apikeys"] }
+vaelx-auth = { workspace = true, features = ["password", "session", "apikeys", "mfa"] }
 vaelx-auth-core = { workspace = true, features = ["password", "session"] }
-vaelx-auth-store-postgres = { workspace = true, features = ["password", "session"] }
-vaelx-auth-store-sqlite.workspace = true
-vaelx-laravel-auth = { workspace = true, features = ["sqlite", "postgres", "password", "session", "apikeys"] }
+vaelx-auth-store-postgres = { workspace = true, features = ["password", "session", "mfa"] }
+vaelx-auth-store-sqlite = { workspace = true, features = ["bundled", "password", "session", "mfa", "passkey"] }
+vaelx-laravel-auth = { workspace = true, features = ["sqlite", "postgres", "password", "session", "apikeys", "mfa"] }
 vaelx-laravel-config.workspace = true
 vaelx-laravel-dbapi = { workspace = true, features = ["sqlite", "postgres"] }
 vaelx-laravel-resilience.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-ed25519-dalek = "3.0.0"
 http-body-util = "0.1.5"
 rcgen = "0.14"
 tempfile = "3.24"
