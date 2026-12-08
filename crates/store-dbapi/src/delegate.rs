@@ -290,6 +290,15 @@ macro_rules! delegate_vault_store {
             async fn list_server_kek_slots(&self, tenant_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultKeySlot>, ::vaelguard_core::StoreError> {
                 self.$field.list_server_kek_slots(tenant_id).await
             }
+            async fn rewrap_server_kek_slots(
+                &self,
+                tenant_id: ::vaelguard_core::Id,
+                updates: &[(::vaelguard_core::Id, u64, Vec<u8>)],
+                now: ::vaelguard_core::Timestamp,
+                audit: Option<::vaelguard_core::VaultAuditInput>,
+            ) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.rewrap_server_kek_slots(tenant_id, updates, now, audit).await
+            }
             async fn revoke_key_slot(
         &self,
         tenant_id: ::vaelguard_core::Id,

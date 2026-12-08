@@ -144,6 +144,8 @@ where
     }
 
     let built = app_with_handles(settings).await?;
+    let (autolock_tx, autolock_rx) = tokio::sync::watch::channel(false);
+    let autolock_handle = built.vault_state.clone().spawn_auto_lock_task(autolock_rx);
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .map_err(StartupError::Listen)?;
@@ -152,6 +154,7 @@ where
     tracing::info!(
         listen_addr = %bound_addr,
         tls = tls_config.is_some(),
+        auto_lock_secs = built.vault_state.auto_lock_secs,
         "vaelguard-server listening"
     );
 
@@ -168,6 +171,11 @@ where
         .with_graceful_shutdown(shutdown)
         .await
     };
+
+    let _ = autolock_tx.send(true);
+    if let Some(handle) = autolock_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
 
     run_graceful_shutdown(
         &built,

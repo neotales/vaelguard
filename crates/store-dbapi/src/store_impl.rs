@@ -1217,6 +1217,70 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         rows.iter().map(row_to_key_slot).collect()
     }
 
+    async fn rewrap_server_kek_slots(
+        &self,
+        tenant_id: Id,
+        updates: &[(Id, u64, Vec<u8>)],
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let mut session = self.acquire_session().await?;
+        let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
+
+        let count_params = [id(tenant_id)];
+        let count_row = tx
+            .fetch_first_async(
+                "SELECT COUNT(*) AS cnt FROM vault_key_slot \
+                 WHERE tenant_id = ? AND principal_kind = 'server_kek' AND status <> 'revoked'",
+                QueryOptions::new()
+                    .bind_all(&count_params)
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::Store)?;
+        let live_count = read_u64(&count_row, "cnt")?;
+        let expected_count = u64::try_from(updates.len()).map_err(|_| StoreError::Invalid)?;
+        if live_count != expected_count {
+            return Err(StoreError::Conflict);
+        }
+
+        let now_p = ts_p(now)?;
+        let mut rewrapped_count = 0u64;
+        for (slot_id, expected_row_version, new_wrapped_dek) in updates {
+            if new_wrapped_dek.len() < 62 {
+                return Err(StoreError::Invalid);
+            }
+            let params = [
+                bytes(new_wrapped_dek),
+                now_p.clone(),
+                id(tenant_id),
+                id(*slot_id),
+                u64_p(*expected_row_version)?,
+            ];
+            let affected = tx
+                .execute_async(
+                    "UPDATE vault_key_slot \
+                     SET wrapped_dek = ?, updated_at = ?, row_version = row_version + 1 \
+                     WHERE tenant_id = ? AND id = ? AND principal_kind = 'server_kek' \
+                       AND status <> 'revoked' AND row_version = ?",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected != 1 {
+                return Err(StoreError::Conflict);
+            }
+            rewrapped_count += 1;
+        }
+
+        if let Some(a) = audit {
+            insert_audit_in_tx(&mut tx, a).await?;
+        }
+        tx.commit_async().await.map_err(map_db_error)?;
+        Ok(rewrapped_count)
+    }
+
     async fn revoke_key_slot(
         &self,
         tenant_id: Id,

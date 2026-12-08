@@ -94,6 +94,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "quorum_share_parser"
+path = "fuzz_targets/quorum_share_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "key_import_parsers"
 path = "fuzz_targets/key_import_parsers.rs"
 test = false

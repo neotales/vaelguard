@@ -4,6 +4,8 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use axum::Json;
@@ -12,13 +14,15 @@ use axum::response::{IntoResponse, Response};
 use neotales_notification_sinks::{AlertHandle, Severity};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use vaelguard_core::api::{DbModeDto, SystemStatusDto};
 use vaelguard_core::{
     AuditOutcome, Id, KeyBytes, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
     VaultAuditInput, VaultStore, floor_micros,
 };
-use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelguard_seal::{
+    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+};
 use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
 use vaelx_audit::AuditPipeline;
 use vaelx_laravel_auth::SharedAuthStore;
@@ -27,6 +31,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::audit::notify_security_event;
 use crate::auth::{DigestKey, constant_time_eq};
 use crate::proxy::TrustedProxySet;
+use crate::quorum::QuorumUnlockSession;
 use crate::vault_auth::CallerContext;
 
 /// Default `kek_id` used when `unlock` omits an explicit key label.
@@ -84,6 +89,12 @@ pub struct VaultServerState {
     pub alert_handle: AlertHandle,
     /// Validated reverse-proxy CIDR allowlist for safe client IP resolution.
     pub trusted_proxies: Arc<TrustedProxySet>,
+    /// Idle auto-lock timeout in seconds (`0` disables idle auto-lock).
+    pub auto_lock_secs: u64,
+    /// Unix epoch seconds of the most recent unlock/rotation/authenticated vault operation.
+    last_activity_unix_secs: Arc<AtomicU64>,
+    /// In-memory bounded-TTL Shamir quorum unlock accumulator.
+    pub quorum: Arc<Mutex<QuorumUnlockSession>>,
 }
 
 impl fmt::Debug for VaultServerState {
@@ -107,6 +118,27 @@ pub enum UnlockError {
     Internal,
 }
 
+/// Error returned when rotating the server master KEK fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RotateKekError {
+    /// Server is currently locked.
+    Locked,
+    /// Invalid new `kek_id` or malformed input.
+    InvalidInput,
+    /// Presented current KEK does not match the active unlocked KEK.
+    InvalidCurrentKey,
+    /// Concurrent vault/slot modification detected; retry rotation.
+    Conflict,
+    /// Underlying crypto or store error.
+    Internal,
+}
+
+fn unix_secs_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl VaultServerState {
     /// Create new shared state, optionally pre-unlocked with `initial_kek`.
     #[must_use]
@@ -125,6 +157,7 @@ impl VaultServerState {
         audit_pipeline: Arc<AuditPipeline>,
         alert_handle: AlertHandle,
         trusted_proxies: Arc<TrustedProxySet>,
+        auto_lock_secs: u64,
     ) -> Self {
         let initial = initial_kek.map(|kek| ServerLockKey {
             kek_id: DEFAULT_KEK_ID.to_owned(),
@@ -144,7 +177,83 @@ impl VaultServerState {
             audit_pipeline,
             alert_handle,
             trusted_proxies,
+            auto_lock_secs,
+            last_activity_unix_secs: Arc::new(AtomicU64::new(unix_secs_now())),
+            quorum: Arc::new(Mutex::new(QuorumUnlockSession::default())),
         }
+    }
+
+    /// Record recent vault activity so the idle auto-lock timer resets.
+    pub fn touch_activity(&self) {
+        self.last_activity_unix_secs
+            .store(unix_secs_now(), Ordering::Release);
+    }
+
+    /// Override `last_activity_unix_secs` (for deterministic auto-lock testing).
+    pub fn set_last_activity_for_test(&self, unix_secs: u64) {
+        self.last_activity_unix_secs
+            .store(unix_secs, Ordering::Release);
+    }
+
+    /// Lock and zeroize the server KEK if `auto_lock_secs > 0` and idle time has elapsed.
+    /// Returns `true` if an unlocked KEK was auto-locked.
+    pub async fn check_and_apply_idle_autolock(&self) -> bool {
+        if self.auto_lock_secs == 0 {
+            return false;
+        }
+        let now = unix_secs_now();
+        let last = self.last_activity_unix_secs.load(Ordering::Acquire);
+        if now.saturating_sub(last) < self.auto_lock_secs {
+            return false;
+        }
+        let mut guard = self.lock_key.write().await;
+        // Re-check inside the write lock in case a request just touched activity.
+        let latest = self.last_activity_unix_secs.load(Ordering::Acquire);
+        if unix_secs_now().saturating_sub(latest) < self.auto_lock_secs {
+            return false;
+        }
+        let was_unlocked = guard.take().is_some();
+        drop(guard);
+        if was_unlocked {
+            self.quorum.lock().await.reset();
+            notify_security_event(
+                &self.alert_handle,
+                Severity::Info,
+                "vault.auto_locked",
+                "Vault idle auto-locked",
+                "Server master KEK automatically locked and zeroized after idle timeout",
+            );
+        }
+        was_unlocked
+    }
+
+    /// Spawn a background task checking idle auto-lock until `cancel` receives `true`.
+    #[must_use]
+    pub fn spawn_auto_lock_task(
+        self,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.auto_lock_secs == 0 {
+            return None;
+        }
+        let tick_secs = (self.auto_lock_secs / 4).clamp(1, 30);
+        Some(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(tick_secs));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = cancel.changed() => {
+                        if changed.is_err() || *cancel.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        let _ = self.check_and_apply_idle_autolock().await;
+                    }
+                }
+            }
+        }))
     }
 
     /// Execute a dialect-rewritten query returning the first row on `auth_pool`.
@@ -457,6 +566,8 @@ impl VaultServerState {
             kek_id,
             kek: candidate_kek,
         });
+        drop(guard);
+        self.touch_activity();
         notify_security_event(
             &self.alert_handle,
             Severity::Info,
@@ -494,6 +605,8 @@ impl VaultServerState {
             })
             .await?;
         let _dropped = guard.take();
+        drop(guard);
+        self.quorum.lock().await.reset();
         notify_security_event(
             &self.alert_handle,
             Severity::Info,
@@ -508,7 +621,134 @@ impl VaultServerState {
     /// idle auto-lock. Returns `true` if a KEK was active before locking.
     pub async fn lock_on_shutdown(&self) -> bool {
         let mut guard = self.lock_key.write().await;
-        guard.take().is_some()
+        let was_unlocked = guard.take().is_some();
+        drop(guard);
+        self.quorum.lock().await.reset();
+        was_unlocked
+    }
+
+    /// Atomically rotate the active server master KEK (`current_kek` -> `new_kek` under
+    /// `new_kek_id`), re-wrapping every non-revoked `ServerKek` key slot across all vaults
+    /// in the tenant inside a single write transaction.
+    ///
+    /// # Errors
+    /// Returns [`RotateKekError`] if locked, `current_kek` does not match, `new_kek_id` is
+    /// invalid, a concurrent vault/slot change caused a conflict, or sealing/persistence fails.
+    #[allow(clippy::too_many_lines)]
+    pub async fn rotate_kek(
+        &self,
+        current_kek: &KeyBytes,
+        new_kek_id: String,
+        new_kek: KeyBytes,
+        caller: &CallerContext,
+    ) -> Result<u64, RotateKekError> {
+        Self::validate_kek_id(&new_kek_id).map_err(|_| RotateKekError::InvalidInput)?;
+
+        let mut guard = self.lock_key.write().await;
+        let Some(active) = guard.as_ref() else {
+            return Err(RotateKekError::Locked);
+        };
+        if !constant_time_eq(active.kek.expose(), current_kek.expose()) {
+            return Err(RotateKekError::InvalidCurrentKey);
+        }
+
+        let slots = self
+            .vault_store
+            .list_server_kek_slots(self.tenant_id)
+            .await
+            .map_err(|_| RotateKekError::Internal)?;
+
+        let mut updates = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            let aad = ContextAad::key_slot(
+                slot.tenant_id,
+                slot.vault_id,
+                slot.slot_layer,
+                slot.id,
+                slot.dek_id,
+                slot.dek_epoch,
+                slot.principal_kind,
+                slot.principal_id,
+                slot.recipient_key_id,
+            )
+            .map_err(|_| RotateKekError::Internal)?;
+
+            let (_hdr, plaintext) = VgEnvelope::open(
+                KeyMaterial::Symmetric(&active.kek),
+                KeyKind::SymmetricKey,
+                &OpenLimits::standard(),
+                &aad,
+                &slot.wrapped_dek,
+            )
+            .map_err(|_| RotateKekError::Internal)?;
+
+            let Payload::WrappedDek(wrapped_dek) =
+                PayloadCodec::decode(plaintext.expose()).map_err(|_| RotateKekError::Internal)?
+            else {
+                return Err(RotateKekError::Internal);
+            };
+
+            let encoded = PayloadCodec::encode(&Payload::WrappedDek(wrapped_dek))
+                .map_err(|_| RotateKekError::Internal)?;
+            let ext = HeaderExt {
+                kek_id: Some(new_kek_id.clone()),
+                dek_id: Some(slot.dek_id),
+                dek_epoch: Some(slot.dek_epoch),
+                slot_id: Some(slot.id),
+                ..HeaderExt::default()
+            };
+            let rewrapped = VgEnvelope::seal(
+                &SealConfig::symmetric_default(),
+                KeyMaterial::Symmetric(&new_kek),
+                &ext,
+                &aad,
+                encoded.expose(),
+            )
+            .map_err(|_| RotateKekError::Internal)?;
+            updates.push((slot.id, slot.row_version, rewrapped));
+        }
+
+        let now = floor_micros(Timestamp::now_utc()).map_err(|_| RotateKekError::Internal)?;
+        let audit = VaultAuditInput {
+            id: Id::now_v7(),
+            tenant_id: Some(self.tenant_id),
+            vault_id: None,
+            actor_kind: caller.principal_kind,
+            actor_id: Some(caller.user_id),
+            token_id: caller.token_id,
+            action: "system.rotate_kek".to_owned(),
+            subject_kind: Some("server_kek".to_owned()),
+            subject_id: None,
+            outcome: AuditOutcome::Ok,
+            ip: caller.ip.clone(),
+            user_agent: caller.user_agent.clone(),
+            detail_code: Some(format!("kek_id={new_kek_id}")),
+            created_at: now,
+        };
+
+        let rotated = self
+            .vault_store
+            .rewrap_server_kek_slots(self.tenant_id, &updates, now, Some(audit))
+            .await
+            .map_err(|err| match err {
+                StoreError::Conflict => RotateKekError::Conflict,
+                _ => RotateKekError::Internal,
+            })?;
+
+        *guard = Some(ServerLockKey {
+            kek_id: new_kek_id,
+            kek: new_kek,
+        });
+        drop(guard);
+        self.touch_activity();
+        notify_security_event(
+            &self.alert_handle,
+            Severity::Warn,
+            "vault.kek_rotated",
+            "Server KEK rotated",
+            &format!("Atomically re-wrapped {rotated} server KEK slots"),
+        );
+        Ok(rotated)
     }
 
     /// Name of the session cookie (`neotales.session` or `__Host-neotales.session`).

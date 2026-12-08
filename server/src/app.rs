@@ -545,6 +545,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         Arc::clone(&audit_pipeline),
         alert_handle.clone(),
         trusted_proxies,
+        settings.auto_lock_secs(),
     );
     if let Some(k) = vault_state.lock_key.read().await.as_ref()
         && vault_state

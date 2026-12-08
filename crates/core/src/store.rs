@@ -613,6 +613,23 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
+    /// Atomically replace `wrapped_dek` on every non-revoked `server_kek` `vault_key_slot` row
+    /// for `tenant_id` during a server KEK rotation.
+    ///
+    /// Each entry in `updates` is `(slot_id, expected_row_version, new_wrapped_dek)`.
+    /// Implementations MUST reject with [`StoreError::Conflict`] if any non-revoked `server_kek`
+    /// slot was concurrently created or modified so no partial rotation can ever commit.
+    async fn rewrap_server_kek_slots(
+        &self,
+        tenant_id: Id,
+        updates: &[(Id, u64, Vec<u8>)],
+        now: Timestamp,
+        audit: Option<VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        let _ = (tenant_id, updates, now, audit);
+        Err(StoreError::Unsupported)
+    }
+
     /// Revoke a `vault_key_slot` row; returns `sync_seq`.
     async fn revoke_key_slot(
         &self,

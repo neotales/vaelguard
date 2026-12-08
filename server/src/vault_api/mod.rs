@@ -93,7 +93,10 @@ use items::{
 };
 pub use links_grants::parse_composite_link_id;
 use links_grants::{create_grant, create_link, delete_grant, delete_link, list_grants, list_links};
-use system::{get_system_status, post_system_lock, post_system_unlock};
+use system::{
+    get_system_status, post_system_lock, post_system_quorum_init, post_system_quorum_reset,
+    post_system_quorum_share, post_system_rotate_kek, post_system_unlock,
+};
 use vaults::{
     create_vault, delete_vault, list_vaults, unwrap_vault_server_key,
     unwrap_vault_server_key_with_id,
@@ -122,6 +125,7 @@ async fn require_unlocked_middleware(
     if state.is_locked().await {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_locked");
     }
+    state.touch_activity();
     next.run(request).await
 }
 
@@ -137,8 +141,13 @@ async fn require_system_admin_middleware(
         return resp;
     }
     if !caller.is_admin {
-        let action = if request.uri().path().ends_with("/lock") {
+        let path = request.uri().path();
+        let action = if path.ends_with("/lock") {
             "system.lock"
+        } else if path.ends_with("/rotate-kek") {
+            "system.rotate_kek"
+        } else if path.contains("/quorum/") {
+            "system.quorum"
         } else {
             "system.unlock"
         };
@@ -258,6 +267,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
     let system_admin_router = Router::new()
         .route("/system/unlock", post(post_system_unlock))
         .route("/system/lock", post(post_system_lock))
+        .route("/system/rotate-kek", post(post_system_rotate_kek))
+        .route("/system/quorum/init", post(post_system_quorum_init))
+        .route("/system/quorum/share", post(post_system_quorum_share))
+        .route("/system/quorum/reset", post(post_system_quorum_reset))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_system_admin_middleware,
