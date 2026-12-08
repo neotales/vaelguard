@@ -35,7 +35,7 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
 
 #[tokio::test]
 async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let db_path = dir.path().join("default.vgdb");
     let pw = SecretBytes::from_slice(b"correct-horse-vgdb1-default");
     let factors = [LocalFactorInput::Password(&pw)];
@@ -102,7 +102,7 @@ async fn vgdb1_default_init_unlock_mutate_reload_and_zero_sidecars() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let fips_path = dir.path().join("fips.vgdb");
     let std_path = dir.path().join("std.vgdb");
     let pw = SecretBytes::from_slice(b"correct-horse-fips-mode-99");
@@ -474,7 +474,7 @@ async fn vgdb1_fips_suite2_and_comprehensive_fips_disallowed_enforcement() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_items() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let plain_std = dir.path().join("legacy-std.vgdb");
     let plain_bad = dir.path().join("legacy-ed25519.vgdb");
     let pw = SecretBytes::from_slice(b"legacy-plaintext-password-01");
@@ -606,7 +606,7 @@ async fn seal_plaintext_vgdb_upgrades_standard_and_fips_and_rejects_non_fips_ite
 
 #[tokio::test]
 async fn vgdb1_concurrent_writer_generation_cas_conflict() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let db_path = dir.path().join("cas.vgdb");
     let pw = SecretBytes::from_slice(b"concurrent-cas-password-11");
     let factors = [LocalFactorInput::Password(&pw)];
@@ -690,7 +690,7 @@ async fn vgdb1_concurrent_writer_generation_cas_conflict() {
 
 #[tokio::test]
 async fn merge_vgdb_with_options_require_fips_enforced() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let src_path = dir.path().join("src-std.vgdb");
     let dst_path = dir.path().join("dst-fips.vgdb");
     let pw = SecretBytes::from_slice(b"merge-fips-test-pw");
@@ -775,7 +775,7 @@ EMPTY_VAL=\n";
 
 #[test]
 fn shell_trust_store_toml_parser_and_env_blocklist_enforce_boundaries() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("project");
     let sub_dir = cfg_dir.join("nested");
     std::fs::create_dir_all(&sub_dir).unwrap();
@@ -910,7 +910,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
     };
     use vaelguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
 
     // Item 1: fixed slot wire budget is 28 bytes (matching seal/src/vgdb1.rs), so exact
     // MAX_VGDB1_HEADER_BYTES is accepted & matches `seal_vgdb1_container`, and +1 byte fails
@@ -1237,7 +1237,7 @@ async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
         .expect("set_secret");
     clip_explicit.clear_now().await.expect("clear_now");
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let vgdb_path = dir.path().join("m6-backup.vgdb");
     let pw = SecretBytes::from_slice(b"m6-backup-passphrase-2026");
     let client = LocalVaultClient::init_with_options(
@@ -1298,5 +1298,17 @@ async fn m6_astra_hardening_clipboard_backup_litestream_and_shell_trust() {
             Err(ClientError::InvalidInput(_))
         ));
         std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
     }
 }

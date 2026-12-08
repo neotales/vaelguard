@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use neotales_age::AgeKey;
 use serde_json::Value;
-use tempfile::tempdir;
 use vaelguard_client::{ClipboardBackend as _, InMemoryClipboard};
 use vaelguard_core::{KeyBodyFormat, KeyKind, KeyUsage, SecretBytes};
 use vaelguard_daemon::{DaemonConfig, DaemonServer};
@@ -133,7 +132,7 @@ fn make_1x1_png(rgba: [u8; 4]) -> Vec<u8> {
 
 #[test]
 fn zero_typing_init_profiles_and_short_aliases() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let env = IsolatedEnv {
@@ -367,7 +366,7 @@ fn zero_typing_init_profiles_and_short_aliases() {
 
 #[test]
 fn gen_otp_and_offline_leak() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let env = IsolatedEnv {
@@ -561,7 +560,7 @@ fn gen_otp_and_offline_leak() {
 
 #[test]
 fn groups_tags_fields_files_icons_and_passkeys() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let env = IsolatedEnv {
@@ -946,7 +945,7 @@ fn groups_tags_fields_files_icons_and_passkeys() {
 
 #[test]
 fn age_export_import_and_vgdb_merge() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let env = IsolatedEnv {
@@ -1170,7 +1169,7 @@ fn age_export_import_and_vgdb_merge() {
 
 #[test]
 fn daemon_unlock_passwordless_agent_exec_and_lock() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let rt_dir = dir.path().join("rt");
@@ -1614,7 +1613,7 @@ fn build_x509_cert_der_test(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> V
 
 #[test]
 fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let env = IsolatedEnv {
@@ -2231,4 +2230,16 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
     );
     assert_ok(&out, "reveal cascaded secret path");
     assert_eq!(out.stdout, b"sk_live_v1");
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

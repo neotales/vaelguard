@@ -692,7 +692,7 @@ fn local_unlock_input_validation_guards() {
 #[cfg(unix)]
 #[test]
 fn keyfile_rejects_symlinks_sockets_and_fifos_without_blocking() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let real_kf = dir.path().join("real.key");
     std::fs::write(&real_kf, vec![0x5Au8; 64]).expect("write real keyfile");
 
@@ -922,7 +922,7 @@ fn breach_offline_search_and_hibp_padded_range_parser() {
     );
 
     // Offline sorted hashlist binary search (first, middle, last, absent)
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let hashlist = dir.path().join("pwned.txt");
     let full_target = format!("{}{suffix_str}", split.prefix());
     let contents = format!(
@@ -1196,4 +1196,16 @@ fn factor_manifest_encode_validation_guards() {
         }],
     };
     assert!(weak_pw_manifest.encode().is_err());
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

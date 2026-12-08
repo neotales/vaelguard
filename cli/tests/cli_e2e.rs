@@ -13,9 +13,28 @@ use std::process::{Command, Output, Stdio};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::Value;
-use tempfile::tempdir;
 use tokio::net::TcpListener;
 use vaelguard_server::{KEY_LEN, Settings, app_with};
+
+fn build_probe(dir: &std::path::Path) -> std::path::PathBuf {
+    let output = dir.join(if cfg!(windows) {
+        "cli-probe.exe"
+    } else {
+        "cli-probe"
+    });
+    let status = Command::new(option_env!("RUSTC").unwrap_or("rustc"))
+        .arg("--edition=2024")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/probe.rs"
+        ))
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .expect("compile CLI probe");
+    assert!(status.success(), "CLI probe compilation failed");
+    output
+}
 
 fn vg_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vaelguard")
@@ -101,7 +120,7 @@ fn spawn_locked_server(
 
 #[test]
 fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let db_path = dir.path().join("local-vault.sqlite");
     let db_str = db_path.to_str().unwrap();
 
@@ -714,64 +733,67 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
     assert!(yaml.contains("dbs:"));
     assert!(yaml.contains("s3://my-vault-bucket/replica"));
 
+    let probe = build_probe(dir.path());
+    let probe = probe.to_str().unwrap();
+
     // 12. vaelguard run --env ... -- sh -c ... (proves injection + VAELGUARD_*/VG_*/VGC_* & factor env scrubbing!)
-    let out = run_cli(
-        &[
-            "--local-db",
-            db_str,
-            "--password-env",
-            "CUSTOM_UNLOCK_PASS",
-            "--keyfile",
-            kf_str,
-            "run",
-            "--env",
-            "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
-            "--env",
-            "INJECTED_USER=vg://personal/logins/github/work#username",
-            "--",
-            "sh",
-            "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$INJECTED_SECRET\" \"$INJECTED_USER\" \"${VAELGUARD_API_KEY:-SCRUBBED}\" \"${VAELGUARD_TEST_PASS:-SCRUBBED}\" \"${CUSTOM_UNLOCK_PASS:-SCRUBBED}\" \"${VG_SECRET:-SCRUBBED}\" \"${vg_lower:-SCRUBBED}\" \"${VGC_TOKEN:-SCRUBBED}\" \"${vgc_lower:-SCRUBBED}\"",
-        ],
-        &[
-            ("CUSTOM_UNLOCK_PASS", pw),
-            ("VAELGUARD_TEST_PASS", pw),
-            ("VAELGUARD_API_KEY", "leak-check-api-key"),
-            ("VAELGUARD_LOCAL_DB", db_str),
-            ("VG_SECRET", "leak-vg-upper"),
-            ("vg_lower", "leak-vg-lower"),
-            ("VGC_TOKEN", "vgc_leak_upper"),
-            ("vgc_lower", "vgc_leak_lower"),
-        ],
-        None,
-    );
-    assert_ok(&out, "vaelguard run");
-    assert_eq!(
+    {
+        let out = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "CUSTOM_UNLOCK_PASS",
+                "--keyfile",
+                kf_str,
+                "run",
+                "--env",
+                "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
+                "--env",
+                "INJECTED_USER=vg://personal/logins/github/work#username",
+                "--",
+                probe,
+                "lifecycle",
+            ],
+            &[
+                ("CUSTOM_UNLOCK_PASS", pw),
+                ("VAELGUARD_TEST_PASS", pw),
+                ("VAELGUARD_API_KEY", "leak-check-api-key"),
+                ("VAELGUARD_LOCAL_DB", db_str),
+                ("VG_SECRET", "leak-vg-upper"),
+                ("vg_lower", "leak-vg-lower"),
+                ("VGC_TOKEN", "vgc_leak_upper"),
+                ("vgc_lower", "vgc_leak_lower"),
+            ],
+            None,
+        );
+        assert_ok(&out, "vaelguard run");
+        assert_eq!(
         out.stdout,
         b"s3cr3t-pg-pass|octocat|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
     );
 
-    // Verify child non-zero exit code is forwarded cleanly
-    let exit_out = run_cli(
-        &[
-            "--local-db",
-            db_str,
-            "--password-env",
-            "VAELGUARD_TEST_PASS",
-            "--keyfile",
-            kf_str,
-            "run",
-            "--env",
-            "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
-            "--",
-            "sh",
-            "-c",
-            "exit 42",
-        ],
-        &auth_envs,
-        None,
-    );
-    assert_eq!(exit_out.status.code(), Some(42));
+        // Verify child non-zero exit code is forwarded cleanly
+        let exit_out = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "VAELGUARD_TEST_PASS",
+                "--keyfile",
+                kf_str,
+                "run",
+                "--env",
+                "INJECTED_SECRET=vg://personal/secrets/db/prod#password",
+                "--",
+                probe,
+                "exit",
+            ],
+            &auth_envs,
+            None,
+        );
+        assert_eq!(exit_out.status.code(), Some(42));
+    }
 
     // Reject --env destinations that start with VAELGUARD_*/VG_*/VGC_* (case-insensitive) or match factor/token env vars.
     for bad_dest in [
@@ -801,9 +823,8 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
                 "--env",
                 bad_dest,
                 "--",
-                "sh",
-                "-c",
-                "true",
+                probe,
+                "precedence",
             ],
             &[
                 ("CUSTOM_UNLOCK_PASS", pw),
@@ -821,7 +842,7 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
 
 #[test]
 fn live_server_lifecycle_and_bidirectional_sync() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let (base_url, _rt, _handle) = spawn_locked_server(dir.path());
     let admin_pw = "OwnerPassword#2026!";
     let kek_hex = "3333333333333333333333333333333333333333333333333333333333333333";
@@ -1180,7 +1201,7 @@ fn live_server_lifecycle_and_bidirectional_sync() {
 
 #[test]
 fn cli_l4_5a_env_scrub_and_merge_file_safety() {
-    let dir = tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let xdg_cfg = dir.path().join("xdg-cfg");
     let xdg_data = dir.path().join("xdg-data");
     std::fs::create_dir_all(&xdg_cfg).expect("mkdir xdg_cfg");
@@ -1261,40 +1282,44 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
         "set secret",
     );
 
+    let probe = build_probe(dir.path());
+    let probe = probe.to_str().unwrap();
+
     // 1. Direct `vg exec` / `vg run` scrubs loader/interpreter/tool variables from child env.
-    let run_out = run_cli(
-        &[
-            "--local-db",
-            db_str,
-            "--password-env",
-            "PW",
-            "exec",
-            "-B",
-            "APP_TOK=vg://default/secrets/app/token",
-            "--",
-            "sh",
-            "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s' \"$APP_TOK\" \"${LD_PRELOAD:-SCRUBBED}\" \"${RUSTC_WORKSPACE_WRAPPER:-SCRUBBED}\" \"${PYTHONSTARTUP:-SCRUBBED}\" \"${NODE_OPTIONS:-SCRUBBED}\" \"${BASH_ENV:-SCRUBBED}\" \"${GIT_SSH_COMMAND:-SCRUBBED}\"",
-        ],
-        &[
-            ("HOME", home_str),
-            ("XDG_CONFIG_HOME", cfg_str),
-            ("XDG_DATA_HOME", data_str),
-            ("PW", pw),
-            ("LD_PRELOAD", "/tmp/evil.so"),
-            ("RUSTC_WORKSPACE_WRAPPER", "/tmp/evil-rustc"),
-            ("PYTHONSTARTUP", "/tmp/evil.py"),
-            ("NODE_OPTIONS", "--require /tmp/evil.js"),
-            ("BASH_ENV", "/tmp/evil.sh"),
-            ("GIT_SSH_COMMAND", "evil-ssh"),
-        ],
-        None,
-    );
-    assert_ok(&run_out, "vg exec scrubs dangerous inherited env");
-    assert_eq!(
-        run_out.stdout,
-        b"ok-secret|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
-    );
+    {
+        let run_out = run_cli(
+            &[
+                "--local-db",
+                db_str,
+                "--password-env",
+                "PW",
+                "exec",
+                "-B",
+                "APP_TOK=vg://default/secrets/app/token",
+                "--",
+                probe,
+                "dangerous",
+            ],
+            &[
+                ("HOME", home_str),
+                ("XDG_CONFIG_HOME", cfg_str),
+                ("XDG_DATA_HOME", data_str),
+                ("PW", pw),
+                ("LD_PRELOAD", "/tmp/evil.so"),
+                ("RUSTC_WORKSPACE_WRAPPER", "/tmp/evil-rustc"),
+                ("PYTHONSTARTUP", "/tmp/evil.py"),
+                ("NODE_OPTIONS", "--require /tmp/evil.js"),
+                ("BASH_ENV", "/tmp/evil.sh"),
+                ("GIT_SSH_COMMAND", "evil-ssh"),
+            ],
+            None,
+        );
+        assert_ok(&run_out, "vg exec scrubs dangerous inherited env");
+        assert_eq!(
+            run_out.stdout,
+            b"ok-secret|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED|SCRUBBED"
+        );
+    }
 
     // 2. Direct `vg exec` rejects blocked destination env vars.
     for bad_dest in [
@@ -1313,9 +1338,8 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
                 "-B",
                 bad_dest,
                 "--",
-                "sh",
-                "-c",
-                "true",
+                probe,
+                "precedence",
             ],
             &[
                 ("HOME", home_str),
@@ -1411,5 +1435,17 @@ fn cli_l4_5a_env_scrub_and_merge_file_safety() {
             !merge_kf_err.status.success(),
             "vg merge must reject symlinked --other-keyfile"
         );
+    }
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
     }
 }

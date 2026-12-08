@@ -13,7 +13,6 @@ use ed25519_dalek::SigningKey;
 use neotales_age::AgeKey;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
-use tempfile::TempDir;
 use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClipboardBackend, DbProfile, Fido2PrfProvider,
     InMemoryClipboard, InMemoryKeyringProvider, KeyringPurpose, LocalVaultClient, MergeStrategy,
@@ -152,7 +151,7 @@ fn make_openssh_ed25519_keypair(seed: [u8; 32]) -> (String, SecretText, Vec<u8>)
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_policies() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("rich.vgdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
 
@@ -533,7 +532,7 @@ async fn rich_local_vgdb_crud_tags_icons_attachments_custom_fields_otp_passkeys_
 
 #[tokio::test]
 async fn config_json_validation_atomic_save_and_permissions() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let cfg_path = dir.path().join("vaelguard").join("config.json");
 
     let mut cfg = VaelguardConfig {
@@ -582,7 +581,7 @@ async fn config_json_validation_atomic_save_and_permissions() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("hardware.vgdb");
 
     let pass = SecretBytes::from_slice(b"hw-slot-passphrase");
@@ -755,7 +754,7 @@ async fn hardware_and_keyring_providers_two_phase_unlock_and_anti_collapse_guard
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let src_path = dir.path().join("src.vgdb");
     let pass = SecretBytes::from_slice(b"archive-pass-1");
 
@@ -973,7 +972,7 @@ async fn age_export_import_x25519_ssh_and_passphrase_roundtrip() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn merge_vgdb_all_strategies_monotonic_revocation_hotp_and_utf8_conflict_path() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let pass = SecretBytes::from_slice(b"merge-pw-123456");
 
     for strategy in [
@@ -1300,7 +1299,7 @@ async fn hibp_offline_breach_check_returns_count() {
         let _ = write!(&mut hex_upper, "{b:02X}");
     }
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let hashlist = dir.path().join("hibp.txt");
     std::fs::write(&hashlist, format!("{hex_upper}:42\n")).expect("write hashlist");
     let hit = check_password_offline(&pw, &hashlist).expect("offline hit");
@@ -1334,7 +1333,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
     use vaelguard_client::{Vga1Archive, Vga1FolderRecord, Vga1VaultHeader, merge_vga1_archive};
     use vaelguard_core::{VaultKind, VaultSlug};
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let pass = SecretBytes::from_slice(b"l25-regress-pass");
 
     // 1. export_vault_age into a non-0700 directory (0755) must NOT chmod 0700 the parent dir.
@@ -1650,7 +1649,7 @@ async fn l2_5_regression_non_0700_export_atomic_revoked_merge_hotp_snapshot_and_
 async fn milestone_l4_5a_client_hardening_regressions() {
     use vaelguard_client::{ClientError, build_vga1_archive_from_vault};
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let pass = SecretBytes::from_slice(b"l4-5a-strong-passphrase-2026");
 
     // 1. Pre-create validation: invalid slot_label or short password must NOT leave orphan .vgdb!
@@ -1941,5 +1940,17 @@ async fn milestone_l4_5a_client_hardening_regressions() {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
     }
 }

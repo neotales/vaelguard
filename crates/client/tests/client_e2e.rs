@@ -14,7 +14,6 @@
 use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use tempfile::tempdir;
 use tokio::net::TcpListener;
 use vaelguard_client::{
     ClientError, LocalVaultClient, RemoteClient, generate_litestream_config, sync_vault,
@@ -80,7 +79,7 @@ async fn spawn_live_server(
 
 #[tokio::test]
 async fn local_composite_unlock_crud_backup_and_litestream() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let db_path = dir.path().join("local-vault.sqlite");
     let pw1 = SecretBytes::from_slice(b"correct-horse-battery-staple");
     let kf1 = SecretBytes::from_slice(&[0x7Au8; 32]);
@@ -425,7 +424,7 @@ async fn local_composite_unlock_crud_backup_and_litestream() {
 
 #[tokio::test]
 async fn remote_client_session_and_api_key_and_bidirectional_sync_with_conflicts() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let (base_url, _kek, server_handle) = spawn_live_server(dir.path()).await;
 
     // 1. RemoteClient session+CSRF sign-in -> issue API key -> use API key RemoteClient.
@@ -763,7 +762,7 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     assert!(good_yaml.contains("\"s3://b/k\""));
 
     // 3. Live server: RemoteClient API key scopes, expires_at, RSA scalar error, and sync hardening
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let (base_url, _kek, server_handle) = spawn_live_server(dir.path()).await;
 
     let session_client = RemoteClient::new(&base_url).unwrap();
@@ -1426,4 +1425,16 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
         .unwrap();
 
     server_handle.abort();
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

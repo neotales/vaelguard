@@ -8329,13 +8329,20 @@ pub fn generate_litestream_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use vaelguard_core::api::KeyMetaInputDto;
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn med01_and_med02_fips_export_and_public_blob_marker_regressions() {
-        let dir = TempDir::new().expect("tempdir");
+        #[cfg(target_os = "macos")]
+        let dir = tempfile::tempdir_in(
+            std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical temp root"),
+        )
+        .expect("tempdir");
+        #[cfg(not(target_os = "macos"))]
+        let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("med01-med02.vgdb");
         let pass = SecretBytes::from_slice(b"correct horse battery staple");
         let params = LocalPasswordParams {

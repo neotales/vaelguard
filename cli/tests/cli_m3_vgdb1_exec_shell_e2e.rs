@@ -19,7 +19,6 @@ use std::process::{Command, Output};
 use std::sync::Arc;
 
 use serde_json::Value;
-use tempfile::tempdir;
 use vaelguard::cli::try_parse_cli_from;
 use vaelguard_client::{InMemoryClipboard, LocalVaultClient};
 use vaelguard_core::api::{
@@ -28,6 +27,26 @@ use vaelguard_core::api::{
 use vaelguard_core::{SecretBytes, VaultSecretKind};
 use vaelguard_daemon::{DaemonConfig, DaemonServer};
 use vaelguard_seal::{LocalFactorInput, is_sqlite3_magic, is_vgdb1_magic, sha1_prefix_and_suffix};
+
+fn build_probe(dir: &std::path::Path) -> std::path::PathBuf {
+    let output = dir.join(if cfg!(windows) {
+        "cli-probe.exe"
+    } else {
+        "cli-probe"
+    });
+    let status = Command::new(option_env!("RUSTC").unwrap_or("rustc"))
+        .arg("--edition=2024")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/probe.rs"
+        ))
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .expect("compile CLI probe");
+    assert!(status.success(), "CLI probe compilation failed");
+    output
+}
 
 fn vg_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vaelguard")
@@ -86,7 +105,7 @@ fn write_executable_script(path: &Path, body: &str) {
 
 #[test]
 fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let rt_dir = dir.path().join("rt");
@@ -141,86 +160,93 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
     .unwrap();
     let explicit_dotenv_str = explicit_dotenv.to_str().unwrap();
 
-    // Implicit style WITHOUT `--`:
-    // `vg x "MY_VAR=vg://default/secrets/app#key" "MY2=value" "../.env" sh -c "..."`
-    let out = run_vg(
-        &env,
-        &[
-            "--password-env",
-            "PW",
-            "x",
-            "MY_VAR=vg://default/secrets/app#key",
-            "MY2=value",
-            "OVERRIDE_ME=from-implicit-kv",
-            "../.env",
-            "sh",
-            "-c",
-            "printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \"$MY_VAR\" \"$MY2\" \"$FROM_DOTENV\" \"$MULTI\" \"$FRAG_VAR\" \"$OVERRIDE_ME\" \"${__VAELGUARD_X:-SCRUB}\" \"${BASH_FUNC_evil:-SCRUB}\" \"${DOTNET_STARTUP_HOOKS:-SCRUB}\" \"${pw:-SCRUB}\"",
-        ],
-        &[
-            ("PW", pw),
-            ("__VAELGUARD_X", "secret-leak"),
-            ("BASH_FUNC_evil", "() { evil; }"),
-            ("DOTNET_STARTUP_HOOKS", "/tmp/evil.dll"),
-            ("pw", "case-insensitive-factor-leak"),
-        ],
-        Some(&sub_work),
-    );
-    assert_ok(&out, "implicit vg x without --");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "vault-app-key|value|from-parent-dotenv|line1\nline2|vault-app-key|from-implicit-kv|SCRUB|SCRUB|SCRUB|SCRUB"
-    );
+    let probe = build_probe(dir.path());
+    let probe = probe.to_str().unwrap();
+    {
+        // Implicit style WITHOUT `--`:
+        // `vg x "MY_VAR=vg://default/secrets/app#key" "MY2=value" "../.env" sh -c "..."`
+        let out = run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "x",
+                "MY_VAR=vg://default/secrets/app#key",
+                "MY2=value",
+                "OVERRIDE_ME=from-implicit-kv",
+                "../.env",
+                probe,
+                "implicit",
+            ],
+            &[
+                ("PW", pw),
+                ("__VAELGUARD_X", "secret-leak"),
+                ("BASH_FUNC_evil", "() { evil; }"),
+                ("DOTNET_STARTUP_HOOKS", "/tmp/evil.dll"),
+                (
+                    "pw",
+                    if cfg!(windows) {
+                        pw
+                    } else {
+                        "case-insensitive-factor-leak"
+                    },
+                ),
+            ],
+            Some(&sub_work),
+        );
+        assert_ok(&out, "implicit vg x without --");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "vault-app-key|value|from-parent-dotenv|line1\nline2|vault-app-key|from-implicit-kv|SCRUB|SCRUB|SCRUB|SCRUB"
+        );
 
-    // Explicit style WITHOUT `--` (`-e` and `-E`), forwarding `--flag --option value` to child:
-    let out = run_vg(
-        &env,
-        &[
-            "--password-env",
-            "PW",
-            "x",
-            "-e",
-            "MY_VAR=vg://default/secrets/app#other",
-            "-E",
-            explicit_dotenv_str,
-            "sh",
-            "-c",
-            "printf '%s|%s|%s|%s|%s' \"$MY_VAR\" \"$FROM_EXPLICIT_ENV\" \"$1\" \"$2\" \"$3\"",
-            "sh-arg0",
-            "--flag",
-            "--option",
-            "value",
-        ],
-        &[("PW", pw)],
-        None,
-    );
-    assert_ok(&out, "explicit -e/-E vg x without --");
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "from-vault|from-base|--flag|--option|value"
-    );
+        // Explicit style WITHOUT `--` (`-e` and `-E`), forwarding `--flag --option value` to child:
+        let out = run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "x",
+                "-e",
+                "MY_VAR=vg://default/secrets/app#other",
+                "-E",
+                explicit_dotenv_str,
+                probe,
+                "explicit",
+                "--flag",
+                "--option",
+                "value",
+            ],
+            &[("PW", pw)],
+            None,
+        );
+        assert_ok(&out, "explicit -e/-E vg x without --");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "from-vault|from-base|--flag|--option|value"
+        );
 
-    // Precedence: -E -> implicit .env -> -e/-B -> implicit KEY=VAL
-    let out = run_vg(
-        &env,
-        &[
-            "--password-env",
-            "PW",
-            "x",
-            "-E",
-            explicit_dotenv_str,
-            "-e",
-            "OVERRIDE_ME=from-flag-e",
-            "../.env",
-            "sh",
-            "-c",
-            "printf '%s' \"$OVERRIDE_ME\"",
-        ],
-        &[("PW", pw)],
-        Some(&sub_work),
-    );
-    assert_ok(&out, "precedence -e overrides .env");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "from-flag-e");
+        // Precedence: -E -> implicit .env -> -e/-B -> implicit KEY=VAL
+        let out = run_vg(
+            &env,
+            &[
+                "--password-env",
+                "PW",
+                "x",
+                "-E",
+                explicit_dotenv_str,
+                "-e",
+                "OVERRIDE_ME=from-flag-e",
+                "../.env",
+                probe,
+                "precedence",
+            ],
+            &[("PW", pw)],
+            Some(&sub_work),
+        );
+        assert_ok(&out, "precedence -e overrides .env");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "from-flag-e");
+    }
 
     // 2. Explicit `--` terminator preservation via `try_parse_cli_from` AND live binary execution!
     let parsed_app = try_parse_cli_from([
@@ -373,9 +399,8 @@ fn exec_x_implicit_explicit_terminator_scrubbing_expiry_and_token_env() {
             "--socket-dir",
             rt_str,
             "EXP=vg://default/secrets/app/expired",
-            "sh",
-            "-c",
-            "echo \"$EXP\"",
+            probe,
+            "precedence",
         ],
         &[],
         None,
@@ -521,7 +546,7 @@ fn main() {
 
 #[test]
 fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let rt_dir = dir.path().join("rt");
@@ -1033,7 +1058,7 @@ fn shell_7_shells_hooks_completions_trust_export_and_poisoning_refusal() {
 
 #[test]
 fn vgdb1_and_fips_cli_lifecycle_and_seal_upgrade() {
-    let dir = tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let cfg_dir = dir.path().join("cfg");
     let data_dir = dir.path().join("data");
     let rt_dir = dir.path().join("rt");
@@ -1662,4 +1687,16 @@ fn main() {
     assert!(scrub_stdout.contains("INJECTED=Some(\"v1\")"));
     assert!(scrub_stdout.contains("LEAKED_SHELL_VAR=None"));
     assert!(scrub_stdout.contains("PSModulePath=None"));
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

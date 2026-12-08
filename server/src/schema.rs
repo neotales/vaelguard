@@ -43,12 +43,31 @@ pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
         .managed_objects(["vg_system_bootstrap"]);
 
     for dialect in PORTABLE_DIALECTS {
-        let up = bp.render_create(dialect);
+        // Preserve the published v1 checksum on MySQL databases: inline
+        // REFERENCES was accepted but ignored. Add the real FK in v2 instead of
+        // rewriting a migration that may already precede a failed vault boot.
+        let up = if dialect == Dialect::MySql {
+            "CREATE TABLE vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id BINARY(16) NOT NULL CHECK (octet_length(user_id) = 16) REFERENCES auth_user(id) ON DELETE RESTRICT,\n    completed_at VARCHAR(32) NOT NULL\n);".to_owned()
+        } else {
+            bp.render_create(dialect)
+        };
         let down = bp.render_drop(dialect);
         let mig = Migration::new(1, "vg_system_bootstrap", up, Some(down))
             .map_err(|_| "invalid bootstrap migration")?;
+        let mut migrations = vec![mig];
+        if dialect == Dialect::MySql {
+            migrations.push(
+                Migration::new(
+                    2,
+                    "vg_system_bootstrap_user_fk",
+                    "ALTER TABLE vg_system_bootstrap ADD CONSTRAINT vg_system_bootstrap_user_fk FOREIGN KEY (user_id) REFERENCES auth_user(id) ON DELETE RESTRICT;",
+                    Some("ALTER TABLE vg_system_bootstrap DROP FOREIGN KEY vg_system_bootstrap_user_fk;".to_owned()),
+                )
+                .map_err(|_| "invalid bootstrap foreign key migration")?,
+            );
+        }
         let collection =
-            Migrations::new(vec![mig]).map_err(|_| "invalid bootstrap migration set")?;
+            Migrations::new(migrations).map_err(|_| "invalid bootstrap migration set")?;
         module = module.dialect(dialect, collection);
     }
 

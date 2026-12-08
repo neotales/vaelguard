@@ -10,8 +10,6 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use tempfile::tempdir;
-
 fn vg_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vaelguard")
 }
@@ -33,7 +31,7 @@ fn run_vg(cfg_dir: &Path, data_dir: &Path, args: &[&str], pw: &str) -> Output {
 
 #[test]
 fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
-    let tmp = tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let cfg_dir = tmp.path().join("cfg");
     let data_dir = tmp.path().join("data");
     let pw = "InjectTestPassphrase!42";
@@ -106,12 +104,15 @@ fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
     }
 
     // Execute rendered script and verify injected secret + escaped literal braces!
-    let exec_out = Command::new(&out_path)
-        .output()
-        .expect("exec rendered script");
-    assert!(exec_out.status.success());
-    let stdout = String::from_utf8(exec_out.stdout).expect("utf8");
-    assert_eq!(stdout.trim(), "PASS=s3cr3t-script-pass! LITERAL={{keep}}");
+    #[cfg(unix)]
+    {
+        let exec_out = Command::new(&out_path)
+            .output()
+            .expect("exec rendered script");
+        assert!(exec_out.status.success());
+        let stdout = String::from_utf8(exec_out.stdout).expect("utf8");
+        assert_eq!(stdout.trim(), "PASS=s3cr3t-script-pass! LITERAL={{keep}}");
+    }
 
     // Without --force, overwriting an existing file MUST fail closed.
     let no_force = run_vg(
@@ -147,4 +148,16 @@ fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
         pw,
     );
     assert!(with_force.status.success());
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }
