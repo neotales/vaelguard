@@ -724,7 +724,10 @@ async fn run_staged_backup(
     // sqlx::SqlitePool async-drop sharing violations on Windows).
     verify_staged_backup_sync(staging_file)?;
 
-    std::fs::File::open(staging_file)
+    // Windows FlushFileBuffers requires a handle opened with write access.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(staging_file)
         .and_then(|f| f.sync_all())
         .map_err(|_| StoreError::Store)?;
 
