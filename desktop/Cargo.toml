@@ -21,7 +21,7 @@ png = "0.18.1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "761fd132a286b9e87756d8a0889c8957b93c86be", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "sync"] }
 uuid = { version = "1.29.3", features = ["v7"] }
@@ -32,7 +32,7 @@ libc = "0.2.191"
 
 [dev-dependencies]
 axum = "0.8.9"
-neotales-age = "0.0.0-alpha.5"
+neotales-age = "0.0.0-alpha.6"
 tempfile = "3.24"
 vaelguard-server = { path = "../server" }
 

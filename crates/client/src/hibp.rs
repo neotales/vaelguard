@@ -69,6 +69,9 @@ pub async fn check_password_online_hibp_for_mode(
 ) -> Result<BreachResult, ClientError> {
     ensure_breach_check_allowed(fips_mode)?;
     let split = sha1_prefix_and_suffix(password);
+    // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(HIBP_CONNECT_TIMEOUT)
@@ -166,6 +169,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()

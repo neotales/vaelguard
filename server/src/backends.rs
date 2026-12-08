@@ -158,6 +158,9 @@ impl HttpJsonBackend {
         } else {
             None
         };
+        // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())

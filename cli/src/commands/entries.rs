@@ -1622,6 +1622,9 @@ pub async fn handle_leak(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     let targets = collect_leak_targets(&local, vault.id, secret_ref).await?;
 
     let http_client = if online {
+        // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         Some(
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1814,6 +1817,8 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()

@@ -14,8 +14,8 @@ MIT.
   quorum unlock, GCRA rate limiting, trusted reverse-proxy CIDRs, W3C OTel audit
   correlation, cryptographic audit hash-chain verification, scoped `vgc_*` agent
   policies/tokens, SSRF-hardened agent credential-injection HTTP proxy, `vg://`
-  external secret backends, and an optional embedded SvelteKit web client
-  (`--features embed-ui`).
+  external secret backends (including the standalone `neotales-vaults` adapter),
+  and an optional embedded SvelteKit web client (`--features embed-ui`).
 - [**`vaelguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
   it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
   (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
@@ -41,23 +41,25 @@ MIT.
 - **Workspace libraries (`crates/`)**:
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
-  [`vaelguard-store-dbapi`](crates/store-dbapi) (dialect-neutral `neotales-dbapi` `VaultStore` core),
+  [`vaelguard-store-dbapi`](crates/store-dbapi/README.md) (dialect-neutral `neotales-dbapi` `VaultStore` core),
   [`vaelguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
-  [`vaelguard-store-postgres`](crates/store-postgres) (PostgreSQL `VaultStore` with dialect-native schema & triggers),
+  [`vaelguard-store-postgres`](crates/store-postgres/README.md) (PostgreSQL `VaultStore` with dialect-native schema & triggers),
   [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
   [`vaelguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
 - **Published auth & platform crates**: Uses published `vaelx-auth*`, `vaelx-laravel-*`,
-  `vaelx-audit*`, `neotales-dbapi*`, `neotales-config`, and `neotales-notification-sinks`
-  crates on top of `laravel-rust` (zero `sqlx`, zero OpenSSL).
+  `vaelx-audit*`, `neotales-dbapi*`, `neotales-config`, `neotales-notification-sinks`,
+  `neotales-age`, and `neotales-vaults` crates on top of `laravel-rust`
+  (zero `sqlx`, zero OpenSSL; pure-Rust `rustls` `ring` TLS across server, client, and CLI).
 - **Fuzz targets**: [`fuzz/README.md`](fuzz/README.md) (`cargo-fuzz` targets for all untrusted byte parsers).
 
 Typed vault items cover five resource kinds: **Secret** (opaque or KV fields
 with version history), **Certificate** (PEM/DER/OpenSSH with `cert_key` links),
 **Key** (SSH/TLS/generic), **Login**, and **Note**. Server storage supports
-single-DB SQLite (`vaelguard.sqlite`) or split auth/vault SQLite via
-`VAELGUARD_VAULT_DB`. Local single-user vaults support 1..=8 composite unlock
-factors (passphrase, keyfile, keyring, FIDO2 PRF, recovery key) and
-Litestream-managed WAL mode (`--litestream`).
+single-DB or split auth/vault SQLite (`vaelguard.sqlite` / `VAELGUARD_VAULT_DB`)
+and single-DB or split auth/vault PostgreSQL (`VAELGUARD_DATABASE_URL` /
+`VAELGUARD_VAULT_DATABASE_URL`). Local single-user vaults support 1..=8
+composite unlock factors (passphrase, keyfile, keyring, FIDO2 PRF, recovery key)
+and Litestream-managed WAL mode (`--litestream`).
 
 ## Quick Start (Build, Test, Live Demo)
 

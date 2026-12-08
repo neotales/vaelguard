@@ -654,6 +654,9 @@ pub async fn post_agent_http_proxy(
     }
 
     // 5. Build pinned, zero-redirect, no-proxy `reqwest` client and execute upstream call.
+    // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let timeout = Duration::from_secs(state.agent_proxy.timeout_secs.clamp(1, 60));
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
