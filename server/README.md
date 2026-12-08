@@ -56,6 +56,9 @@ MySQL/MariaDB/MSSQL tests can explicitly select `?tls=plaintext_loopback`.
 MariaDB does not allow non-loopback plaintext. Keep credential-bearing URLs out
 of non-secret configuration snapshots and logs.
 
+For MySQL 8.4 trigger privileges, migration behavior, and local conformance
+testing, see [MySQL startup compatibility](MYSQL.md).
+
 Start the loopback listener (`127.0.0.1:8787`) and run verification suites:
 
 ```sh

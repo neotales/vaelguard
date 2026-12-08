@@ -6,9 +6,9 @@
 //! - Full version history parity (`list_secret_versions`, `reveal_secret_version`, `restore_secret_version`)
 //!   across `Secret`, `Login`, `Certificate`, and `Key`.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
-use tempfile::TempDir;
 use vaelguard_client::{
     ClientError, ImportPassphraseSource, InitVgdbOptions, KeyOrCertExportFormat, LocalVaultClient,
     VgdbContainerMode,
@@ -112,7 +112,7 @@ fn build_x509_cert_der(spki_der: &[u8], cn: &str, serial_bytes: &[u8]) -> Vec<u8
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("m2b-keys.vgdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
 
@@ -472,11 +472,13 @@ async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
         )
         .await
         .expect("export PFX via linked CertKey & Passphrase");
+    #[cfg(unix)]
     let mode = std::fs::metadata(&pfx_dest)
         .expect("meta")
         .permissions()
         .mode()
         & 0o777;
+    #[cfg(unix)]
     assert_eq!(mode, 0o600, "exported key/bundle must be 0600");
     let re_pfx = open_pfx(
         &std::fs::read(&pfx_dest).expect("read pfx"),
@@ -657,7 +659,7 @@ async fn keygen_pfx_pem_openssh_import_export_and_rollback() {
 
 #[tokio::test]
 async fn fips_mode_rejects_non_fips_keygen_and_openssh_encrypted_export() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("fips.vgdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
 
@@ -737,7 +739,7 @@ async fn fips_mode_rejects_non_fips_keygen_and_openssh_encrypted_export() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn folder_path_cascade_and_full_version_history_parity() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("cascade-versions.vgdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
 
@@ -1220,7 +1222,7 @@ async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey
     use vaelguard_core::{KeyBytes, PasskeyAlg, PasskeyBody, Timestamp};
     use vaelguard_seal::encode_pkcs8_plain_pem;
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("m2b-lows.vgdb");
     let pass = SecretBytes::from_slice(b"correct horse battery staple");
 
@@ -1517,6 +1519,7 @@ async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey
         )
         .await
         .expect("LOW-02 export to nested dir");
+    #[cfg(unix)]
     assert_eq!(
         std::fs::symlink_metadata(&nested_export)
             .expect("stat file")
@@ -1525,6 +1528,7 @@ async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey
             & 0o777,
         0o600
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::symlink_metadata(nested_export.parent().unwrap())
             .expect("stat parent")
@@ -1533,4 +1537,16 @@ async fn low_fixes_x25519_pkcs8_import_expired_override_cascade_swap_and_passkey
             & 0o777,
         0o700
     );
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

@@ -108,7 +108,7 @@ pub(crate) async fn bootstrap_network_db(
     let mut conn = pool
         .acquire_async()
         .await
-        .map_err(|_| StartupError::Query)?;
+        .map_err(|error| crate::app::startup_db_failure("bootstrap.acquire", error))?;
 
     let mysql_lock_held = if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
         let row = conn
@@ -117,13 +117,8 @@ pub(crate) async fn bootstrap_network_db(
                 QueryOptions::new(),
             )
             .await
-            .map_err(|_| StartupError::Query)?;
-        let acquired = row
-            .and_then(|r| r.read::<i64>("ok").ok())
-            .is_some_and(|v| v == 1);
-        if !acquired {
-            return Err(StartupError::Query);
-        }
+            .map_err(|error| crate::app::startup_db_failure("bootstrap.get_lock", error))?;
+        require_mysql_lock_result(row, "bootstrap.get_lock")?;
         true
     } else {
         false
@@ -133,7 +128,7 @@ pub(crate) async fn bootstrap_network_db(
         let mut tx = conn
             .begin_async(TxOptions::default())
             .await
-            .map_err(|_| StartupError::Query)?;
+            .map_err(|error| crate::app::startup_db_failure("bootstrap.begin", error))?;
 
         match dialect {
             SqlDialect::Postgres => {
@@ -169,7 +164,9 @@ pub(crate) async fn bootstrap_network_db(
 
         match bootstrap_tx(&mut *tx, dialect, settings).await {
             Ok(tenant) => {
-                tx.commit_async().await.map_err(|_| StartupError::Query)?;
+                tx.commit_async()
+                    .await
+                    .map_err(|error| crate::app::startup_db_failure("bootstrap.commit", error))?;
                 Ok(tenant)
             }
             Err(error) => {
@@ -181,15 +178,35 @@ pub(crate) async fn bootstrap_network_db(
     .await;
 
     if mysql_lock_held {
-        let _ = conn
+        let release = conn
             .fetch_first_async(
                 "SELECT RELEASE_LOCK('vaelguard:bootstrap') AS ok",
                 QueryOptions::new(),
             )
-            .await;
+            .await
+            .map_err(|error| crate::app::startup_db_failure("bootstrap.release_lock", error))
+            .and_then(|row| require_mysql_lock_result(row, "bootstrap.release_lock"));
+        // A query failure makes the pinned MySQL provider discard this session.
+        // Do not hide a failed release after an otherwise successful bootstrap.
+        if result.is_ok() {
+            release?;
+        }
     }
 
     result
+}
+
+fn require_mysql_lock_result(row: Option<Row>, step: &'static str) -> Result<(), StartupError> {
+    if row.and_then(|r| r.read::<i64>("ok").ok()) == Some(1) {
+        Ok(())
+    } else {
+        tracing::error!(
+            step,
+            error_variant = "LockNotConfirmed",
+            "database startup failed"
+        );
+        Err(StartupError::Query)
+    }
 }
 
 /// Ensure the PostgreSQL store has a tenant and, once, a bootstrapped administrator inside a
@@ -223,14 +240,26 @@ async fn bootstrap_tx(
     dialect: SqlDialect,
     settings: &Settings,
 ) -> Result<Id, StartupError> {
-    let tenant = tenant_for_tx(conn, dialect).await?;
+    let tenant = tenant_for_tx(conn, dialect).await.inspect_err(|error| {
+        crate::app::log_startup_failure("bootstrap.tenant_and_roles", error);
+    })?;
 
-    if bootstrap_row_tx(conn, dialect).await?.is_some() {
+    if bootstrap_row_tx(conn, dialect)
+        .await
+        .inspect_err(|error| {
+            crate::app::log_startup_failure("bootstrap.read_marker", error);
+        })?
+        .is_some()
+    {
         return Ok(tenant);
     }
 
     if count_users_tx(conn, dialect, tenant).await? == 0 {
-        create_administrator_tx(conn, dialect, settings, tenant).await?;
+        create_administrator_tx(conn, dialect, settings, tenant)
+            .await
+            .inspect_err(|error| {
+                crate::app::log_startup_failure("bootstrap.create_administrator", error);
+            })?;
         return Ok(tenant);
     }
 

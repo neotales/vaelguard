@@ -4,6 +4,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
+use neotales_dbapi::{ConstraintKind, QueryOptions};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use vaelguard_server::schema::{
@@ -11,6 +12,7 @@ use vaelguard_server::schema::{
     vaelguard_vault_module,
 };
 use vaelguard_server::{Settings, StartupError, app_with};
+use vaelx_laravel_dbapi::{DbapiConfig, DbapiConnectionConfig, DbapiManager};
 
 const D1_ERROR: &str = "Cloudflare D1 (d1://) requires a Workers wasm32 runtime; neotales-dbapi-d1 fails closed on interactive server Pool transactions";
 
@@ -155,9 +157,42 @@ async fn api_request(
         .expect("response")
 }
 
+async fn verify_mysql_schema(url: &str) {
+    let connection = DbapiConnectionConfig::mysql_url(url).expect("MySQL connection config");
+    let manager =
+        DbapiManager::connect(&DbapiConfig::with_default("mysql", connection).auto_migrate(false))
+            .await
+            .expect("MySQL manager");
+    let pool = manager.default_pool().expect("MySQL pool");
+    let mut session = pool.acquire_async().await.expect("schema session");
+    for table in ["vg_system_bootstrap", "vault_sync_remote"] {
+        let sql = format!(
+            "SELECT COUNT(*) AS n FROM information_schema.table_constraints WHERE table_schema=DATABASE() AND table_name='{table}' AND constraint_type='FOREIGN KEY'"
+        );
+        let row = session
+            .fetch_first_async(&sql, QueryOptions::new())
+            .await
+            .expect("foreign key metadata")
+            .expect("metadata row");
+        assert_eq!(row.read::<i64>("n").expect("count"), 1, "{table}");
+    }
+    let error = session
+        .execute_async(
+            "UPDATE vault_meta SET min_reader_version=schema_version+1 WHERE singleton=1",
+            QueryOptions::new(),
+        )
+        .await
+        .expect_err("cross-column CHECK must remain enforced");
+    assert_eq!(error.constraint_kind(), Some(ConstraintKind::Check));
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn mysql_live_full_vault_lifecycle() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_test_writer()
+        .try_init();
     let Some(url) = std::env::var("VAELGUARD_TEST_MYSQL_URL")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -167,11 +202,16 @@ async fn mysql_live_full_vault_lifecycle() {
     };
     // Use a dedicated test database. Existing data is never dropped; unique vault names permit reruns.
     let tmp = tempfile::tempdir().expect("tempdir");
-    let settings = Settings::new(tmp.path().join("unused.sqlite"))
-        .with_database_url(&url)
-        .with_admin("mysql-admin@example.com", "CorrectHorseBatteryStaple!42")
-        .with_key([0x53; 32]);
-    let app = app_with(settings).await.expect("boot MySQL server");
+    let settings = || {
+        Settings::new(tmp.path().join("unused.sqlite"))
+            .with_database_url(&url)
+            .with_admin("mysql-admin@example.com", "CorrectHorseBatteryStaple!42")
+            .with_key([0x53; 32])
+    };
+    let app = app_with(settings()).await.expect("boot MySQL server");
+    // Native auth and application modules must reopen the same ledger cleanly.
+    drop(app_with(settings()).await.expect("repeat MySQL boot"));
+    verify_mysql_schema(&url).await;
     let initial_csrf = "mysql-provider-test-csrf-0123456789abcdef";
     let signin = api_request(
         &app,
@@ -245,12 +285,13 @@ async fn mysql_live_full_vault_lifecycle() {
             "secret_kind": "secret",
             "path": "test/password",
             "title": "Test credential",
-            "payload": {"kind": "secret", "mode": "opaque", "value": "dGVzdC12YWx1ZQ"}
+            "payload": {"kind": "secret", "mode": "opaque", "value": "dGVzdC12YWx1ZQ=="}
         })),
     )
     .await;
-    assert_eq!(create_secret.status(), StatusCode::CREATED);
+    let status = create_secret.status();
     let secret = body_json(create_secret).await;
+    assert_eq!(status, StatusCode::CREATED, "{secret}");
     let secret_id = secret["id"].as_str().expect("secret id");
     let reveal = api_request(
         &app,
@@ -264,7 +305,7 @@ async fn mysql_live_full_vault_lifecycle() {
     assert_eq!(reveal.status(), StatusCode::OK);
     assert_eq!(
         body_json(reveal).await["payload"]["value"],
-        "dGVzdC12YWx1ZQ"
+        "dGVzdC12YWx1ZQ=="
     );
     let verify = api_request(&app, "GET", "/api/v1/audit/verify", &cookie, &csrf, None).await;
     assert_eq!(verify.status(), StatusCode::OK);

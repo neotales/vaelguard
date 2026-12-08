@@ -477,7 +477,7 @@ fn openssh_key_encrypt_decrypt_tamper_and_fips_contracts() {
 
 #[test]
 fn openssh_interop_ciphers_with_ssh_keygen_if_available() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     for cipher in [
         "aes256-ctr",
         "aes256-cbc",
@@ -533,7 +533,7 @@ fn openssh_interop_ciphers_with_ssh_keygen_if_available() {
 
 #[test]
 fn pfx_and_cert_interop_with_openssl_if_available() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let key_path = dir.path().join("key.pem");
     let cert_path = dir.path().join("cert.pem");
     let pfx_path = dir.path().join("bundle.p12");
@@ -1320,4 +1320,16 @@ fn encode_pkcs8_plain_pem_enforces_fips_and_openssh_pub_to_spki_checks_oid() {
         openssh_pub_to_spki(KeyKind::EcP256, p256_spki).expect("matching p256 spki"),
         p256_spki
     );
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

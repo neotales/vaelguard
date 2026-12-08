@@ -7,7 +7,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tempfile::TempDir;
 use vaelguard_client::{ClipboardBackend, InMemoryClipboard, LocalVaultClient};
 use vaelguard_core::{
     GrantEffect, KeyBytes, Payload, PayloadCodec, SecretBody, SecretBytes, SecretText,
@@ -86,7 +85,7 @@ fn main() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn split_socket_daemon_multi_db_agent_exec_idle_lock_and_isolation() {
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("run");
     let db1_path = dir.path().join("personal.vgdb");
     let db2_path = dir.path().join("work.vgdb");
@@ -558,7 +557,7 @@ async fn l2_5_daemon_lock_release_env_hardening_binary_exec_output_and_key_wildc
     use vaelguard_core::api::KeyMetaInputDto;
     use vaelguard_core::{KeyBody, KeyBodyFormat, KeyUsage, KeyVisibility};
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("run");
     let db_path = dir.path().join("vault.vgdb");
     let probe_bin = build_probe_binary(dir.path());
@@ -1042,7 +1041,7 @@ async fn milestone_l4_5a_daemon_exec_hardening_regressions() {
         Err(DaemonError::Forbidden(_))
     ));
 
-    let dir = TempDir::new().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let probe_bin = build_probe_binary(dir.path());
     let probe_bin_str = probe_bin.to_str().expect("utf8").to_owned();
     let db_path = dir.path().join("exec-hardening.vgdb");
@@ -1170,7 +1169,7 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
     use vaelguard_core::{Id, VaultAgentPolicy, floor_micros};
     use vaelguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
 
-    let tmp = TempDir::new().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let probe_bin = build_probe_binary(tmp.path());
     let probe_bin_str = probe_bin.to_str().unwrap().to_owned();
 
@@ -1576,4 +1575,16 @@ async fn daemon_vgdb1_fips_mode_status_timeouts_and_env_hardening() {
         Err(DaemonError::InvalidInput(_))
     ));
     assert!(validate_extra_env_pair("TZ", "America/Chicago").is_ok());
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

@@ -35,7 +35,7 @@ fn bytes_contain_slice(haystack: &[u8], needle: &[u8]) -> bool {
 
 #[tokio::test]
 async fn separate_db_conformance_and_double_layer_envelope() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let vault_db = dir.path().join("vaelguard-vault.sqlite");
     let store = open(&vault_db).await.expect("open separate vault db");
     assert_eq!(store.store_kind(), StoreKind::Server);
@@ -176,7 +176,7 @@ async fn verify_double_layer_e2ee_roundtrip(store: &SqliteVaultStore, tenant_id:
 
 #[tokio::test]
 async fn single_db_coexists_with_auth_tables_and_has_no_auth_foreign_keys() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("single-db.sqlite");
     let cfg = SqliteConfig::new(&db_path)
         .max_connections(4)
@@ -439,7 +439,7 @@ async fn seed_two_local_vaults(
 
 #[tokio::test]
 async fn local_single_user_multi_vault_composite_unlock_and_backup_restore() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let local_db = dir.path().join("local-vault.sqlite");
     let store = open_with_options(
         &local_db,
@@ -670,7 +670,7 @@ async fn verify_restored_vault_decryption(
 
 #[tokio::test]
 async fn hard_purge_scrubs_ciphertext_from_sqlite_and_wal() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("purge-test.sqlite");
     let store = open(&db_path).await.expect("open db");
 
@@ -846,7 +846,7 @@ async fn assert_purge_and_scan_db(
 
 #[tokio::test]
 async fn audit_triggers_abort_mutation_and_corrupt_acl_fails_closed() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("triggers.sqlite");
     let store = open(&db_path).await.expect("open db");
 
@@ -955,7 +955,7 @@ async fn audit_triggers_abort_mutation_and_corrupt_acl_fails_closed() {
 
 #[tokio::test]
 async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let sub = dir.path().join("vault-home");
     let db_path = sub.join("vaelguard-vault.sqlite");
     let store: SqliteVaultStore = open_with_options(
@@ -1046,7 +1046,7 @@ async fn unix_permissions_uri_symlink_rejection_and_litestream_flag() {
 
 #[tokio::test]
 async fn empty_store_mode_immutability_is_enforced() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
 
     let empty_server_db = dir.path().join("empty-server.sqlite");
     let empty_server = open(&empty_server_db)
@@ -1089,7 +1089,7 @@ async fn empty_store_mode_immutability_is_enforced() {
 
 #[tokio::test]
 async fn offline_replica_conformance_and_sql_trigger_guards() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let replica_db = dir.path().join("offline-replica.sqlite");
     let store = open_with_options(
         &replica_db,
@@ -1288,7 +1288,7 @@ fn insert_legacy_v1_rows(
 
 #[tokio::test]
 async fn rust_migrated_populated_db_reopens_cleanly() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("populated-rust.sqlite");
     let (tid, vid, fid, iid, dummy_cipher) = seed_populated_rust_migrated_db(&db_path).await;
 
@@ -1650,7 +1650,7 @@ async fn verify_icons_and_passkey_index(store: &SqliteVaultStore, ctx: &shared::
 
 #[tokio::test]
 async fn rich_v2_features_triggers_and_explain_query_plan_no_scan() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("rich-v2.sqlite");
     let store = open_with_options(
         &db_path,
@@ -2044,7 +2044,7 @@ fn assert_agent_trigger_guards(conn: &RusqliteConn, p_allow: Id, tok_id: Id) {
 
 #[tokio::test]
 async fn agent_policy_trashed_folder_deny_atomic_token_consume_and_server_e2ee_guards() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("agent-policy.sqlite");
     let store = open_with_options(
         &db_path,
@@ -2148,7 +2148,7 @@ async fn agent_policy_trashed_folder_deny_atomic_token_consume_and_server_e2ee_g
 
 #[tokio::test]
 async fn server_e2ee_blocks_tags_and_custom_icons() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let store = open(&dir.path().join("server-e2ee-guards.sqlite"))
         .await
         .expect("open server store");
@@ -2603,7 +2603,7 @@ async fn verify_attachment_delete_change_log_regression(
 
 #[tokio::test]
 async fn milestone_l1_5_store_hardening_regressions() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("l1-5-regressions.sqlite");
     let store = open_with_options(
         &db_path,
@@ -2678,7 +2678,7 @@ fn verify_find_item_ids_by_tag_eqp_regression(conn: &RusqliteConn) {
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn rust_schema_and_m2b_store_contracts() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db_path = dir.path().join("populated-m2b.sqlite");
 
     // Step 1: Initialize a net-new database using the Rust-generated vault schema.
@@ -3670,4 +3670,16 @@ async fn rust_schema_and_m2b_store_contracts() {
             .unwrap_err(),
         StoreError::Conflict
     );
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

@@ -577,7 +577,7 @@ fn fips_mode_unlock_pbkdf2_sha256_keyfile_and_manifest_gating() {
     let slot_id = Id::now_v7();
     let local_mk = KeyBytes::new([0x77; 32]);
     let pwd = SecretBytes::from_slice(b"correct-horse-battery-staple-fips");
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let kf_path = dir.path().join("fips-keyfile.bin");
     std::fs::write(&kf_path, [0x9Bu8; 64]).expect("write keyfile");
     let os_key = KeyBytes::new([0x88; 32]);
@@ -1008,7 +1008,7 @@ fn fips_mode_otp_and_breach_rejections() {
         sha1_prefix_and_suffix_fips(&pwd, true).unwrap_err(),
         SealError::FipsDisallowed(_)
     ));
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let dummy_list = dir.path().join("empty-hashlist.txt");
     std::fs::write(&dummy_list, b"").expect("write dummy");
     assert!(matches!(
@@ -1182,4 +1182,16 @@ fn vgdb1_suite2_deterministic_kat() {
 
     let (_, opened) = open_vgdb1_container(&container, &local_mk, true).expect("open kat");
     assert_eq!(opened.as_slice(), pt);
+}
+
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

@@ -269,6 +269,11 @@ jobs:
         with:
           shared-key: rust-mysql
 
+      - name: Enable MySQL 8.4 trigger creation for disposable test database
+        env:
+          MYSQL_PWD: vaelguard
+        run: mysql --protocol=TCP -h 127.0.0.1 -P 3306 -u root -e "SET GLOBAL log_bin_trust_function_creators = 1;"
+
       - name: Run MySQL vault lifecycle conformance
         env:
           VAELGUARD_TEST_MYSQL_URL: mysql://vaelguard:vaelguard@127.0.0.1:3306/vaelguard_test?sslmode=plaintext_loopback

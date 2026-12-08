@@ -244,12 +244,17 @@ impl ColumnDef {
             let _ = write!(&mut out, " DEFAULT {default}");
         }
         let is_binary = matches!(self.kind, ColumnType::FixedBinary(_) | ColumnType::Binary);
-        for check in &self.checks {
+        // MySQL column CHECKs may only mention their own column. Render all of
+        // them as table constraints instead, including cross-column invariants.
+        for check in self.checks.iter().filter(|_| dialect != Dialect::MySql) {
             if let Some(rendered) = check.render(dialect, is_binary) {
                 let _ = write!(&mut out, " CHECK ({rendered})");
             }
         }
-        if let Some((ref_table, ref_col, on_delete)) = &self.references {
+        // MySQL parses but silently ignores inline REFERENCES.
+        if dialect != Dialect::MySql
+            && let Some((ref_table, ref_col, on_delete)) = &self.references
+        {
             let target = qualify_table(ref_table, dialect);
             let action = render_on_delete(*on_delete, dialect);
             let _ = write!(&mut out, " REFERENCES {target}({ref_col}) {action}");
@@ -497,6 +502,26 @@ impl TableBlueprint {
     #[must_use]
     pub fn render_create(&self, dialect: Dialect) -> String {
         let mut parts: Vec<String> = self.columns.iter().map(|c| c.render(dialect)).collect();
+        for col in &self.columns {
+            if dialect == Dialect::MySql {
+                let is_binary = matches!(col.kind, ColumnType::FixedBinary(_) | ColumnType::Binary);
+                for check in &col.checks {
+                    if let Some(rendered) = check.render(dialect, is_binary) {
+                        parts.push(format!("CHECK ({rendered})"));
+                    }
+                }
+            }
+            if dialect == Dialect::MySql
+                && let Some((ref_table, ref_col, on_delete)) = &col.references
+            {
+                parts.push(format!(
+                    "FOREIGN KEY ({}) REFERENCES {}({ref_col}) {}",
+                    col.name,
+                    qualify_table(ref_table, dialect),
+                    render_on_delete(*on_delete, dialect),
+                ));
+            }
+        }
         if !self.composite_pk.is_empty() {
             parts.push(format!("PRIMARY KEY ({})", self.composite_pk.join(", ")));
         }
@@ -639,5 +664,91 @@ fn render_type(kind: ColumnType, dialect: Dialect) -> String {
         (ColumnType::Boolean, _) => "BOOLEAN".to_owned(),
         (ColumnType::TimestampText, Dialect::Mssql) => "NVARCHAR(32)".to_owned(),
         (ColumnType::TimestampText, _) => "VARCHAR(32)".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mysql_cross_column_checks_are_table_constraints() {
+        let bp = TableBlueprint::new("example")
+            .column(TableBlueprint::bigint("ceiling").not_null())
+            .column(
+                TableBlueprint::bigint("used")
+                    .not_null()
+                    .default_raw("0")
+                    .check("used >= 0 AND used <= ceiling"),
+            );
+        let mysql = bp.render_create(Dialect::MySql);
+        assert!(mysql.contains("used BIGINT NOT NULL DEFAULT 0,\n"));
+        assert!(mysql.contains("    CHECK (used >= 0 AND used <= ceiling)"));
+        // Do not change existing SQLite/PostgreSQL migration checksums.
+        assert!(
+            bp.render_create(Dialect::Postgres)
+                .contains("used BIGINT NOT NULL DEFAULT 0 CHECK (used >= 0 AND used <= ceiling)")
+        );
+    }
+
+    #[test]
+    fn mysql_inline_references_become_enforced_foreign_keys() {
+        let bp = TableBlueprint::new("child").column(
+            TableBlueprint::uuid_bytes("parent_id")
+                .not_null()
+                .references("parent", "id"),
+        );
+        let sql = bp.render_create(Dialect::MySql);
+        assert!(sql.contains("FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE RESTRICT"));
+        assert!(!sql.contains("CHECK (octet_length(parent_id) = 16) REFERENCES"));
+        // MariaDB 10.5+ enforces inline REFERENCES; preserve its migration SQL.
+        assert!(
+            bp.render_create(Dialect::MariaDb)
+                .contains("CHECK (octet_length(parent_id) = 16) REFERENCES")
+        );
+    }
+
+    #[test]
+    fn mysql_vault_foreign_keys_have_matching_types_and_unique_parent_keys() {
+        let tables = crate::vault_schema::vault_blueprints();
+        for table in &tables {
+            for fk in &table.foreign_keys {
+                let parent = tables
+                    .iter()
+                    .find(|p| p.name == fk.ref_table)
+                    .expect("parent");
+                let primary: Vec<_> = parent
+                    .columns
+                    .iter()
+                    .filter(|c| c.primary_key)
+                    .map(|c| c.name.clone())
+                    .collect();
+                assert!(
+                    parent.uniques.contains(&fk.ref_columns)
+                        || parent.composite_pk == fk.ref_columns
+                        || primary == fk.ref_columns,
+                    "{} -> {} must reference a complete unique key (MySQL 8.4)",
+                    table.name,
+                    parent.name
+                );
+                for (child_col, parent_col) in fk.columns.iter().zip(&fk.ref_columns) {
+                    let child = table
+                        .columns
+                        .iter()
+                        .find(|c| &c.name == child_col)
+                        .expect("child column");
+                    let referenced = parent
+                        .columns
+                        .iter()
+                        .find(|c| &c.name == parent_col)
+                        .expect("parent column");
+                    assert_eq!(
+                        child.kind, referenced.kind,
+                        "{} -> {}",
+                        table.name, parent.name
+                    );
+                }
+            }
+        }
     }
 }
