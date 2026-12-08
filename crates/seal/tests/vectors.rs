@@ -459,7 +459,8 @@ fn composite_local_unlock_multi_factor_and_combiner() {
         parallelism: 1,
     };
 
-    let mut keyfile = tempfile::NamedTempFile::new().expect("keyfile");
+    let dir = canonical_tempdir().expect("tempdir");
+    let mut keyfile = tempfile::NamedTempFile::new_in(dir.path()).expect("keyfile");
     std::io::Write::write_all(&mut keyfile, &vec![0x5Au8; 10_000]).expect("write keyfile");
     let fido = KeyBytes::new([0x31; 32]);
     let recovery = KeyBytes::new([0x32; 32]);

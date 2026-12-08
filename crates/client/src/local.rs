@@ -8280,7 +8280,7 @@ fn is_unsafe_yaml_scalar_char(c: char) -> bool {
 /// # Errors
 /// Returns [`ClientError::InvalidInput`] if `db_path` is non-UTF-8/empty/contains control bytes,
 /// `replica_url` is not a valid URL with an allowed scheme (`s3`, `gcs`, `abs`, `sftp`, `file`,
-/// `nats`), or either contains unsafe YAML control/backslash characters.
+/// `nats`), either contains unsafe YAML control characters, or the URL contains a backslash.
 pub fn generate_litestream_config(
     db_path: &Path,
     replica_url: &str,
@@ -8298,7 +8298,12 @@ pub fn generate_litestream_config(
     let db_str = db_path
         .to_str()
         .ok_or(ClientError::InvalidInput("db_path must be valid UTF-8"))?;
-    if db_str.is_empty() || db_str == ":memory:" || db_str.chars().any(is_unsafe_yaml_scalar_char) {
+    if db_str.is_empty()
+        || db_str == ":memory:"
+        || db_str
+            .chars()
+            .any(|c| c != '\\' && is_unsafe_yaml_scalar_char(c))
+    {
         return Err(ClientError::InvalidInput("invalid db_path for litestream"));
     }
     if replica_url.is_empty() || replica_url.chars().any(is_unsafe_yaml_scalar_char) {
@@ -8317,10 +8322,14 @@ pub fn generate_litestream_config(
         ));
     }
 
+    // Litestream expands environment variables before parsing YAML. Encode dollar
+    // signs as YAML escapes so that expansion cannot alter the quoted scalars.
     let path_yaml = serde_json::to_string(db_str)
-        .map_err(|_| ClientError::InvalidInput("invalid db_path for litestream"))?;
+        .map_err(|_| ClientError::InvalidInput("invalid db_path for litestream"))?
+        .replace('$', "\\u0024");
     let url_yaml = serde_json::to_string(replica_url)
-        .map_err(|_| ClientError::InvalidInput("invalid replica_url for litestream"))?;
+        .map_err(|_| ClientError::InvalidInput("invalid replica_url for litestream"))?
+        .replace('$', "\\u0024");
     Ok(format!(
         "dbs:\n  - path: {path_yaml}\n    replicas:\n      - url: {url_yaml}\n"
     ))
