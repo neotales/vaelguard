@@ -114,8 +114,9 @@ pub fn is_forbidden_upstream_ip(ip: IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_forbidden_upstream_ip(IpAddr::V4(mapped));
+            // Reject ALL IPv4-mapped IPv6 addresses unconditionally to prevent IPv4/IPv6 filter confusion.
+            if v6.to_ipv4_mapped().is_some() {
+                return true;
             }
             let seg0 = v6.segments()[0];
             v6.is_loopback()
@@ -259,17 +260,32 @@ pub fn validate_proxy_target_url(
     })
 }
 
-/// Scrub any exact occurrences of injected secrets (`len >= 6`) from UTF-8 text or raw bytes.
+/// Scrub any exact occurrences of non-empty injected secrets from UTF-8 text.
 #[must_use]
 pub fn scrub_secrets_from_text(input: &str, secrets: &[Zeroizing<String>]) -> String {
     let mut out = input.to_owned();
     for secret in secrets {
         let needle = secret.as_str();
-        if needle.len() >= 6 && out.contains(needle) {
+        if !needle.is_empty() && out.contains(needle) {
             out = out.replace(needle, REDACTED_MARKER);
         }
     }
     out
+}
+
+fn is_allowed_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type"
+            | "content-length"
+            | "date"
+            | "etag"
+            | "cache-control"
+            | "x-request-id"
+            | "x-ratelimit-limit"
+            | "x-ratelimit-remaining"
+            | "retry-after"
+    )
 }
 
 fn extract_agent_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
@@ -637,9 +653,10 @@ pub async fn post_agent_http_proxy(
         secret_values.push(secret_val);
     }
 
-    // 5. Build pinned, zero-redirect `reqwest` client and execute upstream call.
+    // 5. Build pinned, zero-redirect, no-proxy `reqwest` client and execute upstream call.
     let timeout = Duration::from_secs(state.agent_proxy.timeout_secs.clamp(1, 60));
     let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)
         .resolve(&target.host, validated_addr)
@@ -676,10 +693,7 @@ pub async fn post_agent_http_proxy(
     let mut scrubbed_headers = BTreeMap::new();
     for (k, v) in upstream_resp.headers() {
         let name = k.as_str().to_ascii_lowercase();
-        if matches!(
-            name.as_str(),
-            "set-cookie" | "authorization" | "proxy-authorization"
-        ) {
+        if !is_allowed_response_header(&name) {
             continue;
         }
         if let Ok(val_str) = v.to_str() {

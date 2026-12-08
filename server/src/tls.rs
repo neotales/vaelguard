@@ -5,9 +5,7 @@
 //! GCRA rate limiting, trusted-proxy CIDR resolution, and audit logs see the true peer IP,
 //! enforces a bounded handshake timeout, and drains in-flight connections cleanly on shutdown.
 
-use std::fs::File;
 use std::future::Future;
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,6 +18,8 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_rustls::TlsAcceptor;
@@ -42,22 +42,16 @@ pub fn load_rustls_server_config(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
-    let cert_file =
-        File::open(cert_path).map_err(|_| "failed to open TLS certificate file".to_owned())?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|_| "failed to open TLS certificate file".to_owned())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "failed to parse PEM certificate chain".to_owned())?;
     if certs.is_empty() {
         return Err("TLS certificate file contains no PEM certificates".to_owned());
     }
 
-    let key_file =
-        File::open(key_path).map_err(|_| "failed to open TLS private key file".to_owned())?;
-    let mut key_reader = BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|_| "failed to parse PEM private key".to_owned())?
-        .ok_or_else(|| "TLS private key file contains no PEM private key".to_owned())?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|_| "failed to open or parse TLS private key file".to_owned())?;
 
     // Workspace intentionally standardizes on the `ring` provider (no OpenSSL / aws-lc-rs CMake).
     #[allow(deprecated)]

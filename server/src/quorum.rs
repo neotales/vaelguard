@@ -32,19 +32,40 @@ const SHARE_RAW_LEN: usize = 4 + 1 + 1 + 1 + 1 + 16 + 32 + 32 + 16; // 104 bytes
 pub const DEFAULT_QUORUM_SESSION_TTL: Duration = Duration::from_secs(600);
 
 /// Parsed, MAC-verified quorum share. Secret share bytes are held in [`Zeroizing`].
+/// Fields are private so callers cannot construct or mutate an unverified share.
 pub struct QuorumShare {
+    threshold: u8,
+    total_shares: u8,
+    share_index: u8,
+    quorum_epoch_id: Id,
+    share_bytes: Zeroizing<[u8; 32]>,
+    kek_commitment: [u8; 32],
+}
+
+impl QuorumShare {
     /// Required distinct shares (`2..=total_shares`).
-    pub threshold: u8,
+    #[must_use]
+    pub const fn threshold(&self) -> u8 {
+        self.threshold
+    }
+
     /// Total shares issued in this ceremony (`threshold..=16`).
-    pub total_shares: u8,
+    #[must_use]
+    pub const fn total_shares(&self) -> u8 {
+        self.total_shares
+    }
+
     /// 1-based X coordinate (`1..=total_shares`).
-    pub share_index: u8,
+    #[must_use]
+    pub const fn share_index(&self) -> u8 {
+        self.share_index
+    }
+
     /// UUID v7 identifying this quorum split ceremony.
-    pub quorum_epoch_id: Id,
-    /// 32-byte Y evaluation at `x = share_index`.
-    pub share_bytes: Zeroizing<[u8; 32]>,
-    /// `SHA-256("vaelguard-quorum-kek-v1\0" || epoch || threshold || total || kek)`.
-    pub kek_commitment: [u8; 32],
+    #[must_use]
+    pub const fn quorum_epoch_id(&self) -> Id {
+        self.quorum_epoch_id
+    }
 }
 
 impl std::fmt::Debug for QuorumShare {
@@ -124,13 +145,30 @@ fn compute_kek_commitment(epoch: Id, threshold: u8, total_shares: u8, kek: &[u8;
     hasher.finalize().into()
 }
 
+/// Derive a domain-separated 32-byte MAC key for authenticating issued quorum shares
+/// using the server's digest key (available even while the vault KEK is locked).
+#[must_use]
+pub fn derive_quorum_mac_key(digest_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"vaelguard-quorum-issuer-mac-v1\0");
+    hasher.update(digest_key);
+    Zeroizing::new(hasher.finalize().into())
+}
+
 fn compute_share_mac(
+    mac_key: Option<&[u8; 32]>,
     header: &[u8; 24],
     share_bytes: &[u8; 32],
     kek_commitment: &[u8; 32],
 ) -> [u8; 16] {
     let mut hasher = Sha256::new();
     hasher.update(b"vaelguard-quorum-share-v1\0");
+    if let Some(key) = mac_key {
+        hasher.update([1u8]);
+        hasher.update(key);
+    } else {
+        hasher.update([0u8]);
+    }
     hasher.update(header);
     hasher.update(share_bytes);
     hasher.update(kek_commitment);
@@ -141,7 +179,7 @@ fn compute_share_mac(
 }
 
 /// Split a 32-byte server KEK into `total_shares` authenticated Shamir shares requiring any
-/// `threshold` distinct shares to reconstruct.
+/// `threshold` distinct shares to reconstruct (unkeyed integrity check for offline tooling).
 ///
 /// # Errors
 /// Returns [`QuorumError::InvalidParams`] if `!(2..=16).contains(&total_shares)` or
@@ -150,6 +188,20 @@ pub fn split_kek_into_shares(
     kek: &KeyBytes,
     threshold: u8,
     total_shares: u8,
+) -> Result<(Id, Vec<Zeroizing<String>>), QuorumError> {
+    split_kek_into_shares_authenticated(kek, threshold, total_shares, None)
+}
+
+/// Split a 32-byte server KEK into `total_shares` Shamir shares authenticated with an optional
+/// issuer `mac_key` (server endpoints always pass `Some(&derive_quorum_mac_key(...))`).
+///
+/// # Errors
+/// Returns [`QuorumError::InvalidParams`] or [`QuorumError::RngFailed`].
+pub fn split_kek_into_shares_authenticated(
+    kek: &KeyBytes,
+    threshold: u8,
+    total_shares: u8,
+    mac_key: Option<&[u8; 32]>,
 ) -> Result<(Id, Vec<Zeroizing<String>>), QuorumError> {
     if !(MIN_THRESHOLD..=MAX_SHARES).contains(&total_shares)
         || !(MIN_THRESHOLD..=total_shares).contains(&threshold)
@@ -187,7 +239,7 @@ pub fn split_kek_into_shares(
         header[7] = idx;
         header[8..24].copy_from_slice(epoch.as_bytes());
 
-        let mac = compute_share_mac(&header, &share_bytes, &kek_commitment);
+        let mac = compute_share_mac(mac_key, &header, &share_bytes, &kek_commitment);
         let mut raw = Zeroizing::new([0u8; SHARE_RAW_LEN]);
         raw[0..24].copy_from_slice(&header);
         raw[24..56].copy_from_slice(&*share_bytes);
@@ -203,13 +255,24 @@ pub fn split_kek_into_shares(
     Ok((epoch, encoded_shares))
 }
 
-/// Parse and authenticate a `vgq1:<base64url>` quorum share string.
+/// Parse and structurally verify a `vgq1:<base64url>` quorum share string.
 ///
 /// Safe for untrusted inputs (bounded length, strict base64url decode, constant-time MAC check).
 ///
 /// # Errors
 /// Returns [`QuorumError::InvalidShare`] on any syntax, version, bounds, or MAC failure.
 pub fn parse_quorum_share(raw_input: &str) -> Result<QuorumShare, QuorumError> {
+    parse_quorum_share_authenticated(raw_input, None)
+}
+
+/// Parse and issuer-authenticate a `vgq1:<base64url>` quorum share string against `mac_key`.
+///
+/// # Errors
+/// Returns [`QuorumError::InvalidShare`] on any syntax, version, bounds, or keyed MAC failure.
+pub fn parse_quorum_share_authenticated(
+    raw_input: &str,
+    mac_key: Option<&[u8; 32]>,
+) -> Result<QuorumShare, QuorumError> {
     let trimmed = raw_input.trim();
     if trimmed.len() > 256 {
         return Err(QuorumError::InvalidShare);
@@ -253,7 +316,7 @@ pub fn parse_quorum_share(raw_input: &str) -> Result<QuorumShare, QuorumError> {
     let mut presented_mac = [0u8; 16];
     presented_mac.copy_from_slice(&decoded[88..104]);
 
-    let expected_mac = compute_share_mac(&header, &share_bytes, &kek_commitment);
+    let expected_mac = compute_share_mac(mac_key, &header, &share_bytes, &kek_commitment);
     if !bool::from(presented_mac.ct_eq(&expected_mac)) {
         return Err(QuorumError::InvalidShare);
     }
@@ -281,9 +344,10 @@ pub fn reconstruct_kek_from_shares(shares: &[QuorumShare]) -> Result<KeyBytes, Q
         return Err(QuorumError::InsufficientShares);
     }
 
+    // Validate EVERY supplied share (including any trailing shares beyond `threshold`) so
+    // duplicate or foreign-ceremony shares can never be silently ignored.
     let mut seen = [false; 17];
-    let used = &shares[..threshold];
-    for s in used {
+    for s in shares {
         if s.quorum_epoch_id != first.quorum_epoch_id
             || s.threshold != first.threshold
             || s.total_shares != first.total_shares
@@ -292,7 +356,7 @@ pub fn reconstruct_kek_from_shares(shares: &[QuorumShare]) -> Result<KeyBytes, Q
             return Err(QuorumError::CeremonyMismatch);
         }
         let idx = usize::from(s.share_index);
-        if idx == 0 || idx > usize::from(MAX_SHARES) {
+        if idx == 0 || idx > usize::from(first.total_shares) {
             return Err(QuorumError::InvalidShare);
         }
         if seen[idx] {
@@ -300,6 +364,7 @@ pub fn reconstruct_kek_from_shares(shares: &[QuorumShare]) -> Result<KeyBytes, Q
         }
         seen[idx] = true;
     }
+    let used = &shares[..threshold];
 
     // Precompute Lagrange basis weights at x = 0:
     // L_i(0) = prod_{j != i} (x_j / (x_j ^ x_i)) in GF(2^8).
@@ -392,6 +457,17 @@ impl QuorumUnlockSession {
     /// Clear and zeroize any partial shares in memory. Returns `true` if a partial session existed.
     pub fn reset(&mut self) -> bool {
         self.active.take().is_some()
+    }
+
+    /// Evict and zeroize an expired partial quorum session if its TTL has elapsed.
+    pub fn evict_if_expired(&mut self) -> bool {
+        if let Some(cur) = &self.active
+            && cur.started_at.elapsed() >= self.ttl
+        {
+            self.active = None;
+            return true;
+        }
+        false
     }
 
     /// Submit one parsed, MAC-verified [`QuorumShare`].

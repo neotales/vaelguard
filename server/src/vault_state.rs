@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
@@ -97,6 +97,10 @@ pub struct VaultServerState {
     last_activity_unix_secs: Arc<AtomicU64>,
     /// In-memory bounded-TTL Shamir quorum unlock accumulator.
     pub quorum: Arc<Mutex<QuorumUnlockSession>>,
+    /// Terminal shutdown flag checked under `lock_key` to prevent post-shutdown key installs.
+    shutting_down: Arc<AtomicBool>,
+    /// Serializes passkey login `sign_count` verification + persistence against concurrent races.
+    pub passkey_lock: Arc<Mutex<()>>,
     /// Explicitly allowlisted external `vg://` secret backends.
     pub backends: Arc<BackendRegistry>,
     /// Outbound agent credential-injection HTTP proxy configuration.
@@ -188,6 +192,8 @@ impl VaultServerState {
             auto_lock_secs,
             last_activity_unix_secs: Arc::new(AtomicU64::new(unix_secs_now())),
             quorum: Arc::new(Mutex::new(QuorumUnlockSession::default())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            passkey_lock: Arc::new(Mutex::new(())),
             backends,
             agent_proxy,
         }
@@ -205,9 +211,17 @@ impl VaultServerState {
             .store(unix_secs, Ordering::Release);
     }
 
-    /// Lock and zeroize the server KEK if `auto_lock_secs > 0` and idle time has elapsed.
+    /// Returns `true` once graceful shutdown has begun.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// Lock and zeroize the server KEK if `auto_lock_secs > 0` and idle time has elapsed,
+    /// and always evict expired partial quorum shares even while already locked.
     /// Returns `true` if an unlocked KEK was auto-locked.
     pub async fn check_and_apply_idle_autolock(&self) -> bool {
+        let _ = self.quorum.lock().await.evict_if_expired();
         if self.auto_lock_secs == 0 {
             return false;
         }
@@ -223,9 +237,9 @@ impl VaultServerState {
             return false;
         }
         let was_unlocked = guard.take().is_some();
+        self.quorum.lock().await.reset();
         drop(guard);
         if was_unlocked {
-            self.quorum.lock().await.reset();
             notify_security_event(
                 &self.alert_handle,
                 Severity::Info,
@@ -482,6 +496,9 @@ impl VaultServerState {
         Self::validate_kek_id(&kek_id)?;
         let now = floor_micros(Timestamp::now_utc()).map_err(|_| UnlockError::Internal)?;
         let mut guard = self.lock_key.write().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(UnlockError::InvalidKey);
+        }
 
         if let Some(existing) = guard.as_ref() {
             let matches_existing = existing.kek_id == kek_id
@@ -627,13 +644,15 @@ impl VaultServerState {
         Ok(())
     }
 
-    /// Immediately drop and zeroize the in-memory server KEK during process shutdown or
-    /// idle auto-lock. Returns `true` if a KEK was active before locking.
+    /// Immediately mark the server shutting down, drop and zeroize the in-memory server KEK,
+    /// and clear any partial quorum shares atomically under `lock_key.write()`.
+    /// Returns `true` if a KEK was active before locking.
     pub async fn lock_on_shutdown(&self) -> bool {
         let mut guard = self.lock_key.write().await;
+        self.shutting_down.store(true, Ordering::Release);
         let was_unlocked = guard.take().is_some();
-        drop(guard);
         self.quorum.lock().await.reset();
+        drop(guard);
         was_unlocked
     }
 
@@ -655,6 +674,9 @@ impl VaultServerState {
         Self::validate_kek_id(&new_kek_id).map_err(|_| RotateKekError::InvalidInput)?;
 
         let mut guard = self.lock_key.write().await;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RotateKekError::Locked);
+        }
         let Some(active) = guard.as_ref() else {
             return Err(RotateKekError::Locked);
         };

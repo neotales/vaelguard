@@ -290,10 +290,14 @@ pub(super) async fn create_vault(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    let (kek_id, server_kek) = match state.require_unlocked_kek().await {
-        Ok(k) => k,
-        Err(resp) => return resp,
+    // Hold the KEK read lease across slot sealing AND DB commit so `rotate_kek` (which takes
+    // `lock_key.write()`) cleanly fences concurrent in-process vault creation until commit.
+    let kek_lease = state.lock_key.read().await;
+    let Some(active_kek) = kek_lease.as_ref() else {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_locked");
     };
+    let kek_id = active_kek.kek_id.clone();
+    let server_kek = KeyBytes::new(*active_kek.kek.expose());
     let req: CreateVaultRequestDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,

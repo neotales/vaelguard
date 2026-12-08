@@ -24,6 +24,9 @@
 20. `pkcs12_parser` — bounded PBES2/plain PKCS#8 PEM/DER, `unified_key_from_pkcs8_der`, and RFC 7292 PKCS#12/PFX parsers (`is_pfx_der`, `decode_plain_private_key_pem`, `unified_key_from_pkcs8_der`, `decrypt_pkcs8_encrypted_pem`, `decrypt_pkcs8_encrypted_der`, `open_pfx`).
 21. `openssh_key_codec` — bounded `openssh-key-v1` header/decryptor and encryptor/SPKI formatter (`is_openssh_private_key_encrypted`, `openssh_pub_to_spki`, `decrypt_openssh_private_key`, `encrypt_openssh_private_key_with_rounds`, `format_openssh_public_key`, `convert_unified_public_key_for_usage`).
 22. `x509_cert_inspector` — bounded X.509 PEM/DER and OpenSSH certificate metadata inspector, PEM chain extractor, and SPKI matcher (`detect_cert_encoding`, `decode_cert_pem_to_der`, `extract_pem_cert_chain`, `parse_cert_metadata`, `extract_leaf_spki_der`, `spki_matches_private_key_der`).
+23. `proxy_and_trace_headers` — trusted-proxy CIDR (`CidrNet::parse`), RFC 7239 `Forwarded` / `X-Forwarded-For` / `X-Forwarded-Proto` parsers, and W3C `traceparent` / `tracestate` parsers (`vaelguard_server`).
+24. `quorum_share_parser` — authenticated GF(256) Shamir `vgq1:` share parser and MAC verification (`vaelguard_server::parse_quorum_share`).
+25. `agent_proxy_and_inject_parser` — agent credential-injection HTTP proxy request/URL validator (`parse_agent_proxy_request`, `validate_proxy_target_url`) and CLI `{{ vg://... }}` template parser (`vaelguard::inject::parse_template_segments`).
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

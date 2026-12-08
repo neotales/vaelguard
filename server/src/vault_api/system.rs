@@ -56,7 +56,10 @@ use zeroize::Zeroizing;
 
 use crate::audit::VaelxAuditHook;
 
-use crate::quorum::{QuorumError, QuorumSubmission, parse_quorum_share, split_kek_into_shares};
+use crate::quorum::{
+    QuorumError, QuorumSubmission, derive_quorum_mac_key, parse_quorum_share_authenticated,
+    split_kek_into_shares_authenticated,
+};
 use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
 use crate::vault_query::{
     ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
@@ -329,7 +332,13 @@ pub(super) async fn post_system_quorum_init(
         }
     };
 
-    let (epoch, shares) = match split_kek_into_shares(&kek, req.threshold, req.total_shares) {
+    let mac_key = derive_quorum_mac_key(state.digest_key.as_bytes());
+    let (epoch, shares) = match split_kek_into_shares_authenticated(
+        &kek,
+        req.threshold,
+        req.total_shares,
+        Some(&mac_key),
+    ) {
         Ok(pair) => pair,
         Err(QuorumError::InvalidParams) => {
             return fail(StatusCode::BAD_REQUEST, "invalid_quorum_params");
@@ -379,11 +388,17 @@ pub(super) async fn post_system_quorum_share(
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
 ) -> Response {
+    if state.is_shutting_down() {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "server_shutting_down");
+    }
     let req: QuorumShareRequest = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let Ok(parsed) = parse_quorum_share(req.share.as_secret().as_str()) else {
+    let mac_key = derive_quorum_mac_key(state.digest_key.as_bytes());
+    let Ok(parsed) =
+        parse_quorum_share_authenticated(req.share.as_secret().as_str(), Some(&mac_key))
+    else {
         return fail(StatusCode::BAD_REQUEST, "invalid_quorum_share");
     };
 

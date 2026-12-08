@@ -23,15 +23,15 @@ pub struct TraceParent {
 
 /// Parse a W3C `traceparent` header (`00-<32hex>-<16hex>-<2hex>`).
 ///
-/// Rejects unsupported versions (`ff` or != `00`), uppercase/non-hex characters, all-zero
-/// `trace-id`, all-zero `parent-id`, or trailing garbage.
+/// Validates raw bytes without trimming: rejects any whitespace/control chars, unsupported
+/// versions (`ff` or != `00`), uppercase/non-hex characters, all-zero `trace-id`, all-zero
+/// `parent-id`, or wrong byte length (`!= 55`).
 #[must_use]
 pub fn parse_traceparent(raw: &str) -> Option<TraceParent> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 55 {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 55 {
         return None;
     }
-    let bytes = trimmed.as_bytes();
     if bytes[0] != b'0'
         || bytes[1] != b'0'
         || bytes[2] != b'-'
@@ -40,9 +40,9 @@ pub fn parse_traceparent(raw: &str) -> Option<TraceParent> {
     {
         return None;
     }
-    let trace_id = &trimmed[3..35];
-    let parent_id = &trimmed[36..52];
-    let flags_hex = &trimmed[53..55];
+    let trace_id = &raw[3..35];
+    let parent_id = &raw[36..52];
+    let flags_hex = &raw[53..55];
 
     if !is_lower_hex(trace_id) || !is_lower_hex(parent_id) || !is_lower_hex(flags_hex) {
         return None;
@@ -58,14 +58,17 @@ pub fn parse_traceparent(raw: &str) -> Option<TraceParent> {
     })
 }
 
-/// Validate and sanitize a W3C `tracestate` header value (<= 512 printable ASCII bytes).
+/// Validate and sanitize a W3C `tracestate` header value (<= 512 printable ASCII bytes on raw input).
 #[must_use]
 pub fn parse_tracestate(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TRACESTATE_BYTES {
+    if raw.is_empty()
+        || raw.len() > MAX_TRACESTATE_BYTES
+        || !raw.bytes().all(|b| (0x20..=0x7E).contains(&b))
+    {
         return None;
     }
-    if !trimmed.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
     // Must contain at least one `key=value` pair with no empty key.
