@@ -743,8 +743,24 @@ async fn m2_5_client_scopes_tls_litestream_uri_and_sync_hardening() {
     assert!(RemoteClient::new("http://127.0.0.1:8787").is_ok());
 
     // 2. generate_litestream_config YAML/scheme validation
+    let windows_yaml =
+        generate_litestream_config(std::path::Path::new("C:\\vault\\db.sqlite"), "s3://b/k")
+            .unwrap();
+    assert!(windows_yaml.contains(r#""C:\\vault\\db.sqlite""#));
+    let quoted_yaml =
+        generate_litestream_config(std::path::Path::new("vault\"name.sqlite"), "s3://b/k").unwrap();
+    assert!(quoted_yaml.contains(r#""vault\"name.sqlite""#));
+    let dollar_yaml =
+        generate_litestream_config(std::path::Path::new("vault$name.sqlite"), "s3://b/$key")
+            .unwrap();
+    assert!(dollar_yaml.contains(r#""vault\u0024name.sqlite""#));
+    assert!(dollar_yaml.contains(r#""s3://b/\u0024key""#));
     assert!(matches!(
-        generate_litestream_config(std::path::Path::new("C:\\vault\\db.sqlite"), "s3://b/k"),
+        generate_litestream_config(std::path::Path::new("vault\nname.sqlite"), "s3://b/k"),
+        Err(ClientError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        generate_litestream_config(std::path::Path::new("vault.sqlite"), "s3://b\\key"),
         Err(ClientError::InvalidInput(_))
     ));
     assert!(matches!(
