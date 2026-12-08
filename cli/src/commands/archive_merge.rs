@@ -204,7 +204,7 @@ pub async fn handle_import(
         if let Some(key_line) = text
             .lines()
             .map(str::trim)
-            .find(|l| l.starts_with("AGE-SECRET-KEY-1"))
+            .find(|l| l.starts_with("AGE-SECRET-KEY-1") || l.starts_with("AGE-SECRET-KEY-PQ-1"))
         {
             AgeImportIdentity::X25519Identity(SecretText::from_utf8(key_line.as_bytes()).map_err(
                 |_| CliError::InvalidArgs("age identity file must be valid UTF-8".to_owned()),
@@ -216,7 +216,8 @@ pub async fn handle_import(
         }
     } else if let Some(var) = id_env {
         let sec = read_env_secret_text(var)?;
-        if sec.as_str().trim().starts_with("AGE-SECRET-KEY-1") {
+        let trimmed = sec.as_str().trim();
+        if trimmed.starts_with("AGE-SECRET-KEY-1") || trimmed.starts_with("AGE-SECRET-KEY-PQ-1") {
             AgeImportIdentity::X25519Identity(sec)
         } else {
             AgeImportIdentity::SshIdentityText(sec)

@@ -1515,6 +1515,9 @@ fn build_age_recipients(target: &AgeExportTarget) -> Result<Vec<AgeRecipient>, C
             }
             let mut parsed = Vec::with_capacity(recips.len());
             for s in recips {
+                // Explicit user-selected SSH recipient export compatibility mode
+                // (`neotales-age` deprecates SSH encryption in favor of PQ recipients).
+                #[allow(deprecated)]
                 let r = AgeRecipient::from_ssh_public_key(s.trim())
                     .map_err(|_| ClientError::InvalidInput("invalid age SSH recipient"))?;
                 parsed.push(r);
