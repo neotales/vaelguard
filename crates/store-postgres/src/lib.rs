@@ -9,9 +9,10 @@
 
 mod open;
 mod store_impl;
+mod triggers;
 
 pub use open::{
-    OpenError, OpenOptions, SCHEMA, SUPPORTED_SCHEMA_VERSION, connect_postgres_url, migrate,
-    open_url, open_with_pool,
+    OpenError, OpenOptions, SUPPORTED_SCHEMA_VERSION, connect_postgres_url, migrate, open_url,
+    open_with_pool, render_postgres_schema,
 };
 pub use store_impl::PostgresVaultStore;

@@ -8,7 +8,7 @@ MIT.
 
 - [**`vaelguard-server`**](server/README.md) (`server/`): Production Laravel Rust + Axum API server
   (default loopback `127.0.0.1:8787`, configurable bind + native `rustls` TLS)
-  with SQLite and PostgreSQL storage (shared or split auth/vault DB modes),
+  with multi-provider storage (shared or split auth/vault DB modes),
   envelope-encrypted vault storage, tenant RBAC, API keys, TOTP MFA, pure-Rust
   Ed25519 passkeys, atomic KEK rotation, idle auto-lock, M-of-N GF(256) Shamir
   quorum unlock, GCRA rate limiting, trusted reverse-proxy CIDRs, W3C OTel audit
@@ -54,10 +54,18 @@ MIT.
 
 Typed vault items cover five resource kinds: **Secret** (opaque or KV fields
 with version history), **Certificate** (PEM/DER/OpenSSH with `cert_key` links),
-**Key** (SSH/TLS/generic), **Login**, and **Note**. Server storage supports
-single-DB or split auth/vault SQLite (`vaelguard.sqlite` / `VAELGUARD_VAULT_DB`)
-and single-DB or split auth/vault PostgreSQL (`VAELGUARD_DATABASE_URL` /
-`VAELGUARD_VAULT_DATABASE_URL`). Local single-user vaults support 1..=8
+**Key** (SSH/TLS/generic), **Login**, and **Note**. Database dialects cover
+**SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1**.
+SQLite (the default), PostgreSQL, MySQL, and MSSQL support shared auth/vault
+storage; any of these auth providers can use a separate PostgreSQL, MySQL,
+MariaDB, MSSQL, or libSQL vault. MariaDB auth uses `mysql://` until a dedicated
+auth store is published; libSQL auth is not yet available. D1 schema support
+is present, but native server startup fails closed: D1 requires a Workers
+`wasm32` runtime and cannot provide interactive server pool transactions.
+Schemas and migrations are 100% pure Rust and DB-agnostic, rendered to each
+dialect by Rust blueprints and tracked by dialect-native migration backends
+(no SQL migration files). SQLite/PostgreSQL retain additional database triggers.
+Local single-user vaults support 1..=8
 composite unlock factors (passphrase, keyfile, keyring, FIDO2 PRF, recovery key)
 and Litestream-managed WAL mode (`--litestream`).
 
@@ -134,8 +142,14 @@ bundle.
   and `agent_proxy`).
 - **`VAELGUARD_LISTEN`**: Optional bind address override (defaults to
   `127.0.0.1:8787`).
-- **`VAELGUARD_DATABASE_URL` / `VAELGUARD_VAULT_DATABASE_URL`**: Optional
-  PostgreSQL connection URLs for shared or split auth/vault PostgreSQL mode.
+- **`VAELGUARD_DATABASE_URL`**: Optional auth/shared database URL:
+  `postgres://` (`postgresql://`), `mysql://`, or `mssql://` (`sqlserver://`).
+  Omit for SQLite.
+- **`VAELGUARD_VAULT_DATABASE_URL`**: Optional split vault URL, independent of
+  auth provider: PostgreSQL, MySQL, `mariadb://`, MSSQL, or `libsql://`
+  (`https://`, numeric-loopback `http://`). Takes precedence over
+  `VAELGUARD_VAULT_DB` with SQLite auth. `d1://<BINDING>` is validated then
+  rejected with the Workers-runtime requirement.
 - **`VAELGUARD_ADMIN_EMAIL` / `VAELGUARD_ADMIN_PASSWORD`**: Required on first
   run before any user exists to bootstrap the initial administrator.
 - **`VAELGUARD_AUTH_KEY`**: Optional 64-hex 32-byte digest key (otherwise the

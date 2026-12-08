@@ -1,7 +1,10 @@
 //! Dialect-aware `neotales-dbapi` session/transaction wrappers and provider trait.
 
+use std::fmt;
+use std::sync::Arc;
+
 use async_trait::async_trait;
-use neotales_dbapi::{DbError, QueryOptions, Row, Session, Transaction, TxOptions, Value};
+use neotales_dbapi::{DbError, Pool, QueryOptions, Row, Session, Transaction, TxOptions, Value};
 use vaelguard_core::{StoreError, StoreKind};
 
 use crate::dialect::{SqlDialect, rewrite_sql};
@@ -232,7 +235,8 @@ impl DialectTx<'_> {
     }
 }
 
-/// Standard [`VaultWriteSession`] adapter for any generic `Box<dyn Session>` (used by PostgreSQL).
+/// Standard [`VaultWriteSession`] adapter for any generic `Box<dyn Session>`
+/// (used by PostgreSQL, MySQL, MariaDB, MSSQL, and libSQL).
 pub struct GenericWriteSession(pub Box<dyn Session>);
 
 #[async_trait]
@@ -249,6 +253,63 @@ impl VaultWriteSession for GenericWriteSession {
         &mut *self.0
     }
 }
+
+/// Generic [`VaultSessionProvider`] wrapping any `Arc<dyn neotales_dbapi::Pool>` and [`SqlDialect`].
+///
+/// Enables MySQL, MariaDB, MSSQL, libSQL, and custom `neotales-dbapi` pools to back
+/// [`crate::DbapiVaultStore`] directly without a dialect-specific store crate.
+#[derive(Clone)]
+pub struct PoolVaultSessionProvider {
+    pool: Arc<dyn Pool>,
+    dialect: SqlDialect,
+    store_kind: StoreKind,
+}
+
+impl fmt::Debug for PoolVaultSessionProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolVaultSessionProvider")
+            .field("dialect", &self.dialect)
+            .field("store_kind", &self.store_kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PoolVaultSessionProvider {
+    /// Wrap `pool` for `dialect` and `store_kind`.
+    #[must_use]
+    pub fn new(pool: Arc<dyn Pool>, dialect: SqlDialect, store_kind: StoreKind) -> Self {
+        Self {
+            pool,
+            dialect,
+            store_kind,
+        }
+    }
+
+    /// Borrow the underlying `neotales-dbapi` pool handle.
+    #[must_use]
+    pub fn pool(&self) -> &Arc<dyn Pool> {
+        &self.pool
+    }
+}
+
+#[async_trait]
+impl VaultSessionProvider for PoolVaultSessionProvider {
+    fn dialect(&self) -> SqlDialect {
+        self.dialect
+    }
+
+    fn store_kind(&self) -> StoreKind {
+        self.store_kind
+    }
+
+    async fn acquire_session(&self) -> Result<Box<dyn VaultWriteSession>, StoreError> {
+        let session = self.pool.acquire_async().await.map_err(map_db_error)?;
+        Ok(Box::new(GenericWriteSession(session)))
+    }
+}
+
+/// Convenience alias for a [`crate::DbapiVaultStore`] backed by any `Arc<dyn neotales_dbapi::Pool>`.
+pub type PoolVaultStore = crate::DbapiVaultStore<PoolVaultSessionProvider>;
 
 /// Helper to acquire a [`DialectSession`] from a [`VaultSessionProvider`].
 ///

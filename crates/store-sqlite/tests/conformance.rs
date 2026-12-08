@@ -5,10 +5,7 @@ mod shared;
 
 use std::path::Path;
 
-use neotales_dbapi::SqlitePool;
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
-use neotales_migration::{Migration, Migrations};
-use neotales_migration_sqlite::SqliteBackend;
 use rusqlite::{Connection as RusqliteConn, params};
 use time::Duration;
 use vaelguard_core::{
@@ -27,8 +24,7 @@ use vaelguard_seal::{
     OpenLimits, SealConfig, VgEnvelope, combine_factors_and_seal_local_mk, unlock_local_mk,
 };
 use vaelguard_store_sqlite::{
-    OpenError, OpenOptions, SCHEMA, SCHEMA_V2, SqliteVaultStore, open, open_with_options,
-    open_with_pool,
+    OpenError, OpenOptions, SqliteVaultStore, open, open_with_options, open_with_pool,
 };
 use vaelx_auth_core::{AuthStore, User};
 use vaelx_auth_store_sqlite::{SqliteStore as AuthSqliteStore, migrate_with_pool as migrate_auth};
@@ -1197,65 +1193,20 @@ fn assert_eqp_uses_index(conn: &RusqliteConn, eqp_sql: &'static str) {
     }
 }
 
-async fn seed_populated_v1_db(db_path: &Path) -> (Id, Id, Id, Id, Vec<u8>) {
-    let cfg = SqliteConfig::new(db_path)
-        .max_connections(1)
-        .durability(SqliteDurability::Durable);
-    let pool = SqlitePoolProvider::connect(cfg)
-        .await
-        .expect("connect v1 pool");
-    {
-        let mut sess = pool.acquire_sqlite_async().await.expect("acquire");
-        sess.execute_async(
-            "PRAGMA foreign_keys = ON",
-            neotales_dbapi::QueryOptions::new(),
-        )
-        .await
-        .expect("fk on");
-    }
-    let v1 = Migration::new(1, "vault_schema", SCHEMA, None).expect("v1 migration");
-    let v1_migrations = Migrations::new(vec![v1]).expect("v1 migrations");
-    let backend = SqliteBackend::new("vault_schema_history", 5_000).expect("backend");
-    backend
-        .up_with_pool(
-            &pool,
-            "vault",
-            &v1_migrations,
-            "vaelguard-vault/sqlite/v1",
-            &[
-                "vault_meta",
-                "vault_encryption_policy",
-                "vault_org_ca",
-                "vault_org_ca_crl",
-                "vault_principal_key",
-                "vault",
-                "vault_folder",
-                "vault_key_slot",
-                "vault_secrets",
-                "vault_secret_versions",
-                "vault_key_meta",
-                "vault_cert_meta",
-                "vault_login_index",
-                "vault_secret_links",
-                "vault_grant",
-                "vault_audit",
-                "vault_change_log",
-                "vault_sync_cursor",
-                "vault_local_unlock_slot",
-                "vault_sync_remote",
-            ],
-        )
-        .await
-        .expect("apply v1 schema");
-    drop(pool);
-
-    let conn = RusqliteConn::open(db_path).expect("rusqlite connect v1");
-    conn.execute("PRAGMA foreign_keys = ON", []).expect("fk");
-    conn.execute(
-        "UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1",
-        [],
+async fn seed_populated_rust_migrated_db(db_path: &Path) -> (Id, Id, Id, Id, Vec<u8>) {
+    let store = open_with_options(
+        db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
     )
-    .expect("set local_single_user");
+    .await
+    .expect("open rust-migrated store");
+    drop(store);
+
+    let conn = RusqliteConn::open(db_path).expect("rusqlite connect");
+    conn.execute("PRAGMA foreign_keys = ON", []).expect("fk");
 
     let tid = Id::now_v7();
     let vid = Id::now_v7();
@@ -1336,12 +1287,12 @@ fn insert_legacy_v1_rows(
 }
 
 #[tokio::test]
-async fn populated_v1_to_v2_migration_preserves_data_and_upgrades_cleanly() {
+async fn rust_migrated_populated_db_reopens_cleanly() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("populated-v1.sqlite");
-    let (tid, vid, fid, iid, dummy_cipher) = seed_populated_v1_db(&db_path).await;
+    let db_path = dir.path().join("populated-rust.sqlite");
+    let (tid, vid, fid, iid, dummy_cipher) = seed_populated_rust_migrated_db(&db_path).await;
 
-    // Step 2: Reopen with v2 binary (`open_with_options`), verifying automatic v1 -> v2 upgrade!
+    // Step 2: Reopen (`open_with_options`), verifying idempotent Rust migration ledger & data preservation.
     let store = open_with_options(
         &db_path,
         OpenOptions {
@@ -1350,25 +1301,19 @@ async fn populated_v1_to_v2_migration_preserves_data_and_upgrades_cleanly() {
         },
     )
     .await
-    .expect("upgrade v1 -> v2 store");
+    .expect("reopen rust-migrated store");
 
-    let vault = store.get_vault(tid, vid).await.expect("get upgraded vault");
+    let vault = store.get_vault(tid, vid).await.expect("get vault");
     assert_eq!(vault.slug.as_str(), "legacy-v1");
-    let folder = store
-        .get_folder(tid, vid, fid)
-        .await
-        .expect("get upgraded folder");
+    let folder = store.get_folder(tid, vid, fid).await.expect("get folder");
     assert_eq!(folder.icon_id, None);
-    let secret = store
-        .get_secret(tid, vid, iid)
-        .await
-        .expect("get upgraded secret");
+    let secret = store.get_secret(tid, vid, iid).await.expect("get secret");
     assert_eq!(secret.path.as_str(), "legacy/key");
     assert_eq!(secret.icon_id, None);
     let ver = store
         .get_secret_version(tid, vid, iid, None)
         .await
-        .expect("get upgraded version");
+        .expect("get version");
     assert_eq!(ver.ciphertext, dummy_cipher);
 
     let conn2 = RusqliteConn::open(&db_path).expect("reconnect rusqlite");
@@ -2732,68 +2677,24 @@ fn verify_find_item_ids_by_tag_eqp_regression(conn: &RusqliteConn) {
 
 #[allow(clippy::too_many_lines)]
 #[tokio::test]
-async fn migration_v2_to_v3_and_m2b_store_contracts() {
+async fn rust_schema_and_m2b_store_contracts() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let db_path = dir.path().join("populated-v2.sqlite");
+    let db_path = dir.path().join("populated-m2b.sqlite");
 
-    // Step 1: Seed a v2 database using SCHEMA + SCHEMA_V2.
-    let v2_cfg = SqliteConfig::new(&db_path)
-        .max_connections(1)
-        .durability(SqliteDurability::Durable);
-    let pool = SqlitePoolProvider::connect(v2_cfg)
-        .await
-        .expect("connect v2");
-    let backend = SqliteBackend::new("vault_schema_history", 5_000).expect("backend");
-    let v1_mig = Migration::new(1, "vault_schema", SCHEMA, None).expect("v1 mig");
-    let v2_mig = Migration::new(2, "local_rich_features", SCHEMA_V2, None).expect("v2 mig");
-    let m2_only = Migrations::new(vec![v1_mig, v2_mig]).expect("migrations v1..=v2");
-    backend
-        .up_with_pool(
-            &pool,
-            "vault",
-            &m2_only,
-            "vaelguard-vault/sqlite/v1",
-            &[
-                "vault_meta",
-                "vault_encryption_policy",
-                "vault_org_ca",
-                "vault_org_ca_crl",
-                "vault_principal_key",
-                "vault",
-                "vault_folder",
-                "vault_key_slot",
-                "vault_secrets",
-                "vault_secret_versions",
-                "vault_key_meta",
-                "vault_cert_meta",
-                "vault_login_index",
-                "vault_secret_links",
-                "vault_grant",
-                "vault_audit",
-                "vault_change_log",
-                "vault_sync_cursor",
-                "vault_local_unlock_slot",
-                "vault_sync_remote",
-                "vault_icons",
-                "vault_secret_tags",
-                "vault_secret_files",
-                "vault_passkey_index",
-                "vault_agent_policy",
-                "vault_agent_token",
-                "vault_local_factor_hint",
-            ],
-        )
-        .await
-        .expect("apply v1+v2");
-    drop(pool);
-
-    let conn = RusqliteConn::open(&db_path).expect("rusqlite connect v2");
-    conn.execute("PRAGMA foreign_keys = ON", []).expect("fk");
-    conn.execute(
-        "UPDATE vault_meta SET store_kind = 'local_single_user' WHERE singleton = 1",
-        [],
+    // Step 1: Initialize a net-new database using the Rust-generated vault schema.
+    let initial = open_with_options(
+        &db_path,
+        OpenOptions {
+            store_kind: StoreKind::LocalSingleUser,
+            ..Default::default()
+        },
     )
-    .expect("set local_single_user");
+    .await
+    .expect("open rust-migrated store");
+    drop(initial);
+
+    let conn = RusqliteConn::open(&db_path).expect("rusqlite connect");
+    conn.execute("PRAGMA foreign_keys = ON", []).expect("fk");
 
     let tid = Id::now_v7();
     let vid = Id::now_v7();

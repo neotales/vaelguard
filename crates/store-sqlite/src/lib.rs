@@ -25,11 +25,12 @@
 mod open;
 mod ram_pool;
 mod store_impl;
+mod triggers;
 
 pub use open::{
-    FipsResealBatch, OpenError, OpenOptions, SCHEMA, SCHEMA_V2, SCHEMA_V3,
-    SUPPORTED_SCHEMA_VERSION, apply_fips_reseal_batch, list_raw_secret_versions_for_reseal,
-    migrate, migrate_with_pool, open, open_with_options, open_with_pool, validate_sqlite_open_path,
+    FipsResealBatch, OpenError, OpenOptions, SUPPORTED_SCHEMA_VERSION, apply_fips_reseal_batch,
+    list_raw_secret_versions_for_reseal, migrate, migrate_with_pool, open, open_with_options,
+    open_with_pool, render_sqlite_schema, validate_sqlite_open_path,
     verify_store_integrity_and_audit,
 };
 pub use ram_pool::{

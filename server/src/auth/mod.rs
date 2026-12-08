@@ -25,7 +25,7 @@ mod routes;
 mod settings;
 
 use bootstrap::{auth_now_param, id_parameter, text_parameter};
-pub(crate) use bootstrap::{bootstrap_postgres, bootstrap_sqlite};
+pub(crate) use bootstrap::{bootstrap_network_db, bootstrap_postgres, bootstrap_sqlite};
 pub use middleware::{
     constant_time_eq, cookie, host_matches, normalized_email, origin_matches, presented_key,
 };

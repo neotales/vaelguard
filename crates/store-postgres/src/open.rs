@@ -4,57 +4,44 @@
 use std::fmt;
 use std::time::Duration;
 
-use neotales_dbapi::{DbError, Pool as DbPool, QueryOptions, RowLimit};
+use neotales_dbapi::{DbError, Dialect, Pool as DbPool, QueryOptions, RowLimit};
 use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile, VerifiedTls};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_postgres::PostgresBackend;
 use vaelguard_core::StoreKind;
 use vaelguard_store_dbapi::params::text;
+use vaelguard_store_dbapi::{VAULT_TABLE_NAMES, render_vault_meta_seed, render_vault_schema};
 
 use crate::store_impl::PostgresVaultStore;
-
-/// Embedded net-new PostgreSQL vault schema v3 (`0001_vault.sql`).
-pub const SCHEMA: &str = include_str!("../migrations/0001_vault.sql");
+use crate::triggers::POSTGRES_VAULT_TRIGGERS;
 
 /// Highest `vault_meta.schema_version` supported by this crate.
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA_NAME: &str = "public";
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/postgres/v3";
+const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/postgres/rust-v1";
 const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// All 27 vault tables owned by the `"vault"` PostgreSQL migration ledger.
-const MANAGED_OBJECTS: [(&str, &str); 27] = [
-    (SCHEMA_NAME, "vault_meta"),
-    (SCHEMA_NAME, "vault_encryption_policy"),
-    (SCHEMA_NAME, "vault_org_ca"),
-    (SCHEMA_NAME, "vault_org_ca_crl"),
-    (SCHEMA_NAME, "vault_principal_key"),
-    (SCHEMA_NAME, "vault"),
-    (SCHEMA_NAME, "vault_folder"),
-    (SCHEMA_NAME, "vault_key_slot"),
-    (SCHEMA_NAME, "vault_secrets"),
-    (SCHEMA_NAME, "vault_secret_versions"),
-    (SCHEMA_NAME, "vault_key_meta"),
-    (SCHEMA_NAME, "vault_cert_meta"),
-    (SCHEMA_NAME, "vault_login_index"),
-    (SCHEMA_NAME, "vault_secret_links"),
-    (SCHEMA_NAME, "vault_grant"),
-    (SCHEMA_NAME, "vault_audit"),
-    (SCHEMA_NAME, "vault_change_log"),
-    (SCHEMA_NAME, "vault_sync_cursor"),
-    (SCHEMA_NAME, "vault_local_unlock_slot"),
-    (SCHEMA_NAME, "vault_sync_remote"),
-    (SCHEMA_NAME, "vault_icons"),
-    (SCHEMA_NAME, "vault_secret_tags"),
-    (SCHEMA_NAME, "vault_secret_files"),
-    (SCHEMA_NAME, "vault_passkey_index"),
-    (SCHEMA_NAME, "vault_agent_policy"),
-    (SCHEMA_NAME, "vault_agent_token"),
-    (SCHEMA_NAME, "vault_local_factor_hint"),
-];
+/// Render the full PostgreSQL vault schema (27 tables, 51 indexes, `vault_meta` seed, and
+/// defense-in-depth PL/pgSQL triggers) from the shared DB-agnostic Rust blueprints.
+#[must_use]
+pub fn render_postgres_schema() -> String {
+    format!(
+        "{}\n\n{}\n\n{}",
+        render_vault_schema(Dialect::Postgres),
+        render_vault_meta_seed(Dialect::Postgres, SUPPORTED_SCHEMA_VERSION),
+        POSTGRES_VAULT_TRIGGERS
+    )
+}
+
+fn managed_objects() -> Vec<(&'static str, &'static str)> {
+    VAULT_TABLE_NAMES
+        .iter()
+        .map(|table| (SCHEMA_NAME, *table))
+        .collect()
+}
 
 /// Options controlling how [`open_url`] and [`open_with_pool`] open a PostgreSQL vault store.
 #[derive(Debug, Clone)]
@@ -161,7 +148,7 @@ pub fn connect_postgres_url(url: &str, opts: &OpenOptions) -> Result<PostgresPoo
 }
 
 fn migrations() -> Result<Migrations, neotales_migration_postgres::Error> {
-    let v1 = Migration::new(1, "vault_schema_v3", SCHEMA, None)
+    let v1 = Migration::new(1, "vault_schema", render_postgres_schema(), None)
         .map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)?;
     Migrations::new(vec![v1]).map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)
 }
@@ -174,13 +161,14 @@ pub async fn migrate(pool: &dyn DbPool) -> Result<(), OpenError> {
     let backend = PostgresBackend::new(SCHEMA_NAME, MIGRATION_LEDGER, MIGRATION_LOCK_TIMEOUT)
         .map_err(OpenError::Migration)?;
     let coll = migrations().map_err(OpenError::Migration)?;
+    let managed = managed_objects();
     backend
         .up(
             pool,
             MIGRATION_MODULE,
             &coll,
             MIGRATION_FINGERPRINT,
-            &MANAGED_OBJECTS,
+            &managed,
         )
         .await
         .map_err(OpenError::Migration)?;
@@ -273,8 +261,9 @@ mod tests {
     #[test]
     fn migration_definitions_and_url_validation() {
         let _coll = migrations().expect("valid postgres vault migrations");
-        assert!(SCHEMA.contains("CREATE TABLE public.vault_meta"));
-        assert!(SCHEMA.contains("USING ERRCODE = '23514'"));
+        let rendered = render_postgres_schema();
+        assert!(rendered.contains("CREATE TABLE public.vault_meta"));
+        assert!(rendered.contains("USING ERRCODE = '23514'"));
         assert!(matches!(
             connect_postgres_url("sqlite://bad", &OpenOptions::default()),
             Err(OpenError::InvalidUrl)

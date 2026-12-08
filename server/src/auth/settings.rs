@@ -268,21 +268,24 @@ impl Settings {
         self
     }
 
-    /// Connect to a PostgreSQL (or URL-addressed) database for `auth_*` (and default `vault_*`).
+    /// Connect to PostgreSQL, MySQL, or MSSQL for `auth_*` (and default `vault_*`).
     #[must_use]
     pub fn with_database_url(mut self, url: impl Into<String>) -> Self {
         self.database_url = Some(Zeroizing::new(url.into()));
         self
     }
 
-    /// Use a separate SQLite file for `vault_*` tables (`VAELGUARD_VAULT_DB`).
+    /// Use a separate SQLite file for `vault_*` tables with SQLite auth (`VAELGUARD_VAULT_DB`).
     #[must_use]
     pub fn with_vault_database(mut self, path: impl Into<PathBuf>) -> Self {
         self.vault_database = Some(path.into());
         self
     }
 
-    /// Use a separate PostgreSQL URL for `vault_*` tables (`VAELGUARD_VAULT_DATABASE_URL`).
+    /// Use a separate PostgreSQL, MySQL, MariaDB, MSSQL, or libSQL vault URL.
+    ///
+    /// Corresponds to `VAELGUARD_VAULT_DATABASE_URL` and takes precedence over a SQLite
+    /// vault path. D1 URLs are validated but require a Workers runtime, not this server.
     #[must_use]
     pub fn with_vault_database_url(mut self, url: impl Into<String>) -> Self {
         self.vault_database_url = Some(Zeroizing::new(url.into()));

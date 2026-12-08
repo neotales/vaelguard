@@ -6,12 +6,7 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: artifacts-${{ github.ref }}
-  cancel-in-progress: true
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,9 +15,13 @@ jobs:
   web:
     name: static web ui
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -39,7 +38,7 @@ jobs:
         env:
           VAELGUARD_UI: static
         run: |
-          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
           pnpm build
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -49,11 +48,20 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  build:
+  build-linux:
     name: ${{ matrix.id }}
     needs: web
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     timeout-minutes: 40
+    env:
+      TARGET_ID: ${{ matrix.id }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      BIN_EXT: ${{ matrix.bin_ext }}
+      EMBED_UI: ${{ matrix.embed_ui }}
+      PACK_UI: ${{ matrix.pack_ui }}
+      AWS_LC_SYS_PREBUILT_NASM: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -70,33 +78,11 @@ jobs:
             bin_ext: ""
             embed_ui: true
             pack_ui: false
-          - id: windows-amd64
-            runner: windows-2022
-            rust_target: x86_64-pc-windows-msvc
-            bin_ext: ".exe"
-            embed_ui: false
-            pack_ui: false
-          - id: windows-arm64
-            runner: windows-2022
-            rust_target: aarch64-pc-windows-msvc
-            bin_ext: ".exe"
-            embed_ui: false
-            pack_ui: false
-          - id: macos-amd64
-            runner: macos-15
-            rust_target: x86_64-apple-darwin
-            bin_ext: ""
-            embed_ui: false
-            pack_ui: false
-          - id: macos-arm64
-            runner: macos-15
-            rust_target: aarch64-apple-darwin
-            bin_ext: ""
-            embed_ui: false
-            pack_ui: false
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -135,40 +121,40 @@ jobs:
 
       - name: Build CLI and server
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelguard -p vaelguard-server
+        run: cargo build --release --locked --target "$RUST_TARGET" -p vaelguard -p vaelguard-server
 
       - name: Stage CLI and server binaries
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "stage/${{ matrix.id }}" dist
-          cp "target/${{ matrix.rust_target }}/release/vaelguard${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelguard${{ matrix.bin_ext }}"
-          cp "target/${{ matrix.rust_target }}/release/vaelguard-server${{ matrix.bin_ext }}" "stage/${{ matrix.id }}/vaelguard-server${{ matrix.bin_ext }}"
+          mkdir -p "stage/$TARGET_ID" dist
+          cp "target/$RUST_TARGET/release/vaelguard$BIN_EXT" "stage/$TARGET_ID/vaelguard$BIN_EXT"
+          cp "target/$RUST_TARGET/release/vaelguard-server$BIN_EXT" "stage/$TARGET_ID/vaelguard-server$BIN_EXT"
 
       - name: Build server with embedded UI
         if: matrix.embed_ui
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.rust_target }}" -p vaelguard-server --features embed-ui
+        run: cargo build --release --locked --target "$RUST_TARGET" -p vaelguard-server --features embed-ui
 
       - name: Build Rune desktop client
         shell: bash
-        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --target "${{ matrix.rust_target }}"
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --target "$RUST_TARGET"
 
       - name: Pack tar.gz archives and SHA256SUMS (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          cp "desktop/target/${{ matrix.rust_target }}/release/vaelguard-desktop" "stage/${{ matrix.id }}/vaelguard-desktop"
-          tar -C stage -czf "dist/vaelguard-${{ matrix.id }}.tar.gz" "${{ matrix.id }}"
+          cp "desktop/target/$RUST_TARGET/release/vaelguard-desktop" "stage/$TARGET_ID/vaelguard-desktop"
+          tar -C stage -czf "dist/vaelguard-$TARGET_ID.tar.gz" "$TARGET_ID"
 
-          if [ "${{ matrix.embed_ui }}" = "true" ]; then
-            mkdir -p "stage-server-ui/vaelguard-server-ui-${{ matrix.id }}"
-            cp "target/${{ matrix.rust_target }}/release/vaelguard-server" "stage-server-ui/vaelguard-server-ui-${{ matrix.id }}/vaelguard-server"
-            tar -C stage-server-ui -czf "dist/vaelguard-server-ui-${{ matrix.id }}.tar.gz" "vaelguard-server-ui-${{ matrix.id }}"
+          if [ "$EMBED_UI" = "true" ]; then
+            mkdir -p "stage-server-ui/vaelguard-server-ui-$TARGET_ID"
+            cp "target/$RUST_TARGET/release/vaelguard-server" "stage-server-ui/vaelguard-server-ui-$TARGET_ID/vaelguard-server"
+            tar -C stage-server-ui -czf "dist/vaelguard-server-ui-$TARGET_ID.tar.gz" "vaelguard-server-ui-$TARGET_ID"
           fi
 
-          if [ "${{ matrix.pack_ui }}" = "true" ]; then
+          if [ "$PACK_UI" = "true" ]; then
             mkdir -p stage-ui/vaelguard-ui
             cp -a web/build/. stage-ui/vaelguard-ui/
             tar -C stage-ui -czf "dist/vaelguard-ui.tar.gz" vaelguard-ui
@@ -190,8 +176,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $targetId = '${{ matrix.id }}'
-          $rustTarget = '${{ matrix.rust_target }}'
+          $targetId = $env:TARGET_ID
+          $rustTarget = $env:RUST_TARGET
           Copy-Item "desktop/target/$rustTarget/release/vaelguard-desktop.exe" "stage/$targetId/vaelguard-desktop.exe"
           Compress-Archive -Path "stage/$targetId" -DestinationPath "dist/vaelguard-$targetId.zip" -Force
 
@@ -210,5 +196,198 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  build-native:
+    name: ${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 40
+    env:
+      TARGET_ID: ${{ matrix.id }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      BIN_EXT: ${{ matrix.bin_ext }}
+      EMBED_UI: ${{ matrix.embed_ui }}
+      PACK_UI: ${{ matrix.pack_ui }}
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: windows-amd64
+            runner: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            bin_ext: ".exe"
+            embed_ui: false
+            pack_ui: false
+          - id: windows-arm64
+            runner: windows-2022
+            rust_target: aarch64-pc-windows-msvc
+            bin_ext: ".exe"
+            embed_ui: false
+            pack_ui: false
+          - id: macos-amd64
+            runner: macos-15
+            rust_target: x86_64-apple-darwin
+            bin_ext: ""
+            embed_ui: false
+            pack_ui: false
+          - id: macos-arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+            bin_ext: ""
+            embed_ui: false
+            pack_ui: false
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            desktop -> desktop/target
+          key: release-${{ matrix.id }}
+
+      - name: Install Linux desktop GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libdbus-1-dev
+
+      - name: Download static web UI
+        if: matrix.embed_ui
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: web-build
+          path: web/build
+
+      - name: Build CLI and server
+        shell: bash
+        run: cargo build --release --locked --target "$RUST_TARGET" -p vaelguard -p vaelguard-server
+
+      - name: Stage CLI and server binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "stage/$TARGET_ID" dist
+          cp "target/$RUST_TARGET/release/vaelguard$BIN_EXT" "stage/$TARGET_ID/vaelguard$BIN_EXT"
+          cp "target/$RUST_TARGET/release/vaelguard-server$BIN_EXT" "stage/$TARGET_ID/vaelguard-server$BIN_EXT"
+
+      - name: Build server with embedded UI
+        if: matrix.embed_ui
+        shell: bash
+        run: cargo build --release --locked --target "$RUST_TARGET" -p vaelguard-server --features embed-ui
+
+      - name: Build Rune desktop client
+        shell: bash
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml --target "$RUST_TARGET"
+
+      - name: Pack tar.gz archives and SHA256SUMS (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "desktop/target/$RUST_TARGET/release/vaelguard-desktop" "stage/$TARGET_ID/vaelguard-desktop"
+          tar -C stage -czf "dist/vaelguard-$TARGET_ID.tar.gz" "$TARGET_ID"
+
+          if [ "$EMBED_UI" = "true" ]; then
+            mkdir -p "stage-server-ui/vaelguard-server-ui-$TARGET_ID"
+            cp "target/$RUST_TARGET/release/vaelguard-server" "stage-server-ui/vaelguard-server-ui-$TARGET_ID/vaelguard-server"
+            tar -C stage-server-ui -czf "dist/vaelguard-server-ui-$TARGET_ID.tar.gz" "vaelguard-server-ui-$TARGET_ID"
+          fi
+
+          if [ "$PACK_UI" = "true" ]; then
+            mkdir -p stage-ui/vaelguard-ui
+            cp -a web/build/. stage-ui/vaelguard-ui/
+            tar -C stage-ui -czf "dist/vaelguard-ui.tar.gz" vaelguard-ui
+          fi
+
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum *.tar.gz > SHA256SUMS.txt
+              sha256sum -c SHA256SUMS.txt
+            else
+              shasum -a 256 *.tar.gz > SHA256SUMS.txt
+              shasum -a 256 -c SHA256SUMS.txt
+            fi
+          )
+
+      - name: Pack zip archive and SHA256SUMS (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targetId = $env:TARGET_ID
+          $rustTarget = $env:RUST_TARGET
+          Copy-Item "desktop/target/$rustTarget/release/vaelguard-desktop.exe" "stage/$targetId/vaelguard-desktop.exe"
+          Compress-Archive -Path "stage/$targetId" -DestinationPath "dist/vaelguard-$targetId.zip" -Force
+
+          $lines = Get-ChildItem -Path dist -Filter *.zip | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $sumsPath = Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n")
+          Get-Content $sumsPath
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vaelguard-${{ matrix.id }}-${{ github.sha }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 5
+
+  package-checksums:
+    name: verify and aggregate checksums
+    needs: [build-linux, build-native]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: vaelguard-*
+          path: artifacts
+
+      - name: Verify and combine checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          : > SHA256SUMS.txt
+          for dir in artifacts/*/; do
+            (cd "$dir" && sha256sum -c SHA256SUMS.txt)
+            cat "$dir/SHA256SUMS.txt" >> SHA256SUMS.txt
+          done
+          sort -o SHA256SUMS.txt SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vaelguard-checksums-${{ github.sha }}
+          path: SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 5

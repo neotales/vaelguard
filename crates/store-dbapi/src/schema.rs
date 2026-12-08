@@ -1,0 +1,643 @@
+//! DB-agnostic Rust schema & table blueprint builder rendering dialect-native DDL across
+//! SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
+
+use std::fmt::Write as _;
+
+use neotales_dbapi::Dialect;
+
+/// All seven SQL dialects targeted by `vaelguard` Rust-style migrations.
+pub const PORTABLE_DIALECTS: [Dialect; 7] = [
+    Dialect::Sqlite,
+    Dialect::Postgres,
+    Dialect::MySql,
+    Dialect::MariaDb,
+    Dialect::Mssql,
+    Dialect::LibSql,
+    Dialect::D1,
+];
+
+/// Dialect-neutral column type for [`TableBlueprint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    /// 64-bit signed integer (`INTEGER` on SQLite-family, `BIGINT` elsewhere).
+    BigInt,
+    /// Fixed-length binary byte sequence (e.g. 16-byte `UUIDv7` or 32-byte SHA-256).
+    FixedBinary(usize),
+    /// Variable-length binary payload (`BLOB` / `BYTEA` / `LONGBLOB` / `VARBINARY(MAX)`).
+    Binary,
+    /// Bounded UTF-8 string (`TEXT` on SQLite/Postgres, `VARCHAR(n)` on MySQL/MariaDB,
+    /// `NVARCHAR(n)` on MSSQL — safe for primary keys, unique constraints, and indexes).
+    String(usize),
+    /// Unbounded UTF-8 text (`TEXT` / `NVARCHAR(MAX)`).
+    Text,
+    /// Boolean flag (`INTEGER` / `BOOLEAN` / `BIT`).
+    Boolean,
+    /// RFC 3339 UTC timestamp string (`TEXT` / `VARCHAR(32)` / `NVARCHAR(32)`).
+    TimestampText,
+}
+
+/// Foreign-key `ON DELETE` referential action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnDelete {
+    /// Reject parent deletion while child rows exist (`ON DELETE RESTRICT`; `ON DELETE NO ACTION` on MSSQL).
+    Restrict,
+    /// Cascade parent deletion to child rows (`ON DELETE CASCADE`).
+    Cascade,
+    /// Nullify child foreign-key columns (`ON DELETE SET NULL`).
+    SetNull,
+}
+
+/// Dialect-portable `CHECK` constraint expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckExpr {
+    /// Standard SQL boolean expression portable across every target dialect.
+    Portable(String),
+    /// Exact byte length (`length(col) = n` / `octet_length(col) = n` / `DATALENGTH(col) = n`).
+    ByteLenEq(String, usize),
+    /// Bounded byte length (`BETWEEN min AND max`).
+    ByteLenBetween(String, usize, usize),
+    /// Minimum byte length (`>= min`).
+    ByteLenMin(String, usize),
+    /// Maximum byte length (`<= max`).
+    ByteLenMax(String, usize),
+    /// Nullable exact byte length (`col IS NULL OR <len> = n`).
+    NullableByteLenEq(String, usize),
+    /// Nullable bounded byte length (`col IS NULL OR <len> BETWEEN min AND max`).
+    NullableByteLenBetween(String, usize, usize),
+    /// Nullable minimum byte length (`col IS NULL OR <len> >= min`).
+    NullableByteLenMin(String, usize),
+    /// Nullable maximum byte length (`col IS NULL OR <len> <= max`).
+    NullableByteLenMax(String, usize),
+    /// Audit chain scope invariant: `tenant_id IS NULL` iff `chain_scope` is 16 zero bytes.
+    ZeroUuidScope {
+        /// Nullable tenant column name.
+        tenant_col: String,
+        /// Non-null chain scope column name.
+        scope_col: String,
+    },
+    /// Dialect-specific expression when a check uses non-portable operators (`GLOB`, `~`, `substring`).
+    /// Omitted on dialects where `other` is `None` (enforced in Rust domain validation).
+    DialectSpecific {
+        /// SQLite / libSQL / D1 expression.
+        sqlite: String,
+        /// PostgreSQL expression.
+        postgres: String,
+        /// Optional fallback for MySQL / MariaDB / MSSQL.
+        other: Option<String>,
+    },
+}
+
+impl CheckExpr {
+    fn render(&self, dialect: Dialect, is_binary: bool) -> Option<String> {
+        let len_expr = |col: &str| -> Option<String> {
+            match dialect {
+                Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => Some(format!("length({col})")),
+                Dialect::Postgres | Dialect::MySql | Dialect::MariaDb => {
+                    Some(format!("octet_length({col})"))
+                }
+                Dialect::Mssql => {
+                    if is_binary {
+                        Some(format!("DATALENGTH({col})"))
+                    } else {
+                        Some(format!("(DATALENGTH({col}) / 2)"))
+                    }
+                }
+                Dialect::ClickHouse => None,
+            }
+        };
+        match self {
+            Self::Portable(expr) => Some(expr.clone()),
+            Self::ByteLenEq(col, n) => len_expr(col).map(|e| format!("{e} = {n}")),
+            Self::ByteLenBetween(col, min, max) => {
+                len_expr(col).map(|e| format!("{e} BETWEEN {min} AND {max}"))
+            }
+            Self::ByteLenMin(col, min) => len_expr(col).map(|e| format!("{e} >= {min}")),
+            Self::ByteLenMax(col, max) => len_expr(col).map(|e| format!("{e} <= {max}")),
+            Self::NullableByteLenEq(col, n) => {
+                len_expr(col).map(|e| format!("{col} IS NULL OR {e} = {n}"))
+            }
+            Self::NullableByteLenBetween(col, min, max) => {
+                len_expr(col).map(|e| format!("{col} IS NULL OR {e} BETWEEN {min} AND {max}"))
+            }
+            Self::NullableByteLenMin(col, min) => {
+                len_expr(col).map(|e| format!("{col} IS NULL OR {e} >= {min}"))
+            }
+            Self::NullableByteLenMax(col, max) => {
+                len_expr(col).map(|e| format!("{col} IS NULL OR {e} <= {max}"))
+            }
+            Self::ZeroUuidScope {
+                tenant_col,
+                scope_col,
+            } => {
+                let zero_hex = match dialect {
+                    Dialect::Postgres => "decode('00000000000000000000000000000000', 'hex')",
+                    Dialect::Mssql => "0x00000000000000000000000000000000",
+                    _ => "X'00000000000000000000000000000000'",
+                };
+                Some(format!(
+                    "({tenant_col} IS NULL AND {scope_col} = {zero_hex}) OR ({tenant_col} IS NOT NULL AND {scope_col} = {tenant_col})"
+                ))
+            }
+            Self::DialectSpecific {
+                sqlite,
+                postgres,
+                other,
+            } => match dialect {
+                Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => Some(sqlite.clone()),
+                Dialect::Postgres => Some(postgres.clone()),
+                _ => other.clone(),
+            },
+        }
+    }
+}
+
+/// Column definition within a [`TableBlueprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    name: String,
+    kind: ColumnType,
+    not_null: bool,
+    primary_key: bool,
+    unique: bool,
+    default_sql: Option<String>,
+    checks: Vec<CheckExpr>,
+    references: Option<(String, String, OnDelete)>,
+}
+
+impl ColumnDef {
+    /// Mark this column `NOT NULL`.
+    #[must_use]
+    pub const fn not_null(mut self) -> Self {
+        self.not_null = true;
+        self
+    }
+
+    /// Mark this column as the table's single-column `PRIMARY KEY`.
+    #[must_use]
+    pub const fn primary_key(mut self) -> Self {
+        self.primary_key = true;
+        self.not_null = true;
+        self
+    }
+
+    /// Mark this column `UNIQUE`.
+    #[must_use]
+    pub const fn unique(mut self) -> Self {
+        self.unique = true;
+        self
+    }
+
+    /// Attach a raw SQL `DEFAULT` expression (literal/constant only).
+    #[must_use]
+    pub fn default_raw(mut self, expr: impl Into<String>) -> Self {
+        self.default_sql = Some(expr.into());
+        self
+    }
+
+    /// Attach a portable `CHECK (...)` constraint expression.
+    #[must_use]
+    pub fn check(mut self, expr: impl Into<String>) -> Self {
+        self.checks.push(CheckExpr::Portable(expr.into()));
+        self
+    }
+
+    /// Attach a structured [`CheckExpr`] constraint.
+    #[must_use]
+    pub fn check_expr(mut self, expr: CheckExpr) -> Self {
+        self.checks.push(expr);
+        self
+    }
+
+    /// Attach a single-column `REFERENCES <table>(<col>)` foreign key (`ON DELETE RESTRICT`).
+    /// Never add foreign keys from `vault_*` tables into `auth_*` tables.
+    #[must_use]
+    pub fn references(mut self, table: impl Into<String>, column: impl Into<String>) -> Self {
+        self.references = Some((table.into(), column.into(), OnDelete::Restrict));
+        self
+    }
+
+    /// Attach a single-column foreign key with an explicit [`OnDelete`] action.
+    #[must_use]
+    pub fn references_with_action(
+        mut self,
+        table: impl Into<String>,
+        column: impl Into<String>,
+        on_delete: OnDelete,
+    ) -> Self {
+        self.references = Some((table.into(), column.into(), on_delete));
+        self
+    }
+
+    fn render(&self, dialect: Dialect) -> String {
+        let mut out = String::new();
+        let sql_type = render_type(self.kind, dialect);
+        let _ = write!(&mut out, "{} {sql_type}", self.name);
+        if self.primary_key {
+            out.push_str(" PRIMARY KEY");
+        } else if self.not_null {
+            out.push_str(" NOT NULL");
+        }
+        if self.unique && !self.primary_key {
+            out.push_str(" UNIQUE");
+        }
+        if let Some(default) = &self.default_sql {
+            let _ = write!(&mut out, " DEFAULT {default}");
+        }
+        let is_binary = matches!(self.kind, ColumnType::FixedBinary(_) | ColumnType::Binary);
+        for check in &self.checks {
+            if let Some(rendered) = check.render(dialect, is_binary) {
+                let _ = write!(&mut out, " CHECK ({rendered})");
+            }
+        }
+        if let Some((ref_table, ref_col, on_delete)) = &self.references {
+            let target = qualify_table(ref_table, dialect);
+            let action = render_on_delete(*on_delete, dialect);
+            let _ = write!(&mut out, " REFERENCES {target}({ref_col}) {action}");
+        }
+        out
+    }
+}
+
+/// Composite foreign-key definition on a [`TableBlueprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyDef {
+    columns: Vec<String>,
+    ref_table: String,
+    ref_columns: Vec<String>,
+    on_delete: OnDelete,
+}
+
+/// Secondary or unique (optionally filtered/partial) index definition on a [`TableBlueprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexDef {
+    name: String,
+    columns: Vec<String>,
+    unique: bool,
+    where_clause: Option<String>,
+    /// Optional MySQL/MariaDB column prefix overrides (e.g., `("path", 255)`) to stay within
+    /// `InnoDB`'s 3072-byte composite index key ceiling on `utf8mb4`.
+    mysql_prefixes: Vec<(String, usize)>,
+}
+
+/// Fluent Rust table definition that compiles to dialect-native `CREATE TABLE` and `CREATE INDEX` DDL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableBlueprint {
+    name: String,
+    columns: Vec<ColumnDef>,
+    composite_pk: Vec<String>,
+    uniques: Vec<Vec<String>>,
+    table_checks: Vec<CheckExpr>,
+    foreign_keys: Vec<ForeignKeyDef>,
+    indexes: Vec<IndexDef>,
+}
+
+impl TableBlueprint {
+    /// Start defining a table named `name`.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            columns: Vec::new(),
+            composite_pk: Vec::new(),
+            uniques: Vec::new(),
+            table_checks: Vec::new(),
+            foreign_keys: Vec::new(),
+            indexes: Vec::new(),
+        }
+    }
+
+    /// Return the unqualified table name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Return every index name declared on this table.
+    pub fn index_names(&self) -> impl Iterator<Item = &str> {
+        self.indexes.iter().map(|i| i.name.as_str())
+    }
+
+    /// Add a column to the table blueprint.
+    #[must_use]
+    pub fn column(mut self, col: ColumnDef) -> Self {
+        self.columns.push(col);
+        self
+    }
+
+    /// Add a composite `PRIMARY KEY (c1, c2, ...)` constraint.
+    #[must_use]
+    pub fn composite_primary_key(
+        mut self,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.composite_pk = columns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Add a table-level `UNIQUE (c1, c2, ...)` constraint.
+    #[must_use]
+    pub fn unique_columns(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.uniques
+            .push(columns.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Add a table-level portable `CHECK (...)` constraint.
+    #[must_use]
+    pub fn table_check(mut self, expr: impl Into<String>) -> Self {
+        self.table_checks.push(CheckExpr::Portable(expr.into()));
+        self
+    }
+
+    /// Add a table-level structured [`CheckExpr`] constraint.
+    #[must_use]
+    pub fn table_check_expr(mut self, expr: CheckExpr) -> Self {
+        self.table_checks.push(expr);
+        self
+    }
+
+    /// Add a composite `FOREIGN KEY (...) REFERENCES <table>(...)` constraint.
+    #[must_use]
+    pub fn foreign_key(
+        mut self,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+        ref_table: impl Into<String>,
+        ref_columns: impl IntoIterator<Item = impl Into<String>>,
+        on_delete: OnDelete,
+    ) -> Self {
+        self.foreign_keys.push(ForeignKeyDef {
+            columns: columns.into_iter().map(Into::into).collect(),
+            ref_table: ref_table.into(),
+            ref_columns: ref_columns.into_iter().map(Into::into).collect(),
+            on_delete,
+        });
+        self
+    }
+
+    /// Add a secondary or unique index on `columns`.
+    #[must_use]
+    pub fn index(
+        mut self,
+        index_name: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+        unique: bool,
+    ) -> Self {
+        self.indexes.push(IndexDef {
+            name: index_name.into(),
+            columns: columns.into_iter().map(Into::into).collect(),
+            unique,
+            where_clause: None,
+            mysql_prefixes: Vec::new(),
+        });
+        self
+    }
+
+    /// Add a partial/filtered index (`WHERE <predicate>` on SQLite/libSQL/D1/PostgreSQL/MSSQL;
+    /// falls back to a non-unique full index on MySQL/MariaDB which lack partial indexes).
+    #[must_use]
+    pub fn partial_index(
+        mut self,
+        index_name: impl Into<String>,
+        columns: impl IntoIterator<Item = impl Into<String>>,
+        unique: bool,
+        where_clause: impl Into<String>,
+    ) -> Self {
+        self.indexes.push(IndexDef {
+            name: index_name.into(),
+            columns: columns.into_iter().map(Into::into).collect(),
+            unique,
+            where_clause: Some(where_clause.into()),
+            mysql_prefixes: Vec::new(),
+        });
+        self
+    }
+
+    /// Attach a MySQL/MariaDB key prefix length to the most recently added index column.
+    #[must_use]
+    pub fn with_mysql_prefix(mut self, col: impl Into<String>, prefix_len: usize) -> Self {
+        if let Some(last) = self.indexes.last_mut() {
+            last.mysql_prefixes.push((col.into(), prefix_len));
+        }
+        self
+    }
+
+    /// Create an integer column (`INTEGER` / `BIGINT`).
+    #[must_use]
+    pub fn bigint(name: impl Into<String>) -> ColumnDef {
+        Self::typed(name, ColumnType::BigInt)
+    }
+
+    /// Create a fixed-length 16-byte `UUIDv7` binary column with portable length check.
+    #[must_use]
+    pub fn uuid_bytes(name: impl Into<String>) -> ColumnDef {
+        let name = name.into();
+        let check = CheckExpr::ByteLenEq(name.clone(), 16);
+        Self::typed(name, ColumnType::FixedBinary(16)).check_expr(check)
+    }
+
+    /// Create a nullable 16-byte `UUIDv7` binary column with portable length check.
+    #[must_use]
+    pub fn nullable_uuid_bytes(name: impl Into<String>) -> ColumnDef {
+        let name = name.into();
+        let check = CheckExpr::NullableByteLenEq(name.clone(), 16);
+        Self::typed(name, ColumnType::FixedBinary(16)).check_expr(check)
+    }
+
+    /// Create a fixed-length binary column of `len` bytes.
+    #[must_use]
+    pub fn fixed_binary(name: impl Into<String>, len: usize) -> ColumnDef {
+        Self::typed(name, ColumnType::FixedBinary(len))
+    }
+
+    /// Create a variable-length binary column.
+    #[must_use]
+    pub fn binary(name: impl Into<String>) -> ColumnDef {
+        Self::typed(name, ColumnType::Binary)
+    }
+
+    /// Create a bounded UTF-8 string column (safe for indexes and unique constraints).
+    #[must_use]
+    pub fn string(name: impl Into<String>, max_len: usize) -> ColumnDef {
+        Self::typed(name, ColumnType::String(max_len))
+    }
+
+    /// Create an unbounded UTF-8 text column.
+    #[must_use]
+    pub fn text(name: impl Into<String>) -> ColumnDef {
+        Self::typed(name, ColumnType::Text)
+    }
+
+    /// Create a boolean column.
+    #[must_use]
+    pub fn boolean(name: impl Into<String>) -> ColumnDef {
+        Self::typed(name, ColumnType::Boolean)
+    }
+
+    /// Create a UTC RFC 3339 timestamp text column.
+    #[must_use]
+    pub fn timestamp_text(name: impl Into<String>) -> ColumnDef {
+        Self::typed(name, ColumnType::TimestampText)
+    }
+
+    fn typed(name: impl Into<String>, kind: ColumnType) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            kind,
+            not_null: false,
+            primary_key: false,
+            unique: false,
+            default_sql: None,
+            checks: Vec::new(),
+            references: None,
+        }
+    }
+
+    /// Render the `CREATE TABLE` statement and all declared `CREATE [UNIQUE] INDEX` statements
+    /// for `dialect`.
+    #[must_use]
+    pub fn render_create(&self, dialect: Dialect) -> String {
+        let mut parts: Vec<String> = self.columns.iter().map(|c| c.render(dialect)).collect();
+        if !self.composite_pk.is_empty() {
+            parts.push(format!("PRIMARY KEY ({})", self.composite_pk.join(", ")));
+        }
+        for uniq in &self.uniques {
+            parts.push(format!("UNIQUE ({})", uniq.join(", ")));
+        }
+        for check in &self.table_checks {
+            if let Some(rendered) = check.render(dialect, true) {
+                parts.push(format!("CHECK ({rendered})"));
+            }
+        }
+        for fk in &self.foreign_keys {
+            let target = qualify_table(&fk.ref_table, dialect);
+            let action = render_on_delete(fk.on_delete, dialect);
+            parts.push(format!(
+                "FOREIGN KEY ({}) REFERENCES {target}({}) {action}",
+                fk.columns.join(", "),
+                fk.ref_columns.join(", ")
+            ));
+        }
+
+        let table_ident = qualify_table(&self.name, dialect);
+        let mut sql = format!(
+            "CREATE TABLE {table_ident} (\n    {}\n);",
+            parts.join(",\n    ")
+        );
+
+        for idx in &self.indexes {
+            sql.push('\n');
+            sql.push_str(&render_index(idx, &table_ident, dialect));
+        }
+        sql
+    }
+
+    /// Render the corresponding `DROP TABLE` statement for `dialect`.
+    #[must_use]
+    pub fn render_drop(&self, dialect: Dialect) -> String {
+        match dialect {
+            Dialect::Mssql => format!(
+                "IF OBJECT_ID('{}', 'U') IS NOT NULL DROP TABLE {};",
+                self.name, self.name
+            ),
+            Dialect::Postgres => format!("DROP TABLE IF EXISTS public.{};", self.name),
+            _ => format!("DROP TABLE IF EXISTS {};", self.name),
+        }
+    }
+}
+
+fn qualify_table(name: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::Postgres {
+        format!("public.{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn render_on_delete(on_delete: OnDelete, dialect: Dialect) -> &'static str {
+    match (on_delete, dialect) {
+        (OnDelete::Restrict, Dialect::Mssql) => "ON DELETE NO ACTION",
+        (OnDelete::Restrict, _) => "ON DELETE RESTRICT",
+        (OnDelete::Cascade, _) => "ON DELETE CASCADE",
+        (OnDelete::SetNull, _) => "ON DELETE SET NULL",
+    }
+}
+
+fn render_index(idx: &IndexDef, table_ident: &str, dialect: Dialect) -> String {
+    let supports_partial = matches!(
+        dialect,
+        Dialect::Sqlite | Dialect::LibSql | Dialect::D1 | Dialect::Postgres | Dialect::Mssql
+    );
+    let is_mysql_family = matches!(dialect, Dialect::MySql | Dialect::MariaDb);
+
+    // MySQL and MariaDB lack partial indexes (`WHERE ...`); demote partial UNIQUE indexes
+    // to regular lookup indexes so soft-deleted rows do not collide while DbapiVaultStore
+    // enforces live-row uniqueness inside the write transaction.
+    let emit_unique = idx.unique && (idx.where_clause.is_none() || supports_partial);
+    let unique_kw = if emit_unique { "UNIQUE " } else { "" };
+
+    let cols: Vec<String> = idx
+        .columns
+        .iter()
+        .map(|col| {
+            if is_mysql_family
+                && let Some((_, prefix)) = idx.mysql_prefixes.iter().find(|(c, _)| c == col)
+            {
+                return format!("{col}({prefix})");
+            }
+            col.clone()
+        })
+        .collect();
+
+    if let Some(predicate) = &idx.where_clause
+        && supports_partial
+    {
+        format!(
+            "CREATE {unique_kw}INDEX {} ON {table_ident}({}) WHERE {predicate};",
+            idx.name,
+            cols.join(", ")
+        )
+    } else {
+        format!(
+            "CREATE {unique_kw}INDEX {} ON {table_ident}({});",
+            idx.name,
+            cols.join(", ")
+        )
+    }
+}
+
+fn render_type(kind: ColumnType, dialect: Dialect) -> String {
+    match (kind, dialect) {
+        (
+            ColumnType::BigInt | ColumnType::Boolean,
+            Dialect::Sqlite | Dialect::LibSql | Dialect::D1,
+        ) => "INTEGER".to_owned(),
+        (ColumnType::BigInt, _) => "BIGINT".to_owned(),
+        (ColumnType::FixedBinary(n), Dialect::MySql | Dialect::MariaDb) => {
+            format!("BINARY({n})")
+        }
+        (ColumnType::FixedBinary(n), Dialect::Mssql) => format!("VARBINARY({n})"),
+        (ColumnType::FixedBinary(_) | ColumnType::Binary, Dialect::Postgres) => "BYTEA".to_owned(),
+        (ColumnType::FixedBinary(_), _)
+        | (ColumnType::Binary, Dialect::Sqlite | Dialect::LibSql | Dialect::D1) => {
+            "BLOB".to_owned()
+        }
+        (ColumnType::Binary, Dialect::Mssql) => "VARBINARY(MAX)".to_owned(),
+        (ColumnType::Binary, _) => "LONGBLOB".to_owned(),
+        (
+            ColumnType::String(_) | ColumnType::TimestampText,
+            Dialect::Sqlite | Dialect::LibSql | Dialect::D1 | Dialect::Postgres,
+        ) => "TEXT".to_owned(),
+        (ColumnType::String(n), Dialect::Mssql) => {
+            // MSSQL nonclustered index keys cap at 1700 bytes (850 UTF-16 chars).
+            let bounded = n.min(450);
+            format!("NVARCHAR({bounded})")
+        }
+        (ColumnType::String(n), _) => format!("VARCHAR({n})"),
+        (ColumnType::Text, Dialect::Mssql) => "NVARCHAR(MAX)".to_owned(),
+        (ColumnType::Text, _) => "TEXT".to_owned(),
+        (ColumnType::Boolean, Dialect::Mssql) => "BIT".to_owned(),
+        (ColumnType::Boolean, _) => "BOOLEAN".to_owned(),
+        (ColumnType::TimestampText, Dialect::Mssql) => "NVARCHAR(32)".to_owned(),
+        (ColumnType::TimestampText, _) => "VARCHAR(32)".to_owned(),
+    }
+}
