@@ -21,10 +21,10 @@ publish = false
 authors = ["Neotales"]
 
 [workspace.dependencies]
-base64 = "0.22"
+base64 = "0.23.1"
 laravel-rust = { version = "=0.2.0", default-features = false }
-neotales-age = "0.0.0-alpha.5"
-neotales-config = "0.0.0-alpha.0"
+neotales-age = "0.0.0-alpha.6"
+neotales-config = "0.0.0-alpha.2"
 neotales-dbapi = { version = "0.0.0-alpha.3", features = ["macros", "time", "uuid"] }
 neotales-dbapi-postgres = "0.0.0-alpha.3"
 neotales-dbapi-sqlite = "0.0.0-alpha.3"
@@ -32,8 +32,9 @@ neotales-migration = "0.0.0-alpha.3"
 neotales-migration-postgres = "0.0.0-alpha.3"
 neotales-migration-sqlite = "0.0.0-alpha.3"
 neotales-notification-sinks = "0.0.0-alpha.1"
-neotales-vaults = "0.0.0-alpha.2"
+neotales-vaults = "0.0.0-alpha.3"
 p256 = "0.14.0"
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 url = "2.5.9"
@@ -45,7 +46,7 @@ vaelx-auth-core = "0.0.0-alpha.1"
 vaelx-auth-store-postgres = "0.0.0-alpha.1"
 vaelx-auth-store-sqlite = "0.0.0-alpha.1"
 vaelx-laravel-auth = "0.0.0-alpha.2"
-vaelx-laravel-config = "0.0.0-alpha.1"
+vaelx-laravel-config = "0.0.0-alpha.2"
 vaelx-laravel-dbapi = "0.0.0-alpha.1"
 vaelx-laravel-resilience = "0.0.0-alpha.1"
 zeroize = { version = "1.9.2", features = ["derive"] }

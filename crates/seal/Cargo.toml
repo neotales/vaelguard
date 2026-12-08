@@ -16,7 +16,7 @@ argon2 = { version = "0.6.0", features = ["zeroize"] }
 base64.workspace = true
 bcrypt-pbkdf = { version = "0.11.0", features = ["zeroize"] }
 bech32 = "0.12.0"
-blake3 = { version = "1.8.7", features = ["zeroize"] }
+blake3 = { version = "1.8.9", features = ["zeroize"] }
 cbc = { version = "0.2.1", features = ["alloc", "block-padding", "zeroize"] }
 chacha20 = { version = "0.10.2", features = ["cipher", "zeroize"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
@@ -43,7 +43,7 @@ sha2 = { version = "0.11", features = ["zeroize"] }
 spki = { version = "0.8.1", features = ["alloc"] }
 subtle = "2.6.1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
-x509-parser = "0.16.0"
+x509-parser = "0.18.1"
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

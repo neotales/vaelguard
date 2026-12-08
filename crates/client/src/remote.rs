@@ -123,6 +123,9 @@ impl RemoteClient {
         }
         let origin = parsed.origin().unicode_serialization();
         let trimmed = base_url.trim_end_matches('/').to_owned();
+        // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()

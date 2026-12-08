@@ -1,0 +1,25 @@
+# vaelguard-store-dbapi
+
+Dialect-neutral [`VaultStore`](../core/README.md) engine over `neotales-dbapi`, shared by `vaelguard-store-sqlite` and `vaelguard-store-postgres`.
+
+## Responsibilities & Key Modules
+
+Enforces `#![forbid(unsafe_code)]` via workspace lints.
+
+- **`dialect`** — `VaultSqlDialect` (`Sqlite`, `Postgres`) and placeholder rewriting (`?` to `$1, $2, ...` for PostgreSQL while preserving string literals, comments, and operators).
+- **`engine`** — Shared `DbApiVaultStore` implementation covering vaults, folders, secrets/versions, typed resources, links, grants, agent policies/tokens, hash-chained `vault_audit` entries, and atomic server KEK slot re-wrapping (`rewrap_server_kek_slots`).
+
+## Verification
+
+```sh
+cargo test -p vaelguard-store-dbapi --locked
+cargo clippy -p vaelguard-store-dbapi --all-targets --all-features --locked -- -D warnings
+cargo doc --no-deps -p vaelguard-store-dbapi --locked
+```
+
+## Related Crates
+
+- Root overview: [`README.md`](../../README.md)
+- Pure domain model & `VaultStore` trait: [`vaelguard-core`](../core/README.md)
+- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../store-sqlite/README.md)
+- PostgreSQL `VaultStore` adapter: [`vaelguard-store-postgres`](../store-postgres/README.md)
