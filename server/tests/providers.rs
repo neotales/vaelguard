@@ -32,7 +32,7 @@ fn migration_modules_cover_all_seven_dialects() {
 
 #[tokio::test]
 async fn auth_url_dispatch_fails_closed() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     for (url, expected) in [
         ("d1://VAULT_DB", D1_ERROR),
         ("D1://VAULT_DB", D1_ERROR),
@@ -59,7 +59,7 @@ async fn auth_url_dispatch_fails_closed() {
 
 #[tokio::test]
 async fn malformed_provider_urls_are_validated_before_runtime_errors() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     for url in [
         "mysql://user@127.0.0.1/db?tls=invalid",
         "mssql://user@127.0.0.1/db?tls=invalid",
@@ -85,7 +85,7 @@ async fn sqlite_auth_dispatches_split_vault_url_before_vault_path() {
             "unsupported VAELGUARD_VAULT_DATABASE_URL scheme (supported: postgres://, mysql://, mariadb://, mssql://, libsql://, d1://)",
         ),
     ] {
-        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp = canonical_tempdir().expect("tempdir");
         let vault_path = tmp.path().join("must-not-be-created.sqlite");
         let settings = Settings::new(tmp.path().join("auth.sqlite"))
             .with_key([0x53; 32])
@@ -100,7 +100,7 @@ async fn sqlite_auth_dispatches_split_vault_url_before_vault_path() {
 
 #[tokio::test]
 async fn d1_split_vault_is_rejected_before_auth_connects() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let path = tmp.path().join("must-not-be-created.sqlite");
     for auth_url in [
         None,
@@ -201,7 +201,7 @@ async fn mysql_live_full_vault_lifecycle() {
         return;
     };
     // Use a dedicated test database. Existing data is never dropped; unique vault names permit reruns.
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let settings = || {
         Settings::new(tmp.path().join("unused.sqlite"))
             .with_database_url(&url)
@@ -310,4 +310,15 @@ async fn mysql_live_full_vault_lifecycle() {
     let verify = api_request(&app, "GET", "/api/v1/audit/verify", &cookie, &csrf, None).await;
     assert_eq!(verify.status(), StatusCode::OK);
     assert_eq!(body_json(verify).await["valid"], true);
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

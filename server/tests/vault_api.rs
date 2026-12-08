@@ -200,7 +200,7 @@ fn build_minimal_x509_der() -> Vec<u8> {
 
 #[tokio::test]
 async fn dual_channel_auth_roles_api_keys_and_mixed_auth_rejection() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("vaelguard.sqlite");
     let router = app_with(
         Settings::new(&db)
@@ -359,7 +359,7 @@ async fn dual_channel_auth_roles_api_keys_and_mixed_auth_rejection() {
 
 #[tokio::test]
 async fn lock_unlock_db_modes_and_wrong_key_rejection() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
 
     // 1. Shared single-DB mode (vault_database = None) booting locked
     let shared_db = dir.path().join("shared.sqlite");
@@ -565,7 +565,7 @@ async fn lock_unlock_db_modes_and_wrong_key_rejection() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_double() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("vault-api.sqlite");
     let kek = KeyBytes::new([0x42u8; 32]);
     let router = app_with(
@@ -1343,7 +1343,7 @@ async fn me_tenant_id(client: &mut TestClient) -> Id {
 
 #[tokio::test]
 async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("scopes-auth.sqlite");
     let router = app_with(
         Settings::new(&db)
@@ -1685,7 +1685,7 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middleware() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("rbac-seal-hardening.sqlite");
     let kek = KeyBytes::new([0x55u8; 32]);
     let router = app_with(
@@ -2317,7 +2317,7 @@ async fn rbac_owner_guard_filtering_links_root_move_delete_e2ee_and_seal_middlew
 
 #[tokio::test]
 async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("typed-routes.sqlite");
     let kek_hex = random_kek_hex();
     let router = app_with(
@@ -3073,7 +3073,7 @@ async fn typed_resource_routes_all_kinds_versions_and_authz_enforcement() {
 
 #[tokio::test]
 async fn m3_unified_keys_v3_secrets_cascade_links_and_version_restore() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("vaelguard.sqlite");
     let kek = KeyBytes::new([0x55u8; 32]);
     let router = app_with(
@@ -3914,7 +3914,7 @@ fn test_hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 async fn m5_reviewer_security_and_api_regressions() {
     use sha2::{Digest as _, Sha256};
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = canonical_tempdir().expect("tempdir");
     let db = dir.path().join("vaelguard.sqlite");
     let server_kek = KeyBytes::new([0x66u8; 32]);
     let router = app_with(
@@ -5152,4 +5152,15 @@ async fn me_user_id(client: &mut TestClient) -> Id {
     serde_json::from_str::<MeResponseDto>(&body)
         .unwrap()
         .user_id
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

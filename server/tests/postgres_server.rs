@@ -50,7 +50,7 @@ async fn server_end_to_end_on_postgres_shared_db() {
     };
     reset_public_schema(&url).await;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let key = [0x5Au8; 32];
     let kek_hex = "11".repeat(32);
     let settings = Settings::new(tmp.path().join("unused.sqlite"))
@@ -304,7 +304,7 @@ async fn server_end_to_end_on_postgres_separate_db() {
     reset_public_schema(&auth_url).await;
     reset_public_schema(&vault_url).await;
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let key = [0x6Bu8; 32];
     let settings = Settings::new(tmp.path().join("unused.sqlite"))
         .with_database_url(&auth_url)
@@ -369,4 +369,15 @@ async fn server_end_to_end_on_postgres_separate_db() {
     assert_eq!(status.status(), StatusCode::OK);
     let status_json = body_json(status).await;
     assert_eq!(status_json["db_mode"], "separate");
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

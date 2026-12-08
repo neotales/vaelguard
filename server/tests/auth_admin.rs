@@ -315,7 +315,7 @@ async fn admin_roles(database: &std::path::Path, tenant: Id, user: Id) -> i64 {
 
 #[tokio::test]
 async fn health_stays_the_only_vault_claim() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let router = boot(&directory, "admin@example.test", &random_password()).await;
     let mut client = Client::new(router);
 
@@ -326,7 +326,7 @@ async fn health_stays_the_only_vault_claim() {
 
 #[tokio::test]
 async fn anonymous_writes_need_a_session_even_with_a_valid_csrf_pair() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let router = boot(&directory, "admin@example.test", &random_password()).await;
     let mut client = Client::new(router);
     client.issue_csrf().await;
@@ -352,7 +352,7 @@ async fn anonymous_writes_need_a_session_even_with_a_valid_csrf_pair() {
 
 #[tokio::test]
 async fn a_signed_in_caller_creates_and_lists_users_groups_and_permissions() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let admin_password = random_password();
     let router = boot(&directory, "admin@example.test", &admin_password).await;
     let mut client = Client::new(router);
@@ -405,7 +405,7 @@ async fn a_signed_in_caller_creates_and_lists_users_groups_and_permissions() {
 
 #[tokio::test]
 async fn a_store_with_a_user_ignores_the_administrator_settings() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let admin_password = random_password();
     let router = boot(&directory, "admin@example.test", &admin_password).await;
     let mut client = Client::new(router);
@@ -436,7 +436,7 @@ async fn a_store_with_a_user_ignores_the_administrator_settings() {
 
 #[tokio::test]
 async fn a_start_that_stopped_after_sign_up_finishes_the_administrator_once() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -526,7 +526,7 @@ async fn a_start_that_stopped_after_sign_up_finishes_the_administrator_once() {
 
 #[tokio::test]
 async fn a_revoked_membership_stays_revoked_on_the_next_open() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -585,7 +585,7 @@ async fn a_revoked_membership_stays_revoked_on_the_next_open() {
 
 #[tokio::test]
 async fn a_store_with_memberships_adopts_the_existing_administrator() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -627,7 +627,7 @@ async fn a_store_with_memberships_adopts_the_existing_administrator() {
 
 #[tokio::test]
 async fn a_deleted_bootstrap_user_is_not_replaced() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -694,7 +694,7 @@ async fn a_deleted_bootstrap_user_is_not_replaced() {
 
 #[tokio::test]
 async fn a_start_that_stopped_after_membership_grants_the_role_once() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -775,7 +775,7 @@ async fn a_start_that_stopped_after_membership_grants_the_role_once() {
 
 #[tokio::test]
 async fn a_second_database_in_the_same_directory_creates_its_own_administrator() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let first_database = directory.path().join("vaelguard.sqlite");
     let second_database = directory.path().join("other.sqlite");
 
@@ -954,7 +954,7 @@ async fn non_admin_unassigned_and_suspended_users_are_denied_all_admin_and_list_
     use axum::http::Method;
     use std::net::SocketAddr;
 
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -1056,7 +1056,7 @@ async fn non_admin_unassigned_and_suspended_users_are_denied_all_admin_and_list_
 
 #[tokio::test]
 async fn host_header_and_exact_origin_allowlists_and_vite_dev_origin() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -1156,7 +1156,7 @@ async fn host_header_and_exact_origin_allowlists_and_vite_dev_origin() {
 
 #[tokio::test]
 async fn security_headers_csrf_rotation_and_split_cookies() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -1234,7 +1234,7 @@ async fn security_headers_csrf_rotation_and_split_cookies() {
 
 #[tokio::test]
 async fn cookie_secure_uses_host_prefix_and_secure_flag() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let secure_router = app_with(
         Settings::new(directory.path().join("vaelguard.sqlite"))
             .with_key(random_key())
@@ -1271,7 +1271,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
 
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let admin_password = random_password();
     let router = app_with(
@@ -1376,7 +1376,7 @@ async fn management_mutations_write_audit_rows_with_actor_subject_and_connect_in
 
 #[tokio::test]
 async fn recover_single_user_refuses_mismatched_admin_email() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -1416,7 +1416,7 @@ async fn recover_single_user_refuses_mismatched_admin_email() {
 
 #[tokio::test]
 async fn bootstrap_refuses_suspended_single_user() {
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -1464,7 +1464,7 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     let admin_password = random_password();
     // 1. Deleted or suspended admin without bootstrap row is not adopted, and >1 user without an
     // active admin fails closed.
-    let directory2 = tempfile::tempdir().expect("temp dir");
+    let directory2 = canonical_tempdir().expect("temp dir");
     let database2 = directory2.path().join("vaelguard.sqlite");
     let router = boot(&directory2, "admin@example.test", &admin_password).await;
     drop(router);
@@ -1505,7 +1505,7 @@ async fn bootstrap_refuses_suspended_admin_adoption_and_inactive_user() {
     assert_eq!(bootstrap_rows(&database2).await, Vec::<Id>::new());
 
     // 2. Inactive (suspended/pending) auth_user status is refused by single-user recovery.
-    let directory3 = tempfile::tempdir().expect("temp dir");
+    let directory3 = canonical_tempdir().expect("temp dir");
     let database3 = directory3.path().join("vaelguard.sqlite");
     {
         let store = vaelx_auth_store_sqlite::open(&database3)
@@ -1549,7 +1549,7 @@ async fn admin_session_renewal_records_request_metadata_and_list_queries_run() {
     use axum::extract::ConnectInfo;
     use std::net::SocketAddr;
 
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let admin_password = random_password();
     let router = app_with(
@@ -1651,7 +1651,7 @@ async fn laravel_app_container_registers_vaelx_services_and_db_models_without_le
     use vaelx_laravel_dbapi::{DbModel as _, DbapiManager, MigrationRegistry};
     use vaelx_laravel_resilience::ResilientHttpClient;
 
-    let directory = tempfile::tempdir().expect("temp dir");
+    let directory = canonical_tempdir().expect("temp dir");
     let database = directory.path().join("vaelguard.sqlite");
     let key = random_key();
     let admin_password = random_password();
@@ -1709,4 +1709,15 @@ async fn laravel_app_container_registers_vaelx_services_and_db_models_without_le
         .await
         .expect("permissions model query");
     assert_eq!(perms.len(), 0);
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

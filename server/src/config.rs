@@ -415,6 +415,18 @@ fn valid_env_var_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_os = "macos")]
+        {
+            tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -429,7 +441,7 @@ mod tests {
 
     #[test]
     fn loads_toml_config_and_rejects_bad_urls_or_missing_tls() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = canonical_tempdir().expect("tempdir");
         let path = dir.path().join("vaelguard.toml");
         std::fs::write(
             &path,

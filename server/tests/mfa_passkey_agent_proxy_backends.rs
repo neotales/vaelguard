@@ -134,7 +134,7 @@ impl SessionClient {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("mfa-pk.sqlite"))
         .with_key([0x66u8; 32])
         .with_admin("mfa@example.com", "CorrectHorseBatteryStaple!42");
@@ -449,7 +449,7 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
     });
 
     // 2. Boot vaelguard-server with allowlisted agent proxy + external MemoryBackend.
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let ext_backend = Arc::new(
         MemoryBackend::new("ext-aws").with_secret("db/prod#password", "aws-sm-super-secret-999"),
     );
@@ -758,7 +758,7 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     );
     let mounted = backend_reg.get("nv-ext").expect("mounted backend");
 
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("nv-adapter.sqlite"))
         .with_key([0x88u8; 32])
         .with_admin("nv@example.com", "CorrectHorseBatteryStaple!42")
@@ -831,4 +831,15 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
         .await
         .expect("broken body");
     assert!(!String::from_utf8_lossy(&broken_body).contains("stack trace"));
+}
+
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }
