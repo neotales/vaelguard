@@ -6,8 +6,7 @@ on:
   pull_request:
     branches: [dev]
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -16,14 +15,20 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_NET_RETRY: "5"
 
 jobs:
   web:
     name: web check and build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
@@ -37,7 +42,7 @@ jobs:
 
       - name: Install web dependencies
         working-directory: web
-        run: pnpm install --frozen-lockfile --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts --prefer-offline
 
       - name: Typecheck and Svelte check
         working-directory: web
@@ -63,9 +68,13 @@ jobs:
   rust-fmt:
     name: rust formatting
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -81,9 +90,13 @@ jobs:
   rust-test:
     name: rust workspace tests
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -107,9 +120,13 @@ jobs:
     name: rust clippy and all-features gate
     needs: web
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -135,9 +152,45 @@ jobs:
       - name: Run server tests with embedded UI (--all-features)
         run: cargo nextest run -p vaelguard-server --all-features --locked
 
+  cross-platform-test:
+    name: workspace tests (${{ matrix.id }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-arm64
+            runner: ubuntu-24.04-arm
+          - id: macos-arm64
+            runner: macos-15
+          - id: windows-amd64
+            runner: windows-2022
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: cross-platform-${{ matrix.id }}
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
   postgres-conformance:
     name: postgres 17 conformance and server E2E
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 20
     services:
       postgres:
@@ -155,6 +208,8 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -179,3 +234,42 @@ jobs:
           VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
           VAELGUARD_TEST_POSTGRES_VAULT_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_vault_test?sslmode=disable
         run: cargo test -p vaelguard-server --test postgres_server --locked -- --test-threads=1
+
+  mysql-conformance:
+    name: mysql 8.4 server conformance
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: vaelguard
+          MYSQL_DATABASE: vaelguard_test
+          MYSQL_USER: vaelguard
+          MYSQL_PASSWORD: vaelguard
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -u root -pvaelguard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.100.0"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-mysql
+
+      - name: Run MySQL vault lifecycle conformance
+        env:
+          VAELGUARD_TEST_MYSQL_URL: mysql://vaelguard:vaelguard@127.0.0.1:3306/vaelguard_test?sslmode=plaintext_loopback
+        run: cargo test -p vaelguard-server --test providers mysql_live_full_vault_lifecycle --locked -- --nocapture

@@ -6,172 +6,48 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use neotales_dbapi::{
-    DbError, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession, SqlitePool,
-    Value,
+    DbError, Dialect, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession,
+    SqlitePool, Value,
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
 use vaelguard_core::{Id, StoreError, StoreKind};
-
-use crate::store_impl::SqliteVaultStore;
 use vaelguard_store_dbapi::params::{map_db_error, text};
 use vaelguard_store_dbapi::rows::row_to_audit;
+use vaelguard_store_dbapi::{
+    VAULT_TABLE_NAMES, render_vault_meta_seed, render_vault_schema, vault_index_names,
+};
 
-/// Embedded initial SQLite vault schema (`0001_vault.sql`).
-pub const SCHEMA: &str = include_str!("../migrations/0001_vault.sql");
-/// Embedded SQLite vault schema v2 migration (`0002_local_rich_features.sql`).
-pub const SCHEMA_V2: &str = include_str!("../migrations/0002_local_rich_features.sql");
-/// Embedded SQLite vault schema v3 migration (`0003_unified_keys_and_links.sql`).
-pub const SCHEMA_V3: &str = include_str!("../migrations/0003_unified_keys_and_links.sql");
+use crate::store_impl::SqliteVaultStore;
+use crate::triggers::{SQLITE_TRIGGER_NAMES, SQLITE_VAULT_TRIGGERS};
+
 /// Highest `vault_meta.schema_version` supported by this binary.
 pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/v1";
+const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/rust-v1";
 const MIGRATION_LEDGER: &str = "vault_schema_history";
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// Every database object owned by the `"vault"` migration ledger.
-const MANAGED_OBJECTS: [&str; 134] = [
-    // Tables (27)
-    "vault_meta",
-    "vault_encryption_policy",
-    "vault_org_ca",
-    "vault_org_ca_crl",
-    "vault_principal_key",
-    "vault",
-    "vault_folder",
-    "vault_key_slot",
-    "vault_secrets",
-    "vault_secret_versions",
-    "vault_key_meta",
-    "vault_cert_meta",
-    "vault_login_index",
-    "vault_secret_links",
-    "vault_grant",
-    "vault_audit",
-    "vault_change_log",
-    "vault_sync_cursor",
-    "vault_local_unlock_slot",
-    "vault_sync_remote",
-    "vault_icons",
-    "vault_secret_tags",
-    "vault_secret_files",
-    "vault_passkey_index",
-    "vault_agent_policy",
-    "vault_agent_token",
-    "vault_local_factor_hint",
-    // Indexes (50)
-    "vault_org_ca_active_root",
-    "vault_principal_key_cert_serial_uniq",
-    "vault_principal_key_prev_uniq",
-    "vault_principal_key_lookup",
-    "vault_slug_live",
-    "vault_tenant_live",
-    "vault_tenant_owner",
-    "vault_folder_tree",
-    "vault_folder_dek_epoch",
-    "vault_folder_outer_dek_epoch",
-    "vault_folder_icon",
-    "vault_key_slot_active_keyed_uniq",
-    "vault_key_slot_active_unkeyed_uniq",
-    "vault_key_slot_epoch_lookup",
-    "vault_key_slot_principal_lookup",
-    "vault_secrets_path_live",
-    "vault_secrets_folder_live",
-    "vault_secrets_dek_epoch",
-    "vault_secrets_outer_dek_epoch",
-    "vault_secrets_updated",
-    "vault_secrets_icon",
-    "vault_secret_versions_history",
-    "vault_secret_versions_dek_epoch",
-    "vault_secret_versions_outer_dek_epoch",
-    "vault_key_meta_fingerprint",
-    "vault_cert_meta_fingerprint",
-    "vault_cert_meta_expiry",
-    "vault_login_index_lookup",
-    "vault_login_index_dek_epoch",
-    "vault_secret_links_cert_one_key",
-    "vault_secret_links_one_passphrase",
-    "vault_secret_links_target",
-    "vault_grant_principal",
-    "vault_grant_scope",
-    "vault_audit_tenant_time",
-    "vault_audit_vault_time",
-    "vault_change_log_entity",
-    "vault_local_unlock_slot_active",
-    "vault_sync_remote_vault",
-    "vault_secret_tags_lookup",
-    "vault_secret_files_item",
-    "vault_secret_files_dek_epoch",
-    "vault_secret_files_outer_dek_epoch",
-    "vault_passkey_index_lookup",
-    "vault_passkey_index_dek_epoch",
-    "vault_agent_policy_vault",
-    "vault_agent_policy_item",
-    "vault_agent_policy_folder",
-    "vault_agent_policy_active_lookup",
-    "vault_agent_token_prefix",
-    "vault_agent_token_vault",
-    // Triggers (56)
-    "vault_org_ca_ins_refs",
-    "vault_org_ca_immutable_fields",
-    "vault_org_ca_crl_monotonic",
-    "vault_org_ca_crl_advance_seq",
-    "vault_org_ca_crl_no_update",
-    "vault_org_ca_crl_no_delete",
-    "vault_principal_key_chain_guard_ins",
-    "vault_principal_key_immutable_fields",
-    "vault_principal_key_no_unrevoke",
-    "vault_owner_immutable",
-    "vault_outer_dek_store_mode_ins",
-    "vault_outer_dek_store_mode_upd",
-    "vault_encryption_mode_no_downgrade",
-    "vault_encryption_mode_upgrade_check",
-    "vault_folder_outer_layer_ins",
-    "vault_folder_outer_layer_upd",
-    "vault_folder_icon_ref_ins",
-    "vault_folder_icon_ref_upd",
-    "vault_key_slot_no_server_kek_in_e2ee_ins",
-    "vault_key_slot_no_server_kek_in_e2ee_upd",
-    "vault_key_slot_outer_layer_guard_ins",
-    "vault_key_slot_outer_layer_guard_upd",
-    "vault_key_slot_no_unrevoke",
-    "vault_key_slot_no_delete_revoked",
-    "vault_key_slot_escrow_guard_upd",
-    "vault_key_slot_escrow_guard_del",
-    "vault_secrets_no_plaintext_title_in_e2ee_ins",
-    "vault_secrets_no_plaintext_title_in_e2ee_upd",
-    "vault_secrets_outer_layer_ins",
-    "vault_secrets_outer_layer_upd",
-    "vault_secrets_icon_ref_ins",
-    "vault_secrets_icon_ref_upd",
-    "vault_secret_versions_no_manifest_in_e2ee_ins",
-    "vault_secret_versions_no_manifest_in_e2ee_upd",
-    "vault_secret_versions_outer_layer_ins",
-    "vault_secret_versions_outer_layer_upd",
-    "vault_audit_chain_guard_ins",
-    "vault_audit_no_update",
-    "vault_audit_no_delete",
-    "vault_local_unlock_slot_no_lockout_upd",
-    "vault_local_unlock_slot_no_lockout_del",
-    "vault_local_unlock_slot_no_unrevoke",
-    "vault_local_unlock_slot_no_delete_revoked",
-    "vault_icons_no_custom_in_e2ee_server_ins",
-    "vault_icons_immutable_ids",
-    "vault_icons_no_delete_in_use",
-    "vault_secret_tags_no_e2ee_server_ins",
-    "vault_secret_tags_no_e2ee_server_upd",
-    "vault_secret_files_outer_layer_ins",
-    "vault_secret_files_outer_layer_upd",
-    "vault_agent_policy_immutable",
-    "vault_agent_policy_no_unrevoke",
-    "vault_agent_policy_no_delete",
-    "vault_agent_token_immutable",
-    "vault_agent_token_no_unrevoke",
-    "vault_agent_token_no_delete",
-];
+/// Render the full net-new SQLite vault schema (27 tables, 51 indexes, `vault_meta` seed, and
+/// defense-in-depth SQLite triggers) from the shared DB-agnostic Rust [`vaelguard_store_dbapi::TableBlueprint`]s.
+#[must_use]
+pub fn render_sqlite_schema() -> String {
+    format!(
+        "{}\n\n{}\n\n{}",
+        render_vault_schema(Dialect::Sqlite),
+        render_vault_meta_seed(Dialect::Sqlite, SUPPORTED_SCHEMA_VERSION),
+        SQLITE_VAULT_TRIGGERS
+    )
+}
+
+fn managed_objects() -> Vec<String> {
+    let mut out: Vec<String> = VAULT_TABLE_NAMES.iter().map(|s| (*s).to_owned()).collect();
+    out.extend(vault_index_names());
+    out.extend(SQLITE_TRIGGER_NAMES.iter().map(|s| (*s).to_owned()));
+    out
+}
 
 /// Options controlling how [`open_with_options`] opens and manages a SQLite vault database.
 #[derive(Debug, Clone)]
@@ -241,13 +117,9 @@ impl fmt::Display for OpenError {
 impl std::error::Error for OpenError {}
 
 fn migrations() -> Result<Migrations, neotales_migration_sqlite::Error> {
-    let v1 = Migration::new(1, "vault_schema", SCHEMA, None)
+    let v1 = Migration::new(1, "vault_schema", render_sqlite_schema(), None)
         .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    let v2 = Migration::new(2, "local_rich_features", SCHEMA_V2, None)
-        .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    let v3 = Migration::new(3, "unified_keys_and_links", SCHEMA_V3, None)
-        .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    Migrations::new(vec![v1, v2, v3]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
+    Migrations::new(vec![v1]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
 /// Apply or verify the vault migration through an existing `neotales-dbapi` SQLite pool.
@@ -261,13 +133,15 @@ pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), OpenErro
     let backend = SqliteBackend::new(MIGRATION_LEDGER, MIGRATION_BUSY_TIMEOUT_MS)
         .map_err(OpenError::Migration)?;
     let migrations = migrations().map_err(OpenError::Migration)?;
+    let owned = managed_objects();
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
     backend
         .up_with_pool(
             provider,
             MIGRATION_MODULE,
             &migrations,
             MIGRATION_FINGERPRINT,
-            &MANAGED_OBJECTS,
+            &refs,
         )
         .await
         .map_err(OpenError::Migration)

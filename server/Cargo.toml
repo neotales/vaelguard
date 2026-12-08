@@ -28,9 +28,18 @@ include_dir = { version = "0.7.4", optional = true }
 laravel-rust.workspace = true
 neotales-config.workspace = true
 neotales-dbapi.workspace = true
+neotales-dbapi-d1.workspace = true
+neotales-dbapi-libsql.workspace = true
+neotales-dbapi-mariadb.workspace = true
+neotales-dbapi-mssql.workspace = true
+neotales-dbapi-mysql.workspace = true
 neotales-dbapi-postgres.workspace = true
 neotales-dbapi-sqlite.workspace = true
 neotales-migration.workspace = true
+neotales-migration-libsql.workspace = true
+neotales-migration-mariadb.workspace = true
+neotales-migration-mssql.workspace = true
+neotales-migration-mysql.workspace = true
 neotales-migration-postgres.workspace = true
 neotales-migration-sqlite.workspace = true
 neotales-notification-sinks = { workspace = true, features = ["webhook"] }
@@ -57,14 +66,16 @@ vaelguard-store-postgres = { path = "../crates/store-postgres" }
 vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
 vaelx-audit.workspace = true
 vaelx-audit-core.workspace = true
-vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite", "postgres"] }
+vaelx-audit-sink-dbapi = { workspace = true, features = ["sqlite", "postgres", "mysql", "mariadb", "mssql", "libsql"] }
 vaelx-auth = { workspace = true, features = ["password", "session", "apikeys", "mfa"] }
 vaelx-auth-core = { workspace = true, features = ["password", "session"] }
+vaelx-auth-store-mssql = { workspace = true, features = ["password", "session", "mfa"] }
+vaelx-auth-store-mysql = { workspace = true, features = ["password", "session", "mfa"] }
 vaelx-auth-store-postgres = { workspace = true, features = ["password", "session", "mfa"] }
 vaelx-auth-store-sqlite = { workspace = true, features = ["bundled", "password", "session", "mfa", "passkey"] }
-vaelx-laravel-auth = { workspace = true, features = ["sqlite", "postgres", "password", "session", "apikeys", "mfa"] }
+vaelx-laravel-auth = { workspace = true, features = ["sqlite", "postgres", "mysql", "mssql", "password", "session", "apikeys", "mfa"] }
 vaelx-laravel-config.workspace = true
-vaelx-laravel-dbapi = { workspace = true, features = ["sqlite", "postgres"] }
+vaelx-laravel-dbapi = { workspace = true, features = ["sqlite", "postgres", "mysql", "mariadb", "mssql", "libsql", "d1"] }
 vaelx-laravel-resilience.workspace = true
 zeroize.workspace = true
 

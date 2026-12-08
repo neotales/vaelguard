@@ -32,7 +32,8 @@ pub use agent_proxy::{
     validate_proxy_target_url,
 };
 pub use app::{
-    AUTH_MIGRATION_LEDGER, BuiltApp, VaultServiceProvider, app_with_handles, build_laravel_app,
+    AUTH_MIGRATION_LEDGER, BuiltApp, VAULT_MIGRATION_LEDGER, VaultServiceProvider,
+    app_with_handles, build_laravel_app,
 };
 pub use audit::{
     AuditChainVerificationDto, VaelxAuditHook, build_alert_handle, build_alert_handle_from_config,

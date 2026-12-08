@@ -44,18 +44,62 @@ pub async fn bump_sync_seq(
 ) -> Result<u64, StoreError> {
     let now_p = ts_p(now)?;
     let params = [now_p, id(tenant_id), id(vault_id)];
-    let row = tx
-        .fetch_first_async(
-            "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
-             WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL RETURNING sync_seq",
-            QueryOptions::new()
-                .bind_all(&params)
-                .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
-        )
-        .await
-        .map_err(map_db_error)?
-        .ok_or(StoreError::NotFound)?;
-    read_u64(&row, "sync_seq")
+    match tx.dialect() {
+        SqlDialect::Sqlite | SqlDialect::Postgres | SqlDialect::LibSql | SqlDialect::D1 => {
+            let row = tx
+                .fetch_first_async(
+                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL RETURNING sync_seq",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::NotFound)?;
+            read_u64(&row, "sync_seq")
+        }
+        SqlDialect::Mssql => {
+            let row = tx
+                .fetch_first_async(
+                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                     OUTPUT INSERTED.sync_seq \
+                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                    QueryOptions::new()
+                        .bind_all(&params)
+                        .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::NotFound)?;
+            read_u64(&row, "sync_seq")
+        }
+        SqlDialect::MySql | SqlDialect::MariaDb => {
+            let affected = tx
+                .execute_async(
+                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected == 0 {
+                return Err(StoreError::NotFound);
+            }
+            let sel = [id(tenant_id), id(vault_id)];
+            let row = tx
+                .fetch_first_async(
+                    "SELECT sync_seq FROM vault WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                    QueryOptions::new()
+                        .bind_all(&sel)
+                        .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::NotFound)?;
+            read_u64(&row, "sync_seq")
+        }
+    }
 }
 
 /// Insert a metadata-only entry or tombstone into `vault_change_log`.
@@ -98,6 +142,7 @@ pub async fn insert_change_log(
 /// On PostgreSQL (`READ COMMITTED`), acquires `pg_advisory_xact_lock` on the stable domain-keyed
 /// `chain_scope` BEFORE reading the current chain tail so concurrent appends serialize cleanly
 /// without `chain_seq` conflicts.
+#[allow(clippy::too_many_lines)]
 pub async fn insert_audit_in_tx(
     tx: &mut DialectTx<'_>,
     input: VaultAuditInput,
@@ -105,23 +150,55 @@ pub async fn insert_audit_in_tx(
     input.validate()?;
     let chain_scope = input.chain_scope();
 
-    if tx.dialect() == SqlDialect::Postgres {
-        let lock_params = [i64_p(pg_audit_lock_key(chain_scope))];
-        let _ = tx
-            .fetch_first_async(
-                "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _lock",
-                QueryOptions::new()
-                    .bind_all(&lock_params)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
-            )
-            .await
-            .map_err(map_db_error)?;
+    match tx.dialect() {
+        SqlDialect::Postgres => {
+            let lock_params = [i64_p(pg_audit_lock_key(chain_scope))];
+            let _ = tx
+                .fetch_first_async(
+                    "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _lock",
+                    QueryOptions::new()
+                        .bind_all(&lock_params)
+                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+        }
+        SqlDialect::MySql | SqlDialect::MariaDb => {
+            let lock_name = format!("vg_audit_{}", pg_audit_lock_key(chain_scope));
+            let lock_params = [text(&lock_name)];
+            let _ = tx
+                .fetch_first_async(
+                    "SELECT GET_LOCK(?, 5) AS ok",
+                    QueryOptions::new()
+                        .bind_all(&lock_params)
+                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+        }
+        SqlDialect::Mssql => {
+            let lock_name = format!("vg_audit_{}", pg_audit_lock_key(chain_scope));
+            let lock_params = [text(&lock_name)];
+            let _ = tx
+                .execute_async(
+                    "EXEC sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000",
+                    QueryOptions::new().bind_all(&lock_params),
+                )
+                .await
+                .map_err(map_db_error)?;
+        }
+        SqlDialect::Sqlite | SqlDialect::LibSql | SqlDialect::D1 => {}
     }
 
     let scope_params = [id(chain_scope)];
+    let tail_sql = if tx.dialect() == SqlDialect::Mssql {
+        "SELECT TOP 1 chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ? ORDER BY chain_seq DESC"
+    } else {
+        "SELECT chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ? ORDER BY chain_seq DESC LIMIT 1"
+    };
     let tail = tx
         .fetch_first_async(
-            "SELECT chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ? ORDER BY chain_seq DESC LIMIT 1",
+            tail_sql,
             QueryOptions::new()
                 .bind_all(&scope_params)
                 .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),

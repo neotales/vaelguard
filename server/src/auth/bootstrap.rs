@@ -98,42 +98,107 @@ pub(crate) async fn bootstrap_sqlite(
     }
 }
 
-/// Ensure the PostgreSQL store has a tenant and, once, a bootstrapped administrator inside a
-/// single advisory-locked transaction over `vg_system_bootstrap`.
-pub(crate) async fn bootstrap_postgres(
+/// Ensure a networked SQL store (PostgreSQL, MySQL, MariaDB, or MSSQL) has a tenant and, once,
+/// a bootstrapped administrator inside a serialized transaction over `vg_system_bootstrap`.
+pub(crate) async fn bootstrap_network_db(
     pool: &dyn DbPool,
+    dialect: SqlDialect,
     settings: &Settings,
 ) -> Result<Id, StartupError> {
     let mut conn = pool
         .acquire_async()
         .await
         .map_err(|_| StartupError::Query)?;
-    let mut tx = conn
-        .begin_async(TxOptions::default())
-        .await
-        .map_err(|_| StartupError::Query)?;
 
-    // Fixed domain lock key serializing bootstrap across concurrent server starts.
-    let lock_param = Parameter::new(DbType::I64, Value::I64(0x5647_424F_4F54_0001_i64))
-        .expect("i64 lock parameter");
-    let _ = tx
-        .fetch_first_async(
-            "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock($1)) AS _l",
-            QueryOptions::new().bind(lock_param),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
-
-    match bootstrap_tx(&mut *tx, SqlDialect::Postgres, settings).await {
-        Ok(tenant) => {
-            tx.commit_async().await.map_err(|_| StartupError::Query)?;
-            Ok(tenant)
+    let mysql_lock_held = if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
+        let row = conn
+            .fetch_first_async(
+                "SELECT GET_LOCK('vaelguard:bootstrap', 10) AS ok",
+                QueryOptions::new(),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?;
+        let acquired = row
+            .and_then(|r| r.read::<i64>("ok").ok())
+            .is_some_and(|v| v == 1);
+        if !acquired {
+            return Err(StartupError::Query);
         }
-        Err(error) => {
-            let _ = tx.rollback_async().await;
-            Err(error)
+        true
+    } else {
+        false
+    };
+
+    let result = async {
+        let mut tx = conn
+            .begin_async(TxOptions::default())
+            .await
+            .map_err(|_| StartupError::Query)?;
+
+        match dialect {
+            SqlDialect::Postgres => {
+                // Fixed domain lock key serializing bootstrap across concurrent server starts.
+                let lock_param = Parameter::new(DbType::I64, Value::I64(0x5647_424F_4F54_0001_i64))
+                    .expect("i64 lock parameter");
+                let _ = tx
+                    .fetch_first_async(
+                        "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock($1)) AS _l",
+                        QueryOptions::new().bind(lock_param),
+                    )
+                    .await
+                    .map_err(|_| StartupError::Query)?;
+            }
+            SqlDialect::Mssql => {
+                let row = tx
+                    .fetch_first_async(
+                        "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelguard:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
+                        QueryOptions::new(),
+                    )
+                    .await
+                    .map_err(|_| StartupError::Query)?;
+                let code = row
+                    .and_then(|r| r.read::<i64>("ok").ok())
+                    .unwrap_or(-1);
+                if code < 0 {
+                    let _ = tx.rollback_async().await;
+                    return Err(StartupError::Query);
+                }
+            }
+            _ => {}
+        }
+
+        match bootstrap_tx(&mut *tx, dialect, settings).await {
+            Ok(tenant) => {
+                tx.commit_async().await.map_err(|_| StartupError::Query)?;
+                Ok(tenant)
+            }
+            Err(error) => {
+                let _ = tx.rollback_async().await;
+                Err(error)
+            }
         }
     }
+    .await;
+
+    if mysql_lock_held {
+        let _ = conn
+            .fetch_first_async(
+                "SELECT RELEASE_LOCK('vaelguard:bootstrap') AS ok",
+                QueryOptions::new(),
+            )
+            .await;
+    }
+
+    result
+}
+
+/// Ensure the PostgreSQL store has a tenant and, once, a bootstrapped administrator inside a
+/// single advisory-locked transaction over `vg_system_bootstrap`.
+pub(crate) async fn bootstrap_postgres(
+    pool: &dyn DbPool,
+    settings: &Settings,
+) -> Result<Id, StartupError> {
+    bootstrap_network_db(pool, SqlDialect::Postgres, settings).await
 }
 
 pub(super) fn auth_now_param(
@@ -141,11 +206,11 @@ pub(super) fn auth_now_param(
     now: Timestamp,
 ) -> Result<Parameter, StartupError> {
     match dialect {
-        SqlDialect::Sqlite => {
+        SqlDialect::Sqlite | SqlDialect::LibSql | SqlDialect::D1 => {
             let s = format_rfc3339_micros(now).map_err(|_| StartupError::Query)?;
             Ok(text_parameter(&s))
         }
-        SqlDialect::Postgres => {
+        SqlDialect::Postgres | SqlDialect::MySql | SqlDialect::MariaDb | SqlDialect::Mssql => {
             let micros = i64::try_from(now.unix_timestamp_nanos() / 1_000)
                 .map_err(|_| StartupError::Query)?;
             Ok(Parameter::new(DbType::I64, Value::I64(micros)).expect("i64 timestamp parameter"))
@@ -203,12 +268,13 @@ async fn write_bootstrap_row_tx(
     dialect: SqlDialect,
     user: Id,
 ) -> Result<(), StartupError> {
+    if bootstrap_row_tx(conn, dialect).await?.is_some() {
+        return Ok(());
+    }
     let now_str = format_rfc3339_micros(Timestamp::now_utc()).map_err(|_| StartupError::Query)?;
     let sql = rewrite_sql(
         dialect,
-        "INSERT INTO vg_system_bootstrap(singleton,user_id,completed_at) \
-         SELECT 1,?,? \
-         WHERE NOT EXISTS (SELECT 1 FROM vg_system_bootstrap WHERE singleton=1)",
+        "INSERT INTO vg_system_bootstrap(singleton,user_id,completed_at) VALUES(1,?,?)",
     );
     conn.execute_async(
         &sql,
@@ -225,10 +291,12 @@ async fn tenant_for_tx(
     conn: &mut dyn DbTransaction<'_>,
     dialect: SqlDialect,
 ) -> Result<Id, StartupError> {
-    let q_sel = rewrite_sql(
-        dialect,
-        "SELECT id FROM auth_tenant ORDER BY created_at LIMIT 1",
-    );
+    let sel_raw = if dialect == SqlDialect::Mssql {
+        "SELECT TOP 1 id FROM auth_tenant ORDER BY created_at"
+    } else {
+        "SELECT id FROM auth_tenant ORDER BY created_at LIMIT 1"
+    };
+    let q_sel = rewrite_sql(dialect, sel_raw);
     let existing = conn
         .fetch_first_async(&q_sel, QueryOptions::new())
         .await
@@ -257,23 +325,36 @@ async fn tenant_for_tx(
         .map_err(|_| StartupError::Query)?;
         tenant
     };
-    let q_role = rewrite_sql(
+    let q_role_exists = rewrite_sql(
         dialect,
-        "INSERT INTO auth_role(id,tenant_id,name) \
-         SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM auth_role WHERE tenant_id=? AND name=?)",
+        "SELECT 1 AS ok FROM auth_role WHERE tenant_id=? AND name=?",
+    );
+    let q_role_ins = rewrite_sql(
+        dialect,
+        "INSERT INTO auth_role(id,tenant_id,name) VALUES(?,?,?)",
     );
     for role in SEEDED_ROLES {
-        conn.execute_async(
-            &q_role,
-            QueryOptions::new()
-                .bind(id_parameter(Id::now_v7()))
-                .bind(id_parameter(tenant))
-                .bind(text_parameter(role))
-                .bind(id_parameter(tenant))
-                .bind(text_parameter(role)),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
+        let exists = conn
+            .fetch_first_async(
+                &q_role_exists,
+                QueryOptions::new()
+                    .bind(id_parameter(tenant))
+                    .bind(text_parameter(role)),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?
+            .is_some();
+        if !exists {
+            conn.execute_async(
+                &q_role_ins,
+                QueryOptions::new()
+                    .bind(id_parameter(Id::now_v7()))
+                    .bind(id_parameter(tenant))
+                    .bind(text_parameter(role)),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?;
+        }
     }
     Ok(tenant)
 }
@@ -300,10 +381,12 @@ async fn first_live_user_tx(
     dialect: SqlDialect,
     tenant: Id,
 ) -> Result<Option<(Id, String)>, StartupError> {
-    let sql = rewrite_sql(
-        dialect,
-        "SELECT id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL AND status='active' ORDER BY created_at LIMIT 1",
-    );
+    let raw = if dialect == SqlDialect::Mssql {
+        "SELECT TOP 1 id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL AND status='active' ORDER BY created_at"
+    } else {
+        "SELECT id,email FROM auth_user WHERE tenant_id=? AND deleted_at IS NULL AND status='active' ORDER BY created_at LIMIT 1"
+    };
+    let sql = rewrite_sql(dialect, raw);
     conn.fetch_first_async(&sql, QueryOptions::new().bind(id_parameter(tenant)))
         .await
         .map_err(|_| StartupError::Query)?
@@ -417,15 +500,22 @@ async fn adopt_existing_administrator_tx(
     dialect: SqlDialect,
     tenant: Id,
 ) -> Result<bool, StartupError> {
-    let sql = rewrite_sql(
-        dialect,
+    let raw = if dialect == SqlDialect::Mssql {
+        "SELECT TOP 1 u.id FROM auth_user u \
+         JOIN auth_membership m ON m.user_id=u.id AND m.tenant_id=u.tenant_id \
+         JOIN auth_membership_role mr ON mr.membership_id=m.id \
+         JOIN auth_role r ON r.id=mr.role_id AND r.tenant_id=u.tenant_id \
+         WHERE u.tenant_id=? AND u.deleted_at IS NULL AND u.status='active' AND m.status='active' AND r.name='admin' \
+         ORDER BY u.created_at"
+    } else {
         "SELECT u.id FROM auth_user u \
          JOIN auth_membership m ON m.user_id=u.id AND m.tenant_id=u.tenant_id \
          JOIN auth_membership_role mr ON mr.membership_id=m.id \
          JOIN auth_role r ON r.id=mr.role_id AND r.tenant_id=u.tenant_id \
          WHERE u.tenant_id=? AND u.deleted_at IS NULL AND u.status='active' AND m.status='active' AND r.name='admin' \
-         ORDER BY u.created_at LIMIT 1",
-    );
+         ORDER BY u.created_at LIMIT 1"
+    };
+    let sql = rewrite_sql(dialect, raw);
     let user = conn
         .fetch_first_async(&sql, QueryOptions::new().bind(id_parameter(tenant)))
         .await
@@ -527,10 +617,13 @@ async fn complete_administrator_access_tx(
         dialect,
         "SELECT id FROM auth_role WHERE tenant_id=? AND name=?",
     );
-    let q_mr = rewrite_sql(
+    let q_mr_exists = rewrite_sql(
         dialect,
-        "INSERT INTO auth_membership_role(membership_id,role_id) \
-         VALUES(?,?) ON CONFLICT(membership_id,role_id) DO NOTHING",
+        "SELECT 1 AS ok FROM auth_membership_role WHERE membership_id=? AND role_id=?",
+    );
+    let q_mr_ins = rewrite_sql(
+        dialect,
+        "INSERT INTO auth_membership_role(membership_id,role_id) VALUES(?,?)",
     );
     for role_name in ["owner", "admin"] {
         let role_id = conn
@@ -544,14 +637,26 @@ async fn complete_administrator_access_tx(
             .map_err(|_| StartupError::Query)?
             .ok_or(StartupError::Query)
             .and_then(|row| read_id(&row).map_err(|_| StartupError::Query))?;
-        conn.execute_async(
-            &q_mr,
-            QueryOptions::new()
-                .bind(id_parameter(membership_id))
-                .bind(id_parameter(role_id)),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
+        let exists = conn
+            .fetch_first_async(
+                &q_mr_exists,
+                QueryOptions::new()
+                    .bind(id_parameter(membership_id))
+                    .bind(id_parameter(role_id)),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?
+            .is_some();
+        if !exists {
+            conn.execute_async(
+                &q_mr_ins,
+                QueryOptions::new()
+                    .bind(id_parameter(membership_id))
+                    .bind(id_parameter(role_id)),
+            )
+            .await
+            .map_err(|_| StartupError::Query)?;
+        }
     }
     Ok(())
 }

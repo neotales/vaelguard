@@ -588,115 +588,166 @@ pub(super) async fn remove_member_role_tx(
     let Ok(mut conn) = state.auth_pool.acquire_async().await else {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
     };
-    let Ok(mut tx) = conn.begin_async(TxOptions::default()).await else {
-        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
-    };
-
-    if dialect == SqlDialect::Postgres {
-        // Serialize last-owner check per tenant under READ COMMITTED.
-        let lock_key = i64::from_le_bytes(
-            tenant_id.as_bytes()[..8]
-                .try_into()
-                .expect("8 bytes of uuid"),
-        );
-        let lock_param =
-            Parameter::new(DbType::I64, Value::I64(lock_key)).expect("i64 lock parameter");
-        if tx
+    let mysql_lock_name = if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
+        let name = format!("vaelguard:role:{tenant_id}");
+        let Ok(Some(row)) = conn
             .fetch_first_async(
-                "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock($1)) AS _l",
-                QueryOptions::new().bind(lock_param),
-            )
-            .await
-            .is_err()
-        {
-            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
-        }
-    }
-
-    let q_member = rewrite_sql(
-        dialect,
-        "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
-    );
-    let Ok(Some(m_row)) = tx
-        .fetch_first_async(
-            &q_member,
-            QueryOptions::new()
-                .bind(id_param(tenant_id))
-                .bind(id_param(user_id)),
-        )
-        .await
-    else {
-        return Err(fail(StatusCode::NOT_FOUND, "not_found"));
-    };
-    let membership_id = read_id_col(&m_row, "id")
-        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-
-    let q_role = rewrite_sql(
-        dialect,
-        "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
-    );
-    let Ok(Some(r_row)) = tx
-        .fetch_first_async(
-            &q_role,
-            QueryOptions::new()
-                .bind(id_param(tenant_id))
-                .bind(text_param(role_name)),
-        )
-        .await
-    else {
-        return Err(fail(StatusCode::NOT_FOUND, "role_not_found"));
-    };
-    let role_id = read_id_col(&r_row, "id")
-        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-
-    if role_name == "owner" {
-        let q_cnt = rewrite_sql(
-            dialect,
-            "SELECT COUNT(*) AS n FROM auth_membership_role mr \
-             JOIN auth_membership m ON m.id = mr.membership_id \
-             JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
-             WHERE m.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
-               AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
-        );
-        let Ok(Some(cnt_row)) = tx
-            .fetch_first_async(
-                &q_cnt,
-                QueryOptions::new()
-                    .bind(id_param(tenant_id))
-                    .bind(id_param(role_id))
-                    .bind(id_param(membership_id)),
+                "SELECT GET_LOCK(?, 10) AS ok",
+                QueryOptions::new().bind(text_param(&name)),
             )
             .await
         else {
             return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
         };
-        if cnt_row.read::<i64>("n").unwrap_or(0) <= 0 {
-            return Err(fail(StatusCode::CONFLICT, "cannot_remove_last_owner"));
+        if row.read::<i64>("ok").unwrap_or(0) != 1 {
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
         }
+        Some(name)
+    } else {
+        None
+    };
+
+    let result = async {
+        let Ok(mut tx) = conn.begin_async(TxOptions::default()).await else {
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+        };
+
+        match dialect {
+            SqlDialect::Postgres => {
+                // Serialize last-owner check per tenant under READ COMMITTED.
+                let lock_key = i64::from_le_bytes(
+                    tenant_id.as_bytes()[..8]
+                        .try_into()
+                        .expect("8 bytes of uuid"),
+                );
+                let lock_param =
+                    Parameter::new(DbType::I64, Value::I64(lock_key)).expect("i64 lock parameter");
+                if tx
+                    .fetch_first_async(
+                        "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock($1)) AS _l",
+                        QueryOptions::new().bind(lock_param),
+                    )
+                    .await
+                    .is_err()
+                {
+                    return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+                }
+            }
+            SqlDialect::Mssql => {
+                let res = format!("vaelguard:role:{tenant_id}");
+                let Ok(Some(row)) = tx
+                    .fetch_first_async(
+                        "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
+                        QueryOptions::new().bind(text_param(&res)),
+                    )
+                    .await
+                else {
+                    return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+                };
+                if row.read::<i64>("ok").unwrap_or(-1) < 0 {
+                    return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+                }
+            }
+            _ => {}
+        }
+
+        let q_member = rewrite_sql(
+            dialect,
+            "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
+        );
+        let Ok(Some(m_row)) = tx
+            .fetch_first_async(
+                &q_member,
+                QueryOptions::new()
+                    .bind(id_param(tenant_id))
+                    .bind(id_param(user_id)),
+            )
+            .await
+        else {
+            return Err(fail(StatusCode::NOT_FOUND, "not_found"));
+        };
+        let membership_id = read_id_col(&m_row, "id")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+
+        let q_role = rewrite_sql(
+            dialect,
+            "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
+        );
+        let Ok(Some(r_row)) = tx
+            .fetch_first_async(
+                &q_role,
+                QueryOptions::new()
+                    .bind(id_param(tenant_id))
+                    .bind(text_param(role_name)),
+            )
+            .await
+        else {
+            return Err(fail(StatusCode::NOT_FOUND, "role_not_found"));
+        };
+        let role_id = read_id_col(&r_row, "id")
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+
+        if role_name == "owner" {
+            let q_cnt = rewrite_sql(
+                dialect,
+                "SELECT COUNT(*) AS n FROM auth_membership_role mr \
+                 JOIN auth_membership m ON m.id = mr.membership_id \
+                 JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
+                 WHERE m.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
+                   AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
+            );
+            let Ok(Some(cnt_row)) = tx
+                .fetch_first_async(
+                    &q_cnt,
+                    QueryOptions::new()
+                        .bind(id_param(tenant_id))
+                        .bind(id_param(role_id))
+                        .bind(id_param(membership_id)),
+                )
+                .await
+            else {
+                return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+            };
+            if cnt_row.read::<i64>("n").unwrap_or(0) <= 0 {
+                return Err(fail(StatusCode::CONFLICT, "cannot_remove_last_owner"));
+            }
+        }
+
+        let q_del = rewrite_sql(
+            dialect,
+            "DELETE FROM auth_membership_role WHERE membership_id = ? AND role_id = ?",
+        );
+        let Ok(affected) = tx
+            .execute_async(
+                &q_del,
+                QueryOptions::new()
+                    .bind(id_param(membership_id))
+                    .bind(id_param(role_id)),
+            )
+            .await
+        else {
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+        };
+        if affected == 0 {
+            return Err(fail(StatusCode::NOT_FOUND, "not_found"));
+        }
+        if tx.commit_async().await.is_err() {
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Some(name) = mysql_lock_name {
+        let _ = conn
+            .fetch_first_async(
+                "SELECT RELEASE_LOCK(?) AS ok",
+                QueryOptions::new().bind(text_param(&name)),
+            )
+            .await;
     }
 
-    let q_del = rewrite_sql(
-        dialect,
-        "DELETE FROM auth_membership_role WHERE membership_id = ? AND role_id = ?",
-    );
-    let Ok(affected) = tx
-        .execute_async(
-            &q_del,
-            QueryOptions::new()
-                .bind(id_param(membership_id))
-                .bind(id_param(role_id)),
-        )
-        .await
-    else {
-        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
-    };
-    if affected == 0 {
-        return Err(fail(StatusCode::NOT_FOUND, "not_found"));
-    }
-    if tx.commit_async().await.is_err() {
-        return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
-    }
-    Ok(())
+    result
 }
 
 pub(super) async fn remove_member_role(

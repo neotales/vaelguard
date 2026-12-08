@@ -24,6 +24,7 @@ use vaelguard_core::{
 };
 use vaelguard_seal::{KeyKind, OpenLimits, VgEnvelope};
 
+use crate::dialect::SqlDialect;
 use crate::params::{
     bool_p, bytes, i64_p, id, map_db_error, opt_bytes, opt_id, opt_text, opt_ts_p, opt_u32_p,
     read_bool, read_bytes32, read_id, read_opt_id, read_opt_ts, read_u32, read_u64, text, ts_p,
@@ -67,6 +68,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
 }
 
 #[async_trait]
+#[allow(clippy::too_many_lines)]
 impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     fn store_kind(&self) -> StoreKind {
         self.provider.store_kind()
@@ -96,28 +98,71 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             ts_p(policy.updated_at)?,
             u64_p(policy.row_version)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_encryption_policy \
-             (id, tenant_id, scope_kind, scope_id, mode_policy, default_mode, enforce_on_user_vaults, \
-              require_org_escrow, require_escrow_on_user_vaults, block_unmigrated_writes, \
-              block_dirty_epoch_writes, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(tenant_id, scope_kind, scope_id) DO UPDATE SET \
-              mode_policy = excluded.mode_policy, \
-              default_mode = excluded.default_mode, \
-              enforce_on_user_vaults = excluded.enforce_on_user_vaults, \
-              require_org_escrow = excluded.require_org_escrow, \
-              require_escrow_on_user_vaults = excluded.require_escrow_on_user_vaults, \
-              block_unmigrated_writes = excluded.block_unmigrated_writes, \
-              block_dirty_epoch_writes = excluded.block_dirty_epoch_writes, \
-              updated_by_kind = excluded.updated_by_kind, \
-              updated_by_id = excluded.updated_by_id, \
-              updated_at = excluded.updated_at, \
-              row_version = vault_encryption_policy.row_version + 1",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        if tx.dialect().supports_on_conflict() {
+            tx.execute_async(
+                "INSERT INTO vault_encryption_policy \
+                 (id, tenant_id, scope_kind, scope_id, mode_policy, default_mode, enforce_on_user_vaults, \
+                  require_org_escrow, require_escrow_on_user_vaults, block_unmigrated_writes, \
+                  block_dirty_epoch_writes, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(tenant_id, scope_kind, scope_id) DO UPDATE SET \
+                  mode_policy = excluded.mode_policy, \
+                  default_mode = excluded.default_mode, \
+                  enforce_on_user_vaults = excluded.enforce_on_user_vaults, \
+                  require_org_escrow = excluded.require_org_escrow, \
+                  require_escrow_on_user_vaults = excluded.require_escrow_on_user_vaults, \
+                  block_unmigrated_writes = excluded.block_unmigrated_writes, \
+                  block_dirty_epoch_writes = excluded.block_dirty_epoch_writes, \
+                  updated_by_kind = excluded.updated_by_kind, \
+                  updated_by_id = excluded.updated_by_id, \
+                  updated_at = excluded.updated_at, \
+                  row_version = vault_encryption_policy.row_version + 1",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        } else {
+            let upd_params = [
+                text(policy.mode_policy.as_str()),
+                text(policy.default_mode.as_str()),
+                bool_p(policy.enforce_on_user_vaults),
+                bool_p(policy.require_org_escrow),
+                bool_p(policy.require_escrow_on_user_vaults),
+                bool_p(policy.block_unmigrated_writes),
+                bool_p(policy.block_dirty_epoch_writes),
+                text(policy.updated_by_kind.as_str()),
+                opt_id(policy.updated_by_id),
+                ts_p(policy.updated_at)?,
+                id(policy.tenant_id),
+                text(policy.scope_kind.as_str()),
+                id(policy.scope_id),
+            ];
+            let affected = tx
+                .execute_async(
+                    "UPDATE vault_encryption_policy SET \
+                      mode_policy = ?, default_mode = ?, enforce_on_user_vaults = ?, \
+                      require_org_escrow = ?, require_escrow_on_user_vaults = ?, \
+                      block_unmigrated_writes = ?, block_dirty_epoch_writes = ?, \
+                      updated_by_kind = ?, updated_by_id = ?, updated_at = ?, \
+                      row_version = row_version + 1 \
+                     WHERE tenant_id = ? AND scope_kind = ? AND scope_id = ?",
+                    QueryOptions::new().bind_all(&upd_params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected == 0 {
+                tx.execute_async(
+                    "INSERT INTO vault_encryption_policy \
+                     (id, tenant_id, scope_kind, scope_id, mode_policy, default_mode, enforce_on_user_vaults, \
+                      require_org_escrow, require_escrow_on_user_vaults, block_unmigrated_writes, \
+                      block_dirty_epoch_writes, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            }
+        }
         tx.commit_async().await.map_err(map_db_error)
     }
 
@@ -1136,8 +1181,8 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             opt_ts_p(slot.revoked_at)?,
             u64_p(slot.row_version)?,
         ];
-        let affected = tx
-            .execute_async(
+        let affected = if tx.dialect().supports_on_conflict() {
+            tx.execute_async(
                 "INSERT INTO vault_key_slot \
                  (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
                   recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
@@ -1155,7 +1200,58 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                 QueryOptions::new().bind_all(&params),
             )
             .await
-            .map_err(map_db_error)?;
+            .map_err(map_db_error)?
+        } else {
+            let existing = tx
+                .fetch_first_async(
+                    "SELECT tenant_id, vault_id, status FROM vault_key_slot WHERE id = ?",
+                    QueryOptions::new()
+                        .bind(id(slot.id))
+                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if let Some(row) = existing {
+                let row_tenant = read_id(&row, "tenant_id")?;
+                let row_vault = read_id(&row, "vault_id")?;
+                let row_status: String = row.read("status").map_err(map_db_error)?;
+                if row_tenant != slot.tenant_id
+                    || row_vault != slot.vault_id
+                    || row_status == "revoked"
+                {
+                    return Err(StoreError::Conflict);
+                }
+                let upd_params = [
+                    bytes(&slot.wrapped_dek),
+                    text(slot.status.as_str()),
+                    opt_ts_p(slot.expires_at)?,
+                    ts_p(slot.updated_at)?,
+                    opt_ts_p(slot.revoked_at)?,
+                    id(slot.id),
+                    id(slot.tenant_id),
+                    id(slot.vault_id),
+                ];
+                tx.execute_async(
+                    "UPDATE vault_key_slot SET \
+                      wrapped_dek = ?, status = ?, expires_at = ?, updated_at = ?, revoked_at = ?, \
+                      row_version = row_version + 1 \
+                     WHERE id = ? AND tenant_id = ? AND vault_id = ? AND status <> 'revoked'",
+                    QueryOptions::new().bind_all(&upd_params),
+                )
+                .await
+                .map_err(map_db_error)?
+            } else {
+                tx.execute_async(
+                    "INSERT INTO vault_key_slot \
+                     (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
+                      recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?
+            }
+        };
         if affected != 1 {
             return Err(StoreError::Conflict);
         }
@@ -1539,11 +1635,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let capped = limit.clamp(1, 4096);
         let limit_p = i64_p(i64::try_from(capped).map_err(|_| StoreError::Invalid)?);
+        let is_mssql = session.dialect() == SqlDialect::Mssql;
         let rows = if let Some(vid) = vault_id {
             let params = [id(chain_scope), id(vid), u64_p(after_seq)?, limit_p];
+            let sql = if is_mssql {
+                "SELECT * FROM vault_audit WHERE chain_scope = ? AND vault_id = ? AND chain_seq > ? ORDER BY chain_seq ASC OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"
+            } else {
+                "SELECT * FROM vault_audit WHERE chain_scope = ? AND vault_id = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?"
+            };
             session
                 .fetch_all_async(
-                    "SELECT * FROM vault_audit WHERE chain_scope = ? AND vault_id = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?",
+                    sql,
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
@@ -1552,9 +1654,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                 .map_err(map_db_error)?
         } else {
             let params = [id(chain_scope), u64_p(after_seq)?, limit_p];
+            let sql = if is_mssql {
+                "SELECT * FROM vault_audit WHERE chain_scope = ? AND chain_seq > ? ORDER BY chain_seq ASC OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"
+            } else {
+                "SELECT * FROM vault_audit WHERE chain_scope = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?"
+            };
             session
                 .fetch_all_async(
-                    "SELECT * FROM vault_audit WHERE chain_scope = ? AND chain_seq > ? ORDER BY chain_seq ASC LIMIT ?",
+                    sql,
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
@@ -1580,9 +1687,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(after_sync_seq)?,
             i64_p(i64::try_from(capped).map_err(|_| StoreError::Invalid)?),
         ];
+        let sql = if session.dialect() == SqlDialect::Mssql {
+            "SELECT * FROM vault_change_log WHERE tenant_id = ? AND vault_id = ? AND sync_seq > ? ORDER BY sync_seq ASC OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"
+        } else {
+            "SELECT * FROM vault_change_log WHERE tenant_id = ? AND vault_id = ? AND sync_seq > ? ORDER BY sync_seq ASC LIMIT ?"
+        };
         let rows = session
             .fetch_all_async(
-                "SELECT * FROM vault_change_log WHERE tenant_id = ? AND vault_id = ? AND sync_seq > ? ORDER BY sync_seq ASC LIMIT ?",
+                sql,
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(capped, 4 * 1024 * 1024).map_err(map_db_error)?),
@@ -1602,16 +1714,55 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(cursor.last_sync_seq)?,
             ts_p(cursor.last_synced_at)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_sync_cursor (tenant_id, vault_id, device_id, last_sync_seq, last_synced_at) \
-             VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT(tenant_id, vault_id, device_id) DO UPDATE SET \
-              last_sync_seq = excluded.last_sync_seq, \
-              last_synced_at = excluded.last_synced_at",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        if tx.dialect().supports_on_conflict() {
+            tx.execute_async(
+                "INSERT INTO vault_sync_cursor (tenant_id, vault_id, device_id, last_sync_seq, last_synced_at) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT(tenant_id, vault_id, device_id) DO UPDATE SET \
+                  last_sync_seq = excluded.last_sync_seq, \
+                  last_synced_at = excluded.last_synced_at",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        } else {
+            let exists = tx
+                .fetch_first_async(
+                    "SELECT 1 AS ok FROM vault_sync_cursor WHERE tenant_id = ? AND vault_id = ? AND device_id = ?",
+                    QueryOptions::new()
+                        .bind(id(cursor.tenant_id))
+                        .bind(id(cursor.vault_id))
+                        .bind(id(cursor.device_id))
+                        .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .is_some();
+            if exists {
+                let upd = [
+                    u64_p(cursor.last_sync_seq)?,
+                    ts_p(cursor.last_synced_at)?,
+                    id(cursor.tenant_id),
+                    id(cursor.vault_id),
+                    id(cursor.device_id),
+                ];
+                tx.execute_async(
+                    "UPDATE vault_sync_cursor SET last_sync_seq = ?, last_synced_at = ? \
+                     WHERE tenant_id = ? AND vault_id = ? AND device_id = ?",
+                    QueryOptions::new().bind_all(&upd),
+                )
+                .await
+                .map_err(map_db_error)?;
+            } else {
+                tx.execute_async(
+                    "INSERT INTO vault_sync_cursor (tenant_id, vault_id, device_id, last_sync_seq, last_synced_at) \
+                     VALUES (?, ?, ?, ?, ?)",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            }
+        }
         tx.commit_async().await.map_err(map_db_error)
     }
 
@@ -1776,26 +1927,71 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             ts_p(remote.created_at)?,
             ts_p(remote.updated_at)?,
         ];
-        let affected = tx
-            .execute_async(
-                "INSERT INTO vault_sync_remote \
-                 (id, vault_id, remote_url, remote_tenant_id, remote_vault_id, last_pushed_seq, last_pulled_seq, last_synced_at, created_at, updated_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT(vault_id, remote_url) DO UPDATE SET \
-                  remote_tenant_id = excluded.remote_tenant_id, \
-                  remote_vault_id = excluded.remote_vault_id, \
-                  last_pushed_seq = excluded.last_pushed_seq, \
-                  last_pulled_seq = excluded.last_pulled_seq, \
-                  last_synced_at = excluded.last_synced_at, \
-                  updated_at = excluded.updated_at \
-                 WHERE vault_sync_remote.remote_vault_id = excluded.remote_vault_id \
-                   AND vault_sync_remote.remote_tenant_id = excluded.remote_tenant_id",
-                QueryOptions::new().bind_all(&params),
-            )
-            .await
-            .map_err(map_db_error)?;
-        if affected == 0 {
-            return Err(StoreError::Conflict);
+        if tx.dialect().supports_on_conflict() {
+            let affected = tx
+                .execute_async(
+                    "INSERT INTO vault_sync_remote \
+                     (id, vault_id, remote_url, remote_tenant_id, remote_vault_id, last_pushed_seq, last_pulled_seq, last_synced_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT(vault_id, remote_url) DO UPDATE SET \
+                      remote_tenant_id = excluded.remote_tenant_id, \
+                      remote_vault_id = excluded.remote_vault_id, \
+                      last_pushed_seq = excluded.last_pushed_seq, \
+                      last_pulled_seq = excluded.last_pulled_seq, \
+                      last_synced_at = excluded.last_synced_at, \
+                      updated_at = excluded.updated_at \
+                     WHERE vault_sync_remote.remote_vault_id = excluded.remote_vault_id \
+                       AND vault_sync_remote.remote_tenant_id = excluded.remote_tenant_id",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected == 0 {
+                return Err(StoreError::Conflict);
+            }
+        } else {
+            let existing = tx
+                .fetch_first_async(
+                    "SELECT remote_tenant_id, remote_vault_id FROM vault_sync_remote WHERE vault_id = ? AND remote_url = ?",
+                    QueryOptions::new()
+                        .bind(id(remote.vault_id))
+                        .bind(text(&remote.remote_url))
+                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if let Some(row) = existing {
+                if read_id(&row, "remote_tenant_id")? != remote.remote_tenant_id
+                    || read_id(&row, "remote_vault_id")? != remote.remote_vault_id
+                {
+                    return Err(StoreError::Conflict);
+                }
+                let upd = [
+                    u64_p(remote.last_pushed_seq)?,
+                    u64_p(remote.last_pulled_seq)?,
+                    opt_ts_p(remote.last_synced_at)?,
+                    ts_p(remote.updated_at)?,
+                    id(remote.vault_id),
+                    text(&remote.remote_url),
+                ];
+                tx.execute_async(
+                    "UPDATE vault_sync_remote SET \
+                      last_pushed_seq = ?, last_pulled_seq = ?, last_synced_at = ?, updated_at = ? \
+                     WHERE vault_id = ? AND remote_url = ?",
+                    QueryOptions::new().bind_all(&upd),
+                )
+                .await
+                .map_err(map_db_error)?;
+            } else {
+                tx.execute_async(
+                    "INSERT INTO vault_sync_remote \
+                     (id, vault_id, remote_url, remote_tenant_id, remote_vault_id, last_pushed_seq, last_pulled_seq, last_synced_at, created_at, updated_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            }
         }
         tx.commit_async().await.map_err(map_db_error)
     }
@@ -1972,23 +2168,72 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             opt_bytes(icon.sha256.as_ref().map(<[u8; 32]>::as_slice)),
             ts_p(icon.created_at)?,
         ];
-        let affected = tx
-            .execute_async(
-                "INSERT INTO vault_icons \
-                 (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON CONFLICT(tenant_id, vault_id, id) DO UPDATE SET \
-                  png_bytes = excluded.png_bytes, \
-                  width = excluded.width, \
-                  height = excluded.height \
-                 WHERE vault_icons.sha256 IS NOT DISTINCT FROM excluded.sha256 \
-                   AND vault_icons.kind = excluded.kind",
-                QueryOptions::new().bind_all(&params),
-            )
-            .await
-            .map_err(map_db_error)?;
-        if affected != 1 {
-            return Err(StoreError::Conflict);
+        if tx.dialect().supports_on_conflict() {
+            let affected = tx
+                .execute_async(
+                    "INSERT INTO vault_icons \
+                     (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT(tenant_id, vault_id, id) DO UPDATE SET \
+                      png_bytes = excluded.png_bytes, \
+                      width = excluded.width, \
+                      height = excluded.height \
+                     WHERE vault_icons.sha256 IS NOT DISTINCT FROM excluded.sha256 \
+                       AND vault_icons.kind = excluded.kind",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected != 1 {
+                return Err(StoreError::Conflict);
+            }
+        } else {
+            let existing = tx
+                .fetch_first_async(
+                    "SELECT kind, sha256 FROM vault_icons WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                    QueryOptions::new()
+                        .bind(id(icon.tenant_id))
+                        .bind(id(icon.vault_id))
+                        .bind(text(&icon.id))
+                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if let Some(row) = existing {
+                let row_kind: String = row.read("kind").map_err(map_db_error)?;
+                let row_sha: Option<Vec<u8>> = row.read("sha256").map_err(map_db_error)?;
+                if row_kind != icon.kind.as_str()
+                    || row_sha.as_deref() != icon.sha256.as_ref().map(<[u8; 32]>::as_slice)
+                {
+                    return Err(StoreError::Conflict);
+                }
+                let upd = [
+                    opt_bytes(icon.bytes.as_deref()),
+                    icon.width
+                        .map_or_else(|| opt_u32_p(None), |w| i64_p(i64::from(w))),
+                    icon.height
+                        .map_or_else(|| opt_u32_p(None), |h| i64_p(i64::from(h))),
+                    id(icon.tenant_id),
+                    id(icon.vault_id),
+                    text(&icon.id),
+                ];
+                tx.execute_async(
+                    "UPDATE vault_icons SET png_bytes = ?, width = ?, height = ? \
+                     WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                    QueryOptions::new().bind_all(&upd),
+                )
+                .await
+                .map_err(map_db_error)?;
+            } else {
+                tx.execute_async(
+                    "INSERT INTO vault_icons \
+                     (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            }
         }
         tx.commit_async().await.map_err(map_db_error)
     }
@@ -2755,18 +3000,57 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             text(&hint.hint_json),
             ts_p(now)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_local_factor_hint \
-             (slot_id, factor_idx, factor_kind, hint_json, updated_at) \
-             VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT(slot_id, factor_idx) DO UPDATE SET \
-              factor_kind = excluded.factor_kind, \
-              hint_json = excluded.hint_json, \
-              updated_at = excluded.updated_at",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
+        if tx.dialect().supports_on_conflict() {
+            tx.execute_async(
+                "INSERT INTO vault_local_factor_hint \
+                 (slot_id, factor_idx, factor_kind, hint_json, updated_at) \
+                 VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT(slot_id, factor_idx) DO UPDATE SET \
+                  factor_kind = excluded.factor_kind, \
+                  hint_json = excluded.hint_json, \
+                  updated_at = excluded.updated_at",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        } else {
+            let exists = tx
+                .fetch_first_async(
+                    "SELECT 1 AS ok FROM vault_local_factor_hint WHERE slot_id = ? AND factor_idx = ?",
+                    QueryOptions::new()
+                        .bind(id(hint.slot_id))
+                        .bind(i64_p(i64::from(hint.factor_idx)))
+                        .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .is_some();
+            if exists {
+                let upd = [
+                    text(hint.factor_kind.as_str()),
+                    text(&hint.hint_json),
+                    ts_p(now)?,
+                    id(hint.slot_id),
+                    i64_p(i64::from(hint.factor_idx)),
+                ];
+                tx.execute_async(
+                    "UPDATE vault_local_factor_hint SET factor_kind = ?, hint_json = ?, updated_at = ? \
+                     WHERE slot_id = ? AND factor_idx = ?",
+                    QueryOptions::new().bind_all(&upd),
+                )
+                .await
+                .map_err(map_db_error)?;
+            } else {
+                tx.execute_async(
+                    "INSERT INTO vault_local_factor_hint \
+                     (slot_id, factor_idx, factor_kind, hint_json, updated_at) \
+                     VALUES (?, ?, ?, ?, ?)",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            }
+        }
         tx.commit_async().await.map_err(map_db_error)
     }
 
@@ -3191,6 +3475,7 @@ async fn insert_vault_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn rotate_vault_dek_tx(
     tx: &mut DialectTx<'_>,
     req: RotateVaultDekRequest,
@@ -3247,19 +3532,65 @@ async fn rotate_vault_dek_tx(
         id(req.vault_id),
         u64_p(req.expected_row_version)?,
     ];
-    let ret = tx
-        .fetch_first_async(
-            "UPDATE vault SET current_dek_id = ?, current_dek_epoch = ?, rekey_required = 0, \
-             sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
-             WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ? RETURNING sync_seq",
-            QueryOptions::new()
-                .bind_all(&upd_vault)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
-        )
-        .await
-        .map_err(map_db_error)?
-        .ok_or(StoreError::Conflict)?;
-    let sync_seq = read_u64(&ret, "sync_seq")?;
+    let sync_seq = match tx.dialect() {
+        SqlDialect::Sqlite | SqlDialect::Postgres | SqlDialect::LibSql | SqlDialect::D1 => {
+            let ret = tx
+                .fetch_first_async(
+                    "UPDATE vault SET current_dek_id = ?, current_dek_epoch = ?, rekey_required = 0, \
+                     sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ? RETURNING sync_seq",
+                    QueryOptions::new()
+                        .bind_all(&upd_vault)
+                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::Conflict)?;
+            read_u64(&ret, "sync_seq")?
+        }
+        SqlDialect::Mssql => {
+            let ret = tx
+                .fetch_first_async(
+                    "UPDATE vault SET current_dek_id = ?, current_dek_epoch = ?, rekey_required = 0, \
+                     sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                     OUTPUT INSERTED.sync_seq \
+                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+                    QueryOptions::new()
+                        .bind_all(&upd_vault)
+                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::Conflict)?;
+            read_u64(&ret, "sync_seq")?
+        }
+        SqlDialect::MySql | SqlDialect::MariaDb => {
+            let affected = tx
+                .execute_async(
+                    "UPDATE vault SET current_dek_id = ?, current_dek_epoch = ?, rekey_required = 0, \
+                     sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND row_version = ?",
+                    QueryOptions::new().bind_all(&upd_vault),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected == 0 {
+                return Err(StoreError::Conflict);
+            }
+            let sel = [id(req.tenant_id), id(req.vault_id)];
+            let ret = tx
+                .fetch_first_async(
+                    "SELECT sync_seq FROM vault WHERE tenant_id = ? AND id = ?",
+                    QueryOptions::new()
+                        .bind_all(&sel)
+                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::Conflict)?;
+            read_u64(&ret, "sync_seq")?
+        }
+    };
 
     for slot in &req.new_slots {
         insert_key_slot_row_tx(tx, slot).await?;
@@ -3459,22 +3790,65 @@ async fn upsert_passkey_index_tx(
         bytes(&index.rp_id_hmac),
         bytes(&index.cred_id_hmac),
     ];
-    let affected = tx
-        .execute_async(
-            "INSERT INTO vault_passkey_index \
-             (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
-             VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
-             ON CONFLICT(tenant_id, vault_id, item_id, cred_id_hmac) DO UPDATE SET \
-              dek_epoch = excluded.dek_epoch, \
-              rp_id_hmac = excluded.rp_id_hmac \
-             WHERE vault_passkey_index.tenant_id = excluded.tenant_id \
-               AND vault_passkey_index.vault_id = excluded.vault_id",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
-    if affected != 1 {
-        return Err(StoreError::Conflict);
+    if tx.dialect().supports_on_conflict() {
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_passkey_index \
+                 (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
+                 VALUES (?, ?, ?, 'passkey', ?, ?, ?) \
+                 ON CONFLICT(tenant_id, vault_id, item_id, cred_id_hmac) DO UPDATE SET \
+                  dek_epoch = excluded.dek_epoch, \
+                  rp_id_hmac = excluded.rp_id_hmac \
+                 WHERE vault_passkey_index.tenant_id = excluded.tenant_id \
+                   AND vault_passkey_index.vault_id = excluded.vault_id",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::Conflict);
+        }
+    } else {
+        let exists = tx
+            .fetch_first_async(
+                "SELECT 1 AS ok FROM vault_passkey_index \
+                 WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND cred_id_hmac = ?",
+                QueryOptions::new()
+                    .bind(id(index.tenant_id))
+                    .bind(id(index.vault_id))
+                    .bind(id(index.secret_id))
+                    .bind(bytes(&index.cred_id_hmac))
+                    .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?
+            .is_some();
+        if exists {
+            let upd = [
+                i64_p(i64::from(index.dek_epoch)),
+                bytes(&index.rp_id_hmac),
+                id(index.tenant_id),
+                id(index.vault_id),
+                id(index.secret_id),
+                bytes(&index.cred_id_hmac),
+            ];
+            tx.execute_async(
+                "UPDATE vault_passkey_index SET dek_epoch = ?, rp_id_hmac = ? \
+                 WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND cred_id_hmac = ?",
+                QueryOptions::new().bind_all(&upd),
+            )
+            .await
+            .map_err(map_db_error)?;
+        } else {
+            tx.execute_async(
+                "INSERT INTO vault_passkey_index \
+                 (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
+                 VALUES (?, ?, ?, 'passkey', ?, ?, ?)",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        }
     }
     let prune_params = [
         id(index.tenant_id),
@@ -3664,6 +4038,7 @@ async fn insert_version_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result<(), StoreError> {
     if km.visibility != KeyVisibility::Private {
         let vis_params = [
@@ -3719,22 +4094,76 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
         ts_p(km.updated_at)?,
         u64_p(km.row_version)?,
     ];
-    let affected = tx
-        .execute_async(
-            "INSERT INTO vault_key_meta \
-             (item_id, tenant_id, vault_id, item_kind, key_usage, key_kind, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
-             VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(item_id) DO UPDATE SET \
-              key_usage = excluded.key_usage, key_kind = excluded.key_kind, visibility = excluded.visibility, algorithm = excluded.algorithm, \
-              fingerprint = excluded.fingerprint, public_blob = excluded.public_blob, comment = excluded.comment, \
-              updated_at = excluded.updated_at, row_version = vault_key_meta.row_version + 1 \
-             WHERE vault_key_meta.tenant_id = excluded.tenant_id AND vault_key_meta.vault_id = excluded.vault_id",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
-    if affected != 1 {
-        return Err(StoreError::Conflict);
+    if tx.dialect().supports_on_conflict() {
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_key_meta \
+                 (item_id, tenant_id, vault_id, item_kind, key_usage, key_kind, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
+                 VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(item_id) DO UPDATE SET \
+                  key_usage = excluded.key_usage, key_kind = excluded.key_kind, visibility = excluded.visibility, algorithm = excluded.algorithm, \
+                  fingerprint = excluded.fingerprint, public_blob = excluded.public_blob, comment = excluded.comment, \
+                  updated_at = excluded.updated_at, row_version = vault_key_meta.row_version + 1 \
+                 WHERE vault_key_meta.tenant_id = excluded.tenant_id AND vault_key_meta.vault_id = excluded.vault_id",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::Conflict);
+        }
+    } else {
+        let existing = tx
+            .fetch_first_async(
+                "SELECT tenant_id, vault_id FROM vault_key_meta WHERE item_id = ?",
+                QueryOptions::new()
+                    .bind(id(km.secret_id))
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if let Some(row) = existing {
+            if read_id(&row, "tenant_id")? != km.tenant_id
+                || read_id(&row, "vault_id")? != km.vault_id
+            {
+                return Err(StoreError::Conflict);
+            }
+            let upd = [
+                text(km.key_usage.as_str()),
+                opt_text(km.key_kind.map(CoreKeyKind::as_str)),
+                text(km.visibility.as_str()),
+                text(&km.algorithm),
+                text(&km.fingerprint),
+                opt_bytes(km.public_blob.as_deref()),
+                opt_text(km.comment.as_deref()),
+                ts_p(km.updated_at)?,
+                id(km.secret_id),
+                id(km.tenant_id),
+                id(km.vault_id),
+            ];
+            let affected = tx
+                .execute_async(
+                    "UPDATE vault_key_meta SET \
+                      key_usage = ?, key_kind = ?, visibility = ?, algorithm = ?, fingerprint = ?, \
+                      public_blob = ?, comment = ?, updated_at = ?, row_version = row_version + 1 \
+                     WHERE item_id = ? AND tenant_id = ? AND vault_id = ?",
+                    QueryOptions::new().bind_all(&upd),
+                )
+                .await
+                .map_err(map_db_error)?;
+            if affected != 1 {
+                return Err(StoreError::Conflict);
+            }
+        } else {
+            tx.execute_async(
+                "INSERT INTO vault_key_meta \
+                 (item_id, tenant_id, vault_id, item_kind, key_usage, key_kind, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
+                 VALUES (?, ?, ?, 'key', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        }
     }
     Ok(())
 }
@@ -3753,22 +4182,72 @@ async fn upsert_cert_meta_tx(tx: &mut DialectTx<'_>, cm: &VaultCertMeta) -> Resu
         ts_p(cm.not_after)?,
         ts_p(cm.updated_at)?,
     ];
-    let affected = tx
-        .execute_async(
-            "INSERT INTO vault_cert_meta \
-             (item_id, tenant_id, vault_id, item_kind, encoding, fingerprint, subject, issuer, serial, not_before, not_after, updated_at) \
-             VALUES (?, ?, ?, 'certificate', ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(item_id) DO UPDATE SET \
-              encoding = excluded.encoding, fingerprint = excluded.fingerprint, subject = excluded.subject, \
-              issuer = excluded.issuer, serial = excluded.serial, not_before = excluded.not_before, \
-              not_after = excluded.not_after, updated_at = excluded.updated_at \
-             WHERE vault_cert_meta.tenant_id = excluded.tenant_id AND vault_cert_meta.vault_id = excluded.vault_id",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(map_db_error)?;
-    if affected != 1 {
-        return Err(StoreError::Conflict);
+    if tx.dialect().supports_on_conflict() {
+        let affected = tx
+            .execute_async(
+                "INSERT INTO vault_cert_meta \
+                 (item_id, tenant_id, vault_id, item_kind, encoding, fingerprint, subject, issuer, serial, not_before, not_after, updated_at) \
+                 VALUES (?, ?, ?, 'certificate', ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(item_id) DO UPDATE SET \
+                  encoding = excluded.encoding, fingerprint = excluded.fingerprint, subject = excluded.subject, \
+                  issuer = excluded.issuer, serial = excluded.serial, not_before = excluded.not_before, \
+                  not_after = excluded.not_after, updated_at = excluded.updated_at \
+                 WHERE vault_cert_meta.tenant_id = excluded.tenant_id AND vault_cert_meta.vault_id = excluded.vault_id",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if affected != 1 {
+            return Err(StoreError::Conflict);
+        }
+    } else {
+        let existing = tx
+            .fetch_first_async(
+                "SELECT tenant_id, vault_id FROM vault_cert_meta WHERE item_id = ?",
+                QueryOptions::new()
+                    .bind(id(cm.secret_id))
+                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if let Some(row) = existing {
+            if read_id(&row, "tenant_id")? != cm.tenant_id
+                || read_id(&row, "vault_id")? != cm.vault_id
+            {
+                return Err(StoreError::Conflict);
+            }
+            let upd = [
+                text(cm.encoding.as_str()),
+                text(&cm.fingerprint),
+                text(&cm.subject),
+                text(&cm.issuer),
+                text(&cm.serial),
+                ts_p(cm.not_before)?,
+                ts_p(cm.not_after)?,
+                ts_p(cm.updated_at)?,
+                id(cm.secret_id),
+                id(cm.tenant_id),
+                id(cm.vault_id),
+            ];
+            tx.execute_async(
+                "UPDATE vault_cert_meta SET \
+                  encoding = ?, fingerprint = ?, subject = ?, issuer = ?, serial = ?, \
+                  not_before = ?, not_after = ?, updated_at = ? \
+                 WHERE item_id = ? AND tenant_id = ? AND vault_id = ?",
+                QueryOptions::new().bind_all(&upd),
+            )
+            .await
+            .map_err(map_db_error)?;
+        } else {
+            tx.execute_async(
+                "INSERT INTO vault_cert_meta \
+                 (item_id, tenant_id, vault_id, item_kind, encoding, fingerprint, subject, issuer, serial, not_before, not_after, updated_at) \
+                 VALUES (?, ?, ?, 'certificate', ?, ?, ?, ?, ?, ?, ?, ?)",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?;
+        }
     }
     Ok(())
 }
@@ -3828,13 +4307,36 @@ async fn write_aux_meta_tx(
                 text(idx.match_kind.as_str()),
                 bytes(&idx.origin_hmac),
             ];
-            tx.execute_async(
-                "INSERT INTO vault_login_index (tenant_id, vault_id, item_id, item_kind, dek_epoch, match_kind, origin_hmac) \
-                 VALUES (?, ?, ?, 'login', ?, ?, ?) ON CONFLICT DO NOTHING",
-                QueryOptions::new().bind_all(&params),
-            )
-            .await
-            .map_err(map_db_error)?;
+            if tx.dialect().supports_on_conflict() {
+                tx.execute_async(
+                    "INSERT INTO vault_login_index (tenant_id, vault_id, item_id, item_kind, dek_epoch, match_kind, origin_hmac) \
+                     VALUES (?, ?, ?, 'login', ?, ?, ?) ON CONFLICT DO NOTHING",
+                    QueryOptions::new().bind_all(&params),
+                )
+                .await
+                .map_err(map_db_error)?;
+            } else {
+                let exists = tx
+                    .fetch_first_async(
+                        "SELECT 1 AS ok FROM vault_login_index \
+                         WHERE tenant_id = ? AND vault_id = ? AND item_id = ? AND dek_epoch = ? AND match_kind = ? AND origin_hmac = ?",
+                        QueryOptions::new()
+                            .bind_all(&params)
+                            .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+                    )
+                    .await
+                    .map_err(map_db_error)?
+                    .is_some();
+                if !exists {
+                    tx.execute_async(
+                        "INSERT INTO vault_login_index (tenant_id, vault_id, item_id, item_kind, dek_epoch, match_kind, origin_hmac) \
+                         VALUES (?, ?, ?, 'login', ?, ?, ?)",
+                        QueryOptions::new().bind_all(&params),
+                    )
+                    .await
+                    .map_err(map_db_error)?;
+                }
+            }
         }
     }
     Ok(())
@@ -4364,6 +4866,7 @@ async fn put_attachment_tx(
     Ok(sync_seq)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn upsert_agent_policy_tx(
     tx: &mut DialectTx<'_>,
     policy: &VaultAgentPolicy,
@@ -4399,8 +4902,8 @@ async fn upsert_agent_policy_tx(
         opt_ts_p(policy.revoked_at)?,
         u64_p(policy.row_version)?,
     ];
-    let affected = tx
-        .execute_async(
+    let affected = if tx.dialect().supports_on_conflict() {
+        tx.execute_async(
             "INSERT INTO vault_agent_policy \
              (id, tenant_id, vault_id, name, description, effect, folder_id, include_subfolders, item_id, \
               path_pattern, tag_key, tag_value, allowed_fields, can_use, can_read_meta, can_reveal, \
@@ -4432,7 +4935,72 @@ async fn upsert_agent_policy_tx(
             QueryOptions::new().bind_all(&params),
         )
         .await
-        .map_err(map_db_error)?;
+        .map_err(map_db_error)?
+    } else {
+        let existing = tx
+            .fetch_first_async(
+                "SELECT tenant_id, vault_id, effect, folder_id, item_id, revoked_at FROM vault_agent_policy WHERE id = ?",
+                QueryOptions::new()
+                    .bind(id(policy.id))
+                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            )
+            .await
+            .map_err(map_db_error)?;
+        if let Some(row) = existing {
+            let row_effect: String = row.read("effect").map_err(map_db_error)?;
+            if read_id(&row, "tenant_id")? != policy.tenant_id
+                || read_id(&row, "vault_id")? != policy.vault_id
+                || row_effect != policy.effect.as_str()
+                || read_opt_id(&row, "folder_id")? != policy.folder_id
+                || read_opt_id(&row, "item_id")? != policy.secret_id
+                || read_opt_ts(&row, "revoked_at")?.is_some()
+            {
+                return Err(StoreError::Conflict);
+            }
+            let upd = [
+                text(&policy.name),
+                opt_text(policy.description.as_deref()),
+                bool_p(policy.include_subfolders),
+                opt_text(policy.path_pattern.as_deref()),
+                opt_text(policy.tag_key.as_deref()),
+                opt_text(policy.tag_value.as_deref()),
+                text(&fields_json),
+                bool_p(policy.can_use),
+                bool_p(policy.can_read_meta),
+                bool_p(policy.can_reveal),
+                bool_p(policy.can_write),
+                text(&cmds_json),
+                i64_p(i64::from(policy.priority)),
+                bool_p(policy.disabled),
+                ts_p(policy.updated_at)?,
+                id(policy.id),
+                id(policy.tenant_id),
+                id(policy.vault_id),
+            ];
+            tx.execute_async(
+                "UPDATE vault_agent_policy SET \
+                  name = ?, description = ?, include_subfolders = ?, path_pattern = ?, \
+                  tag_key = ?, tag_value = ?, allowed_fields = ?, can_use = ?, can_read_meta = ?, \
+                  can_reveal = ?, can_write = ?, allowed_commands = ?, priority = ?, disabled = ?, \
+                  updated_at = ?, row_version = row_version + 1 \
+                 WHERE id = ? AND tenant_id = ? AND vault_id = ? AND revoked_at IS NULL",
+                QueryOptions::new().bind_all(&upd),
+            )
+            .await
+            .map_err(map_db_error)?
+        } else {
+            tx.execute_async(
+                "INSERT INTO vault_agent_policy \
+                 (id, tenant_id, vault_id, name, description, effect, folder_id, include_subfolders, item_id, \
+                  path_pattern, tag_key, tag_value, allowed_fields, can_use, can_read_meta, can_reveal, \
+                  can_write, allowed_commands, priority, disabled, created_at, updated_at, revoked_at, row_version) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                QueryOptions::new().bind_all(&params),
+            )
+            .await
+            .map_err(map_db_error)?
+        }
+    };
     if affected == 0 {
         return Err(StoreError::Conflict);
     }
