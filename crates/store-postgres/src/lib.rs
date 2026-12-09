@@ -7,10 +7,15 @@
 
 #![forbid(unsafe_code)]
 
-pub mod migrations;
+/// Compatibility exports for the shared PostgreSQL migration driver.
+pub mod migrations {
+    pub use vaelguard_migrations::drivers::postgres::*;
+
+    // Preserve the historical store error type at both public entry points.
+    pub use crate::open::migrate;
+}
 mod open;
 mod store_impl;
-mod triggers;
 
 pub use open::{
     OpenError, OpenOptions, SUPPORTED_SCHEMA_VERSION, connect_postgres_url, migrate, open_url,

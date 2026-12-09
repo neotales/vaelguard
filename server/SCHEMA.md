@@ -5,7 +5,12 @@ audit and Laravel-DBAPI **0.0.0-alpha.2**.
 
 ## Adoption and migration identity
 
-`server/src/migrations/bootstrap.rs` defines `vg_system_bootstrap` with upstream
+`crates/migrations` (`vaelguard-migrations`) owns all Rust migrations, schema
+definitions, and dialect triggers. Stores and server modules only re-export or
+delegate to it. This consolidation preserves SQL bytes and migration identity,
+including versions, ledgers, fingerprints, and checksums.
+
+`crates/migrations/src/bootstrap.rs` defines `vg_system_bootstrap` with upstream
 `neotales_dbapi::schema::{CreateTable, SchemaBuilder, SchemaPlan}`. Its plan
 compiles through `neotales_migration::Migration::from_schema_plan`, including
 an automatically generated rollback. Tests compile all seven dialects and
@@ -24,7 +29,7 @@ need an explicitly approved recreation or migration; startup does not reset or
 rewrite their ledgers. No automatic table rebuild or ledger reset is performed.
 
 All 27 vault definitions and 51 indexes still use
-`crates/store-dbapi/src/{schema,vault_schema}.rs`; their DDL is unchanged.
+`crates/migrations/src/{schema,vault_schema}.rs`; their DDL is unchanged.
 SQLite/PostgreSQL defense-in-depth triggers are unchanged too.
 Bootstrap's SQLite-family user-ID check also requires blob storage explicitly:
 SQLite `BLOB` affinity alone permits text, whose `length()` counts characters.
@@ -33,7 +38,7 @@ SQLite `BLOB` affinity alone permits text, whose `length()` counts characters.
 
 These findings refer to the published `neotales-dbapi-0.0.0-alpha.4/src/schema/`
 sources, not an unreleased checkout. Compatibility canaries live in
-`crates/store-dbapi/tests/upstream_schema.rs`.
+`crates/migrations/tests/upstream_schema.rs`.
 
 1. **MySQL/MariaDB index column prefixes are missing.**
    `blueprint.rs::IndexColumn` has only `name` and `direction`;

@@ -1,10 +1,15 @@
 //! Bootstrap migration.
 
+#[cfg(any(test, feature = "server"))]
+use crate::schema::PORTABLE_DIALECTS;
 use neotales_dbapi::Dialect;
 use neotales_dbapi::query::Expr;
 use neotales_dbapi::schema::{CreateTable, SchemaBuilder, SchemaPlan};
-use neotales_migration::{Migration, Migrations};
-use vaelguard_store_dbapi::schema::PORTABLE_DIALECTS;
+#[cfg(any(test, feature = "server"))]
+use neotales_migration::Migration;
+#[cfg(feature = "server")]
+use neotales_migration::Migrations;
+#[cfg(feature = "server")]
 use vaelx_laravel_dbapi::MigrationModule;
 
 /// Define `vg_system_bootstrap` using the upstream schema builder.
@@ -66,7 +71,7 @@ pub fn vg_system_bootstrap_blueprint(dialect: Dialect) -> CreateTable {
 
 /// Build the current bootstrap schema plan, suitable for upstream migration compilation.
 ///
-/// [`vaelguard_bootstrap_module`] executes this plan for each supported dialect.
+/// With the `server` feature, `vaelguard_bootstrap_module` executes this plan for each dialect.
 #[must_use]
 pub fn vg_system_bootstrap_schema(dialect: Dialect) -> SchemaPlan {
     SchemaBuilder::new()
@@ -79,6 +84,7 @@ pub fn vg_system_bootstrap_schema(dialect: Dialect) -> SchemaPlan {
 ///
 /// # Errors
 /// Returns an error string if the migration definition fails validation.
+#[cfg(feature = "server")]
 pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
     let mut module = MigrationModule::new("vaelguard_bootstrap", "vaelguard-bootstrap/v1")
         .map_err(|_| "invalid bootstrap module")?
@@ -140,6 +146,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "server")]
     async fn bootstrap_module_enforces_sqlite_constraints() {
         use neotales_dbapi::{ErrorKind, Pool as _, QueryOptions};
         use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
@@ -229,7 +236,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod construction_test {
     use super::*;
 

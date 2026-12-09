@@ -2,21 +2,35 @@
 
 use std::time::Duration;
 
+use crate::{VAULT_TABLE_NAMES, render_vault_meta_seed, render_vault_schema};
 use neotales_dbapi::{Dialect, Pool as DbPool};
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_postgres::PostgresBackend;
-use vaelguard_store_dbapi::{VAULT_TABLE_NAMES, render_vault_meta_seed, render_vault_schema};
 
-use crate::open::OpenError;
-use crate::triggers::POSTGRES_VAULT_TRIGGERS;
+pub use super::postgres_triggers::POSTGRES_VAULT_TRIGGERS;
+pub use crate::vault::SUPPORTED_SCHEMA_VERSION;
 
-/// Highest `vault_meta.schema_version` supported by this crate.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+/// Sanitized PostgreSQL migration failure.
+#[derive(Debug)]
+pub enum PostgresMigrationError {
+    /// Migration execution or ledger verification failed.
+    Migration(neotales_migration_postgres::Error),
+}
+
+impl std::fmt::Display for PostgresMigrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Migration(error) => write!(f, "migration error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PostgresMigrationError {}
 
 const SCHEMA_NAME: &str = "public";
 const MIGRATION_MODULE: &str = "vault";
 const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/postgres/rust-v1";
-const MIGRATION_LEDGER: &str = "vault_schema_history";
+const MIGRATION_LEDGER: &str = crate::vault::VAULT_MIGRATION_LEDGER;
 const MIGRATION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Render the full PostgreSQL vault schema (27 tables, 51 indexes, `vault_meta` seed, and
@@ -38,7 +52,11 @@ fn managed_objects() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-pub(crate) fn vault_migrations() -> Result<Migrations, neotales_migration_postgres::Error> {
+/// Build the checksum-stable vault migration collection.
+///
+/// # Errors
+/// Returns an invalid-definitions error if migration construction fails.
+pub fn vault_migrations() -> Result<Migrations, neotales_migration_postgres::Error> {
     let v1 = Migration::new(1, "vault_schema", render_postgres_schema(), None)
         .map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)?;
     Migrations::new(vec![v1]).map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)
@@ -47,11 +65,11 @@ pub(crate) fn vault_migrations() -> Result<Migrations, neotales_migration_postgr
 /// Apply the PostgreSQL vault schema migrations on `pool` using `vault_schema_history`.
 ///
 /// # Errors
-/// Returns [`OpenError::Migration`] if the migration ledger or schema check fails.
-pub async fn migrate(pool: &dyn DbPool) -> Result<(), OpenError> {
+/// Returns [`PostgresMigrationError::Migration`] if the ledger or schema check fails.
+pub async fn migrate(pool: &dyn DbPool) -> Result<(), PostgresMigrationError> {
     let backend = PostgresBackend::new(SCHEMA_NAME, MIGRATION_LEDGER, MIGRATION_LOCK_TIMEOUT)
-        .map_err(OpenError::Migration)?;
-    let coll = vault_migrations().map_err(OpenError::Migration)?;
+        .map_err(PostgresMigrationError::Migration)?;
+    let coll = vault_migrations().map_err(PostgresMigrationError::Migration)?;
     let managed = managed_objects();
     backend
         .up(
@@ -62,6 +80,6 @@ pub async fn migrate(pool: &dyn DbPool) -> Result<(), OpenError> {
             &managed,
         )
         .await
-        .map_err(OpenError::Migration)?;
+        .map_err(PostgresMigrationError::Migration)?;
     Ok(())
 }

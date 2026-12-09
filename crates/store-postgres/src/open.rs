@@ -9,8 +9,26 @@ use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile, Verifi
 use vaelguard_core::StoreKind;
 use vaelguard_store_dbapi::params::text;
 
-pub use crate::migrations::{SUPPORTED_SCHEMA_VERSION, migrate, render_postgres_schema};
+pub use crate::migrations::{SUPPORTED_SCHEMA_VERSION, render_postgres_schema};
 use crate::store_impl::PostgresVaultStore;
+
+impl From<crate::migrations::PostgresMigrationError> for OpenError {
+    fn from(error: crate::migrations::PostgresMigrationError) -> Self {
+        match error {
+            crate::migrations::PostgresMigrationError::Migration(error) => Self::Migration(error),
+        }
+    }
+}
+
+/// Apply or verify the vault schema on an existing PostgreSQL pool.
+///
+/// # Errors
+/// Returns [`OpenError::Migration`] on migration or ledger failure.
+pub async fn migrate(pool: &dyn DbPool) -> Result<(), OpenError> {
+    vaelguard_migrations::drivers::postgres::migrate(pool)
+        .await
+        .map_err(Into::into)
+}
 
 /// Options controlling how [`open_url`] and [`open_with_pool`] open a PostgreSQL vault store.
 #[derive(Debug, Clone)]
@@ -198,6 +216,17 @@ pub async fn open_url(url: &str, opts: OpenOptions) -> Result<PostgresVaultStore
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_exports_preserve_open_error() {
+        fn check(pool: &PostgresPool) {
+            fn output(_: impl std::future::Future<Output = Result<(), OpenError>>) {}
+            output(crate::migrations::migrate(pool));
+            output(crate::migrate(pool));
+        }
+        // Type-check both public paths without requiring a live PostgreSQL service.
+        std::hint::black_box(check);
+    }
 
     #[test]
     fn migration_definitions_and_url_validation() {

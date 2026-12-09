@@ -28,8 +28,10 @@ executes a single pre-alpha v1 migration directly from its upstream schema plan
 across all seven dialects. Vault retains its renderer pending upstream index-prefix and
 fallback support. See [schema compatibility and exact upstream gaps](SCHEMA.md)
 for the dependency baseline, supported constraints, and transitive advisories.
-Server migration definitions are in `src/migrations/`; `src/schema.rs` retains
-compatibility re-exports.
+All migration definitions and dialect triggers are owned by
+[`vaelguard-migrations`](../crates/migrations/README.md), enabled here with its
+`server` feature. `migrations` and `src/schema.rs` retain compatibility re-exports;
+the SQLite/PostgreSQL stores delegate execution to that same crate.
 
 ## Feature Flags & Environment Variables
 

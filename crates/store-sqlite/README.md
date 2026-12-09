@@ -6,7 +6,9 @@ SQLite [`VaultStore`](../core/README.md) adapter over `neotales-dbapi` and `neot
 
 Enforces `#![forbid(unsafe_code)]` explicitly at crate root and through workspace lints.
 
-- **`migrations`** (`src/migrations.rs`) — Vault schema rendering, `SUPPORTED_SCHEMA_VERSION`, and `migrate` / `migrate_with_pool`.
+- **`migrations`** — Re-exports `vaelguard_migrations::drivers::sqlite` from
+  [`vaelguard-migrations`](../migrations/README.md), the single owner of schemas,
+  migrations, and triggers. Root `migrate` / `migrate_with_pool` preserve `OpenError`.
 - **`open`** — Path validation (`validate_sqlite_open_path` rejecting empty paths, symlinks, and `file:` URIs), Unix `0700`/`0600` file preparation, `open` / `open_with_options` / `open_with_pool`, `verify_store_integrity_and_audit`, and FIPS reseal helpers (`list_raw_secret_versions_for_reseal`, `apply_fips_reseal_batch`, `FipsResealBatch`).
 - **`ram_pool`** — `RamSqlitePool`, `VaultSqlitePool`, `RamSnapshot`, `Vgdb1Persister`, and `BatchPersistGuard`:
   - Owns a dedicated OS worker thread holding `rusqlite::Connection::open_in_memory()`.

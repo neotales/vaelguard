@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/core",
+    "crates/migrations",
     "crates/seal",
     "crates/store-dbapi",
     "crates/store-sqlite",
@@ -49,7 +50,7 @@ serde_json = "1.0"
 url = "2.5.9"
 vaelx-audit = "0.0.0-alpha.2"
 vaelx-audit-core = "0.0.0-alpha.2"
-vaelx-audit-sink-dbapi = "0.0.0-alpha.2"
+vaelx-audit-sink-dbapi = { version = "0.0.0-alpha.2", default-features = false }
 vaelx-auth = "0.0.0-alpha.3"
 vaelx-auth-core = "0.0.0-alpha.3"
 vaelx-auth-store-mssql = "0.0.0-alpha.3"
@@ -58,7 +59,7 @@ vaelx-auth-store-postgres = "0.0.0-alpha.3"
 vaelx-auth-store-sqlite = "0.0.0-alpha.3"
 vaelx-laravel-auth = "0.0.0-alpha.3"
 vaelx-laravel-config = "0.0.0-alpha.2"
-vaelx-laravel-dbapi = "0.0.0-alpha.2"
+vaelx-laravel-dbapi = { version = "0.0.0-alpha.2", default-features = false }
 vaelx-laravel-resilience = "0.0.0-alpha.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 

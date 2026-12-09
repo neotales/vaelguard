@@ -6,7 +6,7 @@
 use neotales_dbapi::query::Expr;
 use neotales_dbapi::schema::{ReferentialAction, SchemaBuilder};
 use neotales_dbapi::{Dialect, ErrorKind};
-use vaelguard_store_dbapi::schema::PORTABLE_DIALECTS;
+use vaelguard_migrations::schema::PORTABLE_DIALECTS;
 
 #[test]
 fn upstream_partial_indexes_need_an_explicit_mysql_fallback() {

@@ -1,0 +1,35 @@
+[package]
+name = "vaelguard-migrations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Shared portable schema definitions and migration drivers for vaelguard."
+
+[features]
+default = []
+sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite"]
+postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres"]
+server = ["dep:vaelx-laravel-dbapi", "dep:vaelx-audit-sink-dbapi"]
+
+[dependencies]
+neotales-dbapi.workspace = true
+neotales-migration.workspace = true
+neotales-dbapi-sqlite = { workspace = true, optional = true }
+neotales-migration-sqlite = { workspace = true, optional = true }
+neotales-dbapi-postgres = { workspace = true, optional = true }
+neotales-migration-postgres = { workspace = true, optional = true }
+vaelx-laravel-dbapi = { workspace = true, default-features = false, optional = true }
+vaelx-audit-sink-dbapi = { workspace = true, default-features = false, optional = true }
+
+[dev-dependencies]
+sha2 = "0.11"
+neotales-dbapi-sqlite.workspace = true
+tempfile = "3.24"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+vaelx-laravel-dbapi = { workspace = true, default-features = false, features = ["sqlite"] }
+
+[lints]
+workspace = true

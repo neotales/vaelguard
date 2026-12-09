@@ -14,7 +14,7 @@ pub mod backends;
 pub mod config;
 pub mod lifecycle;
 pub mod mfa_passkey;
-pub mod migrations;
+pub use vaelguard_migrations as migrations;
 pub mod models;
 pub mod otel;
 pub mod proxy;
