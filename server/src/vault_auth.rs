@@ -566,7 +566,7 @@ async fn query_user_group_ids(state: &VaultServerState, user_id: Id) -> Result<V
             "SELECT gm.group_id FROM auth_group_member gm \
              JOIN auth_membership m ON m.id = gm.membership_id \
              JOIN auth_group g ON g.id = gm.group_id \
-             WHERE m.tenant_id = ? AND g.tenant_id = ? AND m.user_id = ? AND m.status = 'active'",
+              WHERE m.tenant_id = ?1 AND g.tenant_id = ?2 AND m.user_id = ?3 AND m.status = 'active'",
             QueryOptions::new()
                 .bind(id_param(state.tenant_id))
                 .bind(id_param(state.tenant_id))

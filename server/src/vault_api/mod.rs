@@ -49,7 +49,7 @@ use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
     parse_cert_metadata,
 };
-use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
+use vaelguard_store_dbapi::SqlDialect;
 use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
 use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;

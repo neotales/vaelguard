@@ -48,8 +48,8 @@ pub async fn bump_sync_seq(
         SqlDialect::Sqlite | SqlDialect::Postgres | SqlDialect::LibSql | SqlDialect::D1 => {
             let row = tx
                 .fetch_first_async(
-                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
-                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL RETURNING sync_seq",
+                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?1, row_version = row_version + 1 \
+                     WHERE tenant_id = ?2 AND id = ?3 AND deleted_at IS NULL RETURNING sync_seq",
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -62,9 +62,9 @@ pub async fn bump_sync_seq(
         SqlDialect::Mssql => {
             let row = tx
                 .fetch_first_async(
-                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
+                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?1, row_version = row_version + 1 \
                      OUTPUT INSERTED.sync_seq \
-                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                     WHERE tenant_id = ?2 AND id = ?3 AND deleted_at IS NULL",
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -77,8 +77,8 @@ pub async fn bump_sync_seq(
         SqlDialect::MySql | SqlDialect::MariaDb => {
             let affected = tx
                 .execute_async(
-                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?, row_version = row_version + 1 \
-                     WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?1, row_version = row_version + 1 \
+                     WHERE tenant_id = ?2 AND id = ?3 AND deleted_at IS NULL",
                     QueryOptions::new().bind_all(&params),
                 )
                 .await
@@ -89,7 +89,7 @@ pub async fn bump_sync_seq(
             let sel = [id(tenant_id), id(vault_id)];
             let row = tx
                 .fetch_first_async(
-                    "SELECT sync_seq FROM vault WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL",
+                    "SELECT sync_seq FROM vault WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
                     QueryOptions::new()
                         .bind_all(&sel)
                         .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -129,7 +129,7 @@ pub async fn insert_change_log(
     ];
     tx.execute_async(
         "INSERT INTO vault_change_log (vault_id, sync_seq, tenant_id, folder_id, entity_kind, entity_id, item_kind, op, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         QueryOptions::new().bind_all(&params),
     )
     .await
@@ -155,7 +155,7 @@ pub async fn insert_audit_in_tx(
             let lock_params = [i64_p(pg_audit_lock_key(chain_scope))];
             let _ = tx
                 .fetch_first_async(
-                    "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _lock",
+                    "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?1)) AS _lock",
                     QueryOptions::new()
                         .bind_all(&lock_params)
                         .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -168,7 +168,7 @@ pub async fn insert_audit_in_tx(
             let lock_params = [text(&lock_name)];
             let _ = tx
                 .fetch_first_async(
-                    "SELECT GET_LOCK(?, 5) AS ok",
+                    "SELECT GET_LOCK(?1, 5) AS ok",
                     QueryOptions::new()
                         .bind_all(&lock_params)
                         .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -180,10 +180,7 @@ pub async fn insert_audit_in_tx(
             let lock_name = format!("vg_audit_{}", pg_audit_lock_key(chain_scope));
             let lock_params = [text(&lock_name)];
             let _ = tx
-                .execute_async(
-                    "EXEC sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000",
-                    QueryOptions::new().bind_all(&lock_params),
-                )
+                .acquire_mssql_audit_lock(QueryOptions::new().bind_all(&lock_params))
                 .await
                 .map_err(map_db_error)?;
         }
@@ -192,9 +189,9 @@ pub async fn insert_audit_in_tx(
 
     let scope_params = [id(chain_scope)];
     let tail_sql = if tx.dialect() == SqlDialect::Mssql {
-        "SELECT TOP 1 chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ? ORDER BY chain_seq DESC"
+        "SELECT TOP 1 chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ?1 ORDER BY chain_seq DESC"
     } else {
-        "SELECT chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ? ORDER BY chain_seq DESC LIMIT 1"
+        "SELECT chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ?1 ORDER BY chain_seq DESC LIMIT 1"
     };
     let tail = tx
         .fetch_first_async(
@@ -240,7 +237,7 @@ pub async fn insert_audit_in_tx(
     tx.execute_async(
         "INSERT INTO vault_audit (id, chain_scope, chain_seq, tenant_id, vault_id, actor_kind, actor_id, token_id, \
          action, subject_kind, subject_id, outcome, ip, user_agent, detail_code, prev_hash, entry_hash, created_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         QueryOptions::new().bind_all(&params),
     )
     .await
@@ -297,7 +294,7 @@ pub async fn verify_folder_lineage(
         let params = [id(tenant_id), id(vault_id), id(fid)];
         let row = tx
             .fetch_first_async(
-                "SELECT parent_id, deleted_at FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT parent_id, deleted_at FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -347,7 +344,7 @@ pub async fn collect_ordered_ancestor_folders(
         let params = [id(tenant_id), id(vault_id), id(fid)];
         let row = tx
             .fetch_first_async(
-                "SELECT parent_id FROM vault_folder WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT parent_id FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -381,7 +378,7 @@ pub async fn eval_grants_with_denies_in_tx(
     let vault_lookup = [id(req.tenant_id), id(req.vault_id)];
     let vault_row = tx
         .fetch_first_async(
-            "SELECT deleted_at FROM vault WHERE tenant_id = ? AND id = ?",
+            "SELECT deleted_at FROM vault WHERE tenant_id = ?1 AND id = ?2",
             QueryOptions::new()
                 .bind_all(&vault_lookup)
                 .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
@@ -398,7 +395,7 @@ pub async fn eval_grants_with_denies_in_tx(
         let params = [id(req.tenant_id), id(req.vault_id), id(secret_id)];
         let row = tx
             .fetch_first_async(
-                "SELECT folder_id FROM vault_secrets WHERE tenant_id = ? AND vault_id = ? AND id = ?",
+                "SELECT folder_id FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
                 QueryOptions::new()
                     .bind_all(&params)
                     .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -419,7 +416,7 @@ pub async fn eval_grants_with_denies_in_tx(
         .fetch_all_async(
             "SELECT scope_kind, folder_id, item_id, principal_kind, principal_id, effect, permissions \
              FROM vault_grant \
-             WHERE tenant_id = ? AND vault_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+             WHERE tenant_id = ?1 AND vault_id = ?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?3)",
             QueryOptions::new()
                 .bind_all(&vault_params)
                 .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),

@@ -23,9 +23,9 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints. Defaults to loopback `12
 - **Envelope Encryption & KEK Lifecycle**: Wraps vault payloads in `VG01` envelopes via [`vaelguard-seal`](../crates/seal/README.md), supporting server KEK unlock (`VAELGUARD_VAULT_KEK` or `/api/v1/system/unlock`), atomic `rotate-kek`, idle `auto_lock_secs`, and M-of-N GF(256) Shamir quorum unlock.
 - **Host, Proxy & Header Hardening**: `host_allowlist`, GCRA `gcra_rate_limit_middleware`, `trusted_proxies`, and `security_headers` middleware wrap the full `app()` router.
 
-DBAPI/migration alpha.4 adds upstream schema plans. Bootstrap's current
-definition uses them; its deployed migration SQL remains frozen for checksum
-compatibility. Vault retains its renderer pending upstream index-prefix and
+DBAPI/migration alpha.4 adds upstream schema plans. Bootstrap compiles and
+executes a single pre-alpha v1 migration directly from its upstream schema plan
+across all seven dialects. Vault retains its renderer pending upstream index-prefix and
 fallback support. See [schema compatibility and exact upstream gaps](SCHEMA.md)
 for the dependency baseline, supported constraints, and transitive advisories.
 

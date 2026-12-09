@@ -45,8 +45,9 @@ initial boot and repeated boots of the live full-vault lifecycle test:
   The blueprint renderer emits MySQL checks at **table level** instead.
 - Inline `REFERENCES` is silently ignored by MySQL. The MySQL renderer now
   emits explicit table foreign keys. MariaDB 10.5+ enforces inline references,
-  so its existing SQL/checksums are unchanged. Bootstrap preserves its MySQL v1 SQL/checksum
-  and adds the enforced user FK in v2; the vault renderer enforces the
+  so its existing vault SQL/checksums are unchanged. Bootstrap compiles directly
+  from upstream `Migration::from_schema_plan`; its single pre-alpha v1 migration
+  includes the enforced table-level user FK, with no v2 repair. The vault renderer enforces the
   `vault_sync_remote.vault_id` reference too.
 - All composite vault references, including secrets to folders, target complete
   unique keys with matching column types. Self-references and `ON DELETE

@@ -1,7 +1,7 @@
-//! Portable server schema definitions and checksum-stable migration modules.
+//! Portable server schema definitions and migration modules.
 //!
 //! Bootstrap uses upstream schema plans; vault retains its compatibility renderer.
-//! Published bootstrap migrations remain frozen (see `SCHEMA.md`).
+//! Pre-alpha bootstrap migrations compile directly from the upstream plan (see `SCHEMA.md`).
 
 use neotales_dbapi::Dialect;
 use neotales_dbapi::query::Expr;
@@ -57,7 +57,7 @@ pub fn vg_system_bootstrap_blueprint(dialect: Dialect) -> CreateTable {
             "INTEGER",
             "BLOB",
             "TEXT",
-            "length(user_id) = 16",
+            "typeof(user_id) = 'blob' AND length(user_id) = 16",
         ),
     };
     CreateTable::new(table, |table| {
@@ -77,8 +77,7 @@ pub fn vg_system_bootstrap_blueprint(dialect: Dialect) -> CreateTable {
 
 /// Build the current bootstrap schema plan, suitable for upstream migration compilation.
 ///
-/// Existing ledgers must use [`vaelguard_bootstrap_module`] instead: replacing
-/// historical SQL with equivalent newly formatted SQL changes its checksum.
+/// [`vaelguard_bootstrap_module`] executes this plan for each supported dialect.
 #[must_use]
 pub fn vg_system_bootstrap_schema(dialect: Dialect) -> SchemaPlan {
     SchemaBuilder::new()
@@ -97,54 +96,19 @@ pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
         .managed_objects(["vg_system_bootstrap"]);
 
     for dialect in PORTABLE_DIALECTS {
-        // Preserve the published v1 checksum on MySQL databases: inline
-        // REFERENCES was accepted but ignored. Add the real FK in v2 instead of
-        // rewriting a migration that may already precede a failed vault boot.
-        let up = legacy_bootstrap_sql(dialect).0.to_owned();
-        let down = legacy_bootstrap_sql(dialect).1.to_owned();
-        let mig = Migration::new(1, "vg_system_bootstrap", up, Some(down))
-            .map_err(|_| "invalid bootstrap migration")?;
-        let mut migrations = vec![mig];
-        if dialect == Dialect::MySql {
-            migrations.push(
-                Migration::new(
-                    2,
-                    "vg_system_bootstrap_user_fk",
-                    "ALTER TABLE vg_system_bootstrap ADD CONSTRAINT vg_system_bootstrap_user_fk FOREIGN KEY (user_id) REFERENCES auth_user(id) ON DELETE RESTRICT;",
-                    Some("ALTER TABLE vg_system_bootstrap DROP FOREIGN KEY vg_system_bootstrap_user_fk;".to_owned()),
-                )
-                .map_err(|_| "invalid bootstrap foreign key migration")?,
-            );
-        }
+        let migration = Migration::from_schema_plan(
+            1,
+            "vg_system_bootstrap",
+            dialect,
+            &vg_system_bootstrap_schema(dialect),
+        )
+        .map_err(|_| "invalid bootstrap migration")?;
         let collection =
-            Migrations::new(migrations).map_err(|_| "invalid bootstrap migration set")?;
+            Migrations::new(vec![migration]).map_err(|_| "invalid bootstrap migration set")?;
         module = module.dialect(dialect, collection);
     }
 
     Ok(module)
-}
-
-// Historical v1 SQL is deliberately independent of either schema compiler.
-// Case, whitespace, inline constraints, and down SQL all participate in the ledger checksum.
-fn legacy_bootstrap_sql(dialect: Dialect) -> (&'static str, &'static str) {
-    match dialect {
-        Dialect::Postgres => (
-            "CREATE TABLE public.vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id BYTEA NOT NULL CHECK (octet_length(user_id) = 16) REFERENCES public.auth_user(id) ON DELETE RESTRICT,\n    completed_at TEXT NOT NULL\n);",
-            "DROP TABLE IF EXISTS public.vg_system_bootstrap;",
-        ),
-        Dialect::MySql | Dialect::MariaDb => (
-            "CREATE TABLE vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id BINARY(16) NOT NULL CHECK (octet_length(user_id) = 16) REFERENCES auth_user(id) ON DELETE RESTRICT,\n    completed_at VARCHAR(32) NOT NULL\n);",
-            "DROP TABLE IF EXISTS vg_system_bootstrap;",
-        ),
-        Dialect::Mssql => (
-            "CREATE TABLE vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id VARBINARY(16) NOT NULL CHECK (DATALENGTH(user_id) = 16) REFERENCES auth_user(id) ON DELETE NO ACTION,\n    completed_at NVARCHAR(32) NOT NULL\n);",
-            "IF OBJECT_ID('vg_system_bootstrap', 'U') IS NOT NULL DROP TABLE vg_system_bootstrap;",
-        ),
-        _ => (
-            "CREATE TABLE vg_system_bootstrap (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    user_id BLOB NOT NULL CHECK (length(user_id) = 16) REFERENCES auth_user(id) ON DELETE RESTRICT,\n    completed_at TEXT NOT NULL\n);",
-            "DROP TABLE IF EXISTS vg_system_bootstrap;",
-        ),
-    }
 }
 
 /// Build a dialect-portable [`MigrationModule`] for all 27 `vault_*` tables and 51 indexes
@@ -269,102 +233,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bootstrap_historical_sql_matches_the_original_renderer() {
-        let original = TableBlueprint::new("vg_system_bootstrap")
-            .column(
-                TableBlueprint::bigint("singleton")
-                    .primary_key()
-                    .check("singleton = 1"),
-            )
-            .column(
-                TableBlueprint::uuid_bytes("user_id")
-                    .not_null()
-                    .references("auth_user", "id"),
-            )
-            .column(TableBlueprint::timestamp_text("completed_at").not_null());
-        for dialect in PORTABLE_DIALECTS {
-            let (up, down) = legacy_bootstrap_sql(dialect);
-            if dialect != Dialect::MySql {
-                assert_eq!(up, original.render_create(dialect));
-            }
-            assert_eq!(down, original.render_drop(dialect));
-        }
-    }
-
     #[tokio::test]
-    async fn upstream_and_historical_bootstrap_enforce_sqlite_constraints() {
+    async fn bootstrap_module_enforces_sqlite_constraints() {
         use neotales_dbapi::{ErrorKind, Pool as _, QueryOptions};
         use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
+        use vaelx_laravel_dbapi::{
+            DbapiConfig, DbapiConnectionConfig, DbapiManager, MigrationRegistry,
+        };
 
-        let upstream = vg_system_bootstrap_schema(Dialect::Sqlite)
-            .to_script(Dialect::Sqlite)
-            .expect("upstream DDL");
-        for sql in [legacy_bootstrap_sql(Dialect::Sqlite).0, &upstream] {
-            let tmp = tempfile::tempdir().expect("tempdir");
-            let pool = SqlitePoolProvider::connect(SqliteConfig::new(tmp.path().join("schema.db")))
-                .await
-                .expect("pool");
-            let mut session = pool.acquire_async().await.expect("session");
-            session
-                .execute_trusted_script_async(
-                    "PRAGMA foreign_keys = ON; CREATE TABLE auth_user (id BLOB PRIMARY KEY);",
-                    QueryOptions::new(),
-                )
-                .await
-                .expect("parent");
-            session
-                .execute_trusted_script_async(sql, QueryOptions::new())
-                .await
-                .expect("bootstrap");
-            session
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let pool = SqlitePoolProvider::connect(SqliteConfig::new(tmp.path().join("schema.db")))
+            .await
+            .expect("pool");
+        let mut session = pool.acquire_async().await.expect("session");
+        session
+            .execute_trusted_script_async(
+                "PRAGMA foreign_keys = ON; CREATE TABLE auth_user (id BLOB PRIMARY KEY);",
+                QueryOptions::new(),
+            )
+            .await
+            .expect("parent");
+        session
                 .execute_async(
-                    "INSERT INTO auth_user VALUES (zeroblob(16))",
+                    "INSERT INTO auth_user VALUES (zeroblob(16)), ('abcdefghijklmnop'), ('éééééééééééééééé')",
                     QueryOptions::new(),
                 )
                 .await
                 .expect("user");
-            drop(session);
-            for invalid in [
-                "INSERT INTO vg_system_bootstrap VALUES (2, zeroblob(16), 'now')",
-                "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(15), 'now')",
-                "INSERT INTO vg_system_bootstrap VALUES (1, X'01010101010101010101010101010101', 'now')",
-                "INSERT INTO vg_system_bootstrap VALUES (1, NULL, 'now')",
-                "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), NULL)",
-            ] {
-                // SQLite discards a session after a failed write. Use a fresh
-                // one and require a constraint error, not merely any failure.
-                let mut session = pool.acquire_async().await.expect("constraint session");
-                let error = session
-                    .execute_async(invalid, QueryOptions::new())
-                    .await
-                    .expect_err("constraint");
-                assert_eq!(error.kind(), ErrorKind::Constraint);
-            }
-            let mut session = pool.acquire_async().await.expect("valid session");
-            session
-                .execute_async(
-                    "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), 'now')",
-                    QueryOptions::new(),
-                )
-                .await
-                .expect("valid bootstrap");
+        drop(session);
+        let connection = DbapiConnectionConfig::custom_sqlite(std::sync::Arc::new(pool.clone()));
+        let manager = DbapiManager::connect(
+            &DbapiConfig::with_default("sqlite", connection).auto_migrate(false),
+        )
+        .await
+        .expect("manager");
+        let registry = MigrationRegistry::new("bootstrap_test_history")
+            .expect("registry")
+            .register(vaelguard_bootstrap_module().expect("bootstrap module"))
+            .expect("register");
+        registry
+            .migrate_up(&manager, None)
+            .await
+            .expect("bootstrap");
+        registry
+            .migrate_up(&manager, None)
+            .await
+            .expect("reopen ledger");
+        for invalid in [
+            "INSERT INTO vg_system_bootstrap VALUES (2, zeroblob(16), 'now')",
+            "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(15), 'now')",
+            "INSERT INTO vg_system_bootstrap VALUES (1, X'01010101010101010101010101010101', 'now')",
+            "INSERT INTO vg_system_bootstrap VALUES (1, NULL, 'now')",
+            "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), NULL)",
+            "INSERT INTO vg_system_bootstrap VALUES (1, 'abcdefghijklmnop', 'now')",
+            "INSERT INTO vg_system_bootstrap VALUES (1, 'éééééééééééééééé', 'now')",
+        ] {
+            // SQLite discards a session after a failed write. Use a fresh
+            // one and require a constraint error, not merely any failure.
+            let mut session = pool.acquire_async().await.expect("constraint session");
             let error = session
-                .execute_async("DELETE FROM auth_user", QueryOptions::new())
+                .execute_async(invalid, QueryOptions::new())
                 .await
-                .expect_err("referenced user");
-            assert_eq!(error.kind(), ErrorKind::Constraint);
-            drop(session);
-            let mut session = pool.acquire_async().await.expect("duplicate session");
-            let error = session
-                .execute_async(
-                    "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), 'now')",
-                    QueryOptions::new(),
-                )
-                .await
-                .expect_err("singleton primary key");
+                .expect_err("constraint");
             assert_eq!(error.kind(), ErrorKind::Constraint);
         }
+        let mut session = pool.acquire_async().await.expect("valid session");
+        session
+            .execute_async(
+                "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), 'now')",
+                QueryOptions::new(),
+            )
+            .await
+            .expect("valid bootstrap");
+        let error = session
+            .execute_async("DELETE FROM auth_user", QueryOptions::new())
+            .await
+            .expect_err("referenced user");
+        assert_eq!(error.kind(), ErrorKind::Constraint);
+        drop(session);
+        let mut session = pool.acquire_async().await.expect("duplicate session");
+        let error = session
+            .execute_async(
+                "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), 'now')",
+                QueryOptions::new(),
+            )
+            .await
+            .expect_err("singleton primary key");
+        assert_eq!(error.kind(), ErrorKind::Constraint);
     }
 
     #[test]
