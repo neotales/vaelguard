@@ -52,7 +52,7 @@ use vaelguard_seal::{
     seal_local_mk_with_manifest_fips, spki_matches_private_key_der, unified_key_from_pkcs8_der,
     unlock_local_mk, validate_pkcs8_fips, validate_slot_label, validate_totp_alg_fips,
 };
-use vaelguard_store_sqlite::{
+use vaelguard_store::sqlite::{
     BatchPersistGuard, FipsResealBatch, OpenOptions, RamSqlitePool, SqliteVaultStore,
     VaultSqlitePool, Vgdb1Persister, apply_fips_reseal_batch, list_raw_secret_versions_for_reseal,
     open_with_options, open_with_pool, verify_store_integrity_and_audit,

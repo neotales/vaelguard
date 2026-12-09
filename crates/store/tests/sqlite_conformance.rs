@@ -1,4 +1,4 @@
-//! Integration and conformance suite for `vaelguard-store-sqlite`.
+//! Integration and conformance suite for `vaelguard-store` with SQLite.
 
 #[path = "../../conformance.rs"]
 mod shared;
@@ -23,7 +23,7 @@ use vaelguard_seal::{
     CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, LocalFactorInput, LocalPasswordParams,
     OpenLimits, SealConfig, VgEnvelope, combine_factors_and_seal_local_mk, unlock_local_mk,
 };
-use vaelguard_store_sqlite::{
+use vaelguard_store::sqlite::{
     OpenError, OpenOptions, SqliteVaultStore, open, open_with_options, open_with_pool,
 };
 use vaelx_auth_core::{AuthStore, User};

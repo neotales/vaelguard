@@ -32,7 +32,7 @@ url.workspace = true
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vaelguard-core = { path = "../core" }
 vaelguard-seal = { path = "../seal" }
-vaelguard-store-sqlite = { path = "../store-sqlite" }
+vaelguard-store = { path = "../store", features = ["sqlite"] }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

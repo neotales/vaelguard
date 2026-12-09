@@ -50,7 +50,7 @@ cargo doc --no-deps -p vaelguard-client --locked
 - Root overview: [`README.md`](../../README.md)
 - Domain types & `VaultStore`: [`vaelguard-core`](../core/README.md)
 - `VG01` / `VGDB1` cryptography: [`vaelguard-seal`](../seal/README.md)
-- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../store-sqlite/README.md)
+- SQLite `VaultStore` driver: [`vaelguard-store`](../store/README.md) (`sqlite` feature)
 - Split-socket local daemon: [`vaelguard-daemon`](../daemon/README.md)
 - CLI binary: [`vaelguard`](../../cli/README.md)
 - Native desktop client: [`vaelguard-desktop`](../../desktop/README.md)

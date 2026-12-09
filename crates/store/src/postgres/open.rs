@@ -4,18 +4,20 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::params::text;
 use neotales_dbapi::{DbError, Pool as DbPool, QueryOptions, RowLimit};
 use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile, VerifiedTls};
 use vaelguard_core::StoreKind;
-use vaelguard_store_dbapi::params::text;
 
-pub use crate::migrations::{SUPPORTED_SCHEMA_VERSION, render_postgres_schema};
-use crate::store_impl::PostgresVaultStore;
+pub use crate::postgres::migrations::{SUPPORTED_SCHEMA_VERSION, render_postgres_schema};
+use crate::postgres::store_impl::PostgresVaultStore;
 
-impl From<crate::migrations::PostgresMigrationError> for OpenError {
-    fn from(error: crate::migrations::PostgresMigrationError) -> Self {
+impl From<crate::postgres::migrations::PostgresMigrationError> for OpenError {
+    fn from(error: crate::postgres::migrations::PostgresMigrationError) -> Self {
         match error {
-            crate::migrations::PostgresMigrationError::Migration(error) => Self::Migration(error),
+            crate::postgres::migrations::PostgresMigrationError::Migration(error) => {
+                Self::Migration(error)
+            }
         }
     }
 }
@@ -221,8 +223,8 @@ mod tests {
     fn migration_exports_preserve_open_error() {
         fn check(pool: &PostgresPool) {
             fn output(_: impl std::future::Future<Output = Result<(), OpenError>>) {}
-            output(crate::migrations::migrate(pool));
-            output(crate::migrate(pool));
+            output(crate::postgres::migrations::migrate(pool));
+            output(crate::postgres::migrate(pool));
         }
         // Type-check both public paths without requiring a live PostgreSQL service.
         std::hint::black_box(check);
@@ -230,7 +232,8 @@ mod tests {
 
     #[test]
     fn migration_definitions_and_url_validation() {
-        let _coll = crate::migrations::vault_migrations().expect("valid postgres vault migrations");
+        let _coll = crate::postgres::migrations::vault_migrations()
+            .expect("valid postgres vault migrations");
         let rendered = render_postgres_schema();
         assert!(rendered.contains("CREATE TABLE public.vault_meta"));
         assert!(rendered.contains("USING ERRCODE = '23514'"));

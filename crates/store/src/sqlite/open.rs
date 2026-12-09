@@ -5,22 +5,24 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::params::{map_db_error, text};
+use crate::rows::row_to_audit;
 use neotales_dbapi::{
     DbError, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession, SqlitePool,
     Value,
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use vaelguard_core::{Id, StoreError, StoreKind};
-use vaelguard_store_dbapi::params::{map_db_error, text};
-use vaelguard_store_dbapi::rows::row_to_audit;
 
-pub use crate::migrations::{SUPPORTED_SCHEMA_VERSION, render_sqlite_schema};
-use crate::store_impl::SqliteVaultStore;
+pub use crate::sqlite::migrations::{SUPPORTED_SCHEMA_VERSION, render_sqlite_schema};
+use crate::sqlite::store_impl::SqliteVaultStore;
 
-impl From<crate::migrations::SqliteMigrationError> for OpenError {
-    fn from(error: crate::migrations::SqliteMigrationError) -> Self {
+impl From<crate::sqlite::migrations::SqliteMigrationError> for OpenError {
+    fn from(error: crate::sqlite::migrations::SqliteMigrationError) -> Self {
         match error {
-            crate::migrations::SqliteMigrationError::Migration(error) => Self::Migration(error),
+            crate::sqlite::migrations::SqliteMigrationError::Migration(error) => {
+                Self::Migration(error)
+            }
         }
     }
 }
@@ -753,7 +755,7 @@ fn verify_backup_audit_chains_rusqlite(conn: &rusqlite::Connection) -> Result<()
     loop {
         let rows = if let Some(scope) = &last_scope {
             let after_seq_i64 = i64::try_from(after_seq).map_err(|_| StoreError::Invalid)?;
-            crate::ram_pool::query_rusqlite_rows(
+            crate::sqlite::ram_pool::query_rusqlite_rows(
                 conn,
                 "SELECT * FROM vault_audit \
                  WHERE (chain_scope = ? AND chain_seq > ?) OR chain_scope > ? \
@@ -762,7 +764,7 @@ fn verify_backup_audit_chains_rusqlite(conn: &rusqlite::Connection) -> Result<()
                 limit,
             )?
         } else {
-            crate::ram_pool::query_rusqlite_rows(
+            crate::sqlite::ram_pool::query_rusqlite_rows(
                 conn,
                 "SELECT * FROM vault_audit ORDER BY chain_scope ASC, chain_seq ASC LIMIT 1024",
                 &[],
@@ -855,9 +857,9 @@ async fn verify_backup_audit_chains(session: &mut dyn DbSession) -> Result<(), S
     loop {
         let rows = if let Some(scope) = &last_scope {
             let params = [
-                vaelguard_store_dbapi::params::bytes(scope),
-                vaelguard_store_dbapi::params::u64_p(after_seq)?,
-                vaelguard_store_dbapi::params::bytes(scope),
+                crate::params::bytes(scope),
+                crate::params::u64_p(after_seq)?,
+                crate::params::bytes(scope),
             ];
             session
                 .fetch_all_async(
@@ -930,7 +932,7 @@ pub struct FipsResealBatch {
 /// # Errors
 /// Returns [`StoreError::Store`] or [`StoreError::Corrupt`] on DB or row decode errors.
 pub async fn list_raw_secret_versions_for_reseal(
-    pool: &crate::ram_pool::VaultSqlitePool,
+    pool: &crate::sqlite::ram_pool::VaultSqlitePool,
     tenant_id: vaelguard_core::Id,
     vault_id: vaelguard_core::Id,
     secret_id: vaelguard_core::Id,
@@ -940,9 +942,9 @@ pub async fn list_raw_secret_versions_for_reseal(
         .await
         .map_err(|_| StoreError::Store)?;
     let params = [
-        vaelguard_store_dbapi::params::id(tenant_id),
-        vaelguard_store_dbapi::params::id(vault_id),
-        vaelguard_store_dbapi::params::id(secret_id),
+        crate::params::id(tenant_id),
+        crate::params::id(vault_id),
+        crate::params::id(secret_id),
     ];
     let rows = session
         .fetch_all_async(
@@ -955,7 +957,7 @@ pub async fn list_raw_secret_versions_for_reseal(
         .map_err(map_db_error)?;
     let mut out = Vec::with_capacity(rows.len());
     for row in &rows {
-        out.push(vaelguard_store_dbapi::rows::row_to_secret_version(row)?);
+        out.push(crate::rows::row_to_secret_version(row)?);
     }
     Ok(out)
 }
@@ -965,7 +967,7 @@ pub async fn list_raw_secret_versions_for_reseal(
 /// # Errors
 /// Returns [`StoreError::Store`] if acquiring a session, executing any update, or committing fails.
 pub async fn apply_fips_reseal_batch(
-    pool: &crate::ram_pool::VaultSqlitePool,
+    pool: &crate::sqlite::ram_pool::VaultSqlitePool,
     batch: FipsResealBatch,
 ) -> Result<(), StoreError> {
     let mut session = pool
@@ -979,9 +981,9 @@ pub async fn apply_fips_reseal_batch(
 
     if let Some((sid, new_manifest, new_wrapped)) = batch.active_slot_seal {
         let params = [
-            vaelguard_store_dbapi::params::bytes(&new_manifest),
-            vaelguard_store_dbapi::params::bytes(&new_wrapped),
-            vaelguard_store_dbapi::params::id(sid),
+            crate::params::bytes(&new_manifest),
+            crate::params::bytes(&new_wrapped),
+            crate::params::id(sid),
         ];
         tx.execute_async(
             "UPDATE vault_local_unlock_slot SET factor_manifest = ?, wrapped_local_mk = ? WHERE id = ?",
@@ -991,10 +993,7 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (ks_id, wrapped) in batch.key_slot_updates {
-        let params = [
-            vaelguard_store_dbapi::params::bytes(&wrapped),
-            vaelguard_store_dbapi::params::id(ks_id),
-        ];
+        let params = [crate::params::bytes(&wrapped), crate::params::id(ks_id)];
         tx.execute_async(
             "UPDATE vault_key_slot SET wrapped_dek = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1003,10 +1002,7 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (fid, label_cipher) in batch.folder_updates {
-        let params = [
-            vaelguard_store_dbapi::params::bytes(&label_cipher),
-            vaelguard_store_dbapi::params::id(fid),
-        ];
+        let params = [crate::params::bytes(&label_cipher), crate::params::id(fid)];
         tx.execute_async(
             "UPDATE vault_folder SET label_cipher = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1015,10 +1011,7 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (sid, meta_cipher) in batch.secret_meta_updates {
-        let params = [
-            vaelguard_store_dbapi::params::bytes(&meta_cipher),
-            vaelguard_store_dbapi::params::id(sid),
-        ];
+        let params = [crate::params::bytes(&meta_cipher), crate::params::id(sid)];
         tx.execute_async(
             "UPDATE vault_secrets SET metadata_cipher = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1027,10 +1020,7 @@ pub async fn apply_fips_reseal_batch(
         .map_err(|_| StoreError::Store)?;
     }
     for (vid, ct) in batch.version_updates {
-        let params = [
-            vaelguard_store_dbapi::params::bytes(&ct),
-            vaelguard_store_dbapi::params::id(vid),
-        ];
+        let params = [crate::params::bytes(&ct), crate::params::id(vid)];
         tx.execute_async(
             "UPDATE vault_secret_versions SET ciphertext = ? WHERE id = ?",
             QueryOptions::new().bind_all(&params),
@@ -1040,9 +1030,9 @@ pub async fn apply_fips_reseal_batch(
     }
     for (aid, meta_c, blob_c) in batch.attachment_updates {
         let params = [
-            vaelguard_store_dbapi::params::bytes(&meta_c),
-            vaelguard_store_dbapi::params::bytes(&blob_c),
-            vaelguard_store_dbapi::params::id(aid),
+            crate::params::bytes(&meta_c),
+            crate::params::bytes(&blob_c),
+            crate::params::id(aid),
         ];
         tx.execute_async(
             "UPDATE vault_secret_files SET meta_cipher = ?, blob_cipher = ? WHERE id = ?",
@@ -1143,13 +1133,14 @@ mod tests {
             SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
                 .await
                 .expect("connect memory");
-        let result: Result<(), OpenError> = crate::migrations::migrate(&provider).await;
+        let result: Result<(), OpenError> = crate::sqlite::migrations::migrate(&provider).await;
         result.expect("migrate");
-        let result: Result<(), OpenError> = crate::migrations::migrate_with_pool(&provider).await;
+        let result: Result<(), OpenError> =
+            crate::sqlite::migrations::migrate_with_pool(&provider).await;
         result.expect("verify ledger");
-        let result: Result<(), OpenError> = crate::migrate(&provider).await;
+        let result: Result<(), OpenError> = crate::sqlite::migrate(&provider).await;
         result.expect("root migrate");
-        let result: Result<(), OpenError> = crate::migrate_with_pool(&provider).await;
+        let result: Result<(), OpenError> = crate::sqlite::migrate_with_pool(&provider).await;
         result.expect("root verify ledger");
     }
 

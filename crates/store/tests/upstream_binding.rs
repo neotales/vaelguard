@@ -8,7 +8,7 @@ use std::path::Path;
 use neotales_dbapi::bind::{Params, compile};
 use neotales_dbapi::{DbType, Dialect, ErrorKind, Parameter, QueryOptions, Value};
 use syn::visit::Visit;
-use vaelguard_store_dbapi::schema::PORTABLE_DIALECTS;
+use vaelguard_store::schema::PORTABLE_DIALECTS;
 
 const MSSQL_LOCKS: [&str; 3] = [
     "EXEC sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000",
@@ -143,7 +143,13 @@ fn visit_sources(path: &Path, visitor: &mut SqlLiterals) {
     for entry in std::fs::read_dir(path).expect("source directory") {
         let path = entry.expect("entry").path();
         if path.is_dir() {
-            visit_sources(&path, visitor);
+            // Dialect-native opening/migration SQL is not portable engine SQL.
+            if !matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("sqlite" | "postgres")
+            ) {
+                visit_sources(&path, visitor);
+            }
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             let source = std::fs::read_to_string(&path).expect("source");
             let syntax = syn::parse_file(&source).expect("Rust source");
@@ -156,7 +162,7 @@ fn visit_sources(path: &Path, visitor: &mut SqlLiterals) {
 fn all_production_store_and_server_queries_compile_for_all_seven_dialects() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut visitor = SqlLiterals::default();
-    visit_sources(&root.join("crates/store-dbapi/src"), &mut visitor);
+    visit_sources(&root.join("crates/store/src"), &mut visitor);
     visit_sources(&root.join("server/src"), &mut visitor);
     assert!(visitor.queries >= 250, "unexpectedly low SQL coverage");
     assert_eq!(visitor.native_locks, MSSQL_LOCKS.len());

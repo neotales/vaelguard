@@ -88,7 +88,7 @@ Note: `vaelguard-server` exposes `router()` for health-only checks (`vault: fals
 
 - Root overview: [`README.md`](../README.md)
 - Pure domain model & API DTOs: [`vaelguard-core`](../crates/core/README.md)
-- Dialect-neutral & database `VaultStore` adapters: [`vaelguard-store-dbapi`](../crates/store-dbapi/README.md), [`vaelguard-store-sqlite`](../crates/store-sqlite/README.md), [`vaelguard-store-postgres`](../crates/store-postgres/README.md)
+- Shared `VaultStore` engine & feature-gated database drivers: [`vaelguard-store`](../crates/store/README.md)
 - Auth, Laravel & vault integrations: `vaelx-laravel-auth`, `vaelx-laravel-dbapi`, `vaelx-laravel-config`, `vaelx-laravel-resilience`, `vaelx-auth-store-{sqlite,postgres,mysql,mssql}`, `neotales-vaults`
 - Web client: [`web/README.md`](../web/README.md)
 - Fuzz targets (`cookie_origin`, `auth_token_and_hex`, `api_filter_and_bounds`, `proxy_and_trace_headers`, `quorum_share_parser`, `agent_proxy_and_inject_parser`): [`fuzz/README.md`](../fuzz/README.md)

@@ -911,7 +911,7 @@ async fn reviewer_m2_fixes_header_budget_fido2_revoked_p256_yubikey_parent_dir_a
         DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest, MAX_VGDB1_HEADER_BYTES, OpenLimits,
         VGDB1_FIXED_HEADER_LEN, VGDB1_HEADER_MAC_LEN, Vgdb1CipherSuite, YubiKeyResponse,
     };
-    use vaelguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
+    use vaelguard_store::sqlite::{RamSnapshot, Vgdb1Persister};
 
     let dir = canonical_tempdir().unwrap();
 

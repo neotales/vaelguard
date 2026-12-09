@@ -30,7 +30,7 @@ vaelguard-client = { path = "../crates/client" }
 vaelguard-core = { path = "../crates/core" }
 vaelguard-daemon = { path = "../crates/daemon" }
 vaelguard-seal = { path = "../crates/seal" }
-vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
+vaelguard-store = { path = "../crates/store", features = ["sqlite"] }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

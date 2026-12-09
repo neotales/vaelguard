@@ -24,7 +24,7 @@ use vaelguard_seal::{
     FactorManifest, LocalFactorDescriptor, LocalFactorInput, OpenLimits, Vgdb1Header,
     Vgdb1KdfPolicy, YubiKeyResponse, unlock_local_mk, yubikey_domain_challenge,
 };
-use vaelguard_store_sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
+use vaelguard_store::sqlite::{OpenOptions, SqliteVaultStore, VaultSqlitePool, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;

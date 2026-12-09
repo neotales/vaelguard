@@ -1,0 +1,57 @@
+[package]
+name = "vaelguard-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Shared VaultStore engine with feature-gated SQLite and PostgreSQL drivers."
+
+[features]
+default = []
+sqlite = ["vaelguard-migrations/sqlite", "dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite", "dep:rusqlite", "dep:tokio"]
+postgres = ["vaelguard-migrations/postgres", "dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres", "dep:url"]
+
+[dependencies]
+async-trait = "0.1.92"
+neotales-dbapi.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+uuid = { version = "1.29.3", features = ["v7"] }
+vaelguard-core = { path = "../core" }
+vaelguard-migrations = { path = "../migrations" }
+vaelguard-seal = { path = "../seal" }
+zeroize.workspace = true
+neotales-dbapi-sqlite = { workspace = true, optional = true }
+neotales-migration-sqlite = { workspace = true, optional = true }
+neotales-dbapi-postgres = { workspace = true, optional = true }
+neotales-migration-postgres = { workspace = true, optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled", "serialize", "column_decltype"], optional = true }
+tokio = { version = "1.54.1", features = ["sync"], optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+syn = { version = "2.0.119", features = ["full", "visit"] }
+tempfile = "3.24"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+vaelx-auth = { workspace = true, features = ["apikeys", "email-signin"] }
+vaelx-auth-core.workspace = true
+vaelx-auth-store-sqlite.workspace = true
+vaelx-auth-store-postgres = { workspace = true, features = ["password", "session"] }
+
+[[test]]
+name = "sqlite_conformance"
+required-features = ["sqlite"]
+
+[[test]]
+name = "sqlite_ram_pool"
+required-features = ["sqlite"]
+
+[[test]]
+name = "postgres_conformance"
+required-features = ["postgres"]
+
+[lints]
+workspace = true

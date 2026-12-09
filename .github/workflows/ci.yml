@@ -227,7 +227,7 @@ jobs:
       - name: Run PostgreSQL VaultStore conformance suite
         env:
           VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
-        run: cargo test -p vaelguard-store-postgres --locked -- --test-threads=1
+        run: cargo test -p vaelguard-store --features postgres --test postgres_conformance --locked -- --test-threads=1
 
       - name: Run PostgreSQL vaelguard-server E2E tests (shared + split-DB)
         env:

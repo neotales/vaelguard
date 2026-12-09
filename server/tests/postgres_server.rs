@@ -1,6 +1,6 @@
 //! End-to-end PostgreSQL integration test for `vaelguard-server`.
 //!
-//! Exercises full Laravel Rust + `vaelx-auth-store-postgres` + `vaelguard-store-postgres`
+//! Exercises full Laravel Rust + `vaelx-auth-store-postgres` + `vaelguard-store`
 //! boot, sign-in, system unlock, vault creation, secret create/reveal, API key creation,
 //! audit log, and lock in BOTH single-DB (`shared`) and split-DB (`separate`) PostgreSQL modes
 //! when `VAELGUARD_TEST_POSTGRES_URL` is set.
@@ -12,7 +12,7 @@ use neotales_dbapi::{Pool as _, QueryOptions};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use vaelguard_server::{Settings, app_with};
-use vaelguard_store_postgres::{OpenOptions, connect_postgres_url};
+use vaelguard_store::postgres::{OpenOptions, connect_postgres_url};
 
 fn test_postgres_url() -> Option<String> {
     std::env::var("VAELGUARD_TEST_POSTGRES_URL")
