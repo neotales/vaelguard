@@ -93,7 +93,10 @@ The following are **supported**, not upstream gaps:
 
 ## Portable binding compatibility (DBAPI alpha.4)
 
-Runtime store and auth SQL use static indexed `?1`, `?2`, … placeholders and
+Runtime store queries and bootstrap CRUD use upstream query ASTs/fluent builders.
+`Query::render(dialect)` emits native placeholders; the store wrappers pass its
+parameters through native `QueryOptions`, **never** through `.indexed(...)`.
+Remaining raw store and auth SQL use static indexed `?1`, `?2`, … placeholders and
 upstream `QueryOptions::indexed`, not an application SQL rewriter. The originally
 intended `QueryOptions::positional` path is blocked on PostgreSQL:
 
@@ -111,8 +114,8 @@ intended `QueryOptions::positional` path is blocked on PostgreSQL:
   `Compiler::run` also intentionally rejects multi-statement input such as
   `SELECT 1; SELECT 2`. Thus the two fixed
   `DECLARE @r INT; EXEC @r = sp_getapplock ...; SELECT CAST(@r AS BIGINT) AS ok`
-  batches in bootstrap and role removal must remain native. Only those batches
-  and the fixed audit lock statement bypass portable compilation; parameterized
+   batches in bootstrap and role removal must remain native. Alongside rendered
+   ASTs, those batches and the fixed audit lock statement bypass portable compilation; parameterized
   MSSQL lock resources still use native `@P1` binding, never interpolation.
 
 `crates/store/tests/upstream_binding.rs` records these upstream limitations
@@ -120,6 +123,80 @@ and compiles production query literals across all seven dialects, including
 PostgreSQL casts and binary `X'...'` literals. This is lexical compatibility
 coverage, not a substitute for live SQL execution. Multi-statement rejection is
 documented upstream policy, not a newly introduced migration bug.
+
+## Query builder adoption and alpha.4 gaps
+
+The published `src/query/{ast,fluent,render,dialect}.rs` APIs are the baseline.
+This adoption replaces 228 handwritten CRUD SQL templates across the store,
+provider-opening/snapshot paths, and server bootstrap (counting removed dialect
+and optional-filter variants separately, not database executions).
+Store sessions/transactions render standalone `Select`, `Insert`, `Update`, and
+`Delete` values with explicit dialects and retain the existing `RowLimit` row/byte
+caps. Bootstrap uses the transaction-bound fluent API. Its trait-object arguments
+name the transaction/session lifetime explicitly, as required by the upstream
+`impl<'session> dyn Transaction<'session> + 'session` methods.
+
+`crates/store/tests/upstream_binding.rs` checks a clause matrix against all seven
+`PORTABLE_DIALECTS`, verifies native parameter resolution, and tests capability
+rejections. It also scans remaining production SQL for indexed-binding
+compatibility and counts builder construction sites. The matrix is renderer
+coverage, not a claim that every production builder is individually executed
+against seven live database engines.
+
+Supported, **not gaps**: `IS NULL`, `IS NOT NULL`, `IN`, compound `AND`/`OR`,
+qualified columns, inner joins, `COUNT(*)` aliases, ordering, arithmetic updates,
+typed NULL parameters, and SQL limits. `Select::limit(n)` emits `TOP (n)` on
+MSSQL and `LIMIT n` elsewhere. An explicit MSSQL `.offset(0)` plus ordering
+emits `OFFSET 0 ROWS FETCH NEXT n ROWS ONLY`. SQL limits and DBAPI `RowLimit`
+are distinct; neither replaces the other. No application limit-syntax branch
+remains in the migrated store/bootstrap queries.
+Upstream renders the unsigned SQL limit as numeric syntax rather than a bind;
+client page sizes are clamped to `1..=4096` before entering that AST field.
+Standalone `Select::from_table` does **not** implicitly project `*`: use
+`.select_all()` or an explicit projection; otherwise rendering returns
+`InvalidArgument` (`EmptyProjection`). A production-source canary checks
+referenced/local select chains for explicit projections.
+
+Concrete expressiveness/capability gaps:
+
+1. **MSSQL UPDATE output is missing.** `Update::returning("sync_seq").render(Dialect::Mssql)`
+   returns `DbError { kind: Unsupported }` in `render.rs::render_update`.
+   Unlike `INSERT`, `UPDATE` has no `OUTPUT INSERTED` translation. Sync sequence
+   bump and DEK rotation retain indexed raw MSSQL `UPDATE ... OUTPUT INSERTED`.
+   `Insert::returning` does support simple MSSQL columns via `OUTPUT INSERTED`;
+   do not report that as missing.
+2. **Conflict-update predicates are missing.** `ConflictBuilder::do_update`,
+   `Insert::on_conflict_do_update`, `OnConflict`, and
+   `ConflictAction::DoUpdate` carry assignments but no action `WHERE` predicate;
+   `render_insert_conflict` cannot emit one. This is an absent API, not a
+   render-time error. Guarded upserts for key slots, sync remotes, icons, passkey
+   indexes, key metadata, certificate metadata, and agent policies remain raw.
+   Removing their tenant/vault, immutable-field, or revocation predicates is
+   not an acceptable workaround.
+3. **No structured null-safe equality operator.** `Expr`/`BinOp` have no
+   `IS NOT DISTINCT FROM` operation. The guarded icon/agent-policy upserts
+   therefore also need raw null-safe equality. `Expr::raw` could represent the
+   fragment, but does not supply the missing conflict-action predicate API.
+4. **Targeted upserts are not portable automatically.**
+   `Insert::on_conflict(["id"]).do_update_excluded(["id"]).render(dialect)`
+   returns `Unsupported` for MySQL, MariaDB, and MSSQL. Explicit
+   `on_duplicate_key_update[_excluded]` exists for MySQL/MariaDB, but is
+   untargeted and does not preserve a chosen conflict key or guarded update
+   semantics. Existing checked select/update/insert fallbacks remain, now as
+   AST queries. This fail-closed behavior is intentional, not a renderer bug.
+5. **No index-hint AST.** `TableRef`/`Select` cannot express SQLite `INDEXED BY`.
+   Tag lookup now uses a shared portable join/filter AST and leaves index choice
+   to the optimizer; it no longer sends SQLite-only hints to network databases.
+6. **No structured cast/advisory-lock statement API.** `Expr` has function calls
+   and trusted raw fragments but no cast node or dedicated lock statement.
+   PostgreSQL catalog probing (`to_regclass(...)::text`), PostgreSQL/MySQL audit
+   locks, and server bootstrap lock statements remain fixed dialect-native SQL.
+   SQLite PRAGMAs, transaction-control/maintenance statements, and raw test
+   fixtures are not portable CRUD and remain native.
+
+`Update::returning` also returns `Unsupported` on MySQL/MariaDB (the engines do
+not support that UPDATE clause); those backends use AST update-then-select in the
+same transaction. No new silent-rendering bug was observed in the tested matrix.
 
 ## Other API changes
 

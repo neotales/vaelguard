@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use laravel::container::Inject;
 use laravel::routing::Router as LaravelRouter;
+use neotales_dbapi::query::prelude::{qcol, tbl};
 use neotales_dbapi::{
     DbError, DbType, ErrorKind, ImmediateTransaction, Parameter, Pool as DbPool, QueryOptions, Row,
     SqlitePool, Transaction as DbTransaction, TxOptions, Value,
@@ -237,8 +238,8 @@ pub(super) fn auth_now_param(
     }
 }
 
-async fn bootstrap_tx(
-    conn: &mut dyn DbTransaction<'_>,
+async fn bootstrap_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     dialect: SqlDialect,
     settings: &Settings,
 ) -> Result<Id, StartupError> {
@@ -265,7 +266,7 @@ async fn bootstrap_tx(
         return Ok(tenant);
     }
 
-    if adopt_existing_administrator_tx(conn, dialect, tenant).await? {
+    if adopt_existing_administrator_tx(conn, tenant).await? {
         return Ok(tenant);
     }
 
@@ -276,9 +277,13 @@ async fn bootstrap_tx(
     Err(StartupError::Auth(AuthError::Unauthorized))
 }
 
-async fn bootstrap_row_tx(conn: &mut dyn DbTransaction<'_>) -> Result<Option<Id>, StartupError> {
-    let sql = "SELECT user_id FROM vg_system_bootstrap WHERE singleton=1";
-    conn.fetch_first_async(sql, QueryOptions::new().indexed([]))
+async fn bootstrap_row_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
+) -> Result<Option<Id>, StartupError> {
+    conn.from("vg_system_bootstrap")
+        .select("user_id")
+        .where_eq("singleton", 1_i64)
+        .first()
         .await
         .map_err(|_| StartupError::Query)?
         .map(|row| {
@@ -288,38 +293,34 @@ async fn bootstrap_row_tx(conn: &mut dyn DbTransaction<'_>) -> Result<Option<Id>
         .transpose()
 }
 
-async fn write_bootstrap_row_tx(
-    conn: &mut dyn DbTransaction<'_>,
+async fn write_bootstrap_row_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     user: Id,
 ) -> Result<(), StartupError> {
     if bootstrap_row_tx(conn).await?.is_some() {
         return Ok(());
     }
     let now_str = format_rfc3339_micros(Timestamp::now_utc()).map_err(|_| StartupError::Query)?;
-    let sql = "INSERT INTO vg_system_bootstrap(singleton,user_id,completed_at) VALUES(1,?1,?2)";
-    conn.execute_async(
-        sql,
-        QueryOptions::new()
-            .indexed([])
-            .bind(id_parameter(user))
-            .bind(text_parameter(&now_str)),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?;
+    conn.insert_into("vg_system_bootstrap")
+        .set("singleton", 1_i64)
+        .set("user_id", id_parameter(user).value().clone())
+        .set("completed_at", now_str)
+        .execute()
+        .await
+        .map_err(|_| StartupError::Query)?;
     Ok(())
 }
 
-async fn tenant_for_tx(
-    conn: &mut dyn DbTransaction<'_>,
+async fn tenant_for_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     dialect: SqlDialect,
 ) -> Result<Id, StartupError> {
-    let q_sel = if dialect == SqlDialect::Mssql {
-        "SELECT TOP 1 id FROM auth_tenant ORDER BY created_at"
-    } else {
-        "SELECT id FROM auth_tenant ORDER BY created_at LIMIT 1"
-    };
     let existing = conn
-        .fetch_first_async(q_sel, QueryOptions::new().indexed([]))
+        .from("auth_tenant")
+        .select("id")
+        .order_asc("created_at")
+        .limit(1)
+        .first()
         .await
         .map_err(|_| StartupError::Query)?
         .map(|row| read_id(&row).map_err(|_| StartupError::Query))
@@ -329,86 +330,69 @@ async fn tenant_for_tx(
     } else {
         let tenant = Id::now_v7();
         let now_p = auth_now_param(dialect, Timestamp::now_utc())?;
-        let q_ins = "INSERT INTO auth_tenant(id,name,status,created_at,updated_at) \
-             VALUES(?1,?2,'active',?3,?4)";
-        conn.execute_async(
-            q_ins,
-            QueryOptions::new()
-                .indexed([])
-                .bind(id_parameter(tenant))
-                .bind(text_parameter(TENANT_NAME))
-                .bind(now_p.clone())
-                .bind(now_p),
-        )
-        .await
-        .map_err(|_| StartupError::Query)?;
-        tenant
-    };
-    let q_role_exists = "SELECT 1 AS ok FROM auth_role WHERE tenant_id=?1 AND name=?2";
-    let q_role_ins = "INSERT INTO auth_role(id,tenant_id,name) VALUES(?1,?2,?3)";
-    for role in SEEDED_ROLES {
-        let exists = conn
-            .fetch_first_async(
-                q_role_exists,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(id_parameter(tenant))
-                    .bind(text_parameter(role)),
-            )
-            .await
-            .map_err(|_| StartupError::Query)?
-            .is_some();
-        if !exists {
-            conn.execute_async(
-                q_role_ins,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(id_parameter(Id::now_v7()))
-                    .bind(id_parameter(tenant))
-                    .bind(text_parameter(role)),
-            )
+        conn.insert_into("auth_tenant")
+            .set("id", id_parameter(tenant).value().clone())
+            .set("name", TENANT_NAME)
+            .set("status", "active")
+            .set("created_at", now_p.value().clone())
+            .set("updated_at", now_p.value().clone())
+            .execute()
             .await
             .map_err(|_| StartupError::Query)?;
+        tenant
+    };
+    for role in SEEDED_ROLES {
+        let exists = conn
+            .from("auth_role")
+            .where_eq("tenant_id", id_parameter(tenant).value().clone())
+            .where_eq("name", role)
+            .exists()
+            .await
+            .map_err(|_| StartupError::Query)?;
+        if !exists {
+            conn.insert_into("auth_role")
+                .set("id", id_parameter(Id::now_v7()).value().clone())
+                .set("tenant_id", id_parameter(tenant).value().clone())
+                .set("name", role)
+                .execute()
+                .await
+                .map_err(|_| StartupError::Query)?;
         }
     }
     Ok(tenant)
 }
 
-async fn count_users_tx(conn: &mut dyn DbTransaction<'_>, tenant: Id) -> Result<i64, StartupError> {
-    let sql = "SELECT COUNT(*) AS n FROM auth_user WHERE tenant_id=?1";
-    conn.fetch_first_async(
-        sql,
-        QueryOptions::new().indexed([]).bind(id_parameter(tenant)),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?
-    .ok_or(StartupError::Query)?
-    .read::<i64>("n")
-    .map_err(|_| StartupError::Query)
+async fn count_users_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
+    tenant: Id,
+) -> Result<i64, StartupError> {
+    conn.from("auth_user")
+        .where_eq("tenant_id", id_parameter(tenant).value().clone())
+        .count()
+        .await
+        .map_err(|_| StartupError::Query)
 }
 
-async fn first_live_user_tx(
-    conn: &mut dyn DbTransaction<'_>,
-    dialect: SqlDialect,
+async fn first_live_user_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     tenant: Id,
 ) -> Result<Option<(Id, String)>, StartupError> {
-    let sql = if dialect == SqlDialect::Mssql {
-        "SELECT TOP 1 id,email FROM auth_user WHERE tenant_id=?1 AND deleted_at IS NULL AND status='active' ORDER BY created_at"
-    } else {
-        "SELECT id,email FROM auth_user WHERE tenant_id=?1 AND deleted_at IS NULL AND status='active' ORDER BY created_at LIMIT 1"
-    };
-    conn.fetch_first_async(
-        sql,
-        QueryOptions::new().indexed([]).bind(id_parameter(tenant)),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?
-    .map(|row| {
-        let id = read_id(&row).map_err(|_| StartupError::Query)?;
-        let email: String = row.read("email").map_err(|_| StartupError::Query)?;
-        Ok((id, email))
-    })
-    .transpose()
+    conn.from("auth_user")
+        .select(["id", "email"])
+        .where_eq("tenant_id", id_parameter(tenant).value().clone())
+        .where_null("deleted_at")
+        .where_eq("status", "active")
+        .order_asc("created_at")
+        .limit(1)
+        .first()
+        .await
+        .map_err(|_| StartupError::Query)?
+        .map(|row| {
+            let id = read_id(&row).map_err(|_| StartupError::Query)?;
+            let email: String = row.read("email").map_err(|_| StartupError::Query)?;
+            Ok((id, email))
+        })
+        .transpose()
 }
 
 fn password_profile(hash: &str) -> String {
@@ -416,8 +400,8 @@ fn password_profile(hash: &str) -> String {
     json!({ "phc_parameters": phc_parameters }).to_string()
 }
 
-async fn create_administrator_tx(
-    conn: &mut dyn DbTransaction<'_>,
+async fn create_administrator_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     dialect: SqlDialect,
     settings: &Settings,
     tenant: Id,
@@ -437,33 +421,25 @@ async fn create_administrator_tx(
         .map_err(StartupError::Auth)?;
     let user_id = Id::now_v7();
     let now_p = auth_now_param(dialect, Timestamp::now_utc())?;
-    let q_user = "INSERT INTO auth_user(id,tenant_id,email,status,created_at,updated_at) \
-         VALUES(?1,?2,?3,'active',?4,?5)";
-    conn.execute_async(
-        q_user,
-        QueryOptions::new()
-            .indexed([])
-            .bind(id_parameter(user_id))
-            .bind(id_parameter(tenant))
-            .bind(text_parameter(&email))
-            .bind(now_p.clone())
-            .bind(now_p.clone()),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?;
-    let q_pw = "INSERT INTO auth_password(user_id,password_hash,algorithm,parameters,password_changed_at) \
-         VALUES(?1,?2,'argon2id',?3,?4)";
-    conn.execute_async(
-        q_pw,
-        QueryOptions::new()
-            .indexed([])
-            .bind(id_parameter(user_id))
-            .bind(text_parameter(&hash))
-            .bind(text_parameter(&password_profile(&hash)))
-            .bind(now_p),
-    )
-    .await
-    .map_err(|_| StartupError::Query)?;
+    conn.insert_into("auth_user")
+        .set("id", id_parameter(user_id).value().clone())
+        .set("tenant_id", id_parameter(tenant).value().clone())
+        .set("email", email)
+        .set("status", "active")
+        .set("created_at", now_p.value().clone())
+        .set("updated_at", now_p.value().clone())
+        .execute()
+        .await
+        .map_err(|_| StartupError::Query)?;
+    conn.insert_into("auth_password")
+        .set("user_id", id_parameter(user_id).value().clone())
+        .set("password_hash", &hash)
+        .set("algorithm", "argon2id")
+        .set("parameters", password_profile(&hash))
+        .set("password_changed_at", now_p.value().clone())
+        .execute()
+        .await
+        .map_err(|_| StartupError::Query)?;
     complete_administrator_access_tx(conn, tenant, user_id).await?;
     write_bootstrap_row_tx(conn, user_id).await
 }
@@ -481,16 +457,16 @@ fn configured_admin_email(settings: &Settings) -> Result<Option<String>, Startup
     Ok(Some(normalized))
 }
 
-async fn recover_single_user_tx(
-    conn: &mut dyn DbTransaction<'_>,
-    dialect: SqlDialect,
+async fn recover_single_user_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
+    _dialect: SqlDialect,
     settings: &Settings,
     tenant: Id,
 ) -> Result<bool, StartupError> {
     if count_users_tx(conn, tenant).await? != 1 {
         return Ok(false);
     }
-    let Some((user_id, user_email)) = first_live_user_tx(conn, dialect, tenant).await? else {
+    let Some((user_id, user_email)) = first_live_user_tx(conn, tenant).await? else {
         return Ok(false);
     };
     let Some(expected_email) = configured_admin_email(settings)? else {
@@ -504,31 +480,37 @@ async fn recover_single_user_tx(
     Ok(true)
 }
 
-async fn adopt_existing_administrator_tx(
-    conn: &mut dyn DbTransaction<'_>,
-    dialect: SqlDialect,
+async fn adopt_existing_administrator_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     tenant: Id,
 ) -> Result<bool, StartupError> {
-    let sql = if dialect == SqlDialect::Mssql {
-        "SELECT TOP 1 u.id FROM auth_user u \
-         JOIN auth_membership m ON m.user_id=u.id AND m.tenant_id=u.tenant_id \
-         JOIN auth_membership_role mr ON mr.membership_id=m.id \
-         JOIN auth_role r ON r.id=mr.role_id AND r.tenant_id=u.tenant_id \
-         WHERE u.tenant_id=?1 AND u.deleted_at IS NULL AND u.status='active' AND m.status='active' AND r.name='admin' \
-         ORDER BY u.created_at"
-    } else {
-        "SELECT u.id FROM auth_user u \
-         JOIN auth_membership m ON m.user_id=u.id AND m.tenant_id=u.tenant_id \
-         JOIN auth_membership_role mr ON mr.membership_id=m.id \
-         JOIN auth_role r ON r.id=mr.role_id AND r.tenant_id=u.tenant_id \
-         WHERE u.tenant_id=?1 AND u.deleted_at IS NULL AND u.status='active' AND m.status='active' AND r.name='admin' \
-         ORDER BY u.created_at LIMIT 1"
-    };
     let user = conn
-        .fetch_first_async(
-            sql,
-            QueryOptions::new().indexed([]).bind(id_parameter(tenant)),
+        .from(tbl("auth_user").as_("u"))
+        .select_expr(qcol("u", "id"))
+        .inner_join(
+            tbl("auth_membership").as_("m"),
+            qcol("m", "user_id")
+                .eq(qcol("u", "id"))
+                .and(qcol("m", "tenant_id").eq(qcol("u", "tenant_id"))),
         )
+        .inner_join(
+            tbl("auth_membership_role").as_("mr"),
+            qcol("mr", "membership_id").eq(qcol("m", "id")),
+        )
+        .inner_join(
+            tbl("auth_role").as_("r"),
+            qcol("r", "id")
+                .eq(qcol("mr", "role_id"))
+                .and(qcol("r", "tenant_id").eq(qcol("u", "tenant_id"))),
+        )
+        .where_eq(qcol("u", "tenant_id"), id_parameter(tenant).value().clone())
+        .where_null(qcol("u", "deleted_at"))
+        .where_eq(qcol("u", "status"), "active")
+        .where_eq(qcol("m", "status"), "active")
+        .where_eq(qcol("r", "name"), "admin")
+        .order_asc(qcol("u", "created_at"))
+        .limit(1)
+        .first()
         .await
         .map_err(|_| StartupError::Query)?
         .map(|row| read_id(&row).map_err(|_| StartupError::Query))
@@ -541,35 +523,29 @@ async fn adopt_existing_administrator_tx(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn complete_administrator_access_tx(
-    conn: &mut dyn DbTransaction<'_>,
+async fn complete_administrator_access_tx<'session>(
+    conn: &mut (dyn DbTransaction<'session> + 'session),
     tenant: Id,
     user: Id,
 ) -> Result<(), StartupError> {
-    let q_active = "SELECT 1 FROM auth_user WHERE id=?1 AND tenant_id=?2 AND deleted_at IS NULL AND status='active'";
     let user_active = conn
-        .fetch_first_async(
-            q_active,
-            QueryOptions::new()
-                .indexed([])
-                .bind(id_parameter(user))
-                .bind(id_parameter(tenant)),
-        )
+        .from("auth_user")
+        .where_eq("id", id_parameter(user).value().clone())
+        .where_eq("tenant_id", id_parameter(tenant).value().clone())
+        .where_null("deleted_at")
+        .where_eq("status", "active")
+        .exists()
         .await
-        .map_err(|_| StartupError::Query)?
-        .is_some();
+        .map_err(|_| StartupError::Query)?;
     if !user_active {
         return Err(StartupError::Auth(AuthError::Unauthorized));
     }
-    let q_mem = "SELECT id,status FROM auth_membership WHERE tenant_id=?1 AND user_id=?2";
     let existing = conn
-        .fetch_first_async(
-            q_mem,
-            QueryOptions::new()
-                .indexed([])
-                .bind(id_parameter(tenant))
-                .bind(id_parameter(user)),
-        )
+        .from("auth_membership")
+        .select(["id", "status"])
+        .where_eq("tenant_id", id_parameter(tenant).value().clone())
+        .where_eq("user_id", id_parameter(user).value().clone())
+        .first()
         .await
         .map_err(|_| StartupError::Query)?
         .map(|row| {
@@ -582,17 +558,13 @@ async fn complete_administrator_access_tx(
     let membership_id = match existing {
         Some((id, MembershipStatus::Active)) => id,
         Some((id, MembershipStatus::Invited)) => {
-            let q_upd = "UPDATE auth_membership SET status=?1 WHERE id=?2 AND tenant_id=?3";
-            conn.execute_async(
-                q_upd,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(text_parameter(MembershipStatus::Active.as_str()))
-                    .bind(id_parameter(id))
-                    .bind(id_parameter(tenant)),
-            )
-            .await
-            .map_err(|_| StartupError::Query)?;
+            conn.update("auth_membership")
+                .set("status", MembershipStatus::Active.as_str())
+                .where_eq("id", id_parameter(id).value().clone())
+                .where_eq("tenant_id", id_parameter(tenant).value().clone())
+                .execute()
+                .await
+                .map_err(|_| StartupError::Query)?;
             id
         }
         Some((_, MembershipStatus::Suspended)) => {
@@ -600,60 +572,42 @@ async fn complete_administrator_access_tx(
         }
         None => {
             let id = Id::now_v7();
-            let q_ins =
-                "INSERT INTO auth_membership(id,tenant_id,user_id,status) VALUES(?1,?2,?3,?4)";
-            conn.execute_async(
-                q_ins,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(id_parameter(id))
-                    .bind(id_parameter(tenant))
-                    .bind(id_parameter(user))
-                    .bind(text_parameter(MembershipStatus::Active.as_str())),
-            )
-            .await
-            .map_err(|_| StartupError::Query)?;
+            conn.insert_into("auth_membership")
+                .set("id", id_parameter(id).value().clone())
+                .set("tenant_id", id_parameter(tenant).value().clone())
+                .set("user_id", id_parameter(user).value().clone())
+                .set("status", MembershipStatus::Active.as_str())
+                .execute()
+                .await
+                .map_err(|_| StartupError::Query)?;
             id
         }
     };
-    let q_role = "SELECT id FROM auth_role WHERE tenant_id=?1 AND name=?2";
-    let q_mr_exists =
-        "SELECT 1 AS ok FROM auth_membership_role WHERE membership_id=?1 AND role_id=?2";
-    let q_mr_ins = "INSERT INTO auth_membership_role(membership_id,role_id) VALUES(?1,?2)";
     for role_name in ["owner", "admin"] {
         let role_id = conn
-            .fetch_first_async(
-                q_role,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(id_parameter(tenant))
-                    .bind(text_parameter(role_name)),
-            )
+            .from("auth_role")
+            .select("id")
+            .where_eq("tenant_id", id_parameter(tenant).value().clone())
+            .where_eq("name", role_name)
+            .first()
             .await
             .map_err(|_| StartupError::Query)?
             .ok_or(StartupError::Query)
             .and_then(|row| read_id(&row).map_err(|_| StartupError::Query))?;
         let exists = conn
-            .fetch_first_async(
-                q_mr_exists,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(id_parameter(membership_id))
-                    .bind(id_parameter(role_id)),
-            )
-            .await
-            .map_err(|_| StartupError::Query)?
-            .is_some();
-        if !exists {
-            conn.execute_async(
-                q_mr_ins,
-                QueryOptions::new()
-                    .indexed([])
-                    .bind(id_parameter(membership_id))
-                    .bind(id_parameter(role_id)),
-            )
+            .from("auth_membership_role")
+            .where_eq("membership_id", id_parameter(membership_id).value().clone())
+            .where_eq("role_id", id_parameter(role_id).value().clone())
+            .exists()
             .await
             .map_err(|_| StartupError::Query)?;
+        if !exists {
+            conn.insert_into("auth_membership_role")
+                .set("membership_id", id_parameter(membership_id).value().clone())
+                .set("role_id", id_parameter(role_id).value().clone())
+                .execute()
+                .await
+                .map_err(|_| StartupError::Query)?;
         }
     }
     Ok(())

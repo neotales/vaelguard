@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use neotales_dbapi::query::prelude::{Expr, Insert, Select, Update, col};
 use neotales_dbapi::{QueryOptions, RowLimit};
 use sha2::{Digest, Sha256};
 use vaelguard_core::{
@@ -44,15 +45,19 @@ pub async fn bump_sync_seq(
 ) -> Result<u64, StoreError> {
     let now_p = ts_p(now)?;
     let params = [now_p, id(tenant_id), id(vault_id)];
+    let update = Update::table("vault")
+        .set("sync_seq", col("sync_seq").plus(1_i64))
+        .set("updated_at", params[0].value().clone())
+        .set("row_version", col("row_version").plus(1_i64))
+        .where_eq("tenant_id", params[1].value().clone())
+        .where_eq("id", params[2].value().clone())
+        .where_null("deleted_at");
     match tx.dialect() {
         SqlDialect::Sqlite | SqlDialect::Postgres | SqlDialect::LibSql | SqlDialect::D1 => {
             let row = tx
-                .fetch_first_async(
-                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?1, row_version = row_version + 1 \
-                     WHERE tenant_id = ?2 AND id = ?3 AND deleted_at IS NULL RETURNING sync_seq",
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &update.returning("sync_seq"),
+                    RowLimit::new(1, 1024).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -76,23 +81,20 @@ pub async fn bump_sync_seq(
         }
         SqlDialect::MySql | SqlDialect::MariaDb => {
             let affected = tx
-                .execute_async(
-                    "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?1, row_version = row_version + 1 \
-                     WHERE tenant_id = ?2 AND id = ?3 AND deleted_at IS NULL",
-                    QueryOptions::new().bind_all(&params),
-                )
+                .execute_query_async(&update, None)
                 .await
                 .map_err(map_db_error)?;
             if affected == 0 {
                 return Err(StoreError::NotFound);
             }
-            let sel = [id(tenant_id), id(vault_id)];
             let row = tx
-                .fetch_first_async(
-                    "SELECT sync_seq FROM vault WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
-                    QueryOptions::new()
-                        .bind_all(&sel)
-                        .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault")
+                        .select("sync_seq")
+                        .where_eq("tenant_id", id(tenant_id).value().clone())
+                        .where_eq("id", id(vault_id).value().clone())
+                        .where_null("deleted_at"),
+                    RowLimit::new(1, 1024).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -127,10 +129,21 @@ pub async fn insert_change_log(
         text(op.as_str()),
         ts_p(now)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_change_log (vault_id, sync_seq, tenant_id, folder_id, entity_kind, entity_id, item_kind, op, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        QueryOptions::new().bind_all(&params),
+    tx.execute_query_async(
+        &Insert::into("vault_change_log")
+            .columns([
+                "vault_id",
+                "sync_seq",
+                "tenant_id",
+                "folder_id",
+                "entity_kind",
+                "entity_id",
+                "item_kind",
+                "op",
+                "created_at",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -187,18 +200,14 @@ pub async fn insert_audit_in_tx(
         SqlDialect::Sqlite | SqlDialect::LibSql | SqlDialect::D1 => {}
     }
 
-    let scope_params = [id(chain_scope)];
-    let tail_sql = if tx.dialect() == SqlDialect::Mssql {
-        "SELECT TOP 1 chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ?1 ORDER BY chain_seq DESC"
-    } else {
-        "SELECT chain_seq, entry_hash FROM vault_audit WHERE chain_scope = ?1 ORDER BY chain_seq DESC LIMIT 1"
-    };
     let tail = tx
-        .fetch_first_async(
-            tail_sql,
-            QueryOptions::new()
-                .bind_all(&scope_params)
-                .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_audit")
+                .select(["chain_seq", "entry_hash"])
+                .where_eq("chain_scope", id(chain_scope).value().clone())
+                .order_desc("chain_seq")
+                .limit(1),
+            RowLimit::new(1, 4096).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -234,11 +243,30 @@ pub async fn insert_audit_in_tx(
         bytes(&entry_hash),
         created_ts,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_audit (id, chain_scope, chain_seq, tenant_id, vault_id, actor_kind, actor_id, token_id, \
-         action, subject_kind, subject_id, outcome, ip, user_agent, detail_code, prev_hash, entry_hash, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
-        QueryOptions::new().bind_all(&params),
+    tx.execute_query_async(
+        &Insert::into("vault_audit")
+            .columns([
+                "id",
+                "chain_scope",
+                "chain_seq",
+                "tenant_id",
+                "vault_id",
+                "actor_kind",
+                "actor_id",
+                "token_id",
+                "action",
+                "subject_kind",
+                "subject_id",
+                "outcome",
+                "ip",
+                "user_agent",
+                "detail_code",
+                "prev_hash",
+                "entry_hash",
+                "created_at",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -291,13 +319,14 @@ pub async fn verify_folder_lineage(
         if depth > MAX_FOLDER_DEPTH || !visited.insert(fid) {
             return Err(StoreError::Conflict);
         }
-        let params = [id(tenant_id), id(vault_id), id(fid)];
         let row = tx
-            .fetch_first_async(
-                "SELECT parent_id, deleted_at FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_folder")
+                    .select(["parent_id", "deleted_at"])
+                    .where_eq("tenant_id", id(tenant_id).value().clone())
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_eq("id", id(fid).value().clone()),
+                RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -341,13 +370,14 @@ pub async fn collect_ordered_ancestor_folders(
             return Err(StoreError::Conflict);
         }
         ordered.push(fid);
-        let params = [id(tenant_id), id(vault_id), id(fid)];
         let row = tx
-            .fetch_first_async(
-                "SELECT parent_id FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_folder")
+                    .select("parent_id")
+                    .where_eq("tenant_id", id(tenant_id).value().clone())
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_eq("id", id(fid).value().clone()),
+                RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -371,17 +401,18 @@ pub async fn eval_grants_in_tx(
 }
 
 /// Evaluate effective permissions AND return explicitly denied capabilities (`(allowed_minus_denied, denied)`).
+#[allow(clippy::too_many_lines)]
 pub async fn eval_grants_with_denies_in_tx(
     tx: &mut DialectTx<'_>,
     req: &EvalGrantRequest,
 ) -> Result<(Vec<VaultCapability>, Vec<VaultCapability>), StoreError> {
-    let vault_lookup = [id(req.tenant_id), id(req.vault_id)];
     let vault_row = tx
-        .fetch_first_async(
-            "SELECT deleted_at FROM vault WHERE tenant_id = ?1 AND id = ?2",
-            QueryOptions::new()
-                .bind_all(&vault_lookup)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault")
+                .select("deleted_at")
+                .where_eq("tenant_id", id(req.tenant_id).value().clone())
+                .where_eq("id", id(req.vault_id).value().clone()),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -392,13 +423,14 @@ pub async fn eval_grants_with_denies_in_tx(
 
     let mut folder_id = req.folder_id;
     if let Some(secret_id) = req.secret_id {
-        let params = [id(req.tenant_id), id(req.vault_id), id(secret_id)];
         let row = tx
-            .fetch_first_async(
-                "SELECT folder_id FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select("folder_id")
+                    .where_eq("tenant_id", id(req.tenant_id).value().clone())
+                    .where_eq("vault_id", id(req.vault_id).value().clone())
+                    .where_eq("id", id(secret_id).value().clone()),
+                RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -411,15 +443,27 @@ pub async fn eval_grants_with_denies_in_tx(
 
     // Fetch all unrevoked, unexpired grants in this vault for this principal or their groups.
     let now_p = ts_p(req.now)?;
-    let vault_params = [id(req.tenant_id), id(req.vault_id), now_p];
     let rows = tx
-        .fetch_all_async(
-            "SELECT scope_kind, folder_id, item_id, principal_kind, principal_id, effect, permissions \
-             FROM vault_grant \
-             WHERE tenant_id = ?1 AND vault_id = ?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?3)",
-            QueryOptions::new()
-                .bind_all(&vault_params)
-                .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),
+        .fetch_all_query_async(
+            &Select::from_table("vault_grant")
+                .select([
+                    "scope_kind",
+                    "folder_id",
+                    "item_id",
+                    "principal_kind",
+                    "principal_id",
+                    "effect",
+                    "permissions",
+                ])
+                .where_eq("tenant_id", id(req.tenant_id).value().clone())
+                .where_eq("vault_id", id(req.vault_id).value().clone())
+                .where_null("revoked_at")
+                .where_expr(
+                    col("expires_at")
+                        .is_null()
+                        .or(col("expires_at").gt(now_p.value().clone())),
+                ),
+            RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -477,18 +521,12 @@ pub async fn eval_grants_with_denies_in_tx(
     ))
 }
 
-/// Helper to bind an `i64` count from a scalar query.
-pub async fn count_rows(
-    tx: &mut DialectTx<'_>,
-    sql: &str,
-    params: &[neotales_dbapi::Parameter],
-) -> Result<i64, StoreError> {
+/// Count rows matching a filtered select, projecting only `COUNT(*) AS cnt`.
+pub async fn count_rows(tx: &mut DialectTx<'_>, query: Select) -> Result<i64, StoreError> {
     let row = tx
-        .fetch_first_async(
-            sql,
-            QueryOptions::new()
-                .bind_all(params)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &query.select(Expr::count_all().as_("cnt")),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?

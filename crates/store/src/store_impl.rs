@@ -2,6 +2,9 @@
 //! `neotales-dbapi` for both SQLite and PostgreSQL backends.
 
 use async_trait::async_trait;
+use neotales_dbapi::query::prelude::{
+    Delete, Expr, Insert, Select, Update, col, excluded, qcol, tbl,
+};
 use neotales_dbapi::{QueryOptions, RowLimit};
 use vaelguard_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
@@ -98,26 +101,51 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             ts_p(policy.updated_at)?,
             u64_p(policy.row_version)?,
         ];
+        let insert = Insert::into("vault_encryption_policy")
+            .columns([
+                "id",
+                "tenant_id",
+                "scope_kind",
+                "scope_id",
+                "mode_policy",
+                "default_mode",
+                "enforce_on_user_vaults",
+                "require_org_escrow",
+                "require_escrow_on_user_vaults",
+                "block_unmigrated_writes",
+                "block_dirty_epoch_writes",
+                "updated_by_kind",
+                "updated_by_id",
+                "created_at",
+                "updated_at",
+                "row_version",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>());
         if tx.dialect().supports_on_conflict() {
-            tx.execute_async(
-                "INSERT INTO vault_encryption_policy \
-                 (id, tenant_id, scope_kind, scope_id, mode_policy, default_mode, enforce_on_user_vaults, \
-                  require_org_escrow, require_escrow_on_user_vaults, block_unmigrated_writes, \
-                  block_dirty_epoch_writes, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
-                 ON CONFLICT(tenant_id, scope_kind, scope_id) DO UPDATE SET \
-                  mode_policy = excluded.mode_policy, \
-                  default_mode = excluded.default_mode, \
-                  enforce_on_user_vaults = excluded.enforce_on_user_vaults, \
-                  require_org_escrow = excluded.require_org_escrow, \
-                  require_escrow_on_user_vaults = excluded.require_escrow_on_user_vaults, \
-                  block_unmigrated_writes = excluded.block_unmigrated_writes, \
-                  block_dirty_epoch_writes = excluded.block_dirty_epoch_writes, \
-                  updated_by_kind = excluded.updated_by_kind, \
-                  updated_by_id = excluded.updated_by_id, \
-                  updated_at = excluded.updated_at, \
-                  row_version = vault_encryption_policy.row_version + 1",
-                QueryOptions::new().bind_all(&params),
+            let mut assignments: Vec<_> = [
+                "mode_policy",
+                "default_mode",
+                "enforce_on_user_vaults",
+                "require_org_escrow",
+                "require_escrow_on_user_vaults",
+                "block_unmigrated_writes",
+                "block_dirty_epoch_writes",
+                "updated_by_kind",
+                "updated_by_id",
+                "updated_at",
+            ]
+            .into_iter()
+            .map(|name| (name, excluded(name)))
+            .collect();
+            assignments.push((
+                "row_version",
+                qcol("vault_encryption_policy", "row_version").plus(1_i64),
+            ));
+            tx.execute_query_async(
+                &insert
+                    .on_conflict(["tenant_id", "scope_kind", "scope_id"])
+                    .do_update(assignments),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -138,29 +166,36 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                 id(policy.scope_id),
             ];
             let affected = tx
-                .execute_async(
-                    "UPDATE vault_encryption_policy SET \
-                      mode_policy = ?1, default_mode = ?2, enforce_on_user_vaults = ?3, \
-                      require_org_escrow = ?4, require_escrow_on_user_vaults = ?5, \
-                      block_unmigrated_writes = ?6, block_dirty_epoch_writes = ?7, \
-                      updated_by_kind = ?8, updated_by_id = ?9, updated_at = ?10, \
-                      row_version = row_version + 1 \
-                     WHERE tenant_id = ?11 AND scope_kind = ?12 AND scope_id = ?13",
-                    QueryOptions::new().bind_all(&upd_params),
+                .execute_query_async(
+                    &Update::table("vault_encryption_policy")
+                        .set_all(
+                            [
+                                "mode_policy",
+                                "default_mode",
+                                "enforce_on_user_vaults",
+                                "require_org_escrow",
+                                "require_escrow_on_user_vaults",
+                                "block_unmigrated_writes",
+                                "block_dirty_epoch_writes",
+                                "updated_by_kind",
+                                "updated_by_id",
+                                "updated_at",
+                            ]
+                            .into_iter()
+                            .zip(upd_params[..10].iter().map(|p| p.value().clone())),
+                        )
+                        .set("row_version", col("row_version").plus(1_i64))
+                        .where_eq("tenant_id", upd_params[10].value().clone())
+                        .where_eq("scope_kind", upd_params[11].value().clone())
+                        .where_eq("scope_id", upd_params[12].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
             if affected == 0 {
-                tx.execute_async(
-                    "INSERT INTO vault_encryption_policy \
-                     (id, tenant_id, scope_kind, scope_id, mode_policy, default_mode, enforce_on_user_vaults, \
-                      require_org_escrow, require_escrow_on_user_vaults, block_unmigrated_writes, \
-                      block_dirty_epoch_writes, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                    QueryOptions::new().bind_all(&params),
-                )
-                .await
-                .map_err(map_db_error)?;
+                tx.execute_query_async(&insert, None)
+                    .await
+                    .map_err(map_db_error)?;
             }
         }
         tx.commit_async().await.map_err(map_db_error)
@@ -175,11 +210,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), text(scope_kind.as_str()), id(scope_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_encryption_policy WHERE tenant_id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_encryption_policy")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("scope_kind", params[1].value().clone())
+                    .where_eq("scope_id", params[2].value().clone()),
+                RowLimit::new(1, 4096).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -202,11 +239,12 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault WHERE tenant_id = ?1 AND id = ?2",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 8192).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("id", params[1].value().clone()),
+                RowLimit::new(1, 8192).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -222,11 +260,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), text(slug.as_str())];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault WHERE tenant_id = ?1 AND slug = ?2 AND deleted_at IS NULL",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 8192).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("slug", params[1].value().clone())
+                    .where_null("deleted_at"),
+                RowLimit::new(1, 8192).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -238,11 +278,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault WHERE tenant_id = ?1 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_null("deleted_at")
+                    .order_asc("created_at")
+                    .order_asc("id"),
+                RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -268,18 +311,26 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault SET deleted_at = ?1, updated_at = ?2, row_version = row_version + 1 \
-                 WHERE tenant_id = ?3 AND id = ?4 AND deleted_at IS NULL AND row_version = ?5",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault")
+                    .set("deleted_at", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[2].value().clone())
+                    .where_eq("id", params[3].value().clone())
+                    .where_null("deleted_at")
+                    .where_eq("row_version", params[4].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
         if affected == 0 {
             let exists = count_rows(
                 &mut tx,
-                "SELECT count(*) AS cnt FROM vault WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
-                &[id(tenant_id), id(vault_id)],
+                Select::from_table("vault")
+                    .where_eq("tenant_id", id(tenant_id).value().clone())
+                    .where_eq("id", id(vault_id).value().clone())
+                    .where_null("deleted_at"),
             )
             .await?;
             return Err(if exists == 0 {
@@ -334,10 +385,24 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             opt_ts_p(folder.deleted_at)?,
             u64_p(folder.row_version)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_folder (id, tenant_id, vault_id, parent_id, icon_id, label_cipher, dek_epoch, outer_dek_epoch, created_at, updated_at, deleted_at, row_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_folder")
+                .columns([
+                    "id",
+                    "tenant_id",
+                    "vault_id",
+                    "parent_id",
+                    "icon_id",
+                    "label_cipher",
+                    "dek_epoch",
+                    "outer_dek_epoch",
+                    "created_at",
+                    "updated_at",
+                    "deleted_at",
+                    "row_version",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -377,11 +442,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(folder_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 131_072).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_folder")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("id", params[2].value().clone()),
+                RowLimit::new(1, 131_072).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -404,11 +471,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         let folder_lookup = [id(tenant_id), id(vault_id), id(folder_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&folder_lookup)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_folder")
+                    .select(["deleted_at", "row_version"])
+                    .where_eq("tenant_id", folder_lookup[0].value().clone())
+                    .where_eq("vault_id", folder_lookup[1].value().clone())
+                    .where_eq("id", folder_lookup[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -440,10 +509,18 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let updated = tx
-            .execute_async(
-                "UPDATE vault_folder SET parent_id = ?1, label_cipher = ?2, updated_at = ?3, row_version = row_version + 1 \
-                 WHERE tenant_id = ?4 AND vault_id = ?5 AND id = ?6 AND deleted_at IS NULL AND row_version = ?7",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_folder")
+                    .set("parent_id", params[0].value().clone())
+                    .set("label_cipher", params[1].value().clone())
+                    .set("updated_at", params[2].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[3].value().clone())
+                    .where_eq("vault_id", params[4].value().clone())
+                    .where_eq("id", params[5].value().clone())
+                    .where_null("deleted_at")
+                    .where_eq("row_version", params[6].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -484,11 +561,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         let child_params = [id(tenant_id), id(vault_id), id(folder_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&child_params)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_folder")
+                    .select(["deleted_at", "row_version"])
+                    .where_eq("tenant_id", child_params[0].value().clone())
+                    .where_eq("vault_id", child_params[1].value().clone())
+                    .where_eq("id", child_params[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -501,14 +580,20 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
 
         let child_folders = count_rows(
             &mut tx,
-            "SELECT count(*) AS cnt FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND parent_id = ?3 AND deleted_at IS NULL",
-            &child_params,
+            Select::from_table("vault_folder")
+                .where_eq("tenant_id", child_params[0].value().clone())
+                .where_eq("vault_id", child_params[1].value().clone())
+                .where_eq("parent_id", child_params[2].value().clone())
+                .where_null("deleted_at"),
         )
         .await?;
         let child_items = count_rows(
             &mut tx,
-            "SELECT count(*) AS cnt FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND folder_id = ?3 AND deleted_at IS NULL",
-            &child_params,
+            Select::from_table("vault_secrets")
+                .where_eq("tenant_id", child_params[0].value().clone())
+                .where_eq("vault_id", child_params[1].value().clone())
+                .where_eq("folder_id", child_params[2].value().clone())
+                .where_null("deleted_at"),
         )
         .await?;
         if child_folders > 0 || child_items > 0 {
@@ -524,10 +609,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let updated = tx
-            .execute_async(
-                "UPDATE vault_folder SET deleted_at = ?1, updated_at = ?2, row_version = row_version + 1 \
-                 WHERE tenant_id = ?3 AND vault_id = ?4 AND id = ?5 AND deleted_at IS NULL AND row_version = ?6",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_folder")
+                    .set("deleted_at", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[2].value().clone())
+                    .where_eq("vault_id", params[3].value().clone())
+                    .where_eq("id", params[4].value().clone())
+                    .where_null("deleted_at")
+                    .where_eq("row_version", params[5].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -563,17 +655,19 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     ) -> Result<Vec<VaultFolder>, StoreError> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
-        let sql = if include_deleted {
-            "SELECT * FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 ORDER BY created_at ASC, id ASC"
-        } else {
-            "SELECT * FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC"
-        };
+        let mut query = Select::from_table("vault_folder")
+            .select_all()
+            .where_eq("tenant_id", params[0].value().clone())
+            .where_eq("vault_id", params[1].value().clone())
+            .order_asc("created_at")
+            .order_asc("id");
+        if !include_deleted {
+            query = query.where_null("deleted_at");
+        }
         let rows = session
-            .fetch_all_async(
-                sql,
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(4096, 16 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &query,
+                RowLimit::new(4096, 16 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -619,11 +713,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("id", params[2].value().clone()),
+                RowLimit::new(1, 262_144).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -646,11 +742,15 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             text(path.as_str()),
         ];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND item_kind = ?3 AND path = ?4 AND deleted_at IS NULL",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("item_kind", params[2].value().clone())
+                    .where_eq("path", params[3].value().clone())
+                    .where_null("deleted_at"),
+                RowLimit::new(1, 262_144).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -666,17 +766,19 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     ) -> Result<Vec<VaultSecret>, StoreError> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
-        let sql = if include_deleted {
-            "SELECT * FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 ORDER BY created_at ASC, id ASC"
-        } else {
-            "SELECT * FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC"
-        };
+        let mut query = Select::from_table("vault_secrets")
+            .select_all()
+            .where_eq("tenant_id", params[0].value().clone())
+            .where_eq("vault_id", params[1].value().clone())
+            .order_asc("created_at")
+            .order_asc("id");
+        if !include_deleted {
+            query = query.where_null("deleted_at");
+        }
         let rows = session
-            .fetch_all_async(
-                sql,
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(8192, 32 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &query,
+                RowLimit::new(8192, 32 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -723,11 +825,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let secret_params = [id(tenant_id), id(vault_id), id(secret_id)];
         let secret_row = session
-            .fetch_first_async(
-                "SELECT item_kind, current_version_num FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&secret_params)
-                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select(["item_kind", "current_version_num"])
+                    .where_eq("tenant_id", secret_params[0].value().clone())
+                    .where_eq("vault_id", secret_params[1].value().clone())
+                    .where_eq("id", secret_params[2].value().clone()),
+                RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -737,11 +841,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let secret_kind = VaultSecretKind::parse(&kind_str)?;
         if secret_kind == VaultSecretKind::Key {
             let meta_row = session
-                .fetch_first_async(
-                    "SELECT revoked_at FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                    QueryOptions::new()
-                        .bind_all(&secret_params)
-                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault_key_meta")
+                        .select("revoked_at")
+                        .where_eq("tenant_id", secret_params[0].value().clone())
+                        .where_eq("vault_id", secret_params[1].value().clone())
+                        .where_eq("item_id", secret_params[2].value().clone()),
+                    RowLimit::new(1, 512).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -765,11 +871,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(target_ver)?,
         ];
         let ver_row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_secret_versions WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 AND version_num = ?4",
-                QueryOptions::new()
-                    .bind_all(&ver_params)
-                    .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secret_versions")
+                    .select_all()
+                    .where_eq("tenant_id", ver_params[0].value().clone())
+                    .where_eq("vault_id", ver_params[1].value().clone())
+                    .where_eq("item_id", ver_params[2].value().clone())
+                    .where_eq("version_num", ver_params[3].value().clone()),
+                RowLimit::new(1, 262_144).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -786,14 +895,27 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT id, item_id, version_num, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
-                 field_manifest, created_by_kind, created_by_id, created_at \
-                 FROM vault_secret_versions WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 \
-                 ORDER BY version_num DESC, id DESC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(4096, 8 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_secret_versions")
+                    .select([
+                        "id",
+                        "item_id",
+                        "version_num",
+                        "dek_id",
+                        "dek_epoch",
+                        "outer_dek_id",
+                        "outer_dek_epoch",
+                        "field_manifest",
+                        "created_by_kind",
+                        "created_by_id",
+                        "created_at",
+                    ])
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("item_id", params[2].value().clone())
+                    .order_desc("version_num")
+                    .order_desc("id"),
+                RowLimit::new(4096, 8 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -881,11 +1003,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 16_384).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_meta")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("item_id", params[2].value().clone()),
+                RowLimit::new(1, 16_384).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -908,11 +1032,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT revoked_at, row_version FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_meta")
+                    .select(["revoked_at", "row_version"])
+                    .where_eq("tenant_id", lookup[0].value().clone())
+                    .where_eq("vault_id", lookup[1].value().clone())
+                    .where_eq("item_id", lookup[2].value().clone()),
+                RowLimit::new(1, 512).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -933,10 +1059,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_key_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_key_meta SET revoked_at = ?1, updated_at = ?2, row_version = row_version + 1 \
-                 WHERE tenant_id = ?3 AND vault_id = ?4 AND item_id = ?5 AND revoked_at IS NULL AND row_version = ?6",
-                QueryOptions::new().bind_all(&upd_meta),
+            .execute_query_async(
+                &Update::table("vault_key_meta")
+                    .set("revoked_at", upd_meta[0].value().clone())
+                    .set("updated_at", upd_meta[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", upd_meta[2].value().clone())
+                    .where_eq("vault_id", upd_meta[3].value().clone())
+                    .where_eq("item_id", upd_meta[4].value().clone())
+                    .where_null("revoked_at")
+                    .where_eq("row_version", upd_meta[5].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -952,20 +1085,27 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             id(vault_id),
             id(secret_id),
         ];
-        tx.execute_async(
-            "UPDATE vault_secrets SET updated_by_kind = ?1, updated_by_id = ?2, updated_at = ?3 \
-             WHERE tenant_id = ?4 AND vault_id = ?5 AND id = ?6",
-            QueryOptions::new().bind_all(&upd_secret),
+        tx.execute_query_async(
+            &Update::table("vault_secrets")
+                .set("updated_by_kind", upd_secret[0].value().clone())
+                .set("updated_by_id", upd_secret[1].value().clone())
+                .set("updated_at", upd_secret[2].value().clone())
+                .where_eq("tenant_id", upd_secret[3].value().clone())
+                .where_eq("vault_id", upd_secret[4].value().clone())
+                .where_eq("id", upd_secret[5].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
 
         let folder_row = tx
-            .fetch_first_async(
-                "SELECT folder_id FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select("folder_id")
+                    .where_eq("tenant_id", lookup[0].value().clone())
+                    .where_eq("vault_id", lookup[1].value().clone())
+                    .where_eq("id", lookup[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1005,11 +1145,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_cert_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 16_384).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_cert_meta")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("item_id", params[2].value().clone()),
+                RowLimit::new(1, 16_384).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -1034,15 +1176,30 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             ts_p(now)?,
         ];
         let rows = session
-            .fetch_all_async(
-                "SELECT i.* FROM vault_login_index idx \
-                 JOIN vault_secrets i ON i.tenant_id = idx.tenant_id AND i.vault_id = idx.vault_id AND i.id = idx.item_id \
-                 WHERE idx.tenant_id = ?1 AND idx.vault_id = ?2 AND idx.match_kind = ?3 AND idx.origin_hmac = ?4 \
-                   AND i.deleted_at IS NULL AND i.disabled = 0 AND (i.expires_at IS NULL OR i.expires_at > ?5) \
-                 ORDER BY i.updated_at DESC, i.id DESC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table(tbl("vault_login_index").as_("idx"))
+                    .select_table_all("i")
+                    .inner_join(
+                        tbl("vault_secrets").as_("i"),
+                        qcol("i", "tenant_id")
+                            .eq(qcol("idx", "tenant_id"))
+                            .and(qcol("i", "vault_id").eq(qcol("idx", "vault_id")))
+                            .and(qcol("i", "id").eq(qcol("idx", "item_id"))),
+                    )
+                    .where_eq(qcol("idx", "tenant_id"), params[0].value().clone())
+                    .where_eq(qcol("idx", "vault_id"), params[1].value().clone())
+                    .where_eq(qcol("idx", "match_kind"), params[2].value().clone())
+                    .where_eq(qcol("idx", "origin_hmac"), params[3].value().clone())
+                    .where_null(qcol("i", "deleted_at"))
+                    .where_eq(qcol("i", "disabled"), 0_i64)
+                    .where_expr(
+                        qcol("i", "expires_at")
+                            .is_null()
+                            .or(qcol("i", "expires_at").gt(params[4].value().clone())),
+                    )
+                    .order_desc(qcol("i", "updated_at"))
+                    .order_desc(qcol("i", "id")),
+                RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1084,9 +1241,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             id(target_id),
         ];
         let deleted = tx
-            .execute_async(
-                "DELETE FROM vault_secret_links WHERE tenant_id = ?1 AND vault_id = ?2 AND link_kind = ?3 AND source_id = ?4 AND target_id = ?5",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Delete::from("vault_secret_links")
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("link_kind", params[2].value().clone())
+                    .where_eq("source_id", params[3].value().clone())
+                    .where_eq("target_id", params[4].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -1123,12 +1285,18 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id), id(secret_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_secret_links WHERE tenant_id = ?1 AND vault_id = ?2 AND (source_id = ?3 OR target_id = ?4) \
-                 ORDER BY created_at ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1024, 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_secret_links")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_expr(
+                        col("source_id")
+                            .eq(params[2].value().clone())
+                            .or(col("target_id").eq(params[3].value().clone())),
+                    )
+                    .order_asc("created_at"),
+                RowLimit::new(1024, 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1143,12 +1311,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_secret_links WHERE tenant_id = ?1 AND vault_id = ?2 \
-                 ORDER BY created_at ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_secret_links")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .order_asc("created_at"),
+                RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1203,11 +1372,11 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             .map_err(map_db_error)?
         } else {
             let existing = tx
-                .fetch_first_async(
-                    "SELECT tenant_id, vault_id, status FROM vault_key_slot WHERE id = ?1",
-                    QueryOptions::new()
-                        .bind(id(slot.id))
-                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault_key_slot")
+                        .select(["tenant_id", "vault_id", "status"])
+                        .where_eq("id", id(slot.id).value().clone()),
+                    RowLimit::new(1, 512).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -1231,22 +1400,51 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                     id(slot.tenant_id),
                     id(slot.vault_id),
                 ];
-                tx.execute_async(
-                    "UPDATE vault_key_slot SET \
-                      wrapped_dek = ?1, status = ?2, expires_at = ?3, updated_at = ?4, revoked_at = ?5, \
-                      row_version = row_version + 1 \
-                     WHERE id = ?6 AND tenant_id = ?7 AND vault_id = ?8 AND status <> 'revoked'",
-                    QueryOptions::new().bind_all(&upd_params),
+                tx.execute_query_async(
+                    &Update::table("vault_key_slot")
+                        .set_all(
+                            [
+                                "wrapped_dek",
+                                "status",
+                                "expires_at",
+                                "updated_at",
+                                "revoked_at",
+                            ]
+                            .into_iter()
+                            .zip(upd_params[..5].iter().map(|p| p.value().clone())),
+                        )
+                        .set("row_version", col("row_version").plus(1_i64))
+                        .where_eq("id", upd_params[5].value().clone())
+                        .where_eq("tenant_id", upd_params[6].value().clone())
+                        .where_eq("vault_id", upd_params[7].value().clone())
+                        .where_ne("status", "revoked"),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?
             } else {
-                tx.execute_async(
-                    "INSERT INTO vault_key_slot \
-                     (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
-                      recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                    QueryOptions::new().bind_all(&params),
+                tx.execute_query_async(
+                    &Insert::into("vault_key_slot")
+                        .columns([
+                            "id",
+                            "tenant_id",
+                            "vault_id",
+                            "slot_layer",
+                            "dek_id",
+                            "dek_epoch",
+                            "principal_kind",
+                            "principal_id",
+                            "recipient_key_id",
+                            "wrapped_dek",
+                            "status",
+                            "expires_at",
+                            "created_at",
+                            "updated_at",
+                            "revoked_at",
+                            "row_version",
+                        ])
+                        .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -1285,11 +1483,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_key_slot WHERE tenant_id = ?1 AND vault_id = ?2 ORDER BY dek_epoch ASC, created_at ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(2048, 8 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_key_slot")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .order_asc("dek_epoch")
+                    .order_asc("created_at"),
+                RowLimit::new(2048, 8 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1300,13 +1501,15 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_key_slot \
-                 WHERE tenant_id = ?1 AND principal_kind = 'server_kek' AND status <> 'revoked' \
-                 ORDER BY created_at ASC, id ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(16_384, 16 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_key_slot")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("principal_kind", "server_kek")
+                    .where_ne("status", "revoked")
+                    .order_asc("created_at")
+                    .order_asc("id"),
+                RowLimit::new(16_384, 16 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1325,12 +1528,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
 
         let count_params = [id(tenant_id)];
         let count_row = tx
-            .fetch_first_async(
-                "SELECT COUNT(*) AS cnt FROM vault_key_slot \
-                 WHERE tenant_id = ?1 AND principal_kind = 'server_kek' AND status <> 'revoked'",
-                QueryOptions::new()
-                    .bind_all(&count_params)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_slot")
+                    .select(Expr::count_all().as_("cnt"))
+                    .where_eq("tenant_id", count_params[0].value().clone())
+                    .where_eq("principal_kind", "server_kek")
+                    .where_ne("status", "revoked"),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -1355,12 +1559,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                 u64_p(*expected_row_version)?,
             ];
             let affected = tx
-                .execute_async(
-                    "UPDATE vault_key_slot \
-                     SET wrapped_dek = ?1, updated_at = ?2, row_version = row_version + 1 \
-                     WHERE tenant_id = ?3 AND id = ?4 AND principal_kind = 'server_kek' \
-                       AND status <> 'revoked' AND row_version = ?5",
-                    QueryOptions::new().bind_all(&params),
+                .execute_query_async(
+                    &Update::table("vault_key_slot")
+                        .set("wrapped_dek", params[0].value().clone())
+                        .set("updated_at", params[1].value().clone())
+                        .set("row_version", col("row_version").plus(1_i64))
+                        .where_eq("tenant_id", params[2].value().clone())
+                        .where_eq("id", params[3].value().clone())
+                        .where_eq("principal_kind", "server_kek")
+                        .where_ne("status", "revoked")
+                        .where_eq("row_version", params[4].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -1390,11 +1599,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         let lookup = [id(tenant_id), id(vault_id), id(slot_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT status, row_version FROM vault_key_slot WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_slot")
+                    .select(["status", "row_version"])
+                    .where_eq("tenant_id", lookup[0].value().clone())
+                    .where_eq("vault_id", lookup[1].value().clone())
+                    .where_eq("id", lookup[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -1416,10 +1627,18 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_key_slot SET status = 'revoked', revoked_at = ?1, updated_at = ?2, row_version = row_version + 1 \
-                 WHERE tenant_id = ?3 AND vault_id = ?4 AND id = ?5 AND status <> 'revoked' AND row_version = ?6",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_key_slot")
+                    .set("status", "revoked")
+                    .set("revoked_at", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[2].value().clone())
+                    .where_eq("vault_id", params[3].value().clone())
+                    .where_eq("id", params[4].value().clone())
+                    .where_ne("status", "revoked")
+                    .where_eq("row_version", params[5].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -1473,12 +1692,28 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             ts_p(grant.updated_at)?,
             opt_ts_p(grant.revoked_at)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_grant \
-             (id, tenant_id, vault_id, scope_kind, folder_id, item_id, principal_kind, principal_id, \
-              effect, permissions, expires_at, granted_by_kind, granted_by_id, created_at, updated_at, revoked_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_grant")
+                .columns([
+                    "id",
+                    "tenant_id",
+                    "vault_id",
+                    "scope_kind",
+                    "folder_id",
+                    "item_id",
+                    "principal_kind",
+                    "principal_id",
+                    "effect",
+                    "permissions",
+                    "expires_at",
+                    "granted_by_kind",
+                    "granted_by_id",
+                    "created_at",
+                    "updated_at",
+                    "revoked_at",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -1523,10 +1758,15 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             id(grant_id),
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_grant SET revoked_at = ?1, updated_at = ?2 \
-                 WHERE tenant_id = ?3 AND vault_id = ?4 AND id = ?5 AND revoked_at IS NULL",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_grant")
+                    .set("revoked_at", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .where_eq("tenant_id", params[2].value().clone())
+                    .where_eq("vault_id", params[3].value().clone())
+                    .where_eq("id", params[4].value().clone())
+                    .where_null("revoked_at"),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -1563,11 +1803,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(grant_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_grant WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_grant")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("id", params[2].value().clone()),
+                RowLimit::new(1, 4096).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -1583,12 +1825,15 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_grant WHERE tenant_id = ?1 AND vault_id = ?2 AND revoked_at IS NULL \
-                 ORDER BY created_at ASC, id ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_grant")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_null("revoked_at")
+                    .order_asc("created_at")
+                    .order_asc("id"),
+                RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1634,41 +1879,22 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     ) -> Result<Vec<VaultAudit>, StoreError> {
         let mut session = self.acquire_session().await?;
         let capped = limit.clamp(1, 4096);
-        let limit_p = i64_p(i64::try_from(capped).map_err(|_| StoreError::Invalid)?);
-        let is_mssql = session.dialect() == SqlDialect::Mssql;
-        let rows = if let Some(vid) = vault_id {
-            let params = [id(chain_scope), id(vid), u64_p(after_seq)?, limit_p];
-            let sql = if is_mssql {
-                "SELECT * FROM vault_audit WHERE chain_scope = ?1 AND vault_id = ?2 AND chain_seq > ?3 ORDER BY chain_seq ASC OFFSET 0 ROWS FETCH NEXT ?4 ROWS ONLY"
-            } else {
-                "SELECT * FROM vault_audit WHERE chain_scope = ?1 AND vault_id = ?2 AND chain_seq > ?3 ORDER BY chain_seq ASC LIMIT ?4"
-            };
-            session
-                .fetch_all_async(
-                    sql,
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
-                )
-                .await
-                .map_err(map_db_error)?
-        } else {
-            let params = [id(chain_scope), u64_p(after_seq)?, limit_p];
-            let sql = if is_mssql {
-                "SELECT * FROM vault_audit WHERE chain_scope = ?1 AND chain_seq > ?2 ORDER BY chain_seq ASC OFFSET 0 ROWS FETCH NEXT ?3 ROWS ONLY"
-            } else {
-                "SELECT * FROM vault_audit WHERE chain_scope = ?1 AND chain_seq > ?2 ORDER BY chain_seq ASC LIMIT ?3"
-            };
-            session
-                .fetch_all_async(
-                    sql,
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?),
-                )
-                .await
-                .map_err(map_db_error)?
-        };
+        let mut query = Select::from_table("vault_audit")
+            .select_all()
+            .where_eq("chain_scope", id(chain_scope).value().clone())
+            .where_gt("chain_seq", u64_p(after_seq)?.value().clone())
+            .order_asc("chain_seq")
+            .limit(u64::try_from(capped).map_err(|_| StoreError::Invalid)?);
+        if let Some(vid) = vault_id {
+            query = query.where_eq("vault_id", id(vid).value().clone());
+        }
+        let rows = session
+            .fetch_all_query_async(
+                &query,
+                RowLimit::new(capped, 8 * 1024 * 1024).map_err(map_db_error)?,
+            )
+            .await
+            .map_err(map_db_error)?;
         rows.iter().map(row_to_audit).collect()
     }
 
@@ -1681,23 +1907,16 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     ) -> Result<Vec<VaultChangeLog>, StoreError> {
         let mut session = self.acquire_session().await?;
         let capped = limit.clamp(1, 4096);
-        let params = [
-            id(tenant_id),
-            id(vault_id),
-            u64_p(after_sync_seq)?,
-            i64_p(i64::try_from(capped).map_err(|_| StoreError::Invalid)?),
-        ];
-        let sql = if session.dialect() == SqlDialect::Mssql {
-            "SELECT * FROM vault_change_log WHERE tenant_id = ?1 AND vault_id = ?2 AND sync_seq > ?3 ORDER BY sync_seq ASC OFFSET 0 ROWS FETCH NEXT ?4 ROWS ONLY"
-        } else {
-            "SELECT * FROM vault_change_log WHERE tenant_id = ?1 AND vault_id = ?2 AND sync_seq > ?3 ORDER BY sync_seq ASC LIMIT ?4"
-        };
         let rows = session
-            .fetch_all_async(
-                sql,
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(capped, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_change_log")
+                    .select_all()
+                    .where_eq("tenant_id", id(tenant_id).value().clone())
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_gt("sync_seq", u64_p(after_sync_seq)?.value().clone())
+                    .order_asc("sync_seq")
+                    .limit(u64::try_from(capped).map_err(|_| StoreError::Invalid)?),
+                RowLimit::new(capped, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1714,26 +1933,34 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(cursor.last_sync_seq)?,
             ts_p(cursor.last_synced_at)?,
         ];
+        let insert = Insert::into("vault_sync_cursor")
+            .columns([
+                "tenant_id",
+                "vault_id",
+                "device_id",
+                "last_sync_seq",
+                "last_synced_at",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>());
         if tx.dialect().supports_on_conflict() {
-            tx.execute_async(
-                "INSERT INTO vault_sync_cursor (tenant_id, vault_id, device_id, last_sync_seq, last_synced_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(tenant_id, vault_id, device_id) DO UPDATE SET \
-                  last_sync_seq = excluded.last_sync_seq, \
-                  last_synced_at = excluded.last_synced_at",
-                QueryOptions::new().bind_all(&params),
+            tx.execute_query_async(
+                &insert.upsert(
+                    ["tenant_id", "vault_id", "device_id"],
+                    ["last_sync_seq", "last_synced_at"],
+                ),
+                None,
             )
             .await
             .map_err(map_db_error)?;
         } else {
             let exists = tx
-                .fetch_first_async(
-                    "SELECT 1 AS ok FROM vault_sync_cursor WHERE tenant_id = ?1 AND vault_id = ?2 AND device_id = ?3",
-                    QueryOptions::new()
-                        .bind(id(cursor.tenant_id))
-                        .bind(id(cursor.vault_id))
-                        .bind(id(cursor.device_id))
-                        .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault_sync_cursor")
+                        .select_expr(1_i64)
+                        .where_eq("tenant_id", params[0].value().clone())
+                        .where_eq("vault_id", params[1].value().clone())
+                        .where_eq("device_id", params[2].value().clone()),
+                    RowLimit::new(1, 128).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -1746,21 +1973,21 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                     id(cursor.vault_id),
                     id(cursor.device_id),
                 ];
-                tx.execute_async(
-                    "UPDATE vault_sync_cursor SET last_sync_seq = ?1, last_synced_at = ?2 \
-                     WHERE tenant_id = ?3 AND vault_id = ?4 AND device_id = ?5",
-                    QueryOptions::new().bind_all(&upd),
+                tx.execute_query_async(
+                    &Update::table("vault_sync_cursor")
+                        .set("last_sync_seq", upd[0].value().clone())
+                        .set("last_synced_at", upd[1].value().clone())
+                        .where_eq("tenant_id", upd[2].value().clone())
+                        .where_eq("vault_id", upd[3].value().clone())
+                        .where_eq("device_id", upd[4].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
             } else {
-                tx.execute_async(
-                    "INSERT INTO vault_sync_cursor (tenant_id, vault_id, device_id, last_sync_seq, last_synced_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    QueryOptions::new().bind_all(&params),
-                )
-                .await
-                .map_err(map_db_error)?;
+                tx.execute_query_async(&insert, None)
+                    .await
+                    .map_err(map_db_error)?;
             }
         }
         tx.commit_async().await.map_err(map_db_error)
@@ -1775,11 +2002,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(device_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_sync_cursor WHERE tenant_id = ?1 AND vault_id = ?2 AND device_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_sync_cursor")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("device_id", params[2].value().clone()),
+                RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1813,11 +2042,21 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             opt_ts_p(slot.revoked_at)?,
             u64_p(slot.row_version)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_local_unlock_slot \
-             (id, slot_label, factor_manifest, wrapped_local_mk, status, created_at, updated_at, revoked_at, row_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_local_unlock_slot")
+                .columns([
+                    "id",
+                    "slot_label",
+                    "factor_manifest",
+                    "wrapped_local_mk",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                    "revoked_at",
+                    "row_version",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -1827,10 +2066,12 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     async fn list_local_unlock_slots(&self) -> Result<Vec<VaultLocalUnlockSlot>, StoreError> {
         let mut session = self.acquire_session().await?;
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_local_unlock_slot ORDER BY created_at ASC, id ASC",
-                QueryOptions::new()
-                    .limit(RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_local_unlock_slot")
+                    .select_all()
+                    .order_asc("created_at")
+                    .order_asc("id"),
+                RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -1841,11 +2082,11 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(slot_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_local_unlock_slot WHERE id = ?1",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 32_768).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_local_unlock_slot")
+                    .select_all()
+                    .where_eq("id", params[0].value().clone()),
+                RowLimit::new(1, 32_768).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -1863,11 +2104,11 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         let lookup = [id(slot_id)];
         let row = tx
-            .fetch_first_async(
-                "SELECT status, row_version FROM vault_local_unlock_slot WHERE id = ?1",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_local_unlock_slot")
+                    .select(["status", "row_version"])
+                    .where_eq("id", lookup[0].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -1882,8 +2123,9 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         // No-lockout guard: refuse revoking the sole remaining active unlock slot.
         let remaining = count_rows(
             &mut tx,
-            "SELECT count(*) AS cnt FROM vault_local_unlock_slot WHERE status = 'active' AND id <> ?1",
-            &lookup,
+            Select::from_table("vault_local_unlock_slot")
+                .where_eq("status", "active")
+                .where_ne("id", lookup[0].value().clone()),
         )
         .await?;
         if remaining == 0 {
@@ -1898,11 +2140,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_local_unlock_slot \
-                 SET status = 'revoked', wrapped_local_mk = NULL, revoked_at = ?1, updated_at = ?2, row_version = row_version + 1 \
-                 WHERE id = ?3 AND status = 'active' AND row_version = ?4",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_local_unlock_slot")
+                    .set("status", "revoked")
+                    .set_null("wrapped_local_mk")
+                    .set("revoked_at", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("id", params[2].value().clone())
+                    .where_eq("status", "active")
+                    .where_eq("row_version", params[3].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -1951,12 +2199,12 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             }
         } else {
             let existing = tx
-                .fetch_first_async(
-                    "SELECT remote_tenant_id, remote_vault_id FROM vault_sync_remote WHERE vault_id = ?1 AND remote_url = ?2",
-                    QueryOptions::new()
-                        .bind(id(remote.vault_id))
-                        .bind(text(&remote.remote_url))
-                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault_sync_remote")
+                        .select(["remote_tenant_id", "remote_vault_id"])
+                        .where_eq("vault_id", id(remote.vault_id).value().clone())
+                        .where_eq("remote_url", remote.remote_url.as_str()),
+                    RowLimit::new(1, 512).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -1974,20 +2222,41 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                     id(remote.vault_id),
                     text(&remote.remote_url),
                 ];
-                tx.execute_async(
-                    "UPDATE vault_sync_remote SET \
-                      last_pushed_seq = ?1, last_pulled_seq = ?2, last_synced_at = ?3, updated_at = ?4 \
-                     WHERE vault_id = ?5 AND remote_url = ?6",
-                    QueryOptions::new().bind_all(&upd),
+                tx.execute_query_async(
+                    &Update::table("vault_sync_remote")
+                        .set_all(
+                            [
+                                "last_pushed_seq",
+                                "last_pulled_seq",
+                                "last_synced_at",
+                                "updated_at",
+                            ]
+                            .into_iter()
+                            .zip(upd[..4].iter().map(|p| p.value().clone())),
+                        )
+                        .where_eq("vault_id", upd[4].value().clone())
+                        .where_eq("remote_url", upd[5].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
             } else {
-                tx.execute_async(
-                    "INSERT INTO vault_sync_remote \
-                     (id, vault_id, remote_url, remote_tenant_id, remote_vault_id, last_pushed_seq, last_pulled_seq, last_synced_at, created_at, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    QueryOptions::new().bind_all(&params),
+                tx.execute_query_async(
+                    &Insert::into("vault_sync_remote")
+                        .columns([
+                            "id",
+                            "vault_id",
+                            "remote_url",
+                            "remote_tenant_id",
+                            "remote_vault_id",
+                            "last_pushed_seq",
+                            "last_pulled_seq",
+                            "last_synced_at",
+                            "created_at",
+                            "updated_at",
+                        ])
+                        .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -2000,11 +2269,12 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(vault_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_sync_remote WHERE vault_id = ?1 ORDER BY created_at ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(256, 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_sync_remote")
+                    .select_all()
+                    .where_eq("vault_id", params[0].value().clone())
+                    .order_asc("created_at"),
+                RowLimit::new(256, 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2037,13 +2307,33 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             opt_ts_p(ca.revoked_at)?,
             u64_p(ca.row_version)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_org_ca \
-             (id, tenant_id, ca_level, parent_ca_id, ca_pub_ed25519, cert_der, cert_sha256, serial, subject, \
-              not_before, not_after, cross_signed_by_ca_id, cross_cert_der, latest_crl_seq, status, \
-              created_by_kind, created_by_id, created_at, updated_at, revoked_at, row_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_org_ca")
+                .columns([
+                    "id",
+                    "tenant_id",
+                    "ca_level",
+                    "parent_ca_id",
+                    "ca_pub_ed25519",
+                    "cert_der",
+                    "cert_sha256",
+                    "serial",
+                    "subject",
+                    "not_before",
+                    "not_after",
+                    "cross_signed_by_ca_id",
+                    "cross_cert_der",
+                    "latest_crl_seq",
+                    "status",
+                    "created_by_kind",
+                    "created_by_id",
+                    "created_at",
+                    "updated_at",
+                    "revoked_at",
+                    "row_version",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -2064,10 +2354,21 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             ts_p(crl.next_update)?,
             ts_p(crl.created_at)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_org_ca_crl (id, tenant_id, ca_id, crl_seq, crl_der, crl_sha256, this_update, next_update, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_org_ca_crl")
+                .columns([
+                    "id",
+                    "tenant_id",
+                    "ca_id",
+                    "crl_seq",
+                    "crl_der",
+                    "crl_sha256",
+                    "this_update",
+                    "next_update",
+                    "created_at",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -2106,13 +2407,39 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             opt_text(key.revoked_reason.as_deref()),
             u64_p(key.row_version)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_principal_key \
-             (id, tenant_id, principal_kind, principal_id, key_epoch, device_label, identity_pub, encryption_pub, self_sig, \
-              prev_key_id, prev_key_sig, delegating_key_id, delegating_sig, ca_id, cert_serial, cert_der, cert_sha256, \
-              cert_not_before, cert_not_after, encrypted_private_bundle, expires_at, status, created_at, updated_at, revoked_at, revoked_reason, row_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_principal_key")
+                .columns([
+                    "id",
+                    "tenant_id",
+                    "principal_kind",
+                    "principal_id",
+                    "key_epoch",
+                    "device_label",
+                    "identity_pub",
+                    "encryption_pub",
+                    "self_sig",
+                    "prev_key_id",
+                    "prev_key_sig",
+                    "delegating_key_id",
+                    "delegating_sig",
+                    "ca_id",
+                    "cert_serial",
+                    "cert_der",
+                    "cert_sha256",
+                    "cert_not_before",
+                    "cert_not_after",
+                    "encrypted_private_bundle",
+                    "expires_at",
+                    "status",
+                    "created_at",
+                    "updated_at",
+                    "revoked_at",
+                    "revoked_reason",
+                    "row_version",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -2137,10 +2464,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             id(key_id),
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_principal_key SET status = 'revoked', revoked_at = ?1, revoked_reason = ?2, updated_at = ?3, row_version = row_version + 1 \
-                 WHERE tenant_id = ?4 AND id = ?5 AND status <> 'revoked'",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_principal_key")
+                    .set("status", "revoked")
+                    .set("revoked_at", params[0].value().clone())
+                    .set("revoked_reason", params[1].value().clone())
+                    .set("updated_at", params[2].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[3].value().clone())
+                    .where_eq("id", params[4].value().clone())
+                    .where_ne("status", "revoked"),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -2189,13 +2523,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             }
         } else {
             let existing = tx
-                .fetch_first_async(
-                    "SELECT kind, sha256 FROM vault_icons WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                    QueryOptions::new()
-                        .bind(id(icon.tenant_id))
-                        .bind(id(icon.vault_id))
-                        .bind(text(&icon.id))
-                        .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault_icons")
+                        .select(["kind", "sha256"])
+                        .where_eq("tenant_id", id(icon.tenant_id).value().clone())
+                        .where_eq("vault_id", id(icon.vault_id).value().clone())
+                        .where_eq("id", icon.id.as_str()),
+                    RowLimit::new(1, 512).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -2217,19 +2551,35 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                     id(icon.vault_id),
                     text(&icon.id),
                 ];
-                tx.execute_async(
-                    "UPDATE vault_icons SET png_bytes = ?1, width = ?2, height = ?3 \
-                     WHERE tenant_id = ?4 AND vault_id = ?5 AND id = ?6",
-                    QueryOptions::new().bind_all(&upd),
+                tx.execute_query_async(
+                    &Update::table("vault_icons")
+                        .set("png_bytes", upd[0].value().clone())
+                        .set("width", upd[1].value().clone())
+                        .set("height", upd[2].value().clone())
+                        .where_eq("tenant_id", upd[3].value().clone())
+                        .where_eq("vault_id", upd[4].value().clone())
+                        .where_eq("id", upd[5].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
             } else {
-                tx.execute_async(
-                    "INSERT INTO vault_icons \
-                     (id, tenant_id, vault_id, kind, slug, png_bytes, width, height, sha256, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                    QueryOptions::new().bind_all(&params),
+                tx.execute_query_async(
+                    &Insert::into("vault_icons")
+                        .columns([
+                            "id",
+                            "tenant_id",
+                            "vault_id",
+                            "kind",
+                            "slug",
+                            "png_bytes",
+                            "width",
+                            "height",
+                            "sha256",
+                            "created_at",
+                        ])
+                        .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -2248,11 +2598,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), text(icon_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT * FROM vault_icons WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 262_144).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_icons")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("id", params[2].value().clone()),
+                RowLimit::new(1, 262_144).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -2264,11 +2616,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_icons WHERE tenant_id = ?1 AND vault_id = ?2 ORDER BY created_at ASC, id ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(512, 16 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_icons")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .order_asc("created_at")
+                    .order_asc("id"),
+                RowLimit::new(512, 16 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2287,23 +2642,32 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let params = [id(tenant_id), id(vault_id), text(icon_id)];
         let in_items = count_rows(
             &mut tx,
-            "SELECT count(*) AS cnt FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND icon_id = ?3 AND icon_id IS NOT NULL",
-            &params,
+            Select::from_table("vault_secrets")
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("vault_id", params[1].value().clone())
+                .where_eq("icon_id", params[2].value().clone())
+                .where_not_null("icon_id"),
         )
         .await?;
         let in_folders = count_rows(
             &mut tx,
-            "SELECT count(*) AS cnt FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND icon_id = ?3 AND icon_id IS NOT NULL",
-            &params,
+            Select::from_table("vault_folder")
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("vault_id", params[1].value().clone())
+                .where_eq("icon_id", params[2].value().clone())
+                .where_not_null("icon_id"),
         )
         .await?;
         if in_items > 0 || in_folders > 0 {
             return Err(StoreError::Conflict);
         }
         let deleted = tx
-            .execute_async(
-                "DELETE FROM vault_icons WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Delete::from("vault_icons")
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("id", params[2].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -2338,11 +2702,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_secret_tags WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 ORDER BY tag_key ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(64, 262_144).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_secret_tags")
+                    .select_all()
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("item_id", params[2].value().clone())
+                    .order_asc("tag_key"),
+                RowLimit::new(64, 262_144).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2361,35 +2728,33 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             validate_tag_value(val)?;
         }
         let mut session = self.acquire_session().await?;
-        let rows = if let Some(val) = tag_value {
-            let params = [id(tenant_id), id(vault_id), text(tag_key), text(val)];
-            session
-                .fetch_all_async(
-                    "SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
-                     JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
-                     WHERE t.tenant_id = ?1 AND t.vault_id = ?2 AND t.tag_key = ?3 AND t.has_value = 1 AND t.tag_value = ?4 \
-                       AND i.deleted_at IS NULL",
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
-                )
-                .await
-                .map_err(map_db_error)?
-        } else {
-            let params = [id(tenant_id), id(vault_id), text(tag_key)];
-            session
-                .fetch_all_async(
-                    "SELECT t.item_id FROM vault_secret_tags t INDEXED BY vault_secret_tags_lookup \
-                     JOIN vault_secrets i ON i.tenant_id = t.tenant_id AND i.vault_id = t.vault_id AND i.id = t.item_id \
-                     WHERE t.tenant_id = ?1 AND t.vault_id = ?2 AND t.tag_key = ?3 \
-                       AND i.deleted_at IS NULL",
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
-                )
-                .await
-                .map_err(map_db_error)?
-        };
+        // Let each optimizer choose the lookup index; SQLite's INDEXED BY hint
+        // is neither portable SQL nor represented by the upstream table AST.
+        let mut query = Select::from_table(tbl("vault_secret_tags").as_("t"))
+            .select_expr(qcol("t", "item_id"))
+            .inner_join(
+                tbl("vault_secrets").as_("i"),
+                qcol("i", "tenant_id")
+                    .eq(qcol("t", "tenant_id"))
+                    .and(qcol("i", "vault_id").eq(qcol("t", "vault_id")))
+                    .and(qcol("i", "id").eq(qcol("t", "item_id"))),
+            )
+            .where_eq(qcol("t", "tenant_id"), id(tenant_id).value().clone())
+            .where_eq(qcol("t", "vault_id"), id(vault_id).value().clone())
+            .where_eq(qcol("t", "tag_key"), tag_key)
+            .where_null(qcol("i", "deleted_at"));
+        if let Some(value) = tag_value {
+            query = query
+                .where_eq(qcol("t", "has_value"), 1_i64)
+                .where_eq(qcol("t", "tag_value"), value);
+        }
+        let rows = session
+            .fetch_all_query_async(
+                &query,
+                RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?,
+            )
+            .await
+            .map_err(map_db_error)?;
         let mut ids: Vec<Id> = rows
             .iter()
             .map(|r| read_id(r, "item_id"))
@@ -2419,15 +2784,29 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(secret_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT id, tenant_id, vault_id, item_id, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
-                 meta_cipher, plaintext_size, created_by_kind, created_by_id, created_at \
-                 FROM vault_secret_files \
-                 WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 \
-                 ORDER BY created_at ASC, id ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(256, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_secret_files")
+                    .select([
+                        "id",
+                        "tenant_id",
+                        "vault_id",
+                        "item_id",
+                        "dek_id",
+                        "dek_epoch",
+                        "outer_dek_id",
+                        "outer_dek_epoch",
+                        "meta_cipher",
+                        "plaintext_size",
+                        "created_by_kind",
+                        "created_by_id",
+                        "created_at",
+                    ])
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("item_id", params[2].value().clone())
+                    .order_asc("created_at")
+                    .order_asc("id"),
+                RowLimit::new(256, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2443,13 +2822,28 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), id(attachment_id)];
         let row = session
-            .fetch_first_async(
-                "SELECT id, tenant_id, vault_id, item_id, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
-                 meta_cipher, ciphertext, plaintext_size, created_by_kind, created_by_id, created_at \
-                 FROM vault_secret_files WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 20 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secret_files")
+                    .select([
+                        "id",
+                        "tenant_id",
+                        "vault_id",
+                        "item_id",
+                        "dek_id",
+                        "dek_epoch",
+                        "outer_dek_id",
+                        "outer_dek_epoch",
+                        "meta_cipher",
+                        "ciphertext",
+                        "plaintext_size",
+                        "created_by_kind",
+                        "created_by_id",
+                        "created_at",
+                    ])
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone())
+                    .where_eq("id", params[2].value().clone()),
+                RowLimit::new(1, 20 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -2469,22 +2863,31 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         let params = [id(tenant_id), id(vault_id), id(attachment_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT i.folder_id \
-                 FROM vault_secret_files f \
-                 JOIN vault_secrets i ON i.tenant_id = f.tenant_id AND i.vault_id = f.vault_id AND i.id = f.item_id \
-                 WHERE f.tenant_id = ?1 AND f.vault_id = ?2 AND f.id = ?3",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table(tbl("vault_secret_files").as_("f"))
+                    .select_expr(qcol("i", "folder_id"))
+                    .inner_join(
+                        tbl("vault_secrets").as_("i"),
+                        qcol("i", "tenant_id")
+                            .eq(qcol("f", "tenant_id"))
+                            .and(qcol("i", "vault_id").eq(qcol("f", "vault_id")))
+                            .and(qcol("i", "id").eq(qcol("f", "item_id"))),
+                    )
+                    .where_eq(qcol("f", "tenant_id"), params[0].value().clone())
+                    .where_eq(qcol("f", "vault_id"), params[1].value().clone())
+                    .where_eq(qcol("f", "id"), params[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
             .ok_or(StoreError::NotFound)?;
         let folder_id = read_opt_id(&existing, "folder_id")?;
-        tx.execute_async(
-            "DELETE FROM vault_secret_files WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Delete::from("vault_secret_files")
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("vault_id", params[1].value().clone())
+                .where_eq("id", params[2].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -2529,15 +2932,29 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id), bytes(rp_id_hmac), ts_p(now)?];
         let rows = session
-            .fetch_all_async(
-                "SELECT i.* FROM vault_passkey_index idx \
-                 JOIN vault_secrets i ON i.tenant_id = idx.tenant_id AND i.vault_id = idx.vault_id AND i.id = idx.item_id \
-                 WHERE idx.tenant_id = ?1 AND idx.vault_id = ?2 AND idx.rp_id_hmac = ?3 \
-                   AND i.deleted_at IS NULL AND i.disabled = 0 AND (i.expires_at IS NULL OR i.expires_at > ?4) \
-                 ORDER BY i.updated_at DESC, i.id DESC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table(tbl("vault_passkey_index").as_("idx"))
+                    .select_table_all("i")
+                    .inner_join(
+                        tbl("vault_secrets").as_("i"),
+                        qcol("i", "tenant_id")
+                            .eq(qcol("idx", "tenant_id"))
+                            .and(qcol("i", "vault_id").eq(qcol("idx", "vault_id")))
+                            .and(qcol("i", "id").eq(qcol("idx", "item_id"))),
+                    )
+                    .where_eq(qcol("idx", "tenant_id"), params[0].value().clone())
+                    .where_eq(qcol("idx", "vault_id"), params[1].value().clone())
+                    .where_eq(qcol("idx", "rp_id_hmac"), params[2].value().clone())
+                    .where_null(qcol("i", "deleted_at"))
+                    .where_eq(qcol("i", "disabled"), 0_i64)
+                    .where_expr(
+                        qcol("i", "expires_at")
+                            .is_null()
+                            .or(qcol("i", "expires_at").gt(params[3].value().clone())),
+                    )
+                    .order_desc(qcol("i", "updated_at"))
+                    .order_desc(qcol("i", "id")),
+                RowLimit::new(512, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2564,17 +2981,19 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     ) -> Result<Vec<VaultAgentPolicy>, StoreError> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
-        let sql = if include_revoked {
-            "SELECT * FROM vault_agent_policy WHERE tenant_id = ?1 AND vault_id = ?2 ORDER BY created_at ASC, id ASC"
-        } else {
-            "SELECT * FROM vault_agent_policy WHERE tenant_id = ?1 AND vault_id = ?2 AND revoked_at IS NULL ORDER BY created_at ASC, id ASC"
-        };
+        let mut query = Select::from_table("vault_agent_policy")
+            .select_all()
+            .where_eq("tenant_id", params[0].value().clone())
+            .where_eq("vault_id", params[1].value().clone())
+            .order_asc("created_at")
+            .order_asc("id");
+        if !include_revoked {
+            query = query.where_null("revoked_at");
+        }
         let rows = session
-            .fetch_all_async(
-                sql,
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &query,
+                RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2602,10 +3021,17 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_agent_policy SET revoked_at = ?1, updated_at = ?2, row_version = row_version + 1 \
-                 WHERE tenant_id = ?3 AND vault_id = ?4 AND id = ?5 AND revoked_at IS NULL AND row_version = ?6",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_agent_policy")
+                    .set("revoked_at", params[0].value().clone())
+                    .set("updated_at", params[1].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[2].value().clone())
+                    .where_eq("vault_id", params[3].value().clone())
+                    .where_eq("id", params[4].value().clone())
+                    .where_null("revoked_at")
+                    .where_eq("row_version", params[5].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -2652,17 +3078,19 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
     ) -> Result<Vec<VaultAgentToken>, StoreError> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
-        let sql = if include_revoked {
-            "SELECT * FROM vault_agent_token WHERE tenant_id = ?1 AND vault_id = ?2 ORDER BY created_at ASC, id ASC"
-        } else {
-            "SELECT * FROM vault_agent_token WHERE tenant_id = ?1 AND vault_id = ?2 AND revoked_at IS NULL ORDER BY created_at ASC, id ASC"
-        };
+        let mut query = Select::from_table("vault_agent_token")
+            .select_all()
+            .where_eq("tenant_id", params[0].value().clone())
+            .where_eq("vault_id", params[1].value().clone())
+            .order_asc("created_at")
+            .order_asc("id");
+        if !include_revoked {
+            query = query.where_null("revoked_at");
+        }
         let rows = session
-            .fetch_all_async(
-                sql,
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(1024, 2 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &query,
+                RowLimit::new(1024, 2 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -2688,10 +3116,16 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_agent_token SET revoked_at = ?1, row_version = row_version + 1 \
-                 WHERE tenant_id = ?2 AND vault_id = ?3 AND id = ?4 AND revoked_at IS NULL AND row_version = ?5",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_agent_token")
+                    .set("revoked_at", params[0].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[1].value().clone())
+                    .where_eq("vault_id", params[2].value().clone())
+                    .where_eq("id", params[3].value().clone())
+                    .where_null("revoked_at")
+                    .where_eq("row_version", params[4].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -2772,12 +3206,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         check_write_policy_guards_tx(&mut tx, tenant_id, vault_id).await?;
         let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_secrets \
-                 WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select(["folder_id", "item_kind", "deleted_at", "row_version"])
+                    .where_eq("tenant_id", lookup[0].value().clone())
+                    .where_eq("vault_id", lookup[1].value().clone())
+                    .where_eq("id", lookup[2].value().clone()),
+                RowLimit::new(1, 512).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -2800,11 +3235,18 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_secrets \
-                 SET icon_id = ?1, metadata_cipher = ?2, updated_at = ?3, row_version = row_version + 1 \
-                 WHERE tenant_id = ?4 AND vault_id = ?5 AND id = ?6 AND deleted_at IS NULL AND row_version = ?7",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_secrets")
+                    .set("icon_id", params[0].value().clone())
+                    .set("metadata_cipher", params[1].value().clone())
+                    .set("updated_at", params[2].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[3].value().clone())
+                    .where_eq("vault_id", params[4].value().clone())
+                    .where_eq("id", params[5].value().clone())
+                    .where_null("deleted_at")
+                    .where_eq("row_version", params[6].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -2851,11 +3293,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         check_write_policy_guards_tx(&mut tx, tenant_id, vault_id).await?;
         let lookup = [id(tenant_id), id(vault_id), id(folder_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_folder")
+                    .select(["deleted_at", "row_version"])
+                    .where_eq("tenant_id", lookup[0].value().clone())
+                    .where_eq("vault_id", lookup[1].value().clone())
+                    .where_eq("id", lookup[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -2875,11 +3319,18 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_folder \
-                 SET icon_id = ?1, label_cipher = ?2, updated_at = ?3, row_version = row_version + 1 \
-                 WHERE tenant_id = ?4 AND vault_id = ?5 AND id = ?6 AND deleted_at IS NULL AND row_version = ?7",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_folder")
+                    .set("icon_id", params[0].value().clone())
+                    .set("label_cipher", params[1].value().clone())
+                    .set("updated_at", params[2].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[3].value().clone())
+                    .where_eq("vault_id", params[4].value().clone())
+                    .where_eq("id", params[5].value().clone())
+                    .where_null("deleted_at")
+                    .where_eq("row_version", params[6].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -2924,12 +3375,13 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         check_write_policy_guards_tx(&mut tx, tenant_id, vault_id).await?;
         let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
         let existing = tx
-            .fetch_first_async(
-                "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_secrets \
-                 WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&lookup)
-                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secrets")
+                    .select(["folder_id", "item_kind", "deleted_at", "row_version"])
+                    .where_eq("tenant_id", lookup[0].value().clone())
+                    .where_eq("vault_id", lookup[1].value().clone())
+                    .where_eq("id", lookup[2].value().clone()),
+                RowLimit::new(1, 512).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -2953,11 +3405,19 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_secrets \
-                 SET disabled = ?1, expires_at = ?2, metadata_cipher = ?3, updated_at = ?4, row_version = row_version + 1 \
-                 WHERE tenant_id = ?5 AND vault_id = ?6 AND id = ?7 AND deleted_at IS NULL AND row_version = ?8",
-                QueryOptions::new().bind_all(&params),
+            .execute_query_async(
+                &Update::table("vault_secrets")
+                    .set("disabled", params[0].value().clone())
+                    .set("expires_at", params[1].value().clone())
+                    .set("metadata_cipher", params[2].value().clone())
+                    .set("updated_at", params[3].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", params[4].value().clone())
+                    .where_eq("vault_id", params[5].value().clone())
+                    .where_eq("id", params[6].value().clone())
+                    .where_null("deleted_at")
+                    .where_eq("row_version", params[7].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -3000,27 +3460,33 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             text(&hint.hint_json),
             ts_p(now)?,
         ];
+        let insert = Insert::into("vault_local_factor_hint")
+            .columns([
+                "slot_id",
+                "factor_idx",
+                "factor_kind",
+                "hint_json",
+                "updated_at",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>());
         if tx.dialect().supports_on_conflict() {
-            tx.execute_async(
-                "INSERT INTO vault_local_factor_hint \
-                 (slot_id, factor_idx, factor_kind, hint_json, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) \
-                 ON CONFLICT(slot_id, factor_idx) DO UPDATE SET \
-                  factor_kind = excluded.factor_kind, \
-                  hint_json = excluded.hint_json, \
-                  updated_at = excluded.updated_at",
-                QueryOptions::new().bind_all(&params),
+            tx.execute_query_async(
+                &insert.upsert(
+                    ["slot_id", "factor_idx"],
+                    ["factor_kind", "hint_json", "updated_at"],
+                ),
+                None,
             )
             .await
             .map_err(map_db_error)?;
         } else {
             let exists = tx
-                .fetch_first_async(
-                    "SELECT 1 AS ok FROM vault_local_factor_hint WHERE slot_id = ?1 AND factor_idx = ?2",
-                    QueryOptions::new()
-                        .bind(id(hint.slot_id))
-                        .bind(i64_p(i64::from(hint.factor_idx)))
-                        .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault_local_factor_hint")
+                        .select_expr(1_i64)
+                        .where_eq("slot_id", params[0].value().clone())
+                        .where_eq("factor_idx", params[1].value().clone()),
+                    RowLimit::new(1, 128).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -3033,22 +3499,21 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
                     id(hint.slot_id),
                     i64_p(i64::from(hint.factor_idx)),
                 ];
-                tx.execute_async(
-                    "UPDATE vault_local_factor_hint SET factor_kind = ?1, hint_json = ?2, updated_at = ?3 \
-                     WHERE slot_id = ?4 AND factor_idx = ?5",
-                    QueryOptions::new().bind_all(&upd),
+                tx.execute_query_async(
+                    &Update::table("vault_local_factor_hint")
+                        .set("factor_kind", upd[0].value().clone())
+                        .set("hint_json", upd[1].value().clone())
+                        .set("updated_at", upd[2].value().clone())
+                        .where_eq("slot_id", upd[3].value().clone())
+                        .where_eq("factor_idx", upd[4].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
             } else {
-                tx.execute_async(
-                    "INSERT INTO vault_local_factor_hint \
-                     (slot_id, factor_idx, factor_kind, hint_json, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    QueryOptions::new().bind_all(&params),
-                )
-                .await
-                .map_err(map_db_error)?;
+                tx.execute_query_async(&insert, None)
+                    .await
+                    .map_err(map_db_error)?;
             }
         }
         tx.commit_async().await.map_err(map_db_error)
@@ -3061,11 +3526,12 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(slot_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT * FROM vault_local_factor_hint WHERE slot_id = ?1 ORDER BY factor_idx ASC",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(8, 32_768).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_local_factor_hint")
+                    .select_all()
+                    .where_eq("slot_id", params[0].value().clone())
+                    .order_asc("factor_idx"),
+                RowLimit::new(8, 32_768).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -3113,11 +3579,12 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let params = [id(tenant_id), id(vault_id)];
         let rows = session
-            .fetch_all_async(
-                "SELECT item_id, key_usage, key_kind FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2",
-                QueryOptions::new()
-                    .bind_all(&params)
-                    .limit(RowLimit::new(8192, 4 * 1024 * 1024).map_err(map_db_error)?),
+            .fetch_all_query_async(
+                &Select::from_table("vault_key_meta")
+                    .select(["item_id", "key_usage", "key_kind"])
+                    .where_eq("tenant_id", params[0].value().clone())
+                    .where_eq("vault_id", params[1].value().clone()),
+                RowLimit::new(8192, 4 * 1024 * 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -3163,11 +3630,13 @@ async fn load_policy_in_tx(
 ) -> Result<Option<VaultEncryptionPolicy>, StoreError> {
     let params = [id(tenant_id), text(scope_kind.as_str()), id(scope_id)];
     let row = tx
-        .fetch_first_async(
-            "SELECT * FROM vault_encryption_policy WHERE tenant_id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
-            QueryOptions::new()
-                .bind_all(&params)
-                .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_encryption_policy")
+                .select_all()
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("scope_kind", params[1].value().clone())
+                .where_eq("scope_id", params[2].value().clone()),
+            RowLimit::new(1, 4096).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -3197,14 +3666,20 @@ async fn verify_escrow_slot_present(
     };
     let params = [id(tenant_id), id(rkey_id), ts_p(now)?];
     let row = tx
-        .fetch_first_async(
-            "SELECT id FROM vault_principal_key \
-             WHERE tenant_id = ?1 AND id = ?2 AND principal_kind = 'org_escrow' \
-               AND principal_id = tenant_id AND status = 'active' \
-               AND (expires_at IS NULL OR expires_at > ?3)",
-            QueryOptions::new()
-                .bind_all(&params)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_principal_key")
+                .select("id")
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("id", params[1].value().clone())
+                .where_eq("principal_kind", "org_escrow")
+                .where_eq("principal_id", col("tenant_id"))
+                .where_eq("status", "active")
+                .where_expr(
+                    col("expires_at")
+                        .is_null()
+                        .or(col("expires_at").gt(params[2].value().clone())),
+                ),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -3236,12 +3711,33 @@ async fn insert_key_slot_row_tx(
         opt_ts_p(slot.revoked_at)?,
         u64_p(slot.row_version)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_key_slot \
-         (id, tenant_id, vault_id, slot_layer, dek_id, dek_epoch, principal_kind, principal_id, \
-          recipient_key_id, wrapped_dek, status, expires_at, created_at, updated_at, revoked_at, row_version) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        QueryOptions::new().bind_all(&slot_params),
+    tx.execute_query_async(
+        &Insert::into("vault_key_slot")
+            .columns([
+                "id",
+                "tenant_id",
+                "vault_id",
+                "slot_layer",
+                "dek_id",
+                "dek_epoch",
+                "principal_kind",
+                "principal_id",
+                "recipient_key_id",
+                "wrapped_dek",
+                "status",
+                "expires_at",
+                "created_at",
+                "updated_at",
+                "revoked_at",
+                "row_version",
+            ])
+            .values(
+                slot_params
+                    .iter()
+                    .map(|p| p.value().clone())
+                    .collect::<Vec<_>>(),
+            ),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -3263,11 +3759,13 @@ async fn compute_folder_subtree_depth(
         for fid in frontier {
             let params = [id(tenant_id), id(vault_id), id(fid)];
             let rows = tx
-                .fetch_all_async(
-                    "SELECT id FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND parent_id = ?3",
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
+                .fetch_all_query_async(
+                    &Select::from_table("vault_folder")
+                        .select("id")
+                        .where_eq("tenant_id", params[0].value().clone())
+                        .where_eq("vault_id", params[1].value().clone())
+                        .where_eq("parent_id", params[2].value().clone()),
+                    RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -3385,6 +3883,7 @@ fn validate_rotated_slots(req: &RotateVaultDekRequest) -> Result<(), StoreError>
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn insert_vault_tx(
     tx: &mut DialectTx<'_>,
     vault: &Vault,
@@ -3454,13 +3953,34 @@ async fn insert_vault_tx(
         opt_ts_p(vault.deleted_at)?,
         u64_p(vault.row_version)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault \
-         (id, tenant_id, vault_kind, owner_kind, owner_id, slug, name, description, encryption_mode, \
-          current_dek_id, current_dek_epoch, outer_dek_id, outer_dek_epoch, rekey_required, sync_seq, min_sync_seq, \
-          created_by_kind, created_by_id, created_at, updated_at, deleted_at, row_version) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
-        QueryOptions::new().bind_all(&params),
+    tx.execute_query_async(
+        &Insert::into("vault")
+            .columns([
+                "id",
+                "tenant_id",
+                "vault_kind",
+                "owner_kind",
+                "owner_id",
+                "slug",
+                "name",
+                "description",
+                "encryption_mode",
+                "current_dek_id",
+                "current_dek_epoch",
+                "outer_dek_id",
+                "outer_dek_epoch",
+                "rekey_required",
+                "sync_seq",
+                "min_sync_seq",
+                "created_by_kind",
+                "created_by_id",
+                "created_at",
+                "updated_at",
+                "deleted_at",
+                "row_version",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -3483,12 +4003,18 @@ async fn rotate_vault_dek_tx(
     validate_rotated_slots(&req)?;
     let lookup = [id(req.tenant_id), id(req.vault_id)];
     let row = tx
-        .fetch_first_async(
-            "SELECT owner_kind, encryption_mode, current_dek_epoch, row_version \
-             FROM vault WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault")
+                .select([
+                    "owner_kind",
+                    "encryption_mode",
+                    "current_dek_epoch",
+                    "row_version",
+                ])
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("id", lookup[1].value().clone())
+                .where_null("deleted_at"),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -3532,16 +4058,23 @@ async fn rotate_vault_dek_tx(
         id(req.vault_id),
         u64_p(req.expected_row_version)?,
     ];
+    let update = Update::table("vault")
+        .set("current_dek_id", upd_vault[0].value().clone())
+        .set("current_dek_epoch", upd_vault[1].value().clone())
+        .set("rekey_required", 0_i64)
+        .set("sync_seq", col("sync_seq").plus(1_i64))
+        .set("updated_at", upd_vault[2].value().clone())
+        .set("row_version", col("row_version").plus(1_i64))
+        .where_eq("tenant_id", upd_vault[3].value().clone())
+        .where_eq("id", upd_vault[4].value().clone())
+        .where_null("deleted_at")
+        .where_eq("row_version", upd_vault[5].value().clone());
     let sync_seq = match tx.dialect() {
         SqlDialect::Sqlite | SqlDialect::Postgres | SqlDialect::LibSql | SqlDialect::D1 => {
             let ret = tx
-                .fetch_first_async(
-                    "UPDATE vault SET current_dek_id = ?1, current_dek_epoch = ?2, rekey_required = 0, \
-                     sync_seq = sync_seq + 1, updated_at = ?3, row_version = row_version + 1 \
-                     WHERE tenant_id = ?4 AND id = ?5 AND deleted_at IS NULL AND row_version = ?6 RETURNING sync_seq",
-                    QueryOptions::new()
-                        .bind_all(&upd_vault)
-                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &update.returning("sync_seq"),
+                    RowLimit::new(1, 256).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -3566,12 +4099,7 @@ async fn rotate_vault_dek_tx(
         }
         SqlDialect::MySql | SqlDialect::MariaDb => {
             let affected = tx
-                .execute_async(
-                    "UPDATE vault SET current_dek_id = ?1, current_dek_epoch = ?2, rekey_required = 0, \
-                     sync_seq = sync_seq + 1, updated_at = ?3, row_version = row_version + 1 \
-                     WHERE tenant_id = ?4 AND id = ?5 AND deleted_at IS NULL AND row_version = ?6",
-                    QueryOptions::new().bind_all(&upd_vault),
-                )
+                .execute_query_async(&update, None)
                 .await
                 .map_err(map_db_error)?;
             if affected == 0 {
@@ -3579,11 +4107,12 @@ async fn rotate_vault_dek_tx(
             }
             let sel = [id(req.tenant_id), id(req.vault_id)];
             let ret = tx
-                .fetch_first_async(
-                    "SELECT sync_seq FROM vault WHERE tenant_id = ?1 AND id = ?2",
-                    QueryOptions::new()
-                        .bind_all(&sel)
-                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+                .fetch_first_query_async(
+                    &Select::from_table("vault")
+                        .select("sync_seq")
+                        .where_eq("tenant_id", sel[0].value().clone())
+                        .where_eq("id", sel[1].value().clone()),
+                    RowLimit::new(1, 256).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?
@@ -3604,10 +4133,17 @@ async fn rotate_vault_dek_tx(
         id(req.vault_id),
         i64_p(i64::from(req.new_dek_epoch)),
     ];
-    tx.execute_async(
-        "UPDATE vault_key_slot SET status = 'rotated', updated_at = ?1, row_version = row_version + 1 \
-         WHERE tenant_id = ?2 AND vault_id = ?3 AND slot_layer = 'vault_dek' AND dek_epoch < ?4 AND status = 'active'",
-        QueryOptions::new().bind_all(&rotate_old),
+    tx.execute_query_async(
+        &Update::table("vault_key_slot")
+            .set("status", "rotated")
+            .set("updated_at", rotate_old[0].value().clone())
+            .set("row_version", col("row_version").plus(1_i64))
+            .where_eq("tenant_id", rotate_old[1].value().clone())
+            .where_eq("vault_id", rotate_old[2].value().clone())
+            .where_eq("slot_layer", "vault_dek")
+            .where_lt("dek_epoch", rotate_old[3].value().clone())
+            .where_eq("status", "active"),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -3638,11 +4174,13 @@ async fn check_write_policy_guards_tx(
 ) -> Result<(), StoreError> {
     let v_params = [id(tenant_id), id(vault_id)];
     let v_row = tx
-        .fetch_first_async(
-            "SELECT owner_kind, encryption_mode, rekey_required FROM vault WHERE tenant_id = ?1 AND id = ?2 AND deleted_at IS NULL",
-            QueryOptions::new()
-                .bind_all(&v_params)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault")
+                .select(["owner_kind", "encryption_mode", "rekey_required"])
+                .where_eq("tenant_id", v_params[0].value().clone())
+                .where_eq("id", v_params[1].value().clone())
+                .where_null("deleted_at"),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -3655,11 +4193,13 @@ async fn check_write_policy_guards_tx(
 
     let pol_params = [id(tenant_id), id(tenant_id)];
     let pol_row = tx
-        .fetch_first_async(
-            "SELECT * FROM vault_encryption_policy WHERE tenant_id = ?1 AND scope_kind = 'tenant' AND scope_id = ?2",
-            QueryOptions::new()
-                .bind_all(&pol_params)
-                .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_encryption_policy")
+                .select_all()
+                .where_eq("tenant_id", pol_params[0].value().clone())
+                .where_eq("scope_kind", "tenant")
+                .where_eq("scope_id", pol_params[1].value().clone()),
+            RowLimit::new(1, 4096).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -3679,6 +4219,7 @@ async fn check_write_policy_guards_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn create_secret_tx(
     tx: &mut DialectTx<'_>,
     req: CreateSecretRequest,
@@ -3727,13 +4268,40 @@ async fn create_secret_tx(
         ts_p(req.secret.updated_at)?,
         u64_p(req.secret.row_version)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_secrets \
-         (id, tenant_id, vault_id, folder_id, item_kind, path, title, icon_id, metadata_cipher, current_version_id, \
-          current_version_num, dek_epoch, outer_dek_epoch, disabled, expires_at, deleted_at, created_by_kind, \
-          created_by_id, updated_by_kind, updated_by_id, created_at, updated_at, row_version) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
-        QueryOptions::new().bind_all(&secret_params),
+    tx.execute_query_async(
+        &Insert::into("vault_secrets")
+            .columns([
+                "id",
+                "tenant_id",
+                "vault_id",
+                "folder_id",
+                "item_kind",
+                "path",
+                "title",
+                "icon_id",
+                "metadata_cipher",
+                "current_version_id",
+                "current_version_num",
+                "dek_epoch",
+                "outer_dek_epoch",
+                "disabled",
+                "expires_at",
+                "deleted_at",
+                "created_by_kind",
+                "created_by_id",
+                "updated_by_kind",
+                "updated_by_id",
+                "created_at",
+                "updated_at",
+                "row_version",
+            ])
+            .values(
+                secret_params
+                    .iter()
+                    .map(|p| p.value().clone())
+                    .collect::<Vec<_>>(),
+            ),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -3810,15 +4378,14 @@ async fn upsert_passkey_index_tx(
         }
     } else {
         let exists = tx
-            .fetch_first_async(
-                "SELECT 1 AS ok FROM vault_passkey_index \
-                 WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 AND cred_id_hmac = ?4",
-                QueryOptions::new()
-                    .bind(id(index.tenant_id))
-                    .bind(id(index.vault_id))
-                    .bind(id(index.secret_id))
-                    .bind(bytes(&index.cred_id_hmac))
-                    .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_passkey_index")
+                    .select_expr(1_i64)
+                    .where_eq("tenant_id", id(index.tenant_id).value().clone())
+                    .where_eq("vault_id", id(index.vault_id).value().clone())
+                    .where_eq("item_id", id(index.secret_id).value().clone())
+                    .where_eq("cred_id_hmac", index.cred_id_hmac.as_slice()),
+                RowLimit::new(1, 128).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -3832,19 +4399,29 @@ async fn upsert_passkey_index_tx(
                 id(index.secret_id),
                 bytes(&index.cred_id_hmac),
             ];
-            tx.execute_async(
-                "UPDATE vault_passkey_index SET dek_epoch = ?1, rp_id_hmac = ?2 \
-                 WHERE tenant_id = ?3 AND vault_id = ?4 AND item_id = ?5 AND cred_id_hmac = ?6",
-                QueryOptions::new().bind_all(&upd),
+            tx.execute_query_async(
+                &Update::table("vault_passkey_index")
+                    .set("dek_epoch", upd[0].value().clone())
+                    .set("rp_id_hmac", upd[1].value().clone())
+                    .where_eq("tenant_id", upd[2].value().clone())
+                    .where_eq("vault_id", upd[3].value().clone())
+                    .where_eq("item_id", upd[4].value().clone())
+                    .where_eq("cred_id_hmac", upd[5].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
         } else {
-            tx.execute_async(
-                "INSERT INTO vault_passkey_index \
-                 (item_id, tenant_id, vault_id, item_kind, dek_epoch, rp_id_hmac, cred_id_hmac) \
-                 VALUES (?1, ?2, ?3, 'passkey', ?4, ?5, ?6)",
-                QueryOptions::new().bind_all(&params),
+            tx.execute_query_async(
+                &Insert::into("vault_passkey_index")
+                    .set("item_id", params[0].value().clone())
+                    .set("tenant_id", params[1].value().clone())
+                    .set("vault_id", params[2].value().clone())
+                    .set("item_kind", "passkey")
+                    .set("dek_epoch", params[3].value().clone())
+                    .set("rp_id_hmac", params[4].value().clone())
+                    .set("cred_id_hmac", params[5].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -3856,10 +4433,13 @@ async fn upsert_passkey_index_tx(
         id(index.secret_id),
         i64_p(i64::from(index.dek_epoch)),
     ];
-    tx.execute_async(
-        "DELETE FROM vault_passkey_index \
-         WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 AND dek_epoch < ?4",
-        QueryOptions::new().bind_all(&prune_params),
+    tx.execute_query_async(
+        &Delete::from("vault_passkey_index")
+            .where_eq("tenant_id", prune_params[0].value().clone())
+            .where_eq("vault_id", prune_params[1].value().clone())
+            .where_eq("item_id", prune_params[2].value().clone())
+            .where_lt("dek_epoch", prune_params[3].value().clone()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -3874,11 +4454,13 @@ async fn ensure_key_secret_not_revoked_tx(
 ) -> Result<(), StoreError> {
     let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
     let km_row = tx
-        .fetch_first_async(
-            "SELECT revoked_at FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_key_meta")
+                .select("revoked_at")
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("vault_id", lookup[1].value().clone())
+                .where_eq("item_id", lookup[2].value().clone()),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -3889,6 +4471,7 @@ async fn ensure_key_secret_not_revoked_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn put_secret_version_tx(
     tx: &mut DialectTx<'_>,
     req: PutSecretVersionRequest,
@@ -3896,12 +4479,18 @@ async fn put_secret_version_tx(
     check_write_policy_guards_tx(tx, req.tenant_id, req.vault_id).await?;
     let lookup = [id(req.tenant_id), id(req.vault_id), id(req.secret_id)];
     let existing = tx
-        .fetch_first_async(
-            "SELECT item_kind, current_version_num, deleted_at, row_version FROM vault_secrets \
-             WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select([
+                    "item_kind",
+                    "current_version_num",
+                    "deleted_at",
+                    "row_version",
+                ])
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("vault_id", lookup[1].value().clone())
+                .where_eq("id", lookup[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -3953,13 +4542,32 @@ async fn put_secret_version_tx(
         u64_p(req.expected_row_version)?,
     ];
     let affected = tx
-        .execute_async(
-            "UPDATE vault_secrets SET \
-             folder_id = ?1, path = ?2, title = ?3, metadata_cipher = ?4, current_version_id = ?5, \
-             current_version_num = ?6, dek_epoch = ?7, outer_dek_epoch = ?8, updated_by_kind = ?9, \
-             updated_by_id = ?10, updated_at = ?11, row_version = row_version + 1 \
-             WHERE tenant_id = ?12 AND vault_id = ?13 AND id = ?14 AND deleted_at IS NULL AND row_version = ?15",
-            QueryOptions::new().bind_all(&upd_params),
+        .execute_query_async(
+            &Update::table("vault_secrets")
+                .set_all(
+                    [
+                        "folder_id",
+                        "path",
+                        "title",
+                        "metadata_cipher",
+                        "current_version_id",
+                        "current_version_num",
+                        "dek_epoch",
+                        "outer_dek_epoch",
+                        "updated_by_kind",
+                        "updated_by_id",
+                        "updated_at",
+                    ]
+                    .into_iter()
+                    .zip(upd_params[..11].iter().map(|p| p.value().clone())),
+                )
+                .set("row_version", col("row_version").plus(1_i64))
+                .where_eq("tenant_id", upd_params[11].value().clone())
+                .where_eq("vault_id", upd_params[12].value().clone())
+                .where_eq("id", upd_params[13].value().clone())
+                .where_null("deleted_at")
+                .where_eq("row_version", upd_params[14].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -4026,12 +4634,32 @@ async fn insert_version_tx(
         opt_id(ver.created_by_id),
         ts_p(ver.created_at)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_secret_versions \
-         (id, tenant_id, vault_id, item_id, item_kind, version_num, dek_id, dek_epoch, \
-          outer_dek_id, outer_dek_epoch, ciphertext, field_manifest, created_by_kind, created_by_id, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        QueryOptions::new().bind_all(&ver_params),
+    tx.execute_query_async(
+        &Insert::into("vault_secret_versions")
+            .columns([
+                "id",
+                "tenant_id",
+                "vault_id",
+                "item_id",
+                "item_kind",
+                "version_num",
+                "dek_id",
+                "dek_epoch",
+                "outer_dek_id",
+                "outer_dek_epoch",
+                "ciphertext",
+                "field_manifest",
+                "created_by_kind",
+                "created_by_id",
+                "created_at",
+            ])
+            .values(
+                ver_params
+                    .iter()
+                    .map(|p| p.value().clone())
+                    .collect::<Vec<_>>(),
+            ),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -4048,14 +4676,20 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
             id(km.secret_id),
         ];
         let blocking = tx
-            .fetch_first_async(
-                "SELECT 1 FROM vault_secret_links \
-                 WHERE tenant_id = ?1 AND vault_id = ?2 \
-                   AND ((source_id = ?3 AND link_kind = 'passphrase') \
-                     OR (target_id = ?4 AND link_kind IN ('cert_key', 'login_ssh_key')))",
-                QueryOptions::new()
-                    .bind_all(&vis_params)
-                    .limit(RowLimit::new(1, 64).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secret_links")
+                    .select_expr(1_i64)
+                    .where_eq("tenant_id", vis_params[0].value().clone())
+                    .where_eq("vault_id", vis_params[1].value().clone())
+                    .where_expr(
+                        col("source_id")
+                            .eq(vis_params[2].value().clone())
+                            .and(col("link_kind").eq("passphrase"))
+                            .or(col("target_id")
+                                .eq(vis_params[3].value().clone())
+                                .and(col("link_kind").in_list(["cert_key", "login_ssh_key"]))),
+                    ),
+                RowLimit::new(1, 64).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -4066,12 +4700,14 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
     if km.key_usage != KeyUsage::Ssh {
         let ssh_params = [id(km.tenant_id), id(km.vault_id), id(km.secret_id)];
         let blocking = tx
-            .fetch_first_async(
-                "SELECT 1 FROM vault_secret_links \
-                 WHERE tenant_id = ?1 AND vault_id = ?2 AND target_id = ?3 AND link_kind = 'login_ssh_key'",
-                QueryOptions::new()
-                    .bind_all(&ssh_params)
-                    .limit(RowLimit::new(1, 64).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_secret_links")
+                    .select_expr(1_i64)
+                    .where_eq("tenant_id", ssh_params[0].value().clone())
+                    .where_eq("vault_id", ssh_params[1].value().clone())
+                    .where_eq("target_id", ssh_params[2].value().clone())
+                    .where_eq("link_kind", "login_ssh_key"),
+                RowLimit::new(1, 64).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -4114,11 +4750,11 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
         }
     } else {
         let existing = tx
-            .fetch_first_async(
-                "SELECT tenant_id, vault_id FROM vault_key_meta WHERE item_id = ?1",
-                QueryOptions::new()
-                    .bind(id(km.secret_id))
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_meta")
+                    .select(["tenant_id", "vault_id"])
+                    .where_eq("item_id", id(km.secret_id).value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -4142,12 +4778,27 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
                 id(km.vault_id),
             ];
             let affected = tx
-                .execute_async(
-                    "UPDATE vault_key_meta SET \
-                      key_usage = ?1, key_kind = ?2, visibility = ?3, algorithm = ?4, fingerprint = ?5, \
-                      public_blob = ?6, comment = ?7, updated_at = ?8, row_version = row_version + 1 \
-                     WHERE item_id = ?9 AND tenant_id = ?10 AND vault_id = ?11",
-                    QueryOptions::new().bind_all(&upd),
+                .execute_query_async(
+                    &Update::table("vault_key_meta")
+                        .set_all(
+                            [
+                                "key_usage",
+                                "key_kind",
+                                "visibility",
+                                "algorithm",
+                                "fingerprint",
+                                "public_blob",
+                                "comment",
+                                "updated_at",
+                            ]
+                            .into_iter()
+                            .zip(upd[..8].iter().map(|p| p.value().clone())),
+                        )
+                        .set("row_version", col("row_version").plus(1_i64))
+                        .where_eq("item_id", upd[8].value().clone())
+                        .where_eq("tenant_id", upd[9].value().clone())
+                        .where_eq("vault_id", upd[10].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -4155,11 +4806,26 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
                 return Err(StoreError::Conflict);
             }
         } else {
-            tx.execute_async(
-                "INSERT INTO vault_key_meta \
-                 (item_id, tenant_id, vault_id, item_kind, key_usage, key_kind, visibility, algorithm, fingerprint, public_blob, comment, revoked_at, updated_at, row_version) \
-                 VALUES (?1, ?2, ?3, 'key', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                QueryOptions::new().bind_all(&params),
+            tx.execute_query_async(
+                &Insert::into("vault_key_meta")
+                    .columns([
+                        "item_id",
+                        "tenant_id",
+                        "vault_id",
+                        "key_usage",
+                        "key_kind",
+                        "visibility",
+                        "algorithm",
+                        "fingerprint",
+                        "public_blob",
+                        "comment",
+                        "revoked_at",
+                        "updated_at",
+                        "row_version",
+                    ])
+                    .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>())
+                    .set("item_kind", "key"),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -4168,6 +4834,7 @@ async fn upsert_key_meta_tx(tx: &mut DialectTx<'_>, km: &VaultKeyMeta) -> Result
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn upsert_cert_meta_tx(tx: &mut DialectTx<'_>, cm: &VaultCertMeta) -> Result<(), StoreError> {
     let params = [
         id(cm.secret_id),
@@ -4202,11 +4869,11 @@ async fn upsert_cert_meta_tx(tx: &mut DialectTx<'_>, cm: &VaultCertMeta) -> Resu
         }
     } else {
         let existing = tx
-            .fetch_first_async(
-                "SELECT tenant_id, vault_id FROM vault_cert_meta WHERE item_id = ?1",
-                QueryOptions::new()
-                    .bind(id(cm.secret_id))
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_cert_meta")
+                    .select(["tenant_id", "vault_id"])
+                    .where_eq("item_id", id(cm.secret_id).value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -4229,21 +4896,48 @@ async fn upsert_cert_meta_tx(tx: &mut DialectTx<'_>, cm: &VaultCertMeta) -> Resu
                 id(cm.tenant_id),
                 id(cm.vault_id),
             ];
-            tx.execute_async(
-                "UPDATE vault_cert_meta SET \
-                  encoding = ?1, fingerprint = ?2, subject = ?3, issuer = ?4, serial = ?5, \
-                  not_before = ?6, not_after = ?7, updated_at = ?8 \
-                 WHERE item_id = ?9 AND tenant_id = ?10 AND vault_id = ?11",
-                QueryOptions::new().bind_all(&upd),
+            tx.execute_query_async(
+                &Update::table("vault_cert_meta")
+                    .set_all(
+                        [
+                            "encoding",
+                            "fingerprint",
+                            "subject",
+                            "issuer",
+                            "serial",
+                            "not_before",
+                            "not_after",
+                            "updated_at",
+                        ]
+                        .into_iter()
+                        .zip(upd[..8].iter().map(|p| p.value().clone())),
+                    )
+                    .where_eq("item_id", upd[8].value().clone())
+                    .where_eq("tenant_id", upd[9].value().clone())
+                    .where_eq("vault_id", upd[10].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
         } else {
-            tx.execute_async(
-                "INSERT INTO vault_cert_meta \
-                 (item_id, tenant_id, vault_id, item_kind, encoding, fingerprint, subject, issuer, serial, not_before, not_after, updated_at) \
-                 VALUES (?1, ?2, ?3, 'certificate', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                QueryOptions::new().bind_all(&params),
+            tx.execute_query_async(
+                &Insert::into("vault_cert_meta")
+                    .columns([
+                        "item_id",
+                        "tenant_id",
+                        "vault_id",
+                        "encoding",
+                        "fingerprint",
+                        "subject",
+                        "issuer",
+                        "serial",
+                        "not_before",
+                        "not_after",
+                        "updated_at",
+                    ])
+                    .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>())
+                    .set("item_kind", "certificate"),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -4287,9 +4981,12 @@ async fn write_aux_meta_tx(
     if secret_kind == VaultSecretKind::Login {
         if !is_create {
             let del_params = [id(tenant_id), id(vault_id), id(secret_id)];
-            tx.execute_async(
-                "DELETE FROM vault_login_index WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                QueryOptions::new().bind_all(&del_params),
+            tx.execute_query_async(
+                &Delete::from("vault_login_index")
+                    .where_eq("tenant_id", del_params[0].value().clone())
+                    .where_eq("vault_id", del_params[1].value().clone())
+                    .where_eq("item_id", del_params[2].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -4307,34 +5004,41 @@ async fn write_aux_meta_tx(
                 text(idx.match_kind.as_str()),
                 bytes(&idx.origin_hmac),
             ];
+            let insert = Insert::into("vault_login_index")
+                .columns([
+                    "tenant_id",
+                    "vault_id",
+                    "item_id",
+                    "dek_epoch",
+                    "match_kind",
+                    "origin_hmac",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>())
+                .set("item_kind", "login");
             if tx.dialect().supports_on_conflict() {
-                tx.execute_async(
-                    "INSERT INTO vault_login_index (tenant_id, vault_id, item_id, item_kind, dek_epoch, match_kind, origin_hmac) \
-                     VALUES (?1, ?2, ?3, 'login', ?4, ?5, ?6) ON CONFLICT DO NOTHING",
-                    QueryOptions::new().bind_all(&params),
-                )
-                .await
-                .map_err(map_db_error)?;
+                tx.execute_query_async(&insert.on_conflict_do_nothing([] as [&str; 0]), None)
+                    .await
+                    .map_err(map_db_error)?;
             } else {
                 let exists = tx
-                    .fetch_first_async(
-                        "SELECT 1 AS ok FROM vault_login_index \
-                         WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 AND dek_epoch = ?4 AND match_kind = ?5 AND origin_hmac = ?6",
-                        QueryOptions::new()
-                            .bind_all(&params)
-                            .limit(RowLimit::new(1, 128).map_err(map_db_error)?),
+                    .fetch_first_query_async(
+                        &Select::from_table("vault_login_index")
+                            .select_expr(1_i64)
+                            .where_eq("tenant_id", params[0].value().clone())
+                            .where_eq("vault_id", params[1].value().clone())
+                            .where_eq("item_id", params[2].value().clone())
+                            .where_eq("dek_epoch", params[3].value().clone())
+                            .where_eq("match_kind", params[4].value().clone())
+                            .where_eq("origin_hmac", params[5].value().clone()),
+                        RowLimit::new(1, 128).map_err(map_db_error)?,
                     )
                     .await
                     .map_err(map_db_error)?
                     .is_some();
                 if !exists {
-                    tx.execute_async(
-                        "INSERT INTO vault_login_index (tenant_id, vault_id, item_id, item_kind, dek_epoch, match_kind, origin_hmac) \
-                         VALUES (?1, ?2, ?3, 'login', ?4, ?5, ?6)",
-                        QueryOptions::new().bind_all(&params),
-                    )
-                    .await
-                    .map_err(map_db_error)?;
+                    tx.execute_query_async(&insert, None)
+                        .await
+                        .map_err(map_db_error)?;
                 }
             }
         }
@@ -4357,11 +5061,13 @@ async fn set_secret_trash_state<P: VaultSessionProvider>(
     let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
     let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
     let row = tx
-        .fetch_first_async(
-            "SELECT folder_id, item_kind, deleted_at, row_version FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["folder_id", "item_kind", "deleted_at", "row_version"])
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("vault_id", lookup[1].value().clone())
+                .where_eq("id", lookup[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4387,10 +5093,15 @@ async fn set_secret_trash_state<P: VaultSessionProvider>(
         u64_p(expected_row_version)?,
     ];
     let affected = tx
-        .execute_async(
-            "UPDATE vault_secrets SET deleted_at = ?1, updated_at = ?2 \
-             WHERE tenant_id = ?3 AND vault_id = ?4 AND id = ?5 AND row_version = ?6",
-            QueryOptions::new().bind_all(&params),
+        .execute_query_async(
+            &Update::table("vault_secrets")
+                .set("deleted_at", params[0].value().clone())
+                .set("updated_at", params[1].value().clone())
+                .where_eq("tenant_id", params[2].value().clone())
+                .where_eq("vault_id", params[3].value().clone())
+                .where_eq("id", params[4].value().clone())
+                .where_eq("row_version", params[5].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -4423,6 +5134,7 @@ async fn set_secret_trash_state<P: VaultSessionProvider>(
     Ok(sync_seq)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn purge_secret_tx(
     tx: &mut DialectTx<'_>,
     tenant_id: Id,
@@ -4434,11 +5146,13 @@ async fn purge_secret_tx(
 ) -> Result<u64, StoreError> {
     let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
     let secret_row = tx
-        .fetch_first_async(
-            "SELECT folder_id, item_kind, row_version FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["folder_id", "item_kind", "row_version"])
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("vault_id", lookup[1].value().clone())
+                .where_eq("id", lookup[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4455,8 +5169,13 @@ async fn purge_secret_tx(
     let link_params = [id(tenant_id), id(secret_id), id(secret_id)];
     let link_count = count_rows(
         tx,
-        "SELECT count(*) AS cnt FROM vault_secret_links WHERE tenant_id = ?1 AND (source_id = ?2 OR target_id = ?3)",
-        &link_params,
+        Select::from_table("vault_secret_links")
+            .where_eq("tenant_id", link_params[0].value().clone())
+            .where_expr(
+                col("source_id")
+                    .eq(link_params[1].value().clone())
+                    .or(col("target_id").eq(link_params[2].value().clone())),
+            ),
     )
     .await?;
     if link_count > 0 {
@@ -4464,25 +5183,35 @@ async fn purge_secret_tx(
     }
     let policy_count = count_rows(
         tx,
-        "SELECT count(*) AS cnt FROM vault_agent_policy WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3 AND item_id IS NOT NULL",
-        &lookup,
+        Select::from_table("vault_agent_policy")
+            .where_eq("tenant_id", lookup[0].value().clone())
+            .where_eq("vault_id", lookup[1].value().clone())
+            .where_eq("item_id", lookup[2].value().clone())
+            .where_not_null("item_id"),
     )
     .await?;
     if policy_count > 0 {
         return Err(StoreError::Conflict);
     }
 
-    for sql in [
-        "DELETE FROM vault_grant WHERE tenant_id = ?1 AND vault_id = ?2 AND scope_kind = 'item' AND item_id = ?3",
-        "DELETE FROM vault_secret_tags WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        "DELETE FROM vault_secret_files WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        "DELETE FROM vault_passkey_index WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        "DELETE FROM vault_login_index WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        "DELETE FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        "DELETE FROM vault_cert_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        "DELETE FROM vault_secret_versions WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
+    for table in [
+        "vault_grant",
+        "vault_secret_tags",
+        "vault_secret_files",
+        "vault_passkey_index",
+        "vault_login_index",
+        "vault_key_meta",
+        "vault_cert_meta",
+        "vault_secret_versions",
     ] {
-        tx.execute_async(sql, QueryOptions::new().bind_all(&lookup))
+        let mut query = Delete::from(table)
+            .where_eq("tenant_id", lookup[0].value().clone())
+            .where_eq("vault_id", lookup[1].value().clone())
+            .where_eq("item_id", lookup[2].value().clone());
+        if table == "vault_grant" {
+            query = query.where_eq("scope_kind", "item");
+        }
+        tx.execute_query_async(&query, None)
             .await
             .map_err(map_db_error)?;
     }
@@ -4494,9 +5223,13 @@ async fn purge_secret_tx(
         u64_p(expected_row_version)?,
     ];
     let deleted = tx
-        .execute_async(
-            "DELETE FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3 AND row_version = ?4",
-            QueryOptions::new().bind_all(&del_secret_params),
+        .execute_query_async(
+            &Delete::from("vault_secrets")
+                .where_eq("tenant_id", del_secret_params[0].value().clone())
+                .where_eq("vault_id", del_secret_params[1].value().clone())
+                .where_eq("id", del_secret_params[2].value().clone())
+                .where_eq("row_version", del_secret_params[3].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -4540,10 +5273,20 @@ async fn create_secret_link_tx(
         text(link.target_kind.as_str()),
         ts_p(link.created_at)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_secret_links (tenant_id, vault_id, link_kind, source_id, source_kind, target_id, target_kind, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        QueryOptions::new().bind_all(&params),
+    tx.execute_query_async(
+        &Insert::into("vault_secret_links")
+            .columns([
+                "tenant_id",
+                "vault_id",
+                "link_kind",
+                "source_id",
+                "source_kind",
+                "target_id",
+                "target_kind",
+                "created_at",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -4610,11 +5353,13 @@ async fn validate_link_targets_tx(
 
     let source_params = [id(link.tenant_id), id(link.vault_id), id(link.source_id)];
     let source_row = tx
-        .fetch_first_async(
-            "SELECT item_kind, disabled, deleted_at FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&source_params)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["item_kind", "disabled", "deleted_at"])
+                .where_eq("tenant_id", source_params[0].value().clone())
+                .where_eq("vault_id", source_params[1].value().clone())
+                .where_eq("id", source_params[2].value().clone()),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4633,11 +5378,13 @@ async fn validate_link_targets_tx(
 
     let params = [id(link.tenant_id), id(link.vault_id), id(link.target_id)];
     let secret_row = tx
-        .fetch_first_async(
-            "SELECT item_kind, disabled, deleted_at FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&params)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["item_kind", "disabled", "deleted_at"])
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("vault_id", params[1].value().clone())
+                .where_eq("id", params[2].value().clone()),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4656,11 +5403,13 @@ async fn validate_link_targets_tx(
 
     if link.link_kind == SecretLinkKind::Passphrase && link.source_kind == VaultSecretKind::Key {
         let key_row = tx
-            .fetch_first_async(
-                "SELECT visibility, revoked_at FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&source_params)
-                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_meta")
+                    .select(["visibility", "revoked_at"])
+                    .where_eq("tenant_id", source_params[0].value().clone())
+                    .where_eq("vault_id", source_params[1].value().clone())
+                    .where_eq("item_id", source_params[2].value().clone()),
+                RowLimit::new(1, 512).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -4683,11 +5432,13 @@ async fn validate_link_targets_tx(
     }
 
     let key_row = tx
-        .fetch_first_async(
-            "SELECT key_usage, visibility, revoked_at FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-            QueryOptions::new()
-                .bind_all(&params)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_key_meta")
+                .select(["key_usage", "visibility", "revoked_at"])
+                .where_eq("tenant_id", params[0].value().clone())
+                .where_eq("vault_id", params[1].value().clone())
+                .where_eq("item_id", params[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4732,11 +5483,13 @@ async fn set_secret_tags_tx(
 
     let lookup = [id(tenant_id), id(vault_id), id(secret_id)];
     let secret_row = tx
-        .fetch_first_async(
-            "SELECT folder_id, deleted_at FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["folder_id", "deleted_at"])
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("vault_id", lookup[1].value().clone())
+                .where_eq("id", lookup[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4746,9 +5499,12 @@ async fn set_secret_tags_tx(
     }
     let folder_id = crate::params::read_opt_id(&secret_row, "folder_id")?;
 
-    tx.execute_async(
-        "DELETE FROM vault_secret_tags WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-        QueryOptions::new().bind_all(&lookup),
+    tx.execute_query_async(
+        &Delete::from("vault_secret_tags")
+            .where_eq("tenant_id", lookup[0].value().clone())
+            .where_eq("vault_id", lookup[1].value().clone())
+            .where_eq("item_id", lookup[2].value().clone()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -4763,11 +5519,19 @@ async fn set_secret_tags_tx(
             text(tag.tag_value.as_deref().unwrap_or("")),
             ts_p(tag.created_at)?,
         ];
-        tx.execute_async(
-            "INSERT INTO vault_secret_tags \
-             (tenant_id, vault_id, item_id, tag_key, has_value, tag_value, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            QueryOptions::new().bind_all(&params),
+        tx.execute_query_async(
+            &Insert::into("vault_secret_tags")
+                .columns([
+                    "tenant_id",
+                    "vault_id",
+                    "item_id",
+                    "tag_key",
+                    "has_value",
+                    "tag_value",
+                    "created_at",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -4806,11 +5570,13 @@ async fn put_attachment_tx(
 
     let secret_lookup = [id(m.tenant_id), id(m.vault_id), id(m.secret_id)];
     let secret_row = tx
-        .fetch_first_async(
-            "SELECT folder_id, deleted_at FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&secret_lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["folder_id", "deleted_at"])
+                .where_eq("tenant_id", secret_lookup[0].value().clone())
+                .where_eq("vault_id", secret_lookup[1].value().clone())
+                .where_eq("id", secret_lookup[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -4836,12 +5602,26 @@ async fn put_attachment_tx(
         opt_id(m.created_by_id),
         ts_p(m.created_at)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_secret_files \
-         (id, tenant_id, vault_id, item_id, dek_id, dek_epoch, outer_dek_id, outer_dek_epoch, \
-          meta_cipher, ciphertext, plaintext_size, created_by_kind, created_by_id, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        QueryOptions::new().bind_all(&params),
+    tx.execute_query_async(
+        &Insert::into("vault_secret_files")
+            .columns([
+                "id",
+                "tenant_id",
+                "vault_id",
+                "item_id",
+                "dek_id",
+                "dek_epoch",
+                "outer_dek_id",
+                "outer_dek_epoch",
+                "meta_cipher",
+                "ciphertext",
+                "plaintext_size",
+                "created_by_kind",
+                "created_by_id",
+                "created_at",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -4938,11 +5718,18 @@ async fn upsert_agent_policy_tx(
         .map_err(map_db_error)?
     } else {
         let existing = tx
-            .fetch_first_async(
-                "SELECT tenant_id, vault_id, effect, folder_id, item_id, revoked_at FROM vault_agent_policy WHERE id = ?1",
-                QueryOptions::new()
-                    .bind(id(policy.id))
-                    .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_agent_policy")
+                    .select([
+                        "tenant_id",
+                        "vault_id",
+                        "effect",
+                        "folder_id",
+                        "item_id",
+                        "revoked_at",
+                    ])
+                    .where_eq("id", id(policy.id).value().clone()),
+                RowLimit::new(1, 512).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?;
@@ -4977,25 +5764,69 @@ async fn upsert_agent_policy_tx(
                 id(policy.tenant_id),
                 id(policy.vault_id),
             ];
-            tx.execute_async(
-                "UPDATE vault_agent_policy SET \
-                  name = ?1, description = ?2, include_subfolders = ?3, path_pattern = ?4, \
-                  tag_key = ?5, tag_value = ?6, allowed_fields = ?7, can_use = ?8, can_read_meta = ?9, \
-                  can_reveal = ?10, can_write = ?11, allowed_commands = ?12, priority = ?13, disabled = ?14, \
-                  updated_at = ?15, row_version = row_version + 1 \
-                 WHERE id = ?16 AND tenant_id = ?17 AND vault_id = ?18 AND revoked_at IS NULL",
-                QueryOptions::new().bind_all(&upd),
+            tx.execute_query_async(
+                &Update::table("vault_agent_policy")
+                    .set_all(
+                        [
+                            "name",
+                            "description",
+                            "include_subfolders",
+                            "path_pattern",
+                            "tag_key",
+                            "tag_value",
+                            "allowed_fields",
+                            "can_use",
+                            "can_read_meta",
+                            "can_reveal",
+                            "can_write",
+                            "allowed_commands",
+                            "priority",
+                            "disabled",
+                            "updated_at",
+                        ]
+                        .into_iter()
+                        .zip(upd[..15].iter().map(|p| p.value().clone())),
+                    )
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("id", upd[15].value().clone())
+                    .where_eq("tenant_id", upd[16].value().clone())
+                    .where_eq("vault_id", upd[17].value().clone())
+                    .where_null("revoked_at"),
+                None,
             )
             .await
             .map_err(map_db_error)?
         } else {
-            tx.execute_async(
-                "INSERT INTO vault_agent_policy \
-                 (id, tenant_id, vault_id, name, description, effect, folder_id, include_subfolders, item_id, \
-                  path_pattern, tag_key, tag_value, allowed_fields, can_use, can_read_meta, can_reveal, \
-                  can_write, allowed_commands, priority, disabled, created_at, updated_at, revoked_at, row_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-                QueryOptions::new().bind_all(&params),
+            tx.execute_query_async(
+                &Insert::into("vault_agent_policy")
+                    .columns([
+                        "id",
+                        "tenant_id",
+                        "vault_id",
+                        "name",
+                        "description",
+                        "effect",
+                        "folder_id",
+                        "include_subfolders",
+                        "item_id",
+                        "path_pattern",
+                        "tag_key",
+                        "tag_value",
+                        "allowed_fields",
+                        "can_use",
+                        "can_read_meta",
+                        "can_reveal",
+                        "can_write",
+                        "allowed_commands",
+                        "priority",
+                        "disabled",
+                        "created_at",
+                        "updated_at",
+                        "revoked_at",
+                        "row_version",
+                    ])
+                    .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+                None,
             )
             .await
             .map_err(map_db_error)?
@@ -5044,11 +5875,13 @@ async fn create_agent_token_tx(
     for &pid in &token.policy_ids {
         let p = [id(token.tenant_id), id(token.vault_id), id(pid)];
         let row = tx
-            .fetch_first_async(
-                "SELECT revoked_at FROM vault_agent_policy WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-                QueryOptions::new()
-                    .bind_all(&p)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_agent_policy")
+                    .select("revoked_at")
+                    .where_eq("tenant_id", p[0].value().clone())
+                    .where_eq("vault_id", p[1].value().clone())
+                    .where_eq("id", p[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -5078,12 +5911,26 @@ async fn create_agent_token_tx(
         opt_ts_p(token.revoked_at)?,
         u64_p(token.row_version)?,
     ];
-    tx.execute_async(
-        "INSERT INTO vault_agent_token \
-         (id, tenant_id, vault_id, label, token_prefix, token_hash, policy_ids, \
-          expires_at, max_uses, used_count, last_used_at, created_at, revoked_at, row_version) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        QueryOptions::new().bind_all(&params),
+    tx.execute_query_async(
+        &Insert::into("vault_agent_token")
+            .columns([
+                "id",
+                "tenant_id",
+                "vault_id",
+                "label",
+                "token_prefix",
+                "token_hash",
+                "policy_ids",
+                "expires_at",
+                "max_uses",
+                "used_count",
+                "last_used_at",
+                "created_at",
+                "revoked_at",
+                "row_version",
+            ])
+            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+        None,
     )
     .await
     .map_err(map_db_error)?;
@@ -5099,12 +5946,20 @@ async fn load_active_secret_for_agent_tx(
 ) -> Result<(Option<Id>, VaultPath), StoreError> {
     let secret_lookup = [id(req.tenant_id), id(req.vault_id), id(req.secret_id)];
     let row = tx
-        .fetch_first_async(
-            "SELECT folder_id, item_kind, path, disabled, expires_at, deleted_at \
-             FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&secret_lookup)
-                .limit(RowLimit::new(1, 2048).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select([
+                    "folder_id",
+                    "item_kind",
+                    "path",
+                    "disabled",
+                    "expires_at",
+                    "deleted_at",
+                ])
+                .where_eq("tenant_id", secret_lookup[0].value().clone())
+                .where_eq("vault_id", secret_lookup[1].value().clone())
+                .where_eq("id", secret_lookup[2].value().clone()),
+            RowLimit::new(1, 2048).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -5118,11 +5973,13 @@ async fn load_active_secret_for_agent_tx(
     let kind_str: String = row.read("item_kind").map_err(map_db_error)?;
     if VaultSecretKind::parse(&kind_str)? == VaultSecretKind::Key {
         let key_row = tx
-            .fetch_first_async(
-                "SELECT revoked_at FROM vault_key_meta WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-                QueryOptions::new()
-                    .bind_all(&secret_lookup)
-                    .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_meta")
+                    .select("revoked_at")
+                    .where_eq("tenant_id", secret_lookup[0].value().clone())
+                    .where_eq("vault_id", secret_lookup[1].value().clone())
+                    .where_eq("item_id", secret_lookup[2].value().clone()),
+                RowLimit::new(1, 256).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
@@ -5145,11 +6002,13 @@ async fn load_secret_tags_tx(
 ) -> Result<Vec<(String, String)>, StoreError> {
     let secret_lookup = [id(tenant_id), id(vault_id), id(secret_id)];
     let tag_rows = tx
-        .fetch_all_async(
-            "SELECT * FROM vault_secret_tags WHERE tenant_id = ?1 AND vault_id = ?2 AND item_id = ?3",
-            QueryOptions::new()
-                .bind_all(&secret_lookup)
-                .limit(RowLimit::new(64, 262_144).map_err(map_db_error)?),
+        .fetch_all_query_async(
+            &Select::from_table("vault_secret_tags")
+                .select_all()
+                .where_eq("tenant_id", secret_lookup[0].value().clone())
+                .where_eq("vault_id", secret_lookup[1].value().clone())
+                .where_eq("item_id", secret_lookup[2].value().clone()),
+            RowLimit::new(64, 262_144).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -5168,11 +6027,13 @@ async fn load_active_policies_tx(
 ) -> Result<Vec<VaultAgentPolicy>, StoreError> {
     let vault_lookup = [id(tenant_id), id(vault_id)];
     let policy_rows = tx
-        .fetch_all_async(
-            "SELECT * FROM vault_agent_policy WHERE tenant_id = ?1 AND vault_id = ?2 AND revoked_at IS NULL",
-            QueryOptions::new()
-                .bind_all(&vault_lookup)
-                .limit(RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?),
+        .fetch_all_query_async(
+            &Select::from_table("vault_agent_policy")
+                .select_all()
+                .where_eq("tenant_id", vault_lookup[0].value().clone())
+                .where_eq("vault_id", vault_lookup[1].value().clone())
+                .where_null("revoked_at"),
+            RowLimit::new(1024, 4 * 1024 * 1024).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -5188,11 +6049,11 @@ async fn verify_agent_token_row_tx(
     }
     let tok_params = [text(&first.token_prefix)];
     let tok_row = tx
-        .fetch_first_async(
-            "SELECT * FROM vault_agent_token WHERE token_prefix = ?1",
-            QueryOptions::new()
-                .bind_all(&tok_params)
-                .limit(RowLimit::new(1, 8192).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_agent_token")
+                .select_all()
+                .where_eq("token_prefix", tok_params[0].value().clone()),
+            RowLimit::new(1, 8192).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -5264,12 +6125,25 @@ async fn verify_and_consume_agent_token_batch_tx(
     let now_p = ts_p(first.now)?;
     let inc_params = [now_p.clone(), id(token.id), u64_p(token.used_count)?, now_p];
     let affected = tx
-        .execute_async(
-            "UPDATE vault_agent_token \
-             SET used_count = used_count + 1, last_used_at = ?1, row_version = row_version + 1 \
-             WHERE id = ?2 AND used_count = ?3 AND (max_uses IS NULL OR used_count < max_uses) \
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?4)",
-            QueryOptions::new().bind_all(&inc_params),
+        .execute_query_async(
+            &Update::table("vault_agent_token")
+                .set("used_count", col("used_count").plus(1_i64))
+                .set("last_used_at", inc_params[0].value().clone())
+                .set("row_version", col("row_version").plus(1_i64))
+                .where_eq("id", inc_params[1].value().clone())
+                .where_eq("used_count", inc_params[2].value().clone())
+                .where_expr(
+                    col("max_uses")
+                        .is_null()
+                        .or(col("used_count").lt(col("max_uses"))),
+                )
+                .where_null("revoked_at")
+                .where_expr(
+                    col("expires_at")
+                        .is_null()
+                        .or(col("expires_at").gt(inc_params[3].value().clone())),
+                ),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -5320,11 +6194,13 @@ async fn collect_folder_subtree_ids_tx(
         for fid in frontier {
             let params = [id(tenant_id), id(vault_id), id(fid)];
             let rows = tx
-                .fetch_all_async(
-                    "SELECT id FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND parent_id = ?3",
-                    QueryOptions::new()
-                        .bind_all(&params)
-                        .limit(RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?),
+                .fetch_all_query_async(
+                    &Select::from_table("vault_folder")
+                        .select("id")
+                        .where_eq("tenant_id", params[0].value().clone())
+                        .where_eq("vault_id", params[1].value().clone())
+                        .where_eq("parent_id", params[2].value().clone()),
+                    RowLimit::new(4096, 1024 * 1024).map_err(map_db_error)?,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -5356,11 +6232,13 @@ async fn update_folder_and_cascade_paths_tx(
 
     let folder_lookup = [id(req.tenant_id), id(req.vault_id), id(req.folder_id)];
     let existing = tx
-        .fetch_first_async(
-            "SELECT deleted_at, row_version FROM vault_folder WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&folder_lookup)
-                .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_folder")
+                .select(["deleted_at", "row_version"])
+                .where_eq("tenant_id", folder_lookup[0].value().clone())
+                .where_eq("vault_id", folder_lookup[1].value().clone())
+                .where_eq("id", folder_lookup[2].value().clone()),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -5386,11 +6264,13 @@ async fn update_folder_and_cascade_paths_tx(
         collect_folder_subtree_ids_tx(tx, req.tenant_id, req.vault_id, req.folder_id).await?;
     let vault_params = [id(req.tenant_id), id(req.vault_id)];
     let item_rows = tx
-        .fetch_all_async(
-            "SELECT id, folder_id, item_kind FROM vault_secrets WHERE tenant_id = ?1 AND vault_id = ?2 AND folder_id IS NOT NULL",
-            QueryOptions::new()
-                .bind_all(&vault_params)
-                .limit(RowLimit::new(16_384, 4 * 1024 * 1024).map_err(map_db_error)?),
+        .fetch_all_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["id", "folder_id", "item_kind"])
+                .where_eq("tenant_id", vault_params[0].value().clone())
+                .where_eq("vault_id", vault_params[1].value().clone())
+                .where_not_null("folder_id"),
+            RowLimit::new(16_384, 4 * 1024 * 1024).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?;
@@ -5437,11 +6317,20 @@ async fn update_folder_and_cascade_paths_tx(
         u64_p(req.expected_folder_row_version)?,
     ];
     let folder_updated = tx
-        .execute_async(
-            "UPDATE vault_folder \
-             SET parent_id = ?1, icon_id = ?2, label_cipher = ?3, updated_at = ?4, row_version = row_version + 1 \
-             WHERE tenant_id = ?5 AND vault_id = ?6 AND id = ?7 AND deleted_at IS NULL AND row_version = ?8",
-            QueryOptions::new().bind_all(&upd_folder),
+        .execute_query_async(
+            &Update::table("vault_folder")
+                .set_all(
+                    ["parent_id", "icon_id", "label_cipher", "updated_at"]
+                        .into_iter()
+                        .zip(upd_folder[..4].iter().map(|p| p.value().clone())),
+                )
+                .set("row_version", col("row_version").plus(1_i64))
+                .where_eq("tenant_id", upd_folder[4].value().clone())
+                .where_eq("vault_id", upd_folder[5].value().clone())
+                .where_eq("id", upd_folder[6].value().clone())
+                .where_null("deleted_at")
+                .where_eq("row_version", upd_folder[7].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
@@ -5476,10 +6365,14 @@ async fn update_folder_and_cascade_paths_tx(
                 u64_p(item.expected_row_version)?,
             ];
             let affected = tx
-                .execute_async(
-                    "UPDATE vault_secrets SET path = ?1 \
-                     WHERE tenant_id = ?2 AND vault_id = ?3 AND id = ?4 AND row_version = ?5",
-                    QueryOptions::new().bind_all(&tmp_params),
+                .execute_query_async(
+                    &Update::table("vault_secrets")
+                        .set("path", tmp_params[0].value().clone())
+                        .where_eq("tenant_id", tmp_params[1].value().clone())
+                        .where_eq("vault_id", tmp_params[2].value().clone())
+                        .where_eq("id", tmp_params[3].value().clone())
+                        .where_eq("row_version", tmp_params[4].value().clone()),
+                    None,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -5510,11 +6403,17 @@ async fn update_folder_and_cascade_paths_tx(
             u64_p(expected_row_version)?,
         ];
         let affected = tx
-            .execute_async(
-                "UPDATE vault_secrets \
-                 SET path = ?1, metadata_cipher = ?2, updated_at = ?3, row_version = row_version + 1 \
-                 WHERE tenant_id = ?4 AND vault_id = ?5 AND id = ?6 AND row_version = ?7",
-                QueryOptions::new().bind_all(&upd_item),
+            .execute_query_async(
+                &Update::table("vault_secrets")
+                    .set("path", upd_item[0].value().clone())
+                    .set("metadata_cipher", upd_item[1].value().clone())
+                    .set("updated_at", upd_item[2].value().clone())
+                    .set("row_version", col("row_version").plus(1_i64))
+                    .where_eq("tenant_id", upd_item[3].value().clone())
+                    .where_eq("vault_id", upd_item[4].value().clone())
+                    .where_eq("id", upd_item[5].value().clone())
+                    .where_eq("row_version", upd_item[6].value().clone()),
+                None,
             )
             .await
             .map_err(map_db_error)?;
@@ -5553,12 +6452,13 @@ async fn update_secret_metadata_tx(
     check_write_policy_guards_tx(tx, req.tenant_id, req.vault_id).await?;
     let lookup = [id(req.tenant_id), id(req.vault_id), id(req.secret_id)];
     let existing = tx
-        .fetch_first_async(
-            "SELECT item_kind, deleted_at, row_version FROM vault_secrets \
-             WHERE tenant_id = ?1 AND vault_id = ?2 AND id = ?3",
-            QueryOptions::new()
-                .bind_all(&lookup)
-                .limit(RowLimit::new(1, 512).map_err(map_db_error)?),
+        .fetch_first_query_async(
+            &Select::from_table("vault_secrets")
+                .select(["item_kind", "deleted_at", "row_version"])
+                .where_eq("tenant_id", lookup[0].value().clone())
+                .where_eq("vault_id", lookup[1].value().clone())
+                .where_eq("id", lookup[2].value().clone()),
+            RowLimit::new(1, 512).map_err(map_db_error)?,
         )
         .await
         .map_err(map_db_error)?
@@ -5590,12 +6490,28 @@ async fn update_secret_metadata_tx(
         u64_p(req.expected_row_version)?,
     ];
     let affected = tx
-        .execute_async(
-            "UPDATE vault_secrets SET \
-             folder_id = ?1, path = ?2, title = ?3, metadata_cipher = ?4, updated_by_kind = ?5, \
-             updated_by_id = ?6, updated_at = ?7, row_version = row_version + 1 \
-             WHERE tenant_id = ?8 AND vault_id = ?9 AND id = ?10 AND deleted_at IS NULL AND row_version = ?11",
-            QueryOptions::new().bind_all(&upd_params),
+        .execute_query_async(
+            &Update::table("vault_secrets")
+                .set_all(
+                    [
+                        "folder_id",
+                        "path",
+                        "title",
+                        "metadata_cipher",
+                        "updated_by_kind",
+                        "updated_by_id",
+                        "updated_at",
+                    ]
+                    .into_iter()
+                    .zip(upd_params[..7].iter().map(|p| p.value().clone())),
+                )
+                .set("row_version", col("row_version").plus(1_i64))
+                .where_eq("tenant_id", upd_params[7].value().clone())
+                .where_eq("vault_id", upd_params[8].value().clone())
+                .where_eq("id", upd_params[9].value().clone())
+                .where_null("deleted_at")
+                .where_eq("row_version", upd_params[10].value().clone()),
+            None,
         )
         .await
         .map_err(map_db_error)?;
