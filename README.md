@@ -46,9 +46,7 @@ compatibility re-exports; only migration execution needs dialect driver features
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
   [`vaelguard-migrations`](crates/migrations/README.md) (single owner of schemas, migrations, and triggers),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
-  [`vaelguard-store-dbapi`](crates/store-dbapi/README.md) (dialect-neutral `neotales-dbapi` `VaultStore` core),
-  [`vaelguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
-  [`vaelguard-store-postgres`](crates/store-postgres/README.md) (PostgreSQL `VaultStore` with dialect-native schema & triggers),
+  [`vaelguard-store`](crates/store/README.md) (shared `VaultStore` engine, feature-gated SQLite & PostgreSQL drivers, and RAM-only `VGDB1` pool),
   [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
   [`vaelguard-daemon`](crates/daemon/README.md) (split-socket daemon & `VGDA1` IPC).
 - **Published auth & platform crates**: Uses published `vaelx-auth*`, `vaelx-laravel-*`,

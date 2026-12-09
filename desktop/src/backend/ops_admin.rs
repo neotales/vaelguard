@@ -33,7 +33,7 @@ use vaelguard_seal::{
     Vgdb1CipherSuite, generate_passphrase, generate_password, seal_local_mk_with_manifest,
     yubikey_domain_challenge,
 };
-use vaelguard_store_sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
+use vaelguard_store::sqlite::{OpenOptions as SqliteOpenOptions, open_with_options};
 
 use super::{
     AgentPolicySummary, AgentTokenSummary, AuditSummary, BackendMode, CreatedApiKey,

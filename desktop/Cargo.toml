@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 vaelguard-core = { path = "../crates/core" }
 vaelguard-seal = { path = "../crates/seal" }
-vaelguard-store-sqlite = { path = "../crates/store-sqlite" }
+vaelguard-store = { path = "../crates/store", features = ["sqlite"] }
 vaelguard-client = { path = "../crates/client" }
 vaelguard-daemon = { path = "../crates/daemon" }
 ed25519-dalek = "3.0.0"

@@ -21,7 +21,7 @@ pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";
 ///
 /// Used directly by `MigrationRegistry` for MySQL, MariaDB, MSSQL, and libSQL providers (while
 /// SQLite and PostgreSQL additionally install their defense-in-depth database triggers via
-/// `vaelguard-store-sqlite` and `vaelguard-store-postgres`).
+/// the `sqlite` and `postgres` drivers in `vaelguard-store`).
 ///
 /// # Errors
 /// Returns an error string if any dialect migration fails validation.

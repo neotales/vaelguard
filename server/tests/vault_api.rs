@@ -1182,11 +1182,11 @@ async fn all_five_item_kinds_links_grants_deny_overrides_allow_and_client_e2ee_d
     // Verify the stored ClientE2eeDouble slot actually unwraps with VgEnvelope::open using the persisted vault ID
     {
         use vaelguard_core::{StoreKind, VaultStore as _};
-        let store = vaelguard_store_sqlite::open_with_options(
+        let store = vaelguard_store::sqlite::open_with_options(
             &db,
-            vaelguard_store_sqlite::OpenOptions {
+            vaelguard_store::sqlite::OpenOptions {
                 store_kind: StoreKind::Server,
-                ..vaelguard_store_sqlite::OpenOptions::default()
+                ..vaelguard_store::sqlite::OpenOptions::default()
             },
         )
         .await
@@ -3391,9 +3391,9 @@ async fn m3_unified_keys_v3_secrets_cascade_links_and_version_restore() {
     let login_summary: SecretSummaryDto = serde_json::from_str(&login_res).unwrap();
 
     // Insert a Passkey entry directly in SQLite store to test LoginPasskey HTTP link endpoint.
-    let store = vaelguard_store_sqlite::open_with_options(
+    let store = vaelguard_store::sqlite::open_with_options(
         &db,
-        vaelguard_store_sqlite::OpenOptions::default(),
+        vaelguard_store::sqlite::OpenOptions::default(),
     )
     .await
     .expect("open store");
@@ -4961,11 +4961,11 @@ async fn m5_reviewer_security_and_api_regressions() {
     let epoch2_outer_slot_id = Id::now_v7();
     {
         use neotales_dbapi::{QueryOptions, SqlitePool as _};
-        let store = vaelguard_store_sqlite::open_with_options(
+        let store = vaelguard_store::sqlite::open_with_options(
             &db,
-            vaelguard_store_sqlite::OpenOptions {
+            vaelguard_store::sqlite::OpenOptions {
                 store_kind: vaelguard_core::StoreKind::Server,
-                ..vaelguard_store_sqlite::OpenOptions::default()
+                ..vaelguard_store::sqlite::OpenOptions::default()
             },
         )
         .await
@@ -5112,11 +5112,11 @@ async fn m5_reviewer_security_and_api_regressions() {
     assert_eq!(upd_e2ee_f.icon.as_deref(), Some("shield"));
 
     // Verify stored outer envelopes for folder and item carry epoch 1's outer_dek_id (NOT epoch 2's)!
-    let store = vaelguard_store_sqlite::open_with_options(
+    let store = vaelguard_store::sqlite::open_with_options(
         &db,
-        vaelguard_store_sqlite::OpenOptions {
+        vaelguard_store::sqlite::OpenOptions {
             store_kind: vaelguard_core::StoreKind::Server,
-            ..vaelguard_store_sqlite::OpenOptions::default()
+            ..vaelguard_store::sqlite::OpenOptions::default()
         },
     )
     .await

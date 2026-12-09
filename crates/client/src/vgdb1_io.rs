@@ -20,7 +20,7 @@ use vaelguard_seal::{
     Vgdb1UnlockSlot, is_sqlite3_magic, is_vgdb1_magic, seal_vgdb1_container, validate_slot_label,
     verify_vgdb1_header_only,
 };
-use vaelguard_store_sqlite::{RamSnapshot, Vgdb1Persister};
+use vaelguard_store::sqlite::{RamSnapshot, Vgdb1Persister};
 use zeroize::Zeroizing;
 
 use crate::error::ClientError;

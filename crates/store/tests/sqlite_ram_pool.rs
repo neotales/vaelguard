@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use neotales_dbapi::{QueryOptions, SqlitePool as _, Value};
 use vaelguard_core::{EncryptionMode, Id, PrincipalKind, StoreError, StoreKind, VaultStore};
 use vaelguard_seal::CipherId;
-use vaelguard_store_sqlite::{
+use vaelguard_store::sqlite::{
     OpenOptions, RamSnapshot, RamSqlitePool, VaultSqlitePool, Vgdb1Persister, open_with_pool,
 };
 

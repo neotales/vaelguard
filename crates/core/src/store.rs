@@ -297,7 +297,7 @@ pub struct EvalGrantRequest {
     pub now: Timestamp,
 }
 
-/// Async persistence port implemented by every database backend (`vaelguard-store-sqlite`, etc.).
+/// Async persistence port implemented by the database drivers in `vaelguard-store`.
 #[async_trait]
 pub trait VaultStore: Send + Sync {
     /// Operating mode recorded in `vault_meta.store_kind`.

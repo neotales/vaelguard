@@ -1,7 +1,7 @@
-//! Integration and conformance suite for `vaelguard-store-postgres`.
+//! Integration and conformance suite for `vaelguard-store` with PostgreSQL.
 //!
 //! Run against a live PostgreSQL 13+ instance by setting `VAELGUARD_TEST_POSTGRES_URL`, e.g.:
-//! `VAELGUARD_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable cargo test -p vaelguard-store-postgres`
+//! `VAELGUARD_TEST_POSTGRES_URL=postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable cargo test -p vaelguard-store --features postgres --test postgres_conformance`
 
 #[path = "../../conformance.rs"]
 mod shared;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use neotales_dbapi::{Pool as _, QueryOptions};
 use vaelguard_core::{ActorKind, AuditOutcome, Id, StoreKind, VaultAuditInput, VaultStore};
-use vaelguard_store_postgres::{OpenOptions, connect_postgres_url, open_url, open_with_pool};
+use vaelguard_store::postgres::{OpenOptions, connect_postgres_url, open_url, open_with_pool};
 use vaelx_auth_core::{AuthStore, User};
 use vaelx_auth_store_postgres::{PostgresStore as AuthPostgresStore, migrate as migrate_auth};
 

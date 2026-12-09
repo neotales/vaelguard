@@ -5950,7 +5950,7 @@ dependencies = [
  "vaelguard-daemon",
  "vaelguard-seal",
  "vaelguard-server",
- "vaelguard-store-sqlite",
+ "vaelguard-store",
  "zeroize",
 ]
 
@@ -5987,7 +5987,7 @@ dependencies = [
  "vaelguard-core",
  "vaelguard-seal",
  "vaelguard-server",
- "vaelguard-store-sqlite",
+ "vaelguard-store",
  "zbus",
  "zeroize",
 ]
@@ -6159,9 +6159,7 @@ dependencies = [
  "vaelguard-core",
  "vaelguard-migrations",
  "vaelguard-seal",
- "vaelguard-store-dbapi",
- "vaelguard-store-postgres",
- "vaelguard-store-sqlite",
+ "vaelguard-store",
  "vaelx-audit",
  "vaelx-audit-core",
  "vaelx-audit-sink-dbapi",
@@ -6179,61 +6177,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "vaelguard-store-dbapi"
-version = "0.0.0-alpha.0"
-dependencies = [
- "async-trait",
- "neotales-dbapi",
- "serde_json",
- "sha2 0.11.3",
- "syn 2.0.119",
- "time",
- "uuid",
- "vaelguard-core",
- "vaelguard-migrations",
- "vaelguard-seal",
- "zeroize",
-]
-
-[[package]]
-name = "vaelguard-store-postgres"
+name = "vaelguard-store"
 version = "0.0.0-alpha.0"
 dependencies = [
  "async-trait",
  "neotales-dbapi",
  "neotales-dbapi-postgres",
- "neotales-migration-postgres",
- "time",
- "tokio",
- "url",
- "vaelguard-core",
- "vaelguard-migrations",
- "vaelguard-seal",
- "vaelguard-store-dbapi",
- "vaelx-auth-core",
- "vaelx-auth-store-postgres",
-]
-
-[[package]]
-name = "vaelguard-store-sqlite"
-version = "0.0.0-alpha.0"
-dependencies = [
- "async-trait",
- "neotales-dbapi",
  "neotales-dbapi-sqlite",
+ "neotales-migration-postgres",
  "neotales-migration-sqlite",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
+ "syn 2.0.119",
  "tempfile",
  "time",
  "tokio",
+ "url",
  "uuid",
  "vaelguard-core",
  "vaelguard-migrations",
  "vaelguard-seal",
- "vaelguard-store-dbapi",
  "vaelx-auth",
  "vaelx-auth-core",
+ "vaelx-auth-store-postgres",
  "vaelx-auth-store-sqlite",
  "zeroize",
 ]

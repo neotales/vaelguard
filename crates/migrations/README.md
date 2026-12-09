@@ -14,7 +14,9 @@ features (type inference in `MigrationRegistry::inspect_module`). Server
 applications must explicitly enable their chosen upstream drivers, as the
 vaelguard server already does. No driver is enabled implicitly here.
 
-The store crates and server re-export these definitions for compatibility. Migration
+[`vaelguard-store`](../store/README.md) and the server re-export these definitions
+for compatibility. The store's `sqlite` and `postgres` features enable the matching
+migration drivers. Migration
 versions, SQL bytes, ledger names, fingerprints, and checksums are unchanged.
 `vault_schema_history` remains separate from the auth and server migration ledgers.
 

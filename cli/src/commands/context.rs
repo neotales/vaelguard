@@ -23,7 +23,7 @@ use vaelguard_seal::{
     CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
     MAX_LOCAL_FACTORS, Vgdb1CipherSuite, seal_local_mk_with_manifest, yubikey_domain_challenge,
 };
-use vaelguard_store_sqlite::{OpenOptions, open_with_options};
+use vaelguard_store::sqlite::{OpenOptions, open_with_options};
 use zeroize::Zeroizing;
 
 use crate::commands::{

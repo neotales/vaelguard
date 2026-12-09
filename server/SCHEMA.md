@@ -115,7 +115,7 @@ intended `QueryOptions::positional` path is blocked on PostgreSQL:
   and the fixed audit lock statement bypass portable compilation; parameterized
   MSSQL lock resources still use native `@P1` binding, never interpolation.
 
-`crates/store-dbapi/tests/upstream_binding.rs` records these upstream limitations
+`crates/store/tests/upstream_binding.rs` records these upstream limitations
 and compiles production query literals across all seven dialects, including
 PostgreSQL casts and binary `X'...'` literals. This is lexical compatibility
 coverage, not a substitute for live SQL execution. Multi-statement rejection is

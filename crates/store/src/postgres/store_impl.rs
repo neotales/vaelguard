@@ -1,15 +1,15 @@
 //! `PostgresVaultStore` implementing [`vaelguard_core::VaultStore`] by delegating all SQL
-//! operations to the shared dialect-neutral [`vaelguard_store_dbapi::DbapiVaultStore`].
+//! operations to the shared dialect-neutral [`crate::DbapiVaultStore`].
 
+use crate::params::map_db_error;
+use crate::{
+    DbapiVaultStore, GenericWriteSession, SqlDialect, VaultSessionProvider, VaultWriteSession,
+    delegate_vault_store,
+};
 use async_trait::async_trait;
 use neotales_dbapi::Pool as _;
 use neotales_dbapi_postgres::PostgresPool;
 use vaelguard_core::{StoreError, StoreKind};
-use vaelguard_store_dbapi::params::map_db_error;
-use vaelguard_store_dbapi::{
-    DbapiVaultStore, GenericWriteSession, SqlDialect, VaultSessionProvider, VaultWriteSession,
-    delegate_vault_store,
-};
 
 #[derive(Debug, Clone)]
 struct PostgresVaultProvider {

@@ -6,7 +6,7 @@ use vaelguard_client::ClientError;
 use vaelguard_core::{CodecError, StoreError, UriError};
 use vaelguard_daemon::DaemonError;
 use vaelguard_seal::SealError;
-use vaelguard_store_sqlite::OpenError;
+use vaelguard_store::sqlite::OpenError;
 
 /// Unified error type returned by CLI command handlers.
 #[derive(Debug)]

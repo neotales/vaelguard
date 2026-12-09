@@ -1,10 +1,15 @@
 //! Dialect-neutral [`vaelguard_core::VaultStore`] engine over `neotales-dbapi`.
 //!
-//! Shared by `vaelguard-store-sqlite` and `vaelguard-store-postgres` so both database
+//! Feature-gated SQLite and PostgreSQL drivers share this engine so both database
 //! backends execute identical domain, ACL, audit-chain, and optimistic-concurrency logic
 //! without query duplication.
 
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 
 mod delegate;
 pub mod dialect;

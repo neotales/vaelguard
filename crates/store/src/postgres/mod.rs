@@ -3,16 +3,14 @@
 //!
 //! Supports server single-DB (coexisting alongside `auth_*` tables in PostgreSQL with zero
 //! hard SQL foreign keys into `auth_*`) and server split-DB topologies. All `VaultStore`
-//! queries execute through the shared dialect-neutral [`vaelguard_store_dbapi::DbapiVaultStore`].
-
-#![forbid(unsafe_code)]
+//! queries execute through the shared dialect-neutral [`crate::DbapiVaultStore`].
 
 /// Compatibility exports for the shared PostgreSQL migration driver.
 pub mod migrations {
     pub use vaelguard_migrations::drivers::postgres::*;
 
     // Preserve the historical store error type at both public entry points.
-    pub use crate::open::migrate;
+    pub use super::open::migrate;
 }
 mod open;
 mod store_impl;

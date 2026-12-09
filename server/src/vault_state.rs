@@ -23,7 +23,7 @@ use vaelguard_core::{
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 };
-use vaelguard_store_dbapi::SqlDialect;
+use vaelguard_store::SqlDialect;
 use vaelx_audit::AuditPipeline;
 use vaelx_laravel_auth::SharedAuthStore;
 use zeroize::{Zeroize, Zeroizing};

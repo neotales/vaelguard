@@ -14,7 +14,7 @@ import type { StepResult } from './lib.ts';
 const WORKSPACE_CRATES: readonly string[] = [
 	'vaelguard-core',
 	'vaelguard-seal',
-	'vaelguard-store-sqlite',
+	'vaelguard-store',
 	'vaelguard-client',
 	'vaelguard-daemon',
 	'vaelguard-server',
@@ -28,7 +28,7 @@ const WORKSPACE_CRATES: readonly string[] = [
 const RUSTDOC_CRATES: readonly string[] = [
 	'vaelguard-core',
 	'vaelguard-seal',
-	'vaelguard-store-sqlite',
+	'vaelguard-store',
 	'vaelguard-client',
 	'vaelguard-daemon',
 	'vaelguard-server',

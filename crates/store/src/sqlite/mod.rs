@@ -9,7 +9,7 @@
 //! ```
 //! use std::path::Path;
 //! use vaelguard_core::StoreKind;
-//! use vaelguard_store_sqlite::{OpenOptions, validate_sqlite_open_path};
+//! use vaelguard_store::sqlite::{OpenOptions, validate_sqlite_open_path};
 //!
 //! assert_eq!(validate_sqlite_open_path(Path::new(":memory:")).unwrap(), false);
 //! assert!(validate_sqlite_open_path(Path::new("file:bad.sqlite")).is_err());
@@ -20,14 +20,12 @@
 //! assert_eq!(opts.store_kind, StoreKind::LocalSingleUser);
 //! ```
 
-#![forbid(unsafe_code)]
-
 /// Compatibility exports for the shared SQLite migration driver.
 pub mod migrations {
     pub use vaelguard_migrations::drivers::sqlite::*;
 
     // Preserve the historical store error type at both public entry points.
-    pub use crate::open::{migrate, migrate_with_pool};
+    pub use super::open::{migrate, migrate_with_pool};
 }
 mod open;
 mod ram_pool;

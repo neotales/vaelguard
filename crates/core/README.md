@@ -51,7 +51,7 @@ cargo doc --no-deps -p vaelguard-core --locked
 
 - Root overview: [`README.md`](../../README.md)
 - Envelope & `VGDB1` cryptography: [`vaelguard-seal`](../seal/README.md)
-- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../store-sqlite/README.md)
+- SQLite `VaultStore` driver: [`vaelguard-store`](../store/README.md) (`sqlite` feature)
 - Unified client SDK: [`vaelguard-client`](../client/README.md)
 - Split-socket local daemon: [`vaelguard-daemon`](../daemon/README.md)
 - Fuzz targets (`secret_body_codec`, `vg_uri_and_path`, `grant_permissions_and_manifest`, `icon_image_validator`, `agent_policy_matcher`): [`fuzz/README.md`](../../fuzz/README.md)

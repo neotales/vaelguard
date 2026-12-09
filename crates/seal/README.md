@@ -58,6 +58,6 @@ cargo doc --no-deps -p vaelguard-seal --locked
 
 - Root overview: [`README.md`](../../README.md)
 - Pure domain types & codecs: [`vaelguard-core`](../core/README.md)
-- SQLite `VaultStore` adapter: [`vaelguard-store-sqlite`](../store-sqlite/README.md)
+- SQLite `VaultStore` driver: [`vaelguard-store`](../store/README.md) (`sqlite` feature)
 - Unified client SDK: [`vaelguard-client`](../client/README.md)
 - Fuzz targets (`envelope_decoder`, `local_unlock_slot_codec`, `vgdb1_container_parser`, `otpauth_uri_parser`, `hibp_range_parser`): [`fuzz/README.md`](../../fuzz/README.md)

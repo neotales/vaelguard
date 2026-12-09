@@ -1,8 +1,12 @@
 //! `SqliteVaultStore` implementing [`vaelguard_core::VaultStore`] by delegating all SQL
-//! operations to the shared dialect-neutral [`vaelguard_store_dbapi::DbapiVaultStore`].
+//! operations to the shared dialect-neutral [`crate::DbapiVaultStore`].
 
 use std::path::Path;
 
+use crate::params::map_db_error;
+use crate::{
+    DbapiVaultStore, SqlDialect, VaultSessionProvider, VaultWriteSession, delegate_vault_store,
+};
 use async_trait::async_trait;
 use neotales_dbapi::{
     DbError, ImmediateTransaction, QueryOptions, RowLimit, Session, SqlitePool, Transaction,
@@ -10,12 +14,8 @@ use neotales_dbapi::{
 };
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use vaelguard_core::{StoreError, StoreKind};
-use vaelguard_store_dbapi::params::map_db_error;
-use vaelguard_store_dbapi::{
-    DbapiVaultStore, SqlDialect, VaultSessionProvider, VaultWriteSession, delegate_vault_store,
-};
 
-use crate::open::configure_session;
+use crate::sqlite::open::configure_session;
 
 type DefaultProvider = SqlitePoolProvider;
 
@@ -183,7 +183,8 @@ impl<P: SqlitePool> SqliteVaultStore<P> {
     /// on filesystem/database I/O failures.
     pub async fn backup_to(&self, dest_path: &Path) -> Result<(), StoreError> {
         let p = self.inner.provider();
-        crate::open::backup_sqlite_to(&p.pool, dest_path, p.is_disk, p.litestream_managed).await
+        crate::sqlite::open::backup_sqlite_to(&p.pool, dest_path, p.is_disk, p.litestream_managed)
+            .await
     }
 }
 

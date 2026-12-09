@@ -25,15 +25,15 @@ use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use neotales_notification_sinks::AlertHandle;
 use vaelguard_core::api::DbModeDto;
 use vaelguard_core::{KeyBytes, StoreKind, VaultStore};
-use vaelguard_store_dbapi::{PoolVaultSessionProvider, PoolVaultStore, SqlDialect};
-use vaelguard_store_postgres::{
+use vaelguard_store::postgres::{
     OpenOptions as PgVaultOpenOptions, connect_postgres_url, open_url as open_pg_vault_url,
     open_with_pool as open_pg_vault_with_pool,
 };
-use vaelguard_store_sqlite::{
+use vaelguard_store::sqlite::{
     OpenOptions as VaultOpenOptions, open_with_options as open_vault_with_options,
     open_with_pool as open_vault_with_pool, validate_sqlite_open_path,
 };
+use vaelguard_store::{PoolVaultSessionProvider, PoolVaultStore, SqlDialect};
 use vaelx_audit::AuditPipeline;
 use vaelx_auth_core::{AuthModules, Id};
 use vaelx_auth_store_postgres::PostgresStore as PgAuthStore;
