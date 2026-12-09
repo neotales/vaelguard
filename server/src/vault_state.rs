@@ -23,7 +23,7 @@ use vaelguard_core::{
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 };
-use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
+use vaelguard_store_dbapi::SqlDialect;
 use vaelx_audit::AuditPipeline;
 use vaelx_laravel_auth::SharedAuthStore;
 use zeroize::{Zeroize, Zeroizing};
@@ -280,7 +280,7 @@ impl VaultServerState {
         }))
     }
 
-    /// Execute a dialect-rewritten query returning the first row on `auth_pool`.
+    /// Execute a portable indexed query returning the first row on `auth_pool`.
     ///
     /// # Errors
     /// Returns [`neotales_dbapi::DbError`] on failure.
@@ -289,11 +289,12 @@ impl VaultServerState {
         sql: &str,
         opts: neotales_dbapi::QueryOptions,
     ) -> Result<Option<neotales_dbapi::Row>, neotales_dbapi::DbError> {
-        let sql = rewrite_sql(self.auth_dialect, sql);
-        self.auth_pool.fetch_first_async(&sql, opts).await
+        self.auth_pool
+            .fetch_first_async(sql, opts.indexed([]))
+            .await
     }
 
-    /// Execute a dialect-rewritten query returning all rows on `auth_pool`.
+    /// Execute a portable indexed query returning all rows on `auth_pool`.
     ///
     /// # Errors
     /// Returns [`neotales_dbapi::DbError`] on failure.
@@ -302,11 +303,10 @@ impl VaultServerState {
         sql: &str,
         opts: neotales_dbapi::QueryOptions,
     ) -> Result<Vec<neotales_dbapi::Row>, neotales_dbapi::DbError> {
-        let sql = rewrite_sql(self.auth_dialect, sql);
-        self.auth_pool.fetch_all_async(&sql, opts).await
+        self.auth_pool.fetch_all_async(sql, opts.indexed([])).await
     }
 
-    /// Execute a dialect-rewritten statement on `auth_pool`.
+    /// Execute a portable indexed statement on `auth_pool`.
     ///
     /// # Errors
     /// Returns [`neotales_dbapi::DbError`] on failure.
@@ -315,8 +315,7 @@ impl VaultServerState {
         sql: &str,
         opts: neotales_dbapi::QueryOptions,
     ) -> Result<u64, neotales_dbapi::DbError> {
-        let sql = rewrite_sql(self.auth_dialect, sql);
-        self.auth_pool.execute_async(&sql, opts).await
+        self.auth_pool.execute_async(sql, opts.indexed([])).await
     }
 
     /// Return `true` while the server KEK is absent (locked).

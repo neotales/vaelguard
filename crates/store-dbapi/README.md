@@ -6,7 +6,14 @@ Dialect-neutral [`VaultStore`](../core/README.md) engine over `neotales-dbapi`, 
 
 Enforces `#![forbid(unsafe_code)]` via workspace lints.
 
-- **`dialect`** — `VaultSqlDialect` (`Sqlite`, `Postgres`) and placeholder rewriting (`?` to `$1, $2, ...` for PostgreSQL while preserving string literals, comments, and operators).
+- **`dialect`** — `SqlDialect` and capability helpers for all seven providers.
+- **`provider`** — Session/transaction adapters delegate static `?1`, `?2`, …
+  placeholders to upstream `QueryOptions::indexed`. No local SQL rewriter.
+  DBAPI alpha.4 rejects anonymous PostgreSQL `?` markers; the three fixed
+  MSSQL application-lock statements need native binding because its scanner
+  rejects T-SQL variables/procedure argument names and batches. See
+  [binding compatibility details](../../server/SCHEMA.md#portable-binding-compatibility-dbapi-alpha4)
+  and `tests/upstream_binding.rs`.
 - **`engine`** — Shared `DbApiVaultStore` implementation covering vaults, folders, secrets/versions, typed resources, links, grants, agent policies/tokens, hash-chained `vault_audit` entries, and atomic server KEK slot re-wrapping (`rewrap_server_kek_slots`).
 - **`schema` / `vault_schema`** — Checksum-stable vault blueprints and dialect
   rendering. Retained with DBAPI alpha.4 because upstream lacks MySQL index

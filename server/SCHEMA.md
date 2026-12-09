@@ -9,21 +9,25 @@ audit and Laravel-DBAPI **0.0.0-alpha.2**.
 `neotales_dbapi::schema::{CreateTable, SchemaBuilder, SchemaPlan}`. Its plan
 compiles through `neotales_migration::Migration::from_schema_plan`, including
 an automatically generated rollback. Tests compile all seven dialects and
-exercise both the upstream and historical schemas against SQLite.
+exercise the generated schema's constraints against SQLite. Live PostgreSQL 17
+and MySQL 8.4 tests exercise the module through the server migration registry.
 
-**This is a definition migration, not a rewrite of deployed ledger entries.**
-`vaelguard_bootstrap_module` continues to execute frozen historical v1 SQL and
-the MySQL v2 foreign-key repair. The upstream compiler emits lowercase SQL,
+**This unpublished pre-alpha project does not preserve historical bootstrap SQL.**
+`vaelguard_bootstrap_module` compiles and executes a single v1 migration directly
+with `Migration::from_schema_plan` for all seven `PORTABLE_DIALECTS`.
+There is no legacy SQL renderer or MySQL v2 foreign-key repair: upstream emits
+the enforced table-level FK in v1. The upstream compiler emits lowercase SQL,
 quoted identifiers, explicit nullability, named table constraints, and different
 rollback SQL. Both up and down SQL participate in the migration checksum.
-Substituting equivalent generated SQL would prevent existing databases from
-reopening. Future schema changes must append migration versions, never rewrite
-these entries. No table rebuild, ledger reset, or new migration is needed for
-this dependency update.
+This intentionally changes the old bootstrap checksums. Old pre-alpha databases
+need an explicitly approved recreation or migration; startup does not reset or
+rewrite their ledgers. No automatic table rebuild or ledger reset is performed.
 
 All 27 vault definitions and 51 indexes still use
 `crates/store-dbapi/src/{schema,vault_schema}.rs`; their DDL is unchanged.
 SQLite/PostgreSQL defense-in-depth triggers are unchanged too.
+Bootstrap's SQLite-family user-ID check also requires blob storage explicitly:
+SQLite `BLOB` affinity alone permits text, whose `length()` counts characters.
 
 ## Exact alpha.4 gaps and required application policy
 
@@ -82,6 +86,36 @@ The following are **supported**, not upstream gaps:
   rather than upstream native `uuid()` and `timestamp()` representations.
 - Dialect-specific/custom SQL types and descending index columns.
 
+## Portable binding compatibility (DBAPI alpha.4)
+
+Runtime store and auth SQL use static indexed `?1`, `?2`, … placeholders and
+upstream `QueryOptions::indexed`, not an application SQL rewriter. The originally
+intended `QueryOptions::positional` path is blocked on PostgreSQL:
+
+- `neotales-dbapi-0.0.0-alpha.4/src/bind.rs::Compiler::handle_question`
+  rejects **every bare `?`** on PostgreSQL in full statements, including
+  `SELECT ?` and
+  `SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _l`.
+  `bind::compile(sql, &Params::Positional(&[i64_parameter]), Dialect::Postgres)`
+  returns `DbError { kind: InvalidArgument }`. The `::` cast is not the cause.
+  Indexed mode compiles the corresponding `?1` statements to `$1` correctly.
+- `Compiler::handle_at` treats MSSQL local variables and procedure argument
+  names as named binds. `SELECT @r` and
+  `EXEC sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000`
+  fail with `InvalidArgument` in positional mode.
+  `Compiler::run` also intentionally rejects multi-statement input such as
+  `SELECT 1; SELECT 2`. Thus the two fixed
+  `DECLARE @r INT; EXEC @r = sp_getapplock ...; SELECT CAST(@r AS BIGINT) AS ok`
+  batches in bootstrap and role removal must remain native. Only those batches
+  and the fixed audit lock statement bypass portable compilation; parameterized
+  MSSQL lock resources still use native `@P1` binding, never interpolation.
+
+`crates/store-dbapi/tests/upstream_binding.rs` records these upstream limitations
+and compiles production query literals across all seven dialects, including
+PostgreSQL casts and binary `X'...'` literals. This is lexical compatibility
+coverage, not a substitute for live SQL execution. Multi-statement rejection is
+documented upstream policy, not a newly introduced migration bug.
+
 ## Other API changes
 
 Comparing the previously locked sources with these published releases found no
@@ -123,7 +157,32 @@ The separate desktop lockfile additionally reports existing unmaintained
 dependencies were not changed by this update; its audit exits successfully
 with five allowed warnings, versus two for root/fuzz.
 
-## Local verification (2026-12-08, Rust 1.100.0)
+## Cleanup verification (2026-12-09, Rust 1.100.0)
+
+- `cargo fmt --all`, formatting check, and `git diff --check`: passed.
+- Workspace clippy, all targets/all features, locked, `-D warnings`: passed.
+- Workspace tests: 246 all-feature / 245 default-feature tests passed, including
+  doctests. Environment-gated database tests were additionally run live below.
+- Binding canaries: three passed; 254 production SQL literals compile across
+  all seven dialects with exact ordered parameters.
+- Bootstrap: all seven plans compile; SQLite runs the actual module through
+  the registry twice and verifies constraints, including blob storage.
+- Docker PostgreSQL **17.12** (`postgres:17-alpine`): store unit/conformance
+  tests, concurrent audit appends, and shared/split-DB server tests passed.
+- Docker MySQL **8.4.13** (`mysql:8.4`): full vault lifecycle, repeated startup,
+  and enforced FK metadata checks passed. Both disposable containers and their
+  volumes were removed.
+- Astra reviewed parameter order, lock/transaction semantics, and bootstrap
+  constraints; all named invariants hold after the SQLite blob-check fix.
+- Cargo-deny **0.22.3** and cargo-audit **0.22.2** passed using installed pinned
+  binaries because the Cargo shims were unconfigured. Audit retains the two
+  existing unmaintained warnings described above.
+
+No `Migration::from_schema_plan` issue was observed. MariaDB, MSSQL, libSQL,
+and D1 received compilation coverage, not live-server validation.
+The DBAPI binding limitations and exact upstream functions are recorded above.
+
+## Dependency-update verification (2026-12-08, Rust 1.100.0)
 
 | Gate | Result |
 | --- | --- |

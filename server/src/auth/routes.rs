@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use vaelguard_core::api::VaultHealthDto;
 use vaelguard_core::{KeyBytes, format_rfc3339_micros};
-use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
+use vaelguard_store_dbapi::SqlDialect;
 use vaelguard_store_postgres::OpenError as PostgresVaultOpenError;
 use vaelguard_store_sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
@@ -406,7 +406,7 @@ pub(super) async fn record_management_audit(
     state
         .auth_execute(
             "INSERT INTO auth_audit(id,tenant_id,actor_id,action,subject_kind,subject_id,outcome,ip,user_agent,created_at) \
-             VALUES(?,?,?,?,?,?,'ok',?,?,?)",
+             VALUES(?1,?2,?3,?4,?5,?6,'ok',?7,?8,?9)",
             QueryOptions::new()
                 .bind(id_parameter(audit_id))
                 .bind(id_parameter(state.tenant_id))

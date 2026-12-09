@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use neotales_dbapi::{DbError, Pool, QueryOptions, Row, Session, Transaction, TxOptions, Value};
 use vaelguard_core::{StoreError, StoreKind};
 
-use crate::dialect::{SqlDialect, rewrite_sql};
+use crate::dialect::SqlDialect;
 use crate::params::map_db_error;
 
 /// Abstraction over a write-capable `neotales-dbapi` session.
@@ -57,8 +57,9 @@ pub trait VaultSessionProvider: Send + Sync {
     }
 }
 
-/// Dialect-aware wrapper over [`VaultWriteSession`] that automatically rewrites `?` placeholders
-/// according to [`SqlDialect`].
+/// Dialect-aware wrapper over [`VaultWriteSession`] using DBAPI's portable indexed binding.
+///
+/// SQL uses `?1`, `?2`, … because DBAPI alpha.4 rejects anonymous `?` on PostgreSQL.
 pub struct DialectSession {
     dialect: SqlDialect,
     inner: Box<dyn VaultWriteSession>,
@@ -110,10 +111,9 @@ impl DialectSession {
         sql: &str,
         options: QueryOptions,
     ) -> Result<u64, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
         self.inner
             .as_session_mut()
-            .execute_async(&sql, options)
+            .execute_async(sql, options.indexed([]))
             .await
     }
 
@@ -126,10 +126,9 @@ impl DialectSession {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Option<Row>, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
         self.inner
             .as_session_mut()
-            .fetch_first_async(&sql, options)
+            .fetch_first_async(sql, options.indexed([]))
             .await
     }
 
@@ -142,10 +141,9 @@ impl DialectSession {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Vec<Row>, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
         self.inner
             .as_session_mut()
-            .fetch_all_async(&sql, options)
+            .fetch_all_async(sql, options.indexed([]))
             .await
     }
 
@@ -158,15 +156,14 @@ impl DialectSession {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Value, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
         self.inner
             .as_session_mut()
-            .fetch_scalar_async(&sql, options)
+            .fetch_scalar_async(sql, options.indexed([]))
             .await
     }
 }
 
-/// Dialect-aware wrapper over [`Transaction`] that automatically rewrites `?` placeholders.
+/// Dialect-aware wrapper over [`Transaction`] using DBAPI's portable indexed binding.
 pub struct DialectTx<'a> {
     dialect: SqlDialect,
     inner: Box<dyn Transaction<'a> + 'a>,
@@ -188,8 +185,26 @@ impl DialectTx<'_> {
         sql: &str,
         options: QueryOptions,
     ) -> Result<u64, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
-        self.inner.execute_async(&sql, options).await
+        self.inner.execute_async(sql, options.indexed([])).await
+    }
+
+    /// Execute the MSSQL audit application lock with native binding.
+    ///
+    /// DBAPI alpha.4's portable scanner mistakes procedure argument names such as
+    /// `@Resource` for bind names. Keep this exception limited to this fixed statement.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] if acquiring the lock fails.
+    pub(crate) async fn acquire_mssql_audit_lock(
+        &mut self,
+        options: QueryOptions,
+    ) -> Result<u64, DbError> {
+        self.inner
+            .execute_async(
+                "EXEC sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000",
+                options,
+            )
+            .await
     }
 
     /// Fetch the first row of a query inside this transaction.
@@ -201,8 +216,7 @@ impl DialectTx<'_> {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Option<Row>, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
-        self.inner.fetch_first_async(&sql, options).await
+        self.inner.fetch_first_async(sql, options.indexed([])).await
     }
 
     /// Fetch all rows of a query inside this transaction.
@@ -214,8 +228,7 @@ impl DialectTx<'_> {
         sql: &str,
         options: QueryOptions,
     ) -> Result<Vec<Row>, DbError> {
-        let sql = rewrite_sql(self.dialect, sql);
-        self.inner.fetch_all_async(&sql, options).await
+        self.inner.fetch_all_async(sql, options.indexed([])).await
     }
 
     /// Commit this transaction.

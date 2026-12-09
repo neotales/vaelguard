@@ -19,5 +19,8 @@ vaelguard-core = { path = "../core" }
 vaelguard-seal = { path = "../seal" }
 zeroize.workspace = true
 
+[dev-dependencies]
+syn = { version = "2.0.119", features = ["full", "visit"] }
+
 [lints]
 workspace = true

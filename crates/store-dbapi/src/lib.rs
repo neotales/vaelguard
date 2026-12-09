@@ -16,7 +16,7 @@ mod store_impl;
 pub mod tx_helpers;
 pub mod vault_schema;
 
-pub use dialect::{SqlDialect, rewrite_sql};
+pub use dialect::SqlDialect;
 pub use provider::{
     DialectSession, DialectTx, GenericWriteSession, PoolVaultSessionProvider, PoolVaultStore,
     VaultSessionProvider, VaultWriteSession,

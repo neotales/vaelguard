@@ -49,7 +49,7 @@ use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
     parse_cert_metadata,
 };
-use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
+use vaelguard_store_dbapi::SqlDialect;
 use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
 use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;
@@ -105,16 +105,16 @@ pub(super) async fn list_api_keys(
         state
             .auth_fetch_all(
                 "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
-                 FROM auth_api_key WHERE tenant_id = ? ORDER BY created_at DESC, id DESC",
-                QueryOptions::new().bind(id_param(caller.tenant_id)),
+                 FROM auth_api_key WHERE tenant_id = ?1 ORDER BY created_at DESC, id DESC",
+                QueryOptions::new().indexed([]).bind(id_param(caller.tenant_id)),
             )
             .await
     } else {
         state
             .auth_fetch_all(
                 "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
-                 FROM auth_api_key WHERE tenant_id = ? AND user_id = ? ORDER BY created_at DESC, id DESC",
-                QueryOptions::new()
+                 FROM auth_api_key WHERE tenant_id = ?1 AND user_id = ?2 ORDER BY created_at DESC, id DESC",
+                QueryOptions::new().indexed([])
                     .bind(id_param(caller.tenant_id))
                     .bind(id_param(caller.user_id)),
             )
@@ -275,8 +275,9 @@ pub(super) async fn create_api_key(
         .expect("digest bytes parameter");
     if state
         .auth_execute(
-            "UPDATE auth_api_key SET name = ? WHERE tenant_id = ? AND secret_digest = ?",
+            "UPDATE auth_api_key SET name = ?1 WHERE tenant_id = ?2 AND secret_digest = ?3",
             QueryOptions::new()
+                .indexed([])
                 .bind(text_param(trimmed_name))
                 .bind(id_param(caller.tenant_id))
                 .bind(digest_param),
@@ -291,8 +292,8 @@ pub(super) async fn create_api_key(
     let Ok(Some(row)) = state
         .auth_fetch_first(
             "SELECT id, tenant_id, user_id, service_account_id, name, prefix, scopes, expires_at, last_used_at, revoked_at, created_at \
-             FROM auth_api_key WHERE tenant_id = ? AND secret_digest = ?",
-            QueryOptions::new()
+             FROM auth_api_key WHERE tenant_id = ?1 AND secret_digest = ?2",
+            QueryOptions::new().indexed([])
                 .bind(id_param(caller.tenant_id))
                 .bind(digest_param),
         )
@@ -328,8 +329,9 @@ pub(super) async fn delete_api_key(
     let row = match state
         .auth_fetch_first(
             "SELECT user_id, service_account_id FROM auth_api_key \
-             WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL",
+             WHERE tenant_id = ?1 AND id = ?2 AND revoked_at IS NULL",
             QueryOptions::new()
+                .indexed([])
                 .bind(id_param(caller.tenant_id))
                 .bind(id_param(key_id)),
         )
@@ -388,8 +390,10 @@ pub(super) async fn list_roles(
     }
     let Ok(rows) = state
         .auth_fetch_all(
-            "SELECT id, name FROM auth_role WHERE tenant_id = ? ORDER BY name ASC",
-            QueryOptions::new().bind(id_param(caller.tenant_id)),
+            "SELECT id, name FROM auth_role WHERE tenant_id = ?1 ORDER BY name ASC",
+            QueryOptions::new()
+                .indexed([])
+                .bind(id_param(caller.tenant_id)),
         )
         .await
     else {
@@ -423,9 +427,11 @@ pub(super) async fn list_members(
             "SELECT m.id AS membership_id, m.user_id, u.email, m.status \
              FROM auth_membership m \
              JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
-             WHERE m.tenant_id = ? AND u.deleted_at IS NULL \
+             WHERE m.tenant_id = ?1 AND u.deleted_at IS NULL \
              ORDER BY u.created_at ASC, u.id ASC",
-            QueryOptions::new().bind(id_param(caller.tenant_id)),
+            QueryOptions::new()
+                .indexed([])
+                .bind(id_param(caller.tenant_id)),
         )
         .await
     else {
@@ -438,8 +444,9 @@ pub(super) async fn list_members(
              FROM auth_membership_role mr \
              JOIN auth_membership m ON m.id = mr.membership_id \
              JOIN auth_role r ON r.id = mr.role_id \
-             WHERE m.tenant_id = ? AND r.tenant_id = ? ORDER BY r.name ASC",
+             WHERE m.tenant_id = ?1 AND r.tenant_id = ?2 ORDER BY r.name ASC",
             QueryOptions::new()
+                .indexed([])
                 .bind(id_param(caller.tenant_id))
                 .bind(id_param(caller.tenant_id)),
         )
@@ -530,8 +537,9 @@ pub(super) async fn assign_member_role(
     };
     let Ok(Some(role_row)) = state
         .auth_fetch_first(
-            "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
+            "SELECT id FROM auth_role WHERE tenant_id = ?1 AND name = ?2",
             QueryOptions::new()
+                .indexed([])
                 .bind(id_param(caller.tenant_id))
                 .bind(text_param(role_name)),
         )
@@ -592,8 +600,8 @@ pub(super) async fn remove_member_role_tx(
         let name = format!("vaelguard:role:{tenant_id}");
         let Ok(Some(row)) = conn
             .fetch_first_async(
-                "SELECT GET_LOCK(?, 10) AS ok",
-                QueryOptions::new().bind(text_param(&name)),
+                "SELECT GET_LOCK(?1, 10) AS ok",
+                QueryOptions::new().indexed([]).bind(text_param(&name)),
             )
             .await
         else {
@@ -624,8 +632,8 @@ pub(super) async fn remove_member_role_tx(
                     Parameter::new(DbType::I64, Value::I64(lock_key)).expect("i64 lock parameter");
                 if tx
                     .fetch_first_async(
-                        "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock($1)) AS _l",
-                        QueryOptions::new().bind(lock_param),
+                        "SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?1)) AS _l",
+                        QueryOptions::new().indexed([]).bind(lock_param),
                     )
                     .await
                     .is_err()
@@ -634,6 +642,8 @@ pub(super) async fn remove_member_role_tx(
                 }
             }
             SqlDialect::Mssql => {
+                // DBAPI alpha.4 rejects T-SQL variables, procedure argument names,
+                // and batches in portable modes. Bind this fixed batch natively.
                 let res = format!("vaelguard:role:{tenant_id}");
                 let Ok(Some(row)) = tx
                     .fetch_first_async(
@@ -651,14 +661,11 @@ pub(super) async fn remove_member_role_tx(
             _ => {}
         }
 
-        let q_member = rewrite_sql(
-            dialect,
-            "SELECT id FROM auth_membership WHERE tenant_id = ? AND user_id = ?",
-        );
+        let q_member = "SELECT id FROM auth_membership WHERE tenant_id = ?1 AND user_id = ?2";
         let Ok(Some(m_row)) = tx
             .fetch_first_async(
-                &q_member,
-                QueryOptions::new()
+                q_member,
+                QueryOptions::new().indexed([])
                     .bind(id_param(tenant_id))
                     .bind(id_param(user_id)),
             )
@@ -669,14 +676,11 @@ pub(super) async fn remove_member_role_tx(
         let membership_id = read_id_col(&m_row, "id")
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
-        let q_role = rewrite_sql(
-            dialect,
-            "SELECT id FROM auth_role WHERE tenant_id = ? AND name = ?",
-        );
+        let q_role = "SELECT id FROM auth_role WHERE tenant_id = ?1 AND name = ?2";
         let Ok(Some(r_row)) = tx
             .fetch_first_async(
-                &q_role,
-                QueryOptions::new()
+                q_role,
+                QueryOptions::new().indexed([])
                     .bind(id_param(tenant_id))
                     .bind(text_param(role_name)),
             )
@@ -688,18 +692,15 @@ pub(super) async fn remove_member_role_tx(
             .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
         if role_name == "owner" {
-            let q_cnt = rewrite_sql(
-                dialect,
-                "SELECT COUNT(*) AS n FROM auth_membership_role mr \
+            let q_cnt = "SELECT COUNT(*) AS n FROM auth_membership_role mr \
                  JOIN auth_membership m ON m.id = mr.membership_id \
                  JOIN auth_user u ON u.id = m.user_id AND u.tenant_id = m.tenant_id \
-                 WHERE m.tenant_id = ? AND mr.role_id = ? AND mr.membership_id <> ? \
-                   AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'",
-            );
+                 WHERE m.tenant_id = ?1 AND mr.role_id = ?2 AND mr.membership_id <> ?3 \
+                   AND m.status = 'active' AND u.deleted_at IS NULL AND u.status = 'active'";
             let Ok(Some(cnt_row)) = tx
                 .fetch_first_async(
-                    &q_cnt,
-                    QueryOptions::new()
+                    q_cnt,
+                    QueryOptions::new().indexed([])
                         .bind(id_param(tenant_id))
                         .bind(id_param(role_id))
                         .bind(id_param(membership_id)),
@@ -713,14 +714,11 @@ pub(super) async fn remove_member_role_tx(
             }
         }
 
-        let q_del = rewrite_sql(
-            dialect,
-            "DELETE FROM auth_membership_role WHERE membership_id = ? AND role_id = ?",
-        );
+        let q_del = "DELETE FROM auth_membership_role WHERE membership_id = ?1 AND role_id = ?2";
         let Ok(affected) = tx
             .execute_async(
-                &q_del,
-                QueryOptions::new()
+                q_del,
+                QueryOptions::new().indexed([])
                     .bind(id_param(membership_id))
                     .bind(id_param(role_id)),
             )
@@ -741,8 +739,8 @@ pub(super) async fn remove_member_role_tx(
     if let Some(name) = mysql_lock_name {
         let _ = conn
             .fetch_first_async(
-                "SELECT RELEASE_LOCK(?) AS ok",
-                QueryOptions::new().bind(text_param(&name)),
+                "SELECT RELEASE_LOCK(?1) AS ok",
+                QueryOptions::new().indexed([]).bind(text_param(&name)),
             )
             .await;
     }

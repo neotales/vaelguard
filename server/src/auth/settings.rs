@@ -25,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use vaelguard_core::api::VaultHealthDto;
 use vaelguard_core::{KeyBytes, format_rfc3339_micros};
-use vaelguard_store_dbapi::{SqlDialect, rewrite_sql};
+use vaelguard_store_dbapi::SqlDialect;
 use vaelguard_store_postgres::OpenError as PostgresVaultOpenError;
 use vaelguard_store_sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
