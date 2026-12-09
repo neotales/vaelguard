@@ -38,6 +38,10 @@ MIT.
 
 ### Crates & Fuzzing
 
+Server migration definitions live in [`server/src/migrations/`](server/src/migrations/);
+the SQLite and PostgreSQL adapters keep their vault migrations in their respective
+`src/migrations.rs` files.
+
 - **Workspace libraries (`crates/`)**:
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),

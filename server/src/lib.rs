@@ -14,6 +14,7 @@ pub mod backends;
 pub mod config;
 pub mod lifecycle;
 pub mod mfa_passkey;
+pub mod migrations;
 pub mod models;
 pub mod otel;
 pub mod proxy;

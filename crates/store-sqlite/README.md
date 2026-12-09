@@ -6,7 +6,8 @@ SQLite [`VaultStore`](../core/README.md) adapter over `neotales-dbapi` and `neot
 
 Enforces `#![forbid(unsafe_code)]` explicitly at crate root and through workspace lints.
 
-- **`open`** — Embedded vault schema (`SCHEMA`, `SUPPORTED_SCHEMA_VERSION`), path validation (`validate_sqlite_open_path` rejecting empty paths, symlinks, and `file:` URIs), Unix `0700`/`0600` file preparation, `open` / `open_with_options` / `open_with_pool`, `migrate` / `migrate_with_pool`, `verify_store_integrity_and_audit`, and FIPS reseal helpers (`list_raw_secret_versions_for_reseal`, `apply_fips_reseal_batch`, `FipsResealBatch`).
+- **`migrations`** (`src/migrations.rs`) — Vault schema rendering, `SUPPORTED_SCHEMA_VERSION`, and `migrate` / `migrate_with_pool`.
+- **`open`** — Path validation (`validate_sqlite_open_path` rejecting empty paths, symlinks, and `file:` URIs), Unix `0700`/`0600` file preparation, `open` / `open_with_options` / `open_with_pool`, `verify_store_integrity_and_audit`, and FIPS reseal helpers (`list_raw_secret_versions_for_reseal`, `apply_fips_reseal_batch`, `FipsResealBatch`).
 - **`ram_pool`** — `RamSqlitePool`, `VaultSqlitePool`, `RamSnapshot`, `Vgdb1Persister`, and `BatchPersistGuard`:
   - Owns a dedicated OS worker thread holding `rusqlite::Connection::open_in_memory()`.
   - Enforces hardened RAM-only PRAGMAs (`temp_store=MEMORY`, `journal_mode=MEMORY`, `mmap_size=0`, `page_size=4096`, `max_page_count=65536`, `foreign_keys=ON`, `recursive_triggers=ON`, `secure_delete=ON`).
