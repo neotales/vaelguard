@@ -1,5 +1,9 @@
 //! DB-agnostic Rust schema & table blueprint builder rendering dialect-native DDL across
 //! SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
+//!
+//! Retained for vault migration compatibility: upstream schema alpha.4 lacks
+//! MySQL index prefixes and our partial-index fallback policy. See
+//! `server/SCHEMA.md` and `tests/upstream_schema.rs` before replacing this module.
 
 use std::fmt::Write as _;
 

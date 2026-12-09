@@ -1,7 +1,11 @@
-//! DB-agnostic Rust schema & table blueprint modules for `vaelguard-server` (`vg_system_bootstrap`
-//! and `vaelx_audit_events`), powered by [`vaelguard_store_dbapi::schema`].
+//! Portable server schema definitions and checksum-stable migration modules.
+//!
+//! Bootstrap uses upstream schema plans; vault retains its compatibility renderer.
+//! Published bootstrap migrations remain frozen (see `SCHEMA.md`).
 
 use neotales_dbapi::Dialect;
+use neotales_dbapi::query::Expr;
+use neotales_dbapi::schema::{CreateTable, SchemaBuilder, SchemaPlan};
 use neotales_migration::{Migration, Migrations};
 use vaelguard_store_dbapi::{
     VAULT_TABLE_NAMES, render_vault_drop, render_vault_meta_seed, render_vault_schema,
@@ -14,21 +18,72 @@ pub use vaelguard_store_dbapi::schema::{
     CheckExpr, ColumnDef, ColumnType, OnDelete, PORTABLE_DIALECTS, TableBlueprint,
 };
 
-/// Build the DB-agnostic [`TableBlueprint`] for `vg_system_bootstrap`.
+/// Define `vg_system_bootstrap` using the upstream schema builder.
+///
+/// Explicit types preserve our binary UUID and text timestamp storage contract;
+/// upstream `uuid()` / `timestamp()` use different native representations.
+/// MSSQL requires `NO ACTION`, not `RESTRICT`. PostgreSQL migration connections
+/// have an empty search path, so both the table and FK target are qualified.
 #[must_use]
-pub fn vg_system_bootstrap_blueprint() -> TableBlueprint {
-    TableBlueprint::new("vg_system_bootstrap")
-        .column(
-            TableBlueprint::bigint("singleton")
-                .primary_key()
-                .check("singleton = 1"),
-        )
-        .column(
-            TableBlueprint::uuid_bytes("user_id")
-                .not_null()
-                .references("auth_user", "id"),
-        )
-        .column(TableBlueprint::timestamp_text("completed_at").not_null())
+pub fn vg_system_bootstrap_blueprint(dialect: Dialect) -> CreateTable {
+    let (table, user_table, integer, binary, timestamp, length) = match dialect {
+        Dialect::Postgres => (
+            "public.vg_system_bootstrap",
+            "public.auth_user",
+            "BIGINT",
+            "BYTEA",
+            "TEXT",
+            "octet_length(user_id) = 16",
+        ),
+        Dialect::MySql | Dialect::MariaDb => (
+            "vg_system_bootstrap",
+            "auth_user",
+            "BIGINT",
+            "BINARY(16)",
+            "VARCHAR(32)",
+            "octet_length(user_id) = 16",
+        ),
+        Dialect::Mssql => (
+            "vg_system_bootstrap",
+            "auth_user",
+            "BIGINT",
+            "VARBINARY(16)",
+            "NVARCHAR(32)",
+            "DATALENGTH(user_id) = 16",
+        ),
+        _ => (
+            "vg_system_bootstrap",
+            "auth_user",
+            "INTEGER",
+            "BLOB",
+            "TEXT",
+            "length(user_id) = 16",
+        ),
+    };
+    CreateTable::new(table, |table| {
+        table.custom_type("singleton", integer).primary();
+        table.check("vg_bootstrap_singleton", Expr::raw("singleton = 1", vec![]));
+        table.custom_type("user_id", binary);
+        table.check("vg_bootstrap_user_id_length", Expr::raw(length, vec![]));
+        let fk = table.foreign("user_id").references(user_table, "id");
+        if dialect == Dialect::Mssql {
+            fk.no_action_on_delete();
+        } else {
+            fk.restrict_on_delete();
+        }
+        table.custom_type("completed_at", timestamp);
+    })
+}
+
+/// Build the current bootstrap schema plan, suitable for upstream migration compilation.
+///
+/// Existing ledgers must use [`vaelguard_bootstrap_module`] instead: replacing
+/// historical SQL with equivalent newly formatted SQL changes its checksum.
+#[must_use]
+pub fn vg_system_bootstrap_schema(dialect: Dialect) -> SchemaPlan {
+    SchemaBuilder::new()
+        .op(vg_system_bootstrap_blueprint(dialect))
+        .build()
 }
 
 /// Build a dialect-portable [`MigrationModule`] for `vg_system_bootstrap` across SQLite,
@@ -37,7 +92,6 @@ pub fn vg_system_bootstrap_blueprint() -> TableBlueprint {
 /// # Errors
 /// Returns an error string if the migration definition fails validation.
 pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
-    let bp = vg_system_bootstrap_blueprint();
     let mut module = MigrationModule::new("vaelguard_bootstrap", "vaelguard-bootstrap/v1")
         .map_err(|_| "invalid bootstrap module")?
         .managed_objects(["vg_system_bootstrap"]);
@@ -46,12 +100,8 @@ pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
         // Preserve the published v1 checksum on MySQL databases: inline
         // REFERENCES was accepted but ignored. Add the real FK in v2 instead of
         // rewriting a migration that may already precede a failed vault boot.
-        let up = if dialect == Dialect::MySql {
-            "CREATE TABLE vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id BINARY(16) NOT NULL CHECK (octet_length(user_id) = 16) REFERENCES auth_user(id) ON DELETE RESTRICT,\n    completed_at VARCHAR(32) NOT NULL\n);".to_owned()
-        } else {
-            bp.render_create(dialect)
-        };
-        let down = bp.render_drop(dialect);
+        let up = legacy_bootstrap_sql(dialect).0.to_owned();
+        let down = legacy_bootstrap_sql(dialect).1.to_owned();
         let mig = Migration::new(1, "vg_system_bootstrap", up, Some(down))
             .map_err(|_| "invalid bootstrap migration")?;
         let mut migrations = vec![mig];
@@ -72,6 +122,29 @@ pub fn vaelguard_bootstrap_module() -> Result<MigrationModule, &'static str> {
     }
 
     Ok(module)
+}
+
+// Historical v1 SQL is deliberately independent of either schema compiler.
+// Case, whitespace, inline constraints, and down SQL all participate in the ledger checksum.
+fn legacy_bootstrap_sql(dialect: Dialect) -> (&'static str, &'static str) {
+    match dialect {
+        Dialect::Postgres => (
+            "CREATE TABLE public.vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id BYTEA NOT NULL CHECK (octet_length(user_id) = 16) REFERENCES public.auth_user(id) ON DELETE RESTRICT,\n    completed_at TEXT NOT NULL\n);",
+            "DROP TABLE IF EXISTS public.vg_system_bootstrap;",
+        ),
+        Dialect::MySql | Dialect::MariaDb => (
+            "CREATE TABLE vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id BINARY(16) NOT NULL CHECK (octet_length(user_id) = 16) REFERENCES auth_user(id) ON DELETE RESTRICT,\n    completed_at VARCHAR(32) NOT NULL\n);",
+            "DROP TABLE IF EXISTS vg_system_bootstrap;",
+        ),
+        Dialect::Mssql => (
+            "CREATE TABLE vg_system_bootstrap (\n    singleton BIGINT PRIMARY KEY CHECK (singleton = 1),\n    user_id VARBINARY(16) NOT NULL CHECK (DATALENGTH(user_id) = 16) REFERENCES auth_user(id) ON DELETE NO ACTION,\n    completed_at NVARCHAR(32) NOT NULL\n);",
+            "IF OBJECT_ID('vg_system_bootstrap', 'U') IS NOT NULL DROP TABLE vg_system_bootstrap;",
+        ),
+        _ => (
+            "CREATE TABLE vg_system_bootstrap (\n    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),\n    user_id BLOB NOT NULL CHECK (length(user_id) = 16) REFERENCES auth_user(id) ON DELETE RESTRICT,\n    completed_at TEXT NOT NULL\n);",
+            "DROP TABLE IF EXISTS vg_system_bootstrap;",
+        ),
+    }
 }
 
 /// Build a dialect-portable [`MigrationModule`] for all 27 `vault_*` tables and 51 indexes
@@ -163,21 +236,135 @@ mod tests {
 
     #[test]
     fn bootstrap_blueprint_renders_all_seven_dialects() {
-        let bp = vg_system_bootstrap_blueprint();
         for dialect in PORTABLE_DIALECTS {
-            let sql = bp.render_create(dialect);
-            assert!(
-                sql.contains("CREATE TABLE vg_system_bootstrap (")
-                    || sql.contains("CREATE TABLE public.vg_system_bootstrap ("),
-                "unexpected DDL for {dialect:?}: {sql}"
-            );
+            let plan = vg_system_bootstrap_schema(dialect);
+            let migration = Migration::from_schema_plan(1, "bootstrap", dialect, &plan)
+                .expect("upstream schema migration");
+            let sql = migration.up();
+            assert!(sql.starts_with("create table "), "{dialect:?}: {sql}");
             assert!(sql.contains("singleton"));
             assert!(sql.contains("user_id"));
             assert!(sql.contains("completed_at"));
+            assert!(sql.contains("check ((singleton = 1))"));
+            assert!(sql.contains("= 16)"));
+            assert!(sql.contains("foreign key"));
+            assert!(
+                migration
+                    .down()
+                    .expect("automatic down")
+                    .contains("drop table")
+            );
+            if dialect == Dialect::Postgres {
+                assert!(sql.contains("\"public\".\"vg_system_bootstrap\""));
+                assert!(sql.contains("references \"public\".\"auth_user\""));
+                assert!(sql.contains("BYTEA"));
+            } else if dialect == Dialect::Mssql {
+                assert!(sql.contains("VARBINARY(16)"));
+                assert!(sql.contains("on delete no action"));
+                assert!(!sql.contains("on delete restrict"));
+            } else if dialect == Dialect::MySql {
+                assert!(sql.contains("VARCHAR(32)"));
+                assert!(sql.contains("on delete restrict"));
+            }
         }
-        assert!(bp.render_create(Dialect::Postgres).contains("BYTEA"));
-        assert!(bp.render_create(Dialect::Mssql).contains("VARBINARY(16)"));
-        assert!(bp.render_create(Dialect::MySql).contains("VARCHAR(32)"));
+    }
+
+    #[test]
+    fn bootstrap_historical_sql_matches_the_original_renderer() {
+        let original = TableBlueprint::new("vg_system_bootstrap")
+            .column(
+                TableBlueprint::bigint("singleton")
+                    .primary_key()
+                    .check("singleton = 1"),
+            )
+            .column(
+                TableBlueprint::uuid_bytes("user_id")
+                    .not_null()
+                    .references("auth_user", "id"),
+            )
+            .column(TableBlueprint::timestamp_text("completed_at").not_null());
+        for dialect in PORTABLE_DIALECTS {
+            let (up, down) = legacy_bootstrap_sql(dialect);
+            if dialect != Dialect::MySql {
+                assert_eq!(up, original.render_create(dialect));
+            }
+            assert_eq!(down, original.render_drop(dialect));
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_and_historical_bootstrap_enforce_sqlite_constraints() {
+        use neotales_dbapi::{ErrorKind, Pool as _, QueryOptions};
+        use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
+
+        let upstream = vg_system_bootstrap_schema(Dialect::Sqlite)
+            .to_script(Dialect::Sqlite)
+            .expect("upstream DDL");
+        for sql in [legacy_bootstrap_sql(Dialect::Sqlite).0, &upstream] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let pool = SqlitePoolProvider::connect(SqliteConfig::new(tmp.path().join("schema.db")))
+                .await
+                .expect("pool");
+            let mut session = pool.acquire_async().await.expect("session");
+            session
+                .execute_trusted_script_async(
+                    "PRAGMA foreign_keys = ON; CREATE TABLE auth_user (id BLOB PRIMARY KEY);",
+                    QueryOptions::new(),
+                )
+                .await
+                .expect("parent");
+            session
+                .execute_trusted_script_async(sql, QueryOptions::new())
+                .await
+                .expect("bootstrap");
+            session
+                .execute_async(
+                    "INSERT INTO auth_user VALUES (zeroblob(16))",
+                    QueryOptions::new(),
+                )
+                .await
+                .expect("user");
+            drop(session);
+            for invalid in [
+                "INSERT INTO vg_system_bootstrap VALUES (2, zeroblob(16), 'now')",
+                "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(15), 'now')",
+                "INSERT INTO vg_system_bootstrap VALUES (1, X'01010101010101010101010101010101', 'now')",
+                "INSERT INTO vg_system_bootstrap VALUES (1, NULL, 'now')",
+                "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), NULL)",
+            ] {
+                // SQLite discards a session after a failed write. Use a fresh
+                // one and require a constraint error, not merely any failure.
+                let mut session = pool.acquire_async().await.expect("constraint session");
+                let error = session
+                    .execute_async(invalid, QueryOptions::new())
+                    .await
+                    .expect_err("constraint");
+                assert_eq!(error.kind(), ErrorKind::Constraint);
+            }
+            let mut session = pool.acquire_async().await.expect("valid session");
+            session
+                .execute_async(
+                    "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), 'now')",
+                    QueryOptions::new(),
+                )
+                .await
+                .expect("valid bootstrap");
+            let error = session
+                .execute_async("DELETE FROM auth_user", QueryOptions::new())
+                .await
+                .expect_err("referenced user");
+            assert_eq!(error.kind(), ErrorKind::Constraint);
+            drop(session);
+            let mut session = pool.acquire_async().await.expect("duplicate session");
+            let error = session
+                .execute_async(
+                    "INSERT INTO vg_system_bootstrap VALUES (1, zeroblob(16), 'now')",
+                    QueryOptions::new(),
+                )
+                .await
+                .expect_err("singleton primary key");
+            assert_eq!(error.kind(), ErrorKind::Constraint);
+        }
     }
 
     #[test]

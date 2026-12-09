@@ -65,6 +65,11 @@ is present, but native server startup fails closed: D1 requires a Workers
 Schemas and migrations are 100% pure Rust and DB-agnostic, rendered to each
 dialect by Rust blueprints and tracked by dialect-native migration backends
 (no SQL migration files). SQLite/PostgreSQL retain additional database triggers.
+DBAPI/migration alpha.4, auth alpha.3, and audit/Laravel-DBAPI alpha.2 are the
+current baseline; [schema compatibility](server/SCHEMA.md) documents upstream
+bootstrap plans, frozen ledger SQL, remaining vault renderer requirements, and
+transitive advisory status. Application TLS selects ring, but upstream rustls
+feature unification still brings aws-lc into the dependency graph.
 Local single-user vaults support 1..=8
 composite unlock factors (passphrase, keyfile, keyring, FIDO2 PRF, recovery key)
 and Litestream-managed WAL mode (`--litestream`).

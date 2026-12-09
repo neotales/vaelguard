@@ -8,6 +8,11 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints.
 
 - **`dialect`** — `VaultSqlDialect` (`Sqlite`, `Postgres`) and placeholder rewriting (`?` to `$1, $2, ...` for PostgreSQL while preserving string literals, comments, and operators).
 - **`engine`** — Shared `DbApiVaultStore` implementation covering vaults, folders, secrets/versions, typed resources, links, grants, agent policies/tokens, hash-chained `vault_audit` entries, and atomic server KEK slot re-wrapping (`rewrap_server_kek_slots`).
+- **`schema` / `vault_schema`** — Checksum-stable vault blueprints and dialect
+  rendering. Retained with DBAPI alpha.4 because upstream lacks MySQL index
+  prefixes and our partial-index fallback policy; see the
+  [compatibility assessment](../../server/SCHEMA.md) and
+  `tests/upstream_schema.rs` canaries.
 
 ## Verification
 

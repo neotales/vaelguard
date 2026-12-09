@@ -19,8 +19,15 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints. Defaults to loopback `12
 
 - **Shared or Split Databases**: SQLite by default (`vaelguard.sqlite`), or PostgreSQL, MySQL, and MSSQL auth via `VAELGUARD_DATABASE_URL`. Any auth provider can pair with a separate network vault via `VAELGUARD_VAULT_DATABASE_URL`; SQLite auth also supports a separate SQLite path via `VAELGUARD_VAULT_DB`. Vault tables have no SQL foreign keys into `auth_*`.
 - **100% Pure-Rust, DB-Agnostic Migrations**: Rust blueprints render schema modules across all seven dialects, with dialect-native migration backends and no SQL migration files. Auth/bootstrap/audit use `auth_schema_history`; portable vault modules use `vault_schema_history`. SQLite/PostgreSQL vault adapters retain their own migration history and defense-in-depth triggers. MySQL/MSSQL reuse their existing auth pool rather than opening a duplicate connection pool.
+
 - **Envelope Encryption & KEK Lifecycle**: Wraps vault payloads in `VG01` envelopes via [`vaelguard-seal`](../crates/seal/README.md), supporting server KEK unlock (`VAELGUARD_VAULT_KEK` or `/api/v1/system/unlock`), atomic `rotate-kek`, idle `auto_lock_secs`, and M-of-N GF(256) Shamir quorum unlock.
 - **Host, Proxy & Header Hardening**: `host_allowlist`, GCRA `gcra_rate_limit_middleware`, `trusted_proxies`, and `security_headers` middleware wrap the full `app()` router.
+
+DBAPI/migration alpha.4 adds upstream schema plans. Bootstrap's current
+definition uses them; its deployed migration SQL remains frozen for checksum
+compatibility. Vault retains its renderer pending upstream index-prefix and
+fallback support. See [schema compatibility and exact upstream gaps](SCHEMA.md)
+for the dependency baseline, supported constraints, and transitive advisories.
 
 ## Feature Flags & Environment Variables
 
