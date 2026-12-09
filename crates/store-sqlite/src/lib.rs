@@ -22,11 +22,16 @@
 
 #![forbid(unsafe_code)]
 
-pub mod migrations;
+/// Compatibility exports for the shared SQLite migration driver.
+pub mod migrations {
+    pub use vaelguard_migrations::drivers::sqlite::*;
+
+    // Preserve the historical store error type at both public entry points.
+    pub use crate::open::{migrate, migrate_with_pool};
+}
 mod open;
 mod ram_pool;
 mod store_impl;
-mod triggers;
 
 pub use open::{
     FipsResealBatch, OpenError, OpenOptions, SUPPORTED_SCHEMA_VERSION, apply_fips_reseal_batch,

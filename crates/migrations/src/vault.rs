@@ -1,15 +1,22 @@
 //! Portable vault migration.
 
+#[cfg(feature = "server")]
+use crate::schema::PORTABLE_DIALECTS;
+#[cfg(feature = "server")]
+use crate::{VAULT_TABLE_NAMES, render_vault_drop, render_vault_meta_seed, render_vault_schema};
+#[cfg(feature = "server")]
 use neotales_migration::{Migration, Migrations};
-use vaelguard_store_dbapi::schema::PORTABLE_DIALECTS;
-use vaelguard_store_dbapi::{
-    VAULT_TABLE_NAMES, render_vault_drop, render_vault_meta_seed, render_vault_schema,
-};
-use vaelguard_store_sqlite::SUPPORTED_SCHEMA_VERSION;
+#[cfg(feature = "server")]
 use vaelx_laravel_dbapi::MigrationModule;
 
+/// Highest `vault_meta.schema_version` supported by vaelguard.
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+
+/// Ledger shared by the SQLite and PostgreSQL vault migration drivers.
+pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";
+
 /// Build a dialect-portable [`MigrationModule`] for all 27 `vault_*` tables and 51 indexes
-/// rendered from pure Rust [`vaelguard_store_dbapi::schema::TableBlueprint`] definitions across SQLite, PostgreSQL, MySQL,
+/// rendered from pure Rust [`crate::schema::TableBlueprint`] definitions across SQLite, PostgreSQL, MySQL,
 /// MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
 ///
 /// Used directly by `MigrationRegistry` for MySQL, MariaDB, MSSQL, and libSQL providers (while
@@ -18,6 +25,7 @@ use vaelx_laravel_dbapi::MigrationModule;
 ///
 /// # Errors
 /// Returns an error string if any dialect migration fails validation.
+#[cfg(feature = "server")]
 pub fn vaelguard_vault_module() -> Result<MigrationModule, &'static str> {
     let mut module = MigrationModule::new("vaelguard_vault", "vaelguard-vault/v1")
         .map_err(|_| "invalid vault module")?
@@ -37,7 +45,7 @@ pub fn vaelguard_vault_module() -> Result<MigrationModule, &'static str> {
     Ok(module)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests {
     use super::*;
 

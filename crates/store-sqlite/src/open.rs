@@ -14,10 +14,36 @@ use vaelguard_core::{Id, StoreError, StoreKind};
 use vaelguard_store_dbapi::params::{map_db_error, text};
 use vaelguard_store_dbapi::rows::row_to_audit;
 
-pub use crate::migrations::{
-    SUPPORTED_SCHEMA_VERSION, migrate, migrate_with_pool, render_sqlite_schema,
-};
+pub use crate::migrations::{SUPPORTED_SCHEMA_VERSION, render_sqlite_schema};
 use crate::store_impl::SqliteVaultStore;
+
+impl From<crate::migrations::SqliteMigrationError> for OpenError {
+    fn from(error: crate::migrations::SqliteMigrationError) -> Self {
+        match error {
+            crate::migrations::SqliteMigrationError::Migration(error) => Self::Migration(error),
+        }
+    }
+}
+
+/// Apply or verify the vault schema on the default SQLite pool.
+///
+/// # Errors
+/// Returns [`OpenError::Migration`] on migration or ledger failure.
+pub async fn migrate(provider: &SqlitePoolProvider) -> Result<(), OpenError> {
+    vaelguard_migrations::drivers::sqlite::migrate(provider)
+        .await
+        .map_err(Into::into)
+}
+
+/// Apply or verify the vault schema on an existing SQLite pool.
+///
+/// # Errors
+/// Returns [`OpenError::Migration`] on migration or ledger failure.
+pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), OpenError> {
+    vaelguard_migrations::drivers::sqlite::migrate_with_pool(provider)
+        .await
+        .map_err(Into::into)
+}
 
 /// Options controlling how [`open_with_options`] opens and manages a SQLite vault database.
 #[derive(Debug, Clone)]
@@ -1110,6 +1136,22 @@ fn create_dir_0700(dir: &Path) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn migration_exports_preserve_open_error() {
+        let provider =
+            SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
+                .await
+                .expect("connect memory");
+        let result: Result<(), OpenError> = crate::migrations::migrate(&provider).await;
+        result.expect("migrate");
+        let result: Result<(), OpenError> = crate::migrations::migrate_with_pool(&provider).await;
+        result.expect("verify ledger");
+        let result: Result<(), OpenError> = crate::migrate(&provider).await;
+        result.expect("root migrate");
+        let result: Result<(), OpenError> = crate::migrate_with_pool(&provider).await;
+        result.expect("root verify ledger");
+    }
 
     #[tokio::test]
     async fn configure_session_enables_recursive_triggers() {

@@ -11,10 +11,9 @@ pub mod dialect;
 pub mod params;
 pub mod provider;
 pub mod rows;
-pub mod schema;
+pub use vaelguard_migrations::{schema, vault_schema};
 mod store_impl;
 pub mod tx_helpers;
-pub mod vault_schema;
 
 pub use dialect::SqlDialect;
 pub use provider::{

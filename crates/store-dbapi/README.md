@@ -15,11 +15,12 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints.
   [binding compatibility details](../../server/SCHEMA.md#portable-binding-compatibility-dbapi-alpha4)
   and `tests/upstream_binding.rs`.
 - **`engine`** — Shared `DbApiVaultStore` implementation covering vaults, folders, secrets/versions, typed resources, links, grants, agent policies/tokens, hash-chained `vault_audit` entries, and atomic server KEK slot re-wrapping (`rewrap_server_kek_slots`).
-- **`schema` / `vault_schema`** — Checksum-stable vault blueprints and dialect
-  rendering. Retained with DBAPI alpha.4 because upstream lacks MySQL index
+- **`schema` / `vault_schema`** — Compatibility re-exports from
+  [`vaelguard-migrations`](../migrations/README.md), the single migration owner.
+  Checksum-stable rendering is retained because upstream lacks MySQL index
   prefixes and our partial-index fallback policy; see the
   [compatibility assessment](../../server/SCHEMA.md) and
-  `tests/upstream_schema.rs` canaries.
+  `../migrations/tests/upstream_schema.rs` canaries.
 
 ## Verification
 

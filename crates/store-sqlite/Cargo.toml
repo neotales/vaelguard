@@ -9,13 +9,13 @@ authors.workspace = true
 description = "SQLite VaultStore adapter over neotales-dbapi and neotales-migration-sqlite for vaelguard."
 
 [dependencies]
+vaelguard-migrations = { path = "../migrations", features = ["sqlite"] }
 async-trait = "0.1.92"
 vaelguard-core = { path = "../core" }
 vaelguard-seal = { path = "../seal" }
 vaelguard-store-dbapi = { path = "../store-dbapi" }
 neotales-dbapi.workspace = true
 neotales-dbapi-sqlite.workspace = true
-neotales-migration.workspace = true
 neotales-migration-sqlite.workspace = true
 rusqlite = { version = "0.43.0", features = ["bundled", "serialize", "column_decltype"] }
 serde_json = "1.0.154"

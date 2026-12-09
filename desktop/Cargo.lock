@@ -8050,6 +8050,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelguard-migrations"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "neotales-dbapi",
+ "neotales-dbapi-postgres",
+ "neotales-dbapi-sqlite",
+ "neotales-migration",
+ "neotales-migration-postgres",
+ "neotales-migration-sqlite",
+ "vaelx-audit-sink-dbapi",
+ "vaelx-laravel-dbapi",
+]
+
+[[package]]
 name = "vaelguard-seal"
 version = "0.0.0-alpha.0"
 dependencies = [
@@ -8139,6 +8153,7 @@ dependencies = [
  "url",
  "uuid",
  "vaelguard-core",
+ "vaelguard-migrations",
  "vaelguard-seal",
  "vaelguard-store-dbapi",
  "vaelguard-store-postgres",
@@ -8170,6 +8185,7 @@ dependencies = [
  "time",
  "uuid",
  "vaelguard-core",
+ "vaelguard-migrations",
  "vaelguard-seal",
  "zeroize",
 ]
@@ -8181,10 +8197,10 @@ dependencies = [
  "async-trait",
  "neotales-dbapi",
  "neotales-dbapi-postgres",
- "neotales-migration",
  "neotales-migration-postgres",
  "url",
  "vaelguard-core",
+ "vaelguard-migrations",
  "vaelguard-store-dbapi",
 ]
 
@@ -8195,7 +8211,6 @@ dependencies = [
  "async-trait",
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
- "neotales-migration",
  "neotales-migration-sqlite",
  "rusqlite",
  "serde_json",
@@ -8203,6 +8218,7 @@ dependencies = [
  "tokio",
  "uuid",
  "vaelguard-core",
+ "vaelguard-migrations",
  "vaelguard-seal",
  "vaelguard-store-dbapi",
  "zeroize",

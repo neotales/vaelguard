@@ -38,12 +38,13 @@ MIT.
 
 ### Crates & Fuzzing
 
-Server migration definitions live in [`server/src/migrations/`](server/src/migrations/);
-the SQLite and PostgreSQL adapters keep their vault migrations in their respective
-`src/migrations.rs` files.
+All Rust migration definitions, portable schemas, and dialect triggers live in
+[`vaelguard-migrations`](crates/migrations/README.md). Stores and the server retain
+compatibility re-exports; only migration execution needs dialect driver features.
 
 - **Workspace libraries (`crates/`)**:
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
+  [`vaelguard-migrations`](crates/migrations/README.md) (single owner of schemas, migrations, and triggers),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
   [`vaelguard-store-dbapi`](crates/store-dbapi/README.md) (dialect-neutral `neotales-dbapi` `VaultStore` core),
   [`vaelguard-store-sqlite`](crates/store-sqlite/README.md) (SQLite `VaultStore` & RAM-only `VGDB1` pool),
