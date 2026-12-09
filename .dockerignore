@@ -1,0 +1,16 @@
+.git
+.vaelguard
+.demo
+target
+**/target
+web/node_modules
+web/.svelte-kit
+web/build
+**/*.sqlite*
+**/auth.key
+**/.env
+**/.env.*
+.env
+*.vgdb
+*.pem
+*.key

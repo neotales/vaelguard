@@ -1,0 +1,122 @@
+x-server: &server
+  build: .
+  image: vaelguard-server:local
+  ports:
+    - "127.0.0.1:${VAELGUARD_PORT:-8787}:8787"
+  env_file:
+    - path: ${VAELGUARD_ENV_FILE:-.vaelguard/server.env}
+      required: false
+  environment: &server-env
+    VAELGUARD_CONFIG: /etc/vaelguard/server.toml
+    VAELGUARD_AUTH_KEY: ${VAELGUARD_AUTH_KEY:?Set VAELGUARD_AUTH_KEY}
+    VAELGUARD_ADMIN_EMAIL: ${VAELGUARD_ADMIN_EMAIL:?Set VAELGUARD_ADMIN_EMAIL}
+    VAELGUARD_ADMIN_PASSWORD: ${VAELGUARD_ADMIN_PASSWORD:?Set VAELGUARD_ADMIN_PASSWORD}
+    VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL-}
+  configs:
+    - source: server-config
+      target: /etc/vaelguard/server.toml
+  volumes:
+    - vaelguard-data:/data
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  restart: unless-stopped
+
+services:
+  vaelguard:
+    <<: *server
+  postgres:
+    profiles: [postgres]
+    image: postgres:17-alpine
+    ports:
+      - "127.0.0.1:${VAELGUARD_DB_PORT:-5432}:5432"
+    environment:
+      POSTGRES_DB: vaelguard
+      POSTGRES_USER: vaelguard
+      POSTGRES_PASSWORD: ${VAELGUARD_DB_PASSWORD-}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vaelguard -d vaelguard"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+  mysql:
+    profiles: [mysql]
+    image: mysql:8.4
+    ports:
+      - "127.0.0.1:${VAELGUARD_DB_PORT:-3306}:3306"
+    command: ["--log-bin-trust-function-creators=ON"]
+    environment:
+      MYSQL_DATABASE: vaelguard
+      MYSQL_USER: vaelguard
+      MYSQL_PASSWORD: ${VAELGUARD_DB_PASSWORD-}
+      MYSQL_ROOT_PASSWORD: ${VAELGUARD_DB_ROOT_PASSWORD-}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+  mariadb:
+    profiles: [mariadb]
+    image: mariadb:11
+    ports:
+      - "127.0.0.1:${VAELGUARD_DB_PORT:-3306}:3306"
+    command: ["--log-bin-trust-function-creators=ON"]
+    environment:
+      MARIADB_DATABASE: vaelguard
+      MARIADB_USER: vaelguard
+      MARIADB_PASSWORD: ${VAELGUARD_DB_PASSWORD-}
+      MARIADB_ROOT_PASSWORD: ${VAELGUARD_DB_ROOT_PASSWORD-}
+    volumes:
+      - mariadb-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+  vaelguard-postgres:
+    <<: *server
+    profiles: [postgres]
+    environment:
+      <<: *server-env
+      VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL:-postgres://invalid}
+    depends_on:
+      postgres:
+        condition: service_healthy
+  vaelguard-mysql:
+    <<: *server
+    profiles: [mysql]
+    environment:
+      <<: *server-env
+      VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL:-mysql://invalid}
+    depends_on:
+      mysql:
+        condition: service_healthy
+  vaelguard-mariadb:
+    <<: *server
+    profiles: [mariadb]
+    environment:
+      <<: *server-env
+      VAELGUARD_DATABASE_URL: ${VAELGUARD_DATABASE_URL:-mysql://invalid}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+
+configs:
+  server-config:
+    file: ${VAELGUARD_CONFIG_FILE:-.vaelguard/server-8787.toml}
+
+volumes:
+  vaelguard-data:
+  postgres-data:
+  mysql-data:
+  mariadb-data:
