@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod migrations;
 mod open;
 mod ram_pool;
 mod store_impl;

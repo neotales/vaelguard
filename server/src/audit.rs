@@ -26,7 +26,7 @@ use vaelx_auth_core::{AuditHook, AuditHookEvent, AuthError};
 use zeroize::Zeroizing;
 
 use crate::config::AlertsSettings;
-use crate::schema::VAELX_AUDIT_TABLE;
+use crate::migrations::VAELX_AUDIT_TABLE;
 
 /// Bridges [`vaelx_auth_core::AuditHook`] events into a shared [`AuditPipeline`].
 #[derive(Debug, Clone)]

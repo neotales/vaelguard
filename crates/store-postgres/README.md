@@ -6,7 +6,8 @@ PostgreSQL [`VaultStore`](../core/README.md) adapter over `neotales-dbapi-postgr
 
 Enforces `#![forbid(unsafe_code)]` via workspace lints.
 
-- **`open`** — Dialect-native PostgreSQL `vault_*` schema and triggers (zero hard SQL foreign keys into `auth_*`), connection URL validation, and `PostgresVaultStore::open` / migration orchestration via `neotales-migration-postgres`.
+- **`migrations`** (`src/migrations.rs`) — Dialect-native PostgreSQL `vault_*` schema and migration orchestration via `neotales-migration-postgres`; trigger definitions remain in `src/triggers.rs`.
+- **`open`** — Connection URL validation and vault store opening.
 - **`store_impl`** — Delegates `VaultStore` operations to [`vaelguard-store-dbapi`](../store-dbapi/README.md) with `VaultSqlDialect::Postgres`.
 
 ## Verification

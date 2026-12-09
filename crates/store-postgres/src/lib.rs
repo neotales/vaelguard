@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod migrations;
 mod open;
 mod store_impl;
 mod triggers;

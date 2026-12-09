@@ -5,7 +5,7 @@ audit and Laravel-DBAPI **0.0.0-alpha.2**.
 
 ## Adoption and migration identity
 
-`server/src/schema.rs` defines `vg_system_bootstrap` with upstream
+`server/src/migrations/bootstrap.rs` defines `vg_system_bootstrap` with upstream
 `neotales_dbapi::schema::{CreateTable, SchemaBuilder, SchemaPlan}`. Its plan
 compiles through `neotales_migration::Migration::from_schema_plan`, including
 an automatically generated rollback. Tests compile all seven dialects and

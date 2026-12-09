@@ -56,10 +56,10 @@ use crate::auth::{
 };
 use crate::backends::BackendRegistry;
 use crate::config::CONFIG_FILE_VARIABLE;
-use crate::proxy::TrustedProxySet;
-use crate::schema::{
+use crate::migrations::{
     vaelguard_audit_sink_module, vaelguard_bootstrap_module, vaelguard_vault_module,
 };
+use crate::proxy::TrustedProxySet;
 use crate::throttle::{RateLimitState, gcra_rate_limit_middleware};
 use crate::vault_api::vault_api_router;
 use crate::vault_auth::API_KEY_PREFIX;
