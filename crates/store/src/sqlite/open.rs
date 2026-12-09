@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::params::{map_db_error, text};
 use crate::rows::row_to_audit;
+use neotales_dbapi::query::prelude::{Expr, Query, Select, Update};
 use neotales_dbapi::{
     DbError, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession, SqlitePool,
     Value,
@@ -416,10 +417,18 @@ pub(crate) fn verify_ram_pragmas_on_conn(conn: &rusqlite::Connection) -> Result<
 }
 
 async fn vault_meta_table_exists(session: &mut dyn DbSession) -> Result<bool, OpenError> {
+    let query = Select::from_table("sqlite_master")
+        .select_expr(1_i64)
+        .where_eq("type", "table")
+        .where_eq("name", "vault_meta")
+        .render(neotales_dbapi::Dialect::Sqlite)
+        .map_err(OpenError::Database)?;
     let row = session
         .fetch_first_async(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'",
-            QueryOptions::new().limit(RowLimit::new(1, 64).map_err(OpenError::Database)?),
+            query.sql(),
+            QueryOptions::new()
+                .bind_all(query.parameters())
+                .limit(RowLimit::new(1, 64).map_err(OpenError::Database)?),
         )
         .await
         .map_err(OpenError::Database)?;
@@ -441,10 +450,17 @@ pub(crate) async fn verify_and_init_vault_meta(
         .await
         .map_err(OpenError::Database)?;
     // Read-only check first so pure unlock / read opens never execute a write transaction.
+    let query = Select::from_table("vault_meta")
+        .select(["schema_version", "min_reader_version", "store_kind"])
+        .where_eq("singleton", 1_i64)
+        .render(neotales_dbapi::Dialect::Sqlite)
+        .map_err(OpenError::Database)?;
     let row = session
         .fetch_first_async(
-            "SELECT schema_version, min_reader_version, store_kind FROM vault_meta WHERE singleton = 1",
-            QueryOptions::new().limit(RowLimit::new(1, 512).map_err(OpenError::Database)?),
+            query.sql(),
+            QueryOptions::new()
+                .bind_all(query.parameters())
+                .limit(RowLimit::new(1, 512).map_err(OpenError::Database)?),
         )
         .await
         .map_err(OpenError::Database)?
@@ -477,9 +493,13 @@ pub(crate) async fn verify_and_init_vault_meta(
             .begin_immediate_async()
             .await
             .map_err(OpenError::Database)?;
+        let count = Select::from_table("vault")
+            .select(Expr::count_all().as_("cnt"))
+            .render(neotales_dbapi::Dialect::Sqlite)
+            .map_err(OpenError::Database)?;
         let count_row = tx
             .fetch_first_async(
-                "SELECT count(*) AS cnt FROM vault",
+                count.sql(),
                 QueryOptions::new().limit(RowLimit::new(1, 128).map_err(OpenError::Database)?),
             )
             .await
@@ -491,10 +511,14 @@ pub(crate) async fn verify_and_init_vault_meta(
         if vault_count > 0 {
             return Err(OpenError::StoreModeMismatch);
         }
-        let params = [text(requested_kind.as_str())];
+        let update = Update::table("vault_meta")
+            .set("store_kind", requested_kind.as_str())
+            .where_eq("singleton", 1_i64)
+            .render(neotales_dbapi::Dialect::Sqlite)
+            .map_err(OpenError::Database)?;
         tx.execute_async(
-            "UPDATE vault_meta SET store_kind = ? WHERE singleton = 1",
-            QueryOptions::new().bind_all(&params),
+            update.sql(),
+            QueryOptions::new().bind_all(update.parameters()),
         )
         .await
         .map_err(OpenError::Database)?;

@@ -15,6 +15,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use neotales_dbapi::query::prelude::{Expr, Query, Select};
 use neotales_dbapi::{
     BufferedReader as AsyncBufferedReader, Capabilities, DbError, DbFuture, DbType, Dialect,
     ErrorKind, ExecuteOptions, ImmediateTransaction, Pool, PoolDefaults, QueryOptions, Reader, Row,
@@ -1472,20 +1473,16 @@ fn serialize_conn_zeroizing(conn: &mut Connection) -> Result<Zeroizing<Vec<u8>>,
 fn read_slots_and_hints(
     conn: &Connection,
 ) -> Result<(Vec<VaultLocalUnlockSlot>, Vec<VaultLocalFactorHint>), StoreError> {
-    let slot_table_exists: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_local_unlock_slot'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|_| StoreError::Store)?;
-    if slot_table_exists == 0 {
+    if !snapshot_table_exists(conn, "vault_local_unlock_slot")? {
         return Ok((Vec::new(), Vec::new()));
     }
 
     let slot_rows = fetch_rusqlite_rows(
         conn,
-        "SELECT * FROM vault_local_unlock_slot ORDER BY created_at ASC, id ASC",
+        &Select::from_table("vault_local_unlock_slot")
+            .select_all()
+            .order_asc("created_at")
+            .order_asc("id"),
         RowLimit::new(256, 4 * 1024 * 1024).map_err(|_| StoreError::Store)?,
     )?;
     let slots = slot_rows
@@ -1493,20 +1490,16 @@ fn read_slots_and_hints(
         .map(row_to_local_unlock_slot)
         .collect::<Result<Vec<_>, _>>()?;
 
-    let hint_table_exists: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_local_factor_hint'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|_| StoreError::Store)?;
-    if hint_table_exists == 0 {
+    if !snapshot_table_exists(conn, "vault_local_factor_hint")? {
         return Ok((slots, Vec::new()));
     }
 
     let hint_rows = fetch_rusqlite_rows(
         conn,
-        "SELECT * FROM vault_local_factor_hint ORDER BY slot_id ASC, factor_idx ASC",
+        &Select::from_table("vault_local_factor_hint")
+            .select_all()
+            .order_asc("slot_id")
+            .order_asc("factor_idx"),
         RowLimit::new(1024, 2 * 1024 * 1024).map_err(|_| StoreError::Store)?,
     )?;
     let hints = hint_rows
@@ -1528,10 +1521,30 @@ fn build_full_snapshot(conn: &mut Connection) -> Result<RamSnapshot, StoreError>
 
 fn fetch_rusqlite_rows(
     conn: &Connection,
-    sql: &str,
+    query: &Select,
     limit: RowLimit,
 ) -> Result<Vec<Row>, StoreError> {
-    query_rusqlite_rows(conn, sql, &[], limit)
+    let built = query
+        .render(Dialect::Sqlite)
+        .map_err(|_| StoreError::Store)?;
+    if !built.parameters().is_empty() {
+        return Err(StoreError::Invalid);
+    }
+    query_rusqlite_rows(conn, built.sql(), &[], limit)
+}
+
+fn snapshot_table_exists(conn: &Connection, name: &str) -> Result<bool, StoreError> {
+    let built = Select::from_table("sqlite_master")
+        .select_expr(Expr::count_all())
+        .where_eq("type", "table")
+        .where_eq("name", name)
+        .render(Dialect::Sqlite)
+        .map_err(|_| StoreError::Store)?;
+    // The synchronous snapshot path owns rusqlite directly, not a DBAPI session.
+    let count: i64 = conn
+        .query_row(built.sql(), ["table", name], |row| row.get(0))
+        .map_err(|_| StoreError::Store)?;
+    Ok(count != 0)
 }
 
 pub(crate) fn query_rusqlite_rows(

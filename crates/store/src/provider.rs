@@ -4,7 +4,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use neotales_dbapi::{DbError, Pool, QueryOptions, Row, Session, Transaction, TxOptions, Value};
+use neotales_dbapi::query::Query;
+use neotales_dbapi::{
+    DbError, Pool, QueryOptions, Row, RowLimit, Session, Transaction, TxOptions, Value,
+};
 use vaelguard_core::{StoreError, StoreKind};
 
 use crate::dialect::SqlDialect;
@@ -57,15 +60,78 @@ pub trait VaultSessionProvider: Send + Sync {
     }
 }
 
-/// Dialect-aware wrapper over [`VaultWriteSession`] using DBAPI's portable indexed binding.
+/// Dialect-aware wrapper over [`VaultWriteSession`].
 ///
-/// SQL uses `?1`, `?2`, … because DBAPI alpha.4 rejects anonymous `?` on PostgreSQL.
+/// Query ASTs render directly to native bindings. Raw SQL exceptions use portable
+/// indexed `?1`, `?2`, … bindings because alpha.4 rejects bare `?` on PostgreSQL.
 pub struct DialectSession {
     dialect: SqlDialect,
     inner: Box<dyn VaultWriteSession>,
 }
 
 impl DialectSession {
+    /// Execute a query AST with dialect-native bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rendering or execution failure.
+    pub async fn execute_query_async(
+        &mut self,
+        query: &dyn Query,
+        limit: Option<RowLimit>,
+    ) -> Result<u64, DbError> {
+        let built = query.render(self.dialect.into_dbapi())?;
+        let mut options = QueryOptions::new().bind_all(built.parameters());
+        if let Some(limit) = limit {
+            options = options.limit(limit);
+        }
+        self.inner
+            .as_session_mut()
+            .execute_async(built.sql(), options)
+            .await
+    }
+
+    /// Fetch the first bounded row from a query AST with native bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rendering or execution failure.
+    pub async fn fetch_first_query_async(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+    ) -> Result<Option<Row>, DbError> {
+        let built = query.render(self.dialect.into_dbapi())?;
+        self.inner
+            .as_session_mut()
+            .fetch_first_async(
+                built.sql(),
+                QueryOptions::new()
+                    .bind_all(built.parameters())
+                    .limit(limit),
+            )
+            .await
+    }
+
+    /// Fetch bounded rows from a query AST with native bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rendering or execution failure.
+    pub async fn fetch_all_query_async(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+    ) -> Result<Vec<Row>, DbError> {
+        let built = query.render(self.dialect.into_dbapi())?;
+        self.inner
+            .as_session_mut()
+            .fetch_all_async(
+                built.sql(),
+                QueryOptions::new()
+                    .bind_all(built.parameters())
+                    .limit(limit),
+            )
+            .await
+    }
+
     /// Wrap a backend session with dialect-aware query execution.
     #[must_use]
     pub fn new(dialect: SqlDialect, inner: Box<dyn VaultWriteSession>) -> Self {
@@ -163,13 +229,70 @@ impl DialectSession {
     }
 }
 
-/// Dialect-aware wrapper over [`Transaction`] using DBAPI's portable indexed binding.
+/// Dialect-aware transaction wrapper with native AST and indexed raw SQL execution.
 pub struct DialectTx<'a> {
     dialect: SqlDialect,
     inner: Box<dyn Transaction<'a> + 'a>,
 }
 
 impl DialectTx<'_> {
+    /// Execute a query AST with dialect-native bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rendering or execution failure.
+    pub async fn execute_query_async(
+        &mut self,
+        query: &dyn Query,
+        limit: Option<RowLimit>,
+    ) -> Result<u64, DbError> {
+        let built = query.render(self.dialect.into_dbapi())?;
+        let mut options = QueryOptions::new().bind_all(built.parameters());
+        if let Some(limit) = limit {
+            options = options.limit(limit);
+        }
+        self.inner.execute_async(built.sql(), options).await
+    }
+
+    /// Fetch the first bounded row from a query AST with native bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rendering or execution failure.
+    pub async fn fetch_first_query_async(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+    ) -> Result<Option<Row>, DbError> {
+        let built = query.render(self.dialect.into_dbapi())?;
+        self.inner
+            .fetch_first_async(
+                built.sql(),
+                QueryOptions::new()
+                    .bind_all(built.parameters())
+                    .limit(limit),
+            )
+            .await
+    }
+
+    /// Fetch bounded rows from a query AST with native bindings.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on rendering or execution failure.
+    pub async fn fetch_all_query_async(
+        &mut self,
+        query: &dyn Query,
+        limit: RowLimit,
+    ) -> Result<Vec<Row>, DbError> {
+        let built = query.render(self.dialect.into_dbapi())?;
+        self.inner
+            .fetch_all_async(
+                built.sql(),
+                QueryOptions::new()
+                    .bind_all(built.parameters())
+                    .limit(limit),
+            )
+            .await
+    }
+
     /// Active SQL dialect.
     #[must_use]
     pub const fn dialect(&self) -> SqlDialect {

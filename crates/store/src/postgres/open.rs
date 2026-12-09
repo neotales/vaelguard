@@ -4,7 +4,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::params::text;
+use neotales_dbapi::query::prelude::{Query, Select, Update};
 use neotales_dbapi::{DbError, Pool as DbPool, QueryOptions, RowLimit};
 use neotales_dbapi_postgres::{Config, PoolOptions, PostgresPool, Profile, VerifiedTls};
 use vaelguard_core::StoreKind;
@@ -162,20 +162,31 @@ pub async fn open_with_pool(
 
     let mut session = pool.acquire_async().await.map_err(OpenError::Database)?;
     if !already_exists && opts.store_kind != StoreKind::Server {
-        let params = [text(opts.store_kind.as_str())];
+        let update = Update::table("vault_meta")
+            .set("store_kind", opts.store_kind.as_str())
+            .where_eq("singleton", 1_i64)
+            .render(neotales_dbapi::Dialect::Postgres)
+            .map_err(OpenError::Database)?;
         session
             .execute_async(
-                "UPDATE vault_meta SET store_kind = $1 WHERE singleton = 1",
-                QueryOptions::new().bind_all(&params),
+                update.sql(),
+                QueryOptions::new().bind_all(update.parameters()),
             )
             .await
             .map_err(OpenError::Database)?;
     }
 
+    let query = Select::from_table("vault_meta")
+        .select(["schema_version", "min_reader_version", "store_kind"])
+        .where_eq("singleton", 1_i64)
+        .render(neotales_dbapi::Dialect::Postgres)
+        .map_err(OpenError::Database)?;
     let row = session
         .fetch_first_async(
-            "SELECT schema_version, min_reader_version, store_kind FROM vault_meta WHERE singleton = 1",
-            QueryOptions::new().limit(RowLimit::new(1, 512).map_err(OpenError::Database)?),
+            query.sql(),
+            QueryOptions::new()
+                .bind_all(query.parameters())
+                .limit(RowLimit::new(1, 512).map_err(OpenError::Database)?),
         )
         .await
         .map_err(OpenError::Database)?
