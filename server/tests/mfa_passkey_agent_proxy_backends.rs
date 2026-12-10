@@ -670,6 +670,14 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
     assert_eq!(backends_json["backends"][0]["name"], "ext-aws");
     assert_eq!(backends_json["backends"][0]["kind"], "memory");
 
+    let policy = admin.post(&app,"/api/v1/policies",&json!({
+        "name":"remote-resolver","bind_caller":true,"document":{"version":1,"rules":[{
+            "effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],
+            "capabilities":["admin","read","reveal","write","delete"]
+        }]}
+    })).await;
+    assert_eq!(policy.status(), StatusCode::CREATED);
+
     let ext_res = admin
         .post(
             &app,
@@ -761,6 +769,7 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let tmp = canonical_tempdir().expect("tempdir");
     let settings = Settings::new(tmp.path().join("nv-adapter.sqlite"))
         .with_key([0x88u8; 32])
+        .with_initial_vault_kek(vaelguard_core::KeyBytes::new([0x89; 32]))
         .with_admin("nv@example.com", "CorrectHorseBatteryStaple!42")
         .with_external_backend(mounted);
     let app = app_with(settings).await.expect("boot app");
@@ -774,6 +783,14 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     assert_eq!(list_json["backends"][0]["name"], "nv-ext");
     assert_eq!(list_json["backends"][0]["kind"], "neotales_vaults");
     assert_eq!(list_json["backends"][0]["allow_writes"], false);
+
+    let policy = admin.post(&app,"/api/v1/policies",&json!({
+        "name":"remote-resolver","bind_caller":true,"document":{"version":1,"rules":[{
+            "effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],
+            "capabilities":["admin","read","reveal"]
+        }]}
+    })).await;
+    assert_eq!(policy.status(), StatusCode::CREATED);
 
     // 2. Raw secret resolution through `vg://`.
     let raw_resp = admin

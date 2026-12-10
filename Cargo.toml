@@ -11,6 +11,7 @@ members = [
     "cli",
     "crates/import-kdbx",
     "crates/pki",
+    "crates/remote",
 ]
 resolver = "3"
 
@@ -44,7 +45,8 @@ neotales-migration-mysql = "0.0.0-alpha.4"
 neotales-migration-postgres = "0.0.0-alpha.4"
 neotales-migration-sqlite = "0.0.0-alpha.4"
 neotales-notification-sinks = "0.0.0-alpha.1"
-neotales-vaults = "0.0.0-alpha.3"
+neotales-vaults = { version = "=0.0.0-alpha.3", default-features = false, features = ["vault", "aws", "azure", "gcp", "infisical"] }
+vaelguard-remote = { path = "crates/remote" }
 p256 = "0.14.0"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }

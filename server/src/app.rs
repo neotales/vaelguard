@@ -491,6 +491,12 @@ async fn migrate_vault(manager: &DbapiManager) -> Result<(), StartupError> {
                     .expect("static access module"),
             )
         })
+        .and_then(|registry| {
+            registry.register(
+                vaelguard_migrations::ext::remote::vaelguard_vault_ext_remote()
+                    .expect("static remote module"),
+            )
+        })
         .map_err(|error| startup_migration_failure("vault.registry", &error))?
         .migrate_up(manager, None)
         .await
@@ -981,6 +987,10 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         .map_err(|_| StartupError::Query)?;
     let vault_connection = (opened.db_mode == DbModeDto::Separate).then_some("vault");
     let ext = Arc::new(crate::ext_state::ServerExt {
+        remotes: Arc::new(
+            crate::remote_registry::RemoteRegistry::from_settings(settings.backends())
+                .map_err(StartupError::Key)?,
+        ),
         pool: ext_manager
             .pool(vault_connection)
             .map_err(|_| StartupError::Query)?,

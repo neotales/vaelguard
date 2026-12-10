@@ -20,6 +20,23 @@ use zeroize::Zeroizing;
 
 use crate::config::{ExternalBackendSettings, validate_outbound_url};
 
+/// Decode the bounded legacy HTTP response without ordinary secret strings.
+///
+/// # Errors
+/// Invalid JSON, missing value, or an oversized response.
+pub fn parse_http_secret_response(bytes: &[u8]) -> Result<Zeroizing<String>, BackendError> {
+    #[derive(serde::Deserialize)]
+    struct SecretResponse {
+        value: vaelguard_core::api::WireSecretText,
+    }
+    if bytes.len() > 256 * 1024 {
+        return Err(BackendError::Unavailable);
+    }
+    let parsed: SecretResponse =
+        serde_json::from_slice(bytes).map_err(|_| BackendError::Unavailable)?;
+    Ok(Zeroizing::new(parsed.value.as_secret().as_str().to_owned()))
+}
+
 /// Errors produced by external secret backend resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
@@ -40,6 +57,10 @@ pub struct BackendSummaryDto {
     pub kind: String,
     /// Whether write-through mutations are enabled (`false` by default).
     pub allow_writes: bool,
+    /// Provider identifier without credentials or endpoints.
+    pub provider: Option<String>,
+    /// Whether this backend accepts a sealed database upload.
+    pub supports_kdbx_blob: bool,
 }
 
 /// Pluggable external secret backend mounted behind `vg://<backend_name>/<secret_path>`.
@@ -49,6 +70,10 @@ pub trait ExternalSecretBackend: Send + Sync {
     fn name(&self) -> &str;
     /// Adapter kind identifier.
     fn kind(&self) -> &str;
+    /// Non-secret provider name, when known.
+    fn provider(&self) -> Option<&str> {
+        None
+    }
     /// Whether write-through mutations are permitted.
     fn allow_writes(&self) -> bool {
         false
@@ -62,10 +87,60 @@ pub trait ExternalSecretBackend: Send + Sync {
 }
 
 /// In-memory [`ExternalSecretBackend`] for deterministic testing and local adapters.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemoryBackend {
     name: String,
     entries: BTreeMap<String, Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for MemoryBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryBackend")
+            .field("name", &self.name)
+            .field("entry_count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+struct ConfiguredRemoteBackend {
+    name: String,
+    kind: String,
+    allow_writes: bool,
+    store: Option<Arc<dyn vaelguard_remote::RemoteStore>>,
+}
+
+#[async_trait]
+impl ExternalSecretBackend for ConfiguredRemoteBackend {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn kind(&self) -> &str {
+        &self.kind
+    }
+    fn provider(&self) -> Option<&str> {
+        Some(&self.kind)
+    }
+    fn allow_writes(&self) -> bool {
+        self.allow_writes
+    }
+    async fn resolve(
+        &self,
+        path: &str,
+        field: Option<&str>,
+    ) -> Result<Zeroizing<String>, BackendError> {
+        if field.is_some() {
+            return Err(BackendError::Invalid);
+        }
+        let store = self.store.as_ref().ok_or(BackendError::Unavailable)?;
+        store
+            .reveal(vaelguard_remote::RemoteKind::Secret, path)
+            .await
+            .map_err(|e| match e {
+                vaelguard_remote::RemoteError::NotFound => BackendError::NotFound,
+                vaelguard_remote::RemoteError::Invalid => BackendError::Invalid,
+                _ => BackendError::Unavailable,
+            })
+    }
 }
 
 impl MemoryBackend {
@@ -118,7 +193,7 @@ impl ExternalSecretBackend for MemoryBackend {
 pub struct HttpJsonBackend {
     name: String,
     endpoint_base: String,
-    auth_token: Option<Zeroizing<String>>,
+    auth_token_env: Option<String>,
     client: reqwest::Client,
 }
 
@@ -129,7 +204,7 @@ impl std::fmt::Debug for HttpJsonBackend {
             .field("endpoint_base", &self.endpoint_base)
             .field(
                 "auth_token",
-                &self.auth_token.as_ref().map(|_| "[redacted]"),
+                &self.auth_token_env.as_ref().map(|_| "[redacted]"),
             )
             .finish_non_exhaustive()
     }
@@ -146,18 +221,8 @@ impl HttpJsonBackend {
             .as_deref()
             .ok_or_else(|| format!("backend '{}' requires endpoint_url", cfg.name))?;
         validate_outbound_url(raw_url, "backend endpoint_url")?;
-        let auth_token = if let Some(env_name) = &cfg.auth_token_env {
-            let val = Zeroizing::new(
-                std::env::var(env_name)
-                    .map_err(|_| format!("missing backend auth_token_env '{env_name}'"))?,
-            );
-            if val.is_empty() {
-                return Err(format!("backend auth_token_env '{env_name}' is empty"));
-            }
-            Some(val)
-        } else {
-            None
-        };
+        vaelguard_remote::object_store::validate_url(raw_url, cfg.allow_http_loopback)
+            .map_err(|_| "invalid backend endpoint".to_owned())?;
         // Workspace intentionally standardizes on the `ring` rustls provider (no OpenSSL / aws-lc-rs).
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -170,7 +235,7 @@ impl HttpJsonBackend {
         Ok(Self {
             name: cfg.name.clone(),
             endpoint_base: raw_url.trim_end_matches('/').to_owned(),
-            auth_token,
+            auth_token_env: cfg.auth_token_env.clone(),
             client,
         })
     }
@@ -191,10 +256,13 @@ impl ExternalSecretBackend for HttpJsonBackend {
         path: &str,
         field: Option<&str>,
     ) -> Result<Zeroizing<String>, BackendError> {
-        if path.is_empty() || path.contains("..") || path.contains('?') || path.contains('#') {
-            return Err(BackendError::Invalid);
-        }
-        let mut target = format!("{}/{}", self.endpoint_base, path.trim_start_matches('/'));
+        vaelguard_remote::validate_path(path).map_err(|_| BackendError::Invalid)?;
+        let mut target = url::Url::parse(&self.endpoint_base).map_err(|_| BackendError::Invalid)?;
+        target
+            .path_segments_mut()
+            .map_err(|()| BackendError::Invalid)?
+            .pop_if_empty()
+            .extend(path.split('/'));
         if let Some(f) = field {
             if f.is_empty()
                 || f.chars()
@@ -202,31 +270,32 @@ impl ExternalSecretBackend for HttpJsonBackend {
             {
                 return Err(BackendError::Invalid);
             }
-            target.push_str("?field=");
-            target.push_str(f);
+            target.query_pairs_mut().append_pair("field", f);
         }
-        let mut req = self.client.get(&target);
-        if let Some(tok) = &self.auth_token {
+        let mut req = self.client.get(target);
+        if let Some(env_name) = &self.auth_token_env {
+            let tok =
+                Zeroizing::new(std::env::var(env_name).map_err(|_| BackendError::Unavailable)?);
+            if tok.is_empty() {
+                return Err(BackendError::Unavailable);
+            }
             req = req.bearer_auth(tok.as_str());
         }
-        let resp = req.send().await.map_err(|_| BackendError::Unavailable)?;
+        let mut resp = req.send().await.map_err(|_| BackendError::Unavailable)?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(BackendError::NotFound);
         }
         if !resp.status().is_success() {
             return Err(BackendError::Unavailable);
         }
-        let bytes = resp.bytes().await.map_err(|_| BackendError::Unavailable)?;
-        if bytes.len() > 256 * 1024 {
-            return Err(BackendError::Unavailable);
+        let mut bytes = Zeroizing::new(Vec::new());
+        while let Some(chunk) = resp.chunk().await.map_err(|_| BackendError::Unavailable)? {
+            if chunk.len() > 256 * 1024 - bytes.len() {
+                return Err(BackendError::Unavailable);
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| BackendError::Unavailable)?;
-        let value = parsed
-            .get("value")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(BackendError::NotFound)?;
-        Ok(Zeroizing::new(value.to_owned()))
+        parse_http_secret_response(&bytes)
     }
 }
 
@@ -386,6 +455,8 @@ impl BackendRegistry {
     /// # Errors
     /// Returns an error string on duplicate names, invalid slugs, or invalid backend config.
     pub fn from_settings(configs: &[ExternalBackendSettings]) -> Result<Self, String> {
+        let remotes = crate::remote_registry::RemoteRegistry::from_settings(configs)
+            .map_err(str::to_owned)?;
         let mut reg = Self::default();
         for cfg in configs {
             if VaultSlug::parse(&cfg.name).is_err() {
@@ -397,6 +468,13 @@ impl BackendRegistry {
             let backend: Arc<dyn ExternalSecretBackend> = match cfg.kind.as_str() {
                 "memory" => Arc::new(MemoryBackend::new(&cfg.name)),
                 "http_json" => Arc::new(HttpJsonBackend::from_settings(cfg)?),
+                "vault" | "aws" | "azure" | "gcp" | "infisical" | "kdbx_disk" | "kdbx_db"
+                | "kdbx_object" => Arc::new(ConfiguredRemoteBackend {
+                    name: cfg.name.clone(),
+                    kind: cfg.kind.clone(),
+                    allow_writes: cfg.allow_writes,
+                    store: remotes.get(&cfg.name).and_then(|m| m.store.clone()),
+                }),
                 other => return Err(format!("unsupported external backend kind '{other}'")),
             };
             reg.backends.insert(cfg.name.clone(), backend);
@@ -460,6 +538,8 @@ impl BackendRegistry {
                 name: b.name().to_owned(),
                 kind: b.kind().to_owned(),
                 allow_writes: b.allow_writes(),
+                provider: b.provider().map(str::to_owned),
+                supports_kdbx_blob: b.kind() == "kdbx_db",
             })
             .collect()
     }

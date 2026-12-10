@@ -1167,7 +1167,7 @@ impl CreateTypedSecretBody {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn create_secret_with_vault(
+pub(super) async fn create_secret_with_vault(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,

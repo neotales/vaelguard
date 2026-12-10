@@ -71,8 +71,10 @@ mod common;
 mod folders;
 mod identity;
 mod items;
+mod kdbx_transfer;
 mod links_grants;
 mod policies;
+mod remote_items;
 mod system;
 mod vaults;
 
@@ -100,6 +102,7 @@ use items::{
 };
 pub use links_grants::parse_composite_link_id;
 use links_grants::{create_grant, create_link, delete_grant, delete_link, list_grants, list_links};
+pub use remote_items::validate_upload_json;
 use system::{
     get_system_status, post_system_lock, post_system_quorum_init, post_system_quorum_reset,
     post_system_quorum_share, post_system_rotate_kek, post_system_unlock,
@@ -337,6 +340,8 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
     let authed = Router::new()
         .route("/me", get(get_me))
         .merge(identity)
+        .merge(remote_items::router())
+        .merge(kdbx_transfer::router())
         // External vg:// backends and canonical resolver
         .route("/backends", get(list_backends))
         .route("/vg/resolve", post(post_vg_resolve))
