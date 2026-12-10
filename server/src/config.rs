@@ -72,6 +72,8 @@ pub struct AuthSettings {
     pub vaelspire_jwks_cache_secs: u64,
     /// Explicit development opt-in for numeric loopback HTTP.
     pub vaelspire_allow_loopback_http: bool,
+    /// Additional trusted HTTPS endpoint networks, empty by default.
+    pub vaelspire_trusted_cidrs: Vec<String>,
     /// Exact external roles granting local administrator access (empty by default).
     pub vaelspire_admin_roles: Vec<String>,
     /// Exact external groups granting local administrator access (empty by default).
@@ -104,6 +106,7 @@ impl Default for AuthSettings {
             vaelspire_forward_auth_url: None,
             vaelspire_jwks_cache_secs: 300,
             vaelspire_allow_loopback_http: false,
+            vaelspire_trusted_cidrs: Vec::new(),
             vaelspire_admin_roles: Vec::new(),
             vaelspire_admin_groups: Vec::new(),
             vaelspire_admin_org: None,
@@ -126,6 +129,19 @@ impl AuthSettings {
                 Err(_) => return Err(format!("{name} must be valid text")),
             };
             *slot = match field.as_str() {
+                "vaelspire_trusted_cidrs" => {
+                    if raw.trim_start().starts_with('[') {
+                        serde_json::from_str(&raw).map_err(|_| format!("invalid {name}"))?
+                    } else {
+                        serde_json::to_value(
+                            raw.split(',')
+                                .map(str::trim)
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>(),
+                        )
+                        .map_err(|_| format!("invalid {name}"))?
+                    }
+                }
                 "vaelspire_jwks_cache_secs"
                 | "vaelspire_allow_loopback_http"
                 | "vaelspire_admin_roles"

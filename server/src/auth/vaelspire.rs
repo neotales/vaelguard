@@ -285,11 +285,64 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn trusted_cidrs(s: &AuthSettings) -> Result<Vec<crate::CidrNet>, &'static str> {
+    s.vaelspire_trusted_cidrs
+        .iter()
+        .map(|raw| {
+            let net = crate::CidrNet::parse(raw).map_err(|_| "invalid Vaelspire trusted CIDR")?;
+            if raw
+                .trim()
+                .split_once('/')
+                .is_some_and(|(_, prefix)| prefix.parse::<u8>().is_ok_and(|length| length == 0))
+            {
+                return Err("Vaelspire trusted CIDR must not have a zero prefix");
+            }
+            Ok(net)
+        })
+        .collect()
+}
+
+fn allowed_ip(ip: IpAddr, trusted: &[crate::CidrNet]) -> bool {
+    let normalized = match ip {
+        IpAddr::V6(v) => v.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    };
+    let link_local = match normalized {
+        IpAddr::V4(v) => v.is_link_local(),
+        IpAddr::V6(v) => v.segments()[0] & 0xffc0 == 0xfe80,
+    };
+    !link_local && (public_ip(ip) || trusted.iter().any(|net| net.contains(ip)))
+}
+
+fn allowed_addresses(
+    addrs: &[SocketAddr],
+    host: &str,
+    allow_loopback: bool,
+    trusted: &[crate::CidrNet],
+) -> bool {
+    !addrs.is_empty()
+        && addrs.len() <= 16
+        && addrs.iter().all(|a| {
+            allowed_ip(a.ip(), trusted)
+                || (allow_loopback
+                    && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                    && a.ip().is_loopback())
+        })
+}
+
 /// Validate an operator-configured endpoint, without resolving DNS.
 ///
 /// # Errors
 /// Rejects credentials, query/fragment data, private literals and insecure non-loopback URLs.
 pub fn validate_url(raw: &str, allow_loopback: bool) -> Result<Url, &'static str> {
+    validate_url_with_cidrs(raw, allow_loopback, &[])
+}
+
+fn validate_url_with_cidrs(
+    raw: &str,
+    allow_loopback: bool,
+    trusted: &[crate::CidrNet],
+) -> Result<Url, &'static str> {
     let u = Url::parse(raw).map_err(|_| "invalid Vaelspire URL")?;
     if raw.len() > 4096
         || !u.username().is_empty()
@@ -309,7 +362,7 @@ pub fn validate_url(raw: &str, allow_loopback: bool) -> Result<Url, &'static str
     if u.scheme() != "https" && !(u.scheme() == "http" && local) {
         return Err("Vaelspire requires HTTPS (or explicitly enabled numeric loopback HTTP)");
     }
-    if literal.is_some_and(|ip| !public_ip(ip)) && !local {
+    if literal.is_some_and(|ip| !allowed_ip(ip, trusted)) && !local {
         return Err("Vaelspire address is not public");
     }
     Ok(u)
@@ -320,6 +373,7 @@ pub fn validate_url(raw: &str, allow_loopback: bool) -> Result<Url, &'static str
 /// # Errors
 /// Returns only static, credential-free configuration errors.
 pub fn validate_settings(s: &AuthSettings) -> Result<(), &'static str> {
+    let trusted = trusted_cidrs(s)?;
     if s.vaelspire_admin_org
         .as_deref()
         .is_some_and(|org| !valid_label(org))
@@ -336,7 +390,7 @@ pub fn validate_settings(s: &AuthSettings) -> Result<(), &'static str> {
     .into_iter()
     .flatten()
     {
-        validate_url(raw, s.vaelspire_allow_loopback_http)?;
+        validate_url_with_cidrs(raw, s.vaelspire_allow_loopback_http, &trusted)?;
     }
     if s.mode.vaelspire_enabled() {
         if s.vaelspire_url.as_deref().is_none_or(str::is_empty)
@@ -394,6 +448,7 @@ struct Cache {
 #[derive(Debug)]
 pub struct VaelspireAuth {
     settings: AuthSettings,
+    trusted_cidrs: Vec<crate::CidrNet>,
     cache: Mutex<Cache>,
 }
 
@@ -404,8 +459,10 @@ impl VaelspireAuth {
     /// Rejects invalid provider settings.
     pub fn new(settings: AuthSettings) -> Result<Self, &'static str> {
         validate_settings(&settings)?;
+        let trusted_cidrs = trusted_cidrs(&settings)?;
         Ok(Self {
             settings,
+            trusted_cidrs,
             cache: Mutex::new(Cache::default()),
         })
     }
@@ -415,8 +472,12 @@ impl VaelspireAuth {
         raw: &str,
         token: Option<&str>,
     ) -> Result<reqwest::Response, AuthFailure> {
-        let url = validate_url(raw, self.settings.vaelspire_allow_loopback_http)
-            .map_err(|_| AuthFailure)?;
+        let url = validate_url_with_cidrs(
+            raw,
+            self.settings.vaelspire_allow_loopback_http,
+            &self.trusted_cidrs,
+        )
+        .map_err(|_| AuthFailure)?;
         let host = url.host_str().ok_or(AuthFailure)?.trim_matches(['[', ']']);
         let port = url.port_or_known_default().ok_or(AuthFailure)?;
         let addrs: Vec<SocketAddr> =
@@ -426,15 +487,12 @@ impl VaelspireAuth {
                 .map_err(|_| AuthFailure)?
                 .take(17)
                 .collect();
-        if addrs.is_empty()
-            || addrs.len() > 16
-            || addrs.iter().any(|a| {
-                !(public_ip(a.ip())
-                    || (self.settings.vaelspire_allow_loopback_http
-                        && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-                        && a.ip().is_loopback()))
-            })
-        {
+        if !allowed_addresses(
+            &addrs,
+            host,
+            self.settings.vaelspire_allow_loopback_http,
+            &self.trusted_cidrs,
+        ) {
             return Err(AuthFailure);
         }
         // Pin the checked DNS result into the actual connector. Disable ambient proxies and redirects.
@@ -781,4 +839,35 @@ pub fn external_id(issuer: &str, org: &str, kind: &str, subject: &str) -> Id {
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Id::from_bytes(bytes)
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[test]
+    fn every_resolved_address_must_be_allowed() {
+        let trusted = [crate::CidrNet::parse("100.64.0.0/10").unwrap()];
+        let public = "8.8.8.8:443".parse().unwrap();
+        let tailnet = "100.64.0.1:443".parse().unwrap();
+        let private = "10.0.0.1:443".parse().unwrap();
+        assert!(allowed_addresses(
+            &[public, tailnet],
+            "example.com",
+            false,
+            &trusted
+        ));
+        assert!(!allowed_addresses(
+            &[public, private],
+            "example.com",
+            false,
+            &trusted
+        ));
+        assert!(!allowed_addresses(
+            &[tailnet, private],
+            "example.com",
+            false,
+            &trusted
+        ));
+    }
 }
