@@ -294,6 +294,27 @@ impl ContextAad {
         Ok(Self(buf))
     }
 
+    /// Build `"vaelguard-wrap-v1"` AAD for `vault_wrapped_response.payload_cipher`.
+    ///
+    /// Binds the tenant, wrap row, and the row revision observed *before* a single-use
+    /// consume increments it. The fixed domain separates wrapped responses from every
+    /// other envelope purpose, so a ciphertext cannot be replayed into another table.
+    ///
+    /// # Errors
+    /// Returns [`SealError::InvalidInput`] if serialization fails.
+    pub fn wrapped_response(
+        tenant_id: Id,
+        wrap_id: Id,
+        row_version: u64,
+    ) -> Result<Self, SealError> {
+        let mut buf = Vec::with_capacity(58);
+        push_u8_str(&mut buf, "vaelguard-wrap-v1")?;
+        buf.extend_from_slice(tenant_id.as_bytes());
+        buf.extend_from_slice(wrap_id.as_bytes());
+        buf.extend_from_slice(&row_version.to_le_bytes());
+        Ok(Self(buf))
+    }
+
     /// Build `"vaelguard-attach-v1"` AAD for `vault_attachments.ciphertext` (single/inner layer).
     ///
     /// # Errors
@@ -404,6 +425,24 @@ mod tests {
             blob,
             ContextAad::kdbx_blob(tenant, "backend", 1, "other").unwrap()
         );
+    }
+
+    #[test]
+    fn wrapped_response_domain_binds_tenant_wrap_and_revision() {
+        let tenant = Id::now_v7();
+        let wrap = Id::now_v7();
+        let aad = ContextAad::wrapped_response(tenant, wrap, 0).unwrap();
+        assert!(aad.as_bytes().starts_with(&[17]));
+        assert_eq!(&aad.as_bytes()[1..18], b"vaelguard-wrap-v1");
+        assert_ne!(
+            aad,
+            ContextAad::wrapped_response(Id::now_v7(), wrap, 0).unwrap()
+        );
+        assert_ne!(
+            aad,
+            ContextAad::wrapped_response(tenant, Id::now_v7(), 0).unwrap()
+        );
+        assert_ne!(aad, ContextAad::wrapped_response(tenant, wrap, 1).unwrap());
     }
 
     #[test]

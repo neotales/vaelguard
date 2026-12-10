@@ -40,7 +40,16 @@ fn algorithm() -> Arg {
 }
 
 pub(crate) fn commands() -> Vec<Command> {
-    vec![search(), policies(), backend(), kdbx(), pki(), jit()]
+    vec![
+        search(),
+        policies(),
+        backend(),
+        kdbx(),
+        pki(),
+        jit(),
+        wrap(),
+        unwrap(),
+    ]
 }
 
 fn search() -> Command {
@@ -245,4 +254,25 @@ fn jit() -> Command {
         .subcommand(cmd("leases", "List leases (no credentials)"))
         .subcommand(id("revoke", "Revoke a lease"))
         .after_help("Examples:\n  vg jit targets\n  vg jit request TARGET_ID --ttl 900 --reason 'Database maintenance'\n  vg jit approve REQUEST_ID\n  vg jit issue TARGET_ID --request-id REQUEST_ID --ttl 900")
+}
+
+fn wrap() -> Command {
+    Command::new("wrap")
+        .about("Create a single-use wrapped response token (`vgw_...`)")
+        .arg(number("ttl").value_parser(clap::value_parser!(u64).range(10..=86400)))
+        .arg(file("file").help("Read the JSON payload from a regular file (stdin when omitted)"))
+        .subcommand(
+            cmd(
+                "lookup",
+                "Look up wrapped-response metadata without consuming it",
+            )
+            .arg(flag("token-env").required(true)),
+        )
+        .after_help("Examples:\n  vg wrap --ttl 300 --file response.json\n  printf '{\"ok\":true}' | vg wrap --json\n  vg wrap lookup --token-env WRAP_TOKEN\n\nTokens are accepted only from environment variables, never command arguments.")
+}
+
+fn unwrap() -> Command {
+    cmd("unwrap", "Consume a single-use wrapped response token")
+        .arg(flag("token-env").required(true))
+        .after_help("Examples:\n  vg unwrap --token-env WRAP_TOKEN\n  vg unwrap --token-env WRAP_TOKEN --json")
 }

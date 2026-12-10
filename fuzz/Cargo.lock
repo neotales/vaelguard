@@ -6405,6 +6405,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "laravel-rust",
@@ -7473,6 +7474,7 @@ version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
