@@ -55,6 +55,10 @@ fn managed_objects() -> Vec<String> {
         out.push(blueprint.name().to_owned());
         out.extend(blueprint.index_names().map(str::to_owned));
     }
+    for blueprint in crate::ext::pki::blueprints() {
+        out.push(blueprint.name().to_owned());
+        out.extend(blueprint.index_names().map(str::to_owned));
+    }
     out
 }
 
@@ -68,6 +72,7 @@ pub fn vault_migrations() -> Result<Migrations, neotales_migration_sqlite::Error
     let mut all = vec![v1];
     all.extend(crate::ext::access::migrations(Dialect::Sqlite));
     all.extend(crate::ext::remote::migrations(Dialect::Sqlite));
+    all.extend(crate::ext::pki::migrations(Dialect::Sqlite));
     Migrations::new(all).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
@@ -111,7 +116,7 @@ mod tests {
     use neotales_dbapi_sqlite::SqliteConfig;
 
     #[tokio::test]
-    async fn existing_frozen_v1_upgrades_to_access_v2_and_reopens() {
+    async fn existing_frozen_v1_upgrades_to_extensions_and_reopens() {
         let dir = tempfile::tempdir().expect("temporary database");
         let provider =
             SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("upgrade.sqlite")))
@@ -146,7 +151,9 @@ mod tests {
                 .expect("singleton");
             assert_eq!(row.read::<i64>("schema_version").expect("version"), 3);
         }
-        migrate_with_pool(&provider).await.expect("upgrade to v2");
+        migrate_with_pool(&provider)
+            .await
+            .expect("upgrade extensions");
         migrate_with_pool(&provider)
             .await
             .expect("idempotent reopen");
@@ -159,9 +166,16 @@ mod tests {
             .await
             .expect("metadata")
             .expect("singleton");
-        assert_eq!(row.read::<i64>("schema_version").expect("version"), 5);
+        assert_eq!(
+            row.read::<i64>("schema_version").expect("version"),
+            SUPPORTED_SCHEMA_VERSION
+        );
         assert_eq!(row.read::<i64>("min_reader_version").expect("reader"), 3);
-        for table in crate::ext::access::TABLES {
+        for table in crate::ext::access::TABLES
+            .into_iter()
+            .chain(crate::ext::remote::TABLES)
+            .chain(crate::ext::pki::TABLES)
+        {
             session
                 .fetch_all_async(&format!("SELECT id FROM {table}"), QueryOptions::new())
                 .await

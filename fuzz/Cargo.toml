@@ -36,6 +36,13 @@ unsafe_code = "forbid"
 [workspace]
 
 [[bin]]
+name = "pki_http_json"
+path = "fuzz_targets/pki_http_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "access_policy_document"
 path = "fuzz_targets/access_policy_document.rs"
 test = false

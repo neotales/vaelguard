@@ -10,7 +10,7 @@ use neotales_migration::{Migration, Migrations};
 use vaelx_laravel_dbapi::MigrationModule;
 
 /// Highest `vault_meta.schema_version` supported by vaelguard.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 5;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 6;
 
 /// Ledger shared by the SQLite and PostgreSQL vault migration drivers.
 pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";

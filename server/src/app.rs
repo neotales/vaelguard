@@ -497,6 +497,12 @@ async fn migrate_vault(manager: &DbapiManager) -> Result<(), StartupError> {
                     .expect("static remote module"),
             )
         })
+        .and_then(|registry| {
+            registry.register(
+                vaelguard_migrations::ext::pki::vaelguard_vault_ext_pki()
+                    .expect("static pki module"),
+            )
+        })
         .map_err(|error| startup_migration_failure("vault.registry", &error))?
         .migrate_up(manager, None)
         .await
@@ -987,6 +993,14 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         .map_err(|_| StartupError::Query)?;
     let vault_connection = (opened.db_mode == DbModeDto::Separate).then_some("vault");
     let ext = Arc::new(crate::ext_state::ServerExt {
+        ssh_ca: Arc::new(crate::pki_ssh_signer::ServerSshCaService::new(
+            ext_manager
+                .pool(vault_connection)
+                .map_err(|_| StartupError::Query)?,
+            ext_manager
+                .dialect(vault_connection)
+                .ok_or(StartupError::Query)?,
+        )),
         remotes: Arc::new(
             crate::remote_registry::RemoteRegistry::from_settings(settings.backends())
                 .map_err(StartupError::Key)?,
@@ -1026,7 +1040,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     }
     if let Some(k) = vault_state.lock_key.read().await.as_ref()
         && vault_state
-            .verify_kek_against_existing_slots(&k.kek)
+            .verify_kek_against_existing_slots_with_id(Some(&k.kek_id), &k.kek)
             .await
             .is_err()
     {

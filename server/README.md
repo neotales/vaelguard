@@ -158,3 +158,9 @@ Note: `vaelguard-server` exposes `router()` for health-only checks (`vault: fals
 - Auth, Laravel & vault integrations: `vaelx-laravel-auth`, `vaelx-laravel-dbapi`, `vaelx-laravel-config`, `vaelx-laravel-resilience`, `vaelx-auth-store-{sqlite,postgres,mysql,mssql}`, `neotales-vaults`
 - Web client: [`web/README.md`](../web/README.md)
 - Fuzz targets (`cookie_origin`, `auth_token_and_hex`, `api_filter_and_bounds`, `proxy_and_trace_headers`, `quorum_share_parser`, `agent_proxy_and_inject_parser`): [`fuzz/README.md`](../fuzz/README.md)
+
+## PKI and SSH CAs
+
+See [PKI/SSH CA API and operations](../docs/pki-server.md) for policy gates,
+request shapes, issuance limits, JIT integration, and the explicit KEK-rotation
+restriction while CA envelopes exist.

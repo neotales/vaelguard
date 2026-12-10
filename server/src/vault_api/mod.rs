@@ -73,6 +73,7 @@ mod identity;
 mod items;
 mod kdbx_transfer;
 mod links_grants;
+mod pki;
 mod policies;
 mod remote_items;
 mod system;
@@ -102,6 +103,7 @@ use items::{
 };
 pub use links_grants::parse_composite_link_id;
 use links_grants::{create_grant, create_link, delete_grant, delete_link, list_grants, list_links};
+pub use pki::validate_pki_http_json;
 pub use remote_items::validate_upload_json;
 use system::{
     get_system_status, post_system_lock, post_system_quorum_init, post_system_quorum_reset,
@@ -298,6 +300,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
 
     let vaults_router = mount_typed_routes(vaults_router)
         .merge(policies::router())
+        .merge(pki::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_unlocked_middleware,
