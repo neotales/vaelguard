@@ -6141,6 +6141,8 @@ dependencies = [
  "neotales-vaults",
  "rcgen",
  "reqwest 0.13.5",
+ "ring",
+ "rsa",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -6173,6 +6175,7 @@ dependencies = [
  "vaelx-laravel-config",
  "vaelx-laravel-dbapi",
  "vaelx-laravel-resilience",
+ "webpki-roots",
  "zeroize",
 ]
 

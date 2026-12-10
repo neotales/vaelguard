@@ -209,8 +209,9 @@ impl ServiceProvider for VaultServiceProvider {
         app.middleware()
             .replace(laravel::http::middleware::TrustHosts::only(["*"]));
 
-        app.routing().routes(|route| {
-            mount_hardened_auth_routes(route);
+        let mode = self.vault_state.auth_settings.mode;
+        app.routing().routes(move |route| {
+            mount_hardened_auth_routes(route, mode);
             #[cfg(feature = "embed-ui")]
             route.fallback(crate::ui::file);
         });
@@ -859,6 +860,7 @@ async fn open_network_stores(
 /// provider boot fails.
 #[allow(clippy::too_many_lines)]
 pub async fn build_laravel_app(settings: Settings) -> Result<Application, StartupError> {
+    crate::auth::vaelspire::validate_settings(settings.auth()).map_err(StartupError::Key)?;
     let key: DigestKey = match settings.key() {
         Some(key) => key.clone(),
         None => match std::env::var(KEY_VARIABLE) {
@@ -968,7 +970,7 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     } else {
         VaelAuthConfig::from_dbapi("vaelguard", *key.as_bytes())
     };
-    let vault_state = VaultServerState::new(
+    let mut vault_state = VaultServerState::new(
         opened.auth_store,
         Arc::clone(&opened.auth_pool),
         opened.auth_dialect,
@@ -986,6 +988,13 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         backends,
         settings.agent_proxy().clone(),
     );
+    vault_state.auth_settings = settings.auth().clone();
+    if settings.auth().mode.vaelspire_enabled() {
+        vault_state.vaelspire = Some(Arc::new(
+            crate::auth::vaelspire::VaelspireAuth::new(settings.auth().clone())
+                .map_err(StartupError::Key)?,
+        ));
+    }
     if let Some(k) = vault_state.lock_key.read().await.as_ref()
         && vault_state
             .verify_kek_against_existing_slots(&k.kek)
@@ -1083,6 +1092,13 @@ pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupErr
         .into_router()
         .merge(vault_router)
         .merge(agent_proxy_router)
+        .route(
+            "/api/v1/auth/mode",
+            axum::routing::get({
+                let discovery = crate::auth::vaelspire::mode_document(&vault_state.auth_settings);
+                move || async move { axum::Json(discovery) }
+            }),
+        )
         .layer(middleware::from_fn_with_state(
             rate_limit_state,
             gcra_rate_limit_middleware,

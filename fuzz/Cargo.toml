@@ -31,6 +31,13 @@ unsafe_code = "forbid"
 [workspace]
 
 [[bin]]
+name = "vaelspire_claims_parser"
+path = "fuzz_targets/vaelspire_claims_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "cookie_origin"
 path = "fuzz_targets/cookie_origin.rs"
 test = false

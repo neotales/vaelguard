@@ -78,7 +78,12 @@ pub(super) async fn get_me(Extension(caller): Extension<CallerContext>) -> Respo
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    Json(MeResponseDto {
+    let groups = caller.groups.clone();
+    let source = caller.auth_source;
+    let email = caller.email.clone();
+    let org = caller.external_org.clone();
+    let actor = caller.actor.clone();
+    let mut document = serde_json::to_value(MeResponseDto {
         tenant_id: caller.tenant_id,
         user_id: caller.user_id,
         principal_kind: caller.principal_kind,
@@ -88,7 +93,13 @@ pub(super) async fn get_me(Extension(caller): Extension<CallerContext>) -> Respo
         is_admin: caller.is_admin,
         channel: caller.channel,
     })
-    .into_response()
+    .expect("identity DTO serializes");
+    document["groups"] = json!(groups);
+    document["auth_source"] = json!(source);
+    document["email"] = json!(email);
+    document["org"] = json!(org);
+    document["actor"] = json!(actor);
+    Json(document).into_response()
 }
 
 pub(super) async fn list_api_keys(
@@ -192,6 +203,9 @@ pub(super) async fn create_api_key(
     Extension(caller): Extension<CallerContext>,
     body: Bytes,
 ) -> Response {
+    if caller.auth_source != crate::vault_auth::AuthSource::Standalone {
+        return fail(StatusCode::FORBIDDEN, "auth_mode_disabled");
+    }
     if let Err(resp) = require_scope(&caller, "keys:manage") {
         return resp;
     }

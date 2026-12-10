@@ -246,6 +246,12 @@ async fn bootstrap_tx<'session>(
     let tenant = tenant_for_tx(conn, dialect).await.inspect_err(|error| {
         crate::app::log_startup_failure("bootstrap.tenant_and_roles", error);
     })?;
+    // External-only deployments need a local vault tenant, not a password administrator.
+    // Do not write the standalone bootstrap-complete marker here: a later switch back
+    // to standalone must still require explicit administrator provisioning.
+    if !settings.auth().mode.standalone_enabled() {
+        return Ok(tenant);
+    }
 
     if bootstrap_row_tx(conn)
         .await
