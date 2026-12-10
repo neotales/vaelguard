@@ -47,8 +47,8 @@ const RUSTDOC_CRATES: readonly string[] = [
 ];
 
 function printHelp(): void {
-	console.log(`Usage: vjs test
-       VAELGUARD_TEST_ARGS="--offline --skip-desktop" vjs eng/test.vts [options]
+	console.log(`Usage: vjs verify  (or: vjs tasks test)
+       VAELGUARD_TEST_ARGS="--offline --skip-desktop" vjs eng/test.vts
 
 Options:
   --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)

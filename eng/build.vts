@@ -17,7 +17,7 @@ import type { StepResult } from './lib.ts';
 
 function printHelp(): void {
 	console.log(`Usage: vjs build
-       VAELGUARD_BUILD_ARGS="--release --skip-web" vjs eng/build.vts [options]
+       VAELGUARD_BUILD_ARGS="--release --skip-web" vjs eng/build.vts
 
 Options:
   --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)

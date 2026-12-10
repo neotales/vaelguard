@@ -125,7 +125,7 @@ const STASH_PREFIX = '/mnt/stash';
 
 function printHelp(): void {
 	console.log(`Usage: vjs cross
-       VAELGUARD_CROSS_ARGS="--target linux-amd64" vjs eng/cross.vts [options]
+       VAELGUARD_CROSS_ARGS="--target linux-amd64" vjs eng/cross.vts
 
 Cross-compile Vaelguard binaries into local target/<triple>/<profile>/ and
 desktop/target/<triple>/<profile>/ (never inside /mnt/stash).
