@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { deletePasskey } from '#lib/api';
 	import {
 		workflowRequest,
 		listPasskeys,
@@ -17,6 +18,9 @@
 	let tokens = $state<WorkflowRecord[]>([]);
 	let passkeys = $state<WorkflowRecord[]>([]);
 	let error = $state('');
+	let passkeyStatus = $state('');
+	let confirmingPasskey = $state('');
+	let deletingPasskey = $state(false);
 	let alive = true;
 	let generation = 0;
 	async function refreshPasskeys() {
@@ -25,6 +29,23 @@
 			if (alive) passkeys = rows as WorkflowRecord[];
 		} catch (e) {
 			if (alive) error = describeVaultError(e);
+		}
+	}
+	async function removePasskey(id: string) {
+		deletingPasskey = true;
+		error = '';
+		passkeyStatus = '';
+		try {
+			await deletePasskey(id);
+			if (!alive) return;
+			passkeys = passkeys.filter((key) => text(key.credential_id) !== id);
+			confirmingPasskey = '';
+			passkeyStatus = 'Passkey deleted.';
+			await refreshPasskeys();
+		} catch (e) {
+			if (alive) error = describeVaultError(e);
+		} finally {
+			if (alive) deletingPasskey = false;
 		}
 	}
 	async function refreshAgents() {
@@ -127,12 +148,31 @@
 	/>
 	<h3>Passkeys</h3>
 	<button onclick={() => void refreshPasskeys()}>Refresh passkeys</button>
+	{#if passkeyStatus}<p role="status">{passkeyStatus}</p>{/if}
 	<ul>
 		{#each passkeys as key (text(key.credential_id))}<li>
 				{String(key.label)} · {String(key.credential_id)} · {String(key.alg)}
+				{#if confirmingPasskey === text(key.credential_id)}
+					<span>Delete this passkey?</span>
+					<button
+						disabled={deletingPasskey}
+						onclick={() => void removePasskey(text(key.credential_id))}
+					>
+						Confirm delete
+					</button>
+					<button disabled={deletingPasskey} onclick={() => (confirmingPasskey = '')}>
+						Cancel
+					</button>
+				{:else}
+					<button
+						disabled={deletingPasskey}
+						onclick={() => (confirmingPasskey = text(key.credential_id))}
+					>
+						Delete
+					</button>
+				{/if}
 			</li>{/each}
 	</ul>
-	<p>Passkey deletion is not supported by this server.</p>
 	<h3>Vault agent access</h3>
 	<label>
 		Vault <select

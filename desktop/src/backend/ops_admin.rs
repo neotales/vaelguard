@@ -2237,9 +2237,11 @@ impl DesktopBackend {
     }
 
     async fn finish_remote_connect(&mut self, client: RemoteClient) -> Result<(), ClientError> {
+        let auth_mode = client.auth_mode().await?;
         let status = client.system_status().await?;
         let me = client.me().await?;
         self.remote_status = Some(status);
+        self.remote_auth_mode = Some(auth_mode);
         self.remote_me = Some(me);
         self.remote = Some(client);
         self.refresh_remote_metadata().await?;

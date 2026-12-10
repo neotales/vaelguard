@@ -1625,6 +1625,9 @@ pub(crate) fn build_remote_admin_panel(s: &DesktopApp, k: &Kit) -> El {
                 ),
         );
 
+    if let Some(mode) = s.backend.remote_auth_mode() {
+        panel = panel.child(meta_row(k, "Server authentication", &mode.mode));
+    }
     if let Some(status) = s.backend.remote_status() {
         panel = panel
             .child(Divider::horizontal().build(k))

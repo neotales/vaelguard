@@ -16,6 +16,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
+use neotales_dbapi::Pool as _;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -417,6 +418,160 @@ async fn totp_mfa_and_ed25519_passkey_ceremonies_end_to_end() {
         .await
         .expect("replay resp");
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    let delete_uri = format!("/api/v1/passkeys/{cred_id_b64}");
+    let signup = admin
+        .post(
+            &app,
+            "/sign-up",
+            &json!({
+                "email": "other@example.com", "password": "other-passphrase-123"
+            }),
+        )
+        .await;
+    assert_eq!(signup.status(), StatusCode::CREATED);
+    let signup_body = body_json(signup).await;
+    let other_id = signup_body["user"]["id"].as_str().unwrap();
+    let membership = admin
+        .post(
+            &app,
+            "/memberships",
+            &json!({
+                "user_id": other_id, "status": "active"
+            }),
+        )
+        .await;
+    assert_eq!(membership.status(), StatusCode::CREATED);
+    let role = admin
+        .post(
+            &app,
+            &format!("/api/v1/members/{other_id}/roles"),
+            &json!({"role": "member"}),
+        )
+        .await;
+    assert_eq!(role.status(), StatusCode::NO_CONTENT);
+    let other = SessionClient::sign_in(&app, "other@example.com", "other-passphrase-123").await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(&delete_uri)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "http://127.0.0.1:8787")
+                .header(header::COOKIE, &other.cookie_hdr)
+                .header("x-csrf-token", &other.csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(admin.get(&app, "/api/v1/passkeys").await).await["passkeys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let key_response = admin
+        .post(
+            &app,
+            "/api/v1/api-keys",
+            &json!({"name":"passkey-test","scopes":["vault:read"]}),
+        )
+        .await;
+    assert_eq!(key_response.status(), StatusCode::CREATED);
+    let key_body = body_json(key_response).await;
+    let key = key_body["key"].as_str().unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(&delete_uri)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let store = vaelx_auth_store_sqlite::open(&tmp.path().join("mfa-pk.sqlite"))
+        .await
+        .unwrap();
+    let mut db = store.provider().acquire_async().await.unwrap();
+    db.execute_trusted_script_async(
+        "CREATE TRIGGER fail_passkey_audit BEFORE INSERT ON auth_audit WHEN NEW.action = 'auth.passkey.deleted' BEGIN SELECT RAISE(ABORT, 'audit failure'); END",
+        neotales_dbapi::QueryOptions::new(),
+    ).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(&delete_uri)
+                .header(header::HOST, "127.0.0.1:8787")
+                .header(header::ORIGIN, "http://127.0.0.1:8787")
+                .header(header::COOKIE, &admin.cookie_hdr)
+                .header("x-csrf-token", &admin.csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(db);
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body_json(admin.get(&app, "/api/v1/passkeys").await).await["passkeys"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    store
+        .provider()
+        .execute_async(
+            "DROP TRIGGER fail_passkey_audit",
+            neotales_dbapi::QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+    for expected in [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(&delete_uri)
+                    .header(header::HOST, "127.0.0.1:8787")
+                    .header(header::ORIGIN, "http://127.0.0.1:8787")
+                    .header(header::COOKIE, &admin.cookie_hdr)
+                    .header("x-csrf-token", &admin.csrf)
+                    .body(Body::empty())
+                    .expect("delete request"),
+            )
+            .await
+            .expect("delete response");
+        assert_eq!(response.status(), expected);
+    }
+    let list = admin.get(&app, "/api/v1/passkeys").await;
+    assert_eq!(
+        body_json(list).await["passkeys"].as_array().unwrap().len(),
+        0
+    );
+    let row = store
+        .provider()
+        .fetch_first_async(
+            "SELECT COUNT(*) AS n FROM auth_audit WHERE action = 'auth.passkey.deleted'",
+            neotales_dbapi::QueryOptions::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.read::<i64>("n").unwrap(), 1);
 }
 
 #[tokio::test]

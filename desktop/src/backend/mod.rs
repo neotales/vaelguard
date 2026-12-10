@@ -700,6 +700,7 @@ pub struct DesktopBackend {
     pub(crate) fido2_provider: Option<Arc<dyn Fido2PrfProvider>>,
     pub(crate) keyring_provider: Option<Arc<dyn OsKeyringProvider>>,
     pub(crate) remote: Option<RemoteClient>,
+    pub(crate) remote_auth_mode: Option<vaelguard_client::AuthModeDto>,
     pub(crate) remote_me: Option<MeResponseDto>,
     pub(crate) remote_status: Option<SystemStatusDto>,
     pub(crate) vaults: Vec<VaultSummary>,
@@ -750,6 +751,53 @@ pub struct DesktopBackend {
     pub(crate) last_sync_report: Option<SyncReport>,
     pub(crate) last_merge_report: Option<MergeReport>,
     pub(crate) last_litestream_yaml: Option<String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod remote_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_search_failure_and_vault_switch_clear_transient_state() {
+        let mut backend = DesktopBackend::new();
+        backend.mode = BackendMode::Remote;
+        backend.search_all_vaults = true;
+        assert!(backend.set_search_all_vaults(true).await.is_err());
+        assert!(!backend.search_all_vaults());
+        assert!(backend.cross_vault_secrets.is_empty());
+        backend.revealed = Some(RevealedSecret::from_payload(
+            Id::now_v7(),
+            1,
+            vaelguard_core::codec::Payload::Note(vaelguard_core::codec::NoteBody {
+                body: vaelguard_core::SecretBytes::new(b"transient".to_vec()),
+                tags: Vec::new(),
+                custom_fields: Vec::new(),
+            }),
+        ));
+        backend.hotp_code = Some(SecretText::new("transient".to_owned()));
+        backend.totp_expires_at = Some(42);
+        let vault = Id::now_v7();
+        assert!(backend.select_vault(vault).await.is_err());
+        assert_eq!(backend.selected_vault_id, Some(vault));
+        assert!(backend.revealed.is_none());
+        assert!(backend.hotp_code.is_none());
+        assert!(backend.totp_expires_at.is_none());
+    }
+
+    #[test]
+    fn disconnect_clears_discovered_auth_mode() {
+        let mut backend = DesktopBackend::new();
+        assert!(backend.remote_auth_mode().is_none());
+        backend.remote_auth_mode = Some(vaelguard_client::AuthModeDto {
+            mode: "hybrid".to_owned(),
+            standalone_enabled: true,
+            vaelspire_enabled: true,
+        });
+        assert_eq!(backend.remote_auth_mode().unwrap().mode, "hybrid");
+        backend.disconnect_remote();
+        assert!(backend.remote_auth_mode().is_none());
+    }
 }
 
 impl fmt::Debug for DesktopBackend {
@@ -827,6 +875,7 @@ impl DesktopBackend {
             fido2_provider: None,
             keyring_provider: None,
             remote: None,
+            remote_auth_mode: None,
             remote_me: None,
             remote_status: None,
             vaults: Vec::new(),
@@ -1392,6 +1441,12 @@ impl DesktopBackend {
         self.remote_status.as_ref()
     }
 
+    /// Server authentication capabilities discovered at connection time.
+    #[must_use]
+    pub const fn remote_auth_mode(&self) -> Option<&vaelguard_client::AuthModeDto> {
+        self.remote_auth_mode.as_ref()
+    }
+
     /// Authenticated remote principal summary.
     #[must_use]
     pub const fn remote_me(&self) -> Option<&MeResponseDto> {
@@ -1591,6 +1646,7 @@ impl DesktopBackend {
     /// Disconnect from the remote server and clear remote cached state & revealed secrets.
     pub fn disconnect_remote(&mut self) {
         self.remote = None;
+        self.remote_auth_mode = None;
         self.remote_me = None;
         self.remote_status = None;
         self.wipe_remote_session_and_caches();
@@ -1600,7 +1656,9 @@ impl DesktopBackend {
     /// active filter chip, folder scope, search-query, and KV tag filters (zero SQLite queries or decryption).
     pub fn apply_secret_filters(&mut self) {
         let q_trimmed = self.search_query.trim();
-        let q_lower = (!q_trimmed.is_empty()).then(|| q_trimmed.to_ascii_lowercase());
+        let q_lower = (!q_trimmed.is_empty()
+            && !(self.search_all_vaults && self.mode == BackendMode::Remote))
+            .then(|| q_trimmed.to_ascii_lowercase());
         let chip = self.filter_chip;
         let folder_scope = self.folder_scope;
         let tag_filter = self.tag_filter.as_ref();
@@ -1794,23 +1852,72 @@ impl DesktopBackend {
         self.cross_vault_secrets.clear();
         self.apply_secret_filters();
         if all {
-            if self.mode != BackendMode::Local {
-                self.apply_secret_filters();
-                return Err(ClientError::Unavailable(
-                    "All-vault search is unavailable for remote servers",
-                ));
+            if self.mode == BackendMode::Remote {
+                self.search_all_vaults = true;
+                if let Err(error) = self.refresh_remote_search().await {
+                    self.search_all_vaults = false;
+                    self.apply_secret_filters();
+                    return Err(error);
+                }
+            } else {
+                let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+                let mut summaries = Vec::new();
+                for vault in &self.vaults {
+                    summaries.extend(local.list_secrets(vault.id, None, false, None).await?);
+                }
+                self.cross_vault_secrets = summaries;
+                self.search_all_vaults = true;
             }
-            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
-            let mut summaries = Vec::new();
-            for vault in &self.vaults {
-                summaries.extend(local.list_secrets(vault.id, None, false, None).await?);
-            }
-            self.cross_vault_secrets = summaries;
-            self.search_all_vaults = true;
             self.folder_scope = FolderScope::All;
             self.tag_filter = None;
             self.health_filter = HealthFilter::All;
         }
+        self.apply_secret_filters();
+        Ok(())
+    }
+
+    /// Refresh remote all-vault metadata search without retaining partial results on failure.
+    ///
+    /// # Errors
+    /// Returns an error when the server is locked, unavailable, or a hit cannot be loaded.
+    pub async fn refresh_remote_search(&mut self) -> Result<(), ClientError> {
+        self.cross_vault_secrets.clear();
+        self.apply_secret_filters();
+        let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
+        if remote.system_status().await?.locked {
+            return Err(ClientError::VaultLocked);
+        }
+        let response = remote
+            .search(&vaelguard_client::RemoteSearchQuery {
+                query: self.search_query.clone(),
+                limit: Some(200),
+                ..Default::default()
+            })
+            .await?;
+        let mut summaries = Vec::new();
+        for hit in response
+            .hits
+            .into_iter()
+            .filter(|hit| hit.source == "vault")
+        {
+            let vault = hit
+                .source_id
+                .as_deref()
+                .and_then(|id| Id::parse_str(id).ok())
+                .ok_or(ClientError::Decode)?;
+            let id = Id::parse_str(&hit.id).map_err(|_| ClientError::Decode)?;
+            let kind = match hit.kind.as_str() {
+                "secret" => VaultSecretKind::Secret,
+                "cert" => VaultSecretKind::Certificate,
+                "key" => VaultSecretKind::Key,
+                "login" => VaultSecretKind::Login,
+                "note" => VaultSecretKind::Note,
+                "passkey" => VaultSecretKind::Passkey,
+                _ => return Err(ClientError::Decode),
+            };
+            summaries.push(remote.get_secret(vault, kind, id).await?.secret);
+        }
+        self.cross_vault_secrets = summaries;
         self.apply_secret_filters();
         Ok(())
     }

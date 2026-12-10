@@ -770,6 +770,7 @@ async fn open_mssql_stores(
     open_network_stores(settings, connection, SqlDialect::Mssql).await
 }
 
+#[allow(clippy::too_many_lines)]
 async fn open_network_stores(
     settings: &Settings,
     connection: DbapiConnectionConfig,
@@ -823,6 +824,24 @@ async fn open_network_stores(
         }
         _ => return Err(StartupError::Query),
     };
+    // Upstream MySQL migrations do not specify an engine. Never accept a
+    // nontransactional auth table: passkey deletion and its audit must commit together.
+    if dialect == SqlDialect::MySql {
+        let row = auth_pool
+            .fetch_first_async(
+                "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('auth_passkey', 'auth_audit') AND UPPER(engine) = 'INNODB'",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .map_err(|_| startup_query_failure("mysql.auth_engines", "Query"))?
+            .ok_or_else(|| startup_query_failure("mysql.auth_engines", "MissingResult"))?;
+        if row.read::<i64>("n").unwrap_or(0) != 2 {
+            return Err(startup_query_failure(
+                "mysql.auth_engines",
+                "NonTransactional",
+            ));
+        }
+    }
     // Keep module boundaries in diagnostics even though both share the native auth ledger.
     for (step, module) in [
         ("auth.bootstrap_migrate", vaelguard_bootstrap_module()),

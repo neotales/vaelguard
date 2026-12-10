@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Extension, Request, State};
+use axum::extract::{Extension, Path, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
@@ -649,6 +649,99 @@ pub(crate) async fn get_list_passkeys(
         })
         .collect();
     Json(json!({ "passkeys": items })).into_response()
+}
+
+/// Delete a passkey belonging to the authenticated standalone user.
+pub(crate) async fn delete_passkey(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(encoded): Path<String>,
+) -> Response {
+    if caller.auth_source != crate::vault_auth::AuthSource::Standalone
+        || caller.channel != vaelguard_core::api::AuthChannelKind::Session
+        || caller.principal_kind != vaelguard_core::ActorKind::User
+    {
+        return fail_json(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if encoded.is_empty() || encoded.len() > 342 {
+        return fail_json(StatusCode::BAD_REQUEST, "invalid_credential_id");
+    }
+    let Ok(credential_id) = URL_SAFE_NO_PAD.decode(encoded.as_bytes()) else {
+        return fail_json(StatusCode::BAD_REQUEST, "invalid_credential_id");
+    };
+    if credential_id.is_empty() || credential_id.len() > 256 {
+        return fail_json(StatusCode::BAD_REQUEST, "invalid_credential_id");
+    }
+    let _guard = state.passkey_lock.lock().await;
+    let Ok(mut conn) = state.auth_pool.acquire_async().await else {
+        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let Ok(mut tx) = conn.begin_async(neotales_dbapi::TxOptions::default()).await else {
+        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let result = tx
+        .execute_async(
+            "DELETE FROM auth_passkey WHERE user_id = ?1 AND credential_id = ?2",
+            neotales_dbapi::QueryOptions::new()
+                .indexed([])
+                .bind(vaelguard_store::params::id(caller.user_id))
+                .bind(vaelguard_store::params::bytes(&credential_id)),
+        )
+        .await;
+    match result {
+        Ok(0) => {
+            let _ = tx.rollback_async().await;
+            fail_json(StatusCode::NOT_FOUND, "not_found")
+        }
+        Ok(1) => {
+            let now = Timestamp::now_utc();
+            let created = match state.auth_dialect {
+                vaelguard_store::SqlDialect::Sqlite
+                | vaelguard_store::SqlDialect::LibSql
+                | vaelguard_store::SqlDialect::D1 => {
+                    let format = time::macros::format_description!(
+                        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
+                    );
+                    let Ok(value) = now.format(format) else {
+                        let _ = tx.rollback_async().await;
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    };
+                    vaelguard_store::params::text(&value)
+                }
+                _ => {
+                    let Ok(value) = i64::try_from(now.unix_timestamp_nanos() / 1_000) else {
+                        let _ = tx.rollback_async().await;
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    };
+                    vaelguard_store::params::i64_p(value)
+                }
+            };
+            let audit = tx.execute_async(
+                "INSERT INTO auth_audit(id,tenant_id,actor_id,action,outcome,ip,user_agent,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                neotales_dbapi::QueryOptions::new().indexed([])
+                    .bind(vaelguard_store::params::id(Id::now_v7()))
+                    .bind(vaelguard_store::params::id(caller.tenant_id))
+                    .bind(vaelguard_store::params::id(caller.user_id))
+                    .bind(vaelguard_store::params::text("auth.passkey.deleted"))
+                    .bind(vaelguard_store::params::text("ok"))
+                    .bind(vaelguard_store::params::opt_text(caller.ip.as_deref()))
+                    .bind(vaelguard_store::params::opt_text(caller.user_agent.as_deref()))
+                    .bind(created),
+            ).await;
+            if !matches!(audit, Ok(1)) {
+                let _ = tx.rollback_async().await;
+                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            }
+            if tx.commit_async().await.is_err() {
+                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => {
+            let _ = tx.rollback_async().await;
+            fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
+    }
 }
 
 #[derive(Deserialize)]
