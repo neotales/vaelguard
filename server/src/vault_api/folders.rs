@@ -481,7 +481,7 @@ async fn authorize_folder_subtree_write(
     vault: &Vault,
     root_folder_id: Id,
     subtree_folder_ids: &HashSet<Id>,
-    subtree_items: &[(Option<Id>, Id)],
+    subtree_items: &[VaultSecret],
 ) -> Result<(), Response> {
     let mut folder_ids: Vec<Id> = subtree_folder_ids
         .iter()
@@ -502,14 +502,14 @@ async fn authorize_folder_subtree_write(
         .await?;
     }
     let mut items = subtree_items.to_vec();
-    items.sort_unstable_by_key(|(_, sid)| *sid);
-    for (item_folder_id, secret_id) in items {
-        authorize_vault(
+    items.sort_unstable_by_key(|item| item.id);
+    for item in items {
+        super::authz::require_entry(
             state,
             caller,
             vault,
-            item_folder_id,
-            Some(secret_id),
+            (item.id, item.path.as_str(), item.secret_kind),
+            item.folder_id,
             VaultCapability::Write,
             "folder.update",
         )
@@ -845,17 +845,13 @@ pub(super) async fn update_folder(
             subtree_items.sort_by_key(|item| item.deleted_at.is_some());
 
             let subtree_folder_ids: HashSet<Id> = folder_ancestors.keys().copied().collect();
-            let subtree_item_refs: Vec<(Option<Id>, Id)> = subtree_items
-                .iter()
-                .map(|item| (item.folder_id, item.id))
-                .collect();
             if let Err(resp) = authorize_folder_subtree_write(
                 &state,
                 &caller,
                 &vault,
                 folder_id,
                 &subtree_folder_ids,
-                &subtree_item_refs,
+                &subtree_items,
             )
             .await
             {
@@ -924,6 +920,19 @@ pub(super) async fn update_folder(
                     Ok(p) => p,
                     Err(r) => return r,
                 };
+                if let Err(resp) = super::authz::require_entry(
+                    &state,
+                    &caller,
+                    &vault,
+                    (item.id, new_path.as_str(), item.secret_kind),
+                    item.folder_id,
+                    VaultCapability::Write,
+                    "folder.update",
+                )
+                .await
+                {
+                    return resp;
+                }
                 if item.deleted_at.is_none() {
                     taken.insert(new_path.as_str().to_owned());
                 }
@@ -1044,7 +1053,7 @@ pub(super) async fn update_folder(
                     .folder_id
                     .is_some_and(|fid| subtree_folder_ids.contains(&fid))
                 {
-                    subtree_item_refs.push((item.folder_id, item.id));
+                    subtree_item_refs.push(item.clone());
                 }
                 item_map.insert(item.id, item);
             }
@@ -1111,7 +1120,27 @@ pub(super) async fn update_folder(
                 let Some(item) = item_map.get(&d.secret_id) else {
                     return fail(StatusCode::CONFLICT, "conflict");
                 };
-                let Some(next_item_row_ver) = d.expected_row_version.checked_add(1) else {
+                if item.row_version != d.expected_row_version
+                    || !item
+                        .folder_id
+                        .is_some_and(|fid| subtree_folder_ids.contains(&fid))
+                {
+                    return fail(StatusCode::CONFLICT, "conflict");
+                }
+                if let Err(resp) = super::authz::require_entry(
+                    &state,
+                    &caller,
+                    &vault,
+                    (item.id, new_path.as_str(), item.secret_kind),
+                    item.folder_id,
+                    VaultCapability::Write,
+                    "folder.update",
+                )
+                .await
+                {
+                    return resp;
+                }
+                let Some(next_item_row_ver) = item.row_version.checked_add(1) else {
                     return fail(StatusCode::CONFLICT, "version_overflow");
                 };
                 let item_outer_epoch = item.outer_dek_epoch.unwrap_or(outer_epoch);
@@ -1158,7 +1187,7 @@ pub(super) async fn update_folder(
                     secret_id: d.secret_id,
                     new_path,
                     new_metadata_cipher,
-                    expected_row_version: d.expected_row_version,
+                    expected_row_version: item.row_version,
                 });
             }
 

@@ -54,3 +54,5 @@ public-key parsing inside the engine. Neither target embeds key material.
 `jit_http_json` covers the bounded JIT target, approval request, and issuance
 request schemas. The existing JIT engine fuzz targets cover `TargetConfig`,
 cloud responses, and SSH public-key parsing. No provider credentials are embedded.
+`search_query_parser` exercises strict cross-source search query decoding,
+filter validation, and bounds.

@@ -27,6 +27,11 @@ use vaelguard_remote::{
 };
 use zeroize::Zeroizing;
 
+// Keep the shared router integration to a single merge line.
+#[path = "search.rs"]
+mod search;
+pub(super) use search::router as search_router;
+
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
         .route("/backends/{name}/items",get(list))
@@ -160,7 +165,7 @@ async fn gate(
 // an actual allowed witness from the policy document BEFORE invoking list,
 // then independently evaluate every returned item. No provider metadata is
 // used to manufacture an authorization decision.
-async fn list_gate(
+pub(super) async fn list_gate(
     state: &VaultServerState,
     caller: &CallerContext,
     name: &str,
@@ -229,6 +234,52 @@ async fn list_gate(
         }
     }
     require_access(state, caller, &base, EmptyPolicy::Deny).await?;
+    Ok(())
+}
+
+/// Search admission uses exactly the same policy snapshot as per-item filtering.
+pub(super) async fn list_gate_with_snapshot(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    snapshot: &super::authz::PolicySnapshot,
+    name: &str,
+    kind: RemoteKind,
+    prefix: &str,
+) -> Result<(), Response> {
+    let base = request(
+        name,
+        kind,
+        Some(if prefix.is_empty() { "probe" } else { prefix }),
+        AccessCapability::Read,
+    );
+    let mut decision = snapshot.evaluate(&base, EmptyPolicy::Deny);
+    if decision.effect != Effect::Allow {
+        'policies: for policy in &snapshot.policies {
+            let Ok(document) = PolicyDocument::parse_canonical(policy.document.as_bytes()) else {
+                continue;
+            };
+            for rule in document.rules {
+                let mut paths = rule
+                    .path_patterns
+                    .iter()
+                    .map(|p| p.replace("**", "probe").replace('*', "probe"))
+                    .collect::<Vec<_>>();
+                paths.extend(rule.entry_ids);
+                for path in paths {
+                    if validate_path(&path).is_err() || !path.starts_with(prefix) {
+                        continue;
+                    }
+                    let candidate = request(name, kind, Some(&path), AccessCapability::Read);
+                    let candidate_decision = snapshot.evaluate(&candidate, EmptyPolicy::Deny);
+                    if candidate_decision.effect == Effect::Allow {
+                        decision = candidate_decision;
+                        break 'policies;
+                    }
+                }
+            }
+        }
+    }
+    super::authz::require_decision(state, caller, decision).await?;
     Ok(())
 }
 

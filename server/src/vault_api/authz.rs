@@ -10,6 +10,89 @@ use vaelguard_access::{
 };
 use vaelguard_core::{ActorKind, Id, Vault, VaultCapability, VaultSecretKind};
 
+pub(super) struct PolicySnapshot {
+    pub policies: Vec<Policy>,
+    pub bindings: Vec<Binding>,
+    pub principal: PrincipalContext,
+}
+
+impl PolicySnapshot {
+    pub fn evaluate(&self, request: &AccessRequest, empty: EmptyPolicy) -> AccessDecision {
+        evaluate(
+            &self.policies,
+            &self.bindings,
+            &self.principal,
+            request,
+            empty,
+        )
+    }
+}
+
+pub(super) async fn load_snapshot(
+    state: &VaultServerState,
+    caller: &CallerContext,
+) -> Result<PolicySnapshot, Response> {
+    let (policies, bindings) = state
+        .ext
+        .access()
+        .list_tenant_policies_and_bindings(caller.tenant_id)
+        .await
+        .map_err(map_store_error)?;
+    Ok(PolicySnapshot {
+        policies: policies
+            .iter()
+            .map(vaelguard_access::AccessPolicyRecord::evaluation_policy)
+            .collect(),
+        bindings: bindings
+            .iter()
+            .map(vaelguard_access::AccessPolicyBindingRecord::evaluation_binding)
+            .collect(),
+        principal: principal_context(caller),
+    })
+}
+
+/// Apply legacy explicit denies to a decision from the caller's fixed snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn snapshot_entry_allowed(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    snapshot: &PolicySnapshot,
+    vault: &Vault,
+    entry: Option<(Id, &str, VaultSecretKind)>,
+    folder_id: Option<Id>,
+) -> Result<(bool, bool), Response> {
+    let decision = snapshot.evaluate(
+        &native_request(vault, entry, AccessCapability::Read),
+        EmptyPolicy::DeferToLegacyGrant,
+    );
+    let (allowed, denied) = state
+        .vault_store
+        .evaluate_effective_grants(&vaelguard_core::EvalGrantRequest {
+            tenant_id: caller.tenant_id,
+            vault_id: vault.id,
+            folder_id,
+            secret_id: entry.map(|e| e.0),
+            principal_kind: caller.principal_kind,
+            principal_id: caller.user_id,
+            group_ids: caller.group_ids.clone(),
+            now: super::common::now_micros()?,
+        })
+        .await
+        .map_err(map_store_error)?;
+    let explicit_deny = denied.contains(&VaultCapability::ReadMeta);
+    Ok((
+        !explicit_deny
+            && if decision.defer_legacy {
+                caller.is_admin
+                    || super::common::is_vault_owner(vault, caller)
+                    || allowed.contains(&VaultCapability::ReadMeta)
+            } else {
+                decision.effect == Effect::Allow
+            },
+        explicit_deny,
+    ))
+}
+
 /// Translate only authenticated identity attributes into the policy context.
 #[must_use]
 pub fn principal_context(caller: &CallerContext) -> PrincipalContext {
@@ -95,6 +178,14 @@ pub async fn require_access(
     empty: EmptyPolicy,
 ) -> Result<AccessDecision, Response> {
     let decision = evaluate_access_for_caller(state, caller, request, empty).await?;
+    require_decision(state, caller, decision).await
+}
+
+pub(super) async fn require_decision(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    decision: AccessDecision,
+) -> Result<AccessDecision, Response> {
     if decision.effect == Effect::Allow || decision.defer_legacy {
         return Ok(decision);
     }

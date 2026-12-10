@@ -43,6 +43,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "search_query_parser"
+path = "fuzz_targets/search_query_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pki_http_json"
 path = "fuzz_targets/pki_http_json.rs"
 test = false

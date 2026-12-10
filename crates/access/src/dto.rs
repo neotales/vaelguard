@@ -8,6 +8,36 @@ use crate::{
     AccessCapability, AccessDecision, AccessKind, Effect, PolicyDocument, Principal, PrincipalKind,
 };
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchTagDto {
+    pub key: String,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHitDto {
+    pub source: String,
+    pub source_id: Option<String>,
+    pub source_name: String,
+    pub kind: AccessKind,
+    pub id: String,
+    pub path: String,
+    pub title: Option<String>,
+    pub tags: Vec<SearchTagDto>,
+    pub expires_at: Option<String>,
+    pub status: String,
+    pub matched: Vec<String>,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResponseDto {
+    pub hits: Vec<SearchHitDto>,
+    /// Remote providers expose bounded listings, not stable cursors. True when
+    /// such a source was searched; it never depends on denied candidate counts.
+    pub incomplete: bool,
+}
+
 impl AccessPolicyRecord {
     #[must_use]
     pub fn evaluation_policy(&self) -> crate::Policy {

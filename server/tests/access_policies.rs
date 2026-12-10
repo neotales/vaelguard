@@ -738,3 +738,363 @@ async fn hybrid_external_group_name_is_enforced_on_native_items() {
         .await;
     task.abort();
 }
+
+async fn hardening_admin() -> (tempfile::TempDir, Client) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with(
+        Settings::new(dir.path().join("hardening.sqlite"))
+            .with_key([61; 32])
+            .with_admin("owner@example.test", "policy-test-passphrase-123"),
+    )
+    .await
+    .unwrap();
+    let mut admin = Client::new(app);
+    admin.login("owner@example.test").await;
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":"62".repeat(32)}),
+            StatusCode::OK,
+        )
+        .await;
+    (dir, admin)
+}
+
+#[tokio::test]
+async fn policy_mutations_preserve_admin_and_roll_back() {
+    let (_dir, mut admin) = hardening_admin().await;
+    let document = json!({"version":1,"rules":[rule("allow",json!(["*"]),json!([]),json!(["admin","read","write","delete"]))]});
+    let root = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"root","document":document,"bind_caller":true}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let root_uri = format!("/api/v1/policies/{}", root["id"].as_str().unwrap());
+    // Keep another live policy: removing root must not silently switch to legacy.
+    let other = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"other","document":{
+        "version":1,"rules":[rule("allow",json!(["backend:remote"]),json!([]),json!(["read"]))]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let bindings = admin
+        .ok(
+            Method::GET,
+            &format!("{root_uri}/bindings"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    let binding = &bindings["bindings"][0];
+    let rejected = admin
+        .ok(
+            Method::PUT,
+            &root_uri,
+            json!({"name":"root","row_version":0,"document":{
+        "version":1,"rules":[rule("allow",json!(["*"]),json!([]),json!(["read"]))]}}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    assert_eq!(rejected["error"], "admin_lockout");
+    admin
+        .ok(
+            Method::DELETE,
+            &root_uri,
+            json!({"row_version":0}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    admin
+        .ok(
+            Method::DELETE,
+            &format!("{root_uri}/bindings/{}", binding["id"].as_str().unwrap()),
+            json!({"row_version":0}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    // Creating a newly bound deny is also a post-bootstrap anti-lockout mutation.
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"lockout","bind_caller":true,"document":{
+        "version":1,"rules":[rule("deny",json!(["*"]),json!([]),json!(["admin"]))]}}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    let deny = admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"unbound-deny","document":{
+        "version":1,"rules":[rule("deny",json!(["*"]),json!([]),json!(["admin"]))]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let me = admin
+        .ok(Method::GET, "/api/v1/me", Value::Null, StatusCode::OK)
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/policies/{}/bindings", deny["id"].as_str().unwrap()),
+            json!({"principal_kind":"user","principal_id":me["user_id"]}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    let unchanged = admin
+        .ok(Method::GET, &root_uri, Value::Null, StatusCode::OK)
+        .await;
+    assert_eq!(unchanged["row_version"], 0);
+    assert_eq!(unchanged["document"], document);
+    let unchanged = admin
+        .ok(
+            Method::GET,
+            &format!("{root_uri}/bindings"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(unchanged["bindings"][0]["revoked_at"], Value::Null);
+    let all = admin
+        .ok(Method::GET, "/api/v1/policies", Value::Null, StatusCode::OK)
+        .await;
+    assert!(
+        !all["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["name"] == "lockout")
+    );
+    // An explicitly empty remaining set is still permitted by the bootstrap contract.
+    for p in [other, deny] {
+        admin
+            .ok(
+                Method::DELETE,
+                &format!("/api/v1/policies/{}", p["id"].as_str().unwrap()),
+                Value::Null,
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+    }
+    admin
+        .ok(
+            Method::DELETE,
+            &root_uri,
+            Value::Null,
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn explicit_vault_read_deny_does_not_fall_through_to_readable_child() {
+    let (_dir, mut admin) = hardening_admin().await;
+    let vault = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            json!({"slug":"denied-vault","name":"Denied"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = vault["id"].as_str().unwrap();
+    // A note child is readable, while vault-level Read is evaluated as Secret.
+    admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{id}/notes"),
+            json!({"path":"note",
+        "payload":{"kind":"note","body":"public test fixture","tags":[]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut deny = rule(
+        "deny",
+        json!(["slug:denied-vault"]),
+        json!([]),
+        json!(["read"]),
+    );
+    deny["kinds"] = json!(["secret"]);
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"root","bind_caller":true,
+            "document":{"version":1,"rules":[
+                rule("allow",json!(["*"]),json!([]),json!(["admin","read"])), deny
+            ]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let list = admin
+        .ok(Method::GET, "/api/v1/vaults", Value::Null, StatusCode::OK)
+        .await;
+    assert!(
+        list["vaults"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] != vault["id"])
+    );
+}
+
+#[tokio::test]
+async fn mutation_revision_mismatches_are_conflicts() {
+    let (_dir, mut admin) = hardening_admin().await;
+    let vault = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            json!({"slug":"cas","name":"CAS"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = vault["id"].as_str().unwrap();
+    let secret = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{id}/secrets"),
+            payload("secret", None),
+            StatusCode::CREATED,
+        )
+        .await;
+    let uri = format!(
+        "/api/v1/vaults/{id}/secrets/{}",
+        secret["id"].as_str().unwrap()
+    );
+    admin
+        .ok(
+            Method::DELETE,
+            &uri,
+            json!({"expected_row_version":99}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    admin
+        .ok(
+            Method::DELETE,
+            &uri,
+            json!({"expected_row_version":1}),
+            StatusCode::OK,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!("{uri}/restore"),
+            json!({"expected_row_version":99}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    admin
+        .ok(
+            Method::POST,
+            &format!("{uri}/restore"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    let key = admin.ok(Method::POST, &format!("/api/v1/vaults/{id}/keys"),
+        json!({"path":"key","payload":{"kind":"key","key_usage":"symmetric","visibility":"private",
+            "algorithm":"fixture","body":{"format":"generic_raw","bytes":"Zml4dHVyZQ=="}}}), StatusCode::CREATED).await;
+    admin
+        .ok(
+            Method::POST,
+            &format!(
+                "/api/v1/vaults/{id}/keys/{}/revoke",
+                key["id"].as_str().unwrap()
+            ),
+            json!({"expected_row_version":99}),
+            StatusCode::CONFLICT,
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn folder_cascade_denied_destination_is_atomic() {
+    let (_dir, mut admin) = hardening_admin().await;
+    let vault = admin
+        .ok(
+            Method::POST,
+            "/api/v1/vaults",
+            json!({"slug":"folders","name":"Folders"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = vault["id"].as_str().unwrap();
+    let folder = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{id}/folders"),
+            json!({"name":"Allowed"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut body = payload("allowed/item", None);
+    body["folder_id"] = folder["id"].clone();
+    body["title"] = json!("Item");
+    let entry = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{id}/secrets"),
+            body,
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut deny = rule("deny", json!(["slug:folders"]), json!([]), json!(["write"]));
+    deny["path_patterns"] = json!(["blocked/**"]);
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"root","bind_caller":true,
+            "document":{"version":1,"rules":[
+                rule("allow",json!(["*"]),json!([]),json!(["admin","read","write"])),deny
+            ]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let folder_uri = format!(
+        "/api/v1/vaults/{id}/folders/{}",
+        folder["id"].as_str().unwrap()
+    );
+    admin
+        .ok(
+            Method::PUT,
+            &folder_uri,
+            json!({"name":"Blocked","expected_row_version":1}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    let detail = admin
+        .ok(
+            Method::GET,
+            &format!(
+                "/api/v1/vaults/{id}/secrets/{}",
+                entry["id"].as_str().unwrap()
+            ),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(detail["secret"]["path"], "allowed/item");
+    assert_eq!(detail["secret"]["row_version"], 1);
+    let folders = admin
+        .ok(
+            Method::GET,
+            &format!("/api/v1/vaults/{id}/folders"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(folders["folders"][0]["name"], "Allowed");
+    assert_eq!(folders["folders"][0]["row_version"], 1);
+}

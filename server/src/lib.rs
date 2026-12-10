@@ -25,6 +25,7 @@ pub mod pki_ssh_signer;
 pub mod proxy;
 pub mod quorum;
 pub mod schema;
+pub mod search_query;
 pub mod throttle;
 pub mod tls;
 mod vault_api;
