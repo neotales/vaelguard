@@ -235,6 +235,11 @@ jobs:
           VAELGUARD_TEST_POSTGRES_VAULT_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_vault_test?sslmode=disable
         run: cargo test -p vaelguard-server --test postgres_server --locked -- --test-threads=1
 
+      - name: Run live PostgreSQL JIT provisioning and revocation
+        env:
+          VAELGUARD_TEST_POSTGRES_URL: postgres://postgres:postgres@127.0.0.1:5432/vaelguard_test?sslmode=disable
+        run: cargo test -p vaelguard-server --test postgres_jit --locked -- --test-threads=1
+
   mysql-conformance:
     name: mysql 8.4 server conformance
     runs-on: ubuntu-24.04

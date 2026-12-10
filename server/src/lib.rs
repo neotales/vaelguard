@@ -143,12 +143,151 @@ pub fn router() -> Router {
 
 #[cfg(feature = "embed-ui")]
 mod ui {
+    use std::fmt::Write as _;
+    use std::sync::OnceLock;
+
     use axum::body::Body;
     use axum::http::{HeaderValue, StatusCode, Uri, header};
     use axum::response::Response;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use include_dir::{Dir, include_dir};
+    use sha2::{Digest, Sha256};
 
     static UI: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/../web/build");
+    static HTML_CSP: OnceLock<HeaderValue> = OnceLock::new();
+
+    /// Private response marker: only the embedded index handler can opt in.
+    #[derive(Clone)]
+    pub(crate) struct EmbeddedHtml;
+
+    pub(crate) fn html_csp() -> &'static HeaderValue {
+        HTML_CSP.get_or_init(|| {
+            UI.get_file("index.html")
+                .and_then(|file| file.contents_utf8())
+                .and_then(script_csp)
+                .unwrap_or_else(|| HeaderValue::from_static(crate::auth::CSP_HEADER_VALUE))
+        })
+    }
+
+    // Tokenize only the static adapter's small, non-SSR HTML grammar. Source
+    // slices preserve script bytes; a context stack excludes comments, raw-text
+    // elements, quoted tag lookalikes, and unsupported script spellings.
+    // This is build-time trusted input, never request data.
+    fn script_csp(html: &str) -> Option<HeaderValue> {
+        let mut rest = html.strip_prefix("<!doctype html>")?;
+        let mut policy = String::from("default-src 'self'; script-src 'self'");
+        let mut stack = Vec::new();
+        let mut sections = Vec::new();
+        let mut count = 0;
+        while !rest.trim_matches(html_whitespace).is_empty() {
+            rest = rest.trim_start_matches(html_whitespace);
+            let (tag, tail) = rest.strip_prefix('<')?.split_once('>')?;
+            if let Some(name) = tag.strip_prefix('/') {
+                if stack.pop() != Some(name) {
+                    return None;
+                }
+                rest = tail;
+                continue;
+            }
+            let name_end = tag
+                .find(|c| html_whitespace(c) || c == '/')
+                .unwrap_or(tag.len());
+            let (name, attributes) = tag.split_at(name_end);
+            let attributes = if matches!(name, "meta" | "link") {
+                attributes.strip_suffix('/').unwrap_or(attributes)
+            } else {
+                attributes
+            };
+            let parent = stack.last().copied();
+            let valid_context = match name {
+                "html" => parent.is_none() && sections.is_empty(),
+                "head" => parent == Some("html") && sections == ["html"],
+                "body" => parent == Some("html") && sections == ["html", "head"],
+                "meta" | "link" => parent == Some("head"),
+                "div" | "script" => matches!(parent, Some("body" | "div")),
+                _ => false,
+            };
+            if !valid_context || !valid_attributes(attributes) {
+                return None;
+            }
+            if name == "script" {
+                if !attributes.is_empty() {
+                    return None;
+                }
+                let (script, tail) = tail.split_once("</script>")?;
+                // Chromium preprocesses CR; hash only unambiguous source bytes.
+                if script.contains(['<', '\r', '\0']) {
+                    return None;
+                }
+                write!(
+                    policy,
+                    " 'sha256-{}'",
+                    STANDARD.encode(Sha256::digest(script.as_bytes()))
+                )
+                .ok()?;
+                count += 1;
+                rest = tail;
+            } else {
+                if matches!(name, "html" | "head" | "body") {
+                    sections.push(name);
+                }
+                if !matches!(name, "meta" | "link") {
+                    stack.push(name);
+                }
+                rest = tail;
+            }
+        }
+        if count == 0 || !stack.is_empty() || sections != ["html", "head", "body"] {
+            return None;
+        }
+        // SvelteKit's accessibility live region has one fixed inline style.
+        // Permit that exact attribute, not arbitrary inline styles or scripts.
+        let announcer = "position: absolute; left: 0; top: 0; clip: rect(0 0 0 0); clip-path: inset(50%); overflow: hidden; white-space: nowrap; width: 1px; height: 1px";
+        write!(policy, "; style-src 'self'; style-src-attr 'unsafe-hashes' 'sha256-{}'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'", STANDARD.encode(Sha256::digest(announcer.as_bytes()))).ok()?;
+        HeaderValue::from_str(&policy).ok()
+    }
+
+    fn html_whitespace(c: char) -> bool {
+        matches!(c, ' ' | '\t' | '\n' | '\u{000C}' | '\r')
+    }
+
+    fn valid_attributes(mut rest: &str) -> bool {
+        let mut names = Vec::new();
+        while !rest.is_empty() {
+            if !rest.starts_with(html_whitespace) {
+                return false;
+            }
+            rest = rest.trim_start_matches(html_whitespace);
+            if rest.is_empty() {
+                return true;
+            }
+            let Some((name, value)) = rest.split_once('=') else {
+                return false;
+            };
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+                || name.starts_with("on")
+                || name == "style"
+            {
+                return false;
+            }
+            if names.contains(&name) {
+                return false;
+            }
+            names.push(name);
+            let Some(quote @ ('"' | '\'')) = value.chars().next() else {
+                return false;
+            };
+            let Some((value, tail)) = value[1..].split_once(quote) else {
+                return false;
+            };
+            if value.contains(['<', '>', '\0']) {
+                return false;
+            }
+            rest = tail;
+        }
+        true
+    }
 
     /// Serve one built file.
     ///
@@ -172,7 +311,11 @@ mod ui {
         if let Some(kind) = content_type(path) {
             response = response.header(header::CONTENT_TYPE, HeaderValue::from_static(kind));
         }
-        response.body(Body::from(bytes.to_vec())).expect("body")
+        let mut response = response.body(Body::from(bytes.to_vec())).expect("body");
+        if path == "index.html" {
+            response.extensions_mut().insert(EmbeddedHtml);
+        }
+        response
     }
 
     fn content_type(path: &str) -> Option<&'static str> {
@@ -184,6 +327,51 @@ mod ui {
             Some("json") => Some("application/json"),
             Some("txt") => Some("text/plain; charset=utf-8"),
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn html(scripts: &str) -> String {
+            format!("<!doctype html><html><head></head><body><div>{scripts}</div></body></html>")
+        }
+
+        #[test]
+        fn hashes_exact_inline_script_bytes_and_fails_closed() {
+            let csp =
+                script_csp(&html("<script>one();</script><script>\n two();\n</script>")).unwrap();
+            let csp = csp.to_str().unwrap();
+            for script in ["one();", "\n two();\n"] {
+                assert!(csp.contains(&format!(
+                    "'sha256-{}'",
+                    STANDARD.encode(Sha256::digest(script.as_bytes()))
+                )));
+            }
+            assert!(!csp.contains("'unsafe-inline'"));
+            assert!(script_csp("<!doctype html><html><head><meta charset=\"utf-8\" /><link href=\"/app.css\" rel=\"stylesheet\"/></head><body><script>ok();</script></body></html>").is_some());
+            for scripts in [
+                "",
+                "<script>unclosed",
+                "<script src='x'></script>",
+                "<script>\r\nx</script>",
+                "<SCRIPT>one();</SCRIPT><script>two();</script>",
+                "<!-- <script>one();</script> --><script>two();</script>",
+                "<textarea><script>one();</script></textarea><script>two();</script>",
+                "<div title='<script>one();</script>'></div><script>two();</script>",
+                "<div\u{00A0}class='x'></div><script>two();</script>",
+                "<div/><script>two();</script>",
+                "<div class='x' class='y'></div><script>two();</script>",
+            ] {
+                assert!(script_csp(&html(scripts)).is_none());
+            }
+            assert!(
+                html_csp()
+                    .to_str()
+                    .unwrap()
+                    .contains("script-src 'self' 'sha256-")
+            );
         }
     }
 }
@@ -295,6 +483,38 @@ mod tests {
                 .get(axum::http::header::CONTENT_TYPE)
                 .expect("content type");
             assert_eq!(kind, "text/html; charset=utf-8");
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                    .unwrap(),
+                super::ui::html_csp()
+            );
+        }
+    }
+
+    #[cfg(feature = "embed-ui")]
+    #[tokio::test]
+    async fn non_html_keeps_baseline_csp() {
+        for uri in [
+            "/health",
+            "/api/v1/missing",
+            "/sign-in",
+            "/_app/version.json",
+            "/missing",
+        ] {
+            let response = router()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONTENT_SECURITY_POLICY)
+                    .unwrap(),
+                super::auth::CSP_HEADER_VALUE,
+                "{uri}"
+            );
         }
     }
 }
