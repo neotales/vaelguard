@@ -72,7 +72,10 @@ pub use providers::{
     unlock_with_required_providers, unlock_with_required_providers_with_options,
     upsert_slot_factor_hint,
 };
-pub use remote::RemoteClient;
+pub use remote::{
+    AuthModeDto, RemoteClient, RemoteSearchHit, RemoteSearchQuery, RemoteSearchResponse,
+    RemoteSearchTag,
+};
 pub use shell_trust::{
     MAX_EXPORTED_VARS_BYTES, MAX_EXPORTED_VARS_COUNT, MAX_SHELL_CONFIG_BYTES,
     MAX_SHELL_TRUST_BYTES, MAX_SHELL_TRUST_ENTRIES, SHELL_CONFIG_FILENAME, SHELL_TRUST_FILENAME,

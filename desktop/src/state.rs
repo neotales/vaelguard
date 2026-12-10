@@ -1931,6 +1931,12 @@ impl DesktopApp {
     pub fn refresh_secrets_from_search(&mut self) {
         self.backend.hide_revealed();
         self.backend.set_search_query(self.search_edit.text.clone());
+        if self.backend.is_remote_mode() && self.backend.search_all_vaults() {
+            let rt = Arc::clone(&self.tokio_rt);
+            if let Err(error) = rt.block_on(self.backend.refresh_remote_search()) {
+                self.set_error(error);
+            }
+        }
     }
 
     pub(crate) fn toggle_search_scope(&mut self) {

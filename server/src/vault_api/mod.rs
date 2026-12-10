@@ -335,6 +335,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/mfa/confirm", post(crate::mfa_passkey::post_mfa_confirm))
         .route("/mfa/recovery", post(crate::mfa_passkey::post_mfa_recovery))
         .route("/passkeys", get(crate::mfa_passkey::get_list_passkeys))
+        .route("/passkeys/{credential_id}", delete(crate::mfa_passkey::delete_passkey))
         .route(
             "/passkeys/register/begin",
             post(crate::mfa_passkey::post_passkey_register_begin),

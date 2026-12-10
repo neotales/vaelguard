@@ -5,8 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use reqwest::{Client, Method, Response, StatusCode};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use vaelguard_core::api::{
     AssignMemberRoleRequestDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
@@ -87,6 +87,77 @@ impl fmt::Debug for RemoteClient {
 struct SignInBody<'a> {
     email: &'a str,
     password: WireSecretText,
+}
+
+/// Public authentication capabilities advertised by a server.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthModeDto {
+    /// Authentication mode: standalone, vaelspire, or hybrid.
+    pub mode: String,
+    /// Whether built-in identity is enabled.
+    pub standalone_enabled: bool,
+    /// Whether external identity is enabled.
+    pub vaelspire_enabled: bool,
+}
+
+/// Metadata search filters.
+#[derive(Debug, Clone, Default)]
+pub struct RemoteSearchQuery {
+    /// Text to match against metadata.
+    pub query: String,
+    /// Optional server search kind.
+    pub kind: Option<String>,
+    /// Optional vault ID or slug.
+    pub vault: Option<String>,
+    /// Maximum number of results.
+    pub limit: Option<usize>,
+}
+
+/// A metadata tag on a search hit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteSearchTag {
+    /// Tag name.
+    pub key: String,
+    /// Optional tag value.
+    pub value: Option<String>,
+}
+
+/// A metadata-only search hit.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteSearchHit {
+    /// Source type.
+    pub source: String,
+    /// Source identifier, when available.
+    pub source_id: Option<String>,
+    /// Vault slug or backend name.
+    pub source_name: String,
+    /// Entry kind.
+    pub kind: String,
+    /// Entry identifier.
+    pub id: String,
+    /// Entry path.
+    pub path: String,
+    /// Optional display title.
+    pub title: Option<String>,
+    /// Metadata tags.
+    pub tags: Vec<RemoteSearchTag>,
+    /// Optional expiry timestamp.
+    pub expires_at: Option<String>,
+    /// Entry status.
+    pub status: String,
+    /// Names of matching metadata fields.
+    pub matched: Vec<String>,
+    /// Canonical URI.
+    pub uri: String,
+}
+
+/// Search results and completeness indication.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteSearchResponse {
+    /// Authorized metadata hits.
+    pub hits: Vec<RemoteSearchHit>,
+    /// Whether a bounded external source was searched.
+    pub incomplete: bool,
 }
 
 impl RemoteClient {
@@ -212,6 +283,43 @@ impl RemoteClient {
     /// Returns [`ClientError`] on transport or decode failure.
     pub async fn health(&self) -> Result<VaultHealthDto, ClientError> {
         self.request_json(Method::GET, "/health", Option::<&()>::None)
+            .await
+    }
+
+    /// Discover the server's public authentication mode.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn auth_mode(&self) -> Result<AuthModeDto, ClientError> {
+        self.request_json(Method::GET, "/api/v1/auth/mode", Option::<&()>::None)
+            .await
+    }
+
+    /// Search authorized metadata without revealing secret values.
+    ///
+    /// # Errors
+    /// Returns [`ClientError`] on HTTP or decode failure.
+    pub async fn search(
+        &self,
+        query: &RemoteSearchQuery,
+    ) -> Result<RemoteSearchResponse, ClientError> {
+        let mut url = Url::parse(&format!("{}/api/v1/search", self.base_url))
+            .map_err(|_| ClientError::InvalidInput("invalid url"))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", &query.query);
+            if let Some(kind) = &query.kind {
+                pairs.append_pair("kind", kind);
+            }
+            if let Some(vault) = &query.vault {
+                pairs.append_pair("vault", vault);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+        }
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        self.request_json(Method::GET, &path, Option::<&()>::None)
             .await
     }
 
@@ -1359,5 +1467,25 @@ fn map_status_error(status: StatusCode) -> ClientError {
         StatusCode::GONE => ClientError::KeyRevoked,
         StatusCode::SERVICE_UNAVAILABLE => ClientError::VaultLocked,
         other => ClientError::HttpStatus(other.as_u16()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_and_search_decode_metadata() {
+        let mode: AuthModeDto = serde_json::from_str(
+            r#"{"mode":"hybrid","standalone_enabled":true,"vaelspire_enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(mode.mode, "hybrid");
+        assert!(mode.standalone_enabled && mode.vaelspire_enabled);
+        let response: RemoteSearchResponse = serde_json::from_str(
+            r#"{"hits":[{"source":"vault","source_id":"v","source_name":"work","kind":"login","id":"i","path":"a","title":null,"tags":[],"expires_at":null,"status":"live","matched":["path"],"uri":"vg://work/logins/a"}],"incomplete":false}"#,
+        ).unwrap();
+        assert_eq!(response.hits[0].path, "a");
+        assert!(!response.incomplete);
     }
 }

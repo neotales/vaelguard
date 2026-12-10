@@ -241,6 +241,21 @@ export async function signOut(): Promise<void> {
 	if (!response.ok && response.status !== 401) throw new ApiError(response.status);
 }
 
+/** Delete one of the current user's passkeys. */
+export async function deletePasskey(credentialId: string): Promise<void> {
+	const token = await ensureCsrfToken();
+	const headers: Record<string, string> = { accept: 'application/json' };
+	if (token !== null) headers[CSRF_HEADER] = token;
+	const response = await fetch(`/api/v1/passkeys/${encodeURIComponent(credentialId)}`, {
+		method: 'DELETE',
+		credentials: 'include',
+		headers,
+		redirect: 'error',
+		signal: AbortSignal.timeout(5000)
+	});
+	if (!response.ok) throw new ApiError(response.status);
+}
+
 /** POST `/sign-up`. 201 returns the created user; only id and email are kept. */
 export async function signUp(email: string, password: string): Promise<User> {
 	const response = await post('/sign-up', { email, password });
