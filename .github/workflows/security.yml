@@ -59,10 +59,11 @@ jobs:
 
       - name: Audit root workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)
         run: |
-          # Upstream neotales-dbapi-tls 0.0.0-alpha.3 transitively pulls rustls-pemfile 2.2.0
+          # Upstream neotales-dbapi-tls 0.0.0-alpha.4 (via MySQL/PostgreSQL adapters)
+          # pulls rustls-pemfile 2.2.0
           # (RUSTSEC-2025-0134, unmaintained). vaelguard-server uses rustls-pki-types directly.
-          # neotales-dbapi-mssql -> tiberius pulls chrono 0.4.45 (RUSTSEC-2026-0543,
-          # unmaintained); vaelguard uses time.
+          # neotales-dbapi-d1 0.0.0-alpha.4 -> worker 0.9.0 pulls chrono 0.4.45
+          # on wasm32 (RUSTSEC-2026-0543, unmaintained); vaelguard uses time.
           cargo audit -f Cargo.lock -D warnings --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543
 
       - name: Audit fuzz workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)

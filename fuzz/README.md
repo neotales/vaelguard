@@ -28,6 +28,15 @@
 24. `quorum_share_parser` — authenticated GF(256) Shamir `vgq1:` share parser and MAC verification (`vaelguard_server::parse_quorum_share`).
 25. `agent_proxy_and_inject_parser` — agent credential-injection HTTP proxy request/URL validator (`parse_agent_proxy_request`, `validate_proxy_target_url`) and CLI `{{ vg://... }}` template parser (`vaelguard::inject::parse_template_segments`).
 26. `vaelspire_claims_parser` — bounded JWT compact/header/claims, delegation, JWKS and authenticated forward-auth response-header parsers (including duplicate and missing identity rejection).
+27. `access_policy_document` — canonical named policy documents and bounded policy/binding/evaluation HTTP request schemas.
+28. `kdbx_import_parser` — bounded KeePass KDBX import and export.
+29. `pki_untrusted_parser` — bounded CSR, CRL, and SSH public-key parsing.
+30. `remote_store_inputs` — remote paths, object endpoint validation, S3 URI canonicalization, bounded HTTP secret JSON, and KDBX upload envelopes.
+31. `jit_config_parser` — bounded JIT target configuration, AWS STS XML/JSON, GCP/Azure responses, and cloud endpoint validation.
+32. `pki_http_json` — PKI/SSH HTTP request serde schemas, bounded at 256 KiB.
+33. `jit_http_json` — bounded JIT target, approval request, and issuance request schemas.
+34. `search_query_parser` — strict cross-source search query decoding, filter validation, and bounds.
+35. `cli_csr_identity` — bounded CLI CSR identity and SAN extraction (`vaelguard::pki_input::csr_identity`), without signing, server, or vault access.
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same
@@ -44,15 +53,3 @@ cargo fuzz run <target> -- -max_total_time=60
 
 A one-minute run is the local check. It is not a proof. A crash is a
 failure. Do not silence it with a corpus exception.
-`remote_store_inputs` exercises remote paths, object endpoint validation, S3 URI
-canonicalization, bounded HTTP secret JSON, and KDBX upload envelopes. It embeds
-no credential or object sample. Existing `kdbx_import_parser` and
-`key_import_parsers` cover the reused KDBX and key parsers.
-`pki_http_json` covers the PKI/SSH HTTP request serde schemas (bounded at
-256 KiB). The existing `pki_untrusted_parser` target covers CSR, CRL, and SSH
-public-key parsing inside the engine. Neither target embeds key material.
-`jit_http_json` covers the bounded JIT target, approval request, and issuance
-request schemas. The existing JIT engine fuzz targets cover `TargetConfig`,
-cloud responses, and SSH public-key parsing. No provider credentials are embedded.
-`search_query_parser` exercises strict cross-source search query decoding,
-filter validation, and bounds.

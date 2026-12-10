@@ -36,6 +36,13 @@ unsafe_code = "forbid"
 [workspace]
 
 [[bin]]
+name = "cli_csr_identity"
+path = "fuzz_targets/cli_csr_identity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "jit_http_json"
 path = "fuzz_targets/jit_http_json.rs"
 test = false
