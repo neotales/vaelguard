@@ -837,6 +837,24 @@ impl PkiStore {
     where
         F: FnOnce(u64) -> Result<SshCert, StoreError> + Send,
     {
+        self.sign_ssh_linked(tenant, ca, role, role_version, None, build)
+            .await
+    }
+    /// As `sign_ssh`, but atomically records the certificate serial on a pending
+    /// JIT lease. A crash cannot strand a certificate outside the recovery index.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sign_ssh_linked<F>(
+        &self,
+        tenant: Id,
+        ca: Id,
+        role: Id,
+        role_version: u64,
+        jit_lease: Option<Id>,
+        build: F,
+    ) -> Result<SshCert, StoreError>
+    where
+        F: FnOnce(u64) -> Result<SshCert, StoreError> + Send,
+    {
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = s
             .begin_async(TxOptions::default())
@@ -868,6 +886,20 @@ impl PkiStore {
             .map_or(Ok(0), |r| read_u64(&r, "serial"))?
             .checked_add(1)
             .ok_or(StoreError::Invalid)?;
+        if let Some(lease) = jit_lease {
+            let q = Update::table("vault_jit_lease")
+                .set("ssh_cert_serial", u64_p(seq)?)
+                .where_eq("tenant_id", id(tenant))
+                .where_eq("id", id(lease))
+                .where_eq("ssh_ca_id", id(ca))
+                .where_eq("status", "pending")
+                .where_null("revoked_at")
+                .where_null("ssh_cert_serial");
+            let (sql, opts) = render(&q, self.dialect)?;
+            if tx.execute_async(&sql, opts).await.map_err(map_db_error)? != 1 {
+                return Err(StoreError::Conflict);
+            }
+        }
         let cert = build(seq)?;
         if cert.tenant_id != tenant
             || cert.ca_id != ca

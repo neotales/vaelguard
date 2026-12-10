@@ -103,7 +103,7 @@ impl ServerSshCaService {
     ///
     /// # Errors
     /// Locked server, unavailable issuer, or invalid sealed material.
-    async fn load(
+    pub(crate) async fn load(
         &self,
         state: &VaultServerState,
         tenant: Id,

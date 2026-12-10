@@ -145,6 +145,8 @@ where
 
     let built = app_with_handles(settings).await?;
     let (autolock_tx, autolock_rx) = tokio::sync::watch::channel(false);
+    let reaper_handle =
+        crate::jit_service::spawn_reaper(built.vault_state.clone(), autolock_rx.clone());
     let autolock_handle = built.vault_state.clone().spawn_auto_lock_task(autolock_rx);
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
@@ -183,6 +185,7 @@ where
         SHUTDOWN_ALERT_DRAIN_DEADLINE,
     )
     .await;
+    let _ = tokio::time::timeout(Duration::from_secs(12), reaper_handle).await;
 
     serve_result.map_err(StartupError::Listen)
 }

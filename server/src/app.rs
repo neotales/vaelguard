@@ -399,7 +399,7 @@ fn vault_database_url(settings: &Settings) -> Result<Option<Zeroizing<String>>, 
 }
 
 // Compatibility adapter until the pinned Laravel bridge publishes `mariadb_url`.
-fn mariadb_url(value: &str) -> Result<DbapiConnectionConfig, StartupError> {
+pub(crate) fn mariadb_url(value: &str) -> Result<DbapiConnectionConfig, StartupError> {
     use neotales_dbapi_mariadb::{MariaDbConfig, MariaDbTls};
 
     let suffix = value
@@ -501,6 +501,12 @@ async fn migrate_vault(manager: &DbapiManager) -> Result<(), StartupError> {
             registry.register(
                 vaelguard_migrations::ext::pki::vaelguard_vault_ext_pki()
                     .expect("static pki module"),
+            )
+        })
+        .and_then(|registry| {
+            registry.register(
+                vaelguard_migrations::ext::jit::vaelguard_vault_ext_jit()
+                    .expect("static jit module"),
             )
         })
         .map_err(|error| startup_migration_failure("vault.registry", &error))?
@@ -993,6 +999,10 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         .map_err(|_| StartupError::Query)?;
     let vault_connection = (opened.db_mode == DbModeDto::Separate).then_some("vault");
     let ext = Arc::new(crate::ext_state::ServerExt {
+        jit: Arc::new(
+            crate::jit_service::JitService::new()
+                .map_err(|_| StartupError::Key("JIT transport unavailable"))?,
+        ),
         ssh_ca: Arc::new(crate::pki_ssh_signer::ServerSshCaService::new(
             ext_manager
                 .pool(vault_connection)
@@ -1112,6 +1122,12 @@ pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupErr
     let rate_limit_settings = settings.rate_limits().clone();
     let laravel_app = build_laravel_app(settings).await?;
     let vault_state = (*laravel_app.resolve::<VaultServerState>().await).clone();
+    vault_state
+        .ext
+        .jit
+        .reap_once(&vault_state, vaelguard_core::Timestamp::now_utc())
+        .await
+        .map_err(|_| StartupError::Query)?;
     let audit_pipeline = (*laravel_app.resolve::<Arc<AuditPipeline>>().await).clone();
     let alert_handle = (*laravel_app.resolve::<AlertHandle>().await).clone();
     let trusted_proxies = Arc::clone(&vault_state.trusted_proxies);

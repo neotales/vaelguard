@@ -159,6 +159,11 @@ Note: `vaelguard-server` exposes `router()` for health-only checks (`vault: fals
 - Web client: [`web/README.md`](../web/README.md)
 - Fuzz targets (`cookie_origin`, `auth_token_and_hex`, `api_filter_and_bounds`, `proxy_and_trace_headers`, `quorum_share_parser`, `agent_proxy_and_inject_parser`): [`fuzz/README.md`](../fuzz/README.md)
 
+## JIT ephemeral access
+
+See [JIT HTTP API and recovery](../docs/jit-server.md) for approval policies,
+one-time issuance, provider limits, and background revocation.
+
 ## PKI and SSH CAs
 
 See [PKI/SSH CA API and operations](../docs/pki-server.md) for policy gates,
