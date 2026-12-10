@@ -1,0 +1,17 @@
+[package]
+name = "vaelguard-import-kdbx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+description = "Bounded KeePass KDBX import, in-memory edit, and export for vaelguard."
+readme = "README.md"
+
+[dependencies]
+neotales-keepass.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
