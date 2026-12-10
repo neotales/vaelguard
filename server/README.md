@@ -108,6 +108,14 @@ integer. Optional `vaelspire_jwks_url`, `vaelspire_userinfo_url`, and
 required when external authentication is enabled. No OAuth client secret is
 stored or required.
 
+For a private Vaelspire endpoint, explicitly set for example
+`vaelspire_trusted_cidrs = ["100.64.0.0/10"]` in `[auth]`, or set
+`VAELGUARD_VAELSPIRE_TRUSTED_CIDRS=100.64.0.0/10,10.0.0.0/8` (a JSON array
+is also accepted). Choose only networks controlled by the operator. Every DNS
+answer must be public or in a trusted CIDR; IPv4 and IPv6 link-local addresses
+remain blocked, and `/0` networks are rejected. HTTPS certificate verification
+still applies.
+
 JWTs support ES384, ES256, EdDSA/Ed25519 and RS256. Every JWT also requires a live
 userinfo check; revoked credentials, provider outages and identity mismatches
 fail closed. Opaque API keys and native session tokens require an explicitly
@@ -115,7 +123,7 @@ configured forward-auth endpoint. Native sessions presented as incoming bearers
 are translated to the Vaelspire session cookie channel for that endpoint only.
 DPoP-bound tokens are not supported and are rejected.
 
-Endpoints require HTTPS and public IPs (including DNS results), with no redirects
+Endpoints require HTTPS and, by default, public IPs (including DNS results), with no redirects
 or ambient HTTP proxies. For disposable local testing only, opt into numeric
 loopback HTTP with `vaelspire_allow_loopback_http = true`. Each response is capped
 at 256 KiB; connections time out after two seconds and requests after five.

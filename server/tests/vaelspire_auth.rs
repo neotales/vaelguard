@@ -553,6 +553,41 @@ fn urls_parsers_and_config_are_bounded_and_secret_free() {
 }
 
 #[test]
+fn trusted_cidrs_are_explicit_https_only_and_never_link_local() {
+    let mut settings = AuthSettings::default();
+    assert_eq!(settings.vaelspire_trusted_cidrs, Vec::<String>::new());
+    for host in ["100.64.0.1", "10.0.0.1"] {
+        settings.vaelspire_url = Some(format!("https://{host}"));
+        assert!(vaelspire::validate_settings(&settings).is_err());
+    }
+    settings.vaelspire_trusted_cidrs = vec!["100.64.0.0/10".into()];
+    settings.vaelspire_url = Some("https://100.64.0.1".into());
+    assert!(vaelspire::validate_settings(&settings).is_ok());
+    for url in [
+        "http://100.64.0.1",
+        "https://10.0.0.1",
+        "https://169.254.169.254",
+    ] {
+        settings.vaelspire_url = Some(url.into());
+        assert!(vaelspire::validate_settings(&settings).is_err(), "{url}");
+    }
+    settings.vaelspire_url = None;
+    for cidr in ["0.0.0.0/0", "::/0", "invalid", "10.0.0.0/33"] {
+        settings.vaelspire_trusted_cidrs = vec![cidr.into()];
+        assert!(vaelspire::validate_settings(&settings).is_err(), "{cidr}");
+    }
+    for (cidr, url) in [
+        ("128.0.0.0/1", "https://169.254.169.254"),
+        ("::/1", "https://[fe80::1]"),
+        ("128.0.0.0/1", "https://[::ffff:169.254.169.254]"),
+    ] {
+        settings.vaelspire_trusted_cidrs = vec![cidr.into()];
+        settings.vaelspire_url = Some(url.into());
+        assert!(vaelspire::validate_settings(&settings).is_err(), "{url}");
+    }
+}
+
+#[test]
 fn config_env_overrides_without_process_global_mutation() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "config_env_child", "--nocapture"])
@@ -580,6 +615,10 @@ fn config_env_overrides_without_process_global_mutation() {
         .env("VAELGUARD_VAELSPIRE_ALLOW_LOOPBACK_HTTP", "true")
         .env("VAELGUARD_VAELSPIRE_ADMIN_ROLES", r#"["vault:admin"]"#)
         .env("VAELGUARD_VAELSPIRE_ADMIN_GROUPS", r#"["ops"]"#)
+        .env(
+            "VAELGUARD_VAELSPIRE_TRUSTED_CIDRS",
+            "100.64.0.0/10, 10.0.0.0/8",
+        )
         .env("VAELGUARD_VAELSPIRE_ADMIN_ORG", "tenant")
         .status()
         .unwrap();
@@ -615,6 +654,10 @@ fn config_env_child() {
     assert!(s.vaelspire_allow_loopback_http);
     assert_eq!(s.vaelspire_admin_roles, vec!["vault:admin"]);
     assert_eq!(s.vaelspire_admin_groups, vec!["ops"]);
+    assert_eq!(
+        s.vaelspire_trusted_cidrs,
+        vec!["100.64.0.0/10", "10.0.0.0/8"]
+    );
     assert_eq!(s.vaelspire_admin_org.as_deref(), Some("tenant"));
 }
 
