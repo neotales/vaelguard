@@ -1,12 +1,19 @@
 //! Subcommand dispatch and unified local/daemon/remote client resolution.
 
+pub mod access_policy;
+pub mod api;
 pub mod archive_merge;
+pub mod backend;
 pub mod context;
 pub mod daemon_cmd;
 pub mod entries;
 pub mod inject_cmd;
+pub mod jit;
+pub mod kdbx;
 pub mod local;
+pub mod pki;
 pub mod rich;
+pub mod search;
 pub mod server;
 pub mod shell_cmd;
 pub mod sync_run;
@@ -363,12 +370,19 @@ pub fn connect_remote(root: &ArgMatches, require_auth: bool) -> Result<RemoteCli
     let server_url = root.get_one::<String>("server").ok_or_else(|| {
         CliError::InvalidArgs("--server (or VAELGUARD_SERVER) is required".to_owned())
     })?;
+    let token = crate::factors::resolve_access_token(root)?;
     let api_key = resolve_api_key(root)?;
+    if token.is_some() && api_key.is_some() {
+        return Err(CliError::InvalidArgs(
+            "choose an API key or an access token, not both".into(),
+        ));
+    }
+    let api_key = token.or(api_key);
     match api_key {
         Some(key) => Ok(RemoteClient::with_api_key(server_url, key)?),
         None if !require_auth => Ok(RemoteClient::new(server_url)?),
         None => Err(CliError::InvalidArgs(
-            "authentication required: pass --api-key (VAELGUARD_API_KEY) or --api-key-file"
+            "authentication required: set VAELGUARD_ACCESS_TOKEN or VAELGUARD_API_KEY, or use --api-key-file"
                 .to_owned(),
         )),
     }
@@ -848,6 +862,12 @@ pub async fn copy_to_clipboard(
 pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
     let json = matches.get_flag("json");
     match matches.subcommand() {
+        Some(("search", sub)) => search::handle(matches, sub, json).await,
+        Some(("access-policy", sub)) => access_policy::handle(matches, sub, json).await,
+        Some(("backend", sub)) => backend::handle(matches, sub, json).await,
+        Some(("kdbx", sub)) => kdbx::handle(matches, sub, json).await,
+        Some(("pki", sub)) => pki::handle(matches, sub, json).await,
+        Some(("jit", sub)) => jit::handle(matches, sub, json).await,
         Some(("init", sub)) => context::handle_init(matches, sub, json).await,
         Some(("use", sub)) => context::handle_use(sub, json),
         Some(("db", sub)) => context::handle_db(matches, sub, json).await,

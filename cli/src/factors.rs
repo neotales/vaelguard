@@ -69,72 +69,75 @@ pub enum UnlockPasswordOverride {
 
 /// Read an environment variable immediately into a redacted, zeroizing [`SecretText`].
 pub fn read_env_secret_text(var_name: &str) -> Result<SecretText, CliError> {
-    let raw = Zeroizing::new(
-        std::env::var(var_name)
-            .map_err(|_| CliError::EnvVar(format!("missing or invalid env var {var_name}")))?,
-    );
+    let raw = Zeroizing::new(std::env::var(var_name).map_err(|_| {
+        CliError::EnvVar(
+            "missing or invalid secret environment variable; check the variable name".into(),
+        )
+    })?);
     if raw.is_empty() {
-        return Err(CliError::EnvVar(format!(
-            "env var {var_name} must not be empty"
-        )));
+        return Err(CliError::EnvVar(
+            "secret environment variable must not be empty".into(),
+        ));
     }
     Ok(SecretText::new(raw.as_str()))
 }
 
 /// Read an environment variable immediately into a redacted, zeroizing [`SecretBytes`].
 pub fn read_env_secret_bytes(var_name: &str) -> Result<SecretBytes, CliError> {
-    let raw = Zeroizing::new(
-        std::env::var(var_name)
-            .map_err(|_| CliError::EnvVar(format!("missing or invalid env var {var_name}")))?,
-    );
+    let raw = Zeroizing::new(std::env::var(var_name).map_err(|_| {
+        CliError::EnvVar(
+            "missing or invalid secret environment variable; check the variable name".into(),
+        )
+    })?);
     if raw.is_empty() {
-        return Err(CliError::EnvVar(format!(
-            "env var {var_name} must not be empty"
-        )));
+        return Err(CliError::EnvVar(
+            "secret environment variable must not be empty".into(),
+        ));
     }
     Ok(SecretBytes::from_slice(raw.as_bytes()))
 }
 
 /// Read a 64-character hex string from `var_name` into a zeroizing 32-byte [`KeyBytes`].
 pub fn read_env_hex_32(var_name: &str) -> Result<KeyBytes, CliError> {
-    let raw = Zeroizing::new(
-        std::env::var(var_name)
-            .map_err(|_| CliError::EnvVar(format!("missing or invalid env var {var_name}")))?,
-    );
+    let raw =
+        Zeroizing::new(std::env::var(var_name).map_err(|_| {
+            CliError::EnvVar("missing or invalid hex-key environment variable".into())
+        })?);
     let trimmed = raw.trim();
     if trimmed.len() != 64 {
-        return Err(CliError::InvalidArgs(format!(
-            "{var_name} must contain exactly 64 hex characters"
-        )));
+        return Err(CliError::InvalidArgs(
+            "key environment variable must contain exactly 64 hex characters".into(),
+        ));
     }
-    let decoded = Zeroizing::new(
-        hex::decode(trimmed)
-            .map_err(|_| CliError::InvalidArgs(format!("{var_name} is not valid hex")))?,
-    );
-    KeyBytes::from_slice(&decoded)
-        .ok_or_else(|| CliError::InvalidArgs(format!("{var_name} must decode to 32 bytes")))
+    let decoded =
+        Zeroizing::new(hex::decode(trimmed).map_err(|_| {
+            CliError::InvalidArgs("key environment variable is not valid hex".into())
+        })?);
+    KeyBytes::from_slice(&decoded).ok_or_else(|| {
+        CliError::InvalidArgs("key environment variable must decode to 32 bytes".into())
+    })
 }
 
 /// Read trimmed 64-hex text from `var_name` into a [`SecretText`] after validating hex & length.
 pub fn read_env_hex_32_text(var_name: &str) -> Result<SecretText, CliError> {
-    let raw = Zeroizing::new(
-        std::env::var(var_name)
-            .map_err(|_| CliError::EnvVar(format!("missing or invalid env var {var_name}")))?,
-    );
+    let raw =
+        Zeroizing::new(std::env::var(var_name).map_err(|_| {
+            CliError::EnvVar("missing or invalid hex-key environment variable".into())
+        })?);
     let trimmed = raw.trim();
     if trimmed.len() != 64 {
-        return Err(CliError::InvalidArgs(format!(
-            "{var_name} must contain exactly 64 hex characters"
-        )));
+        return Err(CliError::InvalidArgs(
+            "key environment variable must contain exactly 64 hex characters".into(),
+        ));
     }
-    let decoded = Zeroizing::new(
-        hex::decode(trimmed)
-            .map_err(|_| CliError::InvalidArgs(format!("{var_name} is not valid hex")))?,
-    );
+    let decoded =
+        Zeroizing::new(hex::decode(trimmed).map_err(|_| {
+            CliError::InvalidArgs("key environment variable is not valid hex".into())
+        })?);
     if decoded.len() != 32 {
-        return Err(CliError::InvalidArgs(format!(
-            "{var_name} must decode to 32 bytes"
-        )));
+        return Err(CliError::InvalidArgs(
+            "key environment variable must decode to 32 bytes".into(),
+        ));
     }
     Ok(SecretText::new(trimmed))
 }
@@ -214,12 +217,7 @@ pub fn resolve_api_key(matches: &ArgMatches) -> Result<Option<SecretText>, CliEr
     }
 
     if let Some(raw) = matches.get_one::<String>("api-key") {
-        if raw.is_empty() {
-            return Err(CliError::InvalidArgs(
-                "--api-key must not be empty".to_owned(),
-            ));
-        }
-        return Ok(Some(SecretText::new(raw.as_str())));
+        return Ok(Some(read_env_secret_text(raw)?));
     }
 
     match std::env::var("VAELGUARD_API_KEY") {
@@ -235,6 +233,28 @@ pub fn resolve_api_key(matches: &ArgMatches) -> Result<Option<SecretText>, CliEr
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => Err(CliError::EnvVar(
             "env var VAELGUARD_API_KEY is not valid Unicode".to_owned(),
+        )),
+    }
+}
+
+/// Resolve an external Bearer token without retaining it in clap's argument storage.
+pub fn resolve_access_token(matches: &ArgMatches) -> Result<Option<SecretText>, CliError> {
+    if let Some(name) = matches.get_one::<String>("access-token-env") {
+        return read_env_secret_text(name).map(Some);
+    }
+    match std::env::var("VAELGUARD_ACCESS_TOKEN") {
+        Ok(value) => {
+            let value = Zeroizing::new(value);
+            if value.is_empty() {
+                return Err(CliError::EnvVar(
+                    "VAELGUARD_ACCESS_TOKEN must not be empty".into(),
+                ));
+            }
+            Ok(Some(SecretText::new(value.as_str())))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(CliError::EnvVar(
+            "VAELGUARD_ACCESS_TOKEN must be Unicode".into(),
         )),
     }
 }
@@ -261,7 +281,11 @@ fn read_secret_file_line(path: &Path) -> Result<SecretText, CliError> {
 #[must_use]
 pub fn has_any_unlock_factor_flags(matches: &ArgMatches) -> bool {
     matches.contains_id("password-env")
-        || matches.get_count("password-stdin") > 0
+        || matches
+            .get_one::<u8>("password-stdin")
+            .copied()
+            .unwrap_or(0)
+            > 0
         || matches.contains_id("unlock-password-env")
         || matches.get_flag("unlock-password-stdin")
         || matches.contains_id("keyfile")
@@ -271,6 +295,7 @@ pub fn has_any_unlock_factor_flags(matches: &ArgMatches) -> bool {
 }
 
 /// Collect `1..=8` local unlock factors from global flags (with optional TTY fallback).
+#[allow(clippy::too_many_lines)]
 pub fn collect_unlock_factors(
     matches: &ArgMatches,
     allow_tty_prompt: bool,
@@ -300,7 +325,11 @@ pub fn collect_unlock_factors(
         UnlockPasswordOverride::SkipGlobalPassword => {}
         UnlockPasswordOverride::UseGlobalFlags => {
             let has_pw_env = matches.contains_id("password-env");
-            let has_pw_stdin = matches.get_count("password-stdin") > 0;
+            let has_pw_stdin = matches
+                .get_one::<u8>("password-stdin")
+                .copied()
+                .unwrap_or(0)
+                > 0;
             if (unlock_pw_env.is_some() || unlock_pw_stdin) && (has_pw_env || has_pw_stdin) {
                 return Err(CliError::InvalidArgs(
                     "cannot combine --unlock-password-* with --password-* here".to_owned(),

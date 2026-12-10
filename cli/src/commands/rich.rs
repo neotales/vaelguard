@@ -229,7 +229,11 @@ async fn handle_group_add(
     let raw_path = required_str(args, "path")?;
     let parent_arg = args.get_one::<String>("parent").map(String::as_str);
     let icon = args.get_one::<String>("icon").map(String::as_str);
-    let notes = args.get_one::<String>("notes").map(String::as_str);
+    let note_secret = args
+        .get_one::<String>("notes")
+        .map(|name| crate::factors::read_env_secret_text(name))
+        .transpose()?;
+    let notes = note_secret.as_ref().map(SecretText::as_str);
 
     let created: FolderDto = if let Some(p_arg) = parent_arg {
         let parent = resolve_local_group(local, vault.id, p_arg).await?;

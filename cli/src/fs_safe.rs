@@ -310,3 +310,44 @@ pub fn write_regular_file_0600(path: &Path, bytes: &[u8], label: &str) -> Result
     }
     Ok(())
 }
+
+/// Create a new private file, never replacing an existing file or following symlinks.
+///
+/// # Errors
+/// Rejects existing destinations, symlink ancestors, and I/O failures.
+#[cfg(unix)]
+pub fn write_new_file_0600(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    use std::io::Write as _;
+    check_no_symlinks_on_ancestors(path)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options.open(path).map_err(|e| {
+        CliError::Io(format!(
+            "cannot create output ({}); choose a new path",
+            e.kind()
+        ))
+    })?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        return Err(CliError::Io(format!(
+            "cannot write output: {}; a partial private file may remain",
+            e.kind()
+        )));
+    }
+    Ok(())
+}
+
+/// Fail closed where private file creation has no implemented platform guarantee.
+///
+/// # Errors
+/// Always returns an unsupported-platform error.
+#[cfg(not(unix))]
+pub fn write_new_file_0600(_path: &Path, _bytes: &[u8]) -> Result<(), CliError> {
+    Err(CliError::Io(
+        "private file creation is not supported on this platform".into(),
+    ))
+}

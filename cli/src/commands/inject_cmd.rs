@@ -243,6 +243,27 @@ pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), Cl
 
     if let Some(path) = out_path {
         write_output_atomic(path, rendered.as_slice(), force, mode)?;
+        if root.get_flag("json") {
+            crate::output::emit(
+                true,
+                &serde_json::json!({"out":path,"written":true}),
+                |_| {},
+            )?;
+        }
+    } else if root.get_flag("json") {
+        #[derive(serde::Serialize)]
+        struct Rendered {
+            base64: vaelguard_core::api::WireSecretBytes,
+        }
+        crate::output::emit(
+            true,
+            &Rendered {
+                base64: vaelguard_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(
+                    rendered,
+                )),
+            },
+            |_| {},
+        )?;
     } else {
         let mut stdout = std::io::stdout().lock();
         stdout

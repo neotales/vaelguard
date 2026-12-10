@@ -128,11 +128,15 @@ pub async fn handle_shell(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
             } else {
                 render_hook_script(shell)
             };
-            write_stdout_bytes(script.as_bytes())
+            if json {
+                emit(true, &serde_json::json!({"script":script}), |_| {})
+            } else {
+                write_stdout_bytes(script.as_bytes())
+            }
         }
         Some(("export", args)) => {
             let shell = ShellKind::parse(required_shell_arg(args)?)?;
-            handle_shell_export(root, shell).await
+            handle_shell_export(root, if json { ShellKind::Nushell } else { shell }).await
         }
         Some(("trust", args)) => handle_shell_trust(args, json),
         Some(("untrust", args)) => handle_shell_untrust(args, json),
@@ -140,7 +144,11 @@ pub async fn handle_shell(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
         Some(("completion", args)) => {
             let shell = ShellKind::parse(required_shell_arg(args)?)?;
             let script = render_completion_script(shell);
-            write_stdout_bytes(script.as_bytes())
+            if json {
+                emit(true, &serde_json::json!({"script":script}), |_| {})
+            } else {
+                write_stdout_bytes(script.as_bytes())
+            }
         }
         _ => Err(CliError::InvalidArgs("unknown shell subcommand".to_owned())),
     }
@@ -330,7 +338,7 @@ async fn handle_shell_export(root: &ArgMatches, shell: ShellKind) -> Result<(), 
     };
 
     let Some(cfg_path) = cfg_path_opt else {
-        if prev_exported.is_empty() {
+        if prev_exported.is_empty() && !root.get_flag("json") {
             return Ok(());
         }
         return emit_unset_only(shell, &prev_exported);
@@ -568,7 +576,7 @@ fn resolve_shell_db_path(root: &ArgMatches, cfg_db: Option<&str>) -> Option<Path
 }
 
 fn emit_unset_only(shell: ShellKind, prev_exported: &[String]) -> Result<(), CliError> {
-    if prev_exported.is_empty() {
+    if prev_exported.is_empty() && !shell.uses_json() {
         return Ok(());
     }
     let empty: BTreeMap<String, SecretBytes> = BTreeMap::new();
@@ -601,10 +609,6 @@ fn emit_shell_diff(
     }
     let had_prev_exported = !prev_exported.is_empty();
     let has_new_exported = !set_map.is_empty();
-
-    if shell.uses_json() && set_map.is_empty() && unset_keys.is_empty() && !had_prev_exported {
-        return Ok(());
-    }
 
     let capacity = estimate_shell_diff_capacity(
         shell,
@@ -1142,7 +1146,7 @@ pub fn render_completion_script(shell: ShellKind) -> String {
 
     match shell {
         ShellKind::Bash => render_bash_completion(&nodes),
-        ShellKind::Sh => render_sh_completion(),
+        ShellKind::Sh => render_sh_completion(&nodes),
         ShellKind::Zsh => render_zsh_completion(&cli),
         ShellKind::Fish => render_fish_completion(&cli),
         ShellKind::Nushell => render_nushell_completion(&cli),
@@ -1150,14 +1154,21 @@ pub fn render_completion_script(shell: ShellKind) -> String {
     }
 }
 
-fn render_sh_completion() -> String {
-    [
+fn render_sh_completion(nodes: &[CmdNode]) -> String {
+    use std::fmt::Write as _;
+    let mut script = [
         "# POSIX sh does not support programmable tab completion.",
         "# Supported aliases: vaelguard, vg, vguard, vgd",
         ":",
         "",
     ]
-    .join("\n")
+    .join("\n");
+    for node in nodes {
+        if !node.path.is_empty() {
+            let _ = writeln!(script, "# {}", node.path.join(" "));
+        }
+    }
+    script
 }
 
 fn render_bash_completion(nodes: &[CmdNode]) -> String {

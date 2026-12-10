@@ -21,7 +21,11 @@ async fn main() -> ExitCode {
             ExitCode::from(clamped)
         }
         Err(err) => {
-            eprintln!("error: {err}");
+            if matches.get_flag("json") {
+                eprintln!("{}", serde_json::json!({"error":err.to_string()}));
+            } else {
+                eprintln!("error: {err}");
+            }
             ExitCode::FAILURE
         }
     }
