@@ -41,6 +41,14 @@ fn admin_request() -> AccessRequest {
     }
 }
 
+fn map_policy_write_error(error: StoreError) -> Response {
+    if error == StoreError::PolicyViolation {
+        fail(StatusCode::CONFLICT, "admin_lockout")
+    } else {
+        map_store_error(error)
+    }
+}
+
 async fn require_admin(state: &VaultServerState, caller: &CallerContext) -> Result<(), Response> {
     require_scope(caller, "vault:admin")?;
     if !caller.is_admin {
@@ -218,7 +226,7 @@ async fn create(
         .access()
         .create_policy(&p, binding.as_ref(), &principal)
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_policy_write_error)?;
     audit(&state, &caller, "policy.create", Some(p.id)).await?;
     if binding.is_some() {
         audit(&state, &caller, "policy.bind", Some(p.id)).await?;
@@ -251,9 +259,9 @@ async fn update(
     state
         .ext
         .access()
-        .update_policy(&p, req.row_version)
+        .update_policy(&p, req.row_version, &principal_context(&caller))
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_policy_write_error)?;
     audit(&state, &caller, "policy.update", Some(id)).await?;
     p.row_version = req.row_version + 1;
     Ok(Json(policy_dto(p)?).into_response())
@@ -276,9 +284,15 @@ async fn revoke(
     state
         .ext
         .access()
-        .revoke_policy(caller.tenant_id, id, expected, now_micros()?)
+        .revoke_policy(
+            caller.tenant_id,
+            id,
+            expected,
+            now_micros()?,
+            &principal_context(&caller),
+        )
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_policy_write_error)?;
     audit(&state, &caller, "policy.revoke", Some(id)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -344,9 +358,9 @@ async fn bind(
     state
         .ext
         .access()
-        .create_binding(&b)
+        .create_binding(&b, &principal_context(&caller))
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_policy_write_error)?;
     audit(&state, &caller, "policy.bind", Some(id)).await?;
     Ok((StatusCode::CREATED, Json(binding_dto(b)?)).into_response())
 }
@@ -383,9 +397,10 @@ async fn unbind(
             binding_id,
             expected_version(&body, b.row_version)?,
             now_micros()?,
+            &principal_context(&caller),
         )
         .await
-        .map_err(map_store_error)?;
+        .map_err(map_policy_write_error)?;
     audit(&state, &caller, "policy.unbind", Some(id)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }

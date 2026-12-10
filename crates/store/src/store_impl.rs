@@ -1023,6 +1023,7 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         vault_id: Id,
         secret_id: Id,
         expected_key_row_version: u64,
+        expected_secret_row_version: u64,
         actor_kind: ActorKind,
         actor_id: Option<Id>,
         now: Timestamp,
@@ -1085,18 +1086,26 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
             id(vault_id),
             id(secret_id),
         ];
-        tx.execute_query_async(
-            &Update::table("vault_secrets")
-                .set("updated_by_kind", upd_secret[0].value().clone())
-                .set("updated_by_id", upd_secret[1].value().clone())
-                .set("updated_at", upd_secret[2].value().clone())
-                .where_eq("tenant_id", upd_secret[3].value().clone())
-                .where_eq("vault_id", upd_secret[4].value().clone())
-                .where_eq("id", upd_secret[5].value().clone()),
-            None,
-        )
-        .await
-        .map_err(map_db_error)?;
+        let parent_updated = tx
+            .execute_query_async(
+                &Update::table("vault_secrets")
+                    .set("updated_by_kind", upd_secret[0].value().clone())
+                    .set("updated_by_id", upd_secret[1].value().clone())
+                    .set("updated_at", upd_secret[2].value().clone())
+                    .where_eq("tenant_id", upd_secret[3].value().clone())
+                    .where_eq("vault_id", upd_secret[4].value().clone())
+                    .where_eq("id", upd_secret[5].value().clone())
+                    .where_eq(
+                        "row_version",
+                        u64_p(expected_secret_row_version)?.value().clone(),
+                    ),
+                None,
+            )
+            .await
+            .map_err(map_db_error)?;
+        if parent_updated != 1 {
+            return Err(StoreError::Conflict);
+        }
 
         let folder_row = tx
             .fetch_first_query_async(

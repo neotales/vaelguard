@@ -523,7 +523,7 @@ pub trait VaultStore: Send + Sync {
         secret_id: Id,
     ) -> Result<VaultKeyMeta, StoreError>;
 
-    /// Revoke a key secret atomically (optimistic `row_version` on `vault_key_meta`); returns `sync_seq`.
+    /// Revoke atomically, guarding both authorized entry and key metadata revisions.
     #[allow(clippy::too_many_arguments)]
     async fn revoke_key(
         &self,
@@ -531,6 +531,7 @@ pub trait VaultStore: Send + Sync {
         vault_id: Id,
         secret_id: Id,
         expected_key_row_version: u64,
+        expected_secret_row_version: u64,
         actor_kind: ActorKind,
         actor_id: Option<Id>,
         now: Timestamp,

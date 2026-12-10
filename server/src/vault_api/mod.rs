@@ -304,6 +304,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .merge(policies::router())
         .merge(pki::router())
         .merge(jit::router())
+        .merge(remote_items::search_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_unlocked_middleware,

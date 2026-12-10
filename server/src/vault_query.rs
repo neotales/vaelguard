@@ -118,7 +118,7 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn iter_pairs(raw: &str) -> Result<Vec<(String, String)>, QueryParseError> {
+pub(crate) fn iter_pairs(raw: &str) -> Result<Vec<(String, String)>, QueryParseError> {
     check_raw_query_bounds(raw)?;
     if raw.is_empty() {
         return Ok(Vec::new());

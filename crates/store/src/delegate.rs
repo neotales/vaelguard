@@ -214,12 +214,13 @@ macro_rules! delegate_vault_store {
         vault_id: ::vaelguard_core::Id,
         secret_id: ::vaelguard_core::Id,
         expected_key_row_version: u64,
+        expected_secret_row_version: u64,
         actor_kind: ::vaelguard_core::ActorKind,
         actor_id: Option<::vaelguard_core::Id>,
         now: ::vaelguard_core::Timestamp,
         audit: Option<::vaelguard_core::VaultAuditInput>,
     ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.revoke_key(tenant_id, vault_id, secret_id, expected_key_row_version, actor_kind, actor_id, now, audit).await
+                self.$field.revoke_key(tenant_id, vault_id, secret_id, expected_key_row_version, expected_secret_row_version, actor_kind, actor_id, now, audit).await
             }
             async fn read_cert_meta(
         &self,

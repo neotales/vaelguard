@@ -17,6 +17,30 @@ Enforces `#![forbid(unsafe_code)]` via workspace lints. Defaults to loopback `12
 
 ## Storage & Security Invariants
 
+### Metadata search
+
+`GET /api/v1/search` requires authentication, `vault:read`, and an unlocked server.
+It accepts `q`, `kind`, `vault` (slug/UUID), `backend`, `folder` (path prefix/folder
+UUID), `tag` (`key` or `key=value`), `status`, `expiring_within_days`, `sort`, and
+`limit`. Unknown/duplicate parameters are rejected. Limits: 2,048 raw query bytes,
+256 decoded search bytes, 1–365 expiry days, and 1–200 hits (default 50).
+Sorts are `path` (default), `updated` (newest first), `expiry` (null last), and `kind`.
+Without a status filter, all item statuses are eligible.
+
+The response contains `hits` and `incomplete`. Native candidates are scanned in
+200-row batches; permissions precede result sorting/limiting. Search never opens
+encrypted metadata or values. KDBX mounts are excluded until they have a
+metadata-only index. Network mounts support secret-name search; memory mounts
+also support certificate/key names. Remote tags/expiry are unavailable, so those
+filters exclude remote results. A searched remote listing sets `incomplete=true`
+because the current provider interface caps candidates at 500 and has no cursor;
+the flag does not depend on denied candidate counts.
+
+Each parsed search writes one `search.query` audit entry: `detail_code` is the
+64-character SHA-256 hex of `q`; `subject_kind` carries `q_len` and hexadecimal
+filter-category bits (low to high: q, kind, vault, backend, folder, tag, status,
+expiry, nondefault sort, nondefault limit). Query/filter values are not audited.
+
 - **Shared or Split Databases**: SQLite by default (`vaelguard.sqlite`), or PostgreSQL, MySQL, and MSSQL auth via `VAELGUARD_DATABASE_URL`. Any auth provider can pair with a separate network vault via `VAELGUARD_VAULT_DATABASE_URL`; SQLite auth also supports a separate SQLite path via `VAELGUARD_VAULT_DB`. Vault tables have no SQL foreign keys into `auth_*`.
 - **100% Pure-Rust, DB-Agnostic Migrations**: Rust blueprints render schema modules across all seven dialects, with dialect-native migration backends and no SQL migration files. Auth/bootstrap/audit use `auth_schema_history`; portable vault modules use `vault_schema_history`. SQLite/PostgreSQL vault adapters retain their own migration history and defense-in-depth triggers. MySQL/MSSQL reuse their existing auth pool rather than opening a duplicate connection pool.
 

@@ -3201,6 +3201,10 @@ impl LocalVaultClient {
                 vault_id,
                 secret_id,
                 expected_key_row_version,
+                self.store
+                    .get_secret(self.local_tenant_id, vault_id, secret_id)
+                    .await?
+                    .row_version,
                 ActorKind::User,
                 Some(self.local_tenant_id),
                 now,

@@ -884,6 +884,7 @@ async fn test_trash_and_restore<S: VaultStore + Sync>(
     );
 }
 
+#[allow(clippy::too_many_lines)]
 async fn test_links_and_revoked_key<S: VaultStore + Sync>(
     store: &S,
     ctx: &TestCtx,
@@ -945,6 +946,11 @@ async fn test_links_and_revoked_key<S: VaultStore + Sync>(
             ctx.vault_id,
             ssh_key_id,
             1,
+            store
+                .get_secret(ctx.tenant_id, ctx.vault_id, ssh_key_id)
+                .await
+                .expect("parent revision")
+                .row_version,
             ActorKind::User,
             Some(ctx.owner_id),
             ctx.now + Duration::seconds(22),

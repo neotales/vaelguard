@@ -243,92 +243,66 @@ pub(super) async fn list_vaults(
         Ok(v) => v,
         Err(err) => return map_store_error(err),
     };
-    let now = match now_micros() {
-        Ok(t) => t,
+    let snapshot = match super::authz::load_snapshot(&state, &caller).await {
+        Ok(snapshot) => snapshot,
         Err(r) => return r,
     };
 
     let mut out = Vec::new();
     for vault in vaults {
-        if match super::authz::has_live_policies(&state, caller.tenant_id).await {
-            Ok(live) => live,
+        let decision = snapshot.evaluate(
+            &super::authz::native_request(&vault, None, vaelguard_access::AccessCapability::Read),
+            vaelguard_access::EmptyPolicy::DeferToLegacyGrant,
+        );
+        // Only NoMatch permits looking for readable children. Explicit denies and
+        // corrupt bindings must never be converted into child-based visibility.
+        if !decision.defer_legacy
+            && decision.effect != vaelguard_access::Effect::Allow
+            && decision.reason != "no_match"
+        {
+            continue;
+        }
+        let (mut visible, terminal_deny) = match super::authz::snapshot_entry_allowed(
+            &state, &caller, &snapshot, &vault, None, None,
+        )
+        .await
+        {
+            Ok(visible) => visible,
             Err(r) => return r,
-        } {
-            let mut visible = match super::common::has_effective_capability(
-                &state,
-                &caller,
-                &vault,
-                None,
-                None,
-                VaultCapability::ReadMeta,
-                now,
-            )
-            .await
+        };
+        if terminal_deny {
+            continue;
+        }
+        if !visible && !decision.defer_legacy && decision.reason == "no_match" {
+            let entries = match state
+                .vault_store
+                .list_secrets(caller.tenant_id, vault.id, false)
+                .await
             {
-                Ok(v) => v,
-                Err(r) => return r,
+                Ok(entries) => entries,
+                Err(err) => return map_store_error(err),
             };
-            if !visible {
-                let entries = match state
-                    .vault_store
-                    .list_secrets(caller.tenant_id, vault.id, false)
-                    .await
+            for entry in entries {
+                match super::authz::snapshot_entry_allowed(
+                    &state,
+                    &caller,
+                    &snapshot,
+                    &vault,
+                    Some((entry.id, entry.path.as_str(), entry.secret_kind)),
+                    entry.folder_id,
+                )
+                .await
                 {
-                    Ok(entries) => entries,
-                    Err(err) => return map_store_error(err),
-                };
-                for entry in entries {
-                    match super::common::has_effective_capability(
-                        &state,
-                        &caller,
-                        &vault,
-                        entry.folder_id,
-                        Some(entry.id),
-                        VaultCapability::ReadMeta,
-                        now,
-                    )
-                    .await
-                    {
-                        Ok(true) => {
-                            visible = true;
-                            break;
-                        }
-                        Ok(false) => {}
-                        Err(r) => return r,
+                    Ok((true, _)) => {
+                        visible = true;
+                        break;
                     }
-                }
-            }
-            if visible {
-                match vault_to_dto(&vault) {
-                    Ok(dto) => out.push(dto),
+                    Ok((false, _)) => {}
                     Err(r) => return r,
                 }
             }
-            continue;
         }
-        let Ok((allowed, denied)) = state
-            .vault_store
-            .evaluate_effective_grants(&EvalGrantRequest {
-                tenant_id: caller.tenant_id,
-                vault_id: vault.id,
-                folder_id: None,
-                secret_id: None,
-                principal_kind: caller.principal_kind,
-                principal_id: caller.user_id,
-                group_ids: caller.group_ids.clone(),
-                now,
-            })
-            .await
-        else {
-            continue;
-        };
-        if denied.contains(&VaultCapability::ReadMeta) {
-            continue;
-        }
-        if caller.is_admin
-            || is_vault_owner(&vault, &caller)
-            || allowed.contains(&VaultCapability::ReadMeta)
-        {
+        if visible {
             match vault_to_dto(&vault) {
                 Ok(dto) => out.push(dto),
                 Err(r) => return r,

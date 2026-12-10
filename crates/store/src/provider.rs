@@ -235,6 +235,14 @@ pub struct DialectTx<'a> {
     inner: Box<dyn Transaction<'a> + 'a>,
 }
 
+impl<'a> DialectTx<'a> {
+    /// Wrap an existing transaction to share its snapshot with store ACL helpers.
+    #[must_use]
+    pub fn from_transaction(dialect: SqlDialect, inner: Box<dyn Transaction<'a> + 'a>) -> Self {
+        Self { dialect, inner }
+    }
+}
+
 impl DialectTx<'_> {
     /// Execute a query AST with dialect-native bindings.
     ///

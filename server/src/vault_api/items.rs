@@ -405,7 +405,7 @@ pub(super) async fn list_typed_secrets(
     list_secrets_with_vault(&state, &caller, &vault, &server_kek, filter).await
 }
 
-fn sha256_hex_lower(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex_lower(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -2712,6 +2712,9 @@ async fn delete_secret_with_loaded(
             Ok(v) => v,
             Err(resp) => return resp,
         };
+    if expected_row_version != secret.row_version {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(r) => return r,
@@ -2800,6 +2803,9 @@ async fn restore_secret_with_loaded(
         Ok(None) => secret.row_version,
         Err(resp) => return resp,
     };
+    if expected_row_version != secret.row_version {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(r) => return r,
@@ -2900,6 +2906,7 @@ async fn revoke_key_with_loaded(
             vault_id,
             secret.id,
             expected_key_row_version,
+            secret.row_version,
             caller.principal_kind,
             Some(caller.user_id),
             now,
