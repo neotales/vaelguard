@@ -13,6 +13,7 @@ axum = "0.8"
 ed25519-dalek = "3.0.0"
 libfuzzer-sys = "0.4"
 serde_json = "1.0"
+vaelguard-access = { path = "../crates/access" }
 vaelguard = { path = "../cli" }
 vaelguard-client = { path = "../crates/client" }
 vaelguard-core = { path = "../crates/core" }
@@ -30,6 +31,13 @@ unsafe_code = "forbid"
 # Its own workspace so the root `cargo test --workspace` does not try to build
 # the fuzz binaries on the stable toolchain.
 [workspace]
+
+[[bin]]
+name = "access_policy_document"
+path = "fuzz_targets/access_policy_document.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "vaelspire_claims_parser"

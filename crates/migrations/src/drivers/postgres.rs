@@ -40,7 +40,7 @@ pub fn render_postgres_schema() -> String {
     format!(
         "{}\n\n{}\n\n{}",
         render_vault_schema(Dialect::Postgres),
-        render_vault_meta_seed(Dialect::Postgres, SUPPORTED_SCHEMA_VERSION),
+        render_vault_meta_seed(Dialect::Postgres, 3),
         POSTGRES_VAULT_TRIGGERS
     )
 }
@@ -48,6 +48,7 @@ pub fn render_postgres_schema() -> String {
 fn managed_objects() -> Vec<(&'static str, &'static str)> {
     VAULT_TABLE_NAMES
         .iter()
+        .chain(crate::ext::access::TABLES.iter())
         .map(|table| (SCHEMA_NAME, *table))
         .collect()
 }
@@ -59,7 +60,9 @@ fn managed_objects() -> Vec<(&'static str, &'static str)> {
 pub fn vault_migrations() -> Result<Migrations, neotales_migration_postgres::Error> {
     let v1 = Migration::new(1, "vault_schema", render_postgres_schema(), None)
         .map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)?;
-    Migrations::new(vec![v1]).map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)
+    let mut all = vec![v1];
+    all.extend(crate::ext::access::migrations(Dialect::Postgres));
+    Migrations::new(all).map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)
 }
 
 /// Apply the PostgreSQL vault schema migrations on `pool` using `vault_schema_history`.

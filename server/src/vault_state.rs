@@ -65,6 +65,8 @@ impl fmt::Debug for ServerLockKey {
 /// Shared application state for `/api/v1/**` and `/health`.
 #[derive(Clone)]
 pub struct VaultServerState {
+    /// Additive extensions sharing the vault pool and dialect.
+    pub ext: Arc<crate::ext_state::ServerExt>,
     /// Accepted authentication providers.
     pub auth_settings: crate::config::AuthSettings,
     /// Shared external verifier and bounded JWKS cache.
@@ -158,6 +160,7 @@ impl VaultServerState {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        ext: Arc<crate::ext_state::ServerExt>,
         auth_store: SharedAuthStore,
         auth_pool: Arc<dyn neotales_dbapi::Pool>,
         auth_dialect: SqlDialect,
@@ -180,6 +183,7 @@ impl VaultServerState {
             kek,
         });
         Self {
+            ext,
             auth_settings: crate::config::AuthSettings::default(),
             vaelspire: None,
             auth_store,

@@ -300,10 +300,6 @@ async fn list_secrets_with_vault(
             HashMap::new()
         };
 
-    let now = match now_micros() {
-        Ok(t) => t,
-        Err(r) => return r,
-    };
     let q_lower = filter.q.as_deref().map(str::to_ascii_lowercase);
     let mut key_cache: HashMap<(SlotLayer, u32), (Id, KeyBytes)> = HashMap::new();
     let mut out = Vec::new();
@@ -313,19 +309,18 @@ async fn list_secrets_with_vault(
         {
             continue;
         }
-        match has_effective_capability(
+        match super::authz::entry_allowed(
             state,
             caller,
             vault,
+            (secret.id, secret.path.as_str(), secret.secret_kind),
             secret.folder_id,
-            Some(secret.id),
             VaultCapability::ReadMeta,
-            now,
         )
         .await
         {
-            Ok(true) => {}
-            Ok(false) => continue,
+            Ok((true, _)) => {}
+            Ok((false, _)) => continue,
             Err(r) => return r,
         }
         let mut dto =
@@ -1179,20 +1174,6 @@ async fn create_secret_with_vault(
     server_kek: &KeyBytes,
     req: CreateSecretRequestDto,
 ) -> Response {
-    if let Err(resp) = authorize_vault(
-        state,
-        caller,
-        vault,
-        req.folder_id,
-        None,
-        VaultCapability::Write,
-        "item.create",
-    )
-    .await
-    {
-        return resp;
-    }
-
     let Ok(path) = VaultPath::parse(&req.path) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_path");
     };
@@ -1211,6 +1192,18 @@ async fn create_secret_with_vault(
     let version_id = req.version_id.unwrap_or_else(Id::now_v7);
     if !validate_uuid_v7(secret_id) || !validate_uuid_v7(version_id) {
         return fail(StatusCode::BAD_REQUEST, "invalid_id");
+    }
+    if let Err(resp) = super::authz::require_entry_destination(
+        state,
+        caller,
+        vault,
+        (secret_id, path.as_str(), req.secret_kind),
+        req.folder_id,
+        "item.create",
+    )
+    .await
+    {
+        return resp;
     }
     let login_index =
         match convert_login_index(caller.tenant_id, vault.id, secret_id, req.login_index) {
@@ -1446,12 +1439,12 @@ async fn authorize_typed_secret_access(
         pre.has_vault_level,
     )
     .await?;
-    authorize_vault(
+    super::authz::require_entry(
         state,
         caller,
         &vault,
+        (secret.id, secret.path.as_str(), secret.secret_kind),
         secret.folder_id,
-        Some(secret.id),
         cap,
         action,
     )
@@ -1487,7 +1480,11 @@ async fn get_secret_detail_with_loaded(
             .list_secret_versions(caller.tenant_id, vault.id, secret.id)
             .await
             .ok()
-            .and_then(|v| v.into_iter().next().and_then(|m| m.field_manifest))
+            .and_then(|v| {
+                v.into_iter()
+                    .find(|m| m.version_num == secret.current_version_num)
+                    .and_then(|m| m.field_manifest)
+            })
     } else {
         None
     };
@@ -1636,27 +1633,39 @@ async fn update_secret_with_existing(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    if req.folder_id != existing.folder_id
-        && let Err(resp) = authorize_vault(
-            state,
-            caller,
-            vault,
-            req.folder_id,
-            None,
-            VaultCapability::Write,
-            "item.move",
-        )
-        .await
-    {
-        return resp;
-    }
-
     if req.expected_row_version != existing.row_version {
         return fail(StatusCode::CONFLICT, "conflict");
     }
     let Ok(new_path) = VaultPath::parse(&req.path) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_path");
     };
+    // Authorize the destination attributes too: a permitted item cannot be moved
+    // outside its path policy or into an explicitly denied path.
+    let destination_access = if req.folder_id == existing.folder_id {
+        super::authz::require_entry(
+            state,
+            caller,
+            vault,
+            (existing.id, new_path.as_str(), existing.secret_kind),
+            req.folder_id,
+            VaultCapability::Write,
+            "item.move",
+        )
+        .await
+    } else {
+        super::authz::require_entry_destination(
+            state,
+            caller,
+            vault,
+            (existing.id, new_path.as_str(), existing.secret_kind),
+            req.folder_id,
+            "item.move",
+        )
+        .await
+    };
+    if let Err(resp) = destination_access {
+        return resp;
+    }
     let now = match now_micros() {
         Ok(t) => t,
         Err(r) => return r,
@@ -1779,6 +1788,9 @@ async fn update_secret_with_existing(
         Err(err) => return map_store_error(err),
     };
     let mut cache = HashMap::new();
+    if updated.row_version != next_row_ver {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
     match secret_to_summary_dto(state, vault, &updated, server_kek, &mut cache).await {
         Ok(mut dto) => {
             if let Some((ku, kk)) = updated_key_meta_summary {
@@ -1834,6 +1846,9 @@ async fn reveal_secret_with_loaded(
     secret: &VaultSecret,
     version_num: Option<u64>,
 ) -> Response {
+    if version_num.is_some_and(|n| n > secret.current_version_num) {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    }
     if secret.deleted_at.is_some() {
         return fail(StatusCode::NOT_FOUND, "not_found");
     }
@@ -1844,7 +1859,12 @@ async fn reveal_secret_with_loaded(
 
     let version = match state
         .vault_store
-        .get_secret_version(caller.tenant_id, vault.id, secret.id, version_num)
+        .get_secret_version(
+            caller.tenant_id,
+            vault.id,
+            secret.id,
+            Some(version_num.unwrap_or(secret.current_version_num)),
+        )
         .await
     {
         Ok(v) => v,
@@ -2134,6 +2154,7 @@ async fn list_secret_versions_for_secret(
     tenant_id: Id,
     vault_id: Id,
     secret_id: Id,
+    max_version: u64,
 ) -> Response {
     let metas = match state
         .vault_store
@@ -2145,6 +2166,9 @@ async fn list_secret_versions_for_secret(
     };
     let mut versions = Vec::with_capacity(metas.len());
     for m in metas {
+        if m.version_num > max_version {
+            continue;
+        }
         match version_meta_to_dto(m) {
             Ok(dto) => versions.push(dto),
             Err(r) => return r,
@@ -2175,8 +2199,14 @@ pub(super) async fn list_typed_secret_versions(
         Ok(l) => l,
         Err(resp) => return resp,
     };
-    list_secret_versions_for_secret(&state, caller.tenant_id, loaded.vault.id, loaded.secret.id)
-        .await
+    list_secret_versions_for_secret(
+        &state,
+        caller.tenant_id,
+        loaded.vault.id,
+        loaded.secret.id,
+        loaded.secret.current_version_num,
+    )
+    .await
 }
 
 pub(super) async fn get_typed_secret_version(
@@ -2213,6 +2243,10 @@ pub(super) async fn get_typed_secret_version(
         Ok(m) => m,
         Err(err) => return map_store_error(err),
     };
+    let metas = metas
+        .into_iter()
+        .filter(|m| m.version_num <= loaded.secret.current_version_num)
+        .collect::<Vec<_>>();
     let found = match selector {
         VersionSelector::Latest => {
             if loaded.secret.current_version_num == 0 {
@@ -2293,13 +2327,16 @@ pub(super) async fn restore_typed_secret_version(
         Ok(n) => n,
         Err(resp) => return resp,
     };
+    if version_num.is_some_and(|n| n > loaded.secret.current_version_num) {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    }
     let old_version = match state
         .vault_store
         .get_secret_version(
             caller.tenant_id,
             loaded.vault.id,
             loaded.secret.id,
-            version_num,
+            Some(version_num.unwrap_or(loaded.secret.current_version_num)),
         )
         .await
     {
@@ -2593,6 +2630,9 @@ pub(super) async fn restore_typed_secret_version(
         Ok(i) => i,
         Err(err) => return map_store_error(err),
     };
+    if updated.row_version != next_row_ver {
+        return fail(StatusCode::CONFLICT, "conflict");
+    }
     match secret_to_summary_dto(
         &state,
         &loaded.vault,

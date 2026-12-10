@@ -10,7 +10,7 @@ use neotales_migration::{Migration, Migrations};
 use vaelx_laravel_dbapi::MigrationModule;
 
 /// Highest `vault_meta.schema_version` supported by vaelguard.
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 4;
 
 /// Ledger shared by the SQLite and PostgreSQL vault migration drivers.
 pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";
@@ -34,7 +34,7 @@ pub fn vaelguard_vault_module() -> Result<MigrationModule, &'static str> {
     for dialect in PORTABLE_DIALECTS {
         let mut up = render_vault_schema(dialect);
         up.push('\n');
-        up.push_str(&render_vault_meta_seed(dialect, SUPPORTED_SCHEMA_VERSION));
+        up.push_str(&render_vault_meta_seed(dialect, 3));
         let down = render_vault_drop(dialect);
         let mig = Migration::new(1, "vaelguard_vault_schema", up, Some(down))
             .map_err(|_| "invalid vault migration")?;

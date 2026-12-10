@@ -14,6 +14,7 @@ mod audit;
 mod auth;
 pub mod backends;
 pub mod config;
+pub mod ext_state;
 pub mod lifecycle;
 pub mod mfa_passkey;
 pub use vaelguard_migrations as migrations;

@@ -16,6 +16,7 @@ path = "src/main.rs"
 embed-ui = ["dep:include_dir"]
 
 [dependencies]
+vaelguard-access.workspace = true
 vaelguard-migrations = { path = "../crates/migrations", features = ["server"] }
 argon2 = "0.6"
 async-trait = "0.1.92"
