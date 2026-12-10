@@ -1,13 +1,16 @@
 # vaelguard web
 
-SvelteKit, Tailwind CSS, and shadcn-svelte. pnpm. Node. This is the human
-client. Its page signs in and manages users, groups, and permissions. It is
-not a vault and it does not store a secret.
+The Vaelguard browser vault client, built with SvelteKit 3, Tailwind CSS v4,
+and shadcn-svelte. It provides sign-in and vault, entry, access, and audit
+workflows over the `vaelguard-server` API. It is a client, not a separate
+vault store: secret material is held ephemerally in memory and is not written
+to persistent browser storage.
 
-The API it may call is `vaelguard-server` on `127.0.0.1:8787`. `/health`
-reports whether the process is up and returns `vault: false`; it is not the
-only route. The page also uses sign-in, session, and session-gated management
-routes. The process does not store secrets.
+In development, same-origin API requests are proxied to
+`vaelguard-server` on `127.0.0.1:8787`; the server also serves the embedded
+static build. The browser relies on the server for authentication and
+authorized vault operations. It does not maintain a persistent plaintext
+secret store.
 
 ```sh
 pnpm install
@@ -21,6 +24,4 @@ From the repository root, in another terminal:
 cargo run -p vaelguard-server
 ```
 
-shadcn-svelte still imports `$lib`. That alias is set because the CLI emits
-it. SvelteKit 3 also has `#lib`. Do not add a database or a secret form here
-to make the empty states go away.
+shadcn-svelte components import `$lib`; the alias is configured in Vite.
