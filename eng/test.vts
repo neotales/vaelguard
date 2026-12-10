@@ -1,42 +1,53 @@
+import process from 'node:process';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
+import { performance } from 'node:perf_hooks';
 import {
 	REPO_ROOT,
 	formatDuration,
 	hasOfflineFlag,
+	isTruthyEnv,
+	isMainModule,
 	parseFlags,
 	printStepSummary,
+	resolveScriptArgv,
 	runStep
 } from './lib.ts';
 import type { StepResult } from './lib.ts';
 
 const WORKSPACE_CRATES: readonly string[] = [
+	'vaelguard-access',
 	'vaelguard-core',
+	'vaelguard-migrations',
 	'vaelguard-seal',
 	'vaelguard-store',
 	'vaelguard-client',
 	'vaelguard-daemon',
 	'vaelguard-server',
 	'vaelguard',
-	'neotales-x-auth-core',
-	'neotales-x-auth',
-	'neotales-x-auth-store-sqlite',
-	'neotales-x-auth-axum'
+	'vaelguard-import-kdbx',
+	'vaelguard-pki',
+	'vaelguard-remote',
+	'vaelguard-jit'
 ];
 
 const RUSTDOC_CRATES: readonly string[] = [
+	'vaelguard-access',
 	'vaelguard-core',
+	'vaelguard-migrations',
 	'vaelguard-seal',
 	'vaelguard-store',
 	'vaelguard-client',
 	'vaelguard-daemon',
 	'vaelguard-server',
-	'vaelguard'
+	'vaelguard',
+	'vaelguard-import-kdbx',
+	'vaelguard-pki',
+	'vaelguard-remote',
+	'vaelguard-jit'
 ];
 
 function printHelp(): void {
-	console.log(`Usage: node --experimental-strip-types eng/test.ts [options]
+	console.log(`Usage: vjs eng/test.vts [options]
 
 Options:
   --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
@@ -46,7 +57,13 @@ Options:
 `);
 }
 
-export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUARD_TEST_ARGS')): Promise<void> {
+	argv = [
+		...argv,
+		...(isTruthyEnv(process.env.VAELGUARD_HELP) ? ['--help'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_WITH_DOCKER) ? ['--with-docker'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_SKIP_DESKTOP) ? ['--skip-desktop'] : [])
+	];
 	const parsed = parseFlags(argv);
 	if (parsed.flags.has('--help') || parsed.flags.has('-h')) {
 		printHelp();
@@ -86,6 +103,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	// 2. Web UI checks + static build
 	results.push(await runStep('Web UI check', 'pnpm', ['check'], { cwd: webDir }));
 	results.push(await runStep('Web UI lint', 'pnpm', ['lint'], { cwd: webDir }));
+	results.push(await runStep('Web UI unit tests', 'pnpm', ['test:unit'], { cwd: webDir }));
 	results.push(
 		await runStep('Web UI static build', 'pnpm', ['build'], {
 			cwd: webDir,
@@ -99,6 +117,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 			'clippy',
 			'--workspace',
 			'--all-targets',
+			'--all-features',
 			'--locked',
 			...offlineArgs,
 			'--',
@@ -191,9 +210,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	console.log(`\nAll checks passed in ${formatDuration(performance.now() - totalStart)}.`);
 }
 
-const isMain =
-	process.argv[1] !== undefined &&
-	path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
 	main().catch((err: unknown) => {

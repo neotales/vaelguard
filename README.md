@@ -92,51 +92,57 @@ and Litestream-managed WAL mode (`--litestream`).
 
 ## Quick Start (Build, Test, Live Demo)
 
-Zero-dependency TypeScript automation scripts live in `eng/` and run directly
-with `pnpm`, `node` (`--experimental-strip-types`), or `bun`. Pass `--offline`
-(or set `VAELGUARD_OFFLINE=1`) for air-gapped Cargo builds and tests.
+Zero-dependency engineering scripts live in `eng/` and run with VaelJS
+`v0.0.0-alpha.13`; no root `node_modules` installation is needed. The root
+`vael.jsonc` manifest defines the project tasks. Pass `VAELGUARD_OFFLINE=1`
+for offline Cargo builds and tests.
 
 ```sh
 # Build web static bundle, Rust workspace, embed-ui server, CLI, and Rune desktop
-pnpm run build
-pnpm run build:offline
+vjs build
+vjs build:offline
 
-# Run full verification (cargo fmt, web check/lint/build, clippy, rustdoc, tests, desktop)
-pnpm run test
-pnpm run test:offline
+# Run full verification (cargo fmt, web check/lint/build/unit tests, clippy, rustdoc, tests, desktop)
+vjs verify
+vjs verify:offline
 
 # Start an interactive local demo server + seeded vaults/items + local .vgdb / daemon / AgentExec showcase
-pnpm run demo
-pnpm run demo:offline
-pnpm run demo:reset
+vjs demo
+vjs demo:offline
+vjs demo:reset
 
 # Run automated end-to-end smoke check (verifies server/UI/CLI, local .vgdb, daemon, age, AgentExec, cleans .demo/)
-pnpm run demo:smoke
+vjs demo:smoke
 
-# Build and test everything
-pnpm run all
+# List tasks, run the VaelJS helper tests, or build and test
+vjs tasks
+vjs eng:test
+vjs all
 ```
 
-You can also invoke the scripts directly without `pnpm`:
+Scripts can also be invoked directly. VaelJS accepts `KEY=VALUE` environment
+assignments before the `.vts` entrypoint; `*_ARGS` variables accept
+space-delimited script arguments:
 
 ```sh
-node --experimental-strip-types eng/build.ts --offline
-bun eng/test.ts --offline
-bun eng/demo.ts --offline --split-db
+VAELGUARD_OFFLINE=1 vjs eng/build.vts
+VAELGUARD_TEST_ARGS="--skip-desktop" vjs eng/test.vts
+VAELGUARD_DEMO_ARGS="--offline --split-db" vjs eng/demo.vts
+VAELGUARD_SERVER_ARGS="up --build" vjs eng/server.vts
 ```
 
 ## Cross-Compilation & Release Matrix
 
-Local cross-compilation runs via [`eng/cross.ts`](eng/cross.ts) into local
+Local cross-compilation runs via [`eng/cross.vts`](eng/cross.vts) into local
 `target/<triple>/<profile>/` and `desktop/target/<triple>/<profile>/`
 directories (never `/mnt/stash`):
 
 ```sh
 # Inspect installed rustup targets and cross-linkers for all 6 platforms
-pnpm run cross:check
+vjs cross:check
 
 # Cross-compile CLI and Rune desktop for Linux arm64 and Windows amd64, collecting binaries + SHA256SUMS.txt
-pnpm run cross -- --target linux-arm64,windows-amd64 --only cli,gui --out-dir dist
+VAELGUARD_CROSS_ARGS="--target linux-arm64,windows-amd64 --only cli,gui --out-dir dist" vjs cross
 ```
 
 Supported targets: `linux-amd64` (`x86_64-unknown-linux-gnu`), `linux-arm64`

@@ -5,15 +5,16 @@ import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readF
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { resolveScriptArgv } from './lib.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const help = `Usage: VAELGUARD_SERVER_ARGS="COMMAND [OPTIONS]" vjs eng/server.ts
+const help = `Usage: VAELGUARD_SERVER_ARGS="COMMAND [OPTIONS]" vjs eng/server.vts
 
 Commands: up, down, logs, status, build, dev, help
 Options: --db sqlite|postgres|mysql|mariadb, --port PORT,
          --env-file PATH, --build (up), --volumes (down)
 
-vaeljs alpha.11 does not pass command-line arguments to scripts.
+VaelJS v0.0.0-alpha.13 accepts KEY=VALUE prefixes and script arguments.
 `;
 
 function hex(length: number): string {
@@ -112,7 +113,7 @@ async function health(port: number): Promise<boolean> {
 }
 
 async function main(): Promise<void> {
-	const args = (process.env.VAELGUARD_SERVER_ARGS ?? '').trim().split(/\s+/).filter(Boolean);
+	const args = resolveScriptArgv('VAELGUARD_SERVER_ARGS');
 	const action = args.shift() ?? 'help';
 	const values: Record<string, string> = {};
 	const flags = new Set<string>();

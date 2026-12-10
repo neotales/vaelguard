@@ -1,19 +1,22 @@
+import process from 'node:process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
+import { performance } from 'node:perf_hooks';
 import {
 	REPO_ROOT,
 	formatDuration,
 	hasOfflineFlag,
+	isTruthyEnv,
+	isMainModule,
 	parseFlags,
 	printStepSummary,
+	resolveScriptArgv,
 	runStep
 } from './lib.ts';
 import type { StepResult } from './lib.ts';
 
 function printHelp(): void {
-	console.log(`Usage: node --experimental-strip-types eng/build.ts [options]
+	console.log(`Usage: vjs eng/build.vts [options]
 
 Options:
   --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
@@ -34,7 +37,14 @@ function formatArtifactStatus(relPath: string): string {
 	return `${relPath} (${mib} MiB)`;
 }
 
-export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUARD_BUILD_ARGS')): Promise<void> {
+	argv = [
+		...argv,
+		...(isTruthyEnv(process.env.VAELGUARD_HELP) ? ['--help'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_RELEASE) ? ['--release'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_SKIP_WEB) ? ['--skip-web'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_SKIP_DESKTOP) ? ['--skip-desktop'] : [])
+	];
 	const parsed = parseFlags(argv);
 	if (parsed.flags.has('--help') || parsed.flags.has('-h')) {
 		printHelp();
@@ -120,9 +130,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	console.log(`\nTotal build time: ${formatDuration(performance.now() - totalStart)}`);
 }
 
-const isMain =
-	process.argv[1] !== undefined &&
-	path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
 	main().catch((err: unknown) => {
