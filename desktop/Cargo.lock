@@ -8244,6 +8244,7 @@ dependencies = [
  "vaelguard-client",
  "vaelguard-core",
  "vaelguard-daemon",
+ "vaelguard-import-kdbx",
  "vaelguard-seal",
  "vaelguard-server",
  "vaelguard-store",

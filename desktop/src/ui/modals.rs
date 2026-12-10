@@ -5,10 +5,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::controls::{Button, TextInput};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Dialog, Field, Kit,
-    SegmentedControl, Select, SelectAppearance, TextInput, glyphs,
+    Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Dialog, Field, Kit,
+    SegmentedControl, Select, SelectAppearance, glyphs,
 };
 use vaelguard_client::{ImportPassphraseSource, KeyOrCertExportFormat, validate_config_path};
 use vaelguard_core::{
@@ -112,17 +113,14 @@ fn build_pwgen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, target: P
     let c = &k.c;
     let mode_idx = usize::from(s.gen_is_passphrase);
     let mut body = col().key("modal-pwgen-body").w_full().gap(10.0).child(
-        SegmentedControl::new(
-            &["Password (CSPRNG)", "Diceware Passphrase"],
-            Some(mode_idx),
-        )
-        .fit()
-        .on_pick(|s: &mut DesktopApp, idx, _| {
-            s.gen_is_passphrase = idx == 1;
-            s.generate_secret_preview();
-        })
-        .build(k)
-        .key("modal-pwgen-mode-switch"),
+        SegmentedControl::new(&["Password", "Passphrase"], Some(mode_idx))
+            .fit()
+            .on_pick(|s: &mut DesktopApp, idx, _| {
+                s.gen_is_passphrase = idx == 1;
+                s.generate_secret_preview();
+            })
+            .build(k)
+            .key("modal-pwgen-mode-switch"),
     );
 
     if !s.gen_is_passphrase {
@@ -355,7 +353,7 @@ fn build_pwgen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, target: P
     Dialog::new("pwgen-dialog", "Password & Passphrase Generator")
         .open(true)
         .fit()
-        .description("Generate CSPRNG credentials without altering your active entry draft.")
+        .description("Generate a password or passphrase.")
         .width(520.0)
         .close_disabled(s.bg_busy_label.is_some())
         .on_close(|s: &mut DesktopApp| s.dismiss_active_modal())
@@ -501,7 +499,7 @@ fn build_keygen_dialog(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>, from_edi
             text(if fips {
                 "FIPS mode active: Ed25519, X25519, and age are excluded."
             } else {
-                "Keypair is generated cleanly in memory and encrypted inside VG01."
+                "The new key will be encrypted in your vault."
             })
             .font(k.ty.small)
             .color(c.text_muted),

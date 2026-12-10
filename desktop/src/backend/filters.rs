@@ -32,15 +32,13 @@ pub enum EntryFilterChip {
 }
 
 impl EntryFilterChip {
-    /// All 9 user-facing filter chips rendered in the list header bar.
-    pub const USER_CHIPS: [Self; 9] = [
+    /// User-facing kinds; key usages remain available through the backend API.
+    pub const USER_CHIPS: [Self; 7] = [
         Self::All,
         Self::Secrets,
         Self::Logins,
+        Self::AllKeys,
         Self::Certificates,
-        Self::SshKeys,
-        Self::AgeKeys,
-        Self::OtherKeys,
         Self::Notes,
         Self::Passkeys,
     ];
@@ -52,7 +50,7 @@ impl EntryFilterChip {
             Self::All => "All",
             Self::Secrets => "Secrets",
             Self::Logins => "Logins",
-            Self::Certificates => "Certificates",
+            Self::Certificates => "Certs",
             Self::SshKeys => "SSH Keys",
             Self::AgeKeys => "age Keys",
             Self::OtherKeys => "Other Keys",
@@ -132,6 +130,57 @@ impl EntryFilterChip {
             Self::AllKeys => item.secret_kind == VaultSecretKind::Key,
         }
     }
+}
+
+/// Independent health facet, combined with kind, group, tag, and text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthFilter {
+    #[default]
+    All,
+    ExpiringSoon,
+    Expired,
+    Revoked,
+}
+
+impl HealthFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::ExpiringSoon, Self::Expired, Self::Revoked];
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::ExpiringSoon => "Expiring soon",
+            Self::Expired => "Expired",
+            Self::Revoked => "Revoked",
+        }
+    }
+}
+
+/// Stable sort; expiry places undated entries last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EntrySort {
+    #[default]
+    Name,
+    Updated,
+    Expiry,
+    Kind,
+}
+
+impl EntrySort {
+    pub const ALL: [Self; 4] = [Self::Name, Self::Updated, Self::Expiry, Self::Kind];
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::Updated => "Updated",
+            Self::Expiry => "Expiry",
+            Self::Kind => "Kind",
+        }
+    }
+}
+
+/// Public auxiliary metadata only. Never populated from a decrypted payload.
+#[derive(Debug, Default)]
+pub(crate) struct SearchMetadata {
+    pub text: String,
+    pub revoked: bool,
 }
 
 /// Group scoping filter for the sidebar tree (`All Items`, `Root (No Group)`, or specific Group).

@@ -10,16 +10,19 @@
 //! - Validation errors preserve all inputs in `EntryEditorState` and display inline errors.
 //! - `lock()`, `Drop`, and mode switch wipe all transient secret state and clipboard handles.
 
+mod controls;
 pub mod detail;
 pub mod editor;
 pub mod header;
+mod kdbx;
 pub mod list;
 pub mod modals;
 pub mod panels;
 pub mod sidebar;
 
+use controls::Button;
 use rune::{AppSpec, Cx, El, Icon, Key, KeyEvent, TextStyle, Tx, Waker, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, glyphs, root};
+use rune_kit::{ButtonVariant, ControlSize, Divider, Kit, glyphs, root};
 use vaelguard_client::KeyOrCertExportFormat;
 use vaelguard_core::{KeyBytes, KeyUsage, VaultSecretKind};
 
@@ -160,6 +163,13 @@ fn poll_app(s: &mut DesktopApp, _elapsed: f64, _tx: &mut Tx) -> bool {
 }
 
 fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if (ev.mods.ctrl || ev.mods.logo)
+        && matches!(ev.key, Key::Text(ref c) if c.eq_ignore_ascii_case("k") || c.eq_ignore_ascii_case("f"))
+        && s.active_modal == ActiveModal::None
+    {
+        tx.focus("search-box", true);
+        return true;
+    }
     if ev.mods.ctrl && matches!(ev.key, Key::Text(ref c) if c.eq_ignore_ascii_case("l")) {
         s.lock_all(tx);
         return true;
@@ -191,7 +201,7 @@ pub fn view(s: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .min_h(0.0)
         .child(sidebar::build_sidebar(s, &k))
         .child(Divider::vertical().build(&k))
-        .child(list::build_entry_list(s, &k))
+        .child(list::build_entry_list(s, &k, &mut overlays))
         .child(Divider::vertical().build(&k))
         .child(build_right_pane(s, &k, &mut overlays));
 

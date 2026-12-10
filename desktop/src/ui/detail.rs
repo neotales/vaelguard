@@ -10,10 +10,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use super::controls::{Button, TextInput};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Card, Checkbox, ControlSize, Divider, Field, Kit,
-    Select, SelectAppearance, TextInput, glyphs,
+    Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Field, Kit, Select,
+    SelectAppearance, glyphs,
 };
 use vaelguard_core::api::SecretDetailDto;
 use vaelguard_core::{
@@ -135,15 +136,7 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
                     .key("detail-expiry-badge"),
             );
         }
-        ExpiryState::Active => {
-            header_badges = header_badges.child(
-                Badge::new("Valid")
-                    .variant(BadgeVariant::Subtle)
-                    .build(k)
-                    .key("detail-expiry-badge"),
-            );
-        }
-        ExpiryState::None => {}
+        ExpiryState::Active | ExpiryState::None => {}
     }
     if is_revoked_key {
         header_badges = header_badges.child(
@@ -313,21 +306,17 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
         .map(|fid| s.backend.folder_display_path(fid))
         .unwrap_or_else(|| "(Root — No Group)".to_owned());
 
-    let meta_card = Card::new()
-        .child(
-            col()
-                .w_full()
-                .gap(6.0)
-                .child(meta_row(k, "Canonical Path", &detail.secret.path))
-                .child(meta_row(k, "Group", &group_display))
-                .child(meta_row(
-                    k,
-                    "Expires",
-                    detail.secret.expires_at.as_deref().unwrap_or("Never"),
-                ))
-                .child(meta_row(k, "Updated", &detail.secret.updated_at)),
-        )
-        .build(k);
+    let meta_card = col()
+        .w_full()
+        .gap(6.0)
+        .child(meta_row(k, "Canonical Path", &detail.secret.path))
+        .child(meta_row(k, "Group", &group_display))
+        .child(meta_row(
+            k,
+            "Expires",
+            detail.secret.expires_at.as_deref().unwrap_or("Never"),
+        ))
+        .child(meta_row(k, "Updated", &detail.secret.updated_at));
     body = body.child(meta_card);
 
     // Kind-specific Public Key / Certificate / Passkey / OTP cards
@@ -365,9 +354,9 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
                 .center_y()
                 .radius(k.radius.md)
                 .fill(c.layer_01)
-                .border(1.0, c.border_base)
+                .border(1.0, c.border_muted)
                 .child(
-                    text("•••••••••••• (encrypted secret — click Reveal Secret to decrypt)")
+                    text("••••••••••••  Hidden")
                         .font(k.ty.small.mono())
                         .color(c.text_muted)
                         .grow(1.0),
@@ -430,7 +419,7 @@ fn build_detail_move_card(
         .fill(c.layer_01)
         .border(1.0, c.border_focus)
         .child(
-            text("Move / Rename Entry (no spurious version bump)")
+            text("Move / rename entry")
                 .font(k.ty.small_medium)
                 .color(c.text_base),
         )
@@ -491,7 +480,7 @@ fn build_detail_move_card(
                 ),
         )
         .child(
-            text(format!("Derived canonical path: {preview}"))
+            text(format!("Path: {preview}"))
                 .key("detail-move-path-preview")
                 .font(k.ty.small.mono())
                 .color(c.text_muted),
@@ -1534,11 +1523,10 @@ fn build_kv_tags_card(s: &DesktopApp, k: &Kit) -> El {
     let mut card = col()
         .key("detail-tags-card")
         .w_full()
-        .padding(12.0)
+        .py(14.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .fill(c.layer_01.alpha(0.20))
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
         .child(text("KV Tags").font(k.ty.ui_medium).color(c.text_base))
         .child(tags_row)
         .child(
@@ -1592,11 +1580,10 @@ fn build_custom_fields_card(s: &DesktopApp, k: &Kit, is_revealed: bool) -> El {
     let mut card = col()
         .key("detail-custom-fields-card")
         .w_full()
-        .padding(12.0)
+        .py(14.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .fill(c.layer_01.alpha(0.20))
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
         .child(
             text("Encrypted Custom Fields")
                 .font(k.ty.ui_medium)
@@ -1767,12 +1754,7 @@ fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> 
         let active = active_icon == Some(*slug);
         icon_row = icon_row.child(
             Button::new(*slug)
-                .variant(if active {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
+                .chip(active)
                 .disabled(!has_local)
                 .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(&slug_owned)))
                 .build(k)
@@ -1789,12 +1771,7 @@ fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> 
         let active = active_icon == Some(ic.id.as_str());
         icon_row = icon_row.child(
             Button::new(ic.id.as_str())
-                .variant(if active {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Mini)
+                .chip(active)
                 .disabled(!has_local)
                 .on_press(move |s: &mut DesktopApp| s.set_selected_secret_icon(Some(&id_owned)))
                 .build(k)
@@ -1804,11 +1781,10 @@ fn build_entry_icon_card(s: &DesktopApp, k: &Kit, active_icon: Option<&str>) -> 
 
     let mut card = col()
         .w_full()
-        .padding(10.0)
+        .py(14.0)
         .gap(6.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .fill(c.layer_01.alpha(0.20))
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
         .child(
             text("Entry Icon")
                 .font(k.ty.small_medium)
@@ -1830,11 +1806,10 @@ fn build_attachments_card(s: &DesktopApp, k: &Kit) -> El {
     let mut card = col()
         .key("attachments-card")
         .w_full()
-        .padding(12.0)
+        .py(14.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .fill(c.layer_01.alpha(0.20))
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
         .child(
             text("Encrypted Attachments (<= 2 MiB)")
                 .font(k.ty.ui_medium)
@@ -1931,11 +1906,10 @@ fn build_version_history_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto)
     let mut card = col()
         .key("version-history-card")
         .w_full()
-        .padding(12.0)
+        .py(14.0)
         .gap(8.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
+        .fill(c.layer_01.alpha(0.20))
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_muted)
         .child(
             text(format!(
                 "Version History ({})",
@@ -1943,8 +1917,7 @@ fn build_version_history_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto)
             ))
             .font(k.ty.ui_medium)
             .color(c.text_base),
-        )
-        .child(Divider::horizontal().build(k));
+        );
 
     if s.backend.selected_versions().is_empty() {
         card = card.child(
@@ -1963,9 +1936,7 @@ fn build_version_history_card(s: &DesktopApp, k: &Kit, detail: &SecretDetailDto)
                 .gap(6.0)
                 .center_y()
                 .flex_wrap()
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(1.0, c.border_base)
+                .fill(c.layer_01.alpha(0.30))
                 .child(
                     Badge::new(format!("v{vnum}"))
                         .variant(if is_current {

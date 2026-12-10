@@ -7,6 +7,7 @@
 //! types ([`SecretBytes`], [`SecretText`], [`KeyBytes`]) and never in bare `String`s.
 
 pub mod filters;
+mod kdbx;
 pub mod ops_admin;
 pub mod ops_entries;
 pub mod ops_keys_certs;
@@ -49,7 +50,8 @@ use vaelguard_daemon::{
 };
 use vaelguard_seal::{BreachResult, GeneratedSecret, TotpCode, Vgdb1CipherSuite};
 
-pub use filters::{EntryFilterChip, FolderScope};
+use filters::SearchMetadata;
+pub use filters::{EntryFilterChip, EntrySort, FolderScope, HealthFilter};
 pub use ops_keys_certs::ImportFilePreview;
 pub use reveal::{
     RevealedCustomField, RevealedKeyFormatKind, RevealedPayload, RevealedSecret,
@@ -707,6 +709,9 @@ pub struct DesktopBackend {
     pub(crate) folder_icon_ids: HashMap<Id, Option<String>>,
     pub(crate) folder_scope: FolderScope,
     pub(crate) filter_chip: EntryFilterChip,
+    pub(crate) health_filter: HealthFilter,
+    pub(crate) entry_sort: EntrySort,
+    pub(crate) search_metadata: HashMap<Id, SearchMetadata>,
     pub(crate) tag_filter: Option<(String, Option<String>)>,
     pub(crate) vault_tags: Vec<(String, Option<String>)>,
     pub(crate) secret_tags_by_id: HashMap<Id, Vec<(String, Option<String>)>>,
@@ -829,6 +834,9 @@ impl DesktopBackend {
             folder_icon_ids: HashMap::new(),
             folder_scope: FolderScope::All,
             filter_chip: EntryFilterChip::All,
+            health_filter: HealthFilter::All,
+            entry_sort: EntrySort::Name,
+            search_metadata: HashMap::new(),
             tag_filter: None,
             vault_tags: Vec::new(),
             secret_tags_by_id: HashMap::new(),
@@ -1493,6 +1501,9 @@ impl DesktopBackend {
         self.folder_icon_ids.clear();
         self.folder_scope = FolderScope::All;
         self.filter_chip = EntryFilterChip::All;
+        self.health_filter = HealthFilter::All;
+        self.entry_sort = EntrySort::Name;
+        self.search_metadata.clear();
         self.tag_filter = None;
         self.vault_tags.clear();
         self.secret_tags_by_id.clear();
@@ -1595,6 +1606,16 @@ impl DesktopBackend {
                 if !chip.matches(it) {
                     return false;
                 }
+                let metadata = self.search_metadata.get(&it.id);
+                let expiry = classify_expiry(it.expires_at.as_deref());
+                if !match self.health_filter {
+                    HealthFilter::All => true,
+                    HealthFilter::ExpiringSoon => expiry == ExpiryState::ExpiringSoon,
+                    HealthFilter::Expired => expiry == ExpiryState::Expired,
+                    HealthFilter::Revoked => metadata.is_some_and(|m| m.revoked),
+                } {
+                    return false;
+                }
                 match folder_scope {
                     FolderScope::All => {}
                     FolderScope::RootOnly => {
@@ -1614,7 +1635,24 @@ impl DesktopBackend {
                         .title
                         .as_deref()
                         .is_some_and(|t| t.to_ascii_lowercase().contains(q.as_str()));
-                    if !path_match && !title_match {
+                    let other_match = it
+                        .tags
+                        .iter()
+                        .any(|t| t.to_ascii_lowercase().contains(q.as_str()))
+                        || it
+                            .summary
+                            .as_deref()
+                            .is_some_and(|t| t.to_ascii_lowercase().contains(q.as_str()))
+                        || metadata.is_some_and(|m| m.text.contains(q.as_str()))
+                        || self.secret_tags_by_id.get(&it.id).is_some_and(|tags| {
+                            tags.iter().any(|(key, value)| {
+                                key.to_ascii_lowercase().contains(q.as_str())
+                                    || value.as_deref().is_some_and(|v| {
+                                        v.to_ascii_lowercase().contains(q.as_str())
+                                    })
+                            })
+                        });
+                    if !path_match && !title_match && !other_match {
                         return false;
                     }
                 }
@@ -1636,6 +1674,56 @@ impl DesktopBackend {
             })
             .cloned()
             .collect();
+        let name = |it: &SecretSummaryDto| it.title.as_deref().unwrap_or(&it.path).to_lowercase();
+        self.secrets.sort_by(|a, b| {
+            let order = match self.entry_sort {
+                EntrySort::Name => name(a).cmp(&name(b)),
+                EntrySort::Updated => b.updated_at.cmp(&a.updated_at),
+                EntrySort::Expiry => match (&a.expires_at, &b.expires_at) {
+                    (Some(a), Some(b)) => a.cmp(b),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+                EntrySort::Kind => a.secret_kind.as_str().cmp(b.secret_kind.as_str()),
+            };
+            order
+                .then_with(|| name(a).cmp(&name(b)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    #[must_use]
+    pub const fn health_filter(&self) -> HealthFilter {
+        self.health_filter
+    }
+    #[must_use]
+    pub const fn entry_sort(&self) -> EntrySort {
+        self.entry_sort
+    }
+    pub fn set_health_filter(&mut self, health: HealthFilter) {
+        self.health_filter = health;
+        self.apply_secret_filters();
+    }
+    pub fn set_entry_sort(&mut self, sort: EntrySort) {
+        self.entry_sort = sort;
+        self.apply_secret_filters();
+    }
+    #[must_use]
+    pub fn has_entry_filters(&self) -> bool {
+        !self.search_query.is_empty()
+            || self.filter_chip != EntryFilterChip::All
+            || self.health_filter != HealthFilter::All
+            || self.tag_filter.is_some()
+            || self.folder_scope != FolderScope::All
+    }
+    pub fn clear_entry_filters(&mut self) {
+        self.search_query.clear();
+        self.filter_chip = EntryFilterChip::All;
+        self.health_filter = HealthFilter::All;
+        self.tag_filter = None;
+        self.folder_scope = FolderScope::All;
+        self.apply_secret_filters();
     }
 
     /// Update the active entry filter chip in memory.
@@ -1860,6 +1948,7 @@ impl DesktopBackend {
             return Ok(());
         };
         self.vault_refresh_count = self.vault_refresh_count.saturating_add(1);
+        self.search_metadata.clear();
         match self.mode {
             BackendMode::Local => {
                 if self.use_daemon && self.daemon_unlocked && self.local.is_none() {
@@ -1914,6 +2003,16 @@ impl DesktopBackend {
                         raw_secrets.into_iter().map(|i| (i.id, i.icon_id)).collect();
 
                     let all_secrets = local.list_secrets(vault_id, None, false, None).await?;
+                    for item in &all_secrets {
+                        if matches!(
+                            item.secret_kind,
+                            VaultSecretKind::Key | VaultSecretKind::Certificate
+                        ) {
+                            let detail = local.get_secret(vault_id, item.id).await?;
+                            self.search_metadata
+                                .insert(item.id, search_metadata(&detail));
+                        }
+                    }
 
                     let mut tag_set: BTreeSet<(String, Option<String>)> = BTreeSet::new();
                     let mut tags_by_id: HashMap<Id, Vec<(String, Option<String>)>> =
@@ -1939,6 +2038,18 @@ impl DesktopBackend {
                 let remote = self.remote.as_ref().ok_or(ClientError::AuthFailed)?;
                 self.folders = remote.list_folders(vault_id).await?;
                 let all_secrets = remote.list_items(vault_id, None, false, None).await?;
+                for item in &all_secrets {
+                    if matches!(
+                        item.secret_kind,
+                        VaultSecretKind::Key | VaultSecretKind::Certificate
+                    ) {
+                        let detail = remote
+                            .get_secret(vault_id, item.secret_kind, item.id)
+                            .await?;
+                        self.search_metadata
+                            .insert(item.id, search_metadata(&detail));
+                    }
+                }
                 self.folder_icon_ids.clear();
                 self.vault_tags.clear();
                 self.secret_tags_by_id.clear();
@@ -1950,6 +2061,23 @@ impl DesktopBackend {
                 self.apply_secret_filters();
             }
         }
+        // Plain metadata tags are available in every mode, even without the local KV table.
+        let mut tags: BTreeSet<_> = self.vault_tags.iter().cloned().collect();
+        for item in &self.all_vault_secrets {
+            let values = self.secret_tags_by_id.entry(item.id).or_default();
+            for tag in &item.tags {
+                let exists = values.iter().any(|(key, value)| match value {
+                    Some(value) => format!("{key}={value}") == *tag,
+                    None => key == tag,
+                });
+                if !exists {
+                    values.push((tag.clone(), None));
+                    tags.insert((tag.clone(), None));
+                }
+            }
+        }
+        self.vault_tags = tags.into_iter().collect();
+        self.apply_secret_filters();
         Ok(())
     }
 
@@ -2070,6 +2198,28 @@ impl DesktopBackend {
         };
         save_config(&path, &self.config)
     }
+}
+
+fn search_metadata(detail: &SecretDetailDto) -> SearchMetadata {
+    let mut metadata = SearchMetadata::default();
+    if let Some(key) = &detail.key_meta {
+        metadata.text = format!(
+            "{} {} {}",
+            key.fingerprint,
+            key.algorithm,
+            key.comment.as_deref().unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+        metadata.revoked = key.revoked_at.is_some();
+    }
+    if let Some(cert) = &detail.cert_meta {
+        metadata.text = format!(
+            "{} {} {} {}",
+            cert.subject, cert.issuer, cert.serial, cert.fingerprint
+        )
+        .to_ascii_lowercase();
+    }
+    metadata
 }
 
 /// Validate a Litestream replica URL, rejecting inline credentials (`scheme://user:pass@host` /

@@ -5,10 +5,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::ui::controls::{Button, TextInput};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit,
-    SegmentedControl, Select, SelectAppearance, TextInput, glyphs,
+    Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit,
+    SegmentedControl, Select, SelectAppearance, glyphs,
 };
 use vaelguard_client::{AgeExportTarget, AgeImportIdentity, ClientError, MergeStrategy};
 use vaelguard_core::{
@@ -350,7 +351,7 @@ pub(crate) fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
             stick_bottom: false,
         })
         .child(
-            text("CSPRNG Password & Diceware Passphrase Generator")
+            text("Password & passphrase generator")
                 .role("heading")
                 .level(2)
                 .font(heading_style())
@@ -613,7 +614,7 @@ pub(crate) fn build_generator_panel(s: &DesktopApp, k: &Kit) -> El {
             Badge::new(if res.compromised {
                 format!("Compromised ({} matches)", res.count)
             } else {
-                "Safe (0 matches)".to_owned()
+                "Not found in this hashlist".to_owned()
             })
             .variant(if res.compromised {
                 BadgeVariant::Accent
@@ -658,12 +659,15 @@ pub(crate) fn build_import_export_merge_panel(
             stick_bottom: false,
         })
         .child(
-            text("age Export / Import & .vgdb Merge")
+            text("Import, export & merge")
                 .role("heading")
                 .level(2)
                 .font(heading_style())
                 .color(c.text_base),
         );
+    panel = panel
+        .child(crate::ui::kdbx::transfer_panel(s, k))
+        .child(Divider::horizontal().build(k));
     if fips {
         panel = panel.child(
             text("Disabled in FIPS mode (age export/import uses non-FIPS primitives)")
@@ -2073,7 +2077,7 @@ impl DesktopApp {
             })
         };
         match res {
-            Ok(_) => self.set_info("Generated CSPRNG secret."),
+            Ok(_) => self.set_info("Password generated."),
             Err(e) => self.set_error(e),
         }
     }

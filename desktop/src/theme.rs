@@ -12,10 +12,10 @@ use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 /// Built-in desktop theme presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemePreset {
-    /// Deep slate-obsidian OKLCH palette with cerulean accents.
+    /// Forged obsidian with molten gold accents.
     #[default]
     Dark,
-    /// Warm alabaster OKLCH palette with cobalt accents.
+    /// Warm alabaster with bronze-gold accents.
     Light,
     /// Pure black/white high-contrast palette for maximum legibility.
     HighContrast,
@@ -141,49 +141,49 @@ const DARK_TOKENS: OklchPresetTokens = OklchPresetTokens {
     dark: true,
     high_contrast: false,
     bg: OklchSpec {
-        l: 0.16,
-        c: 0.015,
-        h: 255.0,
+        l: 0.145,
+        c: 0.008,
+        h: 62.0,
     },
     surface: OklchSpec {
-        l: 0.21,
-        c: 0.018,
-        h: 255.0,
+        l: 0.195,
+        c: 0.008,
+        h: 62.0,
     },
     text: OklchSpec {
         l: 0.94,
         c: 0.008,
-        h: 255.0,
+        h: 75.0,
     },
     accent: OklchSpec {
-        l: 0.72,
-        c: 0.14,
-        h: 235.0,
+        l: 0.76,
+        c: 0.145,
+        h: 72.0,
     },
     focus: OklchSpec {
         l: 0.76,
         c: 0.15,
-        h: 245.0,
+        h: 72.0,
     },
     success: OklchSpec {
         l: 0.74,
         c: 0.15,
-        h: 152.0,
+        h: 148.0,
     },
     warning: OklchSpec {
         l: 0.79,
         c: 0.15,
-        h: 78.0,
+        h: 72.0,
     },
     danger: OklchSpec {
         l: 0.66,
         c: 0.20,
-        h: 24.0,
+        h: 25.0,
     },
     info: OklchSpec {
         l: 0.72,
         c: 0.14,
-        h: 240.0,
+        h: 82.0,
     },
 };
 
@@ -192,39 +192,39 @@ const LIGHT_TOKENS: OklchPresetTokens = OklchPresetTokens {
     dark: false,
     high_contrast: false,
     bg: OklchSpec {
-        l: 0.98,
-        c: 0.004,
-        h: 255.0,
+        l: 0.975,
+        c: 0.006,
+        h: 75.0,
     },
     surface: OklchSpec {
-        l: 0.95,
-        c: 0.007,
-        h: 255.0,
+        l: 0.995,
+        c: 0.002,
+        h: 75.0,
     },
     text: OklchSpec {
         l: 0.20,
         c: 0.018,
-        h: 255.0,
+        h: 62.0,
     },
     accent: OklchSpec {
         l: 0.54,
-        c: 0.17,
-        h: 250.0,
+        c: 0.145,
+        h: 64.0,
     },
     focus: OklchSpec {
         l: 0.54,
-        c: 0.18,
-        h: 255.0,
+        c: 0.145,
+        h: 64.0,
     },
     success: OklchSpec {
         l: 0.52,
         c: 0.15,
-        h: 152.0,
+        h: 148.0,
     },
     warning: OklchSpec {
         l: 0.58,
         c: 0.16,
-        h: 70.0,
+        h: 72.0,
     },
     danger: OklchSpec {
         l: 0.53,
@@ -234,7 +234,7 @@ const LIGHT_TOKENS: OklchPresetTokens = OklchPresetTokens {
     info: OklchSpec {
         l: 0.54,
         c: 0.16,
-        h: 245.0,
+        h: 82.0,
     },
 };
 
@@ -260,12 +260,12 @@ const HIGH_CONTRAST_TOKENS: OklchPresetTokens = OklchPresetTokens {
     accent: OklchSpec {
         l: 0.86,
         c: 0.16,
-        h: 195.0,
+        h: 75.0,
     },
     focus: OklchSpec {
         l: 0.90,
         c: 0.17,
-        h: 95.0,
+        h: 75.0,
     },
     success: OklchSpec {
         l: 0.85,
@@ -285,7 +285,7 @@ const HIGH_CONTRAST_TOKENS: OklchPresetTokens = OklchPresetTokens {
     info: OklchSpec {
         l: 0.84,
         c: 0.15,
-        h: 220.0,
+        h: 82.0,
     },
 };
 
@@ -311,6 +311,9 @@ pub fn preset_theme_json(preset: ThemePreset) -> String {
         "warning": t.warning.to_hex(),
         "danger": t.danger.to_hex(),
         "info": t.info.to_hex(),
+        "sidebar": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.125 } else { 0.945 }, 0.006, 62.0).hex(),
+        "input": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.115 } else { 0.935 }, 0.006, 62.0).hex(),
+        "control": oklch(if t.high_contrast { 0.0 } else if t.dark { 0.245 } else { 0.995 }, 0.006, 62.0).hex(),
     });
     let doc = serde_json::json!({
         "name": t.name,
@@ -381,6 +384,11 @@ impl DesktopTheme {
         kit.radius.sm = 4.0;
         kit.radius.md = 6.0;
         kit.radius.lg = 8.0;
+        kit.ty.small = kit.ty.small.features("'tnum' 1");
+        kit.ty.small_medium = kit.ty.small_medium.features("'tnum' 1");
+        kit.ty.ui = kit.ty.ui.features("'tnum' 1");
+        kit.ty.ui_medium = kit.ty.ui_medium.features("'tnum' 1");
+        kit.ty.mono = kit.ty.mono.features("'tnum' 1");
 
         if let Some(surface) = self.rune_theme.try_color("surface") {
             kit.c.layer_01 = surface;
@@ -388,6 +396,47 @@ impl DesktopTheme {
             kit.c.surface_raised = surface;
             kit.c.surface_raised_base = surface;
         }
+        // Explicit depth roles: palette derivation alone compresses these luminance steps.
+        if let Some(sidebar) = self.rune_theme.try_color("sidebar") {
+            kit.c.bg_deep = sidebar;
+            kit.c.page = self.seed.bg;
+            kit.c.bg_base = self.seed.bg;
+            let stone = |l| oklch(l, if self.high_contrast { 0.0 } else { 0.008 }, 62.0);
+            kit.c.layer_02 = stone(if self.dark { 0.245 } else { 0.935 });
+            kit.c.layer_03 = stone(if self.dark { 0.31 } else { 0.87 });
+            kit.c.layer_04 = stone(if self.dark { 0.37 } else { 0.81 });
+            kit.c.border_muted = stone(if self.dark { 0.38 } else { 0.73 });
+            kit.c.border_base = stone(if self.dark { 0.49 } else { 0.61 });
+            kit.c.border_strong = stone(if self.dark { 0.61 } else { 0.47 });
+            kit.c.text_muted = stone(if self.dark { 0.78 } else { 0.40 });
+            kit.c.text_faint = stone(if self.dark { 0.69 } else { 0.46 });
+            kit.c.icon_muted = kit.c.text_muted;
+            kit.c.icon_faint = kit.c.text_faint;
+            kit.c.bg_contrast = self.seed.accent;
+            kit.c.text_contrast = if self.dark { stone(0.12) } else { Color::WHITE };
+            kit.c.icon_contrast = kit.c.text_contrast;
+            kit.c.hover = self.seed.fg.alpha(if self.dark { 0.09 } else { 0.06 });
+            kit.c.pressed = Color::BLACK.alpha(if self.dark { 0.35 } else { 0.14 });
+            kit.c.contrast_hover = Color::WHITE.alpha(0.12);
+            kit.c.contrast_pressed = Color::BLACK.alpha(0.22);
+        }
+        if let Some(input) = self.rune_theme.try_color("input") {
+            kit.c.surface_base = input;
+            kit.c.surface_weak = input;
+        }
+        if let Some(control) = self.rune_theme.try_color("control") {
+            kit.c.bg_button_neutral = if self.dark { control } else { Color::WHITE };
+            kit.c.surface_raised_base = control;
+        }
+        // Unavailable actions are neutral, independent of the action's accent/danger role.
+        kit.c.surface_disabled = kit.c.layer_02;
+        kit.c.border_disabled = kit.c.border_muted;
+        kit.elevation = kit.elevation.clone().with_input(vec![rune::Shadow {
+            inset: true,
+            spread: 1.0,
+            color: kit.c.border_base,
+            ..rune::Shadow::default()
+        }]);
         apply_status_color(
             &self.rune_theme,
             "success",

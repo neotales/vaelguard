@@ -76,6 +76,12 @@ pub enum OpenDropdown {
     ToolsMenu,
     /// Header theme preset select.
     ThemeSelect,
+    /// Entry metadata tag facet selector.
+    ListTag,
+    /// Compact entry health selector.
+    ListHealth,
+    /// Compact entry sorting selector.
+    ListSort,
     /// Editor entry kind select.
     EditorKind,
     /// Editor parent group select.
@@ -1288,6 +1294,9 @@ pub struct DesktopApp {
     pub breach_hashlist_path_edit: TextEdit,
 
     // age Export / Import & .vgdb Merge
+    pub kdbx_path_edit: TextEdit,
+    pub kdbx_keyfile_edit: TextEdit,
+    pub kdbx_passphrase_edit: TextEdit,
     pub age_export_path_edit: TextEdit,
     pub age_export_mode_idx: usize,
     pub age_export_recipient_edit: TextEdit,
@@ -1479,6 +1488,9 @@ impl DesktopApp {
             gen_phrase_include_number: false,
             breach_hashlist_path_edit: TextEdit::new(""),
             age_export_path_edit: TextEdit::new("vault-export.vga1.age"),
+            kdbx_path_edit: TextEdit::new(""),
+            kdbx_keyfile_edit: TextEdit::new(""),
+            kdbx_passphrase_edit: TextEdit::new("").secure(),
             age_export_mode_idx: 2,
             age_export_recipient_edit: TextEdit::new(""),
             age_export_passphrase_edit: TextEdit::new("").secure(),
@@ -1599,6 +1611,7 @@ impl DesktopApp {
 
     /// Zeroize non-editor transient secret inputs (unlock, age, merge, remote, custom field quick-add, modals).
     pub fn clear_non_editor_secret_inputs(&mut self) {
+        self.kdbx_passphrase_edit.replace_text("");
         self.local_passphrase_edit.replace_text("");
         self.local_recovery_hex_edit.replace_text("");
         self.local_fido2_cred_hex_edit.replace_text("");

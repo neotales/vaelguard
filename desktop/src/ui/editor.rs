@@ -16,10 +16,11 @@
 
 use std::sync::Arc;
 
+use super::controls::{Button, TextArea, TextInput};
 use rune::{El, ScrollSpec, col, el, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit,
-    SegmentedControl, Select, SelectAppearance, TextArea, TextInput, glyphs,
+    Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Divider, Field, Kit,
+    SegmentedControl, Select, SelectAppearance, glyphs,
 };
 use vaelguard_client::ClientError;
 use vaelguard_core::api::{
@@ -2100,7 +2101,7 @@ impl DesktopApp {
                 }
             }
             VaultSecretKind::Login => {
-                let username = self.editor.login_username_edit.text.trim().to_owned();
+                let username = SecretText::new(self.editor.login_username_edit.text.trim());
                 if username.is_empty() {
                     return Err("Login username / email is required.".to_owned());
                 }

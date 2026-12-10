@@ -1,9 +1,10 @@
 //! Slim top header bar (`vaelguard`, mode switch, status/DB/FIPS badges, compact Tools menu,
 //! Theme selector, and Lock/Unlock).
 
-use rune::{El, TextStyle, Tx, el, row, text};
+use super::controls::Button;
+use rune::{El, Tx, el, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement,
+    Badge, BadgeVariant, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement,
     SegmentedControl, Select, SelectAppearance, glyphs,
 };
 
@@ -109,7 +110,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 }),
         )
         .item(
-            MenuItem::new("age & .vgdb Merge")
+            MenuItem::new("Import / Export (KeePass, age, .vgdb)")
                 .key("import-export-merge-btn")
                 .on_select(|s: &mut DesktopApp| {
                     s.open_dropdown = OpenDropdown::None;
@@ -219,7 +220,7 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
         .px(14.0)
         .gap(8.0)
         .center_y()
-        .fill(c.bg_base)
+        .fill(c.layer_01)
         .child(
             text("vaelguard")
                 .key("app-title")
@@ -228,35 +229,34 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 .font(heading_style())
                 .color(c.text_base),
         )
-        .child(mode_switch)
-        .child(
+        .child(mode_switch);
+    if status_label.ends_with("Locked") || status_label == "Disconnected" {
+        bar = bar.child(
             Badge::new(status_label)
-                .variant(status_variant)
+                .variant(if status_label.ends_with("Locked") {
+                    BadgeVariant::Accent
+                } else {
+                    status_variant
+                })
                 .build(k)
                 .key("status-badge"),
         );
+    }
 
     if let Some(vault) = s.backend.selected_vault() {
-        let vault_label = format!("Vault: {}", vault.name);
+        let vault_label = vault.name.clone();
         bar = bar.child(
             row()
                 .key("active-vault-badge")
                 .role("status")
                 .label(vault_label.clone())
-                .center()
-                .gap(4.0)
-                .h(16.0)
-                .px(4.0)
-                .radius(2.0)
-                .fill(c.layer_03)
+                .center_y()
+                .px(6.0)
                 .max_w(180.0)
                 .shrink()
                 .child(
                     text(vault_label)
-                        .font(TextStyle {
-                            line_height: 11.0,
-                            ..k.ty.small_medium
-                        })
+                        .font(k.ty.small)
                         .color(c.text_muted)
                         .truncate()
                         .shrink()
@@ -271,14 +271,6 @@ pub(crate) fn build_header(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) -> E
                 .variant(BadgeVariant::Accent)
                 .build(k)
                 .key("bg-busy-badge"),
-        );
-    }
-    if s.backend.is_vgdb1_container() {
-        bar = bar.child(
-            Badge::new("VGDB1")
-                .variant(BadgeVariant::Neutral)
-                .build(k)
-                .key("vgdb1-badge"),
         );
     }
     if s.backend.has_active_fips_session() {

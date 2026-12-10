@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::ui::controls::{Button, TextInput};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Field, Kit,
-    SegmentedControl, TextInput,
+    Badge, BadgeVariant, ButtonVariant, Checkbox, ControlSize, Field, Kit, SegmentedControl,
 };
 use vaelguard_client::{
     ClientError, InitVgdbOptions, LocalVaultClient, ProviderUnlockInputs, VgdbContainerMode,
@@ -546,6 +546,7 @@ impl DesktopApp {
     }
 
     pub(crate) fn connect_daemon(&mut self) {
+        self.clear_secret_inputs();
         let dir_str = self.daemon_runtime_dir_edit.text.trim().to_owned();
         let dir = (!dir_str.is_empty()).then(|| PathBuf::from(&dir_str));
         let rt = Arc::clone(&self.tokio_rt);
