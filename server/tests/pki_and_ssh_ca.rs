@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use vaelguard_core::{Id, KeyBytes, StoreError};
 use vaelguard_pki::{CaAlgorithm, create_ssh_ca, parse_and_verify_crl};
-use vaelguard_server::{Settings, app_with_handles};
+use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
 use vaelguard_store::ext::pki::{PkiCa, PkiCrl, PkiRole, Record, SshRole};
 
 const PASSWORD: &str = "pki-fixture-passphrase-123";
@@ -484,15 +484,53 @@ async fn concurrent_sqlite_auth_and_audit(split: bool) {
 
 #[tokio::test]
 async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
+    Box::pin(rotation_lifecycle(None)).await;
+}
+
+/// Set only to a disposable test database: this test resets its public schema.
+#[tokio::test]
+async fn postgres_atomic_rotation_lifecycle_and_each_table_cas_rollback() {
+    let Ok(url) = std::env::var("VAELGUARD_ROTATION_POSTGRES_URL") else {
+        return;
+    };
+    {
+        use neotales_dbapi::Pool as _;
+        let pool = vaelguard_store::postgres::connect_postgres_url(
+            &url,
+            &vaelguard_store::postgres::OpenOptions::default(),
+        )
+        .unwrap();
+        let mut session = pool.acquire_async().await.unwrap();
+        session
+            .execute_trusted_script_async(
+                "DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .unwrap();
+    }
+    Box::pin(rotation_lifecycle(Some(url))).await;
+}
+
+async fn rotation_lifecycle(postgres_url: Option<String>) {
     let dir = canonical_tempdir().unwrap();
-    let built = app_with_handles(
-        Settings::new(dir.path().join("server.sqlite"))
-            .with_key([19; 32])
-            .with_admin("owner@pki.test", PASSWORD)
-            .with_initial_vault_kek(KeyBytes::new([23; 32])),
-    )
-    .await
-    .unwrap();
+    let mut config = ServerConfig::default();
+    config.backends.push(ExternalBackendSettings {
+        name: "database".into(),
+        kind: "kdbx_db".into(),
+        allow_writes: true,
+        ..Default::default()
+    });
+    let settings = Settings::new(dir.path().join("server.sqlite"))
+        .with_key([19; 32])
+        .with_admin("owner@pki.test", PASSWORD)
+        .with_initial_vault_kek(KeyBytes::new([23; 32]))
+        .with_server_config(config);
+    let settings = match postgres_url {
+        Some(url) => settings.with_vault_database_url(url),
+        None => settings.with_vault_database(dir.path().join("vault.sqlite")),
+    };
+    let built = app_with_handles(settings).await.unwrap();
     let mut admin = Client::new(built.router.clone());
     admin.login("owner@pki.test").await;
     // PKI does not inherit administrator authority when the policy set is empty.
@@ -506,7 +544,7 @@ async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
         )
         .await;
     admin.req(Method::POST, "/api/v1/policies", json!({"name":"root","bind_caller":true,
-        "document":{"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":["admin","read","issue_cert","revoke_cert","sign"]}]}}), StatusCode::CREATED).await;
+        "document":{"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":["admin","read","reveal","write","issue_cert","revoke_cert","sign"]}]}}), StatusCode::CREATED).await;
     let root = admin
         .req(
             Method::POST,
@@ -941,15 +979,332 @@ async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
+    // All four KEK-backed tables coexist, on a vault DB separate from auth.
+    let native = admin
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            json!({"slug":"native","name":"Native","encryption_mode":"server_sealed"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let native_id = native["id"].as_str().unwrap();
+    let secret = admin.req(Method::POST, &format!("/api/v1/vaults/{native_id}/secrets"),
+        json!({"secret_kind":"secret","path":"rotation","title":"Rotation",
+            "payload":{"kind":"secret","mode":"opaque","value":STANDARD.encode(b"native-fixture")}}), StatusCode::CREATED).await;
+    let reveal_url = format!(
+        "/api/v1/vaults/{native_id}/secrets/{}/reveal",
+        secret["id"].as_str().unwrap()
+    );
+    let mut bundle = vaelguard_remote::KdbxBundle::new("Rotation fixture");
+    let mut entry = vaelguard_remote::KdbxEntry::new("entry");
+    entry.id = *Id::now_v7().as_bytes();
+    entry.password = Some(vaelguard_remote::SecretBytes::from_slice(b"kdbx-fixture"));
+    // Exercise normal PostgreSQL get/save above the driver's default 1 MiB
+    // fetch bound, not just the separately bounded rotation scan.
+    for index in 0..8 {
+        // Keep each binary's base64 XML node below the parser's text-node cap.
+        let mut attachment = vec![0u8; 256 * 1024];
+        getrandom::fill(&mut attachment).unwrap();
+        entry.attachments.push(vaelguard_remote::KdbxAttachment {
+            name: format!("rotation-attachment-{index}"),
+            bytes: vaelguard_remote::SecretBytes::from_slice(&attachment),
+        });
+    }
+    bundle.upsert("entry", entry).unwrap();
+    let credentials = vaelguard_remote::KdbxCredentialsInput::new(
+        Some(zeroize::Zeroizing::new(b"fixture-password".to_vec())),
+        Some(zeroize::Zeroizing::new(vec![9; 32])),
+    );
+    let bytes = vaelguard_remote::export_bytes(&bundle, &credentials).unwrap();
+    assert!(bytes.len() > 1024 * 1024);
+    vaelguard_remote::import_bytes(&bytes, &credentials, &vaelguard_remote::server_limits())
+        .unwrap();
+    admin.req(Method::POST, "/api/v1/backends/database/kdbx",
+        json!({"bytes":STANDARD.encode(bytes),"password":"fixture-password","keyfile":STANDARD.encode([9;32])}),
+        StatusCode::CREATED).await;
+    // Revoked keys remain authenticated on unlock, so rotation must retain them.
+    let retired = admin
+        .req(
+            Method::POST,
+            "/api/v1/pki/cas",
+            json!({"name":"retired","common_name":"Retired"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let now = time::OffsetDateTime::now_utc();
+    ext.pki()
+        .revoke::<PkiCa>(tenant_id, id(&retired["id"]), 0, now)
+        .await
+        .unwrap();
+    let retired_ssh = admin
+        .req(
+            Method::POST,
+            "/api/v1/ssh-ca/cas",
+            json!({"name":"retired-ssh"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    ext.pki()
+        .revoke::<vaelguard_store::ext::pki::SshCa>(tenant_id, id(&retired_ssh["id"]), 0, now)
+        .await
+        .unwrap();
+
+    // Force a late CAS conflict *after* slot/PKI/SSH updates have executed.
+    // The trigger's own KDBX mutation must roll back as well.
+    let before = rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await;
+    // Exercise a stale prepared revision in each table, independently of the
+    // server lease. Even the final-table failure must undo prior CAS updates.
+    let coordinator =
+        vaelguard_store::PoolVaultStore::new(vaelguard_store::PoolVaultSessionProvider::new(
+            std::sync::Arc::clone(&ext.pool),
+            vaelguard_store::SqlDialect::from_dbapi(ext.dialect).unwrap(),
+            vaelguard_core::StoreKind::Server,
+        ));
+    for conflict_table in 0..4 {
+        use vaelguard_store::ext::kek::{CaKeyRewrap, KekRewrap};
+        let slots = built
+            .vault_state
+            .vault_store
+            .list_server_kek_slots(tenant_id)
+            .await
+            .unwrap();
+        let mut kdbx = ext.remote_blobs().get(tenant_id, "database").await.unwrap();
+        kdbx.row_version += 1;
+        let mut plan = KekRewrap {
+            slots: slots
+                .into_iter()
+                .map(|r| (r.id, r.row_version, r.wrapped_dek))
+                .collect(),
+            pki: ext
+                .pki()
+                .list::<PkiCa>(tenant_id, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| CaKeyRewrap {
+                    id: r.id,
+                    row_version: r.row_version,
+                    cipher: r.ca_key_cipher,
+                })
+                .collect(),
+            ssh: ext
+                .pki()
+                .list::<vaelguard_store::ext::pki::SshCa>(tenant_id, None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| CaKeyRewrap {
+                    id: r.id,
+                    row_version: r.row_version,
+                    cipher: r.ca_key_cipher,
+                })
+                .collect(),
+            kdbx: vec![kdbx],
+        };
+        match conflict_table {
+            0 => plan.slots[0].1 += 1,
+            1 => plan.pki[0].row_version += 1,
+            2 => plan.ssh[0].row_version += 1,
+            _ => plan.kdbx[0].row_version += 1,
+        }
+        let audit = vaelguard_core::VaultAuditInput {
+            id: Id::now_v7(),
+            tenant_id: Some(tenant_id),
+            vault_id: None,
+            actor_kind: vaelguard_core::ActorKind::System,
+            actor_id: None,
+            token_id: None,
+            action: "system.rotate_kek".into(),
+            subject_kind: None,
+            subject_id: None,
+            outcome: vaelguard_core::AuditOutcome::Ok,
+            ip: None,
+            user_agent: None,
+            detail_code: None,
+            created_at: vaelguard_core::floor_micros(now).unwrap(),
+        };
+        assert_eq!(
+            coordinator
+                .rewrap_all_server_kek(
+                    tenant_id,
+                    "kek-v1",
+                    &plan,
+                    vaelguard_core::floor_micros(now).unwrap(),
+                    audit
+                )
+                .await
+                .unwrap_err(),
+            vaelguard_store::ext::kek::KekRewrapError::Store(StoreError::Conflict)
+        );
+        assert_eq!(
+            rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await,
+            before
+        );
+    }
+    if ext.dialect == neotales_dbapi::Dialect::Sqlite {
+        {
+            let mut db = ext.pool.acquire_async().await.unwrap();
+            db.execute_trusted_script_async(
+            "CREATE TRIGGER rotation_conflict AFTER UPDATE OF wrapped_dek ON vault_key_slot BEGIN UPDATE vault_kdbx_blob SET row_version = row_version + 1; END",
+            neotales_dbapi::QueryOptions::new(),
+        ).await.unwrap();
+        }
+        admin.req(Method::POST, "/api/v1/system/rotate-kek",
+        json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32]),"new_kek_id":"kek-v2"}),
+        StatusCode::CONFLICT).await;
+        assert_eq!(
+            rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await,
+            before
+        );
+        assert_eq!(
+            built.vault_state.require_unlocked_kek().await.unwrap().0,
+            "kek-v1"
+        );
+        assert_eq!(
+            built
+                .vault_state
+                .require_unlocked_kek()
+                .await
+                .unwrap()
+                .1
+                .expose(),
+            &[23; 32]
+        );
+        {
+            let mut db = ext.pool.acquire_async().await.unwrap();
+            db.execute_async(
+                "DROP TRIGGER rotation_conflict",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .unwrap();
+        }
+        // A final audit failure must also undo all four tables, not just CAS failures.
+        {
+            let mut db = ext.pool.acquire_async().await.unwrap();
+            db.execute_trusted_script_async(
+            "CREATE TRIGGER rotation_audit_failure BEFORE INSERT ON vault_audit WHEN NEW.action = 'system.rotate_kek' BEGIN SELECT RAISE(ABORT, 'rotation audit unavailable'); END",
+            neotales_dbapi::QueryOptions::new(),
+        ).await.unwrap();
+        }
+        admin.req(Method::POST, "/api/v1/system/rotate-kek",
+        json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32]),"new_kek_id":"kek-v2"}),
+        StatusCode::CONFLICT).await;
+        assert_eq!(
+            rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await,
+            before
+        );
+        assert_eq!(
+            built.vault_state.require_unlocked_kek().await.unwrap().0,
+            "kek-v1"
+        );
+        {
+            let mut db = ext.pool.acquire_async().await.unwrap();
+            db.execute_async(
+                "DROP TRIGGER rotation_audit_failure",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .unwrap();
+        }
+        {
+            let mut db = ext.pool.acquire_async().await.unwrap();
+            db.execute_trusted_script_async(
+                "CREATE TRIGGER rotation_audit_suppressed BEFORE INSERT ON vault_audit WHEN NEW.action = 'system.rotate_kek' BEGIN SELECT RAISE(IGNORE); END",
+                neotales_dbapi::QueryOptions::new(),
+            ).await.unwrap();
+        }
+        admin.req(Method::POST, "/api/v1/system/rotate-kek",
+            json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32]),"new_kek_id":"kek-v2"}),
+            StatusCode::INTERNAL_SERVER_ERROR).await;
+        assert_eq!(
+            rotation_snapshot(&ext.pool, ext.dialect, tenant_id).await,
+            before
+        );
+        assert_eq!(
+            built.vault_state.require_unlocked_kek().await.unwrap().0,
+            "kek-v1"
+        );
+        {
+            let mut db = ext.pool.acquire_async().await.unwrap();
+            db.execute_async(
+                "DROP TRIGGER rotation_audit_suppressed",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .unwrap();
+        }
+    }
     let rotation = admin
         .req(
             Method::POST,
             "/api/v1/system/rotate-kek",
-            json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32])}),
-            StatusCode::CONFLICT,
+            json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32]),"new_kek_id":"kek-v2"}),
+            StatusCode::OK,
         )
         .await;
-    assert_eq!(rotation["error"], "pki_rewrap_required");
+    assert_eq!(rotation["rotated_slots"], 1);
+    assert_eq!(rotation["kek_id"], "kek-v2");
+    for ca in ext.pki().list::<PkiCa>(tenant_id, None).await.unwrap() {
+        assert_eq!(ca.kek_id, "kek-v2");
+        assert_eq!(
+            ca.row_version,
+            if ca.id == id(&retired["id"]) { 2 } else { 1 }
+        );
+        if ca.id == id(&retired["id"]) {
+            assert_eq!(ca.status, "revoked");
+        }
+        vaelguard_pki::open_ca_key(
+            &ca.ca_key_cipher,
+            &KeyBytes::new([24; 32]),
+            tenant_id,
+            ca.id,
+            "pki",
+        )
+        .unwrap();
+        assert!(
+            vaelguard_pki::open_ca_key(
+                &ca.ca_key_cipher,
+                &KeyBytes::new([23; 32]),
+                tenant_id,
+                ca.id,
+                "pki"
+            )
+            .is_err()
+        );
+    }
+    for ca in ext
+        .pki()
+        .list::<vaelguard_store::ext::pki::SshCa>(tenant_id, None)
+        .await
+        .unwrap()
+    {
+        assert_eq!(ca.kek_id, "kek-v2");
+        assert_eq!(
+            ca.row_version,
+            if ca.id == id(&retired_ssh["id"]) {
+                2
+            } else {
+                1
+            }
+        );
+        if ca.id == id(&retired_ssh["id"]) {
+            assert_eq!(ca.status, "revoked");
+        }
+        vaelguard_pki::open_ca_key(
+            &ca.ca_key_cipher,
+            &KeyBytes::new([24; 32]),
+            tenant_id,
+            ca.id,
+            "ssh-ca",
+        )
+        .unwrap();
+    }
+    let rotated_blob = ext.remote_blobs().get(tenant_id, "database").await.unwrap();
+    assert_eq!(rotated_blob.row_version, 1);
+    assert_eq!(rotated_blob.kek_id, "kek-v2");
+    assert!(rotated_blob.keyfile_cipher.is_some());
     admin
         .req(
             Method::POST,
@@ -972,7 +1327,7 @@ async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
         .req(
             Method::POST,
             &issue_url,
-            issue_body,
+            issue_body.clone(),
             StatusCode::SERVICE_UNAVAILABLE,
         )
         .await;
@@ -996,13 +1351,159 @@ async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
         .req(
             Method::POST,
             "/api/v1/system/unlock",
-            json!({"kek_hex":hex::encode([23;32])}),
+            json!({"kek_hex":hex::encode([23;32]),"kek_id":"kek-v1"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":hex::encode([24;32]),"kek_id":"kek-v2"}),
             StatusCode::OK,
         )
         .await;
     admin
         .req(Method::GET, &crl_url, Value::Null, StatusCode::OK)
         .await;
+    assert_eq!(
+        admin
+            .req(Method::POST, &reveal_url, json!({}), StatusCode::OK)
+            .await["payload"]["value"],
+        STANDARD.encode(b"native-fixture")
+    );
+    let issued = admin
+        .req(Method::POST, &issue_url, issue_body, StatusCode::CREATED)
+        .await;
+    // Revocation rebuilds and verifies the CRL with the rotated CA private key.
+    admin
+        .req(
+            Method::POST,
+            &format!(
+                "/api/v1/pki/certs/{}/revoke?ca_id={ca}",
+                issued["serial"].as_str().unwrap()
+            ),
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+    let (code, crl) = admin.raw(Method::GET, &crl_url, Value::Null).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        parse_and_verify_crl(&crl, &cert_der(&intermediate))
+            .unwrap()
+            .crl_number,
+        3
+    );
+    let ssh_role = admin.req(Method::POST, &format!("/api/v1/ssh-ca/cas/{ssh_id}/roles"),
+        json!({"name":"rotated","cert_type":"user","ttl_secs":300,"max_ttl_secs":600,"allowed_principals":["fixture"]}),
+        StatusCode::CREATED).await;
+    let public = create_ssh_ca(CaAlgorithm::Ed25519, false).unwrap();
+    let signed = admin.req(Method::POST, &format!("/api/v1/ssh-ca/cas/{ssh_id}/sign"),
+        json!({"role_id":ssh_role["id"],"public_key":public.public_key_line,"principals":["fixture"],"ttl_secs":120}),
+        StatusCode::CREATED).await;
+    ssh_cert::verify_certificate(
+        &STANDARD
+            .decode(signed["cert_blob"].as_str().unwrap())
+            .unwrap(),
+        CertificateType::User,
+        "fixture",
+        signed["valid_after"].as_u64().unwrap(),
+        &[],
+        &ca_wire,
+    )
+    .unwrap();
+    let kdbx_reveal = "/api/v1/backends/database/items/entry/reveal";
+    assert_eq!(
+        admin
+            .req(Method::POST, kdbx_reveal, json!({}), StatusCode::OK)
+            .await["value"],
+        "kdbx-fixture"
+    );
+    admin
+        .req(
+            Method::PUT,
+            "/api/v1/backends/database/items/entry",
+            json!({"value":"after-rotation"}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    assert_eq!(
+        admin
+            .req(Method::POST, kdbx_reveal, json!({}), StatusCode::OK)
+            .await["value"],
+        "after-rotation"
+    );
+    assert_eq!(
+        admin
+            .req(
+                Method::GET,
+                "/api/v1/audit/verify",
+                Value::Null,
+                StatusCode::OK
+            )
+            .await["valid"],
+        true
+    );
+}
+
+async fn rotation_snapshot(
+    pool: &std::sync::Arc<dyn neotales_dbapi::Pool>,
+    dialect: neotales_dbapi::Dialect,
+    tenant: Id,
+) -> Vec<Value> {
+    use neotales_dbapi::query::prelude::Select;
+    let mut db = pool.acquire_async().await.unwrap();
+    let mut result = Vec::new();
+    for (table, cipher) in [
+        ("vault_key_slot", "wrapped_dek"),
+        ("vault_pki_ca", "ca_key_cipher"),
+        ("vault_ssh_ca", "ca_key_cipher"),
+        ("vault_kdbx_blob", "blob_cipher"),
+    ] {
+        let q = Select::from_table(table)
+            .select_all()
+            .where_eq("tenant_id", tenant.as_bytes().to_vec())
+            .order_asc("id")
+            .render(dialect)
+            .unwrap();
+        for row in db
+            .fetch_all_async(
+                q.sql(),
+                neotales_dbapi::QueryOptions::new()
+                    .bind_all(q.parameters())
+                    .limit(neotales_dbapi::RowLimit::new(100, 64 * 1024 * 1024).unwrap()),
+            )
+            .await
+            .unwrap()
+        {
+            let mut value = json!({
+                "table":table, "id":row.read::<Vec<u8>>("id").unwrap(),
+                "version":row.read::<i64>("row_version").unwrap(),
+                "cipher":row.read::<Vec<u8>>(cipher).unwrap(),
+                "updated_at":row.read::<String>("updated_at").unwrap(),
+            });
+            if table != "vault_key_slot" {
+                value["kek_id"] = json!(row.read::<String>("kek_id").unwrap());
+            }
+            if table == "vault_kdbx_blob" {
+                value["passphrase"] = json!(row.read::<Vec<u8>>("passphrase_cipher").unwrap());
+                value["keyfile"] = json!(row.read::<Option<Vec<u8>>>("keyfile_cipher").unwrap());
+                value["sha256"] = json!(row.read::<Vec<u8>>("sha256").unwrap());
+            }
+            result.push(value);
+        }
+    }
+    let row = db
+        .fetch_first_async(
+            "SELECT COUNT(*) AS n FROM vault_audit WHERE action = 'system.rotate_kek'",
+            neotales_dbapi::QueryOptions::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    result.push(json!({"rotation_audit_rows":row.read::<i64>("n").unwrap()}));
+    result
 }
 // On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
 fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {

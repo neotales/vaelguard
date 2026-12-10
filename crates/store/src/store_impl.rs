@@ -43,7 +43,8 @@ use crate::rows::{
 };
 use crate::tx_helpers::{
     bump_sync_seq, collect_ordered_ancestor_folders, count_rows, eval_grants_in_tx,
-    eval_grants_with_denies_in_tx, insert_audit_in_tx, insert_change_log, verify_folder_lineage,
+    eval_grants_with_denies_in_tx, insert_audit_in_tx, insert_change_log, lock_vault_meta,
+    verify_folder_lineage,
 };
 
 /// Cloneable dialect-neutral [`VaultStore`] handle backed by a [`VaultSessionProvider`].
@@ -3702,6 +3703,9 @@ async fn insert_key_slot_row_tx(
     tx: &mut DialectTx<'_>,
     slot: &VaultKeySlot,
 ) -> Result<(), StoreError> {
+    if slot.principal_kind == PrincipalKind::ServerKek {
+        lock_vault_meta(tx).await?;
+    }
     let slot_params = [
         id(slot.id),
         id(slot.tenant_id),
@@ -3899,6 +3903,12 @@ async fn insert_vault_tx(
     initial_slots: &[VaultKeySlot],
     audit: Option<VaultAuditInput>,
 ) -> Result<(), StoreError> {
+    if initial_slots
+        .iter()
+        .any(|s| s.principal_kind == PrincipalKind::ServerKek)
+    {
+        lock_vault_meta(tx).await?;
+    }
     let org_policy = load_policy_in_tx(
         tx,
         vault.tenant_id,

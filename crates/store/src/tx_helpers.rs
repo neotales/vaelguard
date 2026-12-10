@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use neotales_dbapi::query::prelude::{Expr, Insert, Select, Update, col};
+use neotales_dbapi::query::prelude::{Expr, Insert, LockMode, Select, Update, col};
 use neotales_dbapi::{QueryOptions, RowLimit};
 use sha2::{Digest, Sha256};
 use vaelguard_core::{
@@ -34,6 +34,29 @@ fn pg_audit_lock_key(chain_scope: Id) -> i64 {
     let mut bytes8 = [0u8; 8];
     bytes8.copy_from_slice(&digest[..8]);
     i64::from_le_bytes(bytes8)
+}
+
+/// Transaction-owned barrier shared by KEK writes, rotation, and recovery.
+/// A dropped client future cannot release this lock ahead of database COMMIT.
+pub async fn lock_vault_meta(tx: &mut DialectTx<'_>) -> Result<(), StoreError> {
+    tx.execute_query_async(
+        &Update::table("vault_meta")
+            .set("updated_at", col("updated_at"))
+            .where_eq("singleton", 1_i64),
+        None,
+    )
+    .await
+    .map_err(map_db_error)?;
+    tx.fetch_first_query_async(
+        &Select::from_table("vault_meta")
+            .select("singleton")
+            .where_eq("singleton", 1_i64),
+        RowLimit::new(1, 256).map_err(map_db_error)?,
+    )
+    .await
+    .map_err(map_db_error)?
+    .ok_or(StoreError::CorruptSchema)?;
+    Ok(())
 }
 
 /// Atomically increment `vault.sync_seq` inside an active write transaction.
@@ -176,39 +199,26 @@ pub async fn insert_audit_in_tx(
                 .await
                 .map_err(map_db_error)?;
         }
-        SqlDialect::MySql | SqlDialect::MariaDb => {
-            let lock_name = format!("vg_audit_{}", pg_audit_lock_key(chain_scope));
-            let lock_params = [text(&lock_name)];
-            let _ = tx
-                .fetch_first_async(
-                    "SELECT GET_LOCK(?1, 5) AS ok",
-                    QueryOptions::new()
-                        .bind_all(&lock_params)
-                        .limit(RowLimit::new(1, 256).map_err(map_db_error)?),
-                )
-                .await
-                .map_err(map_db_error)?;
-        }
-        SqlDialect::Mssql => {
-            let lock_name = format!("vg_audit_{}", pg_audit_lock_key(chain_scope));
-            let lock_params = [text(&lock_name)];
-            let _ = tx
-                .acquire_mssql_audit_lock(QueryOptions::new().bind_all(&lock_params))
-                .await
-                .map_err(map_db_error)?;
+        SqlDialect::MySql | SqlDialect::MariaDb | SqlDialect::Mssql => {
+            // Transaction-scoped row locking works through the generic driver;
+            // it neither leaks GET_LOCK leases nor needs a blocked MSSQL batch.
+            lock_vault_meta(tx).await?;
         }
         SqlDialect::Sqlite | SqlDialect::LibSql | SqlDialect::D1 => {}
     }
 
+    let mut tail_query = Select::from_table("vault_audit")
+        .select(["chain_seq", "entry_hash"])
+        .where_eq("chain_scope", id(chain_scope).value().clone())
+        .order_desc("chain_seq")
+        .limit(1);
+    if matches!(tx.dialect(), SqlDialect::MySql | SqlDialect::MariaDb) {
+        // InnoDB locking reads see the current tail even if a caller established
+        // a REPEATABLE READ snapshot before obtaining the singleton lock.
+        tail_query = tail_query.lock(LockMode::ForUpdate);
+    }
     let tail = tx
-        .fetch_first_query_async(
-            &Select::from_table("vault_audit")
-                .select(["chain_seq", "entry_hash"])
-                .where_eq("chain_scope", id(chain_scope).value().clone())
-                .order_desc("chain_seq")
-                .limit(1),
-            RowLimit::new(1, 4096).map_err(map_db_error)?,
-        )
+        .fetch_first_query_async(&tail_query, RowLimit::new(1, 4096).map_err(map_db_error)?)
         .await
         .map_err(map_db_error)?;
 
@@ -243,33 +253,38 @@ pub async fn insert_audit_in_tx(
         bytes(&entry_hash),
         created_ts,
     ];
-    tx.execute_query_async(
-        &Insert::into("vault_audit")
-            .columns([
-                "id",
-                "chain_scope",
-                "chain_seq",
-                "tenant_id",
-                "vault_id",
-                "actor_kind",
-                "actor_id",
-                "token_id",
-                "action",
-                "subject_kind",
-                "subject_id",
-                "outcome",
-                "ip",
-                "user_agent",
-                "detail_code",
-                "prev_hash",
-                "entry_hash",
-                "created_at",
-            ])
-            .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
-        None,
-    )
-    .await
-    .map_err(map_db_error)?;
+    let inserted = tx
+        .execute_query_async(
+            &Insert::into("vault_audit")
+                .columns([
+                    "id",
+                    "chain_scope",
+                    "chain_seq",
+                    "tenant_id",
+                    "vault_id",
+                    "actor_kind",
+                    "actor_id",
+                    "token_id",
+                    "action",
+                    "subject_kind",
+                    "subject_id",
+                    "outcome",
+                    "ip",
+                    "user_agent",
+                    "detail_code",
+                    "prev_hash",
+                    "entry_hash",
+                    "created_at",
+                ])
+                .values(params.iter().map(|p| p.value().clone()).collect::<Vec<_>>()),
+            None,
+        )
+        .await
+        .map_err(map_db_error)?;
+    if inserted != 1 {
+        // A trigger may suppress an insert without reporting a statement error.
+        return Err(StoreError::Store);
+    }
 
     Ok(VaultAudit {
         id: input.id,

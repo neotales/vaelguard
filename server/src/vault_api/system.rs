@@ -191,6 +191,7 @@ struct RotateKekRequest {
     new_kek_id: Option<String>,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn post_system_rotate_kek(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
@@ -296,8 +297,9 @@ pub(super) async fn post_system_rotate_kek(
             fail(StatusCode::FORBIDDEN, "invalid_current_kek")
         }
         Err(RotateKekError::Conflict) => fail(StatusCode::CONFLICT, "rotation_conflict"),
-        Err(RotateKekError::PkiKeysPresent) => fail(StatusCode::CONFLICT, "pki_rewrap_required"),
-        Err(RotateKekError::Internal) => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        Err(RotateKekError::Internal | RotateKekError::PkiKeysPresent) => {
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
     }
 }
 

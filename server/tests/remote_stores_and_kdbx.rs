@@ -162,6 +162,270 @@ fn fixture(password: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn kdbx_only_unlock_checks_every_live_envelope_and_rotation_rebinds_revisions() {
+    let dir = canonical_tempdir().unwrap();
+    let mut config = ServerConfig::default();
+    for name in ["database", "deleted"] {
+        config.backends.push(ExternalBackendSettings {
+            name: name.into(),
+            kind: "kdbx_db".into(),
+            allow_writes: true,
+            ..Default::default()
+        });
+    }
+    let built = app_with_handles(
+        Settings::new(dir.path().join("server.sqlite"))
+            .with_key([19; 32])
+            .with_admin("owner@remote.test", "remote-fixture-passphrase-123")
+            .with_initial_vault_kek(KeyBytes::new([23; 32]))
+            .with_server_config(config),
+    )
+    .await
+    .unwrap();
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@remote.test").await;
+    admin.req(Method::POST, "/api/v1/policies", json!({"name":"root","bind_caller":true,
+        "document":{"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal","write"]))]}}), StatusCode::CREATED).await;
+    let bytes = fixture("fixture-password");
+    for name in ["database", "deleted"] {
+        admin
+            .req(
+                Method::POST,
+                &format!("/api/v1/backends/{name}/kdbx"),
+                json!({"bytes":STANDARD.encode(&bytes),"password":"fixture-password"}),
+                StatusCode::CREATED,
+            )
+            .await;
+    }
+    let state = &built.vault_state;
+    let tenant = state.tenant_id;
+    assert_eq!(
+        state
+            .vault_store
+            .list_server_kek_slots(tenant)
+            .await
+            .unwrap(),
+        []
+    );
+    assert!(!state.ext.pki().has_ca_keys().await.unwrap());
+    let blobs = state.ext.remote_blobs();
+    let deleted = blobs.get(tenant, "deleted").await.unwrap();
+    blobs
+        .delete(
+            tenant,
+            "deleted",
+            deleted.row_version,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+    // Intentionally unreadable deleted data must not participate in either path.
+    {
+        let mut db = state.ext.pool.acquire_async().await.unwrap();
+        db.execute_async("UPDATE vault_kdbx_blob SET kek_id = 'retired', blob_cipher = passphrase_cipher WHERE deleted_at IS NOT NULL",
+            neotales_dbapi::QueryOptions::new()).await.unwrap();
+    }
+    let row = blobs.get(tenant, "database").await.unwrap();
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/lock",
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":hex::encode([99;32])}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":hex::encode([23;32]),"kek_id":"wrong-label"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    // Each purpose is independently authenticated. Even an optional keyfile
+    // added to a password-only row must authenticate before installing the KEK.
+    for column in ["blob_cipher", "passphrase_cipher", "keyfile_cipher"] {
+        {
+            let mut db = state.ext.pool.acquire_async().await.unwrap();
+            let cipher = if column == "blob_cipher" {
+                &row.passphrase_cipher
+            } else {
+                &row.blob_cipher
+            };
+            let sql =
+                format!("UPDATE vault_kdbx_blob SET {column} = ?1 WHERE backend_name = 'database'");
+            db.execute_async(
+                &sql,
+                neotales_dbapi::QueryOptions::new()
+                    .bind_all(&[vaelguard_store::params::bytes(cipher)])
+                    .indexed([]),
+            )
+            .await
+            .unwrap();
+        }
+        admin
+            .req(
+                Method::POST,
+                "/api/v1/system/unlock",
+                json!({"kek_hex":hex::encode([23;32])}),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        assert!(state.is_locked().await);
+        {
+            let mut db = state.ext.pool.acquire_async().await.unwrap();
+            db.execute_async(
+                "UPDATE vault_kdbx_blob SET blob_cipher = ?1, passphrase_cipher = ?2, keyfile_cipher = NULL WHERE backend_name = 'database'",
+                neotales_dbapi::QueryOptions::new().bind_all(&[
+                    vaelguard_store::params::bytes(&row.blob_cipher),
+                    vaelguard_store::params::bytes(&row.passphrase_cipher),
+                ]).indexed([]),
+            ).await.unwrap();
+        }
+    }
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":hex::encode([23;32])}),
+            StatusCode::OK,
+        )
+        .await;
+    let rotated = admin.req(Method::POST, "/api/v1/system/rotate-kek",
+        json!({"current_kek_hex":hex::encode([23;32]),"new_kek_hex":hex::encode([24;32]),"new_kek_id":"kek.v2"}),
+        StatusCode::OK).await;
+    assert_eq!(rotated["rotated_slots"], 0);
+    let rotated_row = blobs.get(tenant, "database").await.unwrap();
+    assert_eq!(rotated_row.row_version, row.row_version + 1);
+    assert_ne!(rotated_row.blob_cipher, row.blob_cipher);
+    assert_ne!(rotated_row.passphrase_cipher, row.passphrase_cipher);
+    assert!(rotated_row.keyfile_cipher.is_none());
+    assert_eq!(rotated_row.kek_id, "kek.v2");
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/lock",
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":hex::encode([23;32])}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/unlock",
+            json!({"kek_hex":hex::encode([24;32]),"kek_id":"kek.v2"}),
+            StatusCode::OK,
+        )
+        .await;
+    let reveal = "/api/v1/backends/database/items/x/reveal";
+    assert_eq!(
+        admin
+            .req(Method::POST, reveal, json!({}), StatusCode::OK)
+            .await["value"],
+        "fixture-value"
+    );
+    admin
+        .req(
+            Method::PUT,
+            "/api/v1/backends/database/items/x",
+            json!({"value":"rotated-value"}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    assert_eq!(
+        admin
+            .req(Method::POST, reveal, json!({}), StatusCode::OK)
+            .await["value"],
+        "rotated-value"
+    );
+    assert_eq!(
+        blobs.get(tenant, "database").await.unwrap().row_version,
+        row.row_version + 2
+    );
+    // The HTTP future can disappear while rotation is queued. The server-owned
+    // worker must retain its write lease through COMMIT and key installation.
+    let lease = state.lock_key.read().await;
+    let mut cancelled_client = Client {
+        app: admin.app.clone(),
+        session: admin.session.clone(),
+        csrf: admin.csrf.clone(),
+    };
+    let request = tokio::spawn(async move {
+        cancelled_client.raw(Method::POST, "/api/v1/system/rotate-kek",
+            json!({"current_kek_hex":hex::encode([24;32]),"new_kek_hex":hex::encode([25;32]),"new_kek_id":"kek.v3"})).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if state.lock_key.try_read().is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("rotation worker must queue its write lease");
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    drop(lease);
+    let active = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.require_unlocked_kek(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(active.0, "kek.v3");
+    assert_eq!(active.1.expose(), &[25; 32]);
+    assert_eq!(
+        admin
+            .req(Method::POST, reveal, json!({}), StatusCode::OK)
+            .await["value"],
+        "rotated-value"
+    );
+    admin
+        .req(
+            Method::PUT,
+            "/api/v1/backends/database/items/x",
+            json!({"value":"after-cancellation"}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    assert_eq!(
+        admin
+            .req(Method::POST, reveal, json!({}), StatusCode::OK)
+            .await["value"],
+        "after-cancellation"
+    );
+    assert_eq!(
+        admin
+            .req(
+                Method::GET,
+                "/api/v1/audit/verify",
+                Value::Null,
+                StatusCode::OK
+            )
+            .await["valid"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
     // A public OS username or home path is used solely as a non-secret
     // environment fixture; tests never mutate process environment.

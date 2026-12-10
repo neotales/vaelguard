@@ -36,6 +36,27 @@ Disk writes retain an adjacent OS lock through atomic 0600 replacement and sync.
 Database snapshots use tenant-isolated optimistic revisions and separate VG01
 envelopes for the KDBX bytes, password, and optional key file. Every envelope binds
 tenant, backend, revision, and purpose. Database mounts require an unlocked server.
+Unlock verifies all three envelopes and the KEK label of every live database
+snapshot, even on KDBX-only installations. Soft-deleted blobs are excluded from
+both unlock verification and rotation.
+
+`POST /api/v1/system/rotate-kek` rewraps live `kdbx_db` blobs together with
+native server key slots and all X.509/SSH CA keys (including revoked issuers).
+All ciphertexts, revision increments, and the hash-chained rotation audit commit
+in one vault-database transaction. KDBX ciphertexts bind the incremented revision;
+their ciphertext hash is refreshed too. A conflict rolls back every table and
+leaves the old KEK active. Uploads and saves hold a KEK read lease through sealing
+and commit, so rotation cannot race a write in this process. Independent writable
+server processes against the same database are not supported.
+Request cancellation does not cancel the server-owned rotation worker. An
+indeterminate COMMIT locks the server until an unlock verifies persisted state.
+Uploads and saves also run in server-owned workers and acquire the shared
+database serialization barrier inside their write transactions. Unlock and
+rotation wait for this barrier before verification, including after cancellation
+or an uncertain commit acknowledgement.
+KDBX KEK labels remain in the row rather than expanding envelope headers, so
+rotating to a longer label does not grow a legacy ciphertext past its size limit.
+
 Object mounts serialize updates in this server process; operators must not run
 multiple independent writers against the same object.
 

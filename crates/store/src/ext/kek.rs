@@ -1,0 +1,264 @@
+//! Coordinated, dialect-native KEK rewrap on the vault database.
+#![allow(clippy::missing_errors_doc)]
+
+use neotales_dbapi::query::prelude::{Expr, Select, Update, col};
+use neotales_dbapi::{DbType, RowLimit};
+use vaelguard_core::{Id, StoreError, Timestamp, VaultAuditInput};
+
+use crate::params::{bytes, id, map_db_error, opt_bytes, read_u64, text, ts_p, u64_p};
+use crate::provider::{VaultSessionProvider, acquire_dialect_session};
+use crate::tx_helpers::{insert_audit_in_tx, lock_vault_meta};
+use crate::{DbapiVaultStore, DialectTx};
+
+use super::remote::KdbxBlob;
+
+/// A CA key replacement; revoked issuers participate too.
+pub struct CaKeyRewrap {
+    /// Issuer identifier.
+    pub id: Id,
+    /// Expected persisted revision.
+    pub row_version: u64,
+    /// Replacement sealed private key.
+    pub cipher: Vec<u8>,
+}
+
+/// Complete tenant snapshot prepared while holding the server KEK write lease.
+#[derive(Default)]
+pub struct KekRewrap {
+    /// Non-revoked `ServerKek` slots: identifier, expected revision, ciphertext.
+    pub slots: Vec<(Id, u64, Vec<u8>)>,
+    /// All X.509 issuers, including revoked issuers.
+    pub pki: Vec<CaKeyRewrap>,
+    /// All SSH issuers, including revoked issuers.
+    pub ssh: Vec<CaKeyRewrap>,
+    /// Live KDBX rows sealed for their *new* revision (expected + 1).
+    pub kdbx: Vec<KdbxBlob>,
+}
+
+/// Distinguish a rolled-back preparation failure from an unknown COMMIT outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KekRewrapError {
+    /// Transaction did not reach COMMIT.
+    Store(StoreError),
+    /// COMMIT was dispatched but its success could not be established.
+    CommitUncertain,
+}
+
+impl From<StoreError> for KekRewrapError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+fn scope(table: &str, tenant: Id) -> Select {
+    let q = Select::from_table(table)
+        .select(Expr::count_all().as_("cnt"))
+        .where_eq("tenant_id", id(tenant).value().clone());
+    match table {
+        "vault_key_slot" => q
+            .where_eq("principal_kind", "server_kek")
+            .where_ne("status", "revoked"),
+        "vault_kdbx_blob" => q.where_null("deleted_at"),
+        _ => q,
+    }
+}
+
+async fn check_count(
+    tx: &mut DialectTx<'_>,
+    table: &str,
+    tenant: Id,
+    expected: usize,
+) -> Result<(), StoreError> {
+    let r = tx
+        .fetch_first_query_async(
+            &scope(table, tenant),
+            RowLimit::new(1, 256).map_err(map_db_error)?,
+        )
+        .await
+        .map_err(map_db_error)?
+        .ok_or(StoreError::Store)?;
+    if read_u64(&r, "cnt")? != u64::try_from(expected).map_err(|_| StoreError::Invalid)? {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+fn replacement(
+    table: &str,
+    tenant: Id,
+    key: Id,
+    expected: u64,
+    now: Timestamp,
+) -> Result<Update, StoreError> {
+    // Reject signed SQL integer overflow before executing any revision increment.
+    u64_p(expected.checked_add(1).ok_or(StoreError::Invalid)?)?;
+    Ok(Update::table(table)
+        .set("updated_at", ts_p(now)?.value().clone())
+        .set("row_version", col("row_version").plus(1_i64))
+        .where_eq("tenant_id", id(tenant).value().clone())
+        .where_eq("id", id(key).value().clone())
+        .where_eq("row_version", u64_p(expected)?.value().clone()))
+}
+
+async fn apply(tx: &mut DialectTx<'_>, q: Update) -> Result<(), StoreError> {
+    if tx
+        .execute_query_async(&q, None)
+        .await
+        .map_err(map_db_error)?
+        != 1
+    {
+        return Err(StoreError::Conflict);
+    }
+    Ok(())
+}
+
+impl<P: VaultSessionProvider> DbapiVaultStore<P> {
+    /// Wait for any prior in-flight KEK transaction to settle before a fresh
+    /// verification scan. Roll back the no-op barrier instead of committing it.
+    pub async fn kek_recovery_barrier(&self) -> Result<(), StoreError> {
+        let mut session = acquire_dialect_session(self.provider()).await?;
+        let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
+        lock_vault_meta(&mut tx).await?;
+        tx.rollback_async().await.map_err(map_db_error)
+    }
+
+    /// Rewrap every KEK-backed table and append the hash-chained audit in ONE
+    /// transaction. Count/CAS/audit failures roll back all changes. A COMMIT
+    /// transport error has an unknown outcome; callers must fail closed.
+    /// Callers must fence creation and sealing with the server KEK write lease.
+    #[allow(clippy::too_many_lines)]
+    pub async fn rewrap_all_server_kek(
+        &self,
+        tenant: Id,
+        kek_id: &str,
+        plan: &KekRewrap,
+        now: Timestamp,
+        audit: VaultAuditInput,
+    ) -> Result<u64, KekRewrapError> {
+        if audit.tenant_id != Some(tenant) {
+            return Err(StoreError::Invalid.into());
+        }
+        let slot_count = u64::try_from(plan.slots.len()).map_err(|_| StoreError::Invalid)?;
+        let mut session = acquire_dialect_session(self.provider()).await?;
+        let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
+        // Match extension mutation serialization, and acquire SQLite's write
+        // reservation before any reads (generic pools begin deferred transactions).
+        lock_vault_meta(&mut tx).await?;
+        for (table, len) in [
+            ("vault_key_slot", plan.slots.len()),
+            ("vault_pki_ca", plan.pki.len()),
+            ("vault_ssh_ca", plan.ssh.len()),
+            ("vault_kdbx_blob", plan.kdbx.len()),
+        ] {
+            check_count(&mut tx, table, tenant, len).await?;
+        }
+        for (key, expected, cipher) in &plan.slots {
+            let q = replacement("vault_key_slot", tenant, *key, *expected, now)?
+                .set("wrapped_dek", bytes(cipher).value().clone())
+                .where_eq("principal_kind", "server_kek")
+                .where_ne("status", "revoked");
+            apply(&mut tx, q).await?;
+        }
+        for (table, rows) in [("vault_pki_ca", &plan.pki), ("vault_ssh_ca", &plan.ssh)] {
+            for row in rows {
+                let q = replacement(table, tenant, row.id, row.row_version, now)?
+                    .set("kek_id", text(kek_id).value().clone())
+                    .set("ca_key_cipher", bytes(&row.cipher).value().clone());
+                apply(&mut tx, q).await?;
+            }
+        }
+        for row in &plan.kdbx {
+            if row.tenant_id != tenant || row.kek_id != kek_id {
+                return Err(StoreError::Invalid.into());
+            }
+            let expected = row.row_version.checked_sub(1).ok_or(StoreError::Invalid)?;
+            let mut q = replacement("vault_kdbx_blob", tenant, row.id, expected, now)?
+                .set("kek_id", text(kek_id).value().clone())
+                .set("blob_cipher", bytes(&row.blob_cipher).value().clone())
+                .set(
+                    "passphrase_cipher",
+                    bytes(&row.passphrase_cipher).value().clone(),
+                )
+                .set("sha256", bytes(&row.sha256).value().clone())
+                .where_eq("backend_name", text(&row.backend_name).value().clone())
+                .where_null("deleted_at");
+            q = match &row.keyfile_cipher {
+                Some(v) => q.set("keyfile_cipher", opt_bytes(Some(v)).value().clone()),
+                None => q.set_typed_null("keyfile_cipher", DbType::Bytes),
+            };
+            apply(&mut tx, q).await?;
+        }
+        insert_audit_in_tx(&mut tx, audit).await?;
+        tx.commit_async()
+            .await
+            .map_err(|_| KekRewrapError::CommitUncertain)?;
+        // Preserve the HTTP response's historical slot count.
+        Ok(slot_count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neotales_dbapi::query::Query;
+    use neotales_dbapi::{Dialect, QueryOptions};
+
+    #[test]
+    fn rewrap_queries_render_with_native_bindings_for_every_portable_dialect() {
+        let tenant = Id::now_v7();
+        for dialect in crate::PORTABLE_DIALECTS {
+            for table in [
+                "vault_key_slot",
+                "vault_pki_ca",
+                "vault_ssh_ca",
+                "vault_kdbx_blob",
+            ] {
+                let query = scope(table, tenant).render(dialect).unwrap();
+                let options = QueryOptions::new().bind_all(query.parameters());
+                let (sql, params) = options.resolve_for_dialect(query.sql(), dialect).unwrap();
+                assert_eq!(sql, query.sql());
+                assert_eq!(params, query.parameters());
+                let update =
+                    replacement(table, tenant, Id::now_v7(), 7, Timestamp::now_utc()).unwrap();
+                let update = match table {
+                    "vault_key_slot" => update
+                        .set("wrapped_dek", vec![1u8; 80])
+                        .where_eq("principal_kind", "server_kek")
+                        .where_ne("status", "revoked"),
+                    "vault_kdbx_blob" => update
+                        .set("kek_id", "next")
+                        .set("blob_cipher", vec![1u8; 80])
+                        .set("passphrase_cipher", vec![1u8; 80])
+                        .set_typed_null("keyfile_cipher", DbType::Bytes)
+                        .set("sha256", vec![1u8; 32])
+                        .where_eq("backend_name", "database")
+                        .where_null("deleted_at"),
+                    _ => update
+                        .set("kek_id", "next")
+                        .set("ca_key_cipher", vec![1u8; 80]),
+                };
+                let query = update.render(dialect).unwrap();
+                let options = QueryOptions::new().bind_all(query.parameters());
+                let (sql, params) = options.resolve_for_dialect(query.sql(), dialect).unwrap();
+                assert_eq!(sql, query.sql());
+                assert_eq!(params, query.parameters());
+                assert!(!sql.contains("RETURNING"));
+                match dialect {
+                    Dialect::Postgres => assert!(sql.contains("$1")),
+                    Dialect::Mssql => assert!(sql.contains("@P1")),
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            replacement(
+                "vault_pki_ca",
+                tenant,
+                Id::now_v7(),
+                u64::try_from(i64::MAX).unwrap(),
+                Timestamp::now_utc()
+            )
+            .is_err()
+        );
+    }
+}
