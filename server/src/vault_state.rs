@@ -137,6 +137,8 @@ pub enum UnlockError {
 /// Error returned when rotating the server master KEK fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotateKekError {
+    /// CA envelopes require a coordinated rewrap, not supported by this rotation.
+    PkiKeysPresent,
     /// Server is currently locked.
     Locked,
     /// Invalid new `kek_id` or malformed input.
@@ -435,7 +437,7 @@ impl VaultServerState {
             .await
     }
 
-    async fn verify_kek_against_existing_slots_with_id(
+    pub(crate) async fn verify_kek_against_existing_slots_with_id(
         &self,
         expected_kek_id: Option<&str>,
         candidate_kek: &KeyBytes,
@@ -485,6 +487,68 @@ impl VaultServerState {
             ) {
                 return Err(UnlockError::Internal);
             }
+        }
+        self.verify_pki_kek(expected_kek_id, candidate_kek).await
+    }
+
+    async fn verify_pki_kek(
+        &self,
+        expected_kek_id: Option<&str>,
+        candidate_kek: &KeyBytes,
+    ) -> Result<(), UnlockError> {
+        // PKI-only installations have no legacy ServerKek slots. Authenticate
+        // every CA envelope (including revoked issuers) before accepting a KEK.
+        let mut after = None;
+        loop {
+            let rows = self
+                .ext
+                .pki()
+                .list_page::<vaelguard_store::ext::pki::PkiCa>(self.tenant_id, None, after, 100)
+                .await
+                .map_err(|_| UnlockError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for ca in &rows {
+                if expected_kek_id.is_some_and(|id| id != ca.kek_id) {
+                    return Err(UnlockError::InvalidKey);
+                }
+                vaelguard_pki::open_ca_key(
+                    &ca.ca_key_cipher,
+                    candidate_kek,
+                    ca.tenant_id,
+                    ca.id,
+                    "pki",
+                )
+                .map_err(|_| UnlockError::InvalidKey)?;
+            }
+            after = rows.last().map(|ca| ca.id);
+        }
+        after = None;
+        loop {
+            let rows = self
+                .ext
+                .pki()
+                .list_page::<vaelguard_store::ext::pki::SshCa>(self.tenant_id, None, after, 100)
+                .await
+                .map_err(|_| UnlockError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for ca in &rows {
+                if expected_kek_id.is_some_and(|id| id != ca.kek_id) {
+                    return Err(UnlockError::InvalidKey);
+                }
+                vaelguard_pki::open_ca_key(
+                    &ca.ca_key_cipher,
+                    candidate_kek,
+                    ca.tenant_id,
+                    ca.id,
+                    "ssh-ca",
+                )
+                .map_err(|_| UnlockError::InvalidKey)?;
+            }
+            after = rows.last().map(|ca| ca.id);
         }
         Ok(())
     }
@@ -691,6 +755,17 @@ impl VaultServerState {
         };
         if !constant_time_eq(active.kek.expose(), current_kek.expose()) {
             return Err(RotateKekError::InvalidCurrentKey);
+        }
+        // CA creation holds lock_key's read guard through database commit.
+        // Until coordinated extension rewrap exists, never strand signing keys.
+        if self
+            .ext
+            .pki()
+            .has_ca_keys()
+            .await
+            .map_err(|_| RotateKekError::Internal)?
+        {
+            return Err(RotateKekError::PkiKeysPresent);
         }
 
         let slots = self

@@ -48,3 +48,6 @@ failure. Do not silence it with a corpus exception.
 canonicalization, bounded HTTP secret JSON, and KDBX upload envelopes. It embeds
 no credential or object sample. Existing `kdbx_import_parser` and
 `key_import_parsers` cover the reused KDBX and key parsers.
+`pki_http_json` covers the PKI/SSH HTTP request serde schemas (bounded at
+256 KiB). The existing `pki_untrusted_parser` target covers CSR, CRL, and SSH
+public-key parsing inside the engine. Neither target embeds key material.

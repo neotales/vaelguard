@@ -14,6 +14,7 @@ sqlite = ["vaelguard-migrations/sqlite", "dep:neotales-dbapi-sqlite", "dep:neota
 postgres = ["vaelguard-migrations/postgres", "dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres", "dep:url"]
 
 [dependencies]
+serde.workspace = true
 vaelguard-access.workspace = true
 async-trait = "0.1.92"
 neotales-dbapi.workspace = true

@@ -16,6 +16,8 @@ path = "src/main.rs"
 embed-ui = ["dep:include_dir"]
 
 [dependencies]
+vaelguard-pki.workspace = true
+hex = "0.4"
 vaelguard-access.workspace = true
 vaelguard-remote.workspace = true
 vaelguard-migrations = { path = "../crates/migrations", features = ["server"] }
@@ -83,6 +85,7 @@ vaelx-laravel-resilience.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+neotales-x509.workspace = true
 http-body-util = "0.1.5"
 rcgen = "0.14"
 rsa = "0.10.0"

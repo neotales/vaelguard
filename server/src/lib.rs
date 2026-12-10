@@ -20,6 +20,7 @@ pub mod mfa_passkey;
 pub use vaelguard_migrations as migrations;
 pub mod models;
 pub mod otel;
+pub mod pki_ssh_signer;
 pub mod proxy;
 pub mod quorum;
 pub mod schema;
@@ -82,6 +83,7 @@ pub use quorum::{
 pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
 pub use tls::{load_rustls_server_config, serve_tls_with_shutdown};
 pub use vault_api::parse_composite_link_id;
+pub use vault_api::validate_pki_http_json;
 pub use vault_api::validate_upload_json;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
 pub use vault_auth::{AuthSource, CallerContext};

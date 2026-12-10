@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 /// Stable integration point for additive vault extensions.
 pub struct ServerExt {
+    /// Persistent SSH CA issuance/revocation for HTTP and JIT.
+    pub ssh_ca: Arc<crate::pki_ssh_signer::ServerSshCaService>,
     /// Explicitly mounted remote stores; credentials are not cached here.
     pub remotes: Arc<crate::remote_registry::RemoteRegistry>,
     /// Vault database pool (including split-database configurations).
@@ -12,6 +14,11 @@ pub struct ServerExt {
 }
 
 impl ServerExt {
+    /// PKI persistence on the vault database.
+    #[must_use]
+    pub fn pki(&self) -> vaelguard_store::ext::pki::PkiStore {
+        vaelguard_store::ext::pki::PkiStore::new(Arc::clone(&self.pool), self.dialect)
+    }
     /// Ciphertext-only KDBX persistence handle.
     #[must_use]
     pub fn remote_blobs(&self) -> vaelguard_store::ext::remote::RemoteBlobStore {
