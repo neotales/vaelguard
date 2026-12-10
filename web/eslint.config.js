@@ -38,7 +38,7 @@ export default defineConfig(
 	},
 	{
 		...ts.configs.disableTypeChecked,
-		files: ['scripts/*.mjs']
+		files: ['scripts/*.mjs', 'scripts/*.vts']
 	},
 	{
 		files: ['src/lib/components/ui/**'],
