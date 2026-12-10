@@ -718,6 +718,8 @@ pub struct DesktopBackend {
     pub(crate) icons: Vec<VaultIcon>,
     pub(crate) secret_icon_ids: HashMap<Id, Option<String>>,
     pub(crate) search_query: String,
+    pub(crate) search_all_vaults: bool,
+    pub(crate) cross_vault_secrets: Vec<SecretSummaryDto>,
     pub(crate) all_vault_secrets: Vec<SecretSummaryDto>,
     pub(crate) secrets: Vec<SecretSummaryDto>,
     pub(crate) vault_refresh_count: u64,
@@ -843,6 +845,8 @@ impl DesktopBackend {
             icons: Vec::new(),
             secret_icon_ids: HashMap::new(),
             search_query: String::new(),
+            search_all_vaults: false,
+            cross_vault_secrets: Vec::new(),
             all_vault_secrets: Vec::new(),
             secrets: Vec::new(),
             vault_refresh_count: 0,
@@ -1494,6 +1498,8 @@ impl DesktopBackend {
     pub(crate) fn wipe_active_view_cache(&mut self) {
         self.wipe_transient_secrets();
         self.search_query.clear();
+        self.search_all_vaults = false;
+        self.cross_vault_secrets.clear();
         self.vaults.clear();
         self.all_vault_secrets.clear();
         self.secrets.clear();
@@ -1599,8 +1605,12 @@ impl DesktopBackend {
         let folder_scope = self.folder_scope;
         let tag_filter = self.tag_filter.as_ref();
 
-        self.secrets = self
-            .all_vault_secrets
+        let source = if self.search_all_vaults {
+            &self.cross_vault_secrets
+        } else {
+            &self.all_vault_secrets
+        };
+        self.secrets = source
             .iter()
             .filter(|it| {
                 if !chip.matches(it) {
@@ -1616,7 +1626,11 @@ impl DesktopBackend {
                 } {
                     return false;
                 }
-                match folder_scope {
+                match if self.search_all_vaults {
+                    FolderScope::All
+                } else {
+                    folder_scope
+                } {
                     FolderScope::All => {}
                     FolderScope::RootOnly => {
                         if it.folder_id.is_some() {
@@ -1763,6 +1777,42 @@ impl DesktopBackend {
     pub fn set_search_query(&mut self, query: impl Into<String>) {
         self.search_query = query.into();
         self.apply_secret_filters();
+    }
+
+    /// Whether the list searches the metadata cache for every local vault.
+    #[must_use]
+    pub const fn search_all_vaults(&self) -> bool {
+        self.search_all_vaults
+    }
+
+    /// Load metadata summaries once when entering all-vault search.
+    ///
+    /// # Errors
+    /// Returns an error without retaining partial results if any vault cannot be listed.
+    pub async fn set_search_all_vaults(&mut self, all: bool) -> Result<(), ClientError> {
+        self.search_all_vaults = false;
+        self.cross_vault_secrets.clear();
+        self.apply_secret_filters();
+        if all {
+            if self.mode != BackendMode::Local {
+                self.apply_secret_filters();
+                return Err(ClientError::Unavailable(
+                    "All-vault search is unavailable for remote servers",
+                ));
+            }
+            let local = self.local.as_ref().ok_or(ClientError::Locked)?;
+            let mut summaries = Vec::new();
+            for vault in &self.vaults {
+                summaries.extend(local.list_secrets(vault.id, None, false, None).await?);
+            }
+            self.cross_vault_secrets = summaries;
+            self.search_all_vaults = true;
+            self.folder_scope = FolderScope::All;
+            self.tag_filter = None;
+            self.health_filter = HealthFilter::All;
+        }
+        self.apply_secret_filters();
+        Ok(())
     }
 
     /// Refresh vaults, items, groups, tags, icons, agent policies, and audit logs for the active mode.
@@ -2077,6 +2127,12 @@ impl DesktopBackend {
             }
         }
         self.vault_tags = tags.into_iter().collect();
+        if self.search_all_vaults {
+            self.cross_vault_secrets
+                .retain(|item| item.vault_id != vault_id);
+            self.cross_vault_secrets
+                .extend(self.all_vault_secrets.iter().cloned());
+        }
         self.apply_secret_filters();
         Ok(())
     }

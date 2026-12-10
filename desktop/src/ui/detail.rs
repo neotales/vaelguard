@@ -191,6 +191,26 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
                 .key("detail-move-toggle-btn"),
         );
 
+    if let Some(vault) = s
+        .backend
+        .vaults()
+        .iter()
+        .find(|v| v.id == detail.secret.vault_id)
+        && let Some(uri) = canonical_entry_uri(&vault.slug, kind, &detail.secret.path)
+    {
+        let copy = uri.clone();
+        actions = actions.child(
+            Button::new("Copy vg://")
+                .icon(&glyphs::COPY)
+                .variant(ButtonVariant::Outline)
+                .on_press_tx(move |s: &mut DesktopApp, tx: &mut Tx| {
+                    s.copy_non_secret_with_ttl(tx, &copy, "Copied vg:// URI");
+                })
+                .build(k)
+                .key("copy-vg-uri-btn"),
+        );
+    }
+
     if matches!(kind, VaultSecretKind::Key | VaultSecretKind::Certificate) {
         let is_cert = kind == VaultSecretKind::Certificate;
         actions = actions.child(
@@ -254,6 +274,13 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
         );
     }
 
+    let uri = s
+        .backend
+        .vaults()
+        .iter()
+        .find(|v| v.id == detail.secret.vault_id)
+        .and_then(|v| canonical_entry_uri(&v.slug, kind, &detail.secret.path))
+        .unwrap_or_else(|| detail.secret.path.clone());
     let mut body = col()
         .key("detail-body")
         .w_full()
@@ -288,7 +315,7 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
                 .child(header_badges),
         )
         .child(
-            text(detail.secret.path.as_str())
+            text(uri)
                 .key("detail-path")
                 .font(k.ty.small.mono())
                 .color(c.text_muted),
@@ -382,6 +409,14 @@ pub(crate) fn build_detail_view(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>)
     body = body.child(build_version_history_card(s, k, detail));
 
     body
+}
+
+fn canonical_entry_uri(slug: &str, kind: VaultSecretKind, path: &str) -> Option<String> {
+    let slug = vaelguard_core::VaultSlug::parse(slug).ok()?;
+    let path = vaelguard_core::VaultPath::parse(path).ok()?;
+    vaelguard_core::VgUri::new(slug, kind, path, None)
+        .ok()
+        .map(|uri| uri.to_string())
 }
 
 fn build_detail_move_card(
@@ -2396,5 +2431,21 @@ impl DesktopApp {
             Ok(_) => self.set_info("Generated next HOTP code (counter persisted)."),
             Err(e) => self.set_error(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_uri_includes_kind_and_path() {
+        assert_eq!(
+            canonical_entry_uri("work", VaultSecretKind::Login, "team/service").as_deref(),
+            Some("vg://work/logins/team/service")
+        );
+        assert!(
+            canonical_entry_uri("invalid slug", VaultSecretKind::Login, "team/service").is_none()
+        );
     }
 }

@@ -85,7 +85,7 @@ fn save_craft_screenshot(
             .iter()
             .any(|pixel| pixel.as_slice() != &pixels[..4])
     );
-    let directory = std::path::Path::new("/home/dev/work/tmp/vaelguard/desktop-screenshots");
+    let directory = std::path::Path::new("/home/dev/work/tmp/vaelguard/desktop-v2-screenshots");
     std::fs::create_dir_all(directory).unwrap();
     let mut png = png::Encoder::new(
         std::fs::File::create(directory.join(name)).unwrap(),
@@ -329,6 +329,20 @@ async fn desktop_kdbx_roundtrip_and_metadata_facets() {
         refreshes,
         "facets must not query or decrypt"
     );
+    let other_vault = backend
+        .create_vault("other", "Other", None, VaultKind::Personal)
+        .await
+        .unwrap()
+        .id;
+    backend.select_vault(other_vault).await.unwrap();
+    backend.set_search_query("archive");
+    assert!(backend.secrets().is_empty());
+    backend.set_search_all_vaults(true).await.unwrap();
+    assert_eq!(backend.secrets().len(), 1);
+    assert_eq!(backend.secrets()[0].vault_id, vault);
+    backend.set_search_all_vaults(false).await.unwrap();
+    assert!(backend.secrets().is_empty());
+    backend.select_vault(vault).await.unwrap();
     backend.set_search_query("no matches");
     backend
         .export_kdbx(
