@@ -1,0 +1,692 @@
+//! The same named policy model gates memory and KDBX mounted stores.
+#![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines)]
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode, header},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http_body_util::BodyExt as _;
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+use vaelguard_core::{Id, KeyBytes};
+use vaelguard_remote::{
+    KdbxBundle, KdbxCredentialsInput, KdbxEntry, SecretBytes, export_bytes, import_bytes,
+    server_limits,
+};
+use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
+
+struct Client {
+    app: Router,
+    session: String,
+    csrf: String,
+}
+impl Client {
+    fn new(app: Router) -> Self {
+        Self {
+            app,
+            session: String::new(),
+            csrf: String::new(),
+        }
+    }
+    async fn raw(&mut self, method: Method, path: &str, body: Value) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .header("host", "127.0.0.1:8787")
+            .header("content-type", "application/json")
+            .header(
+                "cookie",
+                format!(
+                    "neotales.session={}; neotales.csrf={}",
+                    self.session, self.csrf
+                ),
+            );
+        if method != Method::GET {
+            req = req
+                .header("origin", "http://127.0.0.1:8787")
+                .header("x-csrf-token", &self.csrf);
+        }
+        let response = self
+            .app
+            .clone()
+            .oneshot(
+                req.body(Body::from(if body.is_null() {
+                    String::new()
+                } else {
+                    body.to_string()
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        for cookie in response.headers().get_all(header::SET_COOKIE) {
+            let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+            if let Some(v) = pair.strip_prefix("neotales.session=") {
+                self.session = v.into();
+            }
+            if let Some(v) = pair.strip_prefix("neotales.csrf=") {
+                self.csrf = v.into();
+            }
+        }
+        if path.starts_with("/api/v1") {
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let status = response.status();
+        (
+            status,
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+    async fn req(&mut self, method: Method, path: &str, body: Value, status: StatusCode) -> Value {
+        let (actual, bytes) = self.raw(method, path, body).await;
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert_eq!(actual, status, "{path}: {value}");
+        value
+    }
+    async fn login(&mut self, email: &str) {
+        self.raw(Method::GET, "/session", Value::Null).await;
+        self.req(
+            Method::POST,
+            "/sign-in",
+            json!({"email":email,"password":"remote-fixture-passphrase-123"}),
+            StatusCode::OK,
+        )
+        .await;
+    }
+}
+fn rule(targets: Value, ids: Value, caps: Value) -> Value {
+    let mut rule = json!({"effect":"allow","path_patterns":[],"kinds":["*"]});
+    rule["targets"] = targets;
+    rule["entry_ids"] = ids;
+    rule["capabilities"] = caps;
+    rule
+}
+async fn member(admin: &mut Client, email: &str) -> (Value, Value) {
+    let u = admin
+        .req(
+            Method::POST,
+            "/sign-up",
+            json!({"email":email,"password":"remote-fixture-passphrase-123"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let id = u["user"]["id"].clone();
+    let m = admin
+        .req(
+            Method::POST,
+            "/memberships",
+            json!({"user_id":id,"status":"active"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            &format!("/api/v1/members/{}/roles", id.as_str().unwrap()),
+            json!({"role":"member"}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    (id, m["id"].clone())
+}
+fn fixture(password: &str) -> Vec<u8> {
+    let mut bundle = KdbxBundle::new("Remote fixture");
+    for path in ["x", "y", "a", "b", "z", "hidden/entry"] {
+        let mut entry = KdbxEntry::new(path);
+        entry.id = *Id::now_v7().as_bytes();
+        entry.username = "fixture-user".into();
+        entry.password = Some(SecretBytes::from_slice(b"fixture-value"));
+        bundle.upsert(path, entry).unwrap();
+    }
+    export_bytes(&bundle, &KdbxCredentialsInput::password_only(password)).unwrap()
+}
+
+#[tokio::test]
+async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
+    // USER is a public OS username, used solely as a deterministic non-secret
+    // environment fixture; tests never mutate process environment.
+    let password = std::env::var("USER").expect("test runner supplies USER");
+    let data = fixture(&password);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("fixture.kdbx");
+    std::fs::write(&disk, &data).unwrap();
+    let objects = std::sync::Arc::new(tokio::sync::RwLock::new(data.clone()));
+    let object_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let object_app = Router::new().route(
+        "/vault.kdbx",
+        axum::routing::get({
+            let objects = objects.clone();
+            let object_reads = object_reads.clone();
+            move || {
+                let objects = objects.clone();
+                let object_reads = object_reads.clone();
+                async move {
+                    object_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    objects.read().await.clone()
+                }
+            }
+        })
+        .put({
+            let objects = objects.clone();
+            move |body: axum::body::Bytes| {
+                let objects = objects.clone();
+                async move {
+                    *objects.write().await = body.to_vec();
+                    StatusCode::NO_CONTENT
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let object_url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, object_app).await.unwrap();
+    });
+    let mut config = ServerConfig::default();
+    config.rate_limits.enabled = false;
+    for (name, kind) in [
+        ("memory", "memory"),
+        ("disk", "kdbx_disk"),
+        ("database", "kdbx_db"),
+        ("large", "kdbx_db"),
+        ("object", "kdbx_object"),
+        ("readonly", "memory"),
+    ] {
+        config.backends.push(ExternalBackendSettings {
+            name: name.into(),
+            kind: kind.into(),
+            allow_writes: name != "readonly",
+            credential_env: Some("USER".into()),
+            kdbx_path: (kind == "kdbx_disk").then(|| disk.clone()),
+            object_url: (kind == "kdbx_object").then(|| object_url.clone()),
+            allow_http_loopback: true,
+            ..Default::default()
+        });
+    }
+    let built = app_with_handles(
+        Settings::new(dir.path().join("server.sqlite"))
+            .with_key([19; 32])
+            .with_admin("owner@remote.test", "remote-fixture-passphrase-123")
+            .with_initial_vault_kek(KeyBytes::new([23; 32]))
+            .with_server_config(config),
+    )
+    .await
+    .unwrap();
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@remote.test").await;
+    let (user, _) = member(&mut admin, "user@remote.test").await;
+    let (_, membership) = member(&mut admin, "group@remote.test").await;
+    let group = admin
+        .req(
+            Method::POST,
+            "/groups",
+            json!({"name":"remote-readers"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            &format!("/groups/{}/members", group["id"].as_str().unwrap()),
+            json!({"membership_id":membership}),
+            StatusCode::NO_CONTENT,
+        )
+        .await;
+    let root = json!({"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal","write","delete"]))]});
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"root","document":root,"bind_caller":true}),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/backends/database/kdbx",
+            json!({"bytes":STANDARD.encode(&data),"password":password}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let mut large_bundle = KdbxBundle::new("Body limit fixture");
+    let mut attachment = vec![0u8; 300 * 1024];
+    getrandom::fill(&mut attachment).unwrap();
+    let mut large_entry = KdbxEntry::new("entry");
+    large_entry.id = *Id::now_v7().as_bytes();
+    large_entry
+        .attachments
+        .push(vaelguard_remote::KdbxAttachment {
+            name: "public-random-fixture".into(),
+            bytes: SecretBytes::from_slice(&attachment),
+        });
+    large_bundle.upsert("entry", large_entry).unwrap();
+    let large_bytes = export_bytes(
+        &large_bundle,
+        &KdbxCredentialsInput::password_only(password.as_bytes()),
+    )
+    .unwrap();
+    assert!(large_bytes.len() > 256 * 1024);
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/backends/large/kdbx",
+            json!({"bytes":STANDARD.encode(&large_bytes),"password":password}),
+            StatusCode::CREATED,
+        )
+        .await;
+    for backend in ["memory", "readonly"] {
+        if backend == "readonly" {
+            continue;
+        }
+        for path in ["x", "y", "a", "b", "z"] {
+            admin
+                .req(
+                    Method::PUT,
+                    &format!("/api/v1/backends/{backend}/items/{path}"),
+                    json!({"value":"fixture-value"}),
+                    StatusCode::NO_CONTENT,
+                )
+                .await;
+        }
+    }
+    let targets = json!([
+        "backend:memory",
+        "backend:disk",
+        "backend:database",
+        "backend:object",
+        "backend:readonly"
+    ]);
+    let document = json!({"version":1,"rules":[
+        rule(targets.clone(),json!(["x","y"]),json!(["read"])),
+        rule(targets,json!(["a","b"]),json!(["read","write"]))
+    ]});
+    let policy = admin
+        .req(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"entry-access","document":document}),
+            StatusCode::CREATED,
+        )
+        .await;
+    for binding in [
+        json!({"principal_kind":"user","principal_id":user}),
+        json!({"principal_kind":"group","principal_id":group["id"]}),
+    ] {
+        admin
+            .req(
+                Method::POST,
+                &format!(
+                    "/api/v1/policies/{}/bindings",
+                    policy["id"].as_str().unwrap()
+                ),
+                binding,
+                StatusCode::CREATED,
+            )
+            .await;
+    }
+    for email in ["user@remote.test", "group@remote.test"] {
+        let mut client = Client::new(built.router.clone());
+        client.login(email).await;
+        for backend in ["memory", "disk", "database", "object"] {
+            let list = client
+                .req(
+                    Method::GET,
+                    &format!("/api/v1/backends/{backend}/items"),
+                    Value::Null,
+                    StatusCode::OK,
+                )
+                .await;
+            let mut paths = list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["path"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            paths.sort_unstable();
+            assert_eq!(paths, ["a", "b", "x", "y"]);
+            for path in ["x", "y", "a", "b"] {
+                let meta = client
+                    .req(
+                        Method::GET,
+                        &format!("/api/v1/backends/{backend}/items/{path}"),
+                        Value::Null,
+                        StatusCode::OK,
+                    )
+                    .await;
+                assert!(meta.get("value").is_none());
+                client
+                    .req(
+                        Method::POST,
+                        &format!("/api/v1/backends/{backend}/items/{path}/reveal"),
+                        Value::Null,
+                        StatusCode::FORBIDDEN,
+                    )
+                    .await;
+            }
+            for path in ["z", "hidden/entry", "missing"] {
+                for (method, suffix) in [
+                    (Method::GET, ""),
+                    (Method::POST, "/reveal"),
+                    (Method::PUT, ""),
+                    (Method::DELETE, ""),
+                ] {
+                    client
+                        .req(
+                            method,
+                            &format!("/api/v1/backends/{backend}/items/{path}{suffix}"),
+                            json!({"value":"fixture-update"}),
+                            StatusCode::FORBIDDEN,
+                        )
+                        .await;
+                }
+            }
+            client
+                .req(
+                    Method::PUT,
+                    &format!("/api/v1/backends/{backend}/items/x"),
+                    json!({"value":"fixture-update"}),
+                    StatusCode::FORBIDDEN,
+                )
+                .await;
+            client
+                .req(
+                    Method::PUT,
+                    &format!("/api/v1/backends/{backend}/items/a"),
+                    json!({"value":"fixture-update"}),
+                    StatusCode::NO_CONTENT,
+                )
+                .await;
+        }
+        client
+            .req(
+                Method::PUT,
+                "/api/v1/backends/readonly/items/a",
+                json!({"value":"fixture-update"}),
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+        client
+            .req(
+                Method::DELETE,
+                "/api/v1/backends/readonly/items/a",
+                Value::Null,
+                StatusCode::FORBIDDEN,
+            )
+            .await;
+    }
+    for backend in ["memory", "disk", "database", "object"] {
+        admin
+            .req(
+                Method::POST,
+                &format!("/api/v1/backends/{backend}/items/x/reveal"),
+                Value::Null,
+                StatusCode::OK,
+            )
+            .await;
+        admin
+            .req(
+                Method::PUT,
+                &format!("/api/v1/backends/{backend}/items/temporary"),
+                json!({"value":"fixture-update"}),
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+        admin
+            .req(
+                Method::DELETE,
+                &format!("/api/v1/backends/{backend}/items/temporary"),
+                Value::Null,
+                StatusCode::NO_CONTENT,
+            )
+            .await;
+        admin
+            .req(
+                Method::GET,
+                &format!("/api/v1/backends/{backend}/items/temporary"),
+                Value::Null,
+                StatusCode::NOT_FOUND,
+            )
+            .await;
+    }
+    admin
+        .req(
+            Method::PUT,
+            "/api/v1/backends/readonly/items/a",
+            json!({"value":"fixture-update"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    admin
+        .req(
+            Method::DELETE,
+            "/api/v1/backends/readonly/items/a",
+            Value::Null,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    let row = built
+        .vault_state
+        .ext
+        .remote_blobs()
+        .get(built.vault_state.tenant_id, "database")
+        .await
+        .unwrap();
+    assert!(row.blob_cipher.starts_with(b"VG01"));
+    assert_ne!(row.blob_cipher, data);
+    assert!(
+        !row.blob_cipher
+            .windows(b"fixture-value".len())
+            .any(|w| w == b"fixture-value")
+    );
+    assert!(
+        !row.passphrase_cipher
+            .windows(password.len())
+            .any(|w| w == password.as_bytes())
+    );
+
+    let native = admin
+        .req(
+            Method::POST,
+            "/api/v1/vaults",
+            json!({"slug":"native","name":"Native","encryption_mode":"server_sealed"}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let vault_id = native["id"].as_str().unwrap();
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/kdbx/import",
+            json!({"vault_id":vault_id,"bytes":STANDARD.encode(&data),"password":password}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let (status, output) = admin
+        .raw(
+            Method::POST,
+            "/api/v1/kdbx/export",
+            json!({"vault_id":vault_id,"password":"export-fixture"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let bundle = import_bytes(
+        &output,
+        &KdbxCredentialsInput::password_only(b"export-fixture"),
+        &server_limits(),
+    )
+    .unwrap();
+    assert_eq!(bundle.list().len(), 6);
+    assert_eq!(
+        bundle.get("x").unwrap().password_text(),
+        Some("fixture-value")
+    );
+    let deny = json!({"version":1,"rules":[{"effect":"deny","targets":[format!("vault:{vault_id}")],"entry_ids":[],"path_patterns":["hidden/**"],"kinds":["*"],"capabilities":["reveal"]}]});
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"export-deny","document":deny,"bind_caller":true}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let (status, output) = admin
+        .raw(
+            Method::POST,
+            "/api/v1/kdbx/export",
+            json!({"vault_id":vault_id,"password":"export-fixture"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        import_bytes(
+            &output,
+            &KdbxCredentialsInput::password_only(b"export-fixture"),
+            &server_limits()
+        )
+        .unwrap()
+        .list()
+        .len(),
+        5
+    );
+    let reads_before = object_reads.load(std::sync::atomic::Ordering::SeqCst);
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"no-object-path-readable","bind_caller":true,
+        "document":{"version":1,"rules":[{"effect":"deny","targets":["backend:object"],
+            "entry_ids":[],"path_patterns":["**"],"kinds":["*"],"capabilities":["read"]}]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .req(
+            Method::GET,
+            "/api/v1/backends/object/items",
+            Value::Null,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    assert_eq!(
+        object_reads.load(std::sync::atomic::Ordering::SeqCst),
+        reads_before
+    );
+
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/system/lock",
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    admin
+        .req(
+            Method::GET,
+            "/api/v1/backends/database/items/x",
+            Value::Null,
+            StatusCode::SERVICE_UNAVAILABLE,
+        )
+        .await;
+    admin
+        .req(
+            Method::GET,
+            "/api/v1/audit/verify",
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    task.abort();
+}
+
+struct CountedBackend(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+#[async_trait::async_trait]
+impl vaelguard_server::ExternalSecretBackend for CountedBackend {
+    fn name(&self) -> &'static str {
+        "counted"
+    }
+    fn kind(&self) -> &'static str {
+        "memory"
+    }
+    async fn resolve(
+        &self,
+        _path: &str,
+        _field: Option<&str>,
+    ) -> Result<zeroize::Zeroizing<String>, vaelguard_server::BackendError> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(zeroize::Zeroizing::new("public-test-fixture".into()))
+    }
+}
+
+#[tokio::test]
+async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let built = app_with_handles(
+        Settings::new(dir.path().join("counted.sqlite"))
+            .with_key([51; 32])
+            .with_initial_vault_kek(KeyBytes::new([52; 32]))
+            .with_admin("owner@remote.test", "remote-fixture-passphrase-123")
+            .with_external_backend(std::sync::Arc::new(CountedBackend(calls.clone()))),
+    )
+    .await
+    .unwrap();
+    let mut admin = Client::new(built.router);
+    admin.login("owner@remote.test").await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://counted/secrets/x"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    admin.req(Method::POST,"/api/v1/policies",json!({"name":"root","bind_caller":true,
+        "document":{"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal"]))]}}),StatusCode::CREATED).await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://counted/secrets/x"}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"deny","bind_caller":true,
+        "document":{"version":1,"rules":[{"effect":"deny","targets":["backend:counted"],
+            "entry_ids":["x"],"path_patterns":[],"kinds":["secret"],"capabilities":["reveal"]}]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://counted/secrets/x"}),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://counted/keys/x"}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -51,6 +51,10 @@ fn managed_objects() -> Vec<String> {
         out.push(blueprint.name().to_owned());
         out.extend(blueprint.index_names().map(str::to_owned));
     }
+    for blueprint in crate::ext::remote::blueprints() {
+        out.push(blueprint.name().to_owned());
+        out.extend(blueprint.index_names().map(str::to_owned));
+    }
     out
 }
 
@@ -63,6 +67,7 @@ pub fn vault_migrations() -> Result<Migrations, neotales_migration_sqlite::Error
         .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
     let mut all = vec![v1];
     all.extend(crate::ext::access::migrations(Dialect::Sqlite));
+    all.extend(crate::ext::remote::migrations(Dialect::Sqlite));
     Migrations::new(all).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
@@ -154,7 +159,7 @@ mod tests {
             .await
             .expect("metadata")
             .expect("singleton");
-        assert_eq!(row.read::<i64>("schema_version").expect("version"), 4);
+        assert_eq!(row.read::<i64>("schema_version").expect("version"), 5);
         assert_eq!(row.read::<i64>("min_reader_version").expect("reader"), 3);
         for table in crate::ext::access::TABLES {
             session

@@ -247,7 +247,8 @@ impl Default for LoggingSettings {
 /// Explicitly configured external secret backend behind `vg://` proxy/sync.
 ///
 /// Only configured backends are reachable; requests can NEVER specify arbitrary network URLs.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
 pub struct ExternalBackendSettings {
     /// Logical backend name referenced by vault mount/slug (`1..=64` `[a-z0-9-]`).
     pub name: String,
@@ -262,6 +263,37 @@ pub struct ExternalBackendSettings {
     /// Whether write-through mutations are permitted (`false` = read-only by default).
     #[serde(default)]
     pub allow_writes: bool,
+    /// Optional object provider (`memory`, `http_bearer`, or `s3`).
+    pub provider: Option<String>,
+    /// Vault KV mount or object key.
+    pub mount: Option<String>,
+    /// AWS region.
+    pub region: Option<String>,
+    /// GCP or Infisical project.
+    pub project: Option<String>,
+    /// Vault namespace or Infisical environment.
+    pub namespace: Option<String>,
+    /// Infisical path.
+    pub secret_path: Option<String>,
+    /// Configured object endpoint.
+    pub object_url: Option<String>,
+    /// Local KDBX file.
+    pub kdbx_path: Option<PathBuf>,
+    /// Password or provider bearer environment name.
+    pub credential_env: Option<String>,
+    /// Optional key-file bytes environment name.
+    pub keyfile_env: Option<String>,
+    /// Object bearer environment name, separate from KDBX password.
+    pub object_credential_env: Option<String>,
+    /// S3 access-key environment name.
+    pub access_key_env: Option<String>,
+    /// S3 secret-key environment name.
+    pub secret_key_env: Option<String>,
+    /// S3 temporary session-token environment name.
+    pub session_token_env: Option<String>,
+    /// Explicit numeric-loopback plaintext test flag; never deserialized.
+    #[serde(skip)]
+    pub allow_http_loopback: bool,
 }
 
 /// Outbound agent credential-injection HTTP proxy configuration (`POST /api/v1/agent/proxy`).
@@ -482,16 +514,44 @@ impl ServerConfig {
             if vaelguard_core::VaultSlug::parse(&backend.name).is_err() {
                 return Err("external backend name must be a valid lowercase slug".to_owned());
             }
-            if !matches!(backend.kind.as_str(), "memory" | "http_json") {
-                return Err("external backend kind must be 'memory' or 'http_json'".to_owned());
+            if !matches!(
+                backend.kind.as_str(),
+                "memory"
+                    | "http_json"
+                    | "vault"
+                    | "aws"
+                    | "azure"
+                    | "gcp"
+                    | "infisical"
+                    | "kdbx_disk"
+                    | "kdbx_db"
+                    | "kdbx_object"
+            ) {
+                return Err("invalid external backend kind".to_owned());
             }
-            if let Some(url) = &backend.endpoint_url {
-                validate_outbound_url(url, "backend endpoint_url")?;
-            }
-            if let Some(env_name) = &backend.auth_token_env
-                && !valid_env_var_name(env_name)
+            for url in [&backend.endpoint_url, &backend.object_url]
+                .into_iter()
+                .flatten()
             {
-                return Err("backend auth_token_env must be a valid env var name".to_owned());
+                validate_outbound_url(url, "backend endpoint")?;
+                vaelguard_remote::object_store::validate_url(url, backend.allow_http_loopback)
+                    .map_err(|_| "invalid backend endpoint")?;
+            }
+            for name in [
+                &backend.auth_token_env,
+                &backend.credential_env,
+                &backend.keyfile_env,
+                &backend.object_credential_env,
+                &backend.access_key_env,
+                &backend.secret_key_env,
+                &backend.session_token_env,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !valid_env_var_name(name) {
+                    return Err("invalid backend credential environment name".into());
+                }
             }
         }
 

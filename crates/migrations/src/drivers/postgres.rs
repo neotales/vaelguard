@@ -49,6 +49,7 @@ fn managed_objects() -> Vec<(&'static str, &'static str)> {
     VAULT_TABLE_NAMES
         .iter()
         .chain(crate::ext::access::TABLES.iter())
+        .chain(crate::ext::remote::TABLES.iter())
         .map(|table| (SCHEMA_NAME, *table))
         .collect()
 }
@@ -62,6 +63,7 @@ pub fn vault_migrations() -> Result<Migrations, neotales_migration_postgres::Err
         .map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)?;
     let mut all = vec![v1];
     all.extend(crate::ext::access::migrations(Dialect::Postgres));
+    all.extend(crate::ext::remote::migrations(Dialect::Postgres));
     Migrations::new(all).map_err(|_| neotales_migration_postgres::Error::InvalidDefinitions)
 }
 

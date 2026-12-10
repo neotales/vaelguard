@@ -616,12 +616,27 @@ pub(super) async fn list_backends(
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    Json(json!({ "backends": state.backends.summaries() })).into_response()
+    let mut backends = state.ext.remotes.summaries();
+    backends.extend(
+        state
+            .backends
+            .summaries()
+            .into_iter()
+            .filter(|b| state.ext.remotes.get(&b.name).is_none()),
+    );
+    Json(json!({ "backends": backends })).into_response()
 }
 
 #[derive(Deserialize)]
 struct ResolveVgUriRequest {
     uri: String,
+}
+
+#[derive(Serialize)]
+struct ExternalResolved {
+    source: &'static str,
+    backend: String,
+    value: vaelguard_core::api::WireSecretText,
 }
 
 /// `POST /api/v1/vg/resolve` — parse canonical `vg://` URI, enforce authorization BEFORE
@@ -647,8 +662,66 @@ pub(super) async fn post_vg_resolve(
         Err(resp) => return resp,
     };
 
+    if state.ext.remotes.get(parsed.vault_slug.as_str()).is_some() {
+        if !caller.is_admin {
+            return fail(StatusCode::FORBIDDEN, "forbidden");
+        }
+        let kind = match parsed.kind {
+            vaelguard_core::VaultSecretKind::Secret => vaelguard_remote::RemoteKind::Secret,
+            vaelguard_core::VaultSecretKind::Certificate => vaelguard_remote::RemoteKind::Cert,
+            vaelguard_core::VaultSecretKind::Key => vaelguard_remote::RemoteKind::Key,
+            _ => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
+        };
+        if let Err(resp) = super::authz::require_access(
+            &state,
+            &caller,
+            &super::remote_items::request(
+                parsed.vault_slug.as_str(),
+                kind,
+                Some(parsed.path.as_str()),
+                vaelguard_access::AccessCapability::Reveal,
+            ),
+            vaelguard_access::EmptyPolicy::Deny,
+        )
+        .await
+        {
+            return resp;
+        }
+        if parsed.field.is_some() {
+            return fail(StatusCode::BAD_REQUEST, "invalid_input");
+        }
+        let driver =
+            match super::remote_items::store(&state, &caller, parsed.vault_slug.as_str()).await {
+                Ok(s) => s,
+                Err(r) => return r,
+            };
+        let value = match driver.reveal(kind, parsed.path.as_str()).await {
+            Ok(v) => v,
+            Err(e) => return super::remote_items::remote_error(e),
+        };
+        if let Err(r) = super::remote_items::audit(&state, &caller, "backend.reveal").await {
+            return r;
+        }
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(ExternalResolved {
+                source: "external_backend",
+                backend: parsed.vault_slug.as_str().into(),
+                value: vaelguard_core::api::WireSecretText::from_str_slice(&value),
+            }),
+        )
+            .into_response();
+    }
+
     // 1. Check explicitly configured external backends first (admin-only anti-confused-deputy gate).
     if let Some(backend) = state.backends.get(parsed.vault_slug.as_str()) {
+        // The compatibility trait has no typed dispatch: it resolves secrets only.
+        if parsed.kind != vaelguard_core::VaultSecretKind::Secret {
+            return fail(StatusCode::BAD_REQUEST, "invalid_input");
+        }
+        if let Err(e) = vaelguard_remote::validate_path(parsed.path.as_str()) {
+            return super::remote_items::remote_error(e);
+        }
         if !caller.is_admin {
             let _ = record_denied_audit(
                 &state,
@@ -662,6 +735,27 @@ pub(super) async fn post_vg_resolve(
             .await;
             return fail(StatusCode::FORBIDDEN, "forbidden");
         }
+        let kind = match parsed.kind {
+            vaelguard_core::VaultSecretKind::Secret => vaelguard_remote::RemoteKind::Secret,
+            vaelguard_core::VaultSecretKind::Certificate => vaelguard_remote::RemoteKind::Cert,
+            vaelguard_core::VaultSecretKind::Key => vaelguard_remote::RemoteKind::Key,
+            _ => return fail(StatusCode::BAD_REQUEST, "invalid_input"),
+        };
+        if let Err(resp) = super::authz::require_access(
+            &state,
+            &caller,
+            &super::remote_items::request(
+                backend.name(),
+                kind,
+                Some(parsed.path.as_str()),
+                vaelguard_access::AccessCapability::Reveal,
+            ),
+            vaelguard_access::EmptyPolicy::Deny,
+        )
+        .await
+        {
+            return resp;
+        }
         let val = match backend
             .resolve(parsed.path.as_str(), parsed.field.as_deref())
             .await
@@ -673,7 +767,7 @@ pub(super) async fn post_vg_resolve(
                 return fail(StatusCode::BAD_GATEWAY, "backend_unavailable");
             }
         };
-        let _ = state
+        if let Err(error) = state
             .vault_store
             .append_audit(make_audit_input(
                 &caller,
@@ -685,13 +779,19 @@ pub(super) async fn post_vg_resolve(
                 Some(backend.name()),
                 now,
             ))
-            .await;
-        return Json(json!({
-            "source": "external_backend",
-            "backend": backend.name(),
-            "value": val.as_str(),
-        }))
-        .into_response();
+            .await
+        {
+            return map_store_error(error);
+        }
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(ExternalResolved {
+                source: "external_backend",
+                backend: backend.name().into(),
+                value: vaelguard_core::api::WireSecretText::from_str_slice(&val),
+            }),
+        )
+            .into_response();
     }
 
     // 2. Otherwise resolve from local `VaultStore` (requires unlocked KEK + VaultCapability::Reveal).

@@ -44,3 +44,7 @@ cargo fuzz run <target> -- -max_total_time=60
 
 A one-minute run is the local check. It is not a proof. A crash is a
 failure. Do not silence it with a corpus exception.
+`remote_store_inputs` exercises remote paths, object endpoint validation, S3 URI
+canonicalization, bounded HTTP secret JSON, and KDBX upload envelopes. It embeds
+no credential or object sample. Existing `kdbx_import_parser` and
+`key_import_parsers` cover the reused KDBX and key parsers.

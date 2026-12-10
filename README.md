@@ -45,6 +45,7 @@ compatibility re-exports; only migration execution needs dialect driver features
 - **Workspace libraries (`crates/`)**:
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
   [`vaelguard-migrations`](crates/migrations/README.md) (single owner of schemas, migrations, and triggers),
+  [`vaelguard-remote`](crates/remote/README.md) (policy-gated provider adapters and KDBX disk/DB/object integration),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
   [`vaelguard-store`](crates/store/README.md) (shared `VaultStore` engine, feature-gated SQLite & PostgreSQL drivers, and RAM-only `VGDB1` pool),
   [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
