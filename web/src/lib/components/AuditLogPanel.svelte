@@ -2,9 +2,9 @@
 	/**
 	 * Hash-chained `vault_audit` viewer filterable by vault.
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
 	import {
 		describeVaultError,
 		isLockedError,
@@ -13,7 +13,7 @@
 		type AuditEntryDto,
 		type AuditOutcome,
 		type VaultDto
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 
 	type Props = {
 		isAdmin: boolean;

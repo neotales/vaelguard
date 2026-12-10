@@ -5,11 +5,11 @@
 	 * - Admin user creation (`POST /sign-up`)
 	 * - Per-vault `vault_grant` ACL list, add, and revoke controls
 	 */
-	import { ApiError, createMembership, describe, signUp } from '$lib/api';
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
+	import { ApiError, createMembership, describe, signUp } from '#lib/api';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 	import {
 		assignMemberRole,
 		createGrant,
@@ -31,7 +31,7 @@
 		type RoleDto,
 		type VaultCapability,
 		type VaultDto
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 
 	type Props = {
 		me: MeResponseDto;

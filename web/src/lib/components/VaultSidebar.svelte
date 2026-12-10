@@ -2,10 +2,10 @@
 	/**
 	 * Sidebar listing accessible vaults with Create Vault form and Delete Vault action.
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 	import {
 		createVault,
 		deleteVault,
@@ -15,7 +15,7 @@
 		type EncryptionMode,
 		type VaultDto,
 		type VaultKind
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 
 	type Props = {
 		vaults: VaultDto[];

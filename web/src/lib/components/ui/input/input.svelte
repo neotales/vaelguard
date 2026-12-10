@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { cn, type WithElementRef } from '$lib/utils.js';
+	import { cn, type WithElementRef } from '#lib/utils.js';
 	import type { HTMLInputAttributes } from 'svelte/elements';
 
 	/** `value` is narrowed to strings so the field can be bound to page state. */

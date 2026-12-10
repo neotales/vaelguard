@@ -2,6 +2,46 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseAuthMode } from './api.ts';
 import { SecretBuffer, wipeBuffers } from './secret-buffer.ts';
+import { buildSearchQuery, policyDocument } from './search-helpers.ts';
+
+void test('global search serializes every supported filter and omits blanks', () => {
+	const query = buildSearchQuery({
+		q: ' api key ',
+		kind: 'key',
+		vault: 'vault 1',
+		backend: 'aws',
+		folder: 'root',
+		tag: 'team=ops',
+		status: 'live',
+		expiring_within_days: 14,
+		sort: 'expiry',
+		limit: 40
+	});
+	const params = new URLSearchParams(query);
+	assert.equal(params.get('q'), 'api key');
+	assert.equal(params.get('kind'), 'key');
+	assert.equal(params.get('vault'), 'vault 1');
+	assert.equal(params.get('backend'), 'aws');
+	assert.equal(params.get('folder'), 'root');
+	assert.equal(params.get('tag'), 'team=ops');
+	assert.equal(params.get('status'), 'live');
+	assert.equal(params.get('expiring_within_days'), '14');
+	assert.equal(params.get('sort'), 'expiry');
+	assert.equal(params.get('limit'), '40');
+	assert.equal(buildSearchQuery({ q: '  ' }), '');
+});
+
+void test('policy document helper returns an independent document', () => {
+	const source = {
+		targets: ['vault:ops'],
+		capabilities: ['vault:read_meta'],
+		path_patterns: ['prod/*']
+	};
+	const copy = policyDocument(source);
+	copy.targets.push('backend:aws');
+	assert.deepEqual(source.targets, ['vault:ops']);
+	assert.deepEqual(copy.path_patterns, ['prod/*']);
+});
 
 void test('SecretBuffer zeroizes borrowed bytes and rejects reads after wipe', () => {
 	const secret = SecretBuffer.fromUtf8('sample private value');

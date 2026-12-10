@@ -5,10 +5,10 @@
 	 * The password lives in component state only. It is never written
 	 * to storage, never logged, and is cleared once the request settles.
 	 */
-	import { ApiError, authMode, describe, signIn, type AuthMode } from '$lib/api';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
+	import { ApiError, authMode, describe, signIn, type AuthMode } from '#lib/api';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 
 	type Props = { onauthenticated: (email: string) => void };
 

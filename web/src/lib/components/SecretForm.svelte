@@ -6,10 +6,10 @@
 	 * Sensitive field values live only in component state and are cleared
 	 * immediately after submission or cancellation.
 	 */
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
-	import { encodeUtf8ToBase64, hexToBase64, parseOpenSshPublicKeyLine } from '$lib/secret-buffer';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
+	import { encodeUtf8ToBase64, hexToBase64, parseOpenSshPublicKeyLine } from '#lib/secret-buffer';
 	import {
 		createLink,
 		createTypedSecret,
@@ -27,7 +27,7 @@
 		type SshPrivateKeyDto,
 		type VaultPayloadDto,
 		type VaultSecretKind
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 
 	type KvRow = { id: number; name: string; value: string };
 	type CustomFieldRow = { id: number; name: string; kind: 'text' | 'hidden'; value: string };

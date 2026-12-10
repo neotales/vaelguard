@@ -3,10 +3,10 @@
 	 * Top application header bar: brand, vault lock status & DB mode,
 	 * signed-in identity + role badges, Lock button, theme toggle, and Sign Out.
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import type { Health } from '$lib/health';
-	import type { MeResponseDto, SystemStatusDto } from '$lib/vault-api';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import type { Health } from '#lib/health';
+	import type { MeResponseDto, SystemStatusDto } from '#lib/vault-api';
 
 	type Props = {
 		health: Health;

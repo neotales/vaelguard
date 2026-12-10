@@ -5,11 +5,11 @@
 	 * - Show-once raw key banner backed by `SecretBuffer` (wiped on dismiss/unmount)
 	 * - Table of existing keys with revoke action
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
-	import { copySecretToClipboard, SecretBuffer } from '$lib/secret-buffer';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
+	import { copySecretToClipboard, SecretBuffer } from '#lib/secret-buffer';
 	import {
 		API_KEY_SCOPES,
 		createApiKey,
@@ -18,7 +18,7 @@
 		listApiKeys,
 		revokeApiKey,
 		type ApiKeyMetaDto
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 
 	type Props = {
 		onannounce: (message: string) => void;
