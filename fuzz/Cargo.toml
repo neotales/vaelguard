@@ -24,6 +24,7 @@ vaelguard-server = { path = "../server" }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
 zeroize = { version = "=1.9.2", features = ["derive"] }
 vaelguard-import-kdbx = { path = "../crates/import-kdbx" }
+vaelguard-pki = { path = "../crates/pki" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -224,6 +225,13 @@ bench = false
 [[bin]]
 name = "kdbx_import_parser"
 path = "fuzz_targets/kdbx_import_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pki_untrusted_parser"
+path = "fuzz_targets/pki_untrusted_parser.rs"
 test = false
 doc = false
 bench = false

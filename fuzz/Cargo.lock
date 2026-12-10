@@ -6089,6 +6089,7 @@ dependencies = [
  "vaelguard-core",
  "vaelguard-daemon",
  "vaelguard-import-kdbx",
+ "vaelguard-pki",
  "vaelguard-seal",
  "vaelguard-server",
  "vaelguard-store",
@@ -6116,6 +6117,26 @@ dependencies = [
  "neotales-migration-sqlite",
  "vaelx-audit-sink-dbapi",
  "vaelx-laravel-dbapi",
+]
+
+[[package]]
+name = "vaelguard-pki"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "neotales-x509",
+ "p256",
+ "rcgen",
+ "rustls-pki-types",
+ "sha2 0.11.3",
+ "time",
+ "vaelguard-core",
+ "vaelguard-seal",
+ "x509-parser",
+ "yasna",
+ "zeroize",
 ]
 
 [[package]]
@@ -7098,6 +7119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282"
 dependencies = [
  "bit-vec",
+ "num-bigint 0.4.8",
  "time",
 ]
 
