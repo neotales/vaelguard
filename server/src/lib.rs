@@ -15,6 +15,7 @@ mod auth;
 pub mod backends;
 pub mod config;
 pub mod ext_state;
+pub mod jit_service;
 pub mod lifecycle;
 pub mod mfa_passkey;
 pub use vaelguard_migrations as migrations;
@@ -83,6 +84,7 @@ pub use quorum::{
 pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
 pub use tls::{load_rustls_server_config, serve_tls_with_shutdown};
 pub use vault_api::parse_composite_link_id;
+pub use vault_api::validate_jit_http_json;
 pub use vault_api::validate_pki_http_json;
 pub use vault_api::validate_upload_json;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};

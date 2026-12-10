@@ -16,6 +16,7 @@ path = "src/main.rs"
 embed-ui = ["dep:include_dir"]
 
 [dependencies]
+vaelguard-jit.workspace = true
 vaelguard-pki.workspace = true
 hex = "0.4"
 vaelguard-access.workspace = true

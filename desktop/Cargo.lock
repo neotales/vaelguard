@@ -8260,6 +8260,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelguard-jit"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "hmac 0.13.0",
+ "ipnet",
+ "neotales-dbapi",
+ "quick-xml 0.42.0",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "time",
+ "url",
+ "vaelguard-access",
+ "vaelguard-core",
+ "vaelguard-pki",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "vaelguard-migrations"
 version = "0.0.0-alpha.0"
 dependencies = [
@@ -8407,6 +8432,7 @@ dependencies = [
  "uuid",
  "vaelguard-access",
  "vaelguard-core",
+ "vaelguard-jit",
  "vaelguard-migrations",
  "vaelguard-pki",
  "vaelguard-remote",
@@ -8449,6 +8475,7 @@ dependencies = [
  "uuid",
  "vaelguard-access",
  "vaelguard-core",
+ "vaelguard-jit",
  "vaelguard-migrations",
  "vaelguard-seal",
  "zeroize",

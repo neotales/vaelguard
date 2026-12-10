@@ -3,6 +3,8 @@ use std::sync::Arc;
 
 /// Stable integration point for additive vault extensions.
 pub struct ServerExt {
+    /// Durable ephemeral credential orchestration and injectable providers.
+    pub jit: Arc<crate::jit_service::JitService>,
     /// Persistent SSH CA issuance/revocation for HTTP and JIT.
     pub ssh_ca: Arc<crate::pki_ssh_signer::ServerSshCaService>,
     /// Explicitly mounted remote stores; credentials are not cached here.
@@ -14,6 +16,11 @@ pub struct ServerExt {
 }
 
 impl ServerExt {
+    /// JIT metadata persistence.
+    #[must_use]
+    pub fn jit_store(&self) -> vaelguard_store::ext::jit::JitStore {
+        vaelguard_store::ext::jit::JitStore::new(Arc::clone(&self.pool), self.dialect)
+    }
     /// PKI persistence on the vault database.
     #[must_use]
     pub fn pki(&self) -> vaelguard_store::ext::pki::PkiStore {

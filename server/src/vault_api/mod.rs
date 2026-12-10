@@ -71,6 +71,7 @@ mod common;
 mod folders;
 mod identity;
 mod items;
+mod jit;
 mod kdbx_transfer;
 mod links_grants;
 mod pki;
@@ -101,6 +102,7 @@ use items::{
     restore_typed_secret_version, reveal_typed_secret, reveal_typed_secret_version,
     revoke_typed_key_secret, update_typed_secret,
 };
+pub use jit::validate_jit_http_json;
 pub use links_grants::parse_composite_link_id;
 use links_grants::{create_grant, create_link, delete_grant, delete_link, list_grants, list_links};
 pub use pki::validate_pki_http_json;
@@ -301,6 +303,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
     let vaults_router = mount_typed_routes(vaults_router)
         .merge(policies::router())
         .merge(pki::router())
+        .merge(jit::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_unlocked_middleware,
