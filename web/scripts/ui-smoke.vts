@@ -1,6 +1,11 @@
 // Isolated browser smoke test against synthetic API fixtures; never contacts a vault.
-// Run after the static build: node scripts/ui-smoke.mjs
+// Run after the static build: vjs scripts/ui-smoke.vts
 import assert from 'node:assert/strict';
+import process from 'node:process';
+import { Buffer } from 'node:buffer';
+import { setTimeout, clearTimeout } from 'node:timers';
+import { URL } from 'node:url';
+import { connectWebSocket, stopProcess } from './cdp.vts';
 import { createServer } from 'node:http';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { resolve, extname } from 'node:path';
@@ -194,8 +199,7 @@ try {
 		});
 		browser.once('error', reject);
 	});
-	socket = new WebSocket(endpoint);
-	await once(socket, 'open');
+	socket = await connectWebSocket(endpoint);
 	let sequence = 0;
 	const pending = new Map();
 	const exceptions = [];
@@ -344,6 +348,6 @@ try {
 	);
 } finally {
 	socket?.close();
-	browser.kill();
+	await stopProcess(browser);
 	server.close();
 }

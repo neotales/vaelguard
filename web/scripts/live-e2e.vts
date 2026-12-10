@@ -1,15 +1,19 @@
 // Real Chromium -> embedded SvelteKit -> Axum -> disposable SQLite. No route mocks.
 import assert from 'node:assert/strict';
+import process from 'node:process';
+import { connectWebSocket, stopProcess } from './cdp.vts';
+import { fetch } from 'vael:fetch';
+import { setTimeout, clearTimeout } from 'node:timers';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, URL } from 'node:url';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const target = join(repo, 'target');
+const target = process.env.CARGO_TARGET_DIR ?? join(repo, 'target');
 const home = await mkdtemp(join(tmpdir(), 'vaelguard-live-e2e-'));
 const password = 'DisposableWebPassword123!';
 let server;
@@ -25,18 +29,6 @@ const pending = new Map();
 let serverLogBytes = 0;
 let serverSpawnFailed = false;
 const securityErrors = [];
-
-async function stop(child) {
-	if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
-	const exited = once(child, 'exit');
-	child.kill('SIGTERM');
-	const timeout = setTimeout(() => child.kill('SIGKILL'), 5000);
-	try {
-		await exited;
-	} finally {
-		clearTimeout(timeout);
-	}
-}
 
 try {
 	// Always rebuild: include_dir must embed the current web/build, not stale assets.
@@ -87,9 +79,9 @@ try {
 		if (serverSpawnFailed) throw new Error('Live server spawn failed');
 		if (server.exitCode !== null) throw new Error(`Server exited (${server.exitCode})`);
 		try {
-			const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(1000) });
+			const response = await fetch(`${url}/health`, { allowPrivateIps: true, timeoutMs: 1000 });
 			if (response.ok) {
-				const health = await response.json();
+				const health = JSON.parse(await response.text());
 				assert.equal(health.vault, true);
 				assert.equal(health.locked, false);
 				ready = true;
@@ -126,8 +118,7 @@ try {
 			}
 		});
 	});
-	socket = new WebSocket(endpoint);
-	await once(socket, 'open');
+	socket = await connectWebSocket(endpoint);
 	let sequence = 0;
 	socket.addEventListener('message', ({ data }) => {
 		const message = JSON.parse(data);
@@ -414,7 +405,7 @@ try {
 } finally {
 	for (const callback of pending.values()) clearTimeout(callback.timeout);
 	socket?.close();
-	const cleanup = await Promise.allSettled([stop(browser), stop(server)]);
+	const cleanup = await Promise.allSettled([stopProcess(browser), stopProcess(server)]);
 	await rm(home, { recursive: true, force: true });
 	assert.ok(
 		cleanup.every((result) => result.status === 'fulfilled'),
