@@ -383,6 +383,105 @@ async fn member(admin: &mut Client, email: &str) -> (Value, Value) {
     (uid, m["id"].clone())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_shared_auth_writes_and_audit_flush_do_not_race_or_deadlock() {
+    concurrent_sqlite_auth_and_audit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_split_auth_writes_and_audit_flush_do_not_race_or_deadlock() {
+    concurrent_sqlite_auth_and_audit(true).await;
+}
+
+async fn concurrent_sqlite_auth_and_audit(split: bool) {
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Barrier, task::JoinSet};
+    use vaelx_audit_core::AuditRecord;
+
+    // Bound startup, requests, background flushing and final queries as well as
+    // task completion: a nested checkout on the one-connection pool must fail.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        const WORKERS: usize = 4;
+        const ROUNDS: usize = 24;
+        let dir = canonical_tempdir().unwrap();
+        let mut settings = Settings::new(dir.path().join("auth.sqlite"))
+            .with_key([41; 32])
+            .with_admin("owner@race.test", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([23; 32]));
+        if split {
+            settings = settings.with_vault_database(dir.path().join("vault.sqlite"));
+        }
+        let built = app_with_handles(settings).await.unwrap();
+        let mut admin = Client::new(built.router.clone());
+        admin.login("owner@race.test").await;
+        let barrier = Arc::new(Barrier::new(WORKERS + 1));
+        let mut tasks = JoinSet::new();
+        for worker in 0..WORKERS {
+            let (uid, _) = member(&mut admin, &format!("member-{worker}@race.test")).await;
+            let mut client = Client {
+                app: admin.app.clone(),
+                session: admin.session.clone(),
+                csrf: admin.csrf.clone(),
+            };
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let path = format!("/api/v1/members/{}/roles", uid.as_str().unwrap());
+                barrier.wait().await;
+                for _ in 0..ROUNDS {
+                    // Distinct members ensure each assignment inserts a row.
+                    // Removal also appends to the vault's transactional audit
+                    // chain, sharing the auth connection in shared-DB mode.
+                    client
+                        .req(
+                            Method::DELETE,
+                            &format!("{path}/member"),
+                            Value::Null,
+                            StatusCode::NO_CONTENT,
+                        )
+                        .await;
+                    client
+                        .req(
+                            Method::POST,
+                            &path,
+                            json!({"role":"member"}),
+                            StatusCode::NO_CONTENT,
+                        )
+                        .await;
+                }
+            });
+        }
+        let pipeline = Arc::clone(&built.audit_pipeline);
+        tasks.spawn(async move {
+            barrier.wait().await;
+            for _ in 0..WORKERS * ROUNDS {
+                pipeline
+                    .emit(AuditRecord::new("sqlite.concurrency.regression"))
+                    .await
+                    .unwrap();
+                // Force real background DbapiAuditSink writes during requests;
+                // do not depend on the default buffer's periodic flush timer.
+                pipeline.flush().await;
+            }
+        });
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        built.audit_pipeline.flush().await;
+        let row = built
+            .vault_state
+            .auth_fetch_first(
+                "SELECT COUNT(*) AS n FROM vaelx_audit_events WHERE name = 'sqlite.concurrency.regression'",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.read::<i64>("n").unwrap(), 96);
+    })
+    .await
+    .expect("SQLite auth writes and audit flushing must not deadlock");
+}
+
 #[tokio::test]
 async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
     let dir = canonical_tempdir().unwrap();
