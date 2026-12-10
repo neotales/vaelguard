@@ -4,6 +4,7 @@ import { fetch } from 'vael:fetch';
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { setTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
 import { resolveScriptArgv } from './lib.ts';
 

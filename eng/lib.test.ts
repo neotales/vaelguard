@@ -65,6 +65,7 @@ test('isMainModule finds the entry path even when env prefixes precede it', () =
 	const modulePath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'lib.ts');
 	const moduleUrl = pathToFileURL(modulePath).href;
 	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELGUARD_OFFLINE=1', modulePath]), true);
+	assert.equal(isMainModule(pathToFileURL(path.resolve('lib.ts')).href, ['vjs', 'lib.ts']), true);
 	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELGUARD_OFFLINE=1', '/repo/other.ts']), false);
 });
 

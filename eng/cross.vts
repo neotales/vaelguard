@@ -124,7 +124,8 @@ const VALID_COMPONENTS: readonly ComponentId[] = ['cli', 'gui', 'server'];
 const STASH_PREFIX = '/mnt/stash';
 
 function printHelp(): void {
-	console.log(`Usage: vjs eng/cross.vts [options]
+	console.log(`Usage: vjs cross
+       VAELGUARD_CROSS_ARGS="--target linux-amd64" vjs eng/cross.vts [options]
 
 Cross-compile Vaelguard binaries into local target/<triple>/<profile>/ and
 desktop/target/<triple>/<profile>/ (never inside /mnt/stash).
@@ -142,6 +143,17 @@ Options:
                            (also enabled by VAELGUARD_OFFLINE=1)
   --check-tools            Print installed rustup targets & cross-linkers for all 6 platforms
   -h, --help               Show this help message
+
+Environment:
+  VAELGUARD_CROSS_ARGS         Additional arguments (space-separated)
+  VAELGUARD_HELP               Show this help (truthy: 1, true, yes, on)
+  VAELGUARD_OFFLINE            Enable Cargo offline mode
+  VAELGUARD_CROSS_CHECK        Enable --check-tools
+  VAELGUARD_CROSS_TARGET       Set --target
+  VAELGUARD_CROSS_ONLY         Set --only
+  VAELGUARD_CROSS_OUT_DIR      Set --out-dir
+  VAELGUARD_CROSS_PROFILE      Set --profile
+  VAELGUARD_CROSS_WINDOWS_GNU  Enable --windows-gnu
 `);
 }
 

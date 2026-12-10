@@ -16,7 +16,8 @@ import {
 import type { StepResult } from './lib.ts';
 
 function printHelp(): void {
-	console.log(`Usage: vjs eng/build.vts [options]
+	console.log(`Usage: vjs build
+       VAELGUARD_BUILD_ARGS="--release --skip-web" vjs eng/build.vts [options]
 
 Options:
   --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
@@ -24,6 +25,14 @@ Options:
   --skip-web      Skip building web/ static assets
   --skip-desktop  Skip building desktop/ Rune application
   -h, --help      Show this help message
+
+Environment:
+  VAELGUARD_BUILD_ARGS  Additional arguments (space-separated)
+  VAELGUARD_HELP        Show this help (truthy: 1, true, yes, on)
+  VAELGUARD_OFFLINE     Enable Cargo offline mode
+  VAELGUARD_RELEASE     Enable --release
+  VAELGUARD_SKIP_WEB    Enable --skip-web
+  VAELGUARD_SKIP_DESKTOP Enable --skip-desktop
 `);
 }
 

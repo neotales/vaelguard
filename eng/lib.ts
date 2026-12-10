@@ -60,9 +60,8 @@ export function resolveScriptArgv(envArgsName?: string, argv: readonly string[] 
 /** Match this module against any script-like process argument. */
 export function isMainModule(moduleUrl: string, argv: readonly string[] = process.argv): boolean {
 	const modulePath = path.resolve(fileURLToPath(moduleUrl));
-	return argv.some((arg) =>
-		!arg.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(arg) &&
-		(path.isAbsolute(arg) || arg.includes('/')) && path.resolve(arg) === modulePath
+	return argv.slice(1).some((arg) =>
+		!arg.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(arg) && path.resolve(arg) === modulePath
 	);
 }
 
