@@ -80,7 +80,7 @@ impl fmt::Debug for DigestKey {
     }
 }
 
-/// How [`app`], [`app_with`], and [`crate::build_laravel_app`] find the database, the digest key,
+/// How `app`, `app_with`, and [`crate::build_laravel_app`] find the database, the digest key,
 /// the first administrator, and HTTP transport security policies.
 ///
 /// A key or administrator supplied here wins over the environment. The

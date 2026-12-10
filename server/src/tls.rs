@@ -67,7 +67,7 @@ pub fn load_rustls_server_config(
 }
 
 /// Serve `router` over native `rustls` TLS on `listener` until `shutdown` resolves, then drain
-/// active connections cleanly within [`TLS_DRAIN_TIMEOUT`].
+/// active connections cleanly within the configured TLS drain timeout.
 ///
 /// # Errors
 /// Returns an [`std::io::Error`] only on fatal listener accept errors.
