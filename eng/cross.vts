@@ -1,16 +1,19 @@
-import crypto from 'node:crypto';
+import process from 'node:process';
+import { createHash } from 'vael:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
+import { performance } from 'node:perf_hooks';
 import {
 	REPO_ROOT,
 	formatDuration,
 	hasOfflineFlag,
+	isTruthyEnv,
+	isMainModule,
 	printStepSummary,
 	runCapture,
 	runStep,
+	resolveScriptArgv,
 	tryFindBin
 } from './lib.ts';
 import type { StepResult } from './lib.ts';
@@ -121,7 +124,7 @@ const VALID_COMPONENTS: readonly ComponentId[] = ['cli', 'gui', 'server'];
 const STASH_PREFIX = '/mnt/stash';
 
 function printHelp(): void {
-	console.log(`Usage: node --experimental-strip-types eng/cross.ts [options]
+	console.log(`Usage: vjs eng/cross.vts [options]
 
 Cross-compile Vaelguard binaries into local target/<triple>/<profile>/ and
 desktop/target/<triple>/<profile>/ (never inside /mnt/stash).
@@ -338,7 +341,7 @@ function findCargoSubcommand(name: string): string | null {
 	}
 	const exeName = process.platform === 'win32' ? `${name}.exe` : name;
 	const candidates: string[] = [];
-	const rawCargoHome = process.env.CARGO_HOME?.trim();
+	const rawCargoHome = typeof process.env.CARGO_HOME === 'string' ? process.env.CARGO_HOME.trim() : '';
 	if (rawCargoHome) {
 		candidates.push(path.join(rawCargoHome, 'bin', exeName));
 	}
@@ -386,8 +389,8 @@ async function detectToolInventory(): Promise<ToolInventory> {
 		}
 	}
 
-	const rawSdkRoot = process.env.SDKROOT?.trim();
-	const rawOsxSdk = process.env.OSX_SDK?.trim();
+	const rawSdkRoot = typeof process.env.SDKROOT === 'string' ? process.env.SDKROOT.trim() : '';
+	const rawOsxSdk = typeof process.env.OSX_SDK === 'string' ? process.env.OSX_SDK.trim() : '';
 	let appleSdkRoot: string | null = null;
 	let appleSdkEnvVar: string | null = null;
 	if (rawSdkRoot && fs.existsSync(rawSdkRoot)) {
@@ -818,7 +821,7 @@ async function printCheckTools(windowsGnu: boolean): Promise<void> {
 }
 
 function sha256File(filePath: string): string {
-	const hash = crypto.createHash('sha256');
+	const hash = createHash('sha256');
 	hash.update(fs.readFileSync(filePath));
 	return hash.digest('hex');
 }
@@ -874,7 +877,17 @@ function copyAndChecksumArtifacts(
 	console.log(`    packaged -> ${path.relative(REPO_ROOT, targetOutDir) || targetOutDir} (SHA256SUMS.txt)`);
 }
 
-export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUARD_CROSS_ARGS')): Promise<void> {
+	const envArgs = [
+		...(isTruthyEnv(process.env.VAELGUARD_HELP) ? ['--help'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_CROSS_CHECK) ? ['--check-tools'] : []),
+		...(process.env.VAELGUARD_CROSS_TARGET ? ['--target', process.env.VAELGUARD_CROSS_TARGET] : []),
+		...(process.env.VAELGUARD_CROSS_ONLY ? ['--only', process.env.VAELGUARD_CROSS_ONLY] : []),
+		...(process.env.VAELGUARD_CROSS_OUT_DIR ? ['--out-dir', process.env.VAELGUARD_CROSS_OUT_DIR] : []),
+		...(process.env.VAELGUARD_CROSS_PROFILE ? ['--profile', process.env.VAELGUARD_CROSS_PROFILE] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_CROSS_WINDOWS_GNU) ? ['--windows-gnu'] : [])
+	];
+	argv = [...argv, ...envArgs];
 	const opts = parseCrossArgs(argv);
 	if (opts.help) {
 		printHelp();
@@ -962,9 +975,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	console.log(`\nCompleted ${opts.targets.length} target(s) in ${formatDuration(performance.now() - totalStart)}.`);
 }
 
-const isMain =
-	process.argv[1] !== undefined &&
-	path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
 	main().catch((err: unknown) => {

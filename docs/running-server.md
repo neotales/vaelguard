@@ -1,13 +1,14 @@
 # Running the server
 
 The container serves the embedded web UI and API on loopback by default. Install
-Docker with Compose v2 and `vjs` v0.0.0-alpha.11. From the repository root:
+Docker with Compose v2 and VaelJS `v0.0.0-alpha.13`. From the repository root,
+use the tasks from `vael.jsonc`:
 
 ```sh
-VAELGUARD_SERVER_ARGS='up --build' vjs eng/server.ts
-VAELGUARD_SERVER_ARGS='status' vjs eng/server.ts
-VAELGUARD_SERVER_ARGS='logs' vjs eng/server.ts
-VAELGUARD_SERVER_ARGS='down' vjs eng/server.ts
+vjs server:up
+vjs server:status
+vjs server:logs
+vjs server:down
 ```
 
 The first `up` creates `.vaelguard/server.env` with mode `0600` and prints the
@@ -18,13 +19,14 @@ reset an existing account. By default the vault starts locked; unlock it through
 the UI. An optional `VAELGUARD_VAULT_KEK` in the env file starts it unlocked;
 treat that key as highly sensitive.
 
-`vjs` alpha.11 rejects arguments after a script name before running the script;
-the environment variable above is the workaround. Options are separated by
-spaces; paths containing whitespace are not supported. For example:
+`vael.jsonc` also provides `server:build` and `server:dev`. For custom server
+options, set `VAELGUARD_SERVER_ARGS` inline before the `.vts` entrypoint. The
+scripts support direct `KEY=VALUE` assignments and space-delimited `*_ARGS`;
+paths containing whitespace are not supported. For example:
 
 ```sh
-VAELGUARD_SERVER_ARGS='up --db postgres --build --port 8888 --env-file .vaelguard/postgres.env' vjs eng/server.ts
-VAELGUARD_SERVER_ARGS='down --db postgres --port 8888 --env-file .vaelguard/postgres.env' vjs eng/server.ts
+VAELGUARD_SERVER_ARGS='up --db postgres --build --port 8888 --env-file .vaelguard/postgres.env' vjs eng/server.vts
+VAELGUARD_SERVER_ARGS='down --db postgres --port 8888 --env-file .vaelguard/postgres.env' vjs eng/server.vts
 ```
 
 Use `mysql` or `mariadb` in place of `postgres`. Use a separate env file for

@@ -1,0 +1,33 @@
+{
+  "name": "@neotales/vaelguard",
+  "version": "0.0.0-alpha.0",
+  "tasks": {
+    "build": "vjs eng/build.vts",
+    "build:offline": "VAELGUARD_OFFLINE=1 vjs eng/build.vts",
+    "build:release": "VAELGUARD_RELEASE=1 vjs eng/build.vts",
+    "cross": "vjs eng/cross.vts",
+    "cross:check": "VAELGUARD_CROSS_CHECK=1 vjs eng/cross.vts",
+    "test": "vjs eng/test.vts",
+    "test:offline": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
+    "verify": "vjs eng/test.vts",
+    "verify:offline": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
+    "demo": "vjs eng/demo.vts",
+    "demo:offline": "VAELGUARD_OFFLINE=1 vjs eng/demo.vts",
+    "demo:reset": "VAELGUARD_DEMO_RESET=1 vjs eng/demo.vts",
+    "demo:smoke": "VAELGUARD_OFFLINE=1 VAELGUARD_DEMO_SMOKE=1 vjs eng/demo.vts",
+    "server:up": "VAELGUARD_SERVER_ARGS='up' vjs eng/server.vts",
+    "server:down": "VAELGUARD_SERVER_ARGS='down' vjs eng/server.vts",
+    "server:status": "VAELGUARD_SERVER_ARGS='status' vjs eng/server.vts",
+    "server:logs": "VAELGUARD_SERVER_ARGS='logs' vjs eng/server.vts",
+    "server:build": "VAELGUARD_SERVER_ARGS='build' vjs eng/server.vts",
+    "server:dev": "VAELGUARD_SERVER_ARGS='dev' vjs eng/server.vts",
+    "web:check": { "command": "pnpm check", "cwd": "web" },
+    "web:lint": { "command": "pnpm lint", "cwd": "web" },
+    "web:build": { "command": "VAELGUARD_UI=static pnpm build", "cwd": "web" },
+    "web:test:unit": { "command": "pnpm test:unit", "cwd": "web" },
+    "web:test:smoke": { "command": "vjs scripts/ui-smoke.vts", "cwd": "web" },
+    "web:test:e2e": { "command": "vjs scripts/live-e2e.vts", "cwd": "web" },
+    "eng:test": "vjs test eng/lib.test.ts",
+    "all": { "dependencies": ["build"], "command": "vjs eng/test.vts" }
+  }
+}

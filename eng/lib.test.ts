@@ -1,0 +1,80 @@
+import { test } from 'vael:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+	buildPathEnv,
+	extractSetCookies,
+	formatDuration,
+	isMainModule,
+	isTruthyEnv,
+	parseFlags,
+	resolveScriptArgv
+} from './lib.ts';
+
+test('parseFlags separates switches, values, and positionals', () => {
+	const result = parseFlags(['--offline', '--target=linux', '-ab', 'file']);
+	assert.equal(result.flags.has('--offline'), true);
+	assert.equal(result.values.get('--target'), 'linux');
+	assert.equal(result.flags.has('-a'), true);
+	assert.equal(result.flags.has('-b'), true);
+	assert.deepEqual(result.positionals, ['file']);
+});
+
+test('buildPathEnv retains PATH and adds existing user tool directories once', () => {
+	const localBin = path.join(os.homedir(), '.local', 'bin');
+	const entries = buildPathEnv(localBin).split(path.delimiter);
+	assert.equal(entries.filter((entry) => entry === localBin).length, 1);
+	for (const dir of [path.join(os.homedir(), '.vael', 'bin'), path.join(os.homedir(), '.local', 'share', 'mise', 'shims')]) {
+		if (fs.existsSync(dir)) assert.equal(entries.includes(dir), true);
+	}
+});
+
+test('formatDuration uses milliseconds and seconds', () => {
+	assert.equal(formatDuration(12.4), '12ms');
+	assert.equal(formatDuration(1500), '1.50s');
+});
+
+test('isTruthyEnv accepts common truthy values and rejects falsey values', () => {
+	for (const value of ['1', ' true ', 'YES', 'on']) assert.equal(isTruthyEnv(value), true);
+	for (const value of [undefined, '', '0', 'false', 'no']) assert.equal(isTruthyEnv(value), false);
+});
+
+test('resolveScriptArgv removes VaelJS KEY=VALUE prefixes and combines configured args', () => {
+	assert.deepEqual(
+		resolveScriptArgv(undefined, ['vjs', 'VAELGUARD_OFFLINE=1', 'eng/build.vts', '--help']),
+		['--help']
+	);
+	const previous = process.env.VAELGUARD_TEST_ARGS;
+	process.env.VAELGUARD_TEST_ARGS = '--offline --skip-desktop';
+	try {
+		assert.deepEqual(resolveScriptArgv('VAELGUARD_TEST_ARGS', ['vjs', 'eng/test.vts']), [
+			'--offline',
+			'--skip-desktop'
+		]);
+	} finally {
+		if (previous === undefined) delete process.env.VAELGUARD_TEST_ARGS;
+		else process.env.VAELGUARD_TEST_ARGS = previous;
+	}
+});
+
+test('isMainModule finds the entry path even when env prefixes precede it', () => {
+	const modulePath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'lib.ts');
+	const moduleUrl = pathToFileURL(modulePath).href;
+	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELGUARD_OFFLINE=1', modulePath]), true);
+	assert.equal(isMainModule(moduleUrl, ['vjs', 'VAELGUARD_OFFLINE=1', '/repo/other.ts']), false);
+});
+
+test('extractSetCookies handles getSetCookie, plain headers and combined cookie strings', () => {
+	assert.deepEqual(extractSetCookies({
+		getSetCookie: () => ['neotales.csrf=a; Path=/', 'neotales.session=b; Path=/'],
+		get: () => null
+	} as unknown as Headers), ['neotales.csrf=a; Path=/', 'neotales.session=b; Path=/']);
+	assert.deepEqual(
+		extractSetCookies({ 'set-cookie': 'neotales.csrf=a; Path=/, neotales.session=b; Path=/' }),
+		['neotales.csrf=a; Path=/', 'neotales.session=b; Path=/']
+	);
+});

@@ -1,11 +1,18 @@
 import { spawn } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
+import { Buffer } from 'node:buffer';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
+import { fetch } from 'vael:fetch';
+import { isAvailable as unixSignalsAvailable, kill as unixKill } from 'vael:unix/signals';
 
 export const REPO_ROOT: string = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-export const MISE_SHIMS_DIR = '/home/dev/.local/share/mise/shims';
+export const MISE_SHIMS_DIR = path.join(os.homedir(), '.local', 'share', 'mise', 'shims');
 
 export interface ParsedFlags {
 	flags: Set<string>;
@@ -33,6 +40,59 @@ export interface CaptureResult {
 	stdout: string;
 	stderr: string;
 	durationMs: number;
+}
+
+/** Parse common truthy environment values. */
+export function isTruthyEnv(value: string | null | undefined): boolean {
+	return typeof value === 'string' && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
+}
+
+/** Get script arguments, excluding VaelJS KEY=VALUE prefixes. */
+export function resolveScriptArgv(envArgsName?: string, argv: readonly string[] = process.argv): string[] {
+	const scriptIndex = argv.findIndex((arg) => arg.endsWith('.vts') || arg.endsWith('.ts'));
+	const cliArgs = (scriptIndex >= 0 ? argv.slice(scriptIndex + 1) : argv.slice(2))
+		.filter((arg) => !/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(arg));
+	const envArgs = envArgsName ? (process.env[envArgsName] ?? '').trim().split(/\s+/).filter(Boolean) : [];
+	return [...envArgs, ...cliArgs];
+}
+
+/** Match this module against any script-like process argument. */
+export function isMainModule(moduleUrl: string, argv: readonly string[] = process.argv): boolean {
+	const modulePath = path.resolve(fileURLToPath(moduleUrl));
+	return argv.some((arg) =>
+		!arg.startsWith('-') && !/^[A-Za-z_][A-Za-z0-9_]*=.*/.test(arg) &&
+		(path.isAbsolute(arg) || arg.includes('/')) && path.resolve(arg) === modulePath
+	);
+}
+
+/** Extract cookies from the Response header interfaces exposed by supported runtimes. */
+export function extractSetCookies(headers: Headers | Record<string, unknown>): string[] {
+	const headerBag = headers as Headers & { getSetCookie?: () => string[] };
+	if (typeof headerBag.getSetCookie === 'function') {
+		const values = headerBag.getSetCookie();
+		if (values.length) return values;
+	}
+	const raw = typeof headerBag.get === 'function'
+		? headerBag.get('set-cookie')
+		: (headers as Record<string, unknown>)['set-cookie'] ?? (headers as Record<string, unknown>)['Set-Cookie'];
+	if (Array.isArray(raw)) return raw.filter((value): value is string => typeof value === 'string');
+	if (typeof raw === 'string') return raw.split(/,(?=\s*[^;,]+=)/).map((value) => value.trim());
+	return [];
+}
+
+/** Stop a child gracefully when Unix signals are available, then force-kill on timeout. */
+export async function stopChildProcess(child: ChildProcess, timeoutMs = 3000): Promise<void> {
+	if (child.exitCode !== null || child.signalCode !== null) return;
+	if (unixSignalsAvailable() && child.pid !== undefined) unixKill(child.pid, 'SIGTERM');
+	else child.kill();
+	await new Promise<void>((resolve) => {
+		const timer = setTimeout(resolve, timeoutMs);
+		child.once('exit', () => {
+			clearTimeout(timer);
+			resolve();
+		});
+	});
+	if (child.exitCode === null && child.signalCode === null) child.kill();
 }
 
 /** Parse CLI arguments into boolean flags (`--flag`), key-value pairs (`--key=val`), and positionals. */
@@ -72,20 +132,25 @@ export function hasOfflineFlag(parsed?: ParsedFlags): boolean {
 	if (parsed?.flags.has('--offline')) {
 		return true;
 	}
-	const raw = process.env.VAELGUARD_OFFLINE?.trim().toLowerCase();
+	const raw = typeof process.env.VAELGUARD_OFFLINE === 'string'
+		? process.env.VAELGUARD_OFFLINE.trim().toLowerCase()
+		: '';
 	return raw === '1' || raw === 'true';
 }
 
-/** Build a `PATH` string that includes `/home/dev/.local/share/mise/shims` if present. */
+/** Build a PATH including installed user-local tool directories when present. */
 export function buildPathEnv(basePath: string | undefined = process.env.PATH): string {
 	const entries = (basePath ?? '').split(path.delimiter).filter((p) => p.length > 0);
-	if (fs.existsSync(MISE_SHIMS_DIR) && !entries.includes(MISE_SHIMS_DIR)) {
-		entries.unshift(MISE_SHIMS_DIR);
+	const candidates = [MISE_SHIMS_DIR, path.join(os.homedir(), '.vael', 'bin'), path.join(os.homedir(), '.local', 'bin')];
+	for (const candidate of candidates.reverse()) {
+		if (fs.existsSync(candidate) && !entries.includes(candidate)) {
+			entries.unshift(candidate);
+		}
 	}
 	return entries.join(path.delimiter);
 }
 
-/** Resolve an executable on `PATH` or `/home/dev/.local/share/mise/shims`, returning `null` if not found. */
+/** Resolve an executable on the augmented PATH, returning `null` if not found. */
 export function tryFindBin(name: string): string | null {
 	const extensions =
 		process.platform === 'win32' && path.extname(name) === ''
@@ -134,7 +199,7 @@ export function tryFindBin(name: string): string | null {
 	return null;
 }
 
-/** Resolve an executable on `PATH` or `/home/dev/.local/share/mise/shims`. */
+/** Resolve an executable on the augmented PATH. */
 export function findBin(name: string): string {
 	const resolved = tryFindBin(name);
 	if (resolved === null) {
@@ -253,7 +318,7 @@ export async function runCapture(
 	const durationMs = performance.now() - start;
 	if (result.code !== 0 && !opts.allowFailure) {
 		const sub = args.find((a) => !a.startsWith('-')) ?? '';
-		const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.code}`;
+		const detail = String(result.stderr ?? '').trim() || String(result.stdout ?? '').trim() || `exit code ${result.code}`;
 		throw new Error(
 			`${path.basename(cmd)}${sub ? ` ${sub}` : ''} failed (exit ${result.code}): ${detail}`
 		);
@@ -274,7 +339,7 @@ export async function waitForHttp(url: string, timeoutMs: number): Promise<Respo
 
 	while (Date.now() < deadline) {
 		try {
-			const resp = await fetch(url, { redirect: 'manual' });
+			const resp = await fetch(url, { allowPrivateIps: true, maxRedirects: 0, redirect: 'manual' });
 			if (resp.ok) {
 				return resp;
 			}

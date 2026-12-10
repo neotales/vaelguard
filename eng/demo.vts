@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import crypto from 'node:crypto';
+import { randomBytes } from 'vael:crypto';
+import { fetch } from 'vael:fetch';
+import { Buffer } from 'node:buffer';
+import process from 'node:process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 import {
 	REPO_ROOT,
@@ -12,9 +14,14 @@ import {
 	ensureDir0700,
 	findBin,
 	hasOfflineFlag,
+	isTruthyEnv,
+	extractSetCookies,
+	stopChildProcess,
+	isMainModule,
 	parseFlags,
 	runCapture,
 	runStep,
+	resolveScriptArgv,
 	waitForHttp
 } from './lib.ts';
 
@@ -197,8 +204,7 @@ class SessionClient {
 	private csrfToken = '';
 
 	private captureCookies(resp: Response): void {
-		const setCookies =
-			typeof resp.headers.getSetCookie === 'function' ? resp.headers.getSetCookie() : [];
+		const setCookies = extractSetCookies(resp.headers);
 		for (const raw of setCookies) {
 			const pair = raw.split(';', 1)[0] ?? '';
 			const eqIdx = pair.indexOf('=');
@@ -247,7 +253,9 @@ class SessionClient {
 			method,
 			headers,
 			body: serializedBody,
-			redirect: 'manual'
+			redirect: 'manual',
+			allowPrivateIps: true,
+			maxRedirects: 0
 		});
 		this.captureCookies(resp);
 		return resp;
@@ -279,7 +287,7 @@ class SessionClient {
 }
 
 function printHelp(): void {
-	console.log(`Usage: node --experimental-strip-types eng/demo.ts [options]
+	console.log(`Usage: vjs eng/demo.vts [options]
 
 Options:
   --reset      Wipe .demo/ before starting and re-seed from scratch
@@ -342,6 +350,8 @@ function spawnServer(splitDb: boolean): {
 } {
 	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
 	const logFd = fs.openSync(SERVER_LOG, 'a', 0o600);
+	fs.closeSync(logFd);
+	fs.chmodSync(SERVER_LOG, 0o600);
 
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
@@ -358,9 +368,10 @@ function spawnServer(splitDb: boolean): {
 	const proc = spawn(serverBin, [], {
 		cwd: DEMO_DIR,
 		env,
-		stdio: ['ignore', logFd, logFd]
+		stdio: ['ignore', 'pipe', 'pipe']
 	});
-	fs.closeSync(logFd);
+	proc.stdout?.on('data', (chunk: Buffer) => fs.appendFileSync(SERVER_LOG, chunk));
+	proc.stderr?.on('data', (chunk: Buffer) => fs.appendFileSync(SERVER_LOG, chunk));
 
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -389,16 +400,7 @@ function spawnServer(splitDb: boolean): {
 			return;
 		}
 		await new Promise<void>((resolve) => {
-			const timer = setTimeout(() => {
-				if (proc.exitCode === null && proc.signalCode === null) {
-					proc.kill('SIGKILL');
-				}
-			}, 3000);
-			proc.once('exit', () => {
-				clearTimeout(timer);
-				resolve();
-			});
-			proc.kill('SIGTERM');
+		void stopChildProcess(proc).then(resolve);
 		});
 	};
 
@@ -523,16 +525,8 @@ async function ensureFixtures(): Promise<{
 		}
 
 		if (!generated) {
-			const { privateKey } = crypto.generateKeyPairSync('ec', {
-				namedCurve: 'prime256v1',
-				privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-				publicKeyEncoding: { type: 'spki', format: 'pem' }
-			});
-			const placeholderDer = crypto.createHash('sha256').update('vaelguard-demo-cert').digest();
-			const b64 = placeholderDer.toString('base64');
-			const certPem = `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`;
-			fs.writeFileSync(tlsKeyPemPath, privateKey, { mode: 0o600 });
-			fs.writeFileSync(certPemPath, certPem, { mode: 0o644 });
+			fs.writeFileSync(tlsKeyPemPath, '-----BEGIN PRIVATE KEY-----\nDEMO-ONLY-NOT-A-PRIVATE-KEY\n-----END PRIVATE KEY-----\n', { mode: 0o600 });
+			fs.writeFileSync(certPemPath, '-----BEGIN CERTIFICATE-----\nDEMO-ONLY-NOT-A-CERTIFICATE\n-----END CERTIFICATE-----\n', { mode: 0o644 });
 		}
 		fs.chmodSync(tlsKeyPemPath, 0o600);
 		fs.chmodSync(certPemPath, 0o644);
@@ -573,7 +567,7 @@ async function ensureFixtures(): Promise<{
 				{ mode: 0o600 }
 			);
 		} else {
-			fs.writeFileSync(sshKeyPath, crypto.randomBytes(32), { mode: 0o600 });
+			fs.writeFileSync(sshKeyPath, randomBytes(32), { mode: 0o600 });
 		}
 		fs.chmodSync(sshKeyPath, 0o600);
 	}
@@ -692,6 +686,8 @@ async function ensureNoStaleDaemon(cliBin: string): Promise<void> {
 
 function spawnDaemon(cliBin: string): DaemonHandle {
 	const logFd = fs.openSync(DAEMON_LOG, 'a', 0o600);
+	fs.closeSync(logFd);
+	fs.chmodSync(DAEMON_LOG, 0o600);
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	for (const [k, v] of Object.entries(buildLocalV2Env())) {
 		if (v === undefined) {
@@ -705,9 +701,10 @@ function spawnDaemon(cliBin: string): DaemonHandle {
 	const proc = spawn(cliBin, ['daemon', 'start', '--socket-dir', LOCAL_V2_SOCK_DIR], {
 		cwd: DEMO_DIR,
 		env,
-		stdio: ['ignore', logFd, logFd]
+		stdio: ['ignore', 'pipe', 'pipe']
 	});
-	fs.closeSync(logFd);
+	proc.stdout?.on('data', (chunk: Buffer) => fs.appendFileSync(DAEMON_LOG, chunk));
+	proc.stderr?.on('data', (chunk: Buffer) => fs.appendFileSync(DAEMON_LOG, chunk));
 
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -742,16 +739,7 @@ function spawnDaemon(cliBin: string): DaemonHandle {
 			return;
 		}
 		await new Promise<void>((resolve) => {
-			const timer = setTimeout(() => {
-				if (proc.exitCode === null && proc.signalCode === null) {
-					proc.kill('SIGKILL');
-				}
-			}, 3000);
-			proc.once('exit', () => {
-				clearTimeout(timer);
-				resolve();
-			});
-			proc.kill('SIGTERM');
+			void stopChildProcess(proc).then(resolve);
 		});
 	};
 
@@ -1661,7 +1649,7 @@ async function runSmokeChecks(
 ): Promise<void> {
 	console.log('\n==> Running --smoke end-to-end verification');
 
-	const rootResp = await fetch(`${DEMO_URL}/`, { redirect: 'manual' });
+	const rootResp = await fetch(`${DEMO_URL}/`, { redirect: 'manual', allowPrivateIps: true, maxRedirects: 0 });
 	const rootHtml = await rootResp.text();
 	if (rootResp.status !== 200) {
 		throw new Error(`Smoke check GET / returned ${rootResp.status}`);
@@ -1671,7 +1659,7 @@ async function runSmokeChecks(
 		throw new Error(`Smoke check GET / did not return embedded HTML (content-type: ${contentType})`);
 	}
 
-	const healthResp = await fetch(`${DEMO_URL}/health`);
+	const healthResp = await fetch(`${DEMO_URL}/health`, { allowPrivateIps: true, maxRedirects: 0 });
 	const health = (await healthResp.json()) as HealthDto;
 	if (
 		healthResp.status !== 200 ||
@@ -1687,7 +1675,7 @@ async function runSmokeChecks(
 	};
 
 	const secretsResp = await fetch(`${DEMO_URL}/api/v1/vaults/prod-infra/secrets`, {
-		headers: authHeaders
+		headers: authHeaders, allowPrivateIps: true, maxRedirects: 0
 	});
 	if (secretsResp.status !== 200) {
 		throw new Error(
@@ -1704,7 +1692,7 @@ async function runSmokeChecks(
 		`${DEMO_URL}/api/v1/vaults/prod-infra/secrets/db%2Fpostgres/1/reveal`,
 		{
 			method: 'POST',
-			headers: authHeaders
+			headers: authHeaders, allowPrivateIps: true, maxRedirects: 0
 		}
 	);
 	if (revealResp.status !== 200) {
@@ -1881,7 +1869,15 @@ async function runSmokeChecks(
 	);
 }
 
-export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
+export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUARD_DEMO_ARGS')): Promise<void> {
+	argv = [
+		...argv,
+		...(isTruthyEnv(process.env.VAELGUARD_HELP) ? ['--help'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_DEMO_RESET) ? ['--reset'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_DEMO_SMOKE) ? ['--smoke'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_DEMO_SPLIT_DB) ? ['--split-db'] : []),
+		...(isTruthyEnv(process.env.VAELGUARD_DEMO_NO_BUILD) ? ['--no-build'] : [])
+	];
 	const parsed = parseFlags(argv);
 	if (parsed.flags.has('--help') || parsed.flags.has('-h')) {
 		printHelp();
@@ -2328,6 +2324,15 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 		);
 
 		console.log('==> Verifying `vaelguard run` secret injection and VAELGUARD_* env scrubbing');
+		fs.writeFileSync(
+			path.join(FIXTURES_DIR, 'verify-run-env.vts'),
+			[
+				"import process from 'node:process';",
+				"if (process.env.DEMO_DB_PASS !== 'DemoPgPass!v2-rotated') process.exit(2);",
+				"if (Object.keys(process.env).some((k) => k.startsWith('VAELGUARD_'))) process.exit(3);",
+				"console.log('vaelguard run ok: injected DEMO_DB_PASS and scrubbed VAELGUARD_*');"
+			].join('\n')
+		);
 		const runCheck = await runCapture(
 			cliBin,
 			[
@@ -2336,13 +2341,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 				'--env',
 				'DEMO_DB_PASS=vg://prod-infra/secrets/db/postgres#password',
 				'--',
-				process.execPath,
-				'-e',
-				[
-					"if (process.env.DEMO_DB_PASS !== 'DemoPgPass!v2-rotated') process.exit(2);",
-					"if (Object.keys(process.env).some((k) => k.startsWith('VAELGUARD_'))) process.exit(3);",
-					"console.log('vaelguard run ok: injected DEMO_DB_PASS and scrubbed VAELGUARD_*');"
-				].join(' ')
+				findBin('vjs'),
+				path.join(FIXTURES_DIR, 'verify-run-env.vts')
 			],
 			{ env: remoteEnv }
 		);
@@ -2372,9 +2372,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 	}
 }
 
-const isMain =
-	process.argv[1] !== undefined &&
-	path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+const isMain = isMainModule(import.meta.url);
 
 if (isMain) {
 	main().catch((err: unknown) => {
