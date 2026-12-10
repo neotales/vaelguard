@@ -40,7 +40,7 @@ pub const VAULT_TABLE_NAMES: [&str; 27] = [
     "vault_local_factor_hint",
 ];
 
-fn ts_col(name: &str, required: bool) -> ColumnDef {
+pub(crate) fn ts_col(name: &str, required: bool) -> ColumnDef {
     let sqlite = if required {
         format!(
             "{name} GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]000Z'"
@@ -80,7 +80,7 @@ fn flag_col(name: &str, default_zero: bool) -> ColumnDef {
     col
 }
 
-fn row_version_col() -> ColumnDef {
+pub(crate) fn row_version_col() -> ColumnDef {
     TableBlueprint::bigint("row_version")
         .not_null()
         .default_raw("0")

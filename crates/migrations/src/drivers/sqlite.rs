@@ -38,7 +38,7 @@ pub fn render_sqlite_schema() -> String {
     format!(
         "{}\n\n{}\n\n{}",
         render_vault_schema(Dialect::Sqlite),
-        render_vault_meta_seed(Dialect::Sqlite, SUPPORTED_SCHEMA_VERSION),
+        render_vault_meta_seed(Dialect::Sqlite, 3),
         SQLITE_VAULT_TRIGGERS
     )
 }
@@ -47,6 +47,10 @@ fn managed_objects() -> Vec<String> {
     let mut out: Vec<String> = VAULT_TABLE_NAMES.iter().map(|s| (*s).to_owned()).collect();
     out.extend(vault_index_names());
     out.extend(SQLITE_TRIGGER_NAMES.iter().map(|s| (*s).to_owned()));
+    for blueprint in crate::ext::access::blueprints() {
+        out.push(blueprint.name().to_owned());
+        out.extend(blueprint.index_names().map(str::to_owned));
+    }
     out
 }
 
@@ -57,7 +61,9 @@ fn managed_objects() -> Vec<String> {
 pub fn vault_migrations() -> Result<Migrations, neotales_migration_sqlite::Error> {
     let v1 = Migration::new(1, "vault_schema", render_sqlite_schema(), None)
         .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    Migrations::new(vec![v1]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
+    let mut all = vec![v1];
+    all.extend(crate::ext::access::migrations(Dialect::Sqlite));
+    Migrations::new(all).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
 /// Apply or verify the vault migration through an existing `neotales-dbapi` SQLite pool.
@@ -91,4 +97,70 @@ pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), SqliteMi
 /// Returns [`SqliteMigrationError::Migration`] on failure.
 pub async fn migrate(provider: &SqlitePoolProvider) -> Result<(), SqliteMigrationError> {
     migrate_with_pool(provider).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use neotales_dbapi::{Pool as _, QueryOptions};
+    use neotales_dbapi_sqlite::SqliteConfig;
+
+    #[tokio::test]
+    async fn existing_frozen_v1_upgrades_to_access_v2_and_reopens() {
+        let dir = tempfile::tempdir().expect("temporary database");
+        let provider =
+            SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("upgrade.sqlite")))
+                .await
+                .expect("pool");
+        let all = vault_migrations().expect("definitions");
+        let v1 = Migrations::new(vec![all.as_slice()[0].clone()]).expect("frozen v1");
+        let mut objects = VAULT_TABLE_NAMES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>();
+        objects.extend(vault_index_names());
+        objects.extend(SQLITE_TRIGGER_NAMES.iter().map(|s| (*s).to_owned()));
+        let refs = objects.iter().map(String::as_str).collect::<Vec<_>>();
+        SqliteBackend::new(MIGRATION_LEDGER, MIGRATION_BUSY_TIMEOUT_MS)
+            .expect("backend")
+            .up_with_pool(
+                &provider,
+                MIGRATION_MODULE,
+                &v1,
+                MIGRATION_FINGERPRINT,
+                &refs,
+            )
+            .await
+            .expect("apply only frozen v1");
+        {
+            let mut session = provider.acquire_async().await.expect("session");
+            let row = session
+                .fetch_first_async("SELECT schema_version FROM vault_meta", QueryOptions::new())
+                .await
+                .expect("metadata")
+                .expect("singleton");
+            assert_eq!(row.read::<i64>("schema_version").expect("version"), 3);
+        }
+        migrate_with_pool(&provider).await.expect("upgrade to v2");
+        migrate_with_pool(&provider)
+            .await
+            .expect("idempotent reopen");
+        let mut session = provider.acquire_async().await.expect("session");
+        let row = session
+            .fetch_first_async(
+                "SELECT schema_version, min_reader_version FROM vault_meta",
+                QueryOptions::new(),
+            )
+            .await
+            .expect("metadata")
+            .expect("singleton");
+        assert_eq!(row.read::<i64>("schema_version").expect("version"), 4);
+        assert_eq!(row.read::<i64>("min_reader_version").expect("reader"), 3);
+        for table in crate::ext::access::TABLES {
+            session
+                .fetch_all_async(&format!("SELECT id FROM {table}"), QueryOptions::new())
+                .await
+                .expect("extension table");
+        }
+    }
 }

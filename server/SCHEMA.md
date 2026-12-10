@@ -5,6 +5,15 @@ audit and Laravel-DBAPI **0.0.0-alpha.2**.
 
 ## Adoption and migration identity
 
+Named access policies are additive vault migration **2**, implemented in
+`crates/migrations/src/ext/access.rs`. They add `vault_access_policy` and
+`vault_access_policy_binding`, advance schema support to **4**, and keep the
+reader minimum at **3**. Their tenant-composite foreign key references only
+the policy table, never identity tables. The portable extension module uses
+`vault_schema_history`; the original v1 SQL, seed, tables, and checksums remain
+frozen. Persistence is in `crates/store/src/ext/access.rs`, exposed to server
+extensions through the vault pool in `ServerExt` (including split databases).
+
 `crates/migrations` (`vaelguard-migrations`) owns all Rust migrations, schema
 definitions, and dialect triggers. Stores and server modules only re-export or
 delegate to it. This consolidation preserves SQL bytes and migration identity,

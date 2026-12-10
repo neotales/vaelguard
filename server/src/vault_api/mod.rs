@@ -66,11 +66,13 @@ use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_k
 
 mod agent;
 mod audit_sync;
+pub mod authz;
 mod common;
 mod folders;
 mod identity;
 mod items;
 mod links_grants;
+mod policies;
 mod system;
 mod vaults;
 
@@ -291,10 +293,12 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         )
         .route("/vaults/{vault_id}/changes", get(list_changes));
 
-    let vaults_router = mount_typed_routes(vaults_router).layer(middleware::from_fn_with_state(
-        state.clone(),
-        require_unlocked_middleware,
-    ));
+    let vaults_router = mount_typed_routes(vaults_router)
+        .merge(policies::router())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_unlocked_middleware,
+        ));
 
     let system_admin_router = Router::new()
         .route("/system/unlock", post(post_system_unlock))

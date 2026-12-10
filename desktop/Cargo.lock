@@ -7936,6 +7936,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vaelguard-access"
+version = "0.0.0-alpha.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vaelguard-core",
+]
+
+[[package]]
 name = "vaelguard-client"
 version = "0.0.0-alpha.0"
 dependencies = [
@@ -8153,6 +8162,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "vaelguard-access",
  "vaelguard-core",
  "vaelguard-migrations",
  "vaelguard-seal",
@@ -8191,6 +8201,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "vaelguard-access",
  "vaelguard-core",
  "vaelguard-migrations",
  "vaelguard-seal",

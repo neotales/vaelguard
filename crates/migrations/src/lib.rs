@@ -6,6 +6,7 @@
 pub mod audit_sink;
 pub mod bootstrap;
 pub mod drivers;
+pub mod ext;
 pub mod schema;
 pub mod vault;
 pub mod vault_schema;

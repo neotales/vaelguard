@@ -276,6 +276,12 @@ pub(super) async fn has_effective_capability(
     if explicit_denied.contains(&required) {
         return Ok(false);
     }
+    if let Some(decision) =
+        super::authz::native_decision(state, caller, vault, secret_id, required).await?
+        && !decision.defer_legacy
+    {
+        return Ok(decision.effect == vaelguard_access::Effect::Allow);
+    }
     Ok(caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required))
 }
 
@@ -317,6 +323,12 @@ pub(super) async fn pre_authorize_vault_or_scoped(
         )
         .await?;
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if super::authz::has_live_policies(state, caller.tenant_id).await? {
+        // Resolve metadata only; the exact item gate below decides access before any decrypt.
+        return Ok(PreAuth {
+            has_vault_level: false,
+        });
     }
     let has_vault_level =
         caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required);
@@ -404,6 +416,25 @@ pub(super) async fn authorize_vault(
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
 
+    if let Some(decision) =
+        super::authz::native_decision(state, caller, vault, secret_id, required).await?
+        && !decision.defer_legacy
+    {
+        if decision.effect == vaelguard_access::Effect::Allow {
+            return Ok(());
+        }
+        record_denied_audit(
+            state,
+            caller,
+            Some(vault.id),
+            action,
+            Some("item"),
+            secret_id,
+            decision.reason,
+        )
+        .await?;
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
     if caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required) {
         return Ok(());
     }

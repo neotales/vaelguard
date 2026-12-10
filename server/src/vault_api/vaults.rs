@@ -228,6 +228,7 @@ pub(super) fn random_32() -> Result<KeyBytes, Response> {
     Ok(KeyBytes::from_zeroizing(raw))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn list_vaults(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
@@ -249,6 +250,62 @@ pub(super) async fn list_vaults(
 
     let mut out = Vec::new();
     for vault in vaults {
+        if match super::authz::has_live_policies(&state, caller.tenant_id).await {
+            Ok(live) => live,
+            Err(r) => return r,
+        } {
+            let mut visible = match super::common::has_effective_capability(
+                &state,
+                &caller,
+                &vault,
+                None,
+                None,
+                VaultCapability::ReadMeta,
+                now,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            if !visible {
+                let entries = match state
+                    .vault_store
+                    .list_secrets(caller.tenant_id, vault.id, false)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(err) => return map_store_error(err),
+                };
+                for entry in entries {
+                    match super::common::has_effective_capability(
+                        &state,
+                        &caller,
+                        &vault,
+                        entry.folder_id,
+                        Some(entry.id),
+                        VaultCapability::ReadMeta,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            visible = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(r) => return r,
+                    }
+                }
+            }
+            if visible {
+                match vault_to_dto(&vault) {
+                    Ok(dto) => out.push(dto),
+                    Err(r) => return r,
+                }
+            }
+            continue;
+        }
         let Ok((allowed, denied)) = state
             .vault_store
             .evaluate_effective_grants(&EvalGrantRequest {
@@ -363,6 +420,26 @@ pub(super) async fn create_vault(
     let vault_id = req.id.unwrap_or_else(Id::now_v7);
     if !validate_uuid_v7(vault_id) {
         return fail(StatusCode::BAD_REQUEST, "invalid_vault_id");
+    }
+    let request = vaelguard_access::AccessRequest {
+        targets: vec![
+            format!("vault:{vault_id}"),
+            format!("slug:{}", slug.as_str()),
+        ],
+        entry_id: None,
+        path: None,
+        kind: vaelguard_access::AccessKind::Secret,
+        capability: vaelguard_access::AccessCapability::Write,
+    };
+    if let Err(resp) = super::authz::require_access(
+        &state,
+        &caller,
+        &request,
+        vaelguard_access::EmptyPolicy::DeferToLegacyGrant,
+    )
+    .await
+    {
+        return resp;
     }
 
     let (dek_id, outer_dek_id, outer_dek_epoch, slots) = match encryption_mode {

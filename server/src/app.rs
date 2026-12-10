@@ -485,6 +485,12 @@ async fn migrate_vault(manager: &DbapiManager) -> Result<(), StartupError> {
         .map_err(|_| startup_query_failure("vault.module", "InvalidDefinitions"))?;
     MigrationRegistry::new(VAULT_MIGRATION_LEDGER)
         .and_then(|registry| registry.register(module))
+        .and_then(|registry| {
+            registry.register(
+                vaelguard_migrations::ext::access::vaelguard_vault_ext_access()
+                    .expect("static access module"),
+            )
+        })
         .map_err(|error| startup_migration_failure("vault.registry", &error))?
         .migrate_up(manager, None)
         .await
@@ -970,7 +976,20 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     } else {
         VaelAuthConfig::from_dbapi("vaelguard", *key.as_bytes())
     };
+    let ext_manager = DbapiManager::connect(&opened.dbapi_cfg)
+        .await
+        .map_err(|_| StartupError::Query)?;
+    let vault_connection = (opened.db_mode == DbModeDto::Separate).then_some("vault");
+    let ext = Arc::new(crate::ext_state::ServerExt {
+        pool: ext_manager
+            .pool(vault_connection)
+            .map_err(|_| StartupError::Query)?,
+        dialect: ext_manager
+            .dialect(vault_connection)
+            .ok_or(StartupError::Query)?,
+    });
     let mut vault_state = VaultServerState::new(
+        ext,
         opened.auth_store,
         Arc::clone(&opened.auth_pool),
         opened.auth_dialect,

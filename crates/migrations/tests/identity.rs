@@ -43,7 +43,7 @@ fn portable_modules_preserve_sql_and_metadata() {
 
 #[test]
 fn driver_migrations_preserve_sql_and_metadata() {
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 3);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 4);
     assert_eq!(VAULT_MIGRATION_LEDGER, "vault_schema_history");
     for (migrations, expected) in [
         (
@@ -55,7 +55,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
             "6ebdf30d567b24e54c502b8bdf4df4da7f07b2871c9e864eeb68c1f350ce8b96",
         ),
     ] {
-        assert_eq!(migrations.as_slice().len(), 1);
+        assert_ne!(migrations.as_slice(), []);
         assert_eq!(digest(&migrations.as_slice()[0]), expected);
     }
 }

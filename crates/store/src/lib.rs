@@ -13,6 +13,7 @@ pub mod sqlite;
 
 mod delegate;
 pub mod dialect;
+pub mod ext;
 pub mod params;
 pub mod provider;
 pub mod rows;

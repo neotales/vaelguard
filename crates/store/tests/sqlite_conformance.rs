@@ -1324,7 +1324,10 @@ async fn rust_migrated_populated_db_reopens_cleanly() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .expect("vault_meta");
-    assert_eq!(schema_version, 3);
+    assert_eq!(
+        schema_version,
+        vaelguard_migrations::SUPPORTED_SCHEMA_VERSION
+    );
     assert_eq!(min_reader_version, 3);
 }
 
@@ -2830,7 +2833,10 @@ async fn rust_schema_and_m2b_store_contracts() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .expect("vault_meta v3");
-    assert_eq!(schema_version, 3);
+    assert_eq!(
+        schema_version,
+        vaelguard_migrations::SUPPORTED_SCHEMA_VERSION
+    );
     assert_eq!(min_reader_version, 3);
     conn3.close().expect("close conn3");
 

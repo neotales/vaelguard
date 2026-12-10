@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/access",
     "crates/core",
     "crates/migrations",
     "crates/seal",
@@ -21,6 +22,7 @@ publish = false
 authors = ["Neotales"]
 
 [workspace.dependencies]
+vaelguard-access = { path = "crates/access" }
 base64 = "0.23.1"
 laravel-rust = { version = "=0.2.0", default-features = false }
 neotales-age = "0.0.0-alpha.6"
