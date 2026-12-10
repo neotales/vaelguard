@@ -79,6 +79,7 @@ mod policies;
 mod remote_items;
 mod system;
 mod vaults;
+mod wrap;
 
 use agent::{
     create_agent_token, delete_agent_policy, delete_agent_token, list_agent_policies,
@@ -305,6 +306,7 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .merge(pki::router())
         .merge(jit::router())
         .merge(remote_items::search_router())
+        .merge(wrap::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_unlocked_middleware,

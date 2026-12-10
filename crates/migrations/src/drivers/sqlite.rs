@@ -63,6 +63,10 @@ fn managed_objects() -> Vec<String> {
         out.push(blueprint.name().to_owned());
         out.extend(blueprint.index_names().map(str::to_owned));
     }
+    for blueprint in crate::ext::wrap::blueprints() {
+        out.push(blueprint.name().to_owned());
+        out.extend(blueprint.index_names().map(str::to_owned));
+    }
     out
 }
 
@@ -78,6 +82,7 @@ pub fn vault_migrations() -> Result<Migrations, neotales_migration_sqlite::Error
     all.extend(crate::ext::remote::migrations(Dialect::Sqlite));
     all.extend(crate::ext::pki::migrations(Dialect::Sqlite));
     all.extend(crate::ext::jit::migrations(Dialect::Sqlite));
+    all.extend(crate::ext::wrap::migrations(Dialect::Sqlite));
     Migrations::new(all).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
@@ -181,6 +186,7 @@ mod tests {
             .chain(crate::ext::remote::TABLES)
             .chain(crate::ext::pki::TABLES)
             .chain(crate::ext::jit::TABLES)
+            .chain(crate::ext::wrap::TABLES)
         {
             session
                 .fetch_all_async(&format!("SELECT id FROM {table}"), QueryOptions::new())

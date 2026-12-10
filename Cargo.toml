@@ -51,7 +51,7 @@ vaelguard-remote = { path = "crates/remote" }
 p256 = "0.14.0"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
 url = "2.5.9"
 vaelx-audit = "0.0.0-alpha.2"
 vaelx-audit-core = "0.0.0-alpha.2"
@@ -66,7 +66,7 @@ vaelx-laravel-auth = "0.0.0-alpha.3"
 vaelx-laravel-config = "0.0.0-alpha.2"
 vaelx-laravel-dbapi = { version = "0.0.0-alpha.2", default-features = false }
 vaelx-laravel-resilience = "0.0.0-alpha.1"
-zeroize = { version = "1.9.2", features = ["derive"] }
+zeroize = { version = "1.9.2", features = ["derive", "serde"] }
 neotales-keepass = "0.0.0-alpha.6"
 vaelguard-import-kdbx = { path = "crates/import-kdbx" }
 vaelguard-pki = { path = "crates/pki" }
