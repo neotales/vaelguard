@@ -2,32 +2,122 @@
   "name": "@neotales/vaelguard",
   "version": "0.0.0-alpha.0",
   "tasks": {
-    "build": "vjs eng/build.vts",
-    "build:offline": "VAELGUARD_OFFLINE=1 vjs eng/build.vts",
-    "build:release": "VAELGUARD_RELEASE=1 vjs eng/build.vts",
-    "cross": "vjs eng/cross.vts",
-    "cross:check": "VAELGUARD_CROSS_CHECK=1 vjs eng/cross.vts",
-    "test": "vjs eng/test.vts",
-    "test:offline": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
-    "verify": "vjs eng/test.vts",
-    "verify:offline": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
-    "demo": "vjs eng/demo.vts",
-    "demo:offline": "VAELGUARD_OFFLINE=1 vjs eng/demo.vts",
-    "demo:reset": "VAELGUARD_DEMO_RESET=1 vjs eng/demo.vts",
-    "demo:smoke": "VAELGUARD_OFFLINE=1 VAELGUARD_DEMO_SMOKE=1 vjs eng/demo.vts",
-    "server:up": "VAELGUARD_SERVER_ARGS='up' vjs eng/server.vts",
-    "server:down": "VAELGUARD_SERVER_ARGS='down' vjs eng/server.vts",
-    "server:status": "VAELGUARD_SERVER_ARGS='status' vjs eng/server.vts",
-    "server:logs": "VAELGUARD_SERVER_ARGS='logs' vjs eng/server.vts",
-    "server:build": "VAELGUARD_SERVER_ARGS='build' vjs eng/server.vts",
-    "server:dev": "VAELGUARD_SERVER_ARGS='dev' vjs eng/server.vts",
-    "web:check": { "command": "pnpm check", "cwd": "web" },
-    "web:lint": { "command": "pnpm lint", "cwd": "web" },
-    "web:build": { "command": "VAELGUARD_UI=static pnpm build", "cwd": "web" },
-    "web:test:unit": { "command": "pnpm test:unit", "cwd": "web" },
-    "web:test:smoke": { "command": "vjs scripts/ui-smoke.vts", "cwd": "web" },
-    "web:test:e2e": { "command": "vjs scripts/live-e2e.vts", "cwd": "web" },
-    "eng:test": "vjs test eng/lib.test.ts",
-    "all": { "dependencies": ["build"], "command": "vjs eng/test.vts" }
+    "build": {
+      "command": "vjs eng/build.vts",
+      "description": "Build project artifacts"
+    },
+    "build:offline": {
+      "command": "VAELGUARD_OFFLINE=1 vjs eng/build.vts",
+      "description": "Build without network access"
+    },
+    "build:release": {
+      "command": "VAELGUARD_RELEASE=1 vjs eng/build.vts",
+      "description": "Build release artifacts"
+    },
+    "cross": {
+      "command": "vjs eng/cross.vts",
+      "description": "Cross-compile for supported platforms"
+    },
+    "cross:check": {
+      "command": "VAELGUARD_CROSS_CHECK=1 vjs eng/cross.vts",
+      "description": "Check cross-compilation configuration"
+    },
+    "test": {
+      "command": "vjs eng/test.vts",
+      "description": "Run full verification suite"
+    },
+    "test:offline": {
+      "command": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
+      "description": "Run offline verification suite"
+    },
+    "verify": {
+      "command": "vjs eng/test.vts",
+      "description": "Run full verification suite"
+    },
+    "verify:offline": {
+      "command": "VAELGUARD_OFFLINE=1 vjs eng/test.vts",
+      "description": "Run offline verification suite"
+    },
+    "demo": {
+      "command": "vjs eng/demo.vts",
+      "description": "Start the interactive demo"
+    },
+    "demo:offline": {
+      "command": "VAELGUARD_OFFLINE=1 vjs eng/demo.vts",
+      "description": "Start demo without network access"
+    },
+    "demo:reset": {
+      "command": "VAELGUARD_DEMO_RESET=1 vjs eng/demo.vts",
+      "description": "Reset demo state"
+    },
+    "demo:smoke": {
+      "command": "VAELGUARD_OFFLINE=1 VAELGUARD_DEMO_SMOKE=1 vjs eng/demo.vts",
+      "description": "Run end-to-end demo smoke test"
+    },
+    "server:up": {
+      "command": "VAELGUARD_SERVER_ARGS='up --build' vjs eng/server.vts",
+      "description": "Build and start local server"
+    },
+    "server:down": {
+      "command": "VAELGUARD_SERVER_ARGS='down' vjs eng/server.vts",
+      "description": "Stop local server"
+    },
+    "server:status": {
+      "command": "VAELGUARD_SERVER_ARGS='status' vjs eng/server.vts",
+      "description": "Check local server health"
+    },
+    "server:logs": {
+      "command": "VAELGUARD_SERVER_ARGS='logs' vjs eng/server.vts",
+      "description": "Show local server logs"
+    },
+    "server:build": {
+      "command": "VAELGUARD_SERVER_ARGS='build' vjs eng/server.vts",
+      "description": "Build server container image"
+    },
+    "server:dev": {
+      "command": "VAELGUARD_SERVER_ARGS='dev' vjs eng/server.vts",
+      "description": "Run server in development mode"
+    },
+    "web:check": {
+      "command": "pnpm check",
+      "cwd": "web",
+      "description": "Check web client types and formatting"
+    },
+    "web:lint": {
+      "command": "pnpm lint",
+      "cwd": "web",
+      "description": "Lint web client"
+    },
+    "web:build": {
+      "command": "VAELGUARD_UI=static pnpm build",
+      "cwd": "web",
+      "description": "Build static web client"
+    },
+    "web:test:unit": {
+      "command": "pnpm test:unit",
+      "cwd": "web",
+      "description": "Run web unit tests"
+    },
+    "web:test:smoke": {
+      "command": "vjs scripts/ui-smoke.vts",
+      "cwd": "web",
+      "description": "Run web UI smoke test"
+    },
+    "web:test:e2e": {
+      "command": "vjs scripts/live-e2e.vts",
+      "cwd": "web",
+      "description": "Run live web end-to-end tests"
+    },
+    "eng:test": {
+      "command": "vjs test eng/lib.test.ts",
+      "description": "Run engineering script tests"
+    },
+    "all": {
+      "dependencies": [
+        "build"
+      ],
+      "command": "vjs eng/test.vts",
+      "description": "Build and verify project"
+    }
   }
 }

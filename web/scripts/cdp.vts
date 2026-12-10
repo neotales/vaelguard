@@ -66,7 +66,10 @@ export async function connectWebSocket(endpoint) {
 		if (end < 0) continue;
 		const headers = handshake.subarray(0, end).toString('utf8');
 		const accept = sha1Base64(key + GUID);
-		if (!/^HTTP\/1\.1 101\b/m.test(headers) || !new RegExp(`\\r\\nSec-WebSocket-Accept: ${accept}\\r\\n`, 'i').test(`\r\n${headers}\r\n`)) {
+		if (
+			!/^HTTP\/1\.1 101\b/m.test(headers) ||
+			!headers.split('\r\n').some((line) => line.toLowerCase() === `sec-websocket-accept: ${accept.toLowerCase()}`)
+		) {
 			socket.destroy();
 			throw new Error('Invalid CDP WebSocket upgrade response');
 		}

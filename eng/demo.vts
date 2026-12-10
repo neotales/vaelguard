@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { setTimeout } from 'node:timers';
 import { randomBytes } from 'vael:crypto';
 import { fetch } from 'vael:fetch';
 import { Buffer } from 'node:buffer';
@@ -253,7 +254,6 @@ class SessionClient {
 			method,
 			headers,
 			body: serializedBody,
-			redirect: 'manual',
 			allowPrivateIps: true,
 			maxRedirects: 0
 		});
@@ -657,6 +657,36 @@ function fnv1a64Hex(input: string): string {
 	return hash.toString(16).padStart(16, '0');
 }
 
+function sha1Hex(input: string): string {
+	const bytes = Array.from(Buffer.from(input, 'utf8'));
+	const bitLength = bytes.length * 8;
+	bytes.push(0x80);
+	while (bytes.length % 64 !== 56) bytes.push(0);
+	const high = Math.floor(bitLength / 0x1_0000_0000);
+	const low = bitLength >>> 0;
+	for (let shift = 24; shift >= 0; shift -= 8) bytes.push((high >>> shift) & 255);
+	for (let shift = 24; shift >= 0; shift -= 8) bytes.push((low >>> shift) & 255);
+	let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+	const rotate = (n: number, bits: number) => (n << bits) | (n >>> (32 - bits));
+	for (let offset = 0; offset < bytes.length; offset += 64) {
+		const words = new Uint32Array(80);
+		for (let i = 0; i < 16; i++) {
+			const p = offset + i * 4;
+			words[i] = ((bytes[p] << 24) | (bytes[p + 1] << 16) | (bytes[p + 2] << 8) | bytes[p + 3]) >>> 0;
+		}
+		for (let i = 16; i < 80; i++) words[i] = rotate(words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16], 1);
+		let a = h0, b = h1, c = h2, d = h3, e = h4;
+		for (let i = 0; i < 80; i++) {
+			const f = i < 20 ? (b & c) | (~b & d) : i < 40 ? b ^ c ^ d : i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
+			const k = i < 20 ? 0x5a827999 : i < 40 ? 0x6ed9eba1 : i < 60 ? 0x8f1bbcdc : 0xca62c1d6;
+			const t = (rotate(a, 5) + f + e + k + words[i]) >>> 0;
+			e = d; d = c; c = rotate(b, 30); b = a; a = t;
+		}
+		h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+	}
+	return [h0, h1, h2, h3, h4].map((word) => word.toString(16).padStart(8, '0')).join('');
+}
+
 function readDaemonLogTail(): string {
 	try {
 		const content = fs.readFileSync(DAEMON_LOG, 'utf8');
@@ -784,11 +814,7 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 	}
 
 	if (!fs.existsSync(V2_HASHLIST_PATH)) {
-		const sha1Upper = crypto
-			.createHash('sha1')
-			.update(DEMO_LEAKED_PW, 'utf8')
-			.digest('hex')
-			.toUpperCase();
+		const sha1Upper = sha1Hex(DEMO_LEAKED_PW).toUpperCase();
 		fs.writeFileSync(V2_HASHLIST_PATH, `${sha1Upper}:7\n`, { mode: 0o600 });
 	}
 
@@ -842,6 +868,8 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 function buildExecProbeScript(expectedLiteral: string, label: string): string {
 	const expectedHash = fnv1a64Hex(DEMO_AGENT_DB_SECRET);
 	return [
+		"import process from 'node:process';",
+		"import { Buffer } from 'node:buffer';",
 		'let h = 0xcbf29ce484222325n;',
 		"for (const b of Buffer.from(process.env.DEMO_DB_SECRET ?? '', 'utf8')) {",
 		'  h = ((h ^ BigInt(b)) * 0x100000001b3n) & 0xffffffffffffffffn;',
@@ -856,6 +884,11 @@ function buildExecProbeScript(expectedLiteral: string, label: string): string {
 }
 
 async function verifyErgonomicExec(cliBin: string): Promise<void> {
+	const vjsBin = findBin('vjs');
+	const implicitProbe = path.join(FIXTURES_DIR, 'exec-probe-implicit.vts');
+	const explicitProbe = path.join(FIXTURES_DIR, 'exec-probe-explicit.vts');
+	fs.writeFileSync(implicitProbe, buildExecProbeScript('hello', 'vaelguard x implicit'), { mode: 0o600 });
+	fs.writeFileSync(explicitProbe, buildExecProbeScript('hello-explicit', 'vaelguard x explicit'), { mode: 0o600 });
 	const implicitRes = await runCapture(
 		cliBin,
 		[
@@ -865,9 +898,8 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 			'DEMO_DB_SECRET=vg://default/secrets/prod/db/primary',
 			'DEMO_LITERAL=hello',
 			V2_DOTENV_PATH,
-			process.execPath,
-			'-e',
-			buildExecProbeScript('hello', 'vaelguard x implicit')
+			vjsBin,
+			implicitProbe
 		],
 		{ env: buildLocalV2Env() }
 	);
@@ -887,9 +919,8 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 			'DEMO_LITERAL=hello-explicit',
 			'-E',
 			V2_DOTENV_PATH,
-			process.execPath,
-			'-e',
-			buildExecProbeScript('hello-explicit', 'vaelguard x explicit')
+			vjsBin,
+			explicitProbe
 		],
 		{ env: buildLocalV2Env() }
 	);
@@ -1649,12 +1680,12 @@ async function runSmokeChecks(
 ): Promise<void> {
 	console.log('\n==> Running --smoke end-to-end verification');
 
-	const rootResp = await fetch(`${DEMO_URL}/`, { redirect: 'manual', allowPrivateIps: true, maxRedirects: 0 });
+	const rootResp = await fetch(`${DEMO_URL}/`, { allowPrivateIps: true, maxRedirects: 0 });
 	const rootHtml = await rootResp.text();
 	if (rootResp.status !== 200) {
 		throw new Error(`Smoke check GET / returned ${rootResp.status}`);
 	}
-	const contentType = rootResp.headers.get('content-type') ?? '';
+	const contentType = rootResp.headers['content-type'] ?? '';
 	if (!contentType.includes('text/html') || !rootHtml.toLowerCase().includes('<html')) {
 		throw new Error(`Smoke check GET / did not return embedded HTML (content-type: ${contentType})`);
 	}
@@ -1940,7 +1971,15 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		await ensureDemoMember(session);
 
 		const remoteEnv: Record<string, string | undefined> = {
-			VAELGUARD_API_KEY: keys.cliKey
+			VAELGUARD_API_KEY: keys.cliKey,
+			DEMO_PG_HOST: 'pg-prod.internal',
+			DEMO_PG_PORT: '5432',
+			DEMO_PG_DATABASE: 'vaelguard_prod',
+			DEMO_PG_USERNAME: 'app_rw',
+			DEMO_PG_PASSWORD_V1: 'DemoPgPass!v1',
+			DEMO_PG_PASSWORD_V2: 'DemoPgPass!v2-rotated',
+			DEMO_WIFI_SSID: 'Vaelguard-Lab',
+			DEMO_WIFI_PSK: 'DemoLocalWifi!2026'
 		};
 		const remoteGlobal = ['--server', DEMO_URL];
 
@@ -2008,15 +2047,15 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 						'--title',
 						'Primary Postgres',
 						'--kv',
-						'host=pg-prod.internal',
+						'host=DEMO_PG_HOST',
 						'--kv',
-						'port=5432',
+						'port=DEMO_PG_PORT',
 						'--kv',
-						'database=vaelguard_prod',
+						'database=DEMO_PG_DATABASE',
 						'--kv',
-						'username=app_rw',
+						'username=DEMO_PG_USERNAME',
 						'--kv',
-						'password=DemoPgPass!v1'
+						'password=DEMO_PG_PASSWORD_V1'
 					],
 					{ env: remoteEnv }
 				);
@@ -2031,15 +2070,15 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 					'--title',
 					'Primary Postgres',
 					'--kv',
-					'host=pg-prod.internal',
+					'host=DEMO_PG_HOST',
 					'--kv',
-					'port=5432',
+					'port=DEMO_PG_PORT',
 					'--kv',
-					'database=vaelguard_prod',
+					'database=DEMO_PG_DATABASE',
 					'--kv',
-					'username=app_rw',
+					'username=DEMO_PG_USERNAME',
 					'--kv',
-					'password=DemoPgPass!v2-rotated'
+					'password=DEMO_PG_PASSWORD_V2'
 				],
 				{ env: remoteEnv }
 			);
@@ -2190,14 +2229,15 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 					'--url',
 					'https://grafana.demo.vaelguard.local',
 					'--notes',
-					'Break-glass Grafana operator login',
+					'DEMO_LOGIN_NOTES',
 					'--title',
 					'Grafana Admin'
 				],
 				{
 					env: {
 						...remoteEnv,
-						DEMO_LOGIN_PASS: 'DemoGrafanaPass!2026'
+						DEMO_LOGIN_PASS: 'DemoGrafanaPass!2026',
+						DEMO_LOGIN_NOTES: 'Break-glass Grafana operator login'
 					}
 				}
 			);
@@ -2228,7 +2268,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		// Local 1-file SQLite vault with 2FA (passphrase + USB keyfile)
 		console.log('==> Setting up local 1-file SQLite vault (2FA), backup, Litestream, and sync');
 		if (!fs.existsSync(USB_KEYFILE)) {
-			fs.writeFileSync(USB_KEYFILE, crypto.randomBytes(32), { mode: 0o600 });
+			fs.writeFileSync(USB_KEYFILE, randomBytes(32), { mode: 0o600 });
 			fs.chmodSync(USB_KEYFILE, 0o600);
 		}
 
@@ -2286,9 +2326,9 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 					'--title',
 					'Office Backup Wi-Fi',
 					'--kv',
-					'ssid=Vaelguard-Lab',
+					'ssid=DEMO_WIFI_SSID',
 					'--kv',
-					'psk=DemoLocalWifi!2026'
+					'psk=DEMO_WIFI_PSK'
 				],
 				{ env: localEnv }
 			);

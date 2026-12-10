@@ -7,6 +7,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { Buffer } from 'node:buffer';
 import { performance } from 'node:perf_hooks';
+import { setTimeout, clearTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
 import { fetch } from 'vael:fetch';
 import { isAvailable as unixSignalsAvailable, kill as unixKill } from 'vael:unix/signals';
@@ -339,7 +340,7 @@ export async function waitForHttp(url: string, timeoutMs: number): Promise<Respo
 
 	while (Date.now() < deadline) {
 		try {
-			const resp = await fetch(url, { allowPrivateIps: true, maxRedirects: 0, redirect: 'manual' });
+			const resp = await fetch(url, { allowPrivateIps: true, timeoutMs: 1500 });
 			if (resp.ok) {
 				return resp;
 			}

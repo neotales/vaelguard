@@ -14,7 +14,7 @@ Commands: up, down, logs, status, build, dev, help
 Options: --db sqlite|postgres|mysql|mariadb, --port PORT,
          --env-file PATH, --build (up), --volumes (down)
 
-VaelJS v0.0.0-alpha.13 accepts KEY=VALUE prefixes and script arguments.
+VaelJS v0.0.0-alpha.13 accepts KEY=VALUE prefixes before the script (use VAELGUARD_SERVER_ARGS or vael.jsonc tasks).
 `;
 
 function hex(length: number): string {
