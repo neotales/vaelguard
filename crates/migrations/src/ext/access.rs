@@ -1,6 +1,6 @@
 //! Named access policy schema (vault migration 2).
 
-use crate::vault_schema::{row_version_col, ts_col};
+use crate::vault_schema::{render_vault_meta_version_update, row_version_col, ts_col};
 use crate::{CheckExpr, OnDelete, TableBlueprint};
 use neotales_dbapi::Dialect;
 use neotales_migration::Migration;
@@ -90,7 +90,8 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
         .map(|b| b.render_create(dialect))
         .collect::<Vec<_>>()
         .join("\n\n");
-    up.push_str("\nUPDATE vault_meta SET schema_version = 4, min_reader_version = 3, updated_at = '1970-01-01T00:00:00.000000000Z' WHERE singleton = 1;");
+    up.push('\n');
+    up.push_str(&render_vault_meta_version_update(dialect, 4));
     let down = bp
         .iter()
         .rev()

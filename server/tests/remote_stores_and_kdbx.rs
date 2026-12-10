@@ -17,6 +17,18 @@ use vaelguard_remote::{
 };
 use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
 
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
+}
+
 struct Client {
     app: Router,
     session: String,
@@ -151,11 +163,19 @@ fn fixture(password: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
-    // USER is a public OS username, used solely as a deterministic non-secret
+    // A public OS username or home path is used solely as a non-secret
     // environment fixture; tests never mutate process environment.
-    let password = std::env::var("USER").expect("test runner supplies USER");
+    let (env_name, password) = ["USER", "USERNAME", "HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(|value| (name, value))
+        })
+        .expect("test runner supplies a non-empty OS username or home environment variable");
     let data = fixture(&password);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let disk = dir.path().join("fixture.kdbx");
     std::fs::write(&disk, &data).unwrap();
     let objects = std::sync::Arc::new(tokio::sync::RwLock::new(data.clone()));
@@ -204,7 +224,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
             name: name.into(),
             kind: kind.into(),
             allow_writes: name != "readonly",
-            credential_env: Some("USER".into()),
+            credential_env: Some(env_name.into()),
             kdbx_path: (kind == "kdbx_disk").then(|| disk.clone()),
             object_url: (kind == "kdbx_object").then(|| object_url.clone()),
             allow_http_loopback: true,
@@ -629,7 +649,7 @@ impl vaelguard_server::ExternalSecretBackend for CountedBackend {
 
 #[tokio::test]
 async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let built = app_with_handles(
         Settings::new(dir.path().join("counted.sqlite"))

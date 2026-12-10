@@ -120,7 +120,7 @@ impl Client {
     }
 }
 async fn fixture() -> (tempfile::TempDir, BuiltApp, Client) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let built = app_with_handles(
         Settings::new(dir.path().join("jit.sqlite"))
             .with_key([31; 32])
@@ -1024,4 +1024,15 @@ async fn vm_real_user_certificate_linked_to_lease_revoked_in_krl_and_locked_reap
             .status,
         "expired"
     );
+}
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

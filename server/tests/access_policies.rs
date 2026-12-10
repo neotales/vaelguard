@@ -192,7 +192,7 @@ async fn external_provider() -> (AuthSettings, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 async fn exact_three_vault_scenario_user_and_standalone_group() {
     let (auth, provider) = external_provider().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let db = dir.path().join("policies.sqlite");
     let app = app_with(
         Settings::new(&db)
@@ -637,7 +637,7 @@ async fn hybrid_external_group_name_is_enforced_on_native_items() {
     let task = tokio::spawn(async move {
         axum::serve(listener, mock).await.unwrap();
     });
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let app = app_with(
         Settings::new(dir.path().join("external.sqlite"))
             .with_key([43; 32])
@@ -740,7 +740,7 @@ async fn hybrid_external_group_name_is_enforced_on_native_items() {
 }
 
 async fn hardening_admin() -> (tempfile::TempDir, Client) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let app = app_with(
         Settings::new(dir.path().join("hardening.sqlite"))
             .with_key([61; 32])
@@ -1097,4 +1097,15 @@ async fn folder_cascade_denied_destination_is_atomic() {
         .await;
     assert_eq!(folders["folders"][0]["name"], "Allowed");
     assert_eq!(folders["folders"][0]["row_version"], 1);
+}
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }
