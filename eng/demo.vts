@@ -288,7 +288,7 @@ class SessionClient {
 
 function printHelp(): void {
 	console.log(`Usage: vjs demo
-       VAELGUARD_DEMO_ARGS="--smoke --split-db" vjs eng/demo.vts [options]
+       VAELGUARD_DEMO_ARGS="--smoke --split-db" vjs eng/demo.vts
 
 Options:
   --reset      Wipe .demo/ before starting and re-seed from scratch
