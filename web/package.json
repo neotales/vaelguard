@@ -20,6 +20,7 @@
 		"lint": "prettier --check . && eslint .",
 		"test:unit": "node --experimental-strip-types --test src/lib/*.test.ts",
 		"test:smoke": "node scripts/ui-smoke.mjs",
+		"test:e2e": "node scripts/live-e2e.mjs",
 		"format": "prettier --write ."
 	},
 	"devDependencies": {

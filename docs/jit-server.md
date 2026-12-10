@@ -62,8 +62,21 @@ the vault pool. The configured database must match the connection URL.
 A non-secret endpoint fingerprint prevents cleanup from silently following a
 repointed runtime reference. Rotate credentials without changing the endpoint;
 keep the original endpoint/reference available until all leases are terminal.
-Connection URL query options and fragments are rejected so they cannot override
-the fingerprinted destination.
+Fragments and routing query options (including `host`, `hostaddr`, `dbname`,
+`options`, and `target_session_attrs`) are rejected. PostgreSQL alone permits
+one optional `sslmode`: `require`, `verify-ca`, or `verify-full` on any host,
+or `disable` only on an explicit numeric loopback IP (`127.0.0.1` or `::1`,
+not `localhost`). Duplicate parameters and noncanonical TLS mode values are
+rejected. The normalized TLS mode is included in the endpoint fingerprint:
+changing it between issuance and cleanup fails closed. Other database targets
+reject all query parameters.
+
+The pinned DBAPI connector uses WebPKI certificate-chain and hostname verification
+for every explicit TLS mode, including `require`. At the connector boundary,
+`verify-ca` and `verify-full` are translated to that verified `require`
+configuration (the parser does not recognize libpq's `verify-*` spellings).
+Thus `verify-ca` is intentionally stricter than libpq's chain-only mode; the
+requested canonical mode remains distinct in the endpoint fingerprint.
 DNS and provider endpoint identity remain operator-managed.
 
 The landed DBAPI adapter cannot safely bind provisioning passwords for
