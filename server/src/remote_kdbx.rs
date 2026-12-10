@@ -298,9 +298,20 @@ pub(crate) fn rewrap_blob(
 mod tests {
     use super::*;
 
+    fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+        #[cfg(target_os = "macos")]
+        {
+            tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            tempfile::tempdir()
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_upload_retains_lease_and_recovery_waits_for_database_barrier() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir().unwrap();
         let built = crate::app_with_handles(
             crate::Settings::new(dir.path().join("auth.sqlite"))
                 .with_vault_database(dir.path().join("vault.sqlite"))
