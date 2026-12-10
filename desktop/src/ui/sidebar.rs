@@ -2,8 +2,9 @@
 //! `Root (No Group)`, nested tree up to `MAX_FOLDER_DEPTH = 8`), KV tag filter chips,
 //! and quick `+ New Entry` / `Local Auth & Slots` actions.
 
+use super::controls::{Button, selection_row};
 use rune::{El, ScrollSpec, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, glyphs};
+use rune_kit::{ButtonVariant, ControlSize, Divider, Kit, glyphs};
 use vaelguard_core::api::FolderDto;
 use vaelguard_core::{Id, MAX_FOLDER_DEPTH, VaultSecretKind};
 
@@ -32,34 +33,38 @@ fn append_group_tree_rows(
             .folder_icon_id(fid)
             .or(f.icon.as_deref().filter(|ic| !ic.is_empty()));
 
-        let mut row_el = row()
-            .key(format!("group-{fid}"))
-            .role("button")
-            .label(label_name)
-            .checked(active)
-            .focusable(true)
-            .w_full()
-            .h(26.0)
-            .pl(8.0 + indent)
-            .pr(4.0)
-            .gap(6.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(fill)
-            .hover(c.hover)
-            .focus_ring(2.0, 1.0, c.border_focus)
-            .on_press(move |s: &mut DesktopApp| {
-                s.select_folder_scope(FolderScope::Folder(fid));
-            })
-            .child(render_entry_icon(s, icon_ref, "folder", 13.0, ink).a11y_hidden())
-            .child(
-                text(label_name)
-                    .font(k.ty.small_medium)
-                    .color(ink)
-                    .grow(1.0)
-                    .truncate()
-                    .a11y_hidden(),
-            );
+        let mut row_el = selection_row(
+            row()
+                .key(format!("group-{fid}"))
+                .role("button")
+                .label(label_name)
+                .checked(active)
+                .focusable(true)
+                .w_full()
+                .h(32.0)
+                .pl(8.0 + indent)
+                .pr(4.0)
+                .gap(6.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(fill)
+                .hover(c.hover)
+                .focus_ring(2.0, 1.0, c.border_focus),
+            k,
+            active,
+        )
+        .on_press(move |s: &mut DesktopApp| {
+            s.select_folder_scope(FolderScope::Folder(fid));
+        })
+        .child(render_entry_icon(s, icon_ref, "folder", 13.0, ink).a11y_hidden())
+        .child(
+            text(label_name)
+                .font(k.ty.small_medium)
+                .color(ink)
+                .grow(1.0)
+                .truncate()
+                .a11y_hidden(),
+        );
 
         if active {
             let folder_name = label_name.to_owned();
@@ -138,31 +143,35 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
             let fill = if active { c.layer_03 } else { c.bg_base };
             let ink = if active { c.text_base } else { c.text_muted };
             db_col = db_col.child(
-                row()
-                    .key(format!("db-profile-{alias}"))
-                    .role("button")
-                    .label(alias.as_str())
-                    .checked(active)
-                    .focusable(true)
-                    .w_full()
-                    .h(26.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(fill)
-                    .hover(c.hover)
-                    .focus_ring(2.0, 1.0, c.border_focus)
-                    .on_press(move |s: &mut DesktopApp| s.switch_db_profile(&alias_owned))
-                    .child(render_entry_icon(s, Some("db"), "db", 13.0, ink).a11y_hidden())
-                    .child(
-                        text(alias.as_str())
-                            .font(k.ty.small_medium)
-                            .color(ink)
-                            .grow(1.0)
-                            .truncate()
-                            .a11y_hidden(),
-                    ),
+                selection_row(
+                    row()
+                        .key(format!("db-profile-{alias}"))
+                        .role("button")
+                        .label(alias.as_str())
+                        .checked(active)
+                        .focusable(true)
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .fill(fill)
+                        .hover(c.hover)
+                        .focus_ring(2.0, 1.0, c.border_focus),
+                    k,
+                    active,
+                )
+                .on_press(move |s: &mut DesktopApp| s.switch_db_profile(&alias_owned))
+                .child(render_entry_icon(s, Some("db"), "db", 13.0, ink).a11y_hidden())
+                .child(
+                    text(alias.as_str())
+                        .font(k.ty.small_medium)
+                        .color(ink)
+                        .grow(1.0)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
             );
         }
     }
@@ -193,30 +202,34 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
             let fill = if active { c.layer_03 } else { c.bg_base };
             let ink = if active { c.text_base } else { c.text_muted };
             vaults_col = vaults_col.child(
-                row()
-                    .key(format!("vault-{}", v.slug))
-                    .role("button")
-                    .label(v.name.as_str())
-                    .checked(active)
-                    .focusable(true)
-                    .w_full()
-                    .h(28.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(fill)
-                    .hover(c.hover)
-                    .focus_ring(2.0, 1.0, c.border_focus)
-                    .on_press(move |s: &mut DesktopApp| s.select_vault(vid))
-                    .child(
-                        text(v.name.as_str())
-                            .font(k.ty.ui_medium)
-                            .color(ink)
-                            .grow(1.0)
-                            .truncate()
-                            .a11y_hidden(),
-                    ),
+                selection_row(
+                    row()
+                        .key(format!("vault-{}", v.slug))
+                        .role("button")
+                        .label(v.name.as_str())
+                        .checked(active)
+                        .focusable(true)
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .fill(fill)
+                        .hover(c.hover)
+                        .focus_ring(2.0, 1.0, c.border_focus),
+                    k,
+                    active,
+                )
+                .on_press(move |s: &mut DesktopApp| s.select_vault(vid))
+                .child(
+                    text(v.name.as_str())
+                        .font(k.ty.ui_medium)
+                        .color(ink)
+                        .grow(1.0)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
             );
         }
     }
@@ -226,62 +239,70 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
     let all_active = s.backend.folder_scope() == FolderScope::All;
     let root_only_active = s.backend.folder_scope() == FolderScope::RootOnly;
     group_rows.push(
-        row()
-            .key("group-all")
-            .role("button")
-            .label("All Items")
-            .checked(all_active)
-            .focusable(true)
-            .w_full()
-            .h(24.0)
-            .px(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(if all_active { c.layer_03 } else { c.bg_base })
-            .hover(c.hover)
-            .focus_ring(2.0, 1.0, c.border_focus)
-            .on_press(|s: &mut DesktopApp| s.select_folder_scope(FolderScope::All))
-            .child(
-                text("All Items")
-                    .font(k.ty.small_medium)
-                    .color(if all_active {
-                        c.text_base
-                    } else {
-                        c.text_muted
-                    })
-                    .a11y_hidden(),
-            ),
+        selection_row(
+            row()
+                .key("group-all")
+                .role("button")
+                .label("All Items")
+                .checked(all_active)
+                .focusable(true)
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if all_active { c.layer_03 } else { c.bg_base })
+                .hover(c.hover)
+                .focus_ring(2.0, 1.0, c.border_focus),
+            k,
+            all_active,
+        )
+        .on_press(|s: &mut DesktopApp| s.select_folder_scope(FolderScope::All))
+        .child(
+            text("All Items")
+                .font(k.ty.small_medium)
+                .color(if all_active {
+                    c.text_base
+                } else {
+                    c.text_muted
+                })
+                .a11y_hidden(),
+        ),
     );
     group_rows.push(
-        row()
-            .key("group-root")
-            .role("button")
-            .label("Root (No Group)")
-            .checked(root_only_active)
-            .focusable(true)
-            .w_full()
-            .h(24.0)
-            .px(8.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(if root_only_active {
-                c.layer_03
-            } else {
-                c.bg_base
-            })
-            .hover(c.hover)
-            .focus_ring(2.0, 1.0, c.border_focus)
-            .on_press(|s: &mut DesktopApp| s.select_folder_scope(FolderScope::RootOnly))
-            .child(
-                text("Root (No Group)")
-                    .font(k.ty.small_medium)
-                    .color(if root_only_active {
-                        c.text_base
-                    } else {
-                        c.text_muted
-                    })
-                    .a11y_hidden(),
-            ),
+        selection_row(
+            row()
+                .key("group-root")
+                .role("button")
+                .label("Root (No Group)")
+                .checked(root_only_active)
+                .focusable(true)
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .fill(if root_only_active {
+                    c.layer_03
+                } else {
+                    c.bg_base
+                })
+                .hover(c.hover)
+                .focus_ring(2.0, 1.0, c.border_focus),
+            k,
+            root_only_active,
+        )
+        .on_press(|s: &mut DesktopApp| s.select_folder_scope(FolderScope::RootOnly))
+        .child(
+            text("Root (No Group)")
+                .font(k.ty.small_medium)
+                .color(if root_only_active {
+                    c.text_base
+                } else {
+                    c.text_muted
+                })
+                .a11y_hidden(),
+        ),
     );
     append_group_tree_rows(s, k, s.backend.folders(), None, 1, &mut group_rows);
     let groups_col = col()
@@ -322,38 +343,40 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
             let tk_clone = tk.clone();
             let tv_clone = tv.clone();
             tags_col = tags_col.child(
-                row()
-                    .key(format!("tag-chip-{chip_label}"))
-                    .role("button")
-                    .label(chip_label.as_str())
-                    .checked(active)
-                    .focusable(true)
-                    .w_full()
-                    .h(24.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(k.radius.sm)
-                    .fill(if active { c.layer_03 } else { c.bg_base })
-                    .hover(c.hover)
-                    .focus_ring(2.0, 1.0, c.border_focus)
-                    .on_press(move |s: &mut DesktopApp| {
-                        if active {
-                            s.select_tag_filter(None);
-                        } else {
-                            s.select_tag_filter(Some((tk_clone.clone(), tv_clone.clone())));
-                        }
-                    })
-                    .child(
-                        render_entry_icon(s, Some("tag"), "tag", 12.0, c.text_muted).a11y_hidden(),
-                    )
-                    .child(
-                        text(chip_label)
-                            .font(k.ty.small.mono())
-                            .color(if active { c.text_base } else { c.text_muted })
-                            .truncate()
-                            .a11y_hidden(),
-                    ),
+                selection_row(
+                    row()
+                        .key(format!("tag-chip-{chip_label}"))
+                        .role("button")
+                        .label(chip_label.as_str())
+                        .checked(active)
+                        .focusable(true)
+                        .w_full()
+                        .h(32.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(k.radius.sm)
+                        .fill(if active { c.layer_03 } else { c.bg_base })
+                        .hover(c.hover)
+                        .focus_ring(2.0, 1.0, c.border_focus),
+                    k,
+                    active,
+                )
+                .on_press(move |s: &mut DesktopApp| {
+                    if active {
+                        s.select_tag_filter(None);
+                    } else {
+                        s.select_tag_filter(Some((tk_clone.clone(), tv_clone.clone())));
+                    }
+                })
+                .child(render_entry_icon(s, Some("tag"), "tag", 12.0, c.text_muted).a11y_hidden())
+                .child(
+                    text(chip_label)
+                        .font(k.ty.small.mono())
+                        .color(if active { c.text_base } else { c.text_muted })
+                        .truncate()
+                        .a11y_hidden(),
+                ),
             );
         }
     }
@@ -376,7 +399,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
                 .center_y()
                 .gap(4.0)
                 .child(
-                    text("DATABASES (.vgdb)")
+                    text("Databases")
                         .font(k.ty.small_medium)
                         .color(c.text_faint)
                         .grow(1.0),
@@ -398,7 +421,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
                 .center_y()
                 .gap(6.0)
                 .child(
-                    text("VAULTS")
+                    text("Vaults")
                         .font(k.ty.small_medium)
                         .color(c.text_faint)
                         .grow(1.0),
@@ -421,7 +444,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
                 .center_y()
                 .gap(4.0)
                 .child(
-                    text("GROUPS")
+                    text("Groups")
                         .font(k.ty.small_medium)
                         .color(c.text_faint)
                         .grow(1.0),
@@ -459,7 +482,7 @@ pub(crate) fn build_sidebar(s: &DesktopApp, k: &Kit) -> El {
         )
         .child(groups_col)
         .child(Divider::horizontal().build(k))
-        .child(text("KV TAGS").font(k.ty.small_medium).color(c.text_faint))
+        .child(text("Tags").font(k.ty.small_medium).color(c.text_faint))
         .child(tags_col)
         .child(Divider::horizontal().build(k))
         .child(

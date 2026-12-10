@@ -48,6 +48,344 @@ const TEST_PASS_PARAMS: LocalPasswordParams = LocalPasswordParams {
     parallelism: 1,
 };
 
+fn save_craft_screenshot(
+    rt: &mut Runtime<DesktopApp>,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    preset: ThemePreset,
+    size: (u32, u32),
+    name: &str,
+) {
+    let (width, height) = size;
+    rt.viewport = (width as f32, height as f32);
+    rt.update(|s, _| {
+        s.theme.set_preset(preset);
+        s.status_banner = None;
+    });
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let target = Offscreen::new(&gpu.device, width, height);
+    renderer.prepare(
+        &gpu.device,
+        &gpu.queue,
+        &mut rt.text.atlas,
+        &rt.instances,
+        (width, height),
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    let pixels = target.read(&gpu.device);
+    assert!(
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel.as_slice() != &pixels[..4])
+    );
+    let directory = std::path::Path::new("/home/dev/work/tmp/vaelguard/desktop-screenshots");
+    std::fs::create_dir_all(directory).unwrap();
+    let mut png = png::Encoder::new(
+        std::fs::File::create(directory.join(name)).unwrap(),
+        width,
+        height,
+    );
+    png.set_color(png::ColorType::Rgba);
+    png.set_depth(png::BitDepth::Eight);
+    png.write_header()
+        .unwrap()
+        .write_image_data(&pixels)
+        .unwrap();
+}
+
+#[test]
+fn forged_palette_hues_depth_and_contrast() {
+    for preset in ThemePreset::ALL {
+        let theme = vaelguard_desktop::DesktopTheme::from_preset(preset);
+        let kit = theme.kit();
+        let json: Value = serde_json::from_str(&preset_theme_json(preset)).unwrap();
+        for (name, value) in json["dark"].as_object().unwrap() {
+            let color = theme.rune_theme.try_color(name).unwrap();
+            let [_, a, b, _] = color.to_oklab();
+            let chroma = a.hypot(b);
+            if chroma > 0.003 {
+                let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+                assert!(
+                    !(170.0..=260.0).contains(&hue),
+                    "{preset:?}/{name}: {value} hue {hue}"
+                );
+                assert!(!(260.0..340.0).contains(&hue), "Purple token {name}");
+            }
+        }
+        let ratio = |a: rune::Color, b: rune::Color| {
+            (a.luminance().max(b.luminance()) + 0.05) / (a.luminance().min(b.luminance()) + 0.05)
+        };
+        macro_rules! check_palette_hues {
+            ($($field:ident),* $(,)?) => {$(
+                let [_, a, b, _] = kit.c.$field.to_oklab();
+                if a.hypot(b) > 0.003 {
+                    let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+                    assert!(!(170.0..340.0).contains(&hue), "{preset:?}/{} hue {hue}", stringify!($field));
+                }
+            )*};
+        }
+        check_palette_hues!(
+            page,
+            bg_base,
+            bg_deep,
+            layer_01,
+            layer_02,
+            layer_03,
+            layer_04,
+            bg_inverse,
+            bg_contrast,
+            bg_button_neutral,
+            bg_icon_button_contrast,
+            bg_accent,
+            submit_highlight,
+            submit_hover,
+            submit_fg,
+            submit_icon,
+            text_base,
+            text_muted,
+            text_faint,
+            text_inverse,
+            text_contrast,
+            text_accent,
+            icon_base,
+            icon_muted,
+            icon_faint,
+            icon_inverse,
+            icon_contrast,
+            icon_accent,
+            border_muted,
+            border_base,
+            border_strong,
+            border_focus,
+            hover,
+            pressed,
+            contrast_hover,
+            contrast_pressed,
+            scrim,
+            depth_top,
+            depth_bottom,
+            white,
+            black,
+            knob,
+            knob_on,
+            surface_base,
+            surface_weak,
+            surface_hover,
+            surface_raised,
+            surface_raised_base,
+            surface_raised_hover,
+            surface_float,
+            surface_disabled,
+            border_weak,
+            border_hover,
+            border_active,
+            border_disabled,
+            text_strong,
+            text_weak,
+            text_invert_strong,
+            icon_weaker,
+            std_border,
+            std_icon,
+            std_icon_invert,
+            std_icon_strong,
+            std_text,
+        );
+        for status in [kit.c.success, kit.c.warning, kit.c.danger, kit.c.info] {
+            for color in [status.bg, status.fg, status.border, status.icon] {
+                let [_, a, b, _] = color.to_oklab();
+                if a.hypot(b) > 0.003 {
+                    let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+                    assert!(
+                        !(170.0..340.0).contains(&hue),
+                        "{preset:?} status hue {hue}"
+                    );
+                }
+            }
+        }
+        assert!(ratio(kit.c.text_base, kit.c.page) >= 4.5);
+        assert!(ratio(kit.c.text_muted, kit.c.layer_01) >= 4.5);
+        assert!(ratio(kit.c.text_contrast, kit.c.bg_contrast) >= 4.5);
+        assert_ne!(kit.c.bg_deep, kit.c.layer_01);
+        if preset != ThemePreset::HighContrast {
+            assert_ne!(kit.c.surface_base, kit.c.bg_button_neutral);
+        }
+        assert_ne!(kit.c.border_muted, kit.c.border_strong);
+        assert_ne!(kit.c.hover, kit.c.pressed);
+    }
+}
+
+#[tokio::test]
+async fn desktop_kdbx_roundtrip_and_metadata_facets() {
+    use vaelguard_desktop::backend::{EntrySort, HealthFilter};
+    use vaelguard_import_kdbx::{KdbxBundle, KdbxCredentialsInput, KdbxEntry};
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("source.kdbx");
+    let destination = dir.path().join("export.kdbx");
+    let mut bundle = KdbxBundle::new("Operations");
+    let mut login = KdbxEntry::new("Production");
+    login.id = [1; 16];
+    login.username = "operator".to_owned();
+    login.url = "https://console.example.test".to_owned();
+    login.password = Some(vaelguard_import_kdbx::SecretBytes::from_slice(
+        b"fixture-password",
+    ));
+    login.tags = vec!["production".to_owned()];
+    login.expires_unix =
+        Some((vaelguard_core::Timestamp::now_utc() + time::Duration::days(12)).unix_timestamp());
+    bundle.upsert("Team/Production", login).unwrap();
+    let mut note = KdbxEntry::new("Archive");
+    note.id = [2; 16];
+    note.notes = Some(vaelguard_import_kdbx::SecretText::new("fixture note"));
+    note.expires_unix = Some(1_600_000_000);
+    bundle.upsert("Team/Archive", note).unwrap();
+    let keyfile = dir.path().join("fixture.key");
+    let keybytes = [0x5a_u8; 32];
+    std::fs::write(&keyfile, keybytes).unwrap();
+    let credentials = KdbxCredentialsInput::with_keyfile(b"fixture-kdbx-password", keybytes);
+    std::fs::write(
+        &source,
+        vaelguard_import_kdbx::export_bytes(&bundle, &credentials).unwrap(),
+    )
+    .unwrap();
+    let mut backend = DesktopBackend::new();
+    backend
+        .init_local(
+            &dir.path().join("local.vgdb"),
+            "primary",
+            Some(&SecretBytes::from_slice(b"fixture-local-password")),
+            None,
+            None,
+            None,
+            TEST_PASS_PARAMS,
+            false,
+        )
+        .await
+        .unwrap();
+    let vault = backend
+        .create_vault("operations", "Operations", None, VaultKind::Personal)
+        .await
+        .unwrap()
+        .id;
+    assert!(
+        backend
+            .import_kdbx(
+                vault,
+                &source,
+                SecretBytes::from_slice(b"wrong-fixture-password"),
+                Some(&keyfile)
+            )
+            .await
+            .is_err()
+    );
+    assert!(backend.secrets().is_empty());
+    assert_eq!(
+        backend
+            .import_kdbx(
+                vault,
+                &source,
+                SecretBytes::from_slice(b"fixture-kdbx-password"),
+                Some(&keyfile)
+            )
+            .await
+            .unwrap(),
+        2
+    );
+    let refreshes = backend.vault_refresh_count();
+    backend.set_search_query("production");
+    assert_eq!(backend.secrets().len(), 1);
+    backend.set_tag_filter(Some(("production".to_owned(), None)));
+    assert_eq!(backend.secrets().len(), 1);
+    backend.set_tag_filter(Some(("missing".to_owned(), None)));
+    assert!(backend.secrets().is_empty());
+    backend.set_tag_filter(None);
+    backend.set_kind_filter(Some(VaultSecretKind::Login));
+    backend.set_health_filter(HealthFilter::ExpiringSoon);
+    assert_eq!(backend.secrets().len(), 1);
+    backend.set_search_query("");
+    backend.set_health_filter(HealthFilter::Expired);
+    assert!(backend.secrets().is_empty());
+    backend.set_kind_filter(None);
+    assert_eq!(backend.secrets()[0].title.as_deref(), Some("Archive"));
+    backend.set_health_filter(HealthFilter::Revoked);
+    assert!(backend.secrets().is_empty());
+    backend.clear_entry_filters();
+    backend.set_entry_sort(EntrySort::Name);
+    assert_eq!(backend.secrets()[0].title.as_deref(), Some("Archive"));
+    backend.set_entry_sort(EntrySort::Expiry);
+    assert_eq!(backend.secrets()[0].title.as_deref(), Some("Archive"));
+    backend.set_entry_sort(EntrySort::Updated);
+    assert_eq!(backend.secrets()[0].title.as_deref(), Some("Archive"));
+    backend.set_entry_sort(EntrySort::Kind);
+    assert_eq!(backend.secrets()[0].secret_kind, VaultSecretKind::Login);
+    assert_eq!(
+        backend.vault_refresh_count(),
+        refreshes,
+        "facets must not query or decrypt"
+    );
+    backend.set_search_query("no matches");
+    backend
+        .export_kdbx(
+            vault,
+            &destination,
+            SecretBytes::from_slice(b"fixture-kdbx-password"),
+            Some(&keyfile),
+        )
+        .await
+        .unwrap();
+    let exported = vaelguard_import_kdbx::import_bytes(
+        &std::fs::read(&destination).unwrap(),
+        &credentials,
+        &vaelguard_import_kdbx::server_limits(),
+    )
+    .unwrap();
+    assert_eq!(
+        exported.list().len(),
+        2,
+        "export must ignore current filters"
+    );
+    let metadata = exported.list();
+    let login = exported
+        .get(
+            &metadata
+                .iter()
+                .find(|e| e.title == "Production")
+                .unwrap()
+                .path,
+        )
+        .unwrap();
+    assert_eq!(
+        login.password.as_ref().unwrap().expose(),
+        b"fixture-password"
+    );
+    assert_eq!(login.username, "operator");
+    assert_eq!(login.url, "https://console.example.test");
+    assert!(backend.revealed().is_none());
+    let previous_export = std::fs::read(&destination).unwrap();
+    assert!(
+        backend
+            .export_kdbx(
+                vault,
+                &destination,
+                SecretBytes::from_slice(b"fixture-kdbx-password"),
+                Some(&keyfile)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        previous_export,
+        "exports must never replace existing files"
+    );
+}
+
 fn find_a11y_node<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     if v["key"] == key {
         return Some(v);
@@ -562,6 +900,24 @@ async fn backend_e2e_local_2fa_crud_backup_litestream_and_remote_sync() {
         .await
         .unwrap_err();
     assert!(matches!(rev_err, ClientError::KeyRevoked));
+    let refreshes = backend.vault_refresh_count();
+    backend.set_health_filter(vaelguard_desktop::backend::HealthFilter::Revoked);
+    assert!(
+        backend
+            .secrets()
+            .iter()
+            .any(|item| item.id == priv_key_item.id)
+    );
+    backend.clear_entry_filters();
+    backend.set_search_query("ca.internal");
+    assert!(
+        backend
+            .secrets()
+            .iter()
+            .all(|item| item.secret_kind == VaultSecretKind::Certificate)
+    );
+    backend.clear_entry_filters();
+    assert_eq!(backend.vault_refresh_count(), refreshes);
 
     // 5. Add recovery slot, VACUUM INTO backup, Litestream YAML, and Lock zeroization.
     let recovery_key = KeyBytes::new([0xC3u8; 32]);
@@ -902,9 +1258,11 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     );
     assert!(find_a11y_node(&tree, "header-bar").is_some());
     assert!(find_a11y_node(&tree, "mode-switcher").is_some());
+    assert!(find_a11y_node(&tree, "status-badge").is_none());
+    assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
     assert_eq!(
-        find_a11y_node(&tree, "status-badge").unwrap()["name"],
-        "Local Unlocked"
+        find_a11y_node(&tree, "active-vault-badge").unwrap()["name"],
+        "Personal"
     );
     assert!(find_a11y_node(&tree, "theme-selector-trigger").is_some());
     assert!(find_a11y_node(&tree, "lock-toggle-btn").is_some());
@@ -912,11 +1270,46 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert!(find_a11y_node(&tree, "vault-personal").is_some());
     assert!(find_a11y_node(&tree, "kind-secret").is_some());
     assert!(find_a11y_node(&tree, "kind-certificate").is_some());
-    assert!(find_a11y_node(&tree, "filter-ssh-keys").is_some());
-    assert!(find_a11y_node(&tree, "filter-age-keys").is_some());
-    assert!(find_a11y_node(&tree, "filter-other-keys").is_some());
+    assert!(find_a11y_node(&tree, "kind-key").is_some());
+    assert!(find_a11y_node(&tree, "health-filter-trigger").is_some());
+    assert!(find_a11y_node(&tree, "sort-entries-trigger").is_some());
+    assert!(find_a11y_node(&tree, "search-clear").is_none());
+    assert!(find_a11y_node(&tree, "clear-filters").is_none());
+    assert_eq!(rt.presented("kind-secret").unwrap().0[3], 24.0);
+    for key in ["new-entry-btn", "tools-menu-btn", "lock-toggle-btn"] {
+        assert!(rt.presented(key).unwrap().0[3] >= 28.0, "{key} hit target");
+    }
+    for key in ["group-all", "group-root", "vault-personal"] {
+        assert!(rt.presented(key).unwrap().0[3] >= 32.0, "{key} row target");
+    }
     assert!(find_a11y_node(&tree, "kind-login").is_some());
     assert!(find_a11y_node(&tree, "kind-note").is_some());
+
+    // Compact dropdowns retain native selection semantics and keep Clear contextual.
+    assert!(rt.accessibility_action("health-filter-trigger", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.open_dropdown, OpenDropdown::ListHealth);
+    assert!(rt.accessibility_action("option1", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.backend.health_filter(),
+        vaelguard_desktop::backend::HealthFilter::ExpiringSoon
+    );
+    assert_eq!(rt.state.open_dropdown, OpenDropdown::None);
+    assert!(rt.accessibility_action("sort-entries-trigger", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.accessibility_action("option1", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state.backend.entry_sort(),
+        vaelguard_desktop::backend::EntrySort::Updated
+    );
+    let clear = rt.presented("clear-filters").unwrap().0;
+    let pane = rt.presented("entry-list-pane").unwrap().0;
+    assert!(clear[0] + clear[2] <= pane[0] + pane[2], "toolbar must fit");
+    assert!(rt.accessibility_action("clear-filters", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(!rt.state.backend.has_entry_filters());
 
     let entry_key = format!("entry-{secret_id}");
     assert!(find_a11y_node(&tree, &entry_key).is_some());
@@ -957,8 +1350,52 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
         rt.state.backend.secrets()[0].secret_kind,
         VaultSecretKind::Certificate
     );
+    assert!(find_a11y_node(&rt.accessibility_json(), "clear-filters").is_some());
+    click_tools_item(&mut rt, "import-export-merge-btn");
+    rt.update(|s, _| {
+        s.kdbx_path_edit.replace_text("/missing-fixture.kdbx");
+        s.kdbx_passphrase_edit.replace_text("PendingKeePassFixture");
+    });
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    assert!(find_a11y_node(&tree, "import-kdbx").is_some());
+    assert!(find_a11y_node(&tree, "export-kdbx").is_some());
+    assert!(!tree.to_string().contains("PendingKeePassFixture"));
+    assert!(rt.accessibility_action("import-kdbx", Ak::Click, None));
+    rt.frame(0.0);
+    assert!(rt.state.kdbx_passphrase_edit.text.is_empty());
+    rt.update(|s, _| s.switch_pane(RightPaneView::Detail));
 
     // 4. Switch themes Dark -> Light -> HighContrast and render a full headless GPU frame via Gpu::headless().
+    rt.update(|s, _| s.backend.clear_entry_filters());
+    let capture_gpu = Gpu::headless();
+    let mut capture_renderer = Renderer::new(&capture_gpu.device, OFFSCREEN_FORMAT);
+    save_craft_screenshot(
+        &mut rt,
+        &capture_gpu,
+        &mut capture_renderer,
+        ThemePreset::Dark,
+        (1360, 860),
+        "dark-wide.png",
+    );
+    save_craft_screenshot(
+        &mut rt,
+        &capture_gpu,
+        &mut capture_renderer,
+        ThemePreset::Dark,
+        (980, 700),
+        "dark-narrow.png",
+    );
+    save_craft_screenshot(
+        &mut rt,
+        &capture_gpu,
+        &mut capture_renderer,
+        ThemePreset::Light,
+        (1360, 860),
+        "light-wide.png",
+    );
+    rt.viewport = (1280.0, 820.0);
+    rt.update(|s, _| s.theme.set_preset(ThemePreset::Dark));
     assert_eq!(rt.state.theme.preset(), Some(ThemePreset::Dark));
     rt.update(|s, _| s.theme.set_preset(ThemePreset::Light));
     rt.frame(0.0);
@@ -971,8 +1408,8 @@ fn headless_rune_ui_accessibility_and_gpu_render() {
     assert_eq!(rt.state.theme.preset(), Some(ThemePreset::HighContrast));
     assert!(!rt.instances.is_empty());
 
-    let gpu = Gpu::headless();
-    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let gpu = capture_gpu;
+    let mut renderer = capture_renderer;
     let target = Offscreen::new(&gpu.device, 1280, 820);
     renderer.prepare(
         &gpu.device,
@@ -2434,10 +2871,8 @@ fn headless_rune_v2_wipe_on_switch_hotp_age_merge_and_daemon_put() {
     rt.frame(0.0);
     assert!(rt.state.backend.is_daemon_unlocked());
     assert!(
-        rt.accessibility_json()
-            .to_string()
-            .contains("Daemon Unlocked"),
-        "header must show 'Daemon Unlocked' badge when daemon holds session"
+        find_a11y_node(&rt.accessibility_json(), "status-badge").is_none(),
+        "normal daemon unlock must not add a redundant status badge"
     );
 
     assert!(rt.accessibility_action("new-entry-btn", Ak::Click, None));
@@ -3521,12 +3956,9 @@ fn m4_default_vgdb1_creation_writes_vgdb1_zero_sidecars_and_reloads() {
         ClipboardDigestMode::HmacSha256
     );
 
-    // Header shows VGDB1 badge (not FIPS badge).
+    // Normal encrypted state is quiet; exceptional FIPS sessions still get a badge.
     let tree = rt.accessibility_json();
-    assert_eq!(
-        find_a11y_node(&tree, "vgdb1-badge").unwrap()["name"],
-        "VGDB1"
-    );
+    assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
     assert!(find_a11y_node(&tree, "fips-badge").is_none());
 
     // Create a secret entry, then lock and verify VGDB1\0 magic and zero -wal/-shm sidecars.
@@ -3725,13 +4157,10 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         ClipboardDigestMode::HmacSha256
     );
 
-    // 3. Verify "FIPS" & "VGDB1" badges in Accessibility tree.
+    // 3. FIPS remains prominent; normal encryption has no redundant badge.
     let tree = rt.accessibility_json();
     assert_eq!(find_a11y_node(&tree, "fips-badge").unwrap()["name"], "FIPS");
-    assert_eq!(
-        find_a11y_node(&tree, "vgdb1-badge").unwrap()["name"],
-        "VGDB1"
-    );
+    assert!(find_a11y_node(&tree, "vgdb1-badge").is_none());
 
     // 4. Verify UI disabled notices across Generator (HIBP), Import/Export (age), Backup/Sync (Litestream/Sync),
     //    and Entry Editor (Passkey ES256-only, Key Age/Ed25519 disabled, OTP SHA-1 disabled).
@@ -4248,10 +4677,7 @@ fn m4_fips_mode_ui_badge_clipboard_and_strict_non_fips_refusals() {
         find_a11y_node(&daemon_tree, "fips-badge").unwrap()["name"],
         "FIPS"
     );
-    assert_eq!(
-        find_a11y_node(&daemon_tree, "vgdb1-badge").unwrap()["name"],
-        "VGDB1"
-    );
+    assert!(find_a11y_node(&daemon_tree, "vgdb1-badge").is_none());
 
     rt.update(|s, tx| s.on_lock(tx));
     rt.frame(0.0);
@@ -4460,10 +4886,7 @@ fn m4_upgrade_legacy_plaintext_vgdb_standard_and_fips_e2e() {
         find_a11y_node(&fips_tree, "fips-badge").unwrap()["name"],
         "FIPS"
     );
-    assert_eq!(
-        find_a11y_node(&fips_tree, "vgdb1-badge").unwrap()["name"],
-        "VGDB1"
-    );
+    assert!(find_a11y_node(&fips_tree, "vgdb1-badge").is_none());
 
     let probe = DesktopBackend::probe_container(&plain_fips_db).unwrap();
     assert!(probe.is_vgdb1);
@@ -4621,6 +5044,21 @@ fn m6_remote_fips_boundaries_enforced_in_desktop_backend() {
             .expect("init fips db");
         backend.set_mode(BackendMode::Remote);
         assert!(backend.has_active_fips_session());
+        let missing = dir.path().join("not-present.kdbx");
+        let vault = vaelguard_core::Id::now_v7();
+        assert!(matches!(
+            backend
+                .import_kdbx(vault, &missing, SecretBytes::from_slice(b"fixture"), None)
+                .await,
+            Err(ClientError::FipsDisallowed(_))
+        ));
+        assert!(matches!(
+            backend
+                .export_kdbx(vault, &missing, SecretBytes::from_slice(b"fixture"), None)
+                .await,
+            Err(ClientError::FipsDisallowed(_))
+        ));
+        assert!(!missing.exists());
 
         // 1. Argon2id remote passphrase unlock must be refused with FipsDisallowed.
         let unl_err = backend
@@ -4960,18 +5398,30 @@ fn m4_filter_chips_groups_depth8_cascade_and_derived_paths() {
     let mut rt = Runtime::new(app, view, (1280.0, 820.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // 1. Verify SSH / age / Other Keys / Secrets / Notes filter chips in UI!
-    assert!(rt.accessibility_action("filter-ssh-keys", Ak::Click, None));
+    // The visible Keys facet includes all usages; usage-specific backend filters remain supported.
+    assert!(rt.accessibility_action("kind-key", Ak::Click, None));
+    rt.frame(0.0);
+    assert_eq!(rt.state.backend.secrets().len(), 3);
+    rt.update(|s, _| {
+        s.backend
+            .set_filter_chip(vaelguard_desktop::EntryFilterChip::SshKeys)
+    });
     rt.frame(0.0);
     assert_eq!(rt.state.backend.secrets().len(), 1);
     assert_eq!(rt.state.backend.secrets()[0].key_usage, Some(KeyUsage::Ssh));
 
-    assert!(rt.accessibility_action("filter-age-keys", Ak::Click, None));
+    rt.update(|s, _| {
+        s.backend
+            .set_filter_chip(vaelguard_desktop::EntryFilterChip::AgeKeys)
+    });
     rt.frame(0.0);
     assert_eq!(rt.state.backend.secrets().len(), 1);
     assert_eq!(rt.state.backend.secrets()[0].key_usage, Some(KeyUsage::Age));
 
-    assert!(rt.accessibility_action("filter-other-keys", Ak::Click, None));
+    rt.update(|s, _| {
+        s.backend
+            .set_filter_chip(vaelguard_desktop::EntryFilterChip::OtherKeys)
+    });
     rt.frame(0.0);
     assert_eq!(rt.state.backend.secrets().len(), 1);
     assert_eq!(
