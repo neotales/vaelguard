@@ -389,11 +389,19 @@ pub(crate) async fn host_allowlist(
 pub(crate) async fn security_headers(request: Request, next: Next) -> Response {
     let is_static_asset = request.uri().path().starts_with("/_app/");
     let mut response = next.run(request).await;
+    let csp = HeaderValue::from_static(CSP_HEADER_VALUE);
+    #[cfg(feature = "embed-ui")]
+    let csp = if response
+        .extensions_mut()
+        .remove::<crate::ui::EmbeddedHtml>()
+        .is_some()
+    {
+        crate::ui::html_csp().clone()
+    } else {
+        csp
+    };
     let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CSP_HEADER_VALUE),
-    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
