@@ -1,0 +1,141 @@
+import { Buffer } from 'node:buffer';
+import { once } from 'node:events';
+import { createConnection } from 'node:net';
+import { setTimeout, clearTimeout } from 'node:timers';
+import { URL } from 'node:url';
+import { randomBytes } from 'vael:crypto';
+import { isAvailable as unixSignalsAvailable, kill as unixKill } from 'vael:unix/signals';
+
+const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function sha1Base64(value) {
+	const input = Buffer.from(value, 'utf8');
+	const bitLength = BigInt(input.length) * 8n;
+	const paddedLength = Math.ceil((input.length + 9) / 64) * 64;
+	const padded = Buffer.alloc(paddedLength);
+	input.copy(padded);
+	padded[input.length] = 0x80;
+	padded.writeBigUInt64BE(bitLength, paddedLength - 8);
+	let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+	for (let block = 0; block < paddedLength; block += 64) {
+		const words = new Uint32Array(80);
+		for (let i = 0; i < 16; i++) words[i] = padded.readUInt32BE(block + i * 4);
+		for (let i = 16; i < 80; i++) {
+			const n = words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16];
+			words[i] = (n << 1) | (n >>> 31);
+		}
+		let a = h0, b = h1, c = h2, d = h3, e = h4;
+		for (let i = 0; i < 80; i++) {
+			let f, k;
+			if (i < 20) { f = (b & c) | (~b & d); k = 0x5a827999; }
+			else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+			else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+			else { f = b ^ c ^ d; k = 0xca62c1d6; }
+			const rotated = (a << 5) | (a >>> 27);
+			const temp = (rotated + f + e + k + words[i]) >>> 0;
+			e = d; d = c; c = (b << 30) | (b >>> 2); b = a; a = temp;
+		}
+		h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+	}
+	const digest = Buffer.alloc(20);
+	[h0, h1, h2, h3, h4].forEach((word, i) => digest.writeUInt32BE(word, i * 4));
+	return digest.toString('base64');
+}
+
+export async function connectWebSocket(endpoint) {
+	const url = new URL(endpoint);
+	if (
+		url.protocol !== 'ws:' ||
+		!['127.0.0.1', '::1', 'localhost'].includes(url.hostname.replace(/^\[|\]$/g, ''))
+	) {
+		throw new Error('CDP WebSocket must use a loopback ws:// endpoint');
+	}
+	const port = Number(url.port || 80);
+	const host = url.hostname.replace(/^\[|\]$/g, '');
+	const socket = createConnection({ host: host === 'localhost' ? '127.0.0.1' : host, port });
+	await once(socket, 'connect');
+	const key = randomBytes(16).toString('base64');
+	socket.write(
+		`GET ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`
+	);
+	let handshake = Buffer.alloc(0);
+	while (true) {
+		const [chunk] = await once(socket, 'data');
+		handshake = Buffer.concat([handshake, chunk]);
+		const end = handshake.indexOf('\r\n\r\n');
+		if (end < 0) continue;
+		const headers = handshake.subarray(0, end).toString('utf8');
+		const accept = sha1Base64(key + GUID);
+		if (!/^HTTP\/1\.1 101\b/m.test(headers) || !new RegExp(`\\r\\nSec-WebSocket-Accept: ${accept}\\r\\n`, 'i').test(`\r\n${headers}\r\n`)) {
+			socket.destroy();
+			throw new Error('Invalid CDP WebSocket upgrade response');
+		}
+		handshake = handshake.subarray(end + 4);
+		break;
+	}
+	const listeners = { open: [], message: [], close: [], error: [] };
+	let buffered = handshake;
+	let fragments = [];
+	let fragmentOpcode = 0;
+	let closed = false;
+	function emit(type, value) {
+		for (const listener of listeners[type]) listener(value);
+	}
+	function sendFrame(opcode, data) {
+		const payload = Buffer.from(data);
+		const mask = randomBytes(4);
+		let header;
+		if (payload.length < 126) header = Buffer.from([0x80 | opcode, 0x80 | payload.length]);
+		else if (payload.length <= 0xffff) {
+			header = Buffer.alloc(4); header[0] = 0x80 | opcode; header[1] = 0xfe; header.writeUInt16BE(payload.length, 2);
+		} else {
+			header = Buffer.alloc(10); header[0] = 0x80 | opcode; header[1] = 0xff; header.writeBigUInt64BE(BigInt(payload.length), 2);
+		}
+		const masked = Buffer.alloc(payload.length);
+		for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i % 4];
+		socket.write(Buffer.concat([header, mask, masked]));
+	}
+	function parseFrames() {
+		while (buffered.length >= 2) {
+			const first = buffered[0], second = buffered[1], opcode = first & 15;
+			let length = second & 127, offset = 2;
+			if (length === 126) { if (buffered.length < 4) return; length = buffered.readUInt16BE(2); offset = 4; }
+			else if (length === 127) { if (buffered.length < 10) return; const big = buffered.readBigUInt64BE(2); if (big > BigInt(Number.MAX_SAFE_INTEGER)) throw Error('CDP frame too large'); length = Number(big); offset = 10; }
+			const masked = (second & 128) !== 0;
+			if (masked) offset += 4;
+			if (buffered.length < offset + length) return;
+			let payload = buffered.subarray(offset, offset + length);
+			if (masked) { const mask = buffered.subarray(offset - 4, offset); payload = Buffer.from(payload); for (let i = 0; i < length; i++) payload[i] ^= mask[i % 4]; }
+			buffered = buffered.subarray(offset + length);
+			if (opcode === 9) { sendFrame(10, payload); continue; }
+			if (opcode === 8) { if (!closed) sendFrame(8, payload); closed = true; socket.end(); emit('close', {}); continue; }
+			if (opcode === 0) fragments.push(payload);
+			else if (opcode === 1 || opcode === 2) { fragmentOpcode = opcode; fragments = [payload]; }
+			else continue;
+			if (first & 128) {
+				const message = Buffer.concat(fragments).toString(fragmentOpcode === 1 ? 'utf8' : 'base64');
+				fragments = [];
+				emit('message', { data: message });
+			}
+		}
+	}
+	socket.on('data', (chunk) => { buffered = Buffer.concat([buffered, chunk]); try { parseFrames(); } catch (error) { emit('error', error); socket.destroy(); } });
+	socket.on('error', (error) => emit('error', error));
+	socket.on('close', () => { closed = true; emit('close', {}); });
+	const client = {
+		addEventListener(type, listener) { listeners[type]?.push(listener); },
+		send(text) { sendFrame(1, Buffer.from(text)); },
+		close() { if (!closed) { sendFrame(8, Buffer.alloc(0)); socket.end(); closed = true; } }
+	};
+	emit('open', {});
+	return client;
+}
+
+export async function stopProcess(child) {
+	if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+	const exited = once(child, 'exit');
+	if (unixSignalsAvailable()) unixKill(child.pid, 'SIGTERM');
+	else child.kill();
+	const timeout = setTimeout(() => child.kill(), 5000);
+	try { await exited; } finally { clearTimeout(timeout); }
+}

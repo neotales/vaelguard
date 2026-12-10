@@ -51,7 +51,10 @@ pnpm check
 pnpm lint
 VAELGUARD_UI=static pnpm build
 pnpm test:unit
+vjs scripts/ui-smoke.vts
 pnpm test:smoke
+vjs scripts/live-e2e.vts
+pnpm test:e2e
 ```
 
 The smoke test requires Chromium (`/usr/bin/chromium-browser`, or set `CHROMIUM`)
