@@ -287,7 +287,8 @@ class SessionClient {
 }
 
 function printHelp(): void {
-	console.log(`Usage: vjs eng/demo.vts [options]
+	console.log(`Usage: vjs demo
+       VAELGUARD_DEMO_ARGS="--smoke --split-db" vjs eng/demo.vts [options]
 
 Options:
   --reset      Wipe .demo/ before starting and re-seed from scratch
@@ -296,6 +297,15 @@ Options:
   --offline    Pass --offline to Cargo if an auto-build is needed (also VAELGUARD_OFFLINE=1)
   --no-build   Skip automatic build check for missing web/server/cli artifacts
   -h, --help   Show this help message
+
+Environment:
+  VAELGUARD_DEMO_ARGS       Additional arguments (space-separated)
+  VAELGUARD_HELP            Show this help (truthy: 1, true, yes, on)
+  VAELGUARD_OFFLINE         Enable Cargo offline mode
+  VAELGUARD_DEMO_RESET      Enable --reset
+  VAELGUARD_DEMO_SMOKE      Enable --smoke
+  VAELGUARD_DEMO_SPLIT_DB   Enable --split-db
+  VAELGUARD_DEMO_NO_BUILD   Enable --no-build
 `);
 }
 

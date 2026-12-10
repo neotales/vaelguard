@@ -60,15 +60,42 @@ export async function connectWebSocket(endpoint) {
 	);
 	let handshake = Buffer.alloc(0);
 	while (true) {
-		const [chunk] = await once(socket, 'data');
+		const chunk = await new Promise((resolve, reject) => {
+			const onData = (data) => { cleanup(); resolve(data); };
+			const onError = (error) => { cleanup(); reject(error); };
+			const onClose = () => { cleanup(); reject(new Error('CDP WebSocket closed during upgrade handshake')); };
+			const cleanup = () => {
+				socket.off('data', onData);
+				socket.off('error', onError);
+				socket.off('close', onClose);
+			};
+			socket.once('data', onData);
+			socket.once('error', onError);
+			socket.once('close', onClose);
+		});
 		handshake = Buffer.concat([handshake, chunk]);
 		const end = handshake.indexOf('\r\n\r\n');
-		if (end < 0) continue;
+		if (end < 0) {
+			if (handshake.length > 16 * 1024) {
+				socket.destroy();
+				throw new Error('CDP WebSocket upgrade response headers exceed 16 KiB');
+			}
+			continue;
+		}
+		if (end > 16 * 1024) {
+			socket.destroy();
+			throw new Error('CDP WebSocket upgrade response headers exceed 16 KiB');
+		}
 		const headers = handshake.subarray(0, end).toString('utf8');
+		const [statusLine = '', ...headerLines] = headers.split('\r\n');
 		const accept = sha1Base64(key + GUID);
 		if (
-			!/^HTTP\/1\.1 101\b/m.test(headers) ||
-			!headers.split('\r\n').some((line) => line.toLowerCase() === `sec-websocket-accept: ${accept.toLowerCase()}`)
+			!/^HTTP\/1\.1 101\b/.test(statusLine) ||
+			!headerLines.some((line) => {
+				const colon = line.indexOf(':');
+				return colon >= 0 && line.slice(0, colon).trim().toLowerCase() === 'sec-websocket-accept' &&
+					line.slice(colon + 1).trim() === accept;
+			})
 		) {
 			socket.destroy();
 			throw new Error('Invalid CDP WebSocket upgrade response');
@@ -110,6 +137,7 @@ export async function connectWebSocket(endpoint) {
 			let payload = buffered.subarray(offset, offset + length);
 			if (masked) { const mask = buffered.subarray(offset - 4, offset); payload = Buffer.from(payload); for (let i = 0; i < length; i++) payload[i] ^= mask[i % 4]; }
 			buffered = buffered.subarray(offset + length);
+			if (buffered.length === 0) buffered = Buffer.alloc(0);
 			if (opcode === 9) { sendFrame(10, payload); continue; }
 			if (opcode === 8) { if (!closed) sendFrame(8, payload); closed = true; socket.end(); emit('close', {}); continue; }
 			if (opcode === 0) fragments.push(payload);

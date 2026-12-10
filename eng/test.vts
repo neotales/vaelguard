@@ -47,13 +47,21 @@ const RUSTDOC_CRATES: readonly string[] = [
 ];
 
 function printHelp(): void {
-	console.log(`Usage: vjs eng/test.vts [options]
+	console.log(`Usage: vjs test
+       VAELGUARD_TEST_ARGS="--offline --skip-desktop" vjs eng/test.vts [options]
 
 Options:
   --offline       Pass --offline to Cargo (also enabled by VAELGUARD_OFFLINE=1)
   --with-docker   Run full cargo test --workspace --locked (includes Docker-backed tests)
   --skip-desktop  Skip Rune desktop clippy and tests
   -h, --help      Show this help message
+
+Environment:
+  VAELGUARD_TEST_ARGS       Additional arguments (space-separated)
+  VAELGUARD_HELP            Show this help (truthy: 1, true, yes, on)
+  VAELGUARD_OFFLINE         Enable Cargo offline mode
+  VAELGUARD_WITH_DOCKER     Enable --with-docker
+  VAELGUARD_SKIP_DESKTOP    Enable --skip-desktop
 `);
 }
 
