@@ -10,7 +10,9 @@ MIT.
   (default loopback `127.0.0.1:8787`, configurable bind + native `rustls` TLS)
   with multi-provider storage (shared or split auth/vault DB modes),
   envelope-encrypted vault storage, tenant RBAC, API keys, TOTP MFA, pure-Rust
-  Ed25519 passkeys, atomic KEK rotation, idle auto-lock, M-of-N GF(256) Shamir
+   Ed25519 passkeys and passkey management (`DELETE /api/v1/passkeys/{credential_id}`),
+   atomic KEK rotation across vault slots, PKI, SSH, KDBX, and wrapped responses,
+   idle auto-lock, M-of-N GF(256) Shamir
   quorum unlock, GCRA rate limiting, trusted reverse-proxy CIDRs, W3C OTel audit
   correlation, cryptographic audit hash-chain verification, scoped `vgc_*` agent
   policies/tokens, SSRF-hardened agent credential-injection HTTP proxy, `vg://`
@@ -26,7 +28,8 @@ MIT.
   (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
   nested groups, KV tags, custom fields, encrypted attachments, icons, passkeys,
   Diceware/CSPRNG `vg gen`, TOTP/HOTP `vg otp`, offline HIBP `vg leak`,
-  `age` archive `vg exp`/`imp`, and `.vgdb` `vg merge`), a shared split-socket
+   `age` archive `vg exp`/`imp`, and `.vgdb` `vg merge`), Vault-style single-use
+   response wrapping (`POST /api/v1/wrap`/`unwrap`, `vg wrap`/`unwrap`), a shared split-socket
   daemon (`daemon.sock` + `agent.sock` via `vg daemon start`, `vg u`/`l`),
   scoped `vgc_*` agent policies (`vg pol`, `vg x` `AgentExec`), script/template
   secret injection (`vaelguard inject` with `{{ vg://... }}`), remote
