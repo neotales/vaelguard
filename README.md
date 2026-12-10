@@ -16,6 +16,11 @@ MIT.
   policies/tokens, SSRF-hardened agent credential-injection HTTP proxy, `vg://`
   external secret backends (including the standalone `neotales-vaults` adapter),
   and an optional embedded SvelteKit web client (`--features embed-ui`).
+  Supports standalone + Vaelspire API dual auth, unified named access policies
+  across native and remote stores, and cross-vault/remote metadata search.
+  KeePass `.kdbx` mounts support disk/DB/object storage and import/export;
+  X.509 PKI + OpenSSH CA and JIT DB/Cloud/VM access are policy-gated
+  (see [JIT provider limits](crates/jit/README.md)).
 - [**`vaelguard`**](cli/README.md) (`cli/`): Standalone CLI binary (users may symlink or rename
   it to `vguard`, `vg`, or `vgd`). Supports local-first `.vgdb` databases
   (`vg init`, `vg use`, `vg db`, `vg v`, `vg s`/`g`/`ls`/`show`/`rm`,
@@ -45,7 +50,11 @@ compatibility re-exports; only migration execution needs dialect driver features
 - **Workspace libraries (`crates/`)**:
   [`vaelguard-core`](crates/core/README.md) (domain types, secret wrappers, codecs, `VaultStore`),
   [`vaelguard-migrations`](crates/migrations/README.md) (single owner of schemas, migrations, and triggers),
+  [`vaelguard-access`](crates/access/README.md) (unified named access policies for native and remote stores),
+  [`vaelguard-import-kdbx`](crates/import-kdbx/README.md) (bounded KeePass `.kdbx` import/edit/export),
   [`vaelguard-remote`](crates/remote/README.md) (policy-gated provider adapters and KDBX disk/DB/object integration),
+  [`vaelguard-pki`](crates/pki/README.md) (X.509 PKI and OpenSSH CA issuance/revocation),
+  [`vaelguard-jit`](crates/jit/README.md) (JIT DB/Cloud/VM drivers with explicit provider limits),
   [`vaelguard-seal`](crates/seal/README.md) (`VG01` envelopes, `VGDB1` containers, composite unlock, OTP/pwgen/breach),
   [`vaelguard-store`](crates/store/README.md) (shared `VaultStore` engine, feature-gated SQLite & PostgreSQL drivers, and RAM-only `VGDB1` pool),
   [`vaelguard-client`](crates/client/README.md) (remote/local client SDK, providers, `age` archives, merge, sync, shell trust),
