@@ -8,6 +8,7 @@ members = [
     "crates/daemon",
     "server",
     "cli",
+    "crates/import-kdbx",
 ]
 resolver = "3"
 
@@ -60,6 +61,11 @@ vaelx-laravel-config = "0.0.0-alpha.2"
 vaelx-laravel-dbapi = { version = "0.0.0-alpha.2", default-features = false }
 vaelx-laravel-resilience = "0.0.0-alpha.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
+neotales-keepass = "0.0.0-alpha.6"
+vaelguard-import-kdbx = { path = "crates/import-kdbx" }
+
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
