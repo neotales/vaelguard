@@ -10,6 +10,7 @@ members = [
     "server",
     "cli",
     "crates/import-kdbx",
+    "crates/pki",
 ]
 resolver = "3"
 
@@ -65,6 +66,9 @@ vaelx-laravel-resilience = "0.0.0-alpha.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
 neotales-keepass = "0.0.0-alpha.6"
 vaelguard-import-kdbx = { path = "crates/import-kdbx" }
+vaelguard-pki = { path = "crates/pki" }
+neotales-x509 = "=0.0.0-alpha.6"
+rcgen = "=0.14.12"
 
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"

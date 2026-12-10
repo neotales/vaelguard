@@ -1,0 +1,26 @@
+[package]
+name = "vaelguard-pki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+vaelguard-core = { path = "../core" }
+vaelguard-seal = { path = "../seal" }
+rcgen = { version = "=0.14.12", features = ["zeroize", "x509-parser"] }
+neotales-x509 = "=0.0.0-alpha.6"
+zeroize.workspace = true
+getrandom = "0.4"
+base64.workspace = true
+x509-parser = "0.18.1"
+time = "0.3"
+rustls-pki-types = "1.16"
+ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
+p256 = { version = "0.14.0", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.11"
+yasna = { version = "0.6", features = ["time", "num-bigint"] }
+
+[lints]
+workspace = true

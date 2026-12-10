@@ -9,6 +9,48 @@ use crate::error::SealError;
 pub struct ContextAad(Vec<u8>);
 
 impl ContextAad {
+    /// Bind a PKI CA key to its tenant, CA and purpose.
+    ///
+    /// # Errors
+    /// Returns [`SealError::InvalidInput`] if `purpose` is not 1..=64 bytes.
+    pub fn pki_ca_key(tenant_id: Id, ca_id: Id, purpose: &str) -> Result<Self, SealError> {
+        if purpose.is_empty() || purpose.len() > 64 {
+            return Err(SealError::InvalidInput);
+        }
+        let mut buf = Vec::with_capacity(119);
+        push_u8_str(&mut buf, "vaelguard-pki-key-v1")?;
+        buf.extend_from_slice(tenant_id.as_bytes());
+        buf.extend_from_slice(ca_id.as_bytes());
+        push_u8_str(&mut buf, purpose)?;
+        Ok(Self(buf))
+    }
+
+    /// Bind a KDBX blob to its tenant, backend, row version and purpose.
+    ///
+    /// # Errors
+    /// Returns [`SealError::InvalidInput`] if either string is not 1..=64 bytes.
+    pub fn kdbx_blob(
+        tenant_id: Id,
+        backend_name: &str,
+        row_version: u64,
+        purpose: &str,
+    ) -> Result<Self, SealError> {
+        if backend_name.is_empty()
+            || backend_name.len() > 64
+            || purpose.is_empty()
+            || purpose.len() > 64
+        {
+            return Err(SealError::InvalidInput);
+        }
+        let mut buf = Vec::with_capacity(178);
+        push_u8_str(&mut buf, "vaelguard-kdbx-blob-v1")?;
+        buf.extend_from_slice(tenant_id.as_bytes());
+        push_u8_str(&mut buf, backend_name)?;
+        buf.extend_from_slice(&row_version.to_le_bytes());
+        push_u8_str(&mut buf, purpose)?;
+        Ok(Self(buf))
+    }
+
     /// Wrap raw pre-serialized context AAD bytes (intended for tests and fuzz targets only).
     #[cfg(any(test, feature = "fuzzing"))]
     #[must_use]
@@ -328,5 +370,61 @@ fn push_opt_uuid(buf: &mut Vec<u8>, id: Option<Id>) {
         buf.extend_from_slice(u.as_bytes());
     } else {
         buf.push(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_domains_bind_each_field() {
+        let tenant = Id::now_v7();
+        let other = Id::now_v7();
+        let ca = Id::now_v7();
+        let pki = ContextAad::pki_ca_key(tenant, ca, "key").unwrap();
+        let blob = ContextAad::kdbx_blob(tenant, "backend", 1, "key").unwrap();
+        assert_ne!(pki, blob);
+        assert_ne!(pki, ContextAad::pki_ca_key(other, ca, "key").unwrap());
+        assert_ne!(pki, ContextAad::pki_ca_key(tenant, other, "key").unwrap());
+        assert_ne!(pki, ContextAad::pki_ca_key(tenant, ca, "other").unwrap());
+        assert_ne!(
+            blob,
+            ContextAad::kdbx_blob(other, "backend", 1, "key").unwrap()
+        );
+        assert_ne!(
+            blob,
+            ContextAad::kdbx_blob(tenant, "other", 1, "key").unwrap()
+        );
+        assert_ne!(
+            blob,
+            ContextAad::kdbx_blob(tenant, "backend", 2, "key").unwrap()
+        );
+        assert_ne!(
+            blob,
+            ContextAad::kdbx_blob(tenant, "backend", 1, "other").unwrap()
+        );
+    }
+
+    #[test]
+    fn new_domains_check_string_byte_lengths() {
+        let tenant = Id::now_v7();
+        let ca = Id::now_v7();
+        for invalid in ["", &"x".repeat(65), &"é".repeat(33)] {
+            assert_eq!(
+                ContextAad::pki_ca_key(tenant, ca, invalid),
+                Err(SealError::InvalidInput)
+            );
+            assert_eq!(
+                ContextAad::kdbx_blob(tenant, invalid, 0, "key"),
+                Err(SealError::InvalidInput)
+            );
+            assert_eq!(
+                ContextAad::kdbx_blob(tenant, "backend", 0, invalid),
+                Err(SealError::InvalidInput)
+            );
+        }
+        assert!(ContextAad::pki_ca_key(tenant, ca, &"x".repeat(64)).is_ok());
+        assert!(ContextAad::kdbx_blob(tenant, &"x".repeat(64), 0, &"x".repeat(64)).is_ok());
     }
 }
