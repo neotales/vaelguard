@@ -45,7 +45,7 @@ be overwritten. Passphrase edits are wiped on every attempted transfer.
 ## Configuration & Cross-Compilation
 
 - Reads XDG and daemon settings through `vaelguard-client` (`VAELGUARD_CONFIG_DIR`, `VAELGUARD_DATA_DIR`, `VAELGUARD_RUNTIME_DIR`).
-- Cross-compilation across Linux, Windows, and macOS (`SDKROOT` / `OSX_SDK` on Linux) is driven by `eng/cross.ts`.
+- Cross-compilation across Linux, Windows, and macOS (`SDKROOT` / `OSX_SDK` on Linux) is driven by `eng/cross.vts`; use `vjs cross` or `vjs cross:check`.
 
 ## Running & Verification
 
