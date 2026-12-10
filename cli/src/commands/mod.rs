@@ -19,6 +19,7 @@ pub mod shell_cmd;
 pub mod sync_run;
 pub mod typed_secrets;
 pub mod vault;
+pub mod wrap;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -868,6 +869,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("kdbx", sub)) => kdbx::handle(matches, sub, json).await,
         Some(("pki", sub)) => pki::handle(matches, sub, json).await,
         Some(("jit", sub)) => jit::handle(matches, sub, json).await,
+        Some(("wrap" | "unwrap", sub)) => wrap::handle(matches, sub, json).await,
         Some(("init", sub)) => context::handle_init(matches, sub, json).await,
         Some(("use", sub)) => context::handle_use(sub, json),
         Some(("db", sub)) => context::handle_db(matches, sub, json).await,

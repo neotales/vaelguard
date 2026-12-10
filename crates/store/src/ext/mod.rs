@@ -4,3 +4,4 @@ pub mod jit;
 pub mod kek;
 pub mod pki;
 pub mod remote;
+pub mod wrap;

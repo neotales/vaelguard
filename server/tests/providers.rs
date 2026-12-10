@@ -23,6 +23,7 @@ fn migration_modules_cover_all_seven_dialects() {
         vaelguard_vault_module().expect("vault module"),
         vaelguard_bootstrap_module().expect("bootstrap module"),
         vaelguard_audit_sink_module().expect("audit module"),
+        vaelguard_migrations::ext::wrap::vaelguard_vault_ext_wrap().expect("wrap module"),
     ] {
         for dialect in PORTABLE_DIALECTS {
             assert!(module.supports_dialect(dialect), "{dialect:?}");

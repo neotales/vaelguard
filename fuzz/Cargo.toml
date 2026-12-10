@@ -279,3 +279,10 @@ path = "fuzz_targets/jit_config_parser.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "wrap_http_json"
+path = "fuzz_targets/wrap_http_json.rs"
+test = false
+doc = false
+bench = false
