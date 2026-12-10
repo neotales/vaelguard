@@ -22,6 +22,16 @@ pub struct CaKeyRewrap {
     pub cipher: Vec<u8>,
 }
 
+/// A wrapped-response ciphertext re-sealed for its *new* revision (expected + 1).
+pub struct WrappedResponseRewrap {
+    /// Row identifier.
+    pub id: Id,
+    /// Revision after rewrap; the payload AAD binds this value.
+    pub row_version: u64,
+    /// Replacement sealed canonical JSON payload.
+    pub payload_cipher: Vec<u8>,
+}
+
 /// Complete tenant snapshot prepared while holding the server KEK write lease.
 #[derive(Default)]
 pub struct KekRewrap {
@@ -50,17 +60,20 @@ impl From<StoreError> for KekRewrapError {
     }
 }
 
-fn scope(table: &str, tenant: Id) -> Select {
+fn scope(table: &str, tenant: Id, now: Timestamp) -> Result<Select, StoreError> {
     let q = Select::from_table(table)
         .select(Expr::count_all().as_("cnt"))
         .where_eq("tenant_id", id(tenant).value().clone());
-    match table {
+    Ok(match table {
         "vault_key_slot" => q
             .where_eq("principal_kind", "server_kek")
             .where_ne("status", "revoked"),
         "vault_kdbx_blob" => q.where_null("deleted_at"),
+        "vault_wrapped_response" => q
+            .where_null("consumed_at")
+            .where_gt("expires_at", ts_p(now)?.value().clone()),
         _ => q,
-    }
+    })
 }
 
 async fn check_count(
@@ -68,10 +81,11 @@ async fn check_count(
     table: &str,
     tenant: Id,
     expected: usize,
+    now: Timestamp,
 ) -> Result<(), StoreError> {
     let r = tx
         .fetch_first_query_async(
-            &scope(table, tenant),
+            &scope(table, tenant, now)?,
             RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
@@ -83,6 +97,21 @@ async fn check_count(
     Ok(())
 }
 
+fn versioned_replacement(
+    table: &str,
+    tenant: Id,
+    key: Id,
+    expected: u64,
+) -> Result<Update, StoreError> {
+    // Reject signed SQL integer overflow before executing any revision increment.
+    u64_p(expected.checked_add(1).ok_or(StoreError::Invalid)?)?;
+    Ok(Update::table(table)
+        .set("row_version", col("row_version").plus(1_i64))
+        .where_eq("tenant_id", id(tenant).value().clone())
+        .where_eq("id", id(key).value().clone())
+        .where_eq("row_version", u64_p(expected)?.value().clone()))
+}
+
 fn replacement(
     table: &str,
     tenant: Id,
@@ -90,14 +119,8 @@ fn replacement(
     expected: u64,
     now: Timestamp,
 ) -> Result<Update, StoreError> {
-    // Reject signed SQL integer overflow before executing any revision increment.
-    u64_p(expected.checked_add(1).ok_or(StoreError::Invalid)?)?;
-    Ok(Update::table(table)
-        .set("updated_at", ts_p(now)?.value().clone())
-        .set("row_version", col("row_version").plus(1_i64))
-        .where_eq("tenant_id", id(tenant).value().clone())
-        .where_eq("id", id(key).value().clone())
-        .where_eq("row_version", u64_p(expected)?.value().clone()))
+    Ok(versioned_replacement(table, tenant, key, expected)?
+        .set("updated_at", ts_p(now)?.value().clone()))
 }
 
 async fn apply(tx: &mut DialectTx<'_>, q: Update) -> Result<(), StoreError> {
@@ -126,12 +149,34 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     /// transaction. Count/CAS/audit failures roll back all changes. A COMMIT
     /// transport error has an unknown outcome; callers must fail closed.
     /// Callers must fence creation and sealing with the server KEK write lease.
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// This compatibility entry point applies no wrapped-response replacements.
+    ///
+    /// # Errors
+    /// See [`Self::rewrap_all_server_kek_with_wrapped`].
     pub async fn rewrap_all_server_kek(
         &self,
         tenant: Id,
         kek_id: &str,
         plan: &KekRewrap,
+        now: Timestamp,
+        audit: VaultAuditInput,
+    ) -> Result<u64, KekRewrapError> {
+        self.rewrap_all_server_kek_with_wrapped(tenant, kek_id, plan, &[], now, audit)
+            .await
+    }
+
+    /// Rewrap every KEK-backed table plus active wrapped responses and append the
+    /// hash-chained audit in ONE transaction. Count/CAS/audit failures roll back all
+    /// changes. A COMMIT transport error has an unknown outcome; callers must fail closed.
+    /// Callers must fence creation and sealing with the server KEK write lease.
+    #[allow(clippy::too_many_lines)]
+    pub async fn rewrap_all_server_kek_with_wrapped(
+        &self,
+        tenant: Id,
+        kek_id: &str,
+        plan: &KekRewrap,
+        wrapped: &[WrappedResponseRewrap],
         now: Timestamp,
         audit: VaultAuditInput,
     ) -> Result<u64, KekRewrapError> {
@@ -149,8 +194,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             ("vault_pki_ca", plan.pki.len()),
             ("vault_ssh_ca", plan.ssh.len()),
             ("vault_kdbx_blob", plan.kdbx.len()),
+            ("vault_wrapped_response", wrapped.len()),
         ] {
-            check_count(&mut tx, table, tenant, len).await?;
+            check_count(&mut tx, table, tenant, len, now).await?;
         }
         for (key, expected, cipher) in &plan.slots {
             let q = replacement("vault_key_slot", tenant, *key, *expected, now)?
@@ -188,6 +234,14 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             };
             apply(&mut tx, q).await?;
         }
+        for row in wrapped {
+            let expected = row.row_version.checked_sub(1).ok_or(StoreError::Invalid)?;
+            let q = versioned_replacement("vault_wrapped_response", tenant, row.id, expected)?
+                .set("kek_id", text(kek_id).value().clone())
+                .set("payload_cipher", bytes(&row.payload_cipher).value().clone())
+                .where_null("consumed_at");
+            apply(&mut tx, q).await?;
+        }
         insert_audit_in_tx(&mut tx, audit).await?;
         tx.commit_async()
             .await
@@ -212,8 +266,12 @@ mod tests {
                 "vault_pki_ca",
                 "vault_ssh_ca",
                 "vault_kdbx_blob",
+                "vault_wrapped_response",
             ] {
-                let query = scope(table, tenant).render(dialect).unwrap();
+                let query = scope(table, tenant, Timestamp::now_utc())
+                    .unwrap()
+                    .render(dialect)
+                    .unwrap();
                 let options = QueryOptions::new().bind_all(query.parameters());
                 let (sql, params) = options.resolve_for_dialect(query.sql(), dialect).unwrap();
                 assert_eq!(sql, query.sql());
@@ -233,6 +291,13 @@ mod tests {
                         .set("sha256", vec![1u8; 32])
                         .where_eq("backend_name", "database")
                         .where_null("deleted_at"),
+                    "vault_wrapped_response" => {
+                        versioned_replacement("vault_wrapped_response", tenant, Id::now_v7(), 7)
+                            .unwrap()
+                            .set("kek_id", "next")
+                            .set("payload_cipher", vec![1u8; 80])
+                            .where_null("consumed_at")
+                    }
                     _ => update
                         .set("kek_id", "next")
                         .set("ca_key_cipher", vec![1u8; 80]),

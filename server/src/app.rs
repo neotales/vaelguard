@@ -509,6 +509,12 @@ async fn migrate_vault(manager: &DbapiManager) -> Result<(), StartupError> {
                     .expect("static jit module"),
             )
         })
+        .and_then(|registry| {
+            registry.register(
+                vaelguard_migrations::ext::wrap::vaelguard_vault_ext_wrap()
+                    .expect("static wrap module"),
+            )
+        })
         .map_err(|error| startup_migration_failure("vault.registry", &error))?
         .migrate_up(manager, None)
         .await

@@ -515,6 +515,34 @@ impl VaultServerState {
             }
             after = rows.last().map(|row| row.id);
         }
+        let now = floor_micros(Timestamp::now_utc()).map_err(|_| UnlockError::Internal)?;
+        let wrapped = self.wrapped_store();
+        let mut after = None;
+        loop {
+            let rows = wrapped
+                .list_active_page(self.tenant_id, now, after, 100)
+                .await
+                .map_err(|_| UnlockError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                if expected_kek_id.is_some_and(|id| id != row.kek_id) {
+                    return Err(UnlockError::InvalidKey);
+                }
+                let aad = ContextAad::wrapped_response(row.tenant_id, row.id, row.row_version)
+                    .map_err(|_| UnlockError::Internal)?;
+                VgEnvelope::open(
+                    KeyMaterial::Symmetric(candidate_kek),
+                    KeyKind::SymmetricKey,
+                    &OpenLimits::standard(),
+                    &aad,
+                    &row.payload_cipher,
+                )
+                .map_err(|_| UnlockError::InvalidKey)?;
+            }
+            after = rows.last().map(|row| row.id);
+        }
         Ok(())
     }
 
@@ -871,12 +899,15 @@ impl VaultServerState {
             slots: updates,
             ..Default::default()
         };
+        let mut wrapped = Vec::new();
         self.prepare_extension_rewrap(
             &active.kek,
             &active.kek_id,
             &new_kek,
             &new_kek_id,
             &mut plan,
+            &mut wrapped,
+            now,
         )
         .await?;
         let audit = VaultAuditInput {
@@ -898,7 +929,14 @@ impl VaultServerState {
 
         let store = self.kek_store().map_err(|_| RotateKekError::Internal)?;
         let result = store
-            .rewrap_all_server_kek(self.tenant_id, &new_kek_id, &plan, now, audit)
+            .rewrap_all_server_kek_with_wrapped(
+                self.tenant_id,
+                &new_kek_id,
+                &plan,
+                &wrapped,
+                now,
+                audit,
+            )
             .await;
         let rotated = match result {
             Ok(count) => count,
@@ -942,7 +980,14 @@ impl VaultServerState {
         ))
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn wrapped_store(&self) -> vaelguard_store::ext::wrap::WrappedResponseStore {
+        vaelguard_store::ext::wrap::WrappedResponseStore::new(
+            Arc::clone(&self.ext.pool),
+            self.ext.dialect,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn prepare_extension_rewrap(
         &self,
         old_key: &KeyBytes,
@@ -950,6 +995,8 @@ impl VaultServerState {
         new_key: &KeyBytes,
         new_id: &str,
         plan: &mut vaelguard_store::ext::kek::KekRewrap,
+        wrapped: &mut Vec<vaelguard_store::ext::kek::WrappedResponseRewrap>,
+        now: Timestamp,
     ) -> Result<(), RotateKekError> {
         use vaelguard_store::ext::kek::CaKeyRewrap;
         use vaelguard_store::ext::pki::{PkiCa, SshCa};
@@ -1047,6 +1094,56 @@ impl VaultServerState {
                     crate::remote_kdbx::rewrap_blob(row, old_id, old_key, new_id, new_key)
                         .map_err(|_| RotateKekError::Internal)?,
                 );
+            }
+            after = rows.last().map(|row| row.id);
+        }
+        let wrap_store = self.wrapped_store();
+        let mut after = None;
+        loop {
+            let rows = wrap_store
+                .list_active_page(self.tenant_id, now, after, 100)
+                .await
+                .map_err(|_| RotateKekError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                if row.kek_id != old_id {
+                    return Err(RotateKekError::Internal);
+                }
+                let aad = ContextAad::wrapped_response(row.tenant_id, row.id, row.row_version)
+                    .map_err(|_| RotateKekError::Internal)?;
+                let (_hdr, plaintext) = VgEnvelope::open(
+                    KeyMaterial::Symmetric(old_key),
+                    KeyKind::SymmetricKey,
+                    &OpenLimits::standard(),
+                    &aad,
+                    &row.payload_cipher,
+                )
+                .map_err(|_| RotateKekError::Internal)?;
+                let next = row
+                    .row_version
+                    .checked_add(1)
+                    .ok_or(RotateKekError::Internal)?;
+                let aad = ContextAad::wrapped_response(row.tenant_id, row.id, next)
+                    .map_err(|_| RotateKekError::Internal)?;
+                let ext = HeaderExt {
+                    kek_id: Some(new_id.to_owned()),
+                    ..HeaderExt::default()
+                };
+                let cipher = VgEnvelope::seal(
+                    &SealConfig::symmetric_default(),
+                    KeyMaterial::Symmetric(new_key),
+                    &ext,
+                    &aad,
+                    plaintext.expose(),
+                )
+                .map_err(|_| RotateKekError::Internal)?;
+                wrapped.push(vaelguard_store::ext::kek::WrappedResponseRewrap {
+                    id: row.id,
+                    row_version: next,
+                    payload_cipher: cipher,
+                });
             }
             after = rows.last().map(|row| row.id);
         }

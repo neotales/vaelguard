@@ -3,6 +3,7 @@ pub mod access;
 pub mod jit;
 pub mod pki;
 pub mod remote;
+pub mod wrap;
 
 #[cfg(test)]
 mod tests {
@@ -18,7 +19,7 @@ mod tests {
                 .iter()
                 .map(neotales_migration::Migration::version)
                 .collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5],
+            vec![1, 2, 3, 4, 5, 6],
         );
         for migration in migrations.as_slice() {
             for sql in std::iter::once(migration.up()).chain(migration.down()) {
@@ -48,6 +49,7 @@ mod tests {
                 .chain(super::remote::migrations(dialect))
                 .chain(super::pki::migrations(dialect))
                 .chain(super::jit::migrations(dialect))
+                .chain(super::wrap::migrations(dialect))
             {
                 let schema_version = migration.version() + 2;
                 let table = if dialect == Dialect::Postgres {

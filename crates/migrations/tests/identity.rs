@@ -43,7 +43,7 @@ fn portable_modules_preserve_sql_and_metadata() {
 
 #[test]
 fn driver_migrations_preserve_sql_and_metadata() {
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 7);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 8);
     assert_eq!(VAULT_MIGRATION_LEDGER, "vault_schema_history");
     for (migrations, expected) in [
         (
