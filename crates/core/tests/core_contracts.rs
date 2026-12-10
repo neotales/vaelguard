@@ -1117,17 +1117,20 @@ fn agent_policy_matcher_and_evaluator_security_rules() {
     bad_sha_icon.sha256 = Some([0xFF; 32]);
     assert_eq!(bad_sha_icon.validate(), Err(StoreError::Invalid));
 
+    // Fixed IDs keep UUID text from accidentally matching the HMAC byte values.
     let pk_idx = vaelguard_core::VaultPasskeyIndex {
-        secret_id: iid,
-        tenant_id: tid,
-        vault_id: vid,
+        secret_id: Id::from_u128(1),
+        tenant_id: Id::from_u128(2),
+        vault_id: Id::from_u128(3),
         dek_epoch: 1,
         rp_id_hmac: [0xAB; 32],
         cred_id_hmac: [0xCD; 32],
     };
     let idx_dbg = format!("{pk_idx:?}");
-    assert!(idx_dbg.contains("[redacted]"));
+    assert!(idx_dbg.contains("rp_id_hmac: \"[redacted]\""));
+    assert!(idx_dbg.contains("cred_id_hmac: \"[redacted]\""));
     assert!(!idx_dbg.contains("171"));
+    assert!(!idx_dbg.contains("205"));
 
     // 2. Strict PNG CRC + JPEG EOI checks
     let mut bad_crc_png = make_png(4, 4);
