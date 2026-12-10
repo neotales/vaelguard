@@ -136,6 +136,7 @@ impl KdbxStorage for DiskKdbxStorage {
                 .sync_all()
                 .map_err(|_| RemoteError::Unavailable)?;
             tmp.persist(&path).map_err(|_| RemoteError::Unavailable)?;
+            #[cfg(unix)]
             std::fs::File::open(parent)
                 .and_then(|f| f.sync_all())
                 .map_err(|_| RemoteError::Unavailable)?;
