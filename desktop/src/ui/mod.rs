@@ -183,6 +183,14 @@ fn handle_global_key(s: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dismiss_active_modal();
             return true;
         }
+        if s.active_modal == ActiveModal::None
+            && tx.focused() == Some("search-box")
+            && !s.search_edit.text.is_empty()
+        {
+            s.search_edit.replace_text("");
+            s.refresh_secrets_from_search();
+            return true;
+        }
     }
     false
 }

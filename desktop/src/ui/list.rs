@@ -13,20 +13,36 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
     let mut input_kit = k.clone();
     input_kit.c.bg_base = k.c.surface_base;
     input_kit.c.bg_button_neutral = k.c.surface_base;
-    let search = row().w_full().gap(6.0).center_y().child(
-        TextInput::new(&s.search_edit)
-            .label("Search entry metadata")
-            .placeholder("Search entries…  Ctrl+K")
-            .leading_icon(&glyphs::SEARCH)
-            .width(None)
-            .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
-            .on_change(|s: &mut DesktopApp, _| s.refresh_secrets_from_search())
-            .build(&input_kit)
-            .key("search-box")
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0),
-    );
+    let search = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.search_edit)
+                .label("Search entry metadata")
+                .placeholder("Search entries…  Ctrl+K")
+                .leading_icon(&glyphs::SEARCH)
+                .width(None)
+                .on_edit(|s: &mut DesktopApp| &mut s.search_edit)
+                .on_change(|s: &mut DesktopApp, _| s.refresh_secrets_from_search())
+                .build(&input_kit)
+                .key("search-box")
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            Button::new(if s.backend.search_all_vaults() {
+                "All vaults"
+            } else {
+                "This vault"
+            })
+            .variant(ButtonVariant::Outline)
+            .on_press(|s: &mut DesktopApp| s.toggle_search_scope())
+            .build(k)
+            .key("search-scope")
+            .help("Change search scope"),
+        );
 
     let mut kinds = row()
         .key("filter-chips")
@@ -196,11 +212,21 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
                                 .a11y_hidden(),
                         )
                         .child(
-                            text(secret.path.as_str())
-                                .font(k.ty.small)
-                                .color(c.text_muted)
-                                .truncate()
-                                .a11y_hidden(),
+                            text(if s.backend.search_all_vaults() {
+                                let slug = s
+                                    .backend
+                                    .vaults()
+                                    .iter()
+                                    .find(|v| v.id == vault)
+                                    .map_or("", |v| v.slug.as_str());
+                                format!("{slug} / {}", secret.path)
+                            } else {
+                                secret.path.clone()
+                            })
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate()
+                            .a11y_hidden(),
                         )
                         .child(
                             text(format!(
@@ -249,7 +275,11 @@ pub(crate) fn build_entry_list(s: &DesktopApp, k: &Kit, overlays: &mut Vec<El>) 
             text(format!(
                 "{} of {}",
                 s.backend.secrets().len(),
-                s.backend.all_vault_secrets().len()
+                if s.backend.search_all_vaults() {
+                    s.backend.cross_vault_secrets.len()
+                } else {
+                    s.backend.all_vault_secrets().len()
+                }
             ))
             .key("match-count")
             .role("status")

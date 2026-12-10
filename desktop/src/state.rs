@@ -1933,6 +1933,15 @@ impl DesktopApp {
         self.backend.set_search_query(self.search_edit.text.clone());
     }
 
+    pub(crate) fn toggle_search_scope(&mut self) {
+        self.backend.hide_revealed();
+        let all = !self.backend.search_all_vaults();
+        let rt = Arc::clone(&self.tokio_rt);
+        if let Err(error) = rt.block_on(self.backend.set_search_all_vaults(all)) {
+            self.set_error(error);
+        }
+    }
+
     pub(crate) fn select_filter_chip(&mut self, chip: EntryFilterChip) {
         self.backend.hide_revealed();
         self.backend.set_filter_chip(chip);
@@ -1980,6 +1989,13 @@ impl DesktopApp {
         self.wipe_transient_and_clipboard(None);
         self.detail_move = DetailMoveState::default();
         let rt = Arc::clone(&self.tokio_rt);
+        if self.backend.selected_vault_id() != Some(vault_id) {
+            if let Err(e) = rt.block_on(self.backend.select_vault(vault_id)) {
+                self.set_error(e);
+                return;
+            }
+            self.sync_custom_icon_pixels();
+        }
         match rt.block_on(self.backend.select_secret(vault_id, secret_id)) {
             Ok(_) => self.pane = RightPaneView::Detail,
             Err(e) => self.set_error(e),
