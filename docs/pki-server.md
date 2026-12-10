@@ -64,9 +64,22 @@ Private CA keys are VG01 envelopes bound to tenant, CA UUID, and purpose
 without any legacy vault key slots. `FIPS_MODE` restricts creation and signing
 to P-256; only explicit `0` or `false` disables a present switch.
 
-**KEK rotation currently refuses with `409 pki_rewrap_required` when any PKI or
-SSH CA exists.** Legacy slot rotation cannot atomically rewrap extension keys.
-Creation is synchronized with that check. Do not run independent writable
+`POST /api/v1/system/rotate-kek` atomically rewraps non-revoked server key
+slots, all X.509 and SSH CA keys (including revoked issuers), and live
+`kdbx_db` blobs. All updates and the hash-chained rotation audit commit in one
+vault-database transaction; any revision conflict rolls everything back and
+keeps the old in-memory KEK active. The new KEK is installed only after commit.
+Rotation runs in a server-owned task, so request cancellation cannot interrupt
+the commit-to-memory handoff. If the COMMIT acknowledgement is lost, the server
+locks instead of risking new writes under an uncertain KEK; unlock must verify
+the actual persisted state using the old or new key.
+Verification first takes the vault-database serialization barrier, so recovery
+cannot accept an old view while a previous COMMIT is still settling. Native
+slot and CA inserts take this same transaction-owned barrier before persistence.
+The response's `rotated_slots` remains the native slot count, not a CA/blob count.
+Unlock verifies every participating envelope, including revoked CA keys.
+Slot/CA creation and KDBX writes hold a KEK read lease through sealing and commit.
+Do not run independent writable
 server processes against the same database: the KEK lifecycle lock is
 process-local. CA keys are never returned, even for administrators.
 

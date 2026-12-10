@@ -23,7 +23,7 @@ use vaelguard_core::{
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
 };
-use vaelguard_store::SqlDialect;
+use vaelguard_store::{SqlDialect, ext::kek::KekRewrapError};
 use vaelx_audit::AuditPipeline;
 use vaelx_laravel_auth::SharedAuthStore;
 use zeroize::{Zeroize, Zeroizing};
@@ -137,7 +137,7 @@ pub enum UnlockError {
 /// Error returned when rotating the server master KEK fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotateKekError {
-    /// CA envelopes require a coordinated rewrap, not supported by this rotation.
+    /// Legacy compatibility variant; coordinated rotation no longer returns it.
     PkiKeysPresent,
     /// Server is currently locked.
     Locked,
@@ -423,12 +423,13 @@ impl VaultServerState {
         .map_err(|_| UnlockError::Internal)?
     }
 
-    /// Verify `candidate_kek` against ALL existing non-revoked `ServerKek` key slots in the
-    /// tenant (including trashed vaults).
+    /// Verify `candidate_kek` against every non-revoked `ServerKek` slot (including
+    /// trashed vaults), every X.509/SSH issuer (including revoked CAs), and every
+    /// live KDBX snapshot's blob, passphrase, and optional keyfile envelope.
     ///
     /// # Errors
-    /// Returns [`UnlockError::InvalidKey`] if any non-revoked `ServerKek` slot fails AEAD
-    /// authentication or carries a mismatched `kek_id`.
+    /// Returns [`UnlockError::InvalidKey`] if an envelope fails authentication or
+    /// the expected KEK label mismatches. Soft-deleted KDBX snapshots are excluded.
     pub async fn verify_kek_against_existing_slots(
         &self,
         candidate_kek: &KeyBytes,
@@ -442,6 +443,14 @@ impl VaultServerState {
         expected_kek_id: Option<&str>,
         candidate_kek: &KeyBytes,
     ) -> Result<(), UnlockError> {
+        // A prior cancelled write or unacknowledged COMMIT may still be settling
+        // in the database. Acquire its transaction-owned barrier before taking
+        // a fresh verification view, while unlock/rotation hold the KEK lease.
+        self.kek_store()
+            .map_err(|_| UnlockError::Internal)?
+            .kek_recovery_barrier()
+            .await
+            .map_err(|_| UnlockError::Internal)?;
         let slots = self
             .vault_store
             .list_server_kek_slots(self.tenant_id)
@@ -488,7 +497,25 @@ impl VaultServerState {
                 return Err(UnlockError::Internal);
             }
         }
-        self.verify_pki_kek(expected_kek_id, candidate_kek).await
+        self.verify_pki_kek(expected_kek_id, candidate_kek).await?;
+        let mut after = None;
+        loop {
+            let rows = self
+                .ext
+                .remote_blobs()
+                .list_live_page(self.tenant_id, after)
+                .await
+                .map_err(|_| UnlockError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                crate::remote_kdbx::verify_blob(row, expected_kek_id, candidate_kek)
+                    .map_err(|_| UnlockError::InvalidKey)?;
+            }
+            after = rows.last().map(|row| row.id);
+        }
+        Ok(())
     }
 
     async fn verify_pki_kek(
@@ -730,14 +757,36 @@ impl VaultServerState {
     }
 
     /// Atomically rotate the active server master KEK (`current_kek` -> `new_kek` under
-    /// `new_kek_id`), re-wrapping every non-revoked `ServerKek` key slot across all vaults
-    /// in the tenant inside a single write transaction.
+    /// `new_kek_id`), re-wrapping non-revoked slots, all X.509/SSH CAs (including
+    /// revoked issuers), and live KDBX blobs in one vault-database transaction.
     ///
     /// # Errors
     /// Returns [`RotateKekError`] if locked, `current_kek` does not match, `new_kek_id` is
     /// invalid, a concurrent vault/slot change caused a conflict, or sealing/persistence fails.
     #[allow(clippy::too_many_lines)]
     pub async fn rotate_kek(
+        &self,
+        current_kek: &KeyBytes,
+        new_kek_id: String,
+        new_kek: KeyBytes,
+        caller: &CallerContext,
+    ) -> Result<u64, RotateKekError> {
+        // Dropping the HTTP request must not cancel COMMIT or release its KEK
+        // write lease before the corresponding in-memory key installation.
+        let state = self.clone();
+        let current_kek = KeyBytes::new(*current_kek.expose());
+        let caller = caller.clone();
+        tokio::spawn(async move {
+            state
+                .rotate_kek_owned(&current_kek, new_kek_id, new_kek, &caller)
+                .await
+        })
+        .await
+        .map_err(|_| RotateKekError::Internal)?
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn rotate_kek_owned(
         &self,
         current_kek: &KeyBytes,
         new_kek_id: String,
@@ -756,17 +805,10 @@ impl VaultServerState {
         if !constant_time_eq(active.kek.expose(), current_kek.expose()) {
             return Err(RotateKekError::InvalidCurrentKey);
         }
-        // CA creation holds lock_key's read guard through database commit.
-        // Until coordinated extension rewrap exists, never strand signing keys.
-        if self
-            .ext
-            .pki()
-            .has_ca_keys()
+        // Fail closed on any inconsistent envelope before preparing replacements.
+        self.verify_kek_against_existing_slots_with_id(Some(&active.kek_id), &active.kek)
             .await
-            .map_err(|_| RotateKekError::Internal)?
-        {
-            return Err(RotateKekError::PkiKeysPresent);
-        }
+            .map_err(|_| RotateKekError::Internal)?;
 
         let slots = self
             .vault_store
@@ -825,6 +867,18 @@ impl VaultServerState {
         }
 
         let now = floor_micros(Timestamp::now_utc()).map_err(|_| RotateKekError::Internal)?;
+        let mut plan = vaelguard_store::ext::kek::KekRewrap {
+            slots: updates,
+            ..Default::default()
+        };
+        self.prepare_extension_rewrap(
+            &active.kek,
+            &active.kek_id,
+            &new_kek,
+            &new_kek_id,
+            &mut plan,
+        )
+        .await?;
         let audit = VaultAuditInput {
             id: Id::now_v7(),
             tenant_id: Some(self.tenant_id),
@@ -842,14 +896,24 @@ impl VaultServerState {
             created_at: now,
         };
 
-        let rotated = self
-            .vault_store
-            .rewrap_server_kek_slots(self.tenant_id, &updates, now, Some(audit))
-            .await
-            .map_err(|err| match err {
-                StoreError::Conflict => RotateKekError::Conflict,
-                _ => RotateKekError::Internal,
-            })?;
+        let store = self.kek_store().map_err(|_| RotateKekError::Internal)?;
+        let result = store
+            .rewrap_all_server_kek(self.tenant_id, &new_kek_id, &plan, now, audit)
+            .await;
+        let rotated = match result {
+            Ok(count) => count,
+            Err(KekRewrapError::CommitUncertain) => {
+                // The database may have committed. Never allow another writer
+                // to seal with the old key until persisted state is verified.
+                guard.take();
+                self.quorum.lock().await.reset();
+                return Err(RotateKekError::Internal);
+            }
+            Err(KekRewrapError::Store(StoreError::Conflict)) => {
+                return Err(RotateKekError::Conflict);
+            }
+            Err(KekRewrapError::Store(_)) => return Err(RotateKekError::Internal),
+        };
 
         *guard = Some(ServerLockKey {
             kek_id: new_kek_id,
@@ -865,6 +929,128 @@ impl VaultServerState {
             &format!("Atomically re-wrapped {rotated} server KEK slots"),
         );
         Ok(rotated)
+    }
+
+    fn kek_store(&self) -> Result<vaelguard_store::PoolVaultStore, StoreError> {
+        let dialect = SqlDialect::from_dbapi(self.ext.dialect).ok_or(StoreError::Unsupported)?;
+        Ok(vaelguard_store::PoolVaultStore::new(
+            vaelguard_store::PoolVaultSessionProvider::new(
+                Arc::clone(&self.ext.pool),
+                dialect,
+                vaelguard_core::StoreKind::Server,
+            ),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn prepare_extension_rewrap(
+        &self,
+        old_key: &KeyBytes,
+        old_id: &str,
+        new_key: &KeyBytes,
+        new_id: &str,
+        plan: &mut vaelguard_store::ext::kek::KekRewrap,
+    ) -> Result<(), RotateKekError> {
+        use vaelguard_store::ext::kek::CaKeyRewrap;
+        use vaelguard_store::ext::pki::{PkiCa, SshCa};
+        let mut after = None;
+        loop {
+            let rows = self
+                .ext
+                .pki()
+                .list_page::<PkiCa>(self.tenant_id, None, after, 100)
+                .await
+                .map_err(|_| RotateKekError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for ca in &rows {
+                if ca.kek_id != old_id {
+                    return Err(RotateKekError::Internal);
+                }
+                let key = vaelguard_pki::open_ca_key(
+                    &ca.ca_key_cipher,
+                    old_key,
+                    ca.tenant_id,
+                    ca.id,
+                    "pki",
+                )
+                .map_err(|_| RotateKekError::Internal)?;
+                plan.pki.push(CaKeyRewrap {
+                    id: ca.id,
+                    row_version: ca.row_version,
+                    cipher: vaelguard_pki::seal_ca_key(
+                        &key,
+                        new_key,
+                        ca.tenant_id,
+                        ca.id,
+                        "pki",
+                        crate::pki_ssh_signer::fips_mode(),
+                    )
+                    .map_err(|_| RotateKekError::Internal)?,
+                });
+            }
+            after = rows.last().map(|ca| ca.id);
+        }
+        after = None;
+        loop {
+            let rows = self
+                .ext
+                .pki()
+                .list_page::<SshCa>(self.tenant_id, None, after, 100)
+                .await
+                .map_err(|_| RotateKekError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for ca in &rows {
+                if ca.kek_id != old_id {
+                    return Err(RotateKekError::Internal);
+                }
+                let key = vaelguard_pki::open_ca_key(
+                    &ca.ca_key_cipher,
+                    old_key,
+                    ca.tenant_id,
+                    ca.id,
+                    "ssh-ca",
+                )
+                .map_err(|_| RotateKekError::Internal)?;
+                plan.ssh.push(CaKeyRewrap {
+                    id: ca.id,
+                    row_version: ca.row_version,
+                    cipher: vaelguard_pki::seal_ca_key(
+                        &key,
+                        new_key,
+                        ca.tenant_id,
+                        ca.id,
+                        "ssh-ca",
+                        crate::pki_ssh_signer::fips_mode(),
+                    )
+                    .map_err(|_| RotateKekError::Internal)?,
+                });
+            }
+            after = rows.last().map(|ca| ca.id);
+        }
+        after = None;
+        loop {
+            let rows = self
+                .ext
+                .remote_blobs()
+                .list_live_page(self.tenant_id, after)
+                .await
+                .map_err(|_| RotateKekError::Internal)?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                plan.kdbx.push(
+                    crate::remote_kdbx::rewrap_blob(row, old_id, old_key, new_id, new_key)
+                        .map_err(|_| RotateKekError::Internal)?,
+                );
+            }
+            after = rows.last().map(|row| row.id);
+        }
+        Ok(())
     }
 
     /// Name of the session cookie (`neotales.session` or `__Host-neotales.session`).

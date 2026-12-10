@@ -13,6 +13,11 @@ use vaelguard_core::{StoreError, StoreKind};
 use crate::dialect::SqlDialect;
 use crate::params::map_db_error;
 
+/// Historical native batch retained as a binding-compiler compatibility canary.
+/// The generic MSSQL driver rejects this batch; audit writes use a portable
+/// transaction-scoped singleton row lock instead and never execute this SQL.
+pub const MSSQL_AUDIT_LOCK_BINDING_CANARY: &str = "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok";
+
 /// Abstraction over a write-capable `neotales-dbapi` session.
 ///
 /// SQLite implementations start `BEGIN IMMEDIATE` transactions; PostgreSQL implementations
@@ -317,25 +322,6 @@ impl DialectTx<'_> {
         options: QueryOptions,
     ) -> Result<u64, DbError> {
         self.inner.execute_async(sql, options.indexed([])).await
-    }
-
-    /// Execute the MSSQL audit application lock with native binding.
-    ///
-    /// DBAPI alpha.4's portable scanner mistakes procedure argument names such as
-    /// `@Resource` for bind names. Keep this exception limited to this fixed statement.
-    ///
-    /// # Errors
-    /// Returns [`DbError`] if acquiring the lock fails.
-    pub(crate) async fn acquire_mssql_audit_lock(
-        &mut self,
-        options: QueryOptions,
-    ) -> Result<u64, DbError> {
-        self.inner
-            .execute_async(
-                "EXEC sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000",
-                options,
-            )
-            .await
     }
 
     /// Fetch the first row of a query inside this transaction.
