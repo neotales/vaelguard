@@ -99,6 +99,11 @@ export class SecretBuffer {
 		return this.#bytes?.length ?? 0;
 	}
 
+	/** Keep accidental stringification (including logs) from revealing contents. */
+	toString(): string {
+		return '[SecretBuffer]';
+	}
+
 	/** Borrow the underlying mutable bytes, throwing if already wiped. */
 	asBytes(): Uint8Array {
 		if (this.#wiped || this.#bytes === null) {

@@ -5,7 +5,7 @@
 	 * The password lives in component state only. It is never written
 	 * to storage, never logged, and is cleared once the request settles.
 	 */
-	import { ApiError, describe, signIn } from '$lib/api';
+	import { ApiError, authMode, describe, signIn, type AuthMode } from '$lib/api';
 	import { Button } from '$lib/components/ui/button/index.js';
 	import * as Card from '$lib/components/ui/card/index.js';
 	import { Input } from '$lib/components/ui/input/index.js';
@@ -18,6 +18,11 @@
 	let password = $state('');
 	let busy = $state(false);
 	let failure = $state<string | null>(null);
+	let mode = $state<AuthMode>('standalone');
+
+	$effect(() => {
+		void authMode().then((discovered) => (mode = discovered));
+	});
 
 	function fail(message: string) {
 		failure = message;
@@ -66,6 +71,16 @@
 			</Card.Description>
 		</Card.Header>
 		<Card.Content>
+			{#if mode === 'vaelspire' || mode === 'hybrid'}
+				<Button
+					type="button"
+					variant="outline"
+					class="mb-3 w-full"
+					onclick={() => location.assign('/api/v1/auth/vaelspire')}
+				>
+					Sign in with Vaelspire
+				</Button>
+			{/if}
 			<form class="flex flex-col gap-3" onsubmit={signInSubmit}>
 				<div class="flex flex-col gap-1.5">
 					<label for="signin-email" class="text-xs font-medium">Email</label>
@@ -91,11 +106,13 @@
 					/>
 				</div>
 
-				<div class="flex items-center justify-between gap-2 pt-1">
-					<Button type="submit" class="w-full" disabled={busy}>
-						{busy ? 'Signing in…' : 'Sign in'}
-					</Button>
-				</div>
+				{#if mode !== 'vaelspire'}
+					<div class="flex items-center justify-between gap-2 pt-1">
+						<Button type="submit" class="w-full" disabled={busy}>
+							{busy ? 'Signing in…' : 'Sign in'}
+						</Button>
+					</div>
+				{/if}
 				{#if failure !== null}
 					<p class="text-sm text-destructive" role="alert">{failure}</p>
 				{/if}

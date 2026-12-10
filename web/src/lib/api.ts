@@ -36,6 +36,30 @@ export type Named = { id: string; name: string };
 /** Whether a session is present. There is no third state: 401 means out. */
 export type Session = 'in' | 'out';
 
+export type AuthMode = 'standalone' | 'vaelspire' | 'hybrid';
+
+/** Parse the public auth-mode discovery response; unknown/malformed values fail closed. */
+export function parseAuthMode(value: unknown): AuthMode {
+	if (!isRecord(value)) return 'standalone';
+	const mode = value.mode ?? value.auth_mode;
+	if (mode === 'vaelspire' || mode === 'hybrid' || mode === 'standalone') return mode;
+	const enabled = value.vaelspire_enabled === true || value.vaelspire === true;
+	if (!enabled) return 'standalone';
+	const standalone = value.standalone_enabled === true || value.standalone === true;
+	return standalone ? 'hybrid' : 'vaelspire';
+}
+
+/** GET `/api/v1/auth/mode`; unavailable discovery preserves standalone sign-in. */
+export async function authMode(): Promise<AuthMode> {
+	try {
+		const response = await get('/api/v1/auth/mode');
+		if (!response.ok) return 'standalone';
+		return parseAuthMode(await readJson(response));
+	} catch {
+		return 'standalone';
+	}
+}
+
 /** A request that reached the server and came back with a non-success status. */
 export class ApiError extends Error {
 	readonly status: number;
