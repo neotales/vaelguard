@@ -12,6 +12,7 @@ members = [
     "crates/import-kdbx",
     "crates/pki",
     "crates/remote",
+    "crates/jit",
 ]
 resolver = "3"
 
@@ -71,6 +72,7 @@ vaelguard-import-kdbx = { path = "crates/import-kdbx" }
 vaelguard-pki = { path = "crates/pki" }
 neotales-x509 = "=0.0.0-alpha.6"
 rcgen = "=0.14.12"
+vaelguard-jit = { path = "crates/jit" }
 
 [workspace.lints.cargo]
 unused_workspace_dependencies = "allow"

@@ -26,6 +26,7 @@ zeroize = { version = "=1.9.2", features = ["derive"] }
 vaelguard-import-kdbx = { path = "../crates/import-kdbx" }
 vaelguard-pki = { path = "../crates/pki" }
 vaelguard-remote = { path = "../crates/remote" }
+vaelguard-jit = { path = "../crates/jit" }
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -240,6 +241,13 @@ bench = false
 [[bin]]
 name = "remote_store_inputs"
 path = "fuzz_targets/remote_store_inputs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jit_config_parser"
+path = "fuzz_targets/jit_config_parser.rs"
 test = false
 doc = false
 bench = false
