@@ -594,9 +594,14 @@ async fn open_sqlite_stores(settings: &Settings) -> Result<OpenedStores, Startup
         }
     };
 
-    let auth_pool_provider = SqlitePoolProvider::connect(SqliteConfig::new(settings.database()))
-        .await
-        .map_err(OpenError::Database)?;
+    // vaelx-auth-store-sqlite uses deferred read-then-write transactions. Serialize
+    // this pool with the background DbapiAuditSink to prevent WAL SQLITE_BUSY_SNAPSHOT
+    // upgrades (busy_timeout cannot retry a stale snapshot). Keep the busy timeout
+    // for contention with external connections.
+    let auth_pool_provider =
+        SqlitePoolProvider::connect(SqliteConfig::new(settings.database()).max_connections(1))
+            .await
+            .map_err(OpenError::Database)?;
 
     let auth_pool_sqlite: Arc<dyn SqlitePool> = Arc::new(auth_pool_provider.clone());
     let preflight_dbapi_cfg = build_dbapi_config(
