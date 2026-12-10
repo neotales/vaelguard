@@ -5,17 +5,17 @@
 	 * 30s auto-wipe, Copy, Hide & Wipe, Version History with per-version reveal,
 	 * and trash / restore / purge controls.
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Separator } from '$lib/components/ui/separator/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Separator } from '#lib/components/ui/separator/index.js';
 	import {
 		copySecretToClipboard,
 		createAutoWipeTimer,
 		DEFAULT_REVEAL_WIPE_MS,
 		SecretBuffer,
 		wipeBuffers
-	} from '$lib/secret-buffer';
+	} from '#lib/secret-buffer';
 	import {
 		createLink,
 		deleteLink,
@@ -37,7 +37,7 @@
 		type SecretSummaryDto,
 		type SecretVersionMetaDto,
 		type VaultPayloadDto
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 
 	type Props = {
 		vaultId: string;

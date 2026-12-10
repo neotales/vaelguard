@@ -24,4 +24,39 @@ From the repository root, in another terminal:
 cargo run -p vaelguard-server
 ```
 
-shadcn-svelte components import `$lib`; the alias is configured in Vite.
+Imports use the `#lib` package subpaths supported by SvelteKit 3.
+
+## Administration workflows
+
+The workspace includes cross-source search, versioned policies and bindings,
+remote item CRUD and KeePass transfers, X.509 and SSH CA lifecycle operations,
+JIT targets/approvals/credentials/leases, KEK and quorum controls, TOTP, and
+vault-scoped agent policies and tokens. Policy and provider templates are
+editable before submission. Authorization is always enforced by the server.
+
+Passkeys can be listed, but cannot be deleted: the current server exposes no
+passkey deletion route. The client does not invent one.
+
+Secret inputs and one-time results use mutable `SecretBuffer` storage.
+Submission, dismissal, context changes, locking, sign-out and unmount wipe
+buffers and clear sensitive controls; revealed results also expire after
+30 seconds. This is best-effort memory hygiene: JavaScript strings, browser
+request bodies, and copied clipboard contents cannot be reliably zeroized.
+Copy explicitly leaves a plaintext system-clipboard copy.
+
+## Verification
+
+```sh
+pnpm check
+pnpm lint
+VAELGUARD_UI=static pnpm build
+pnpm test:unit
+pnpm test:smoke
+```
+
+The smoke test requires Chromium (`/usr/bin/chromium-browser`, or set `CHROMIUM`)
+and the static build. It starts an isolated loopback fixture server, never
+connects to a real vault, checks workflows and runtime errors in the browser,
+and saves narrow/light and wide/dark screenshots under
+`.svelte-kit/ui-smoke/`. Fixture tests do not replace live-server integration
+testing.

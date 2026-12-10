@@ -5,11 +5,11 @@
 	 * Admins/owners may unlock via passphrase (Argon2id-derived) or raw 64-hex KEK.
 	 * Input values live in component state only and are cleared in `finally`.
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
-	import { describeVaultError, unlockSystem, type SystemStatusDto } from '$lib/vault-api';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
+	import { describeVaultError, unlockSystem, type SystemStatusDto } from '#lib/vault-api';
 
 	type Props = {
 		isAdmin: boolean;

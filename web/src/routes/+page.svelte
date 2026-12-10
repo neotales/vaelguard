@@ -5,16 +5,22 @@
 	 * - Prominent Locked Banner / Unlock Card when server KEK is locked
 	 * - Workspace tabs: Vaults & Entries, API Keys, Access & Roles, Audit Log
 	 */
-	import { describe, session, signOut, type Session } from '$lib/api';
-	import AccessRolesPanel from '$lib/components/AccessRolesPanel.svelte';
-	import ApiKeysPanel from '$lib/components/ApiKeysPanel.svelte';
-	import AuditLogPanel from '$lib/components/AuditLogPanel.svelte';
-	import HeaderBar from '$lib/components/HeaderBar.svelte';
-	import SealBanner from '$lib/components/SealBanner.svelte';
-	import SignedOut from '$lib/components/signed-out.svelte';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import VaultWorkspace from '$lib/components/VaultWorkspace.svelte';
-	import { parseHealth, type Health } from '$lib/health';
+	import { describe, session, signOut, type Session } from '#lib/api';
+	import AccessRolesPanel from '#lib/components/AccessRolesPanel.svelte';
+	import ApiKeysPanel from '#lib/components/ApiKeysPanel.svelte';
+	import AuditLogPanel from '#lib/components/AuditLogPanel.svelte';
+	import GlobalSearchPanel from '#lib/components/GlobalSearchPanel.svelte';
+	import PoliciesPanel from '#lib/components/PoliciesPanel.svelte';
+	import RemoteStoresPanel from '#lib/components/RemoteStoresPanel.svelte';
+	import PkiPanel from '#lib/components/PkiPanel.svelte';
+	import JitPanel from '#lib/components/JitPanel.svelte';
+	import SecuritySettingsPanel from '#lib/components/SecuritySettingsPanel.svelte';
+	import HeaderBar from '#lib/components/HeaderBar.svelte';
+	import SealBanner from '#lib/components/SealBanner.svelte';
+	import SignedOut from '#lib/components/signed-out.svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import VaultWorkspace from '#lib/components/VaultWorkspace.svelte';
+	import { parseHealth, type Health } from '#lib/health';
 	import {
 		describeVaultError,
 		getMe,
@@ -25,18 +31,36 @@
 		listVaults,
 		lockSystem,
 		type MeResponseDto,
+		type SearchHitDto,
 		type SystemStatusDto,
 		type VaultDto
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 	import { onMount } from 'svelte';
+	import { wipeWorkflowSecrets } from '#lib/workflow-secrets';
 
-	type WorkspaceTab = 'vaults' | 'api-keys' | 'access' | 'audit';
+	type WorkspaceTab =
+		| 'vaults'
+		| 'search'
+		| 'remote'
+		| 'policies'
+		| 'pki'
+		| 'jit'
+		| 'api-keys'
+		| 'access'
+		| 'security'
+		| 'audit';
 
 	const TABS: Array<{ id: WorkspaceTab; label: string }> = [
 		{ id: 'vaults', label: 'Vaults & Entries' },
+		{ id: 'search', label: 'Search' },
+		{ id: 'remote', label: 'Remote Stores' },
+		{ id: 'policies', label: 'Policies' },
+		{ id: 'pki', label: 'PKI' },
+		{ id: 'jit', label: 'JIT Access' },
 		{ id: 'api-keys', label: 'API Keys' },
-		{ id: 'access', label: 'Access & Roles' },
-		{ id: 'audit', label: 'Audit Log' }
+		{ id: 'access', label: 'Access/Roles' },
+		{ id: 'security', label: 'Security' },
+		{ id: 'audit', label: 'Audit' }
 	];
 
 	let health = $state<Health>({ kind: 'down' });
@@ -48,6 +72,8 @@
 	let systemStatus = $state<SystemStatusDto | null>(null);
 	let vaults = $state<VaultDto[]>([]);
 	let selectedVaultId = $state<string | null>(null);
+	let searchEntry = $state<SearchHitDto | null>(null);
+	let remoteHit = $state<SearchHitDto | null>(null);
 	let loadingVaults = $state(false);
 
 	let activeTab = $state<WorkspaceTab>('vaults');
@@ -139,6 +165,7 @@
 		try {
 			systemStatus = await getSystemStatus();
 			if (systemStatus.locked) {
+				wipeWorkflowSecrets();
 				vaults = [];
 				selectedVaultId = null;
 			} else {
@@ -204,10 +231,12 @@
 
 	async function handleLock() {
 		if (locking) return;
+		wipeWorkflowSecrets();
 		locking = true;
 		workspaceError = null;
 		try {
 			systemStatus = await lockSystem();
+			wipeWorkflowSecrets();
 			vaults = [];
 			selectedVaultId = null;
 			announce('Vault locked. Server KEK wiped from memory.');
@@ -225,6 +254,7 @@
 
 	async function handleSignOut() {
 		if (signingOut) return;
+		wipeWorkflowSecrets();
 		signingOut = true;
 		try {
 			await signOut();
@@ -239,6 +269,18 @@
 	}
 
 	onMount(() => {
+		const shortcut = (event: KeyboardEvent) => {
+			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+				event.preventDefault();
+				activeTab = 'search';
+				queueMicrotask(() =>
+					document
+						.querySelector<HTMLInputElement>('[aria-label="Search all vaults and remote stores"]')
+						?.focus()
+				);
+			}
+		};
+		window.addEventListener('keydown', shortcut);
 		const prefersDark =
 			typeof window !== 'undefined' &&
 			window.matchMedia &&
@@ -246,6 +288,7 @@
 		applyTheme(prefersDark ? 'dark' : 'light');
 		void checkHealth();
 		void checkSession();
+		return () => window.removeEventListener('keydown', shortcut);
 	});
 </script>
 
@@ -267,7 +310,10 @@
 		onsignout={() => void handleSignOut()}
 	/>
 
-	<main class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6">
+	<main
+		inert={locking || signingOut}
+		class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6"
+	>
 		<div class="sr-only" aria-live="polite" role="status">{announcement}</div>
 
 		{#if phase === 'checking'}
@@ -326,12 +372,15 @@
 
 			{#if activeTab === 'vaults'}
 				<VaultWorkspace
+					initialSecretId={searchEntry?.source_id === selectedVaultId ? searchEntry.id : null}
+					initialTrashed={searchEntry?.status === 'trashed'}
 					{vaults}
 					{selectedVaultId}
 					{loadingVaults}
 					locked={isLocked}
 					isAdmin={me?.is_admin ?? false}
 					onselectvault={(id: string | null) => {
+						searchEntry = null;
 						selectedVaultId = id;
 					}}
 					onvaultschanged={() => void loadVaultList()}
@@ -341,6 +390,37 @@
 				/>
 			{:else if activeTab === 'api-keys'}
 				<ApiKeysPanel onannounce={announce} onunauthorized={handleUnauthorized} />
+			{:else if activeTab === 'search'}
+				<GlobalSearchPanel
+					onvault={(hit: SearchHitDto) => {
+						const vault = vaults.find(
+							(item) => item.id === hit.source_id || item.slug === hit.source_name
+						);
+						if (vault) {
+							selectedVaultId = vault.id;
+							searchEntry = hit;
+							activeTab = 'vaults';
+						}
+					}}
+					onremote={(hit: SearchHitDto) => {
+						remoteHit = hit;
+						activeTab = 'remote';
+					}}
+				/>
+			{:else if activeTab === 'remote'}
+				<RemoteStoresPanel
+					initialBackend={remoteHit?.source_name ?? ''}
+					initialPath={remoteHit?.path ?? ''}
+					initialKind={remoteHit?.kind ?? 'secret'}
+				/>
+			{:else if activeTab === 'policies'}
+				<PoliciesPanel />
+			{:else if activeTab === 'pki'}
+				<PkiPanel />
+			{:else if activeTab === 'jit'}
+				<JitPanel />
+			{:else if activeTab === 'security'}
+				<SecuritySettingsPanel />
 			{:else if activeTab === 'access' && me}
 				<AccessRolesPanel
 					{me}

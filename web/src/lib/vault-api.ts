@@ -8,6 +8,9 @@
  */
 
 import { CSRF_HEADER, ContractError, ensureCsrfToken } from './api';
+import { buildSearchQuery } from './search-helpers';
+import { remoteItemRoute } from './workflow';
+export { buildSearchQuery } from './search-helpers';
 
 // ---------------------------------------------------------------------------
 // Domain & Wire DTO Types (aligned with crates/core/src/api.rs & types.rs)
@@ -512,6 +515,7 @@ const ERROR_MESSAGES: Record<string, string> = {
 	vault_locked: 'Vault is locked. An administrator must unlock the server before accessing vaults.',
 	unauthorized: 'Your session has expired. Please sign in again.',
 	forbidden: 'You do not have permission to perform this action.',
+	csrf_unavailable: 'Session protection is unavailable. Refresh the page before retrying.',
 	insufficient_scope: 'Your session or API key lacks the required scope.',
 	not_found: 'The requested vault or secret was not found.',
 	conflict: 'The secret changed concurrently (row version conflict). Refresh and try again.',
@@ -581,24 +585,27 @@ async function readErrorCode(response: Response): Promise<string | null> {
 async function request(
 	method: 'GET' | 'POST' | 'PUT' | 'DELETE',
 	path: string,
-	body?: unknown
+	body?: unknown,
+	consumeBody = false
 ): Promise<Response> {
 	const headers: Record<string, string> = {
 		accept: 'application/json'
 	};
 	if (method !== 'GET') {
 		const token = await ensureCsrfToken();
-		if (token !== null) {
-			headers[CSRF_HEADER] = token;
-		}
+		if (token === null) throw new VaultApiError(403, 'csrf_unavailable');
+		headers[CSRF_HEADER] = token;
 	}
 	let serialized: string | undefined;
 	if (body !== undefined) {
 		headers['content-type'] = 'application/json';
 		serialized = JSON.stringify(body);
+		if (consumeBody && isRecord(body)) {
+			for (const key of Object.keys(body)) delete body[key];
+		}
 	}
 
-	const response = await fetch(path, {
+	const pending = fetch(path, {
 		method,
 		credentials: 'same-origin',
 		headers,
@@ -606,6 +613,10 @@ async function request(
 		redirect: 'error',
 		signal: AbortSignal.timeout(10_000)
 	});
+	// Drop the explicit plaintext reference; fetch owns its request-body copy.
+	// eslint-disable-next-line no-useless-assignment
+	serialized = undefined;
+	const response = await pending;
 	if (!response.ok) {
 		const code = await readErrorCode(response);
 		throw new VaultApiError(response.status, code);
@@ -982,4 +993,321 @@ export async function listAudit(opts?: {
 	params.set('limit', String(opts?.limit ?? 100));
 	const res = await requestJson<{ audit: AuditEntryDto[] }>('GET', `/api/v1/audit?${params}`);
 	return res.audit;
+}
+
+// ---------------------------------------------------------------------------
+// Search, policies, remote stores, PKI, JIT and security controls
+// ---------------------------------------------------------------------------
+
+export type SearchHitDto = {
+	source: string;
+	source_id: string | null;
+	source_name: string;
+	kind: VaultSecretKind | 'passkey';
+	id: string;
+	path: string;
+	title: string | null;
+	tags: Array<{ key: string; value: string | null }>;
+	expires_at: string | null;
+	status: string;
+	matched: string[];
+	uri: string;
+};
+export type { SearchQueryDto } from './search-helpers';
+import type { SearchQueryDto } from './search-helpers';
+export async function searchItems(
+	opts: SearchQueryDto = {}
+): Promise<{ hits: SearchHitDto[]; incomplete: boolean }> {
+	const qs = buildSearchQuery(opts);
+	return requestJson('GET', `/api/v1/search${qs ? `?${qs}` : ''}`);
+}
+
+export type PolicyDocumentDto = {
+	version: number;
+	rules: Array<{
+		effect: 'allow' | 'deny';
+		targets: string[];
+		entry_ids: string[];
+		path_patterns: string[];
+		kinds: string[];
+		capabilities: string[];
+	}>;
+};
+export type PolicyDto = {
+	id: string;
+	tenant_id: string;
+	name: string;
+	description: string | null;
+	priority: number;
+	status: string;
+	document: PolicyDocumentDto;
+	created_at: string;
+	updated_at: string;
+	revoked_at: string | null;
+	row_version: number;
+};
+export type PolicyBindingDto = {
+	id: string;
+	policy_id: string;
+	tenant_id: string;
+	principal_kind: string;
+	principal_id: string | null;
+	external_name: string | null;
+	created_at: string;
+	revoked_at: string | null;
+	row_version: number;
+};
+export { policyDocument } from './search-helpers';
+export async function listPolicies(): Promise<PolicyDto[]> {
+	return (await requestJson<{ policies: PolicyDto[] }>('GET', '/api/v1/policies')).policies;
+}
+export async function createPolicy(body: {
+	name: string;
+	description?: string | null;
+	priority?: number;
+	document: PolicyDocumentDto;
+	bind_caller?: boolean;
+}): Promise<PolicyDto> {
+	return requestJson('POST', '/api/v1/policies', body);
+}
+export async function getPolicy(id: string): Promise<PolicyDto> {
+	return requestJson('GET', `/api/v1/policies/${encodeURIComponent(id)}`);
+}
+export async function updatePolicy(
+	id: string,
+	body: {
+		name: string;
+		description?: string | null;
+		priority?: number;
+		document: PolicyDocumentDto;
+		row_version: number;
+	}
+): Promise<PolicyDto> {
+	return requestJson('PUT', `/api/v1/policies/${encodeURIComponent(id)}`, body);
+}
+export async function revokePolicy(id: string): Promise<void> {
+	await request('DELETE', `/api/v1/policies/${encodeURIComponent(id)}`);
+}
+export async function listPolicyBindings(id: string): Promise<PolicyBindingDto[]> {
+	return (
+		await requestJson<{ bindings: PolicyBindingDto[] }>(
+			'GET',
+			`/api/v1/policies/${encodeURIComponent(id)}/bindings`
+		)
+	).bindings;
+}
+export async function bindPolicy(
+	id: string,
+	body: { principal_kind: string; principal_id?: string | null; external_name?: string | null }
+): Promise<PolicyBindingDto> {
+	return requestJson('POST', `/api/v1/policies/${encodeURIComponent(id)}/bindings`, body);
+}
+export async function unbindPolicy(id: string, bindingId: string): Promise<void> {
+	await request(
+		'DELETE',
+		`/api/v1/policies/${encodeURIComponent(id)}/bindings/${encodeURIComponent(bindingId)}`
+	);
+}
+export async function evaluatePolicy(body: {
+	target: string;
+	entry_id?: string | null;
+	path?: string | null;
+	kind: string;
+	capability: string;
+	principal?: unknown;
+}): Promise<{ effect: string; reason: string; matched_policy_id?: string }> {
+	return requestJson('POST', '/api/v1/policies/evaluate', body);
+}
+
+export type BackendDto = {
+	name: string;
+	kind?: string;
+	allow_writes?: boolean;
+	[key: string]: unknown;
+};
+export async function listBackends(): Promise<BackendDto[]> {
+	return (await requestJson<{ backends: BackendDto[] }>('GET', '/api/v1/backends')).backends;
+}
+export async function listRemoteItems(name: string, query = ''): Promise<unknown[]> {
+	return (
+		await requestJson<{ items: unknown[] }>(
+			'GET',
+			`/api/v1/backends/${encodeURIComponent(name)}/items${query ? `?${new URLSearchParams({ prefix: query })}` : ''}`
+		)
+	).items;
+}
+export async function getRemoteItem(name: string, path: string): Promise<unknown> {
+	return requestJson('GET', `/api/v1/${remoteItemRoute(name, path)}`);
+}
+export async function revealRemoteItem(name: string, path: string): Promise<unknown> {
+	return requestJson('POST', `/api/v1/${remoteItemRoute(name, path)}/reveal`);
+}
+export async function writeRemoteItem(name: string, path: string, body: unknown): Promise<unknown> {
+	return requestJson('PUT', `/api/v1/${remoteItemRoute(name, path)}`, body);
+}
+export async function deleteRemoteItem(name: string, path: string): Promise<void> {
+	await request('DELETE', `/api/v1/${remoteItemRoute(name, path)}`);
+}
+export async function uploadRemoteKdbx(name: string, body: unknown): Promise<unknown> {
+	return requestJson('POST', `/api/v1/backends/${encodeURIComponent(name)}/kdbx`, body);
+}
+export async function importKdbx(body: unknown): Promise<unknown> {
+	return requestJson('POST', '/api/v1/kdbx/import', body);
+}
+export async function exportKdbx(body: unknown): Promise<Blob> {
+	return (await request('POST', '/api/v1/kdbx/export', body, true)).blob();
+}
+
+export type WorkflowRecord = Record<string, unknown>;
+/** Same-origin, CSRF-protected operations, including empty successful responses. */
+export async function workflowRequest<T = WorkflowRecord>(
+	path: string,
+	method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'GET',
+	body?: unknown
+): Promise<T> {
+	const response = await request(method, `/api/v1/${path.replace(/^\/+/, '')}`, body, true);
+	if (response.status === 204) return undefined as T;
+	const text = await response.text();
+	return (text ? JSON.parse(text) : undefined) as T;
+}
+export async function workflowDownload(path: string): Promise<Blob> {
+	return (await request('GET', `/api/v1/${path}`)).blob();
+}
+
+/** Typed JSON access for the PKI/JIT module-local wire records. */
+export async function pkiRequest<T>(
+	path: string,
+	method: 'GET' | 'POST' = 'GET',
+	body?: unknown
+): Promise<T> {
+	return requestJson<T>(method, `/api/v1/${path.replace(/^\/+/, '')}`, body);
+}
+export const listPkiCas = async () => (await pkiRequest<{ cas: WorkflowRecord[] }>('pki/cas')).cas;
+export const createPkiCa = (body: unknown) => pkiRequest<unknown>('pki/cas', 'POST', body);
+export const listPkiRoles = async (caId: string) =>
+	(await pkiRequest<{ roles: WorkflowRecord[] }>(`pki/cas/${encodeURIComponent(caId)}/roles`))
+		.roles;
+export const createPkiRole = (caId: string, body: unknown) =>
+	pkiRequest<unknown>(`pki/cas/${encodeURIComponent(caId)}/roles`, 'POST', body);
+export const issuePkiCertificate = (caId: string, body: unknown) =>
+	pkiRequest<unknown>(`pki/cas/${encodeURIComponent(caId)}/issue`, 'POST', body);
+export const signPkiCsr = (caId: string, body: unknown) =>
+	pkiRequest<unknown>(`pki/cas/${encodeURIComponent(caId)}/sign-csr`, 'POST', body);
+export const listPkiCertificates = async (caId: string) =>
+	(await pkiRequest<{ certs: WorkflowRecord[] }>(`pki/cas/${encodeURIComponent(caId)}/certs`))
+		.certs;
+export const revokePkiCertificate = (
+	caId: string,
+	serial: string,
+	body: { reason?: number } = {}
+) =>
+	workflowRequest(
+		`pki/certs/${encodeURIComponent(serial)}/revoke?ca_id=${encodeURIComponent(caId)}`,
+		'POST',
+		body
+	);
+export const pkiCertificateStatus = (caId: string, serial: string) =>
+	pkiRequest<WorkflowRecord>(
+		`pki/certs/${encodeURIComponent(serial)}/status?ca_id=${encodeURIComponent(caId)}`
+	);
+export const downloadPkiCrl = (caId: string, format: 'pem' | 'der' = 'der') =>
+	workflowDownload(`pki/cas/${encodeURIComponent(caId)}/crl?format=${format}`);
+export const listSshCas = async () =>
+	(await pkiRequest<{ cas: WorkflowRecord[] }>('ssh-ca/cas')).cas;
+export const createSshCa = (body: unknown) => pkiRequest<unknown>('ssh-ca/cas', 'POST', body);
+export const listSshRoles = async (caId: string) =>
+	(await pkiRequest<{ roles: WorkflowRecord[] }>(`ssh-ca/cas/${encodeURIComponent(caId)}/roles`))
+		.roles;
+export const createSshRole = (caId: string, body: unknown) =>
+	pkiRequest<unknown>(`ssh-ca/cas/${encodeURIComponent(caId)}/roles`, 'POST', body);
+export const signSshCertificate = (caId: string, body: unknown) =>
+	pkiRequest<unknown>(`ssh-ca/cas/${encodeURIComponent(caId)}/sign`, 'POST', body);
+export const listSshCertificates = async (caId: string) =>
+	(await pkiRequest<{ certs: WorkflowRecord[] }>(`ssh-ca/cas/${encodeURIComponent(caId)}/certs`))
+		.certs;
+export const revokeSshCertificate = (caId: string, serial: string) =>
+	workflowRequest(
+		`ssh-ca/certs/${encodeURIComponent(serial)}/revoke?ca_id=${encodeURIComponent(caId)}`,
+		'POST',
+		{}
+	);
+export const sshCertificateStatus = (caId: string, serial: string) =>
+	pkiRequest<WorkflowRecord>(
+		`ssh-ca/certs/${encodeURIComponent(serial)}/status?ca_id=${encodeURIComponent(caId)}`
+	);
+export const downloadSshKrl = (caId: string) =>
+	workflowDownload(`ssh-ca/cas/${encodeURIComponent(caId)}/krl`);
+export async function jitRequest<T>(
+	path: string,
+	method: 'GET' | 'POST' | 'DELETE' = 'GET',
+	body?: unknown
+): Promise<T> {
+	if (method === 'DELETE') {
+		await request(method, `/api/v1/${path.replace(/^\/+/, '')}`);
+		return undefined as T;
+	}
+	return requestJson<T>(method, `/api/v1/${path.replace(/^\/+/, '')}`, body);
+}
+export const listJitTargets = () => jitRequest<unknown[]>('jit/targets');
+export const createJitTarget = (body: unknown) => jitRequest<unknown>('jit/targets', 'POST', body);
+export const revokeJitTarget = (id: string) =>
+	jitRequest<void>(`jit/targets/${encodeURIComponent(id)}`, 'DELETE');
+export const createJitRequest = (targetId: string, body: unknown) =>
+	jitRequest<unknown>(`jit/targets/${encodeURIComponent(targetId)}/requests`, 'POST', body);
+export const listJitRequests = () => jitRequest<unknown[]>('jit/requests');
+export const approveJitRequest = (id: string, body?: unknown) =>
+	jitRequest<unknown>(`jit/requests/${encodeURIComponent(id)}/approve`, 'POST', body);
+export const denyJitRequest = (id: string, body?: unknown) =>
+	jitRequest<unknown>(`jit/requests/${encodeURIComponent(id)}/deny`, 'POST', body);
+export const issueJitAccess = (targetId: string, body?: unknown) =>
+	jitRequest<unknown>(`jit/targets/${encodeURIComponent(targetId)}/issue`, 'POST', body);
+export const listJitLeases = () => jitRequest<unknown[]>('jit/leases');
+export const revokeJitLease = (id: string) =>
+	jitRequest<void>(`jit/leases/${encodeURIComponent(id)}`, 'DELETE');
+export async function rotateKek(body: unknown): Promise<unknown> {
+	return requestJson('POST', '/api/v1/system/rotate-kek', body);
+}
+export async function quorumAction(
+	action: 'init' | 'share' | 'reset',
+	body?: unknown
+): Promise<unknown> {
+	return requestJson('POST', `/api/v1/system/quorum/${action}`, body);
+}
+export async function mfaAction(
+	action: 'enroll' | 'confirm' | 'recovery',
+	body?: unknown
+): Promise<unknown> {
+	return requestJson('POST', `/api/v1/mfa/${action}`, body);
+}
+export async function listPasskeys(): Promise<unknown[]> {
+	return (await requestJson<{ passkeys: unknown[] }>('GET', '/api/v1/passkeys')).passkeys;
+}
+export async function beginPasskeyRegistration(body: { label: string }): Promise<unknown> {
+	return requestJson('POST', '/api/v1/passkeys/register/begin', body);
+}
+export async function agentPolicyRequest<T>(
+	vaultId: string,
+	body?: unknown,
+	method: 'GET' | 'POST' | 'DELETE' = 'GET',
+	policyId?: string
+): Promise<T> {
+	const base = `/api/v1/vaults/${encodeURIComponent(vaultId)}/agent-policies`;
+	if (method === 'DELETE') {
+		await request(method, `${base}/${encodeURIComponent(policyId ?? '')}`);
+		return undefined as T;
+	}
+	return requestJson<T>(method, base, body);
+}
+export async function agentTokenRequest<T>(
+	vaultId: string,
+	body?: unknown,
+	method: 'GET' | 'POST' | 'DELETE' = 'GET',
+	tokenId?: string
+): Promise<T> {
+	const base = `/api/v1/vaults/${encodeURIComponent(vaultId)}/agent-tokens`;
+	if (method === 'DELETE') {
+		await request(method, `${base}/${encodeURIComponent(tokenId ?? '')}`);
+		return undefined as T;
+	}
+	return requestJson<T>(method, base, body);
 }

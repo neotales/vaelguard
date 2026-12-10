@@ -6,10 +6,10 @@
 	 * Only `id` and `name` are rendered. Anything else the server returns is
 	 * dropped by the API module before it reaches this component.
 	 */
-	import { ApiError, describe, type Named } from '$lib/api';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
+	import { ApiError, describe, type Named } from '#lib/api';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 	import { onMount } from 'svelte';
 
 	type Props = {

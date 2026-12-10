@@ -3,11 +3,11 @@
 	 * Vaults & Entries workspace: responsive sidebar + kind filter tabs +
 	 * search + create/new-version form + secret list + secret detail panel.
 	 */
-	import { Badge } from '$lib/components/ui/badge/index.js';
-	import { Button } from '$lib/components/ui/button/index.js';
-	import * as Card from '$lib/components/ui/card/index.js';
-	import * as Empty from '$lib/components/ui/empty/index.js';
-	import { Input } from '$lib/components/ui/input/index.js';
+	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { Button } from '#lib/components/ui/button/index.js';
+	import * as Card from '#lib/components/ui/card/index.js';
+	import * as Empty from '#lib/components/ui/empty/index.js';
+	import { Input } from '#lib/components/ui/input/index.js';
 	import {
 		describeVaultError,
 		isLockedError,
@@ -18,7 +18,7 @@
 		type SecretSummaryDto,
 		type VaultDto,
 		type VaultSecretKind
-	} from '$lib/vault-api';
+	} from '#lib/vault-api';
 	import SecretDetailPanel from './SecretDetailPanel.svelte';
 	import SecretForm from './SecretForm.svelte';
 	import VaultSidebar from './VaultSidebar.svelte';
@@ -27,6 +27,8 @@
 		'all' | 'secret' | 'login' | 'certificate' | 'ssh_keys' | 'age_keys' | 'other_keys' | 'note';
 
 	type Props = {
+		initialSecretId?: string | null;
+		initialTrashed?: boolean;
 		vaults: VaultDto[];
 		selectedVaultId: string | null;
 		loadingVaults: boolean;
@@ -40,6 +42,8 @@
 	};
 
 	let {
+		initialSecretId = null,
+		initialTrashed = false,
 		vaults,
 		selectedVaultId,
 		loadingVaults,
@@ -73,6 +77,7 @@
 	let secretsError = $state<string | null>(null);
 
 	let selectedSecretId = $state<string | null>(null);
+	let appliedInitialSelection = false;
 	let formMode = $state<'closed' | 'create' | 'edit'>('closed');
 	let editDetail = $state<SecretDetailDto | null>(null);
 
@@ -93,7 +98,7 @@
 		try {
 			const opts = {
 				q: searchQuery.trim() === '' ? undefined : searchQuery.trim(),
-				include_deleted: includeDeleted
+				include_deleted: includeDeleted || (!appliedInitialSelection && initialTrashed)
 			};
 			const apiKind: VaultSecretKind | null =
 				kindFilter === 'all'
@@ -117,6 +122,10 @@
 							: rawFiltered;
 			secrets = filtered;
 			allVaultSecrets = full;
+			if (!appliedInitialSelection && initialSecretId) {
+				selectedSecretId = initialSecretId;
+				appliedInitialSelection = true;
+			}
 			if (selectedSecretId && !filtered.some((i) => i.id === selectedSecretId)) {
 				selectedSecretId = filtered[0]?.id ?? null;
 			} else if (!selectedSecretId && filtered.length > 0) {

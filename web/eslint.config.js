@@ -37,6 +37,10 @@ export default defineConfig(
 		}
 	},
 	{
+		...ts.configs.disableTypeChecked,
+		files: ['scripts/*.mjs']
+	},
+	{
 		files: ['src/lib/components/ui/**'],
 		rules: {
 			// Copied from shadcn-svelte. Its button accepts an href the caller
