@@ -190,7 +190,8 @@ pub(super) fn is_vault_owner(vault: &Vault, caller: &CallerContext) -> bool {
 }
 
 pub(super) fn is_role_owner(caller: &CallerContext) -> bool {
-    caller.roles.iter().any(|r| r == "owner")
+    caller.auth_source == crate::vault_auth::AuthSource::Standalone
+        && caller.roles.iter().any(|r| r == "owner")
 }
 
 #[allow(clippy::too_many_arguments)]

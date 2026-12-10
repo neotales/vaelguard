@@ -23,6 +23,7 @@ mod bootstrap;
 mod middleware;
 mod routes;
 mod settings;
+pub mod vaelspire;
 
 use bootstrap::{auth_now_param, id_parameter, text_parameter};
 pub(crate) use bootstrap::{bootstrap_network_db, bootstrap_postgres, bootstrap_sqlite};
@@ -109,8 +110,13 @@ pub async fn app() -> Result<Router, StartupError> {
 /// Proof-issuing routes (`POST /invitations`, `POST /email/verify/request`,
 /// `POST /password/reset/request`) are intentionally not registered until a real delivery sink
 /// exists, so they answer `404`.
-pub(crate) fn mount_hardened_auth_routes(route: &mut LaravelRouter) {
+pub(crate) fn mount_hardened_auth_routes(route: &mut LaravelRouter, mode: crate::config::AuthMode) {
     route.get("/health", vault_health);
+    if !mode.standalone_enabled() {
+        route.post("/sign-in", disabled_auth);
+        route.post("/sign-up", disabled_auth);
+        return;
+    }
     route.get("/session", get_session);
     route.post("/sign-in", sign_in);
     route.post("/mfa/verify", crate::mfa_passkey::post_root_mfa_verify);
@@ -136,6 +142,10 @@ pub(crate) fn mount_hardened_auth_routes(route: &mut LaravelRouter) {
     route.get("/users", list_users);
     route.get("/groups", list_groups);
     route.get("/permissions", list_permissions);
+}
+
+async fn disabled_auth() -> axum::response::Response {
+    fail(axum::http::StatusCode::FORBIDDEN, "auth_mode_disabled")
 }
 
 async fn vault_health(state: Inject<VaultServerState>) -> Json<VaultHealthDto> {

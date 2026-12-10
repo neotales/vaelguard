@@ -174,6 +174,17 @@ async fn require_system_admin_middleware(
     next.run(request).await
 }
 
+async fn require_standalone_identity(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<CallerContext>()
+        .is_none_or(|c| c.auth_source != crate::vault_auth::AuthSource::Standalone)
+    {
+        return fail(StatusCode::FORBIDDEN, "auth_mode_disabled");
+    }
+    next.run(request).await
+}
+
 /// Typed resource URL segment mappings mounted under `/api/v1/vaults/{vault}/...`.
 const TYPED_RESOURCE_PREFIXES: [(&str, VaultSecretKind); 6] = [
     ("secrets", VaultSecretKind::Secret),
@@ -297,9 +308,8 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
             require_system_admin_middleware,
         ));
 
-    let authed = Router::new()
+    let identity = Router::new()
         // Identity, API keys, roles, members
-        .route("/me", get(get_me))
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
         .route("/roles", get(list_roles))
@@ -319,6 +329,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
             "/passkeys/register/finish",
             post(crate::mfa_passkey::post_passkey_register_finish),
         )
+        .route_layer(middleware::from_fn(require_standalone_identity));
+    let authed = Router::new()
+        .route("/me", get(get_me))
+        .merge(identity)
         // External vg:// backends and canonical resolver
         .route("/backends", get(list_backends))
         .route("/vg/resolve", post(post_vg_resolve))

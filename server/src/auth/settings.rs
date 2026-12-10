@@ -88,6 +88,7 @@ impl fmt::Debug for DigestKey {
 /// variables are read only when the store has no user yet (or during single-user
 /// recovery verification).
 pub struct Settings {
+    auth: crate::config::AuthSettings,
     database: PathBuf,
     database_url: Option<Zeroizing<String>>,
     vault_database: Option<PathBuf>,
@@ -113,6 +114,7 @@ impl fmt::Debug for Settings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Settings")
+            .field("auth_mode", &self.auth.mode)
             .field("database", &self.database)
             .field(
                 "database_url",
@@ -141,7 +143,7 @@ impl fmt::Debug for Settings {
             .field("extra_backends_count", &self.extra_backends.len())
             .field("agent_proxy", &self.agent_proxy)
             .field("proof_delivery", &self.proof_delivery)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -170,6 +172,7 @@ impl Settings {
         let litestream_managed = std::env::var(LITESTREAM_VARIABLE)
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         Self {
+            auth: crate::config::AuthSettings::default(),
             database: database.into(),
             database_url: None,
             vault_database: None,
@@ -202,6 +205,7 @@ impl Settings {
     /// Apply non-secret configuration loaded via `neotales-config` ([`ServerConfig`]).
     #[must_use]
     pub fn with_server_config(mut self, cfg: ServerConfig) -> Self {
+        self.auth = cfg.auth;
         self.allowed_hosts = cfg.allowed_hosts;
         self.allowed_origins = cfg.allowed_origins;
         self.cookie_secure = cfg.cookie_secure || cfg.tls.enabled;
@@ -213,6 +217,17 @@ impl Settings {
         self.backends = cfg.backends;
         self.agent_proxy = cfg.agent_proxy;
         self
+    }
+
+    /// Configure accepted authentication providers.
+    #[must_use]
+    pub fn with_auth(mut self, auth: crate::config::AuthSettings) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub(crate) const fn auth(&self) -> &crate::config::AuthSettings {
+        &self.auth
     }
 
     /// Configure outbound agent credential-injection HTTP proxy settings.

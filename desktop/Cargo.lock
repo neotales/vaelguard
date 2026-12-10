@@ -8138,6 +8138,7 @@ dependencies = [
  "neotales-notification-sinks",
  "neotales-vaults",
  "reqwest 0.13.5",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -8169,6 +8170,7 @@ dependencies = [
  "vaelx-laravel-config",
  "vaelx-laravel-dbapi",
  "vaelx-laravel-resilience",
+ "webpki-roots",
  "zeroize",
 ]
 

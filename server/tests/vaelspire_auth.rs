@@ -1,0 +1,907 @@
+//! Mock and opt-in real-binary integration tests for the Vaelspire HTTP contract.
+#![forbid(unsafe_code)]
+#![allow(clippy::too_many_lines)]
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use axum::{
+    Json, Router,
+    body::Body,
+    http::{Request, StatusCode},
+    routing::get,
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use http_body_util::BodyExt as _;
+use ring::{
+    rand::SystemRandom,
+    signature::{self, KeyPair as _},
+};
+use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use tower::ServiceExt as _;
+use vaelguard_server::{
+    AuthMode, AuthSettings, Settings, app_with,
+    vaelspire::{self, VaelspireAuth},
+};
+
+enum Key {
+    Ec(signature::EcdsaKeyPair, &'static str),
+    Ed(signature::Ed25519KeyPair),
+    Rsa(signature::RsaKeyPair, Vec<u8>, Vec<u8>),
+}
+
+impl Key {
+    fn new(alg: &str) -> Self {
+        let rng = SystemRandom::new();
+        match alg {
+            "RS256" => {
+                use rsa::{pkcs8::DecodePrivateKey as _, traits::PublicKeyParts as _};
+                let body = vaelguard_seal::generate_key(
+                    vaelguard_core::KeyKind::Rsa2048,
+                    vaelguard_core::KeyUsage::Signing,
+                    "",
+                    false,
+                )
+                .unwrap();
+                let vaelguard_core::KeyBodyFormat::Unified(material) = body.format else {
+                    panic!("unified key");
+                };
+                let der = material.private_key.unwrap();
+                let private = rsa::PrivateKey::from_pkcs8_der(der.expose()).unwrap();
+                Self::Rsa(
+                    signature::RsaKeyPair::from_pkcs8(der.expose()).unwrap(),
+                    private.n_bytes().to_vec(),
+                    private.e_bytes().to_vec(),
+                )
+            }
+            "ES256" | "ES384" => {
+                let (sign, name) = if alg == "ES256" {
+                    (&signature::ECDSA_P256_SHA256_FIXED_SIGNING, "ES256")
+                } else {
+                    (&signature::ECDSA_P384_SHA384_FIXED_SIGNING, "ES384")
+                };
+                let pkcs = signature::EcdsaKeyPair::generate_pkcs8(sign, &rng).unwrap();
+                Self::Ec(
+                    signature::EcdsaKeyPair::from_pkcs8(sign, pkcs.as_ref(), &rng).unwrap(),
+                    name,
+                )
+            }
+            _ => {
+                let pkcs = signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+                Self::Ed(signature::Ed25519KeyPair::from_pkcs8(pkcs.as_ref()).unwrap())
+            }
+        }
+    }
+    fn alg(&self) -> &str {
+        match self {
+            Self::Ec(_, a) => a,
+            Self::Ed(_) => "EdDSA",
+            Self::Rsa(..) => "RS256",
+        }
+    }
+    fn jwk(&self, kid: &str) -> Value {
+        match self {
+            Self::Ec(k, alg) => {
+                let point = k.public_key().as_ref();
+                let len = (point.len() - 1) / 2;
+                json!({"kid":kid,"alg":alg,"kty":"EC","crv":if *alg=="ES384" {"P-384"} else {"P-256"},
+                    "x":B64.encode(&point[1..=len]),"y":B64.encode(&point[len+1..]),"use":"sig"})
+            }
+            Self::Ed(k) => json!({"kid":kid,"alg":"EdDSA","kty":"OKP","crv":"Ed25519",
+                "x":B64.encode(k.public_key().as_ref())}),
+            Self::Rsa(_, n, e) => {
+                json!({"kid":kid,"alg":"RS256","kty":"RSA","n":B64.encode(n),"e":B64.encode(e)})
+            }
+        }
+    }
+    fn token(&self, kid: &str, claims: &Value, override_alg: Option<&str>) -> String {
+        let h = B64.encode(
+            serde_json::to_vec(&json!({"kid":kid,"alg":override_alg.unwrap_or(self.alg())}))
+                .unwrap(),
+        );
+        let p = B64.encode(serde_json::to_vec(claims).unwrap());
+        let input = format!("{h}.{p}");
+        let sig = match self {
+            Self::Ec(k, _) => k
+                .sign(&SystemRandom::new(), input.as_bytes())
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+            Self::Ed(k) => k.sign(input.as_bytes()).as_ref().to_vec(),
+            Self::Rsa(k, ..) => {
+                let mut sig = vec![0; k.public().modulus_len()];
+                k.sign(
+                    &signature::RSA_PKCS1_SHA256,
+                    &SystemRandom::new(),
+                    input.as_bytes(),
+                    &mut sig,
+                )
+                .unwrap();
+                sig
+            }
+        };
+        format!("{input}.{}", B64.encode(sig))
+    }
+}
+
+struct Mock {
+    url: String,
+    keys: Arc<RwLock<Value>>,
+    info: Arc<RwLock<Value>>,
+    status: Arc<RwLock<StatusCode>>,
+    fetches: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Mock {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let keys = Arc::new(RwLock::new(json!({"keys":[]})));
+        let info = Arc::new(RwLock::new(json!({})));
+        let status = Arc::new(RwLock::new(StatusCode::OK));
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/.well-known/jwks.json",
+                get({
+                    let keys = keys.clone();
+                    let fetches = fetches.clone();
+                    move || {
+                        let keys = keys.clone();
+                        let fetches = fetches.clone();
+                        async move {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            Json(keys.read().await.clone())
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/oauth2/userinfo",
+                get({
+                    let info = info.clone();
+                    let status = status.clone();
+                    move || {
+                        let info = info.clone();
+                        let status = status.clone();
+                        async move { (*status.read().await, Json(info.read().await.clone())) }
+                    }
+                }),
+            )
+            .route(
+                "/forward-auth",
+                get({
+                    let status = status.clone();
+                    move || {
+                        let status = status.clone();
+                        async move {
+                            (
+                                *status.read().await,
+                                [
+                                    ("x-vaelspire-auth-method", "session"),
+                                    ("x-vaelspire-user-id", "external-user"),
+                                    ("x-vaelspire-tenant-id", "org"),
+                                    ("x-vaelspire-roles", "reader"),
+                                    ("x-vaelspire-groups", "ops, staff"),
+                                    ("x-vaelspire-is-bot", "false"),
+                                ],
+                            )
+                        }
+                    }
+                }),
+            );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        Self {
+            url,
+            keys,
+            info,
+            status,
+            fetches,
+            task,
+        }
+    }
+    fn settings(&self, mode: AuthMode) -> AuthSettings {
+        AuthSettings {
+            mode,
+            vaelspire_url: Some(self.url.clone()),
+            vaelspire_issuer: Some(self.url.clone()),
+            vaelspire_audience: Some("vaelguard".into()),
+            vaelspire_allow_loopback_http: true,
+            vaelspire_forward_auth_url: Some(format!("{}/forward-auth", self.url)),
+            vaelspire_admin_groups: vec!["ops".into()],
+            vaelspire_admin_org: Some("org".into()),
+            ..AuthSettings::default()
+        }
+    }
+    fn claims(&self) -> Value {
+        json!({"sub":"external-user","tenant_id":"org","iss":self.url,"aud":"vaelguard",
+            "exp":time::OffsetDateTime::now_utc().unix_timestamp()+3600,
+            "roles":["reader"],"groups":["ops"],"scope":"vault:read","token_use":"access",
+            "account_kind":"human","is_bot":false})
+    }
+}
+
+async fn request(
+    app: &Router,
+    path: &str,
+    token: Option<&str>,
+    cookie: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .uri(path)
+        .header("host", "127.0.0.1:8787");
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn signatures_registered_claims_and_live_revocation_fail_closed() {
+    for alg in ["ES384", "ES256", "EdDSA", "RS256"] {
+        let mock = Mock::new().await;
+        let key = Key::new(alg);
+        *mock.keys.write().await = json!({"keys":[key.jwk("key")]});
+        let claims = mock.claims();
+        *mock.info.write().await = claims.clone();
+        let verifier = VaelspireAuth::new(mock.settings(AuthMode::Vaelspire)).unwrap();
+        let token = key.token("key", &claims, None);
+        let authenticated = verifier.authenticate(&token).await.unwrap();
+        assert_eq!(authenticated.groups, vec!["ops"]);
+        for (name, value) in [
+            ("iss", json!("https://wrong.example")),
+            ("aud", json!("wrong")),
+            ("exp", json!(0)),
+            ("nbf", json!(i64::MAX)),
+            ("token_use", json!("id")),
+            ("cnf", json!({"jkt":"bound"})),
+        ] {
+            let mut bad = claims.clone();
+            bad[name] = value;
+            assert!(
+                verifier
+                    .authenticate(&key.token("key", &bad, None))
+                    .await
+                    .is_err(),
+                "{alg}: {name}"
+            );
+        }
+        for wrong in ["none", "HS256", "HS384"] {
+            assert!(
+                verifier
+                    .authenticate(&key.token("key", &claims, Some(wrong)))
+                    .await
+                    .is_err()
+            );
+        }
+        let other = if alg == "RS256" { "ES256" } else { "RS256" };
+        assert!(
+            verifier
+                .authenticate(&key.token("key", &claims, Some(other)))
+                .await
+                .is_err()
+        );
+        let mut changed = claims.clone();
+        changed["sub"] = json!("different-user");
+        *mock.info.write().await = changed;
+        assert!(verifier.authenticate(&token).await.is_err());
+        *mock.info.write().await = claims.clone();
+        let mut altered = token.clone();
+        altered.push('A');
+        assert!(verifier.authenticate(&altered).await.is_err());
+        *mock.status.write().await = StatusCode::UNAUTHORIZED;
+        assert!(verifier.authenticate(&token).await.is_err());
+        *mock.status.write().await = StatusCode::SERVICE_UNAVAILABLE;
+        assert!(verifier.authenticate(&token).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn jwks_rotation_kid_miss_is_rate_limited_and_refreshes() {
+    let mock = Mock::new().await;
+    let first = Key::new("EdDSA");
+    let next = Key::new("ES384");
+    *mock.keys.write().await = json!({"keys":[first.jwk("first")]});
+    *mock.info.write().await = mock.claims();
+    let verifier = VaelspireAuth::new(mock.settings(AuthMode::Vaelspire)).unwrap();
+    verifier
+        .authenticate(&first.token("first", &mock.claims(), None))
+        .await
+        .unwrap();
+    *mock.keys.write().await = json!({"keys":[next.jwk("next")]});
+    for n in 0..20 {
+        assert!(
+            verifier
+                .authenticate(&next.token(&format!("unknown{n}"), &mock.claims(), None))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(mock.fetches.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(5100)).await;
+    verifier
+        .authenticate(&next.token("next", &mock.claims(), None))
+        .await
+        .unwrap();
+    assert_eq!(mock.fetches.load(Ordering::SeqCst), 2);
+    assert!(
+        verifier
+            .authenticate(&first.token("first", &mock.claims(), None))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn all_modes_discovery_channels_and_identity_mapping() {
+    let mock = Mock::new().await;
+    let key = Key::new("ES384");
+    *mock.keys.write().await = json!({"keys":[key.jwk("key")]});
+    *mock.info.write().await = mock.claims();
+    let token = key.token("key", &mock.claims(), None);
+    for mode in [AuthMode::Standalone, AuthMode::Vaelspire, AuthMode::Hybrid] {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with(
+            Settings::new(dir.path().join("vault.db"))
+                .with_key([11; 32])
+                .with_admin("admin@local.test", "StrongLocalPassword123!")
+                .with_auth(mock.settings(mode)),
+        )
+        .await
+        .unwrap();
+        let (status, discovery) = request(&app, "/api/v1/auth/mode", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(discovery["standalone_enabled"], mode.standalone_enabled());
+        let (status, me) = request(&app, "/api/v1/me", Some(&token), None).await;
+        if mode == AuthMode::Standalone {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        } else {
+            assert_eq!(status, StatusCode::OK, "{me}");
+            assert_eq!(me["groups"], json!(["ops"]));
+            assert_eq!(me["auth_source"], "vaelspire");
+            assert_eq!(me["is_admin"], true);
+            let (status, opaque) = request(&app, "/api/v1/me", Some("opaque-session"), None).await;
+            assert_eq!(status, StatusCode::OK, "{opaque}");
+            assert_eq!(opaque["groups"], json!(["ops", "staff"]));
+            let (status, disabled) = request(&app, "/api/v1/api-keys", Some(&token), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(disabled["error"], "auth_mode_disabled");
+            for path in ["/api/v1/members", "/api/v1/roles", "/api/v1/passkeys"] {
+                let (status, disabled) = request(&app, path, Some(&token), None).await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+                assert_eq!(disabled["error"], "auth_mode_disabled");
+            }
+        }
+        assert_eq!(
+            request(&app, "/api/v1/me", Some(&token), Some("unrelated=value"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        for local_key in ["vg_invalid", "vgk_invalid"] {
+            let expected = if mode == AuthMode::Vaelspire {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            assert_eq!(
+                request(&app, "/api/v1/me", Some(local_key), None).await.0,
+                expected
+            );
+        }
+        let req = Request::builder()
+            .method("POST")
+            .uri("/sign-in")
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "http://127.0.0.1:8787")
+            .header("cookie", "neotales.csrf=test")
+            .header("x-csrf-token", "test")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"email":"admin@local.test","password":"StrongLocalPassword123!"}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        if mode == AuthMode::Vaelspire {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        } else {
+            assert_eq!(response.status(), StatusCode::OK);
+            let session = response
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find(|v| v.starts_with("neotales.session="))
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let (status, me) = request(&app, "/api/v1/me", None, Some(&session)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(me["auth_source"], "standalone");
+            let issued = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/api-keys")
+                        .header("host", "127.0.0.1:8787")
+                        .header("origin", "http://127.0.0.1:8787")
+                        .header("cookie", format!("{session}; neotales.csrf=test"))
+                        .header("x-csrf-token", "test")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"name":"hybrid-test","scopes":["vault:read"]}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(issued.status(), StatusCode::CREATED);
+            let bytes = issued.into_body().collect().await.unwrap().to_bytes();
+            let issued: Value = serde_json::from_slice(&bytes).unwrap();
+            let (status, me) = request(&app, "/api/v1/me", issued["key"].as_str(), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(me["auth_source"], "standalone");
+        }
+    }
+    let verifier = VaelspireAuth::new(mock.settings(AuthMode::Vaelspire)).unwrap();
+    let mut claims = vaelspire::parse_claims(&serde_json::to_vec(&mock.claims()).unwrap()).unwrap();
+    let local = uuid::Uuid::now_v7();
+    let caller = verifier.caller(&claims, local);
+    assert_eq!(
+        caller.group_ids[0],
+        vaelspire::external_id(&mock.url, "org", "group", "ops")
+    );
+    claims.is_bot = Some(true);
+    assert!(!verifier.caller(&claims, local).is_admin);
+    claims.is_bot = Some(false);
+    claims.act = Some(vaelspire::Actor {
+        sub: "agent".into(),
+        client_id: None,
+        act: None,
+    });
+    assert!(!verifier.caller(&claims, local).is_admin);
+    claims.act = None;
+    claims.tenant_id = Some("untrusted-other-org".into());
+    assert!(!verifier.caller(&claims, local).is_admin);
+    claims.tenant_id = Some("org".into());
+    claims.is_bot = None;
+    claims.account_kind = None;
+    assert!(!verifier.caller(&claims, local).is_admin);
+}
+
+#[tokio::test]
+async fn live_restrictions_are_preserved_and_responses_are_bounded() {
+    let mock = Mock::new().await;
+    let key = Key::new("ES256");
+    *mock.keys.write().await = json!({"keys":[key.jwk("key")]});
+    let signed = mock.claims();
+    let token = key.token("key", &signed, None);
+    let verifier = VaelspireAuth::new(mock.settings(AuthMode::Vaelspire)).unwrap();
+    let mut live = signed.clone();
+    live["account_kind"] = json!("bot");
+    live["act"] = json!({"sub":"live-agent"});
+    *mock.info.write().await = live;
+    let claims = verifier.authenticate(&token).await.unwrap();
+    assert_eq!(claims.act.as_ref().unwrap().sub, "live-agent");
+    assert!(!verifier.caller(&claims, uuid::Uuid::now_v7()).is_admin);
+    let mut oversized = signed.clone();
+    oversized["email"] = json!("a".repeat(vaelspire::MAX_DOCUMENT_BYTES));
+    *mock.info.write().await = oversized;
+    assert!(verifier.authenticate(&token).await.is_err());
+    *mock.status.write().await = StatusCode::FOUND;
+    assert!(verifier.authenticate(&token).await.is_err());
+}
+
+#[test]
+fn urls_parsers_and_config_are_bounded_and_secret_free() {
+    for raw in [
+        "http://example.com",
+        "https://user:pass@example.com",
+        "https://example.com/?token=secret",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://192.88.99.1",
+        "https://[3fff::1]",
+        "http://127.0.0.1:18788",
+    ] {
+        assert!(vaelspire::validate_url(raw, false).is_err());
+    }
+    assert!(vaelspire::validate_url("http://127.0.0.1:18788", true).is_ok());
+    assert!(vaelspire::validate_url("http://localhost:18788", true).is_err());
+    assert!(vaelspire::parse_claims(br#"{"sub":"a","sub":"b"}"#).is_err());
+    assert!(vaelspire::parse_claims(&vec![b' '; vaelspire::MAX_DOCUMENT_BYTES + 1]).is_err());
+    assert!(vaelspire::parse_forward_auth_headers(&axum::http::HeaderMap::new()).is_err());
+    assert_ne!(
+        vaelspire::external_id("issuer", "one", "user", "sub"),
+        vaelspire::external_id("issuer", "two", "user", "sub")
+    );
+    assert_eq!(AuthSettings::default().mode, AuthMode::Standalone);
+    let invalid = AuthSettings {
+        vaelspire_admin_org: Some(String::new()),
+        ..AuthSettings::default()
+    };
+    assert!(vaelspire::validate_settings(&invalid).is_err());
+}
+
+#[test]
+fn config_env_overrides_without_process_global_mutation() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "config_env_child", "--nocapture"])
+        .env("VAELGUARD_AUTH_CONFIG_CHILD", "1")
+        .env_remove("VAELGUARD_CONFIG")
+        .env("VAELGUARD_AUTH_MODE", "hybrid")
+        .env("VAELGUARD_VAELSPIRE_URL", "http://127.0.0.1:18788")
+        .env("VAELGUARD_VAELSPIRE_ISSUER", "http://127.0.0.1:18788")
+        .env("VAELGUARD_VAELSPIRE_AUDIENCE", "vault-api")
+        .env("VAELGUARD_VAELSPIRE_CLIENT_ID", "vault-client")
+        .env("VAELGUARD_VAELSPIRE_APP_SLUG", "vault")
+        .env(
+            "VAELGUARD_VAELSPIRE_JWKS_URL",
+            "http://127.0.0.1:18788/keys",
+        )
+        .env(
+            "VAELGUARD_VAELSPIRE_USERINFO_URL",
+            "http://127.0.0.1:18788/info",
+        )
+        .env(
+            "VAELGUARD_VAELSPIRE_FORWARD_AUTH_URL",
+            "http://127.0.0.1:18788/forward",
+        )
+        .env("VAELGUARD_VAELSPIRE_JWKS_CACHE_SECS", "42")
+        .env("VAELGUARD_VAELSPIRE_ALLOW_LOOPBACK_HTTP", "true")
+        .env("VAELGUARD_VAELSPIRE_ADMIN_ROLES", r#"["vault:admin"]"#)
+        .env("VAELGUARD_VAELSPIRE_ADMIN_GROUPS", r#"["ops"]"#)
+        .env("VAELGUARD_VAELSPIRE_ADMIN_ORG", "tenant")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn config_env_child() {
+    if std::env::var("VAELGUARD_AUTH_CONFIG_CHILD").as_deref() != Ok("1") {
+        return;
+    }
+    let config = vaelguard_server::ServerConfig::load(None).unwrap();
+    let s = config.auth;
+    assert_eq!(s.mode, AuthMode::Hybrid);
+    assert_eq!(s.vaelspire_url.as_deref(), Some("http://127.0.0.1:18788"));
+    assert_eq!(s.vaelspire_issuer, s.vaelspire_url);
+    assert_eq!(s.vaelspire_audience.as_deref(), Some("vault-api"));
+    assert_eq!(s.vaelspire_client_id.as_deref(), Some("vault-client"));
+    assert_eq!(s.vaelspire_app_slug.as_deref(), Some("vault"));
+    assert_eq!(
+        s.vaelspire_jwks_url.as_deref(),
+        Some("http://127.0.0.1:18788/keys")
+    );
+    assert_eq!(
+        s.vaelspire_userinfo_url.as_deref(),
+        Some("http://127.0.0.1:18788/info")
+    );
+    assert_eq!(
+        s.vaelspire_forward_auth_url.as_deref(),
+        Some("http://127.0.0.1:18788/forward")
+    );
+    assert_eq!(s.vaelspire_jwks_cache_secs, 42);
+    assert!(s.vaelspire_allow_loopback_http);
+    assert_eq!(s.vaelspire_admin_roles, vec!["vault:admin"]);
+    assert_eq!(s.vaelspire_admin_groups, vec!["ops"]);
+    assert_eq!(s.vaelspire_admin_org.as_deref(), Some("tenant"));
+}
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn live_json(request: reqwest::RequestBuilder, expected: u16) -> Value {
+    let response = request.send().await.expect("live HTTP request");
+    assert_eq!(response.status().as_u16(), expected, "live API status");
+    if expected == 204 {
+        return Value::Null;
+    }
+    response.json().await.expect("live JSON")
+}
+
+/// Builds no binary implicitly. The caller must supply the locally built Vaelspire executable.
+#[tokio::test]
+#[ignore = "set VAELSPIRE_TEST_BINARY to the locally built vaelspire binary"]
+async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revocation() {
+    use sha2::{Digest as _, Sha256};
+    let binary = std::env::var("VAELSPIRE_TEST_BINARY").expect("VAELSPIRE_TEST_BINARY required");
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let url = format!("http://{addr}");
+    let log = std::fs::File::create(dir.path().join("vaelspire.log")).unwrap();
+    let mut child = std::process::Command::new(binary);
+    child
+        .current_dir(dir.path())
+        .env("APP_ENV", "testing")
+        .env(
+            "APP_KEY",
+            format!(
+                "base64:{}",
+                base64::engine::general_purpose::STANDARD.encode([51; 32])
+            ),
+        )
+        .env("VAELSPIRE_DIGEST_KEY", "42".repeat(32))
+        .env("VAELSPIRE_ALLOWED_ORIGINS", &url)
+        .args([
+            "--bind",
+            &addr.to_string(),
+            "--issuer-url",
+            &url,
+            "--database-url",
+            dir.path().join("vaelspire.sqlite").to_str().unwrap(),
+            "--ui-mode",
+            "api-only",
+            "serve",
+            "--insecure-http",
+            "--admin-email",
+            "admin@live.test",
+            "--admin-password",
+            "DisposableLivePassword123!",
+            "--cleanup-interval-secs",
+            "0",
+        ])
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    let _guard = ChildGuard(child.spawn().expect("start local Vaelspire"));
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut ready = false;
+    for _ in 0..200 {
+        if client
+            .get(format!("{url}/health"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "local Vaelspire startup failed");
+    let csrf = "live-csrf";
+    let signin = client
+        .post(format!("{url}/sign-in"))
+        .header("origin", &url)
+        .header("cookie", format!("neotales.csrf={csrf}"))
+        .header("x-csrf-token", csrf)
+        .json(&json!({"email":"admin@live.test","password":"DisposableLivePassword123!"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(signin.status(), StatusCode::OK);
+    let session = signin
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("neotales.session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookie = format!("{session}; neotales.csrf={csrf}");
+    let post = |path: &str| {
+        client
+            .post(format!("{url}{path}"))
+            .header("origin", &url)
+            .header("cookie", &cookie)
+            .header("x-csrf-token", csrf)
+    };
+    live_json(
+        client.get(format!("{url}/.well-known/openid-configuration")),
+        200,
+    )
+    .await;
+    let jwks = live_json(client.get(format!("{url}/.well-known/jwks.json")), 200).await;
+    assert_ne!(jwks["keys"].as_array().unwrap().len(), 0);
+    let created = live_json(
+        post("/admin/oidc/clients").json(&json!({
+            "client_id":"vaelguard-live","name":"Vaelguard integration test","confidential":true,
+            "redirect_uris":["https://vaelguard.example/callback"],
+            "allowed_scopes":["openid","email","vault:read","vault:admin"]
+        })),
+        201,
+    )
+    .await;
+    let verifier = "vaelguard-live-pkce-verifier-012345678901234567890123";
+    let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+    let approved=live_json(post("/oauth2/authorize").json(&json!({
+        "client_id":"vaelguard-live","redirect_uri":"https://vaelguard.example/callback",
+        "scope":"openid email vault:read vault:admin","code_challenge":challenge,"code_challenge_method":"S256"
+    })),200).await;
+    let tokens=live_json(client.post(format!("{url}/oauth2/token")).json(&json!({
+        "grant_type":"authorization_code","client_id":"vaelguard-live","client_secret":created["client_secret"],
+        "code":approved["code"],"redirect_uri":"https://vaelguard.example/callback","code_verifier":verifier
+    })),200).await;
+    let token = tokens["access_token"].as_str().unwrap();
+    let info = live_json(
+        client
+            .get(format!("{url}/oauth2/userinfo"))
+            .bearer_auth(token),
+        200,
+    )
+    .await;
+    let sub = info["sub"].as_str().unwrap();
+    let group = live_json(
+        post("/admin/rbac/groups").json(&json!({"name":"vault-ops"})),
+        201,
+    )
+    .await;
+    let role = live_json(
+        post("/admin/rbac/roles").json(&json!({"app_id":"vaelguard","name":"reader"})),
+        201,
+    )
+    .await;
+    live_json(
+        post(&format!(
+            "/admin/rbac/groups/{}/members/{sub}",
+            group["id"].as_str().unwrap()
+        )),
+        204,
+    )
+    .await;
+    live_json(
+        post(&format!(
+            "/admin/rbac/groups/{}/roles/{}",
+            group["id"].as_str().unwrap(),
+            role["id"].as_str().unwrap()
+        )),
+        204,
+    )
+    .await;
+    let access = live_json(
+        client
+            .get(format!("{url}/admin/rbac/users/{sub}/effective"))
+            .header("cookie", &cookie),
+        200,
+    )
+    .await;
+    assert_eq!(access["groups"], json!(["vault-ops"]));
+    assert_eq!(access["roles"], json!(["vaelguard:reader"]));
+    let fwd = client
+        .get(format!("{url}/forward-auth"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fwd.status(), StatusCode::OK);
+    assert_eq!(
+        vaelspire::parse_forward_auth_headers(fwd.headers())
+            .unwrap()
+            .groups,
+        vec!["vault-ops"]
+    );
+    let fwd_session = client
+        .get(format!("{url}/forward-auth"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fwd_session.status(), StatusCode::OK);
+    assert_eq!(
+        vaelspire::parse_forward_auth_headers(fwd_session.headers())
+            .unwrap()
+            .sub,
+        sub
+    );
+    let settings = AuthSettings {
+        mode: AuthMode::Vaelspire,
+        vaelspire_url: Some(url.clone()),
+        vaelspire_issuer: Some(url.clone()),
+        vaelspire_audience: Some("vaelguard-live".into()),
+        vaelspire_app_slug: Some("vaelguard".into()),
+        vaelspire_allow_loopback_http: true,
+        vaelspire_admin_groups: vec!["vault-ops".into()],
+        vaelspire_admin_org: info["tenant_id"].as_str().map(str::to_owned),
+        vaelspire_forward_auth_url: Some(format!("{url}/forward-auth")),
+        ..AuthSettings::default()
+    };
+    let external = VaelspireAuth::new(settings.clone()).unwrap();
+    let session_token = session.split_once('=').unwrap().1;
+    assert_eq!(
+        external
+            .authenticate(session_token)
+            .await
+            .expect("real session via forward-auth")
+            .groups,
+        vec!["vault-ops"]
+    );
+    let authenticated = external
+        .authenticate(token)
+        .await
+        .expect("real API token verifies");
+    assert_eq!(authenticated.groups, vec!["vault-ops"]);
+    let app = app_with(
+        Settings::new(dir.path().join("vaelguard.sqlite"))
+            .with_key([12; 32])
+            .with_auth(settings),
+    )
+    .await
+    .unwrap();
+    let (status, me) = request(&app, "/api/v1/me", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["groups"], json!(["vault-ops"]));
+    assert_eq!(me["roles"], json!(["vaelguard:reader"]));
+    assert_eq!(me["is_admin"], true);
+    live_json(
+        client
+            .delete(format!(
+                "{url}/admin/rbac/groups/{}/members/{sub}",
+                group["id"].as_str().unwrap()
+            ))
+            .header("origin", &url)
+            .header("cookie", &cookie)
+            .header("x-csrf-token", csrf),
+        204,
+    )
+    .await;
+    let (status, changed) = request(&app, "/api/v1/me", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["groups"], json!([]));
+    assert_eq!(
+        changed["is_admin"], false,
+        "live RBAC changes must not be cached"
+    );
+    live_json(
+        client.post(format!("{url}/oauth2/revoke")).json(&json!({
+            "token":token,"client_id":"vaelguard-live","client_secret":created["client_secret"]
+        })),
+        200,
+    )
+    .await;
+    assert!(
+        external.authenticate(token).await.is_err(),
+        "revoked live token must fail closed"
+    );
+    assert_eq!(
+        request(&app, "/api/v1/me", Some(token), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // ChildGuard synchronously kills and reaps on success and on panic.
+}

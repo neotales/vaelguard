@@ -19,6 +19,127 @@ pub const CONFIG_FILE_VARIABLE: &str = "VAELGUARD_CONFIG";
 /// Environment variable optionally overriding the bind address (defaults to `127.0.0.1:8787`).
 pub const LISTEN_ADDR_VARIABLE: &str = "VAELGUARD_LISTEN";
 
+/// Identity providers accepted by the server.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    /// Builtin password, session and API-key authentication only.
+    #[default]
+    Standalone,
+    /// Vaelspire bearer authentication only.
+    Vaelspire,
+    /// Both providers, with strictly separate credential channels.
+    Hybrid,
+}
+
+impl AuthMode {
+    /// Whether builtin identity routes and credentials are enabled.
+    #[must_use]
+    pub const fn standalone_enabled(self) -> bool {
+        !matches!(self, Self::Vaelspire)
+    }
+
+    /// Whether external bearer credentials are enabled.
+    #[must_use]
+    pub const fn vaelspire_enabled(self) -> bool {
+        !matches!(self, Self::Standalone)
+    }
+}
+
+/// Non-secret external identity configuration. No client secret is needed by a resource server.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthSettings {
+    /// Accepted identity providers (standalone by default).
+    pub mode: AuthMode,
+    /// Public Vaelspire base URL.
+    pub vaelspire_url: Option<String>,
+    /// Exact expected JWT issuer.
+    pub vaelspire_issuer: Option<String>,
+    /// Exact expected access-token audience.
+    pub vaelspire_audience: Option<String>,
+    /// Public OAuth client identifier advertised to clients.
+    pub vaelspire_client_id: Option<String>,
+    /// Optional app scope; only global and `slug:role` roles are imported.
+    pub vaelspire_app_slug: Option<String>,
+    /// Override for `/.well-known/jwks.json`.
+    pub vaelspire_jwks_url: Option<String>,
+    /// Override for `/oauth2/userinfo`.
+    pub vaelspire_userinfo_url: Option<String>,
+    /// Optional `/forward-auth` endpoint, used for opaque/session bearer credentials.
+    pub vaelspire_forward_auth_url: Option<String>,
+    /// JWKS freshness lifetime, in seconds (1..=86400).
+    pub vaelspire_jwks_cache_secs: u64,
+    /// Explicit development opt-in for numeric loopback HTTP.
+    pub vaelspire_allow_loopback_http: bool,
+    /// Exact external roles granting local administrator access (empty by default).
+    pub vaelspire_admin_roles: Vec<String>,
+    /// Exact external groups granting local administrator access (empty by default).
+    pub vaelspire_admin_groups: Vec<String>,
+    /// Trusted external tenant/org for administrator mappings. Unset disables admin mappings.
+    pub vaelspire_admin_org: Option<String>,
+}
+
+impl std::fmt::Debug for AuthSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Even invalid operator input may contain credentials before validation runs.
+        f.debug_struct("AuthSettings")
+            .field("mode", &self.mode)
+            .field("provider_configured", &self.vaelspire_url.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AuthSettings {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::Standalone,
+            vaelspire_url: None,
+            vaelspire_issuer: None,
+            vaelspire_audience: None,
+            vaelspire_client_id: None,
+            vaelspire_app_slug: None,
+            vaelspire_jwks_url: None,
+            vaelspire_userinfo_url: None,
+            vaelspire_forward_auth_url: None,
+            vaelspire_jwks_cache_secs: 300,
+            vaelspire_allow_loopback_http: false,
+            vaelspire_admin_roles: Vec::new(),
+            vaelspire_admin_groups: Vec::new(),
+            vaelspire_admin_org: None,
+        }
+    }
+}
+
+impl AuthSettings {
+    fn apply_env(&mut self) -> Result<(), String> {
+        let mut value = serde_json::to_value(&*self).map_err(|_| "invalid auth settings")?;
+        for (field, slot) in value.as_object_mut().ok_or("invalid auth settings")? {
+            let name = if field == "mode" {
+                "VAELGUARD_AUTH_MODE".to_owned()
+            } else {
+                format!("VAELGUARD_{}", field.to_ascii_uppercase())
+            };
+            let raw = match std::env::var(&name) {
+                Ok(raw) => raw,
+                Err(std::env::VarError::NotPresent) => continue,
+                Err(_) => return Err(format!("{name} must be valid text")),
+            };
+            *slot = match field.as_str() {
+                "vaelspire_jwks_cache_secs"
+                | "vaelspire_allow_loopback_http"
+                | "vaelspire_admin_roles"
+                | "vaelspire_admin_groups" => {
+                    serde_json::from_str(&raw).map_err(|_| format!("invalid {name}"))?
+                }
+                _ => serde_json::Value::String(raw),
+            };
+        }
+        *self = serde_json::from_value(value).map_err(|_| "invalid auth environment settings")?;
+        Ok(())
+    }
+}
+
 /// GCRA HTTP rate-limit settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -177,6 +298,8 @@ impl Default for AgentProxySettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ServerConfig {
+    /// Authentication mode and external identity settings.
+    pub auth: AuthSettings,
     /// Socket address to bind (`"127.0.0.1:8787"` safe loopback default).
     pub listen_addr: String,
     /// Accepted `Host` header values (host:port).
@@ -208,6 +331,7 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            auth: AuthSettings::default(),
             listen_addr: "127.0.0.1:8787".to_owned(),
             allowed_hosts: vec![
                 "127.0.0.1:8787".to_owned(),
@@ -285,6 +409,7 @@ impl ServerConfig {
                 .map_err(|_| "VAELGUARD_AUTO_LOCK_SECS must be an unsigned integer".to_owned())?;
         }
 
+        cfg.auth.apply_env()?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -312,6 +437,7 @@ impl ServerConfig {
     /// # Errors
     /// Returns a static/sanitized error description (never leaking secrets) on invalid settings.
     pub fn validate(&self) -> Result<(), String> {
+        crate::auth::vaelspire::validate_settings(&self.auth).map_err(str::to_owned)?;
         let _ = self.parsed_listen_addr()?;
         let _ = self.parsed_trusted_proxies()?;
 

@@ -1,0 +1,784 @@
+//! Vaelspire resource-server authentication. No inbound identity headers are trusted.
+//!
+//! JWT verification is local, but authorization claims and revocation are checked live
+//! on every request. Network failure never falls back to cached authorization or builtin auth.
+
+#![forbid(unsafe_code)]
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use axum::http::HeaderMap;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use ring::signature;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::sync::Mutex;
+use url::Url;
+use vaelguard_core::{ActorKind, Id};
+use zeroize::Zeroizing;
+
+use crate::config::AuthSettings;
+use crate::vault_auth::{AuthSource, CallerContext};
+
+/// Maximum accepted token, JSON document, or identity-header size.
+pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Sanitized authentication failure. Never includes credentials or upstream error bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthFailure;
+
+/// Recursive delegation identity, bounded to five actors by the claims parser.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Actor {
+    /// External actor subject.
+    pub sub: String,
+    /// Optional presenting client.
+    pub client_id: Option<String>,
+    /// Prior delegating actor.
+    pub act: Option<Box<Actor>>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    alg: String,
+    kid: String,
+    crit: Option<Value>,
+    b64: Option<bool>,
+}
+
+/// Claims accepted from signed JWTs or authenticated live identity responses.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Claims {
+    /// Exact external subject; never substituted with email.
+    pub sub: String,
+    /// External tenant identifier.
+    pub tenant_id: Option<String>,
+    /// Alternate organization identifier.
+    pub org: Option<String>,
+    /// Optional normalized email (not an identity key).
+    pub email: Option<String>,
+    /// Current roles.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Current group names.
+    #[serde(default)]
+    pub groups: Vec<String>,
+    /// Workload classification.
+    pub is_bot: Option<bool>,
+    /// Account classification.
+    pub account_kind: Option<String>,
+    /// Delegating actor.
+    pub act: Option<Actor>,
+    /// Token issuer.
+    pub iss: Option<String>,
+    /// String or array audience.
+    pub aud: Option<Value>,
+    /// Expiration in Unix seconds.
+    pub exp: Option<i64>,
+    /// Not-before in Unix seconds.
+    pub nbf: Option<i64>,
+    /// Space-delimited access scopes.
+    pub scope: Option<String>,
+    /// Explicit token type, when supplied.
+    pub token_use: Option<String>,
+    /// Confirmation binding: unsupported bound tokens fail closed.
+    pub cnf: Option<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Jwk {
+    kid: String,
+    kty: String,
+    alg: Option<String>,
+    crv: Option<String>,
+    x: Option<String>,
+    y: Option<String>,
+    n: Option<String>,
+    e: Option<String>,
+    #[serde(rename = "use")]
+    usage: Option<String>,
+    key_ops: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct Jwks {
+    keys: Vec<Jwk>,
+}
+
+fn valid_label(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
+}
+
+/// Parse bounded untrusted claims, including delegation and authorization lists.
+///
+/// # Errors
+/// Rejects malformed, oversized, ambiguous or excessively nested claims.
+pub fn parse_claims(bytes: &[u8]) -> Result<Claims, AuthFailure> {
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(AuthFailure);
+    }
+    let mut c: Claims = serde_json::from_slice(bytes).map_err(|_| AuthFailure)?;
+    if !valid_label(&c.sub)
+        || c.roles.len() > 256
+        || c.groups.len() > 256
+        || c.roles.iter().chain(&c.groups).any(|s| !valid_label(s))
+        || c.tenant_id.iter().chain(&c.org).any(|s| !valid_label(s))
+        || c.tenant_id
+            .as_ref()
+            .zip(c.org.as_ref())
+            .is_some_and(|(a, b)| a != b)
+    {
+        return Err(AuthFailure);
+    }
+    let mut actor = c.act.as_ref();
+    let mut depth = 0;
+    while let Some(a) = actor {
+        depth += 1;
+        if depth > 5 || !valid_label(&a.sub) {
+            return Err(AuthFailure);
+        }
+        actor = a.act.as_deref();
+    }
+    c.roles.sort();
+    c.roles.dedup();
+    c.groups.sort();
+    c.groups.dedup();
+    Ok(c)
+}
+
+fn parse_header(bytes: &[u8]) -> Result<Header, AuthFailure> {
+    if bytes.len() > 4096 {
+        return Err(AuthFailure);
+    }
+    let h: Header = serde_json::from_slice(bytes).map_err(|_| AuthFailure)?;
+    if !matches!(h.alg.as_str(), "ES384" | "ES256" | "EdDSA" | "RS256")
+        || !valid_label(&h.kid)
+        || h.crit.is_some()
+        || h.b64.is_some()
+    {
+        return Err(AuthFailure);
+    }
+    Ok(h)
+}
+
+fn parse_jwks(bytes: &[u8]) -> Result<Vec<Jwk>, AuthFailure> {
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(AuthFailure);
+    }
+    let set: Jwks = serde_json::from_slice(bytes).map_err(|_| AuthFailure)?;
+    if set.keys.is_empty() || set.keys.len() > 64 {
+        return Err(AuthFailure);
+    }
+    let mut kids = std::collections::HashSet::new();
+    for key in &set.keys {
+        if !valid_label(&key.kid) || !kids.insert(&key.kid) {
+            return Err(AuthFailure);
+        }
+    }
+    Ok(set.keys)
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>, AuthFailure> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (None, _) => Ok(None),
+        (Some(v), None) => v.to_str().map(Some).map_err(|_| AuthFailure),
+        _ => Err(AuthFailure),
+    }
+}
+
+/// Parse identity headers returned directly by a configured, authenticated Vaelspire endpoint.
+/// Never call this on inbound request headers.
+///
+/// # Errors
+/// Rejects missing identity, public-skip responses, duplicate headers and oversized claims.
+pub fn parse_forward_auth_headers(headers: &HeaderMap) -> Result<Claims, AuthFailure> {
+    if headers
+        .iter()
+        .map(|(k, v)| k.as_str().len() + v.as_bytes().len())
+        .sum::<usize>()
+        > MAX_DOCUMENT_BYTES
+    {
+        return Err(AuthFailure);
+    }
+    if !matches!(
+        header_text(headers, "x-vaelspire-auth-method")?,
+        Some("session" | "api_key" | "oidc_jwt" | "agent_jwt")
+    ) || header_text(headers, "x-vaelspire-token-binding")?.is_some_and(|s| !s.is_empty())
+    {
+        return Err(AuthFailure);
+    }
+    let list = |name| -> Result<Vec<String>, AuthFailure> {
+        Ok(header_text(headers, name)?
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let mut bot = match header_text(headers, "x-vaelspire-is-bot")? {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        None | Some("") => None,
+        _ => return Err(AuthFailure),
+    };
+    if header_text(headers, "x-vaelspire-auth-method")? == Some("agent_jwt") {
+        bot = Some(true);
+    }
+    let actor = header_text(headers, "x-vaelspire-actor")?
+        .filter(|s| !s.is_empty())
+        .map(|sub| json!({"sub":sub}));
+    let bytes = serde_json::to_vec(&json!({
+        "sub": header_text(headers, "x-vaelspire-user-id")?.ok_or(AuthFailure)?,
+        "tenant_id": header_text(headers, "x-vaelspire-tenant-id")?.ok_or(AuthFailure)?,
+        "email": header_text(headers, "x-vaelspire-email")?,
+        "roles": list("x-vaelspire-roles")?,
+        "groups": list("x-vaelspire-groups")?,
+        "is_bot": bot,
+        "account_kind": header_text(headers, "x-vaelspire-account-kind")?,
+        "act":actor,
+    }))
+    .map_err(|_| AuthFailure)?;
+    parse_claims(&bytes)
+}
+
+/// Exercise the exact JWT header, claims, JWKS and response-header parsers without network I/O.
+pub fn fuzz_parsers(bytes: &[u8], headers: &HeaderMap) {
+    let _ = parse_header(bytes);
+    let _ = parse_claims(bytes);
+    let _ = parse_jwks(bytes);
+    let _ = parse_forward_auth_headers(headers);
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let _ = split_jwt(text);
+        let _ = is_session_token(text);
+    }
+}
+
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let [a, b, c, _] = v.octets();
+            !crate::is_forbidden_upstream_ip(ip)
+                && a != 0
+                && a < 224
+                && !(a == 192 && b == 0)
+                && !(a == 198 && matches!(b, 18 | 19))
+                // Deprecated 6to4/6a44 relay block (IANA special-purpose registry).
+                && !(a == 192 && b == 88 && c == 99)
+        }
+        // Only global unicast; exclude special transition, documentation and reserved ranges.
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            s[0] & 0xe000 == 0x2000
+                && s[0] != 0x2002
+                // RFC 9637 documentation prefix 3fff::/20.
+                && !(s[0] == 0x3fff && s[1] & 0xf000 == 0)
+                && !(s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8))
+        }
+    }
+}
+
+/// Validate an operator-configured endpoint, without resolving DNS.
+///
+/// # Errors
+/// Rejects credentials, query/fragment data, private literals and insecure non-loopback URLs.
+pub fn validate_url(raw: &str, allow_loopback: bool) -> Result<Url, &'static str> {
+    let u = Url::parse(raw).map_err(|_| "invalid Vaelspire URL")?;
+    if raw.len() > 4096
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || u.host().is_none()
+    {
+        return Err("Vaelspire URLs must not contain credentials, query or fragment");
+    }
+    let literal = match u.host() {
+        Some(url::Host::Ipv4(v)) => Some(IpAddr::V4(v)),
+        Some(url::Host::Ipv6(v)) => Some(IpAddr::V6(v)),
+        _ => None,
+    };
+    let local = allow_loopback && literal.is_some_and(|ip| ip.is_loopback());
+    if u.scheme() != "https" && !(u.scheme() == "http" && local) {
+        return Err("Vaelspire requires HTTPS (or explicitly enabled numeric loopback HTTP)");
+    }
+    if literal.is_some_and(|ip| !public_ip(ip)) && !local {
+        return Err("Vaelspire address is not public");
+    }
+    Ok(u)
+}
+
+/// Validate external authentication settings before opening stores or binding a listener.
+///
+/// # Errors
+/// Returns only static, credential-free configuration errors.
+pub fn validate_settings(s: &AuthSettings) -> Result<(), &'static str> {
+    if s.vaelspire_admin_org
+        .as_deref()
+        .is_some_and(|org| !valid_label(org))
+    {
+        return Err("Vaelspire administrator org must be nonempty and valid");
+    }
+    for raw in [
+        &s.vaelspire_url,
+        &s.vaelspire_issuer,
+        &s.vaelspire_jwks_url,
+        &s.vaelspire_userinfo_url,
+        &s.vaelspire_forward_auth_url,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        validate_url(raw, s.vaelspire_allow_loopback_http)?;
+    }
+    if s.mode.vaelspire_enabled() {
+        if s.vaelspire_url.as_deref().is_none_or(str::is_empty)
+            || s.vaelspire_issuer.as_deref().is_none_or(str::is_empty)
+            || s.vaelspire_audience.as_deref().is_none_or(str::is_empty)
+        {
+            return Err("Vaelspire URL, issuer and audience are required");
+        }
+        if !(1..=86400).contains(&s.vaelspire_jwks_cache_secs) {
+            return Err("Vaelspire JWKS TTL must be 1..=86400");
+        }
+    }
+    Ok(())
+}
+
+fn endpoint(s: &AuthSettings, custom: Option<&str>, path: &str) -> String {
+    custom.map_or_else(
+        || {
+            format!(
+                "{}{path}",
+                s.vaelspire_url
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+            )
+        },
+        str::to_owned,
+    )
+}
+
+/// Public authentication-mode discovery document. Contains no credentials.
+#[must_use]
+pub fn mode_document(s: &AuthSettings) -> Value {
+    let enabled = s.mode.vaelspire_enabled();
+    json!({
+        "mode":s.mode,
+        "standalone_enabled":s.mode.standalone_enabled(),
+        "vaelspire_enabled":enabled,
+        "vaelspire_url":s.vaelspire_url,
+        "vaelspire_issuer":s.vaelspire_issuer,
+        "vaelspire_client_id":s.vaelspire_client_id,
+        "authorize_url":enabled.then(|| endpoint(s,None,"/oauth2/authorize")),
+        "device_authorization_url":enabled.then(|| endpoint(s,None,"/oauth2/device_authorization")),
+    })
+}
+
+#[derive(Debug, Default)]
+struct Cache {
+    keys: Vec<Jwk>,
+    fetched: Option<Instant>,
+    attempted: Option<Instant>,
+}
+
+/// External verifier with a serialized, bounded JWKS refresh cache.
+#[derive(Debug)]
+pub struct VaelspireAuth {
+    settings: AuthSettings,
+    cache: Mutex<Cache>,
+}
+
+impl VaelspireAuth {
+    /// Construct without network I/O; errors contain no configuration values.
+    ///
+    /// # Errors
+    /// Rejects invalid provider settings.
+    pub fn new(settings: AuthSettings) -> Result<Self, &'static str> {
+        validate_settings(&settings)?;
+        Ok(Self {
+            settings,
+            cache: Mutex::new(Cache::default()),
+        })
+    }
+
+    async fn request(
+        &self,
+        raw: &str,
+        token: Option<&str>,
+    ) -> Result<reqwest::Response, AuthFailure> {
+        let url = validate_url(raw, self.settings.vaelspire_allow_loopback_http)
+            .map_err(|_| AuthFailure)?;
+        let host = url.host_str().ok_or(AuthFailure)?.trim_matches(['[', ']']);
+        let port = url.port_or_known_default().ok_or(AuthFailure)?;
+        let addrs: Vec<SocketAddr> =
+            tokio::time::timeout(NETWORK_TIMEOUT, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| AuthFailure)?
+                .map_err(|_| AuthFailure)?
+                .take(17)
+                .collect();
+        if addrs.is_empty()
+            || addrs.len() > 16
+            || addrs.iter().any(|a| {
+                !(public_ip(a.ip())
+                    || (self.settings.vaelspire_allow_loopback_http
+                        && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                        && a.ip().is_loopback()))
+            })
+        {
+            return Err(AuthFailure);
+        }
+        // Pin the checked DNS result into the actual connector. Disable ambient proxies and redirects.
+        #[allow(deprecated)] // Repository policy pins the pure-Rust ring provider.
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| AuthFailure)?
+        .with_root_certificates(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(NETWORK_TIMEOUT)
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|_| AuthFailure)?;
+        let mut request = client.get(url);
+        if let Some(t) = token {
+            // Native sessions are 32 random bytes encoded as unpadded base64url.
+            // Select exactly one outbound channel; never retry a denial in another channel.
+            if self.settings.vaelspire_forward_auth_url.as_deref() == Some(raw)
+                && is_session_token(t)
+            {
+                request = request.header(
+                    "cookie",
+                    format!("neotales.session={t}; __Host-neotales.session={t}"),
+                );
+            } else {
+                request = request.bearer_auth(t);
+            }
+        }
+        let response = request.send().await.map_err(|_| AuthFailure)?;
+        if !response.status().is_success() {
+            return Err(AuthFailure);
+        }
+        Ok(response)
+    }
+
+    async fn key(&self, kid: &str) -> Result<Jwk, AuthFailure> {
+        let mut c = tokio::time::timeout(NETWORK_TIMEOUT, self.cache.lock())
+            .await
+            .map_err(|_| AuthFailure)?;
+        let fresh = c.fetched.is_some_and(|at| {
+            at.elapsed() < Duration::from_secs(self.settings.vaelspire_jwks_cache_secs)
+        });
+        if fresh && let Some(key) = c.keys.iter().find(|k| k.kid == kid) {
+            return Ok(key.clone());
+        }
+        if c.attempted
+            .is_some_and(|at| at.elapsed() < REFRESH_INTERVAL)
+        {
+            return Err(AuthFailure);
+        }
+        c.attempted = Some(Instant::now());
+        let url = endpoint(
+            &self.settings,
+            self.settings.vaelspire_jwks_url.as_deref(),
+            "/.well-known/jwks.json",
+        );
+        let bytes = bounded_body(self.request(&url, None).await?).await?;
+        c.keys = parse_jwks(&bytes)?;
+        c.fetched = Some(Instant::now());
+        c.keys
+            .iter()
+            .find(|k| k.kid == kid)
+            .cloned()
+            .ok_or(AuthFailure)
+    }
+
+    /// Verify credentials and obtain current authorization; no stale identity fallback.
+    ///
+    /// # Errors
+    /// Any signature, claim, network, revocation or identity-binding failure rejects authentication.
+    pub async fn authenticate(&self, token: &str) -> Result<Claims, AuthFailure> {
+        if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
+            return Err(AuthFailure);
+        }
+        if token.contains('.') {
+            let (header, payload, sig, input) = split_jwt(token)?;
+            let key = self.key(&header.kid).await?;
+            verify_signature(&header, &key, input.as_bytes(), &sig)?;
+            let signed = parse_claims(&payload)?;
+            validate_registered(&signed, &self.settings)?;
+            let url = endpoint(
+                &self.settings,
+                self.settings.vaelspire_userinfo_url.as_deref(),
+                "/oauth2/userinfo",
+            );
+            let body = bounded_body(self.request(&url, Some(token)).await?).await?;
+            let mut live = parse_claims(&body)?;
+            if live.sub != signed.sub
+                || live.tenant_id != signed.tenant_id
+                || live.org != signed.org
+                || live
+                    .iss
+                    .as_ref()
+                    .is_some_and(|iss| Some(iss) != signed.iss.as_ref())
+                || live.aud.as_ref().is_some_and(|aud| {
+                    !audience_matches(
+                        aud,
+                        self.settings.vaelspire_audience.as_deref().unwrap_or(""),
+                    )
+                })
+            {
+                return Err(AuthFailure);
+            }
+            live.is_bot = match (signed.is_bot, live.is_bot) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                _ => None,
+            };
+            live.act = signed.act.or(live.act);
+            live.scope = signed.scope;
+            if signed.account_kind.as_deref().is_some_and(|k| k != "human") {
+                live.account_kind = signed.account_kind;
+            }
+            return Ok(live);
+        }
+        // Session/opaque credentials require explicit operator configuration of forward-auth.
+        // There is deliberately no fallback here after a failed JWT verification.
+        let url = self
+            .settings
+            .vaelspire_forward_auth_url
+            .as_deref()
+            .ok_or(AuthFailure)?;
+        let response = self.request(url, Some(token)).await?;
+        let claims = parse_forward_auth_headers(response.headers())?;
+        let _ = bounded_body(response).await?;
+        Ok(claims)
+    }
+
+    /// Map external identity into the local vault tenant without joining local auth tables.
+    #[must_use]
+    pub fn caller(&self, c: &Claims, local_tenant: Id) -> CallerContext {
+        let issuer = self.settings.vaelspire_issuer.as_deref().unwrap_or("");
+        let asserted_org = c
+            .tenant_id
+            .as_deref()
+            .or(c.org.as_deref())
+            .filter(|org| valid_label(org));
+        let org = asserted_org.unwrap_or("");
+        let roles: Vec<String> = c
+            .roles
+            .iter()
+            .filter(|role| {
+                role.split_once(':')
+                    .is_none_or(|(app, _)| self.settings.vaelspire_app_slug.as_deref() == Some(app))
+            })
+            .cloned()
+            .collect();
+        let is_bot = c.is_bot.unwrap_or(false)
+            || c.act.is_some()
+            || c.account_kind.as_deref().is_some_and(|k| k != "human");
+        // Delegated/workload identities never inherit human administrator privileges.
+        let is_admin = !is_bot
+            && c.is_bot == Some(false)
+            && c.account_kind.as_deref() == Some("human")
+            && asserted_org.is_some()
+            && self
+                .settings
+                .vaelspire_admin_org
+                .as_deref()
+                .filter(|org| valid_label(org))
+                == asserted_org
+            && (roles
+                .iter()
+                .any(|r| self.settings.vaelspire_admin_roles.contains(r))
+                || c.groups
+                    .iter()
+                    .any(|g| self.settings.vaelspire_admin_groups.contains(g)));
+        CallerContext {
+            tenant_id: local_tenant,
+            user_id: external_id(issuer, org, "user", &c.sub),
+            principal_kind: if is_bot {
+                ActorKind::ServiceAccount
+            } else {
+                ActorKind::User
+            },
+            roles,
+            groups: c.groups.clone(),
+            group_ids: c
+                .groups
+                .iter()
+                .map(|g| external_id(issuer, org, "group", g))
+                .collect(),
+            auth_source: AuthSource::Vaelspire,
+            email: c.email.clone(),
+            external_org: Some(org.to_owned()),
+            actor: c.act.clone(),
+            token_id: None,
+            scopes: c
+                .scope
+                .as_ref()
+                .map(|s| s.split_whitespace().map(str::to_owned).collect()),
+            is_admin,
+            channel: vaelguard_core::api::AuthChannelKind::ApiKey,
+            ip: None,
+            user_agent: None,
+            otel: None,
+        }
+    }
+}
+
+async fn bounded_body(mut response: reqwest::Response) -> Result<Zeroizing<Vec<u8>>, AuthFailure> {
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_DOCUMENT_BYTES as u64)
+    {
+        return Err(AuthFailure);
+    }
+    let mut out = Zeroizing::new(Vec::new());
+    while let Some(chunk) = response.chunk().await.map_err(|_| AuthFailure)? {
+        if chunk.len() > MAX_DOCUMENT_BYTES.saturating_sub(out.len()) {
+            return Err(AuthFailure);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+type ParsedJwt<'a> = (Header, Zeroizing<Vec<u8>>, Vec<u8>, &'a str);
+
+fn split_jwt(token: &str) -> Result<ParsedJwt<'_>, AuthFailure> {
+    if token.len() > MAX_TOKEN_BYTES {
+        return Err(AuthFailure);
+    }
+    let mut parts = token.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(AuthFailure);
+    };
+    let h = parse_header(&B64.decode(h).map_err(|_| AuthFailure)?)?;
+    let payload = Zeroizing::new(B64.decode(p).map_err(|_| AuthFailure)?);
+    let sig = B64.decode(s).map_err(|_| AuthFailure)?;
+    let input = token.rsplit_once('.').ok_or(AuthFailure)?.0;
+    Ok((h, payload, sig, input))
+}
+
+fn component(s: Option<&str>) -> Result<Vec<u8>, AuthFailure> {
+    B64.decode(s.ok_or(AuthFailure)?).map_err(|_| AuthFailure)
+}
+
+fn is_session_token(token: &str) -> bool {
+    token.len() == 43 && B64.decode(token).is_ok_and(|v| v.len() == 32)
+}
+
+fn verify_signature(h: &Header, k: &Jwk, input: &[u8], sig: &[u8]) -> Result<(), AuthFailure> {
+    if k.alg.as_ref().is_some_and(|a| a != &h.alg)
+        || k.usage.as_deref().is_some_and(|u| u != "sig")
+        || k.key_ops
+            .as_ref()
+            .is_some_and(|ops| !ops.iter().any(|op| op == "verify"))
+    {
+        return Err(AuthFailure);
+    }
+    let (algorithm, public): (&dyn signature::VerificationAlgorithm, Vec<u8>) = match h.alg.as_str()
+    {
+        "ES384" | "ES256" if k.kty == "EC" => {
+            let (curve, len, alg): (_, _, &dyn signature::VerificationAlgorithm) =
+                if h.alg == "ES384" {
+                    ("P-384", 48, &signature::ECDSA_P384_SHA384_FIXED)
+                } else {
+                    ("P-256", 32, &signature::ECDSA_P256_SHA256_FIXED)
+                };
+            if k.crv.as_deref() != Some(curve) {
+                return Err(AuthFailure);
+            }
+            let x = component(k.x.as_deref())?;
+            let y = component(k.y.as_deref())?;
+            if x.len() != len || y.len() != len {
+                return Err(AuthFailure);
+            }
+            let mut point = vec![4];
+            point.extend(x);
+            point.extend(y);
+            (alg, point)
+        }
+        "EdDSA" if k.kty == "OKP" && k.crv.as_deref() == Some("Ed25519") => {
+            (&signature::ED25519, component(k.x.as_deref())?)
+        }
+        "RS256" if k.kty == "RSA" => {
+            return signature::RsaPublicKeyComponents {
+                n: component(k.n.as_deref())?,
+                e: component(k.e.as_deref())?,
+            }
+            .verify(&signature::RSA_PKCS1_2048_8192_SHA256, input, sig)
+            .map_err(|_| AuthFailure);
+        }
+        _ => return Err(AuthFailure),
+    };
+    signature::UnparsedPublicKey::new(algorithm, public)
+        .verify(input, sig)
+        .map_err(|_| AuthFailure)
+}
+
+fn audience_matches(aud: &Value, expected: &str) -> bool {
+    match aud {
+        Value::String(a) => a == expected,
+        Value::Array(values) => {
+            !values.is_empty()
+                && values.iter().all(Value::is_string)
+                && values.iter().any(|v| v.as_str() == Some(expected))
+        }
+        _ => false,
+    }
+}
+
+fn validate_registered(c: &Claims, s: &AuthSettings) -> Result<(), AuthFailure> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    // Bounded skew; missing expiration/issuer/audience never defaults to valid.
+    if c.iss.as_ref() != s.vaelspire_issuer.as_ref()
+        || c.aud
+            .as_ref()
+            .is_none_or(|a| !audience_matches(a, s.vaelspire_audience.as_deref().unwrap_or("")))
+        || c.exp.is_none_or(|exp| exp <= now.saturating_sub(30))
+        || c.nbf.is_some_and(|nbf| nbf > now.saturating_add(30))
+        || c.token_use.as_deref().is_some_and(|u| u != "access")
+        || c.cnf.is_some()
+    {
+        return Err(AuthFailure);
+    }
+    Ok(())
+}
+
+/// Stable `UUIDv8` namespace for external users/groups. Length-prefixes prevent tuple ambiguity.
+#[must_use]
+pub fn external_id(issuer: &str, org: &str, kind: &str, subject: &str) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"vaelguard.vaelspire.identity.v1\0");
+    for part in [issuer, org, kind, subject] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Id::from_bytes(bytes)
+}

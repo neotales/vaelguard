@@ -50,6 +50,72 @@ the SQLite/PostgreSQL stores delegate execution to that same crate.
 
 ## Running & Verification
 
+### Standalone or Vaelspire authentication
+
+`standalone` remains the default, with no external network calls. Set
+`VAELGUARD_AUTH_MODE=vaelspire` to disable builtin identity routes and credentials,
+or `hybrid` to accept both builtin sessions/API keys and external bearer tokens.
+Both the existing `vg_` and documented `vgk_` key namespaces stay on builtin auth.
+`Cookie` plus `Authorization` is always rejected. External identities cannot use
+builtin key, membership, role, MFA or passkey management.
+
+Example non-secret `VAELGUARD_CONFIG`:
+
+```toml
+[auth]
+mode = "vaelspire"
+vaelspire_url = "https://identity.example.com"
+vaelspire_issuer = "https://identity.example.com"
+vaelspire_audience = "vaelguard"
+vaelspire_client_id = "vaelguard"
+vaelspire_app_slug = "vaelguard"
+vaelspire_jwks_cache_secs = 300
+vaelspire_allow_loopback_http = false
+# Optional: no external administrator privileges unless org and role/group match.
+vaelspire_admin_org = "trusted-tenant-uuid"
+vaelspire_admin_roles = ["vaelguard:admin"]
+vaelspire_admin_groups = ["vault-operators"]
+```
+
+Every `vaelspire_*` key has a matching `VAELGUARD_VAELSPIRE_*` environment
+override. Lists use JSON arrays, booleans use `true`/`false`, and the TTL is an
+integer. Optional `vaelspire_jwks_url`, `vaelspire_userinfo_url`, and
+`vaelspire_forward_auth_url` support relocated routes. Issuer and audience are
+required when external authentication is enabled. No OAuth client secret is
+stored or required.
+
+JWTs support ES384, ES256, EdDSA/Ed25519 and RS256. Every JWT also requires a live
+userinfo check; revoked credentials, provider outages and identity mismatches
+fail closed. Opaque API keys and native session tokens require an explicitly
+configured forward-auth endpoint. Native sessions presented as incoming bearers
+are translated to the Vaelspire session cookie channel for that endpoint only.
+DPoP-bound tokens are not supported and are rejected.
+
+Endpoints require HTTPS and public IPs (including DNS results), with no redirects
+or ambient HTTP proxies. For disposable local testing only, opt into numeric
+loopback HTTP with `vaelspire_allow_loopback_http = true`. Each response is capped
+at 256 KiB; connections time out after two seconds and requests after five.
+JWKS refresh is serialized and limited to once per five seconds, including misses.
+
+`GET /api/v1/auth/mode` is unauthenticated and advertises the provider and OAuth
+authorization/device endpoints. `/api/v1/me` adds `groups`, `auth_source`, `email`,
+`org`, and `actor`. External IDs are deterministic UUIDv8 values scoped by
+issuer, organization and subject/group name; email never joins builtin accounts.
+Group grants use these IDs, returned as `group_ids` by `/me`. External `owner`
+role labels never grant builtin ownership privileges; bot/delegated identities
+never gain server administrator status.
+
+Run the opt-in real API test after building Vaelspire:
+
+```sh
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/home/dev/work/vaelspire/target cargo build --manifest-path /home/dev/work/vaelspire/Cargo.toml -p vaelspire-cli --locked
+CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR=/home/dev/work/trees/vaelspire-auth/target VAELSPIRE_TEST_BINARY=/home/dev/work/vaelspire/target/debug/vaelspire cargo test -p vaelguard-server --test vaelspire_auth --locked -- --ignored
+```
+
+The test starts a disposable loopback process/database and kills and reaps its
+child on success or panic. External-only startup needs no builtin admin password;
+switching back to standalone still requires explicit administrator provisioning.
+
 | Provider | Auth / shared database | Separate vault |
 | --- | --- | --- |
 | SQLite | Default file path | `VAELGUARD_VAULT_DB` with SQLite auth |

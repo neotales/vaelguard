@@ -6,6 +6,8 @@
 //! `vaelx-laravel-auth` (`vaelx-auth`), `vaelx-laravel-resilience`, `vaelx-audit`,
 //! and `neotales-notification-sinks`.
 
+#![forbid(unsafe_code)]
+
 pub mod agent_proxy;
 mod app;
 mod audit;
@@ -48,15 +50,16 @@ pub use backends::{
     MemoryBackend, NeotalesVaultsBackend,
 };
 pub use config::{
-    AgentProxySettings, AlertsSettings, CONFIG_FILE_VARIABLE, ExternalBackendSettings,
-    LISTEN_ADDR_VARIABLE, LoggingSettings, RateLimitSettings, ServerConfig, TlsSettings,
-    WebhookSinkSettings, validate_outbound_url,
+    AgentProxySettings, AlertsSettings, AuthMode, AuthSettings, CONFIG_FILE_VARIABLE,
+    ExternalBackendSettings, LISTEN_ADDR_VARIABLE, LoggingSettings, RateLimitSettings,
+    ServerConfig, TlsSettings, WebhookSinkSettings, validate_outbound_url,
 };
 pub use mfa_passkey::{
     MFA_KEY_ID, ProofDelivery, ProofDeliveryEvent, ProofPurpose, SharedProofDelivery,
     derive_mfa_key, passkey_signing_digest,
 };
 // The header, auth-channel, query, email, proxy, trace, and hex parsers are public so the fuzz targets can call them.
+pub use auth::vaelspire;
 pub use auth::{
     constant_time_eq, cookie, decode_hex, host_matches, normalized_email, origin_matches,
     presented_key,
@@ -79,6 +82,7 @@ pub use throttle::{RateLimitState, gcra_rate_limit_middleware};
 pub use tls::{load_rustls_server_config, serve_tls_with_shutdown};
 pub use vault_api::parse_composite_link_id;
 pub use vault_auth::{AuthChannel, AuthChannelError, cookie_from_headers, parse_auth_channel};
+pub use vault_auth::{AuthSource, CallerContext};
 pub use vault_query::{
     AuditQueryFilter, ChangesQueryFilter, DEFAULT_AUDIT_LIMIT, DEFAULT_CHANGES_LIMIT,
     ItemsQueryFilter, MAX_PAGE_LIMIT, MAX_SEARCH_QUERY_BYTES, QueryParseError, VersionSelector,

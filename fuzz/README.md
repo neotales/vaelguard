@@ -27,6 +27,7 @@
 23. `proxy_and_trace_headers` — trusted-proxy CIDR (`CidrNet::parse`), RFC 7239 `Forwarded` / `X-Forwarded-For` / `X-Forwarded-Proto` parsers, and W3C `traceparent` / `tracestate` parsers (`vaelguard_server`).
 24. `quorum_share_parser` — authenticated GF(256) Shamir `vgq1:` share parser and MAC verification (`vaelguard_server::parse_quorum_share`).
 25. `agent_proxy_and_inject_parser` — agent credential-injection HTTP proxy request/URL validator (`parse_agent_proxy_request`, `validate_proxy_target_url`) and CLI `{{ vg://... }}` template parser (`vaelguard::inject::parse_template_segments`).
+26. `vaelspire_claims_parser` — bounded JWT compact/header/claims, delegation, JWKS and authenticated forward-auth response-header parsers (including duplicate and missing identity rejection).
 
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same

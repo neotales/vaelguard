@@ -65,6 +65,10 @@ impl fmt::Debug for ServerLockKey {
 /// Shared application state for `/api/v1/**` and `/health`.
 #[derive(Clone)]
 pub struct VaultServerState {
+    /// Accepted authentication providers.
+    pub auth_settings: crate::config::AuthSettings,
+    /// Shared external verifier and bounded JWKS cache.
+    pub vaelspire: Option<Arc<crate::auth::vaelspire::VaelspireAuth>>,
     /// Dialect-neutral identity store (`auth_*` tables: SQLite or PostgreSQL).
     pub auth_store: SharedAuthStore,
     /// Underlying `neotales-dbapi` pool for `auth_*` transactional admin queries.
@@ -176,6 +180,8 @@ impl VaultServerState {
             kek,
         });
         Self {
+            auth_settings: crate::config::AuthSettings::default(),
+            vaelspire: None,
             auth_store,
             auth_pool,
             auth_dialect,

@@ -124,9 +124,9 @@ pub fn cookie_from_headers<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a
     cookie_from_headers_strict(headers, name).ok().flatten()
 }
 
-fn validate_api_key_token(token: &str) -> Result<&str, AuthChannelError> {
+fn validate_api_key_token(token: &str, max_bytes: usize) -> Result<&str, AuthChannelError> {
     if token.is_empty()
-        || token.len() > 512
+        || token.len() > max_bytes
         || token
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -149,6 +149,14 @@ pub fn parse_auth_channel(
     headers: &HeaderMap,
     session_cookie_name: &str,
 ) -> Result<AuthChannel, AuthChannelError> {
+    parse_auth_channel_with_limit(headers, session_cookie_name, 512)
+}
+
+fn parse_auth_channel_with_limit(
+    headers: &HeaderMap,
+    session_cookie_name: &str,
+    bearer_limit: usize,
+) -> Result<AuthChannel, AuthChannelError> {
     let has_cookie_header = headers.get_all(header::COOKIE).iter().next().is_some();
 
     let mut x_api_keys = headers.get_all("x-api-key").iter();
@@ -156,7 +164,7 @@ pub fn parse_auth_channel(
         (Some(v), None) => Some(
             v.to_str()
                 .map_err(|_| AuthChannelError::MalformedHeader)
-                .and_then(validate_api_key_token)?,
+                .and_then(|s| validate_api_key_token(s, 512))?,
         ),
         (Some(_), Some(_)) => return Err(AuthChannelError::MalformedHeader),
         (None, _) => None,
@@ -172,7 +180,7 @@ pub fn parse_auth_channel(
             if !scheme.eq_ignore_ascii_case("bearer") {
                 return Err(AuthChannelError::MalformedHeader);
             }
-            Some(validate_api_key_token(token)?)
+            Some(validate_api_key_token(token, bearer_limit)?)
         }
         (Some(_), Some(_)) => return Err(AuthChannelError::MalformedHeader),
         (None, _) => None,
@@ -205,8 +213,28 @@ pub fn parse_auth_channel(
 }
 
 /// Authenticated caller context injected into `/api/v1/**` request extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthSource {
+    /// Builtin session or API key.
+    Standalone,
+    /// Verified external Vaelspire identity.
+    Vaelspire,
+}
+
+/// Authenticated caller context injected into `/api/v1/**` request extensions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerContext {
+    /// Identity provider; external identities never join builtin identity tables.
+    pub auth_source: AuthSource,
+    /// Current group names from the authenticating provider.
+    pub groups: Vec<String>,
+    /// Optional provider email (never used as a primary identity).
+    pub email: Option<String>,
+    /// External organization/tenant identifier.
+    pub external_org: Option<String>,
+    /// Verified delegation chain.
+    pub actor: Option<crate::auth::vaelspire::Actor>,
     /// Tenant UUID.
     pub tenant_id: Id,
     /// User or service-account UUID.
@@ -354,7 +382,16 @@ pub async fn vault_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let channel = match parse_auth_channel(request.headers(), state.session_cookie_name()) {
+    let bearer_limit = if state.auth_settings.mode.vaelspire_enabled() {
+        16 * 1024
+    } else {
+        512
+    };
+    let channel = match parse_auth_channel_with_limit(
+        request.headers(),
+        state.session_cookie_name(),
+        bearer_limit,
+    ) {
         Ok(c) => c,
         Err(AuthChannelError::MixedAuth) => {
             return fail_json(StatusCode::BAD_REQUEST, "mixed_auth");
@@ -380,141 +417,198 @@ pub async fn vault_auth_middleware(
         .auditing(true)
         .audit_hook(Arc::clone(&audit_hook) as Arc<dyn vaelx_auth_core::AuditHook>);
 
-    let (caller, rotated_csrf_hdr) = match channel {
-        AuthChannel::Session { token, .. } => {
-            if unsafe_method && let Err(resp) = verify_origin_and_csrf(&state, request.headers()) {
-                return resp;
-            }
-            let rotated_csrf = if unsafe_method {
-                match rotated_csrf_cookie_header(&state) {
-                    Ok(hdr) => Some(hdr),
-                    Err(resp) => return resp,
+    let external_token = match &channel {
+        AuthChannel::ApiKey { token, .. }
+            if state.auth_settings.mode.vaelspire_enabled()
+                && request.headers().contains_key(header::AUTHORIZATION)
+                // Existing releases issue `vg_`; also reserve the documented `vgk_`
+                // namespace. Neither may ever fall through to the external provider.
+                && !token.as_str().starts_with("vg_")
+                && !token.as_str().starts_with("vgk_") =>
+        {
+            Some(token)
+        }
+        _ => None,
+    };
+    let external_caller = if let Some(token) = external_token {
+        let Some(verifier) = &state.vaelspire else {
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let Ok(claims) = verifier.authenticate(token.as_str()).await else {
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let mut caller = verifier.caller(&claims, state.tenant_id);
+        caller.ip.clone_from(&peer_ip);
+        caller.user_agent.clone_from(&user_agent);
+        caller.otel.clone_from(&otel);
+        Some(caller)
+    } else {
+        if !state.auth_settings.mode.standalone_enabled() {
+            return fail_json(StatusCode::FORBIDDEN, "auth_mode_disabled");
+        }
+        None
+    };
+
+    let (caller, rotated_csrf_hdr) = if let Some(caller) = external_caller {
+        (caller, None)
+    } else {
+        match channel {
+            AuthChannel::Session { token, .. } => {
+                if unsafe_method
+                    && let Err(resp) = verify_origin_and_csrf(&state, request.headers())
+                {
+                    return resp;
                 }
-            } else {
-                None
-            };
-            let mut session = match resolve_session_readonly(
-                &state.auth_store,
-                state.digest_key.as_bytes(),
-                &policy,
-                token.as_str(),
-                now,
-            )
-            .await
-            {
-                Ok(s) => s,
-                Err(AuthError::Unauthorized) => {
-                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
-                }
-                Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-            };
-            if session.tenant_id != state.tenant_id {
-                return fail_json(StatusCode::FORBIDDEN, "forbidden");
-            }
-            match auth.membership(state.tenant_id, session.user_id).await {
-                Ok(m) if m.status == MembershipStatus::Active => {}
-                Ok(m) if m.status == MembershipStatus::Suspended => {
-                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
-                }
-                Ok(_) | Err(AuthError::NotFound | AuthError::Unauthorized) => {
+                let rotated_csrf = if unsafe_method {
+                    match rotated_csrf_cookie_header(&state) {
+                        Ok(hdr) => Some(hdr),
+                        Err(resp) => return resp,
+                    }
+                } else {
+                    None
+                };
+                let mut session = match resolve_session_readonly(
+                    &state.auth_store,
+                    state.digest_key.as_bytes(),
+                    &policy,
+                    token.as_str(),
+                    now,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(AuthError::Unauthorized) => {
+                        return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    }
+                    Err(_) => {
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    }
+                };
+                if session.tenant_id != state.tenant_id {
                     return fail_json(StatusCode::FORBIDDEN, "forbidden");
                 }
-                Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+                match auth.membership(state.tenant_id, session.user_id).await {
+                    Ok(m) if m.status == MembershipStatus::Active => {}
+                    Ok(m) if m.status == MembershipStatus::Suspended => {
+                        return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    }
+                    Ok(_) | Err(AuthError::NotFound | AuthError::Unauthorized) => {
+                        return fail_json(StatusCode::FORBIDDEN, "forbidden");
+                    }
+                    Err(_) => {
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    }
+                }
+                let Ok(access) = auth
+                    .effective_access(state.tenant_id, session.user_id)
+                    .await
+                else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let roles = access.roles;
+                let Ok((group_ids, groups)) = query_user_groups(&state, session.user_id).await
+                else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let _ = extend_session_if_sliding(
+                    &state.auth_store,
+                    state.digest_key.as_bytes(),
+                    &policy,
+                    token.as_str(),
+                    &mut session,
+                    peer_ip.as_deref(),
+                    user_agent.as_deref(),
+                    now,
+                )
+                .await;
+                let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
+                (
+                    CallerContext {
+                        auth_source: AuthSource::Standalone,
+                        groups,
+                        email: None,
+                        external_org: None,
+                        actor: None,
+                        tenant_id: state.tenant_id,
+                        user_id: session.user_id,
+                        principal_kind: ActorKind::User,
+                        roles,
+                        group_ids,
+                        token_id: None,
+                        scopes: None,
+                        is_admin,
+                        channel: AuthChannelKind::Session,
+                        ip: peer_ip,
+                        user_agent,
+                        otel: otel.clone(),
+                    },
+                    rotated_csrf,
+                )
             }
-            let Ok(access) = auth
-                .effective_access(state.tenant_id, session.user_id)
-                .await
-            else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let roles = access.roles;
-            let Ok(group_ids) = query_user_group_ids(&state, session.user_id).await else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let _ = extend_session_if_sliding(
-                &state.auth_store,
-                state.digest_key.as_bytes(),
-                &policy,
-                token.as_str(),
-                &mut session,
-                peer_ip.as_deref(),
-                user_agent.as_deref(),
-                now,
-            )
-            .await;
-            let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
-            (
-                CallerContext {
+            AuthChannel::ApiKey { token, .. } => {
+                let Ok(keys) = ApiKeys::new(
+                    &state.auth_store,
+                    *state.digest_key.as_bytes(),
+                    Some(API_KEY_PREFIX),
+                ) else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let api_key = match keys
+                    .auditing(true)
+                    .audit_hook(audit_hook as Arc<dyn vaelx_auth_core::AuditHook>)
+                    .lookup(token.as_str(), now)
+                    .await
+                {
+                    Ok(k) if k.tenant_id == state.tenant_id => k,
+                    Ok(_) | Err(AuthError::Unauthorized) => {
+                        return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    }
+                    Err(_) => {
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    }
+                };
+                let user_id = api_key.user_id;
+                match auth.membership(state.tenant_id, user_id).await {
+                    Ok(m) if m.status == MembershipStatus::Active => {}
+                    Ok(m) if m.status == MembershipStatus::Suspended => {
+                        return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                    }
+                    Ok(_) | Err(AuthError::NotFound | AuthError::Unauthorized) => {
+                        return fail_json(StatusCode::FORBIDDEN, "forbidden");
+                    }
+                    Err(_) => {
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    }
+                }
+                let Ok(access) = auth.effective_access(state.tenant_id, user_id).await else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let roles = access.roles;
+                let Ok((group_ids, groups)) = query_user_groups(&state, user_id).await else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
+                let caller = CallerContext {
+                    auth_source: AuthSource::Standalone,
+                    groups,
+                    email: None,
+                    external_org: None,
+                    actor: None,
                     tenant_id: state.tenant_id,
-                    user_id: session.user_id,
+                    user_id,
                     principal_kind: ActorKind::User,
                     roles,
                     group_ids,
-                    token_id: None,
-                    scopes: None,
+                    token_id: Some(api_key.id),
+                    scopes: Some(api_key.scopes),
                     is_admin,
-                    channel: AuthChannelKind::Session,
+                    channel: AuthChannelKind::ApiKey,
                     ip: peer_ip,
                     user_agent,
                     otel: otel.clone(),
-                },
-                rotated_csrf,
-            )
-        }
-        AuthChannel::ApiKey { token, .. } => {
-            let Ok(keys) = ApiKeys::new(
-                &state.auth_store,
-                *state.digest_key.as_bytes(),
-                Some(API_KEY_PREFIX),
-            ) else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let api_key = match keys
-                .auditing(true)
-                .audit_hook(audit_hook as Arc<dyn vaelx_auth_core::AuditHook>)
-                .lookup(token.as_str(), now)
-                .await
-            {
-                Ok(k) if k.tenant_id == state.tenant_id => k,
-                Ok(_) | Err(AuthError::Unauthorized) => {
-                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
-                }
-                Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-            };
-            let user_id = api_key.user_id;
-            match auth.membership(state.tenant_id, user_id).await {
-                Ok(m) if m.status == MembershipStatus::Active => {}
-                Ok(m) if m.status == MembershipStatus::Suspended => {
-                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
-                }
-                Ok(_) | Err(AuthError::NotFound | AuthError::Unauthorized) => {
-                    return fail_json(StatusCode::FORBIDDEN, "forbidden");
-                }
-                Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+                };
+                (caller, None)
             }
-            let Ok(access) = auth.effective_access(state.tenant_id, user_id).await else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let roles = access.roles;
-            let Ok(group_ids) = query_user_group_ids(&state, user_id).await else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let is_admin = roles.iter().any(|r| r == "owner" || r == "admin");
-            let caller = CallerContext {
-                tenant_id: state.tenant_id,
-                user_id,
-                principal_kind: ActorKind::User,
-                roles,
-                group_ids,
-                token_id: Some(api_key.id),
-                scopes: Some(api_key.scopes),
-                is_admin,
-                channel: AuthChannelKind::ApiKey,
-                ip: peer_ip,
-                user_agent,
-                otel: otel.clone(),
-            };
-            (caller, None)
         }
     };
 
@@ -560,10 +654,13 @@ fn id_param(id: Id) -> Parameter {
     Parameter::new(DbType::Bytes, Value::Bytes(id.as_bytes().to_vec())).expect("uuid param")
 }
 
-async fn query_user_group_ids(state: &VaultServerState, user_id: Id) -> Result<Vec<Id>, ()> {
+async fn query_user_groups(
+    state: &VaultServerState,
+    user_id: Id,
+) -> Result<(Vec<Id>, Vec<String>), ()> {
     let rows = state
         .auth_fetch_all(
-            "SELECT gm.group_id FROM auth_group_member gm \
+            "SELECT gm.group_id, g.name FROM auth_group_member gm \
              JOIN auth_membership m ON m.id = gm.membership_id \
              JOIN auth_group g ON g.id = gm.group_id \
               WHERE m.tenant_id = ?1 AND g.tenant_id = ?2 AND m.user_id = ?3 AND m.status = 'active'",
@@ -575,9 +672,13 @@ async fn query_user_group_ids(state: &VaultServerState, user_id: Id) -> Result<V
         .await
         .map_err(|_| ())?;
     let mut out = Vec::with_capacity(rows.len());
+    let mut names = Vec::with_capacity(rows.len());
     for row in rows {
         let raw: Vec<u8> = row.read("group_id").map_err(|_| ())?;
         out.push(Id::from_slice(&raw).map_err(|_| ())?);
+        names.push(row.read("name").map_err(|_| ())?);
     }
-    Ok(out)
+    names.sort();
+    names.dedup();
+    Ok((out, names))
 }
