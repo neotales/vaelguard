@@ -366,7 +366,7 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
     *mock.info.write().await = mock.claims();
     let token = key.token("key", &mock.claims(), None);
     for mode in [AuthMode::Standalone, AuthMode::Vaelspire, AuthMode::Hybrid] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = canonical_tempdir().unwrap();
         let app = app_with(
             Settings::new(dir.path().join("vault.db"))
                 .with_key([11; 32])
@@ -641,7 +641,7 @@ async fn live_json(request: reqwest::RequestBuilder, expected: u16) -> Value {
 async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revocation() {
     use sha2::{Digest as _, Sha256};
     let binary = std::env::var("VAELSPIRE_TEST_BINARY").expect("VAELSPIRE_TEST_BINARY required");
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -904,4 +904,15 @@ async fn live_vaelspire_binary_auth_token_jwks_userinfo_forward_auth_rbac_revoca
         StatusCode::UNAUTHORIZED
     );
     // ChildGuard synchronously kills and reaps on success and on panic.
+}
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

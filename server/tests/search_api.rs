@@ -127,7 +127,7 @@ fn payload(path: &str) -> Value {
 
 #[tokio::test]
 async fn denied_native_batches_do_not_consume_page_slots() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let mut config = ServerConfig::default();
     config.rate_limits.enabled = false;
     let built = app_with_handles(
@@ -190,7 +190,7 @@ async fn denied_native_batches_do_not_consume_page_slots() {
 
 #[tokio::test]
 async fn cross_vault_filters_permissions_remote_and_audit() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let db = dir.path().join("search.sqlite");
     let mut config = ServerConfig {
         backends: ["remote", "denied"]
@@ -595,4 +595,15 @@ async fn cross_vault_filters_permissions_remote_and_audit() {
     }
     assert!(serialized.contains(&digest));
     assert!(serialized.contains(&format!("q_len={}", pasted.len())));
+}
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

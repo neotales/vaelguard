@@ -279,6 +279,13 @@ pub fn write_regular_file_0600(path: &Path, bytes: &[u8], label: &str) -> Result
             opts.mode(0o600);
             opts.custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(0);
+        }
         let mut f = opts
             .open(&tmp_path)
             .map_err(|err| CliError::Io(format!("failed creating temp {label}: {}", err.kind())))?;
@@ -315,7 +322,7 @@ pub fn write_regular_file_0600(path: &Path, bytes: &[u8], label: &str) -> Result
 ///
 /// # Errors
 /// Rejects existing destinations, symlink ancestors, and I/O failures.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn write_new_file_0600(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     use std::io::Write as _;
     check_no_symlinks_on_ancestors(path)?;
@@ -325,6 +332,14 @@ pub fn write_new_file_0600(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(0);
     }
     let mut file = options.open(path).map_err(|e| {
         CliError::Io(format!(
@@ -345,7 +360,7 @@ pub fn write_new_file_0600(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 ///
 /// # Errors
 /// Always returns an unsupported-platform error.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn write_new_file_0600(_path: &Path, _bytes: &[u8]) -> Result<(), CliError> {
     Err(CliError::Io(
         "private file creation is not supported on this platform".into(),

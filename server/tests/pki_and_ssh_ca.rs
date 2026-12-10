@@ -29,7 +29,7 @@ struct Client {
 #[tokio::test]
 async fn store_crud_crl_refresh_concurrency_and_jit_service() {
     use sha2::{Digest as _, Sha256};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let built = app_with_handles(
         Settings::new(dir.path().join("store.sqlite"))
             .with_key([31; 32])
@@ -385,7 +385,7 @@ async fn member(admin: &mut Client, email: &str) -> (Value, Value) {
 
 #[tokio::test]
 async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let built = app_with_handles(
         Settings::new(dir.path().join("server.sqlite"))
             .with_key([19; 32])
@@ -904,4 +904,15 @@ async fn pki_and_ssh_lifecycle_policies_and_locked_gate() {
     admin
         .req(Method::GET, &crl_url, Value::Null, StatusCode::OK)
         .await;
+}
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
 }

@@ -146,6 +146,19 @@ pub fn render_vault_meta_seed(dialect: Dialect, schema_version: i64) -> String {
     )
 }
 
+/// Render an extension's version update, preserving the base schema's reader minimum.
+#[must_use]
+pub fn render_vault_meta_version_update(dialect: Dialect, schema_version: i64) -> String {
+    let table = if dialect == Dialect::Postgres {
+        "public.vault_meta"
+    } else {
+        "vault_meta"
+    };
+    format!(
+        "UPDATE {table} SET schema_version = {schema_version}, min_reader_version = 3, updated_at = '1970-01-01T00:00:00.000000000Z' WHERE singleton = 1;"
+    )
+}
+
 /// Render `DROP TABLE` statements for all 27 `vault_*` tables in reverse dependency order.
 #[must_use]
 pub fn render_vault_drop(dialect: Dialect) -> String {

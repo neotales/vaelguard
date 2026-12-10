@@ -13,6 +13,18 @@ use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings};
 
 const PASSWORD: &str = "cli-fixture-password-2026!";
 
+// On macOS, /var is a system symlink; keep the TempDir alive while using its real root.
+fn canonical_tempdir() -> std::io::Result<tempfile::TempDir> {
+    #[cfg(target_os = "macos")]
+    {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tempfile::tempdir()
+    }
+}
+
 fn command(home: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_vaelguard"));
     c.args(args)
@@ -70,7 +82,7 @@ fn write_json(dir: &Path, name: &str, value: &Value) -> String {
 #[test]
 fn completions_and_aliases_cover_new_commands() {
     vaelguard::cli::build_cli().debug_assert();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     for shell in ["bash", "sh", "zsh", "fish", "nushell", "pwsh", "powershell"] {
         let script = String::from_utf8(run(dir.path(), &["shell", "completion", shell])).unwrap();
         for command in [
@@ -119,7 +131,7 @@ fn completions_and_aliases_cover_new_commands() {
 
 #[test]
 fn local_search_and_kdbx_roundtrip_and_non_clobber() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let source = dir.path().join("source.vgdb");
     let target = dir.path().join("target.vgdb");
     let source = source.to_str().unwrap();
@@ -305,7 +317,7 @@ impl Drop for Server {
 }
 impl Server {
     async fn start() -> Self {
-        let home = tempfile::tempdir().unwrap();
+        let home = canonical_tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let url = format!("http://{host}");
@@ -882,7 +894,7 @@ async fn live_server_policy_search_backend_transfer_pki_and_jit() {
 
 #[test]
 fn accidental_credentials_are_not_echoed_in_errors() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     for args in [
         vec![
             "--server",
@@ -903,7 +915,7 @@ fn accidental_credentials_are_not_echoed_in_errors() {
 
 #[test]
 fn script_and_process_commands_keep_json_output() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = canonical_tempdir().unwrap();
     let hook = run_json(dir.path(), &["shell", "hook", "bash"]);
     assert!(hook["script"].as_str().unwrap().contains("_vaelguard_hook"));
     let empty = run_json(dir.path(), &["shell", "export", "bash"]);
@@ -920,10 +932,11 @@ fn script_and_process_commands_keep_json_output() {
     );
     #[cfg(unix)]
     {
-        let bytes = run(
-            dir.path(),
-            &["--json", "exec", "--", "/bin/printf", "hello"],
-        );
+        let printf = ["/usr/bin/printf", "/bin/printf"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .expect("test runner supplies printf");
+        let bytes = run(dir.path(), &["--json", "exec", "--", printf, "hello"]);
         let child: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(child["exit_code"], 0);
         assert_eq!(
