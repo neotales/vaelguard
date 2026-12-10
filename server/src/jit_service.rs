@@ -253,7 +253,7 @@ impl JitService {
             return Err(StoreError::Invalid);
         }
         let connection = match (target.target_kind.as_str(), parsed.scheme()) {
-            ("postgres", "postgres" | "postgresql") => DbapiConnectionConfig::postgres_url(&url),
+            ("postgres", "postgres" | "postgresql") => postgres_connection(&parsed),
             ("mysql", "mysql") => DbapiConnectionConfig::mysql_url(&url),
             ("mssql", "mssql" | "sqlserver") => DbapiConnectionConfig::mssql_url(&url),
             ("mariadb", "mariadb") => {
@@ -773,20 +773,72 @@ impl JitService {
         Ok(count)
     }
 }
+
+fn postgres_connection(
+    parsed: &url::Url,
+) -> Result<DbapiConnectionConfig, neotales_dbapi::DbError> {
+    // The pinned PostgreSQL parser understands require, not libpq's verify-*
+    // spellings. DBAPI's require connector always uses VerifiedTls::webpki()
+    // (certificate chain AND hostname verification), so both aliases can use
+    // it without weakening either policy. Keep the requested mode in the
+    // endpoint URL/fingerprint; translate only at the connector boundary.
+    let mut connector_url = parsed.clone();
+    if matches!(
+        parsed.query(),
+        Some("sslmode=verify-ca" | "sslmode=verify-full")
+    ) {
+        connector_url.set_query(Some("sslmode=require"));
+    }
+    let connector_url = Zeroizing::new(connector_url.to_string());
+    DbapiConnectionConfig::postgres_url(&connector_url)
+}
+
 fn endpoint_url(target: &JitTarget) -> Result<(Zeroizing<String>, [u8; 32]), StoreError> {
     let name = target
         .credential_env
         .as_deref()
         .ok_or(StoreError::Refused)?;
     let url = Zeroizing::new(std::env::var(name).map_err(|_| StoreError::Refused)?);
-    let parsed = url::Url::parse(&url).map_err(|_| StoreError::Invalid)?;
+    normalize_endpoint(target.target_kind.as_str(), &url)
+}
+
+fn normalize_endpoint(kind: &str, url: &str) -> Result<(Zeroizing<String>, [u8; 32]), StoreError> {
+    let mut parsed = url::Url::parse(url).map_err(|_| StoreError::Invalid)?;
     // Do not permit connection-query options to override routing after the
     // endpoint fingerprint/database check. Credentials may still rotate.
-    if parsed.query().is_some() || parsed.fragment().is_some() {
+    if parsed.fragment().is_some() {
         return Err(StoreError::Invalid);
     }
+    let mut tls_mode = None;
+    if parsed.query().is_some() {
+        let mut pairs = parsed.query_pairs();
+        let (key, value) = pairs.next().ok_or(StoreError::Invalid)?;
+        if kind != "postgres" || key != "sslmode" || pairs.next().is_some() {
+            return Err(StoreError::Invalid);
+        }
+        let loopback = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            // Database schemes are non-special URLs: numeric IPv4 hosts are
+            // represented as domains, without DNS resolution.
+            Some(url::Host::Domain(host)) => host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            _ => false,
+        };
+        if !(matches!(value.as_ref(), "require" | "verify-ca" | "verify-full")
+            || value == "disable" && loopback)
+        {
+            return Err(StoreError::Invalid);
+        }
+        tls_mode = Some(value.into_owned());
+    }
+    parsed.set_query(None);
+    if let Some(mode) = &tls_mode {
+        parsed.set_query(Some(&format!("sslmode={mode}")));
+    }
     let host = parsed.host_str().ok_or(StoreError::Invalid)?;
-    let port = parsed.port().unwrap_or(match target.target_kind.as_str() {
+    let port = parsed.port().unwrap_or(match kind {
         "postgres" => 5432,
         "mysql" | "mariadb" => 3306,
         "mssql" => 1433,
@@ -794,7 +846,17 @@ fn endpoint_url(target: &JitTarget) -> Result<(Zeroizing<String>, [u8; 32]), Sto
     });
     // Only the non-secret endpoint identity is hashed. Rotating passwords does
     // not change it; repointing the reference fails closed until restored.
-    let identity = format!("{}|{}|{}|{}", target.target_kind, host, port, parsed.path());
+    // Preserve pre-upgrade queryless leases so cleanup still works.
+    // Explicit modes use a disjoint version prefix and unambiguous encoding.
+    let identity = if let Some(mode) = tls_mode {
+        format!(
+            "jit-endpoint-v2:{}",
+            serde_json::to_string(&(kind, host, port, parsed.path(), mode))
+                .map_err(|_| StoreError::Invalid)?
+        )
+    } else {
+        format!("{kind}|{host}|{port}|{}", parsed.path())
+    };
     // Pass exactly this normalized URL to every connector, never the original
     // spelling whose raw path could disagree with url::Url normalization.
     Ok((
@@ -802,6 +864,7 @@ fn endpoint_url(target: &JitTarget) -> Result<(Zeroizing<String>, [u8; 32]), Sto
         vaelguard_jit::credential_hash(identity.as_bytes()),
     ))
 }
+
 fn unix(v: Timestamp) -> Result<u64, StoreError> {
     u64::try_from(v.unix_timestamp()).map_err(|_| StoreError::Invalid)
 }
@@ -867,4 +930,82 @@ pub fn spawn_reaper(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{normalize_endpoint, postgres_connection};
+
+    #[test]
+    fn endpoint_url_tls_and_routing() {
+        for host in ["127.0.0.1", "[::1]"] {
+            assert!(
+                normalize_endpoint("postgres", &format!("postgres://{host}/db?sslmode=disable"))
+                    .is_ok()
+            );
+        }
+        for host in [
+            "localhost",
+            "192.0.2.1",
+            "db.example",
+            "[::ffff:127.0.0.1]",
+            "[2001:db8::1]",
+        ] {
+            assert!(
+                normalize_endpoint("postgres", &format!("postgres://{host}/db?sslmode=disable"))
+                    .is_err()
+            );
+            for mode in ["require", "verify-ca", "verify-full"] {
+                assert!(
+                    normalize_endpoint("postgres", &format!("postgres://{host}/db?sslmode={mode}"))
+                        .is_ok()
+                );
+            }
+        }
+        for query in [
+            "host=localhost",
+            "hostaddr=127.0.0.1",
+            "dbname=other",
+            "options=x",
+            "target_session_attrs=any",
+            "sslmode=require&sslmode=require",
+            "sslmode=REQUIRE",
+            "sslmode=prefer",
+            "sslmode=require&options=x",
+            "",
+        ] {
+            assert!(
+                normalize_endpoint("postgres", &format!("postgres://127.0.0.1/db?{query}"))
+                    .is_err()
+            );
+        }
+        assert!(normalize_endpoint("postgres", "postgres://127.0.0.1/db#fragment").is_err());
+        for kind in ["mysql", "mariadb", "mssql"] {
+            assert!(
+                normalize_endpoint(kind, &format!("{kind}://127.0.0.1/db?sslmode=require"))
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            normalize_endpoint("postgres", "postgres://127.0.0.1/db")
+                .unwrap()
+                .1,
+            vaelguard_jit::credential_hash(b"postgres|127.0.0.1|5432|/db")
+        );
+        let mut fingerprints = Vec::new();
+        for query in [
+            "",
+            "?sslmode=disable",
+            "?sslmode=require",
+            "?sslmode=verify-ca",
+            "?sslmode=verify-full",
+        ] {
+            let (url, hash) =
+                normalize_endpoint("postgres", &format!("postgres://127.0.0.1/db{query}")).unwrap();
+            assert_eq!(url.as_str(), format!("postgres://127.0.0.1/db{query}"));
+            assert!(postgres_connection(&url::Url::parse(&url).unwrap()).is_ok());
+            assert!(!fingerprints.contains(&hash));
+            fingerprints.push(hash);
+        }
+    }
 }
