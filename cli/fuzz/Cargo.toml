@@ -1,0 +1,21 @@
+[package]
+name = "vaelguard-cli-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vaelguard = { path = ".." }
+
+[[bin]]
+name = "csr_identity"
+path = "fuzz_targets/csr_identity.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

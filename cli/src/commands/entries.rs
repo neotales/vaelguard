@@ -267,16 +267,19 @@ async fn list_local_filtered(
 
 fn emit_secret_table(json: bool, items: &[SecretSummaryDto]) -> Result<(), CliError> {
     emit(json, &items, |list| {
-        for it in *list {
-            println!(
-                "{}\t{}\t{}\t{}\tv{}",
-                it.id,
-                it.secret_kind.as_str(),
-                it.path,
-                it.title.as_deref().unwrap_or("-"),
-                it.current_version_num
-            );
-        }
+        let rows = list
+            .iter()
+            .map(|it| {
+                vec![
+                    it.id.to_string(),
+                    it.secret_kind.as_str().into(),
+                    it.path.clone(),
+                    it.title.clone().unwrap_or_else(|| "-".into()),
+                    it.current_version_num.to_string(),
+                ]
+            })
+            .collect::<Vec<_>>();
+        crate::output::table(&["ID", "KIND", "PATH", "TITLE", "VERSION"], &rows);
     })
 }
 
@@ -815,7 +818,11 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
     let url_args: Vec<SecretText> = args.get_many::<String>("url").map_or_else(Vec::new, |vs| {
         vs.map(|u| SecretText::new(u.as_str())).collect()
     });
-    let note_arg = args.get_one::<String>("note").map(String::as_str);
+    let note = args
+        .get_one::<String>("note")
+        .map(|name| read_env_secret_text(name))
+        .transpose()?;
+    let note_arg = note.as_ref().map(SecretText::as_str);
 
     let value_modes = usize::from(use_stdin)
         + usize::from(file_path.is_some())
@@ -844,7 +851,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 let mut fields = Vec::with_capacity(field_args.len());
                 for raw in &field_args {
                     let (k, v) = raw.split_once('=').ok_or_else(|| {
-                        CliError::InvalidArgs("-F/--field entries must be KEY=VAL".to_owned())
+                        CliError::InvalidArgs("-F/--field entries must be KEY=ENV".to_owned())
                     })?;
                     if k.is_empty() {
                         return Err(CliError::InvalidArgs(
@@ -853,7 +860,7 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                     }
                     fields.push(SecretField {
                         name: k.to_owned(),
-                        value: SecretBytes::from_slice(v.as_bytes()),
+                        value: read_env_secret_bytes(v)?,
                     });
                 }
                 SecretBody::KvFields(fields)
@@ -862,7 +869,8 @@ pub async fn handle_set(root: &ArgMatches, args: &ArgMatches, json: bool) -> Res
                 SecretBody::Opaque(pw)
             } else {
                 return Err(CliError::InvalidArgs(
-                    "secret value required (--stdin, --file, --env, --gen, or -F k=v)".to_owned(),
+                    "secret value required (--stdin, --file, --env, --gen, or -F KEY=ENV)"
+                        .to_owned(),
                 ));
             };
             let notes_bytes = SecretBytes::from_slice(note_arg.unwrap_or("").as_bytes());

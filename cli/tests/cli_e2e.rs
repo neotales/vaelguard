@@ -257,11 +257,15 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--title",
             "Prod DB",
             "--kv",
-            "username=pg_app",
+            "username=DB_USER",
             "--kv",
-            "password=s3cr3t-pg-pass",
+            "password=DB_PASS",
         ],
-        &auth_envs,
+        &[
+            ("VAELGUARD_TEST_PASS", pw),
+            ("DB_USER", "pg_app"),
+            ("DB_PASS", "s3cr3t-pg-pass"),
+        ],
         None,
     );
     assert_ok(&out, "secret set kv");
@@ -502,9 +506,13 @@ fn local_single_file_multi_vault_lifecycle_and_run_scrubbing() {
             "--url",
             "https://github.com",
             "--notes",
-            "work acct",
+            "LOGIN_NOTES",
         ],
-        &[("VAELGUARD_TEST_PASS", pw), ("LOGIN_ITEM_PW", "gh-pw-99")],
+        &[
+            ("VAELGUARD_TEST_PASS", pw),
+            ("LOGIN_ITEM_PW", "gh-pw-99"),
+            ("LOGIN_NOTES", "work acct"),
+        ],
         None,
     );
     assert_ok(&out, "login set");

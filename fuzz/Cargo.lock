@@ -6118,6 +6118,7 @@ name = "vaelguard"
 version = "0.0.0-alpha.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "clap",
  "ed25519-dalek",
  "getrandom 0.4.4",
@@ -6131,11 +6132,15 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "unicode-width",
+ "vaelguard-access",
  "vaelguard-client",
  "vaelguard-core",
  "vaelguard-daemon",
+ "vaelguard-import-kdbx",
  "vaelguard-seal",
  "vaelguard-store",
+ "x509-parser",
  "zeroize",
 ]
 

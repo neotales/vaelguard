@@ -44,6 +44,11 @@ pub async fn handle_server(
     json: bool,
 ) -> Result<(), CliError> {
     match sub.subcommand() {
+        Some(("auth-mode", _)) => {
+            let api = super::api::Api::new(root, false)?;
+            let mode: serde_json::Value = api.get(&["auth", "mode"], &[]).await?;
+            super::api::show(json, &mode)
+        }
         Some(("health", _)) => {
             let client = connect_remote(root, false)?;
             let health = client.health().await?;

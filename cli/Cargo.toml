@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64.workspace = true
+bytes = "1.12"
 clap = { version = "4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "env"] }
 ed25519-dalek = "3.0.0"
 getrandom = "0.4"
@@ -27,11 +28,15 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 vaelguard-client = { path = "../crates/client" }
+vaelguard-access.workspace = true
+vaelguard-import-kdbx.workspace = true
+unicode-width = "0.2"
 vaelguard-core = { path = "../crates/core" }
 vaelguard-daemon = { path = "../crates/daemon" }
 vaelguard-seal = { path = "../crates/seal" }
 vaelguard-store = { path = "../crates/store", features = ["sqlite"] }
 zeroize.workspace = true
+x509-parser = "0.18.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
@@ -39,6 +44,7 @@ libc = "0.2.191"
 [dev-dependencies]
 axum = "0.8.9"
 neotales-age.workspace = true
+rcgen.workspace = true
 tempfile = "3.24"
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread"] }
 vaelguard-server = { path = "../server" }

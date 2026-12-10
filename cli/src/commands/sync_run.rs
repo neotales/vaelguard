@@ -29,6 +29,29 @@ use crate::factors::{UnlockPasswordOverride, read_env_secret_text};
 use crate::output::emit;
 
 #[derive(Serialize)]
+struct ExecOut {
+    exit_code: i32,
+    stdout: vaelguard_core::api::WireSecretBytes,
+    stderr: vaelguard_core::api::WireSecretBytes,
+}
+
+fn emit_exec_json(
+    code: i32,
+    stdout: zeroize::Zeroizing<Vec<u8>>,
+    stderr: zeroize::Zeroizing<Vec<u8>>,
+) -> Result<(), CliError> {
+    emit(
+        true,
+        &ExecOut {
+            exit_code: code,
+            stdout: vaelguard_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(stdout)),
+            stderr: vaelguard_core::api::WireSecretBytes::new(SecretBytes::from_zeroizing(stderr)),
+        },
+        |_| {},
+    )
+}
+
+#[derive(Serialize)]
 struct SyncConflictOut {
     secret_kind: String,
     path: String,
@@ -236,6 +259,15 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
             ));
         };
 
+        if root.get_flag("json") {
+            let code = out.exit_code.unwrap_or(1);
+            emit_exec_json(code, out.stdout, out.stderr)?;
+            return if code == 0 {
+                Ok(())
+            } else {
+                Err(CliError::ChildExit(code))
+            };
+        }
         if !out.stdout.is_empty() {
             let mut stdout = std::io::stdout().lock();
             stdout
@@ -427,6 +459,22 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         child.env(name, val);
     }
 
+    if root.get_flag("json") {
+        let output = child
+            .output()
+            .map_err(|e| CliError::Io(format!("failed executing child: {}", e.kind())))?;
+        let code = extract_exit_code(output.status);
+        emit_exec_json(
+            code,
+            zeroize::Zeroizing::new(output.stdout),
+            zeroize::Zeroizing::new(output.stderr),
+        )?;
+        return if code == 0 {
+            Ok(())
+        } else {
+            Err(CliError::ChildExit(code))
+        };
+    }
     let status = child
         .status()
         .map_err(|e| CliError::Io(format!("failed executing '{program}': {}", e.kind())))?;
@@ -724,6 +772,11 @@ fn collect_factor_env_var_names<'a>(root: &'a ArgMatches, sub: &'a ArgMatches) -
     }
     if let Some(val) = root.get_one::<String>("unlock-password-env") {
         vars.push(val.as_str());
+    }
+    for flag in ["access-token-env", "api-key"] {
+        if let Some(val) = root.get_one::<String>(flag) {
+            vars.push(val.as_str());
+        }
     }
     if let Some(val) = sub.get_one::<String>("token-env") {
         vars.push(val.as_str());

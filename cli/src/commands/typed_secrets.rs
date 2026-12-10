@@ -158,9 +158,9 @@ async fn handle_secret_set(
         .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
     let notes = args
         .get_one::<String>("note")
-        .map_or_else(WireSecretText::default, |n| {
-            WireSecretText::from_str_slice(n)
-        });
+        .map(|name| read_env_secret_text(name).map(WireSecretText::new))
+        .transpose()?
+        .unwrap_or_default();
 
     let modes = usize::from(value_env.is_some())
         + usize::from(value_stdin)
@@ -190,7 +190,7 @@ async fn handle_secret_set(
         for raw in kv_args {
             let (k, v) = raw
                 .split_once('=')
-                .ok_or_else(|| CliError::InvalidArgs("--kv entries must be KEY=VAL".to_owned()))?;
+                .ok_or_else(|| CliError::InvalidArgs("--kv entries must be KEY=ENV".to_owned()))?;
             if k.is_empty() {
                 return Err(CliError::InvalidArgs(
                     "--kv key name must not be empty".to_owned(),
@@ -198,7 +198,7 @@ async fn handle_secret_set(
             }
             fields.push(SecretFieldDto {
                 name: k.to_owned(),
-                value: WireSecretBytes::new(vaelguard_core::SecretBytes::from_slice(v.as_bytes())),
+                value: WireSecretBytes::new(read_env_secret_bytes(v)?),
             });
         }
         SecretPayloadDto::KvFields {
@@ -1106,6 +1106,7 @@ async fn handle_key_revoke(
 }
 
 /// Handle `vaelguard login <subcommand>`.
+#[allow(clippy::too_many_lines)]
 pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("list", args)) => {
@@ -1144,7 +1145,11 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
             let urls: Vec<WireSecretText> = args
                 .get_many::<String>("url")
                 .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
-            let notes = args.get_one::<String>("notes").map_or("", String::as_str);
+            let notes = args
+                .get_one::<String>("notes")
+                .map(|name| read_env_secret_text(name))
+                .transpose()?
+                .unwrap_or_default();
 
             let secret_password = match secret_pw_source {
                 PasswordSource::Env(var) => read_env_secret_text(&var)?,
@@ -1159,7 +1164,7 @@ pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Re
                 urls,
                 recovery_codes: Vec::new(),
                 custom_fields: Vec::new(),
-                notes: WireSecretText::from_str_slice(notes),
+                notes: WireSecretText::new(notes),
             };
             let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
                 &target,
@@ -1771,12 +1776,7 @@ fn read_optional_passphrase(args: &ArgMatches) -> Result<Option<SecretText>, Cli
         ));
     }
     if let Some(raw) = pp_literal {
-        if raw.is_empty() {
-            return Err(CliError::InvalidArgs(
-                "--passphrase cannot be empty".to_owned(),
-            ));
-        }
-        return Ok(Some(SecretText::new(raw.clone())));
+        return Ok(Some(read_env_secret_text(raw)?));
     }
     if let Some(var) = pp_env {
         return Ok(Some(read_env_secret_text(var)?));
@@ -2002,7 +2002,22 @@ async fn upsert_remote_secret(
     cert_meta: Option<CertMetaInputDto>,
 ) -> Result<SecretSummaryDto, CliError> {
     let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-    match remote.get_by_name_or_id(&vault_ref, kind, path).await {
+    // A missing typed path can deliberately return 403 to entry-scoped callers.
+    // Use the permission-filtered metadata listing to choose create vs update;
+    // never reinterpret a denied lookup as NotFound.
+    let existing = remote
+        .list_by_kind(&vault_ref, kind, false, Some(path))
+        .await?
+        .into_iter()
+        .find(|entry| entry.path == path);
+    let lookup = if let Some(existing) = existing {
+        remote
+            .get_by_name_or_id(&vault_ref, kind, &existing.id.to_string())
+            .await
+    } else {
+        Err(ClientError::NotFound)
+    };
+    match lookup {
         Ok(detail) => {
             let merged_title = title.or(detail.secret.title);
             Ok(remote

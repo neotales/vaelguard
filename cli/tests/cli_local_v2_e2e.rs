@@ -1654,10 +1654,14 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "--url",
             "https://dashboard.stripe.com",
             "--note",
-            "primary prod key",
+            "ITEM_NOTES",
             "--json",
         ],
-        &[("PW", pw), ("SEC_V1", "sk_live_v1")],
+        &[
+            ("PW", pw),
+            ("SEC_V1", "sk_live_v1"),
+            ("ITEM_NOTES", "primary prod key"),
+        ],
         None,
     );
     assert_ok(&out, "secret set derived path");
@@ -1695,9 +1699,13 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
                 "--value-env",
                 "SEC_V2",
                 "--note",
-                "rotated v2",
+                "ITEM_NOTES",
             ],
-            &[("PW", pw), ("SEC_V2", "sk_live_v2")],
+            &[
+                ("PW", pw),
+                ("SEC_V2", "sk_live_v2"),
+                ("ITEM_NOTES", "rotated v2"),
+            ],
             None,
         ),
         "secret set v2",
@@ -1888,10 +1896,10 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "--comment",
             "ops@prod",
             "--passphrase",
-            "ssh-pp-1",
+            "SSH_PP",
             "--json",
         ],
-        &[("PW", pw)],
+        &[("PW", pw), ("SSH_PP", "ssh-pp-1")],
         None,
     );
     assert_ok(&out, "key generate ed25519");
@@ -1986,10 +1994,10 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "-g",
             "infra/prod",
             "--passphrase",
-            "pfx-pass-1",
+            "PFX_PP",
             "--json",
         ],
-        &[("PW", pw)],
+        &[("PW", pw), ("PFX_PP", "pfx-pass-1")],
         None,
     );
     assert_ok(&out, "cert import pfx");
@@ -2016,9 +2024,9 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
                 "--format",
                 "pfx",
                 "--passphrase",
-                "pfx-pass-2",
+                "PFX_PP",
             ],
-            &[("PW", pw)],
+            &[("PW", pw), ("PFX_PP", "pfx-pass-2")],
             None,
         ),
         "cert export pfx",
@@ -2086,10 +2094,10 @@ fn m3_keygen_pfx_pem_links_paths_and_version_restore() {
             "--passphrase-secret",
             "infra/prod/custom-pp",
             "--passphrase",
-            "pfx-pass-2",
+            "PFX_PP",
             "--json",
         ],
-        &[("PW", pw)],
+        &[("PW", pw), ("PFX_PP", "pfx-pass-2")],
         None,
     );
     assert_ok(&out, "cert import --passphrase-secret");

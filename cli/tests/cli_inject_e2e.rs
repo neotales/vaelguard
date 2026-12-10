@@ -20,6 +20,7 @@ fn run_vg(cfg_dir: &Path, data_dir: &Path, args: &[&str], pw: &str) -> Output {
         .env("VAELGUARD_CONFIG_DIR", cfg_dir)
         .env("VAELGUARD_DATA_DIR", data_dir)
         .env("PW", pw)
+        .env("SCRIPT_PASS", "s3cr3t-script-pass!")
         .env_remove("VAELGUARD_SERVER")
         .env_remove("VAELGUARD_API_KEY")
         .env_remove("VAELGUARD_LOCAL_DB")
@@ -52,7 +53,7 @@ fn cli_inject_renders_script_atomically_with_permissions_and_overwrite_guard() {
             "set",
             "db",
             "-F",
-            "password=s3cr3t-script-pass!",
+            "password=SCRIPT_PASS",
         ],
         pw,
     );

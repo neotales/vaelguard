@@ -11,6 +11,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 pub fn build_cli() -> Command {
     Command::new("vaelguard")
         .about("Vaelguard secret manager CLI (local-first .vgdb, daemon, and remote server)")
+        .after_help("Examples:\n  vg init --password-env VAULT_PASSWORD\n  vg search --q production --kind secret\n  vg --server https://vault.example server auth-mode\n  vg --server https://vault.example --access-token-env ACCESS_TOKEN search\n\nCredentials belong in environment variables, files, or stdin, never command arguments.")
         .subcommand_required(true)
         .arg_required_else_help(true)
         // Global connection / target flags
@@ -25,10 +26,13 @@ pub fn build_cli() -> Command {
         .arg(
             Arg::new("api-key")
                 .long("api-key")
-                .value_name("KEY")
+                .visible_alias("api-key-env")
+                .value_name("ENV")
                 .global(true)
-                .help("Remote API key (prefer VAELGUARD_API_KEY env var or --api-key-file)"),
+                .help("Read remote API key from named environment variable (not a raw key)"),
         )
+        .arg(Arg::new("access-token-env").long("access-token-env").value_name("ENV").global(true)
+            .help("Read Vaelspire Bearer token from ENV (defaults to VAELGUARD_ACCESS_TOKEN)"))
         .arg(
             Arg::new("api-key-file")
                 .long("api-key-file")
@@ -187,6 +191,7 @@ pub fn build_cli() -> Command {
         .subcommand(daemon_cmd())
         .subcommand(unlock_cmd())
         .subcommand(lock_cmd())
+        .subcommands(crate::cli_v2::commands())
         // Explicit Low-Level & Remote Server Commands (kept 100% compatible)
         .subcommand(local_cmd())
         .subcommand(server_cmd())
@@ -505,9 +510,9 @@ fn set_cmd() -> Command {
             Arg::new("field")
                 .short('F')
                 .long("field")
-                .value_name("KEY=VAL")
+                .value_name("KEY=ENV")
                 .action(ArgAction::Append)
-                .help("Set KV field (repeatable)"),
+                .help("Set KV field from named environment variable (KEY=ENV; repeatable)"),
         )
         .arg(
             Arg::new("tag")
@@ -560,7 +565,7 @@ fn set_cmd() -> Command {
                 .long("note")
                 .visible_alias("notes")
                 .value_name("TEXT")
-                .help("Encrypted notes for secret or login"),
+                .help("Read encrypted notes from named environment variable"),
         )
         .arg(
             Arg::new("totp-uri")
@@ -824,7 +829,12 @@ fn group_cmd() -> Command {
                 .arg(Arg::new("path").required(true).value_name("PATH"))
                 .arg(Arg::new("parent").long("parent").value_name("GROUP"))
                 .arg(Arg::new("icon").long("icon").value_name("SLUG"))
-                .arg(Arg::new("notes").long("notes").value_name("TEXT")),
+                .arg(
+                    Arg::new("notes")
+                        .long("notes")
+                        .value_name("ENV")
+                        .help("Read notes from environment variable"),
+                ),
         )
         .subcommand(
             Command::new("mv")
@@ -1713,6 +1723,9 @@ fn server_cmd() -> Command {
         .about("Manage remote vaelguard-server lifecycle and authentication")
         .subcommand_required(true)
         .subcommand(Command::new("health").about("Query GET /health"))
+        .subcommand(
+            Command::new("auth-mode").about("Discover authentication mode and login endpoints"),
+        )
         .subcommand(Command::new("status").about("Query GET /api/v1/system/status"))
         .subcommand(
             Command::new("unlock")
@@ -1948,7 +1961,7 @@ fn secret_cmd() -> Command {
                     .arg(
                         Arg::new("kv")
                             .long("kv")
-                            .value_name("KEY=VAL")
+                            .value_name("KEY=ENV")
                             .action(ArgAction::Append),
                     )
                     .arg(
@@ -1992,17 +2005,22 @@ fn secret_cmd() -> Command {
 }
 
 fn add_passphrase_args(cmd: Command) -> Command {
-    cmd.arg(Arg::new("passphrase").long("passphrase").value_name("PASS"))
-        .arg(
-            Arg::new("passphrase-env")
-                .long("passphrase-env")
-                .value_name("VAR"),
-        )
-        .arg(
-            Arg::new("passphrase-stdin")
-                .long("passphrase-stdin")
-                .action(ArgAction::SetTrue),
-        )
+    cmd.arg(
+        Arg::new("passphrase")
+            .long("passphrase")
+            .value_name("ENV")
+            .help("Read passphrase from environment variable ENV (not a literal passphrase)"),
+    )
+    .arg(
+        Arg::new("passphrase-env")
+            .long("passphrase-env")
+            .value_name("VAR"),
+    )
+    .arg(
+        Arg::new("passphrase-stdin")
+            .long("passphrase-stdin")
+            .action(ArgAction::SetTrue),
+    )
 }
 
 fn cert_import_cmd() -> Command {
@@ -2273,7 +2291,12 @@ fn login_cmd() -> Command {
                             .value_name("URL")
                             .action(ArgAction::Append),
                     )
-                    .arg(Arg::new("notes").long("notes").value_name("TEXT"))
+                    .arg(
+                        Arg::new("notes")
+                            .long("notes")
+                            .value_name("ENV")
+                            .help("Read notes from environment variable"),
+                    )
                     .arg(Arg::new("title").long("title").value_name("TITLE"))
                     .arg(
                         Arg::new("group")
@@ -2340,7 +2363,19 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    try_parse_cli_from(args).unwrap_or_else(|err| err.exit())
+    try_parse_cli_from(args).unwrap_or_else(|err| {
+        if matches!(
+            err.kind(),
+            clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+        ) {
+            err.exit();
+        }
+        // clap diagnostics can echo rejected argument values. They may be accidental secrets.
+        eprintln!(
+            "error: invalid command or arguments; run 'vaelguard --help' or '<command> --help'"
+        );
+        std::process::exit(2)
+    })
 }
 
 /// Fallibly parse CLI arguments from `args` (injecting `--explicit-terminator` when `--`
