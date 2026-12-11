@@ -18,14 +18,31 @@ fuzz_target!(|data: &[u8]| {
             assert!(id_token.bytes().all(|b| (0x21..=0x7e).contains(&b)));
         }
         let debug = format!("{parsed:?}");
-        assert!(debug.contains("[redacted]"));
+        assert!(debug.contains("access_token: \"[redacted]\""));
         if parsed.id_token.is_some() {
-            assert!(debug.contains("[redacted]"));
+            assert!(debug.contains("id_token: Some(\"[redacted]\")"));
+        } else {
+            assert!(debug.contains("id_token: None"));
         }
     }
     if let Ok(query) = std::str::from_utf8(data) {
         if let Ok(parsed) = vaelguard_server::vaelspire::parse_oidc_callback_query(Some(query)) {
             let debug = format!("{parsed:?}");
+            if parsed.code.is_some() {
+                assert!(debug.contains("code: Some(\"[redacted]\")"));
+            } else {
+                assert!(debug.contains("code: None"));
+            }
+            if parsed.state.is_some() {
+                assert!(debug.contains("state: Some(\"[redacted]\")"));
+            } else {
+                assert!(debug.contains("state: None"));
+            }
+            if parsed.error.is_some() {
+                assert!(debug.contains("error: Some(\"[redacted]\")"));
+            } else {
+                assert!(debug.contains("error: None"));
+            }
             for secret in parsed
                 .code
                 .as_deref()
@@ -38,9 +55,6 @@ fuzz_target!(|data: &[u8]| {
             if let Some(error) = parsed.error.as_deref() {
                 assert!(error.len() <= 2048);
                 assert!(error.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
-            }
-            if parsed.code.is_some() || parsed.state.is_some() || parsed.error.is_some() {
-                assert!(debug.contains("[redacted]"));
             }
         }
     } else {
