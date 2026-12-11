@@ -382,6 +382,69 @@ pub async fn vault_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
+    let vaelspire_cookie = crate::auth::cookie(&request, state.vaelspire_session_cookie_name());
+    if let Some(token) = vaelspire_cookie {
+        let standalone_cookie =
+            crate::auth::cookie(&request, state.session_cookie_name()).is_some();
+        let api_channel = request.headers().contains_key(header::AUTHORIZATION)
+            || request.headers().contains_key("x-api-key");
+        if standalone_cookie || api_channel {
+            return fail_json(StatusCode::BAD_REQUEST, "mixed_auth");
+        }
+        if !state.auth_settings.mode.vaelspire_enabled() {
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let Some(verifier) = state.vaelspire.as_ref() else {
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", token);
+        let mut sessions = state.vaelspire_sessions.lock().await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        sessions.retain(|_, entry| entry.expires_at > now);
+        let entry = sessions
+            .get(&digest)
+            .map(|entry| (entry.access_token.clone(), entry.expires_at));
+        drop(sessions);
+        let Some((access_token, expires_at)) =
+            entry.filter(|(_, expiry)| *expiry > time::OffsetDateTime::now_utc().unix_timestamp())
+        else {
+            state.vaelspire_sessions.lock().await.remove(&digest);
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let Ok(claims) = verifier.authenticate(&access_token).await else {
+            state.vaelspire_sessions.lock().await.remove(&digest);
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        if claims.is_bot.unwrap_or(false)
+            || claims.act.is_some()
+            || claims.account_kind.as_deref() != Some("human")
+        {
+            state.vaelspire_sessions.lock().await.remove(&digest);
+            return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let unsafe_method = is_unsafe_method(request.method());
+        if unsafe_method && let Err(response) = verify_origin_and_csrf(&state, request.headers()) {
+            return response;
+        }
+        let mut caller = verifier.caller(&claims, state.tenant_id);
+        caller.channel = AuthChannelKind::Session;
+        caller.scopes = None;
+        caller.ip = extract_peer_ip(&state, &request);
+        caller.user_agent = extract_user_agent(&request);
+        caller.otel = crate::otel::extract_otel_context(request.headers());
+        request.extensions_mut().insert(caller);
+        let mut response = next.run(request).await;
+        if unsafe_method {
+            match rotated_csrf_cookie_header(&state) {
+                Ok(cookie) => {
+                    response.headers_mut().append(header::SET_COOKIE, cookie);
+                }
+                Err(response) => return response,
+            }
+        }
+        let _ = expires_at;
+        return response;
+    }
     let bearer_limit = if state.auth_settings.mode.vaelspire_enabled() {
         16 * 1024
     } else {

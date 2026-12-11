@@ -2,6 +2,7 @@
 
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,6 +26,7 @@ use vaelguard_seal::{
 };
 use vaelguard_store::{SqlDialect, ext::kek::KekRewrapError};
 use vaelx_audit::AuditPipeline;
+use vaelx_auth::token_digest;
 use vaelx_laravel_auth::SharedAuthStore;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -71,6 +73,11 @@ pub struct VaultServerState {
     pub auth_settings: crate::config::AuthSettings,
     /// Shared external verifier and bounded JWKS cache.
     pub vaelspire: Option<Arc<crate::auth::vaelspire::VaelspireAuth>>,
+    /// Single-use, bounded browser OIDC transaction records.
+    pub vaelspire_oidc_transactions:
+        Arc<Mutex<HashMap<Vec<u8>, crate::auth::vaelspire::OidcTransaction>>>,
+    /// Bounded server-side browser access-token sessions.
+    pub vaelspire_sessions: Arc<Mutex<HashMap<Vec<u8>, crate::auth::vaelspire::VaelspireSession>>>,
     /// Dialect-neutral identity store (`auth_*` tables: SQLite or PostgreSQL).
     pub auth_store: SharedAuthStore,
     /// Underlying `neotales-dbapi` pool for `auth_*` transactional admin queries.
@@ -188,6 +195,8 @@ impl VaultServerState {
             ext,
             auth_settings: crate::config::AuthSettings::default(),
             vaelspire: None,
+            vaelspire_oidc_transactions: Arc::new(Mutex::new(HashMap::new())),
+            vaelspire_sessions: Arc::new(Mutex::new(HashMap::new())),
             auth_store,
             auth_pool,
             auth_dialect,
@@ -1168,6 +1177,30 @@ impl VaultServerState {
         } else {
             "neotales.csrf"
         }
+    }
+
+    /// OIDC transaction cookie name.
+    pub const fn oidc_tx_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            "__Host-neotales.oidc_tx"
+        } else {
+            "neotales.oidc_tx"
+        }
+    }
+
+    /// Vaelspire browser session cookie name.
+    pub const fn vaelspire_session_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            "__Host-neotales.vaelspire_session"
+        } else {
+            "neotales.vaelspire_session"
+        }
+    }
+
+    /// Domain-separated keyed digest used for opaque browser cookies.
+    pub fn vaelspire_cookie_digest(&self, domain: &str, token: &str) -> Vec<u8> {
+        let (digest, _) = token_digest(self.digest_key.as_bytes(), domain, token);
+        digest.to_vec()
     }
 }
 

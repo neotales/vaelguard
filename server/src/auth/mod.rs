@@ -36,7 +36,8 @@ pub(crate) use middleware::{
 use routes::{
     accept_invitation, add_group_member, create_group, create_membership, create_permission,
     create_role, create_user, email_verify, fail, get_session, list_groups, list_permissions,
-    list_users, password_reset, remove_group_member, sign_in, sign_out,
+    list_users, password_reset, remove_group_member, sign_in, sign_out, vaelspire_callback,
+    vaelspire_login,
 };
 pub(crate) use settings::load_or_create_key;
 use settings::{Admin, admin_from_env};
@@ -112,12 +113,15 @@ pub async fn app() -> Result<Router, StartupError> {
 /// exists, so they answer `404`.
 pub(crate) fn mount_hardened_auth_routes(route: &mut LaravelRouter, mode: crate::config::AuthMode) {
     route.get("/health", vault_health);
+    route.get("/session", get_session);
+    route.post("/sign-out", sign_out);
+    route.get("/api/v1/auth/vaelspire", vaelspire_login);
+    route.get("/api/v1/auth/vaelspire/callback", vaelspire_callback);
     if !mode.standalone_enabled() {
         route.post("/sign-in", disabled_auth);
         route.post("/sign-up", disabled_auth);
         return;
     }
-    route.get("/session", get_session);
     route.post("/sign-in", sign_in);
     route.post("/mfa/verify", crate::mfa_passkey::post_root_mfa_verify);
     route.post(
@@ -128,7 +132,6 @@ pub(crate) fn mount_hardened_auth_routes(route: &mut LaravelRouter, mode: crate:
         "/passkeys/login/finish",
         crate::mfa_passkey::post_root_passkey_login_finish,
     );
-    route.post("/sign-out", sign_out);
     route.post("/sign-up", create_user);
     route.post("/roles", create_role);
     route.post("/permissions", create_permission);

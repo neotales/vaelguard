@@ -89,6 +89,7 @@ impl fmt::Debug for DigestKey {
 /// recovery verification).
 pub struct Settings {
     auth: crate::config::AuthSettings,
+    vaelspire_client_secret: Option<Zeroizing<String>>,
     database: PathBuf,
     database_url: Option<Zeroizing<String>>,
     vault_database: Option<PathBuf>,
@@ -115,6 +116,10 @@ impl fmt::Debug for Settings {
         formatter
             .debug_struct("Settings")
             .field("auth_mode", &self.auth.mode)
+            .field(
+                "vaelspire_client_secret",
+                &self.vaelspire_client_secret.as_ref().map(|_| "[redacted]"),
+            )
             .field("database", &self.database)
             .field(
                 "database_url",
@@ -173,6 +178,9 @@ impl Settings {
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
         Self {
             auth: crate::config::AuthSettings::default(),
+            vaelspire_client_secret: std::env::var("VAELGUARD_VAELSPIRE_CLIENT_SECRET")
+                .ok()
+                .map(Zeroizing::new),
             database: database.into(),
             database_url: None,
             vault_database: None,
@@ -226,8 +234,19 @@ impl Settings {
         self
     }
 
+    /// Supply the confidential OAuth client secret; it is never part of non-secret config.
+    #[must_use]
+    pub fn with_vaelspire_client_secret(mut self, secret: Zeroizing<String>) -> Self {
+        self.vaelspire_client_secret = Some(secret);
+        self
+    }
+
     pub(crate) const fn auth(&self) -> &crate::config::AuthSettings {
         &self.auth
+    }
+
+    pub(crate) fn vaelspire_client_secret(&self) -> Option<&Zeroizing<String>> {
+        self.vaelspire_client_secret.as_ref()
     }
 
     /// Configure outbound agent credential-injection HTTP proxy settings.

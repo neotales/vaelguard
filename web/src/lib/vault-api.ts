@@ -86,6 +86,7 @@ export type UnlockRequestDto =
 export type MeResponseDto = {
 	tenant_id: string;
 	user_id: string;
+	email?: string | null;
 	principal_kind: ActorKind;
 	roles: string[];
 	group_ids: string[];

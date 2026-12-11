@@ -1074,8 +1074,11 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     vault_state.auth_settings = settings.auth().clone();
     if settings.auth().mode.vaelspire_enabled() {
         vault_state.vaelspire = Some(Arc::new(
-            crate::auth::vaelspire::VaelspireAuth::new(settings.auth().clone())
-                .map_err(StartupError::Key)?,
+            crate::auth::vaelspire::VaelspireAuth::new_with_client_secret(
+                settings.auth().clone(),
+                settings.vaelspire_client_secret().cloned(),
+            )
+            .map_err(StartupError::Key)?,
         ));
     }
     if let Some(k) = vault_state.lock_key.read().await.as_ref()

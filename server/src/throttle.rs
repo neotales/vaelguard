@@ -74,6 +74,8 @@ fn is_auth_sensitive_path(path: &str) -> bool {
     matches!(
         path,
         "/sign-in"
+            | "/api/v1/auth/vaelspire"
+            | "/api/v1/auth/vaelspire/callback"
             | "/sign-up"
             | "/password/reset"
             | "/email/verify"

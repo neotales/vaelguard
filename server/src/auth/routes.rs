@@ -23,6 +23,8 @@ use neotales_dbapi::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
+use sha2::Digest as _;
+use url::Url;
 use vaelguard_core::api::VaultHealthDto;
 use vaelguard_core::{KeyBytes, format_rfc3339_micros};
 use vaelguard_store::SqlDialect;
@@ -437,10 +439,319 @@ pub(super) async fn record_management_audit(
     Ok(())
 }
 
+/// Begin the browser OAuth flow, binding state, nonce, and PKCE verifier to a short-lived cookie.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn vaelspire_login(state: Inject<VaultServerState>, request: Request) -> Response {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let Some(verifier) = state
+        .vaelspire
+        .as_ref()
+        .filter(|_| state.auth_settings.mode.vaelspire_enabled())
+    else {
+        return fail(StatusCode::NOT_FOUND, "not_found");
+    };
+    let redirect_uri = if let Some(uri) = state.auth_settings.vaelspire_redirect_uri.as_deref() {
+        uri.to_owned()
+    } else {
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        let Some(origin) = host.and_then(|host| {
+            state.allowed_origins.iter().find(|origin| {
+                Url::parse(origin).is_ok_and(|url| {
+                    let authority = url.host().map(|host| {
+                        let rendered = match host {
+                            url::Host::Ipv6(address) => format!("[{address}]"),
+                            _ => host.to_string(),
+                        };
+                        if let Some(port) = url.port() {
+                            format!("{rendered}:{port}")
+                        } else {
+                            rendered
+                        }
+                    });
+                    authority
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(host))
+                })
+            })
+        }) else {
+            return fail(StatusCode::BAD_REQUEST, "invalid_host");
+        };
+        format!(
+            "{}/api/v1/auth/vaelspire/callback",
+            origin.trim_end_matches('/')
+        )
+    };
+    let random = || -> Result<String, Response> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+        Ok(URL_SAFE_NO_PAD.encode(bytes))
+    };
+    let (Ok(tx_cookie), Ok(state_value), Ok(nonce), Ok(code_verifier)) =
+        (random(), random(), random(), random())
+    else {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    };
+    let challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(code_verifier.as_bytes()));
+    let Ok(location) =
+        verifier.authorize_redirect_url(&redirect_uri, &state_value, &nonce, &challenge)
+    else {
+        return fail(StatusCode::BAD_REQUEST, "invalid_provider_config");
+    };
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.oidc_tx.v1", &tx_cookie);
+    let mut store = state.vaelspire_oidc_transactions.lock().await;
+    store.retain(|_, tx| tx.expires_at > now);
+    if store.len() >= 1024 {
+        return fail(StatusCode::SERVICE_UNAVAILABLE, "auth_busy");
+    }
+    store.insert(
+        digest,
+        super::vaelspire::OidcTransaction {
+            state: Zeroizing::new(state_value),
+            nonce: Zeroizing::new(nonce),
+            code_verifier: Zeroizing::new(code_verifier),
+            redirect_uri,
+            expires_at: now + 600,
+        },
+    );
+    drop(store);
+    let mut response = StatusCode::FOUND.into_response();
+    response.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_str(&location).unwrap_or_else(|_| HeaderValue::from_static("/")),
+    );
+    let secure = if state.cookie_secure { "; Secure" } else { "" };
+    append_set_cookie(
+        &mut response,
+        &format!(
+            "{}={tx_cookie}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600{secure}",
+            state.oidc_tx_cookie_name()
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /api/v1/auth/vaelspire/callback`: consume one OIDC transaction and mint an opaque session.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn vaelspire_callback(
+    state: Inject<VaultServerState>,
+    request: Request,
+) -> Response {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let clear_tx = format!(
+        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+        state.oidc_tx_cookie_name(),
+        if state.cookie_secure { "; Secure" } else { "" }
+    );
+    let redirect = |code: &'static str| {
+        let mut response = StatusCode::FOUND.into_response();
+        response.headers_mut().insert(
+            header::LOCATION,
+            HeaderValue::from_static(if code.is_empty() {
+                "/"
+            } else if code == "vaelspire_denied" {
+                "/?auth_error=vaelspire_denied"
+            } else {
+                "/?auth_error=vaelspire_failed"
+            }),
+        );
+        append_set_cookie(&mut response, &clear_tx);
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    };
+    let Ok(parsed) = super::vaelspire::parse_oidc_callback_query(request.uri().query()) else {
+        return redirect("vaelspire_failed");
+    };
+    if parsed.error.is_some() {
+        return redirect("vaelspire_denied");
+    }
+    let (Some(code), Some(state_value), Some(cookie_value)) = (
+        parsed.code,
+        parsed.state,
+        cookie(&request, state.oidc_tx_cookie_name()),
+    ) else {
+        return redirect("vaelspire_failed");
+    };
+    let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.oidc_tx.v1", cookie_value);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut transactions = state.vaelspire_oidc_transactions.lock().await;
+    transactions.retain(|_, transaction| transaction.expires_at > now);
+    let tx = transactions.remove(&digest);
+    drop(transactions);
+    let Some(tx) = tx else {
+        return redirect("vaelspire_failed");
+    };
+    if tx.expires_at <= time::OffsetDateTime::now_utc().unix_timestamp()
+        || !constant_time_eq(state_value.as_bytes(), tx.state.as_bytes())
+    {
+        return redirect("vaelspire_failed");
+    }
+    let Some(verifier) = state.vaelspire.as_ref() else {
+        return redirect("vaelspire_failed");
+    };
+    let Ok(tokens) = verifier
+        .exchange_authorization_code(&code, &tx.redirect_uri, &tx.code_verifier)
+        .await
+    else {
+        return redirect("vaelspire_failed");
+    };
+    let Ok(claims) = verifier.authenticate(&tokens.access_token).await else {
+        return redirect("vaelspire_failed");
+    };
+    let Some(id_token) = tokens.id_token.as_deref() else {
+        return redirect("vaelspire_failed");
+    };
+    if verifier
+        .verify_id_token(id_token, &tx.nonce, &claims.sub)
+        .await
+        .is_err()
+        || claims.is_bot.unwrap_or(false)
+        || claims.act.is_some()
+        || claims.account_kind.as_deref() != Some("human")
+    {
+        return redirect("vaelspire_failed");
+    }
+    let mut raw = [0u8; 32];
+    if getrandom::fill(&mut raw).is_err() {
+        return redirect("vaelspire_failed");
+    }
+    let session_token = URL_SAFE_NO_PAD.encode(raw);
+    let expires = time::OffsetDateTime::now_utc().unix_timestamp()
+        + tokens
+            .expires_in
+            .unwrap_or(3600)
+            .min(8 * 3600)
+            .cast_signed();
+    let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", &session_token);
+    let mut sessions = state.vaelspire_sessions.lock().await;
+    sessions
+        .retain(|_, session| session.expires_at > time::OffsetDateTime::now_utc().unix_timestamp());
+    if sessions.len() >= 4096 {
+        return redirect("vaelspire_failed");
+    }
+    sessions.insert(
+        digest,
+        super::vaelspire::VaelspireSession {
+            access_token: tokens.access_token,
+            expires_at: expires,
+        },
+    );
+    drop(sessions);
+    let mut response = redirect("");
+    append_set_cookie(
+        &mut response,
+        &format!(
+            "{}={session_token}; HttpOnly; SameSite=Lax; Path=/{}",
+            state.vaelspire_session_cookie_name(),
+            if state.cookie_secure { "; Secure" } else { "" }
+        ),
+    );
+    append_set_cookie(
+        &mut response,
+        &format!(
+            "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+            state.session_cookie_name(),
+            if state.cookie_secure { "; Secure" } else { "" }
+        ),
+    );
+    if let Err(mut error_response) = append_rotated_csrf_cookie(&state, &mut response) {
+        append_set_cookie(&mut error_response, &clear_tx);
+        return error_response;
+    }
+    response
+}
+
 /// `GET /session`: return the active session JSON or `401`, ensuring a CSRF cookie is present.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn get_session(state: Inject<VaultServerState>, request: Request) -> Response {
     let had_csrf = cookie(&request, state.csrf_cookie_name()).is_some();
     let token = session_token(&request, state.session_cookie_name());
+    let external_token = cookie(&request, state.vaelspire_session_cookie_name());
+    if token.is_some() && external_token.is_some() {
+        return fail(StatusCode::BAD_REQUEST, "mixed_auth");
+    }
+    if let Some(external_token) = external_token {
+        let Some(verifier) = state
+            .vaelspire
+            .as_ref()
+            .filter(|_| state.auth_settings.mode.vaelspire_enabled())
+        else {
+            return fail(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let digest =
+            state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", external_token);
+        let mut sessions = state.vaelspire_sessions.lock().await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        sessions.retain(|_, session| session.expires_at > now);
+        let session = sessions
+            .get(&digest)
+            .map(|s| (s.access_token.clone(), s.expires_at));
+        drop(sessions);
+        let Some((access_token, expires_at)) = session
+            .filter(|(_, expiry)| *expiry > time::OffsetDateTime::now_utc().unix_timestamp())
+        else {
+            state.vaelspire_sessions.lock().await.remove(&digest);
+            let mut response = fail(StatusCode::UNAUTHORIZED, "unauthorized");
+            append_set_cookie(
+                &mut response,
+                &format!(
+                    "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+                    state.vaelspire_session_cookie_name(),
+                    if state.cookie_secure { "; Secure" } else { "" }
+                ),
+            );
+            return response;
+        };
+        let Ok(claims) = verifier.authenticate(&access_token).await else {
+            state.vaelspire_sessions.lock().await.remove(&digest);
+            let mut response = fail(StatusCode::UNAUTHORIZED, "unauthorized");
+            append_set_cookie(
+                &mut response,
+                &format!(
+                    "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+                    state.vaelspire_session_cookie_name(),
+                    if state.cookie_secure { "; Secure" } else { "" }
+                ),
+            );
+            return response;
+        };
+        if claims.is_bot.unwrap_or(false)
+            || claims.act.is_some()
+            || claims.account_kind.as_deref() != Some("human")
+        {
+            state.vaelspire_sessions.lock().await.remove(&digest);
+            let mut response = fail(StatusCode::UNAUTHORIZED, "unauthorized");
+            append_set_cookie(
+                &mut response,
+                &format!(
+                    "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+                    state.vaelspire_session_cookie_name(),
+                    if state.cookie_secure { "; Secure" } else { "" }
+                ),
+            );
+            return response;
+        }
+        let caller = verifier.caller(&claims, state.tenant_id);
+        let mut response = Json(json!({"user_id":caller.user_id.to_string(),"tenant_id":state.tenant_id.to_string(),"expires_at":expires_at,"auth_source":"vaelspire"})).into_response();
+        if !had_csrf && let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            return resp;
+        }
+        return response;
+    }
+    if token.is_some() && !state.auth_settings.mode.standalone_enabled() {
+        return fail(StatusCode::FORBIDDEN, "auth_mode_disabled");
+    }
     let meta = extract_request_meta(&state, &request);
 
     let mut response = match token {
@@ -556,6 +867,14 @@ pub(super) async fn sign_in(
                 false,
             );
             append_set_cookie(&mut response, &session_hdr);
+            append_set_cookie(
+                &mut response,
+                &format!(
+                    "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+                    state.vaelspire_session_cookie_name(),
+                    if state.cookie_secure { "; Secure" } else { "" }
+                ),
+            );
             if let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
                 return resp;
             }
@@ -581,6 +900,49 @@ pub(super) async fn sign_out(
     }
     let meta = extract_request_meta(&state, &request);
     let token = session_token(&request, state.session_cookie_name());
+    let external_token = cookie(&request, state.vaelspire_session_cookie_name());
+    if token.is_some() && external_token.is_some() {
+        return fail(StatusCode::BAD_REQUEST, "mixed_auth");
+    }
+    if let Some(external_token) = external_token {
+        if !state.auth_settings.mode.vaelspire_enabled() {
+            return fail(StatusCode::FORBIDDEN, "auth_mode_disabled");
+        }
+        let digest =
+            state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", external_token);
+        let session = state.vaelspire_sessions.lock().await.remove(&digest);
+        if let Some(session) = session
+            && let Some(verifier) = &state.vaelspire
+        {
+            verifier
+                .revoke_token_best_effort(&session.access_token)
+                .await;
+        }
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        append_set_cookie(
+            &mut response,
+            &format!(
+                "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+                state.vaelspire_session_cookie_name(),
+                if state.cookie_secure { "; Secure" } else { "" }
+            ),
+        );
+        append_set_cookie(
+            &mut response,
+            &format!(
+                "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
+                state.session_cookie_name(),
+                if state.cookie_secure { "; Secure" } else { "" }
+            ),
+        );
+        if let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            return resp;
+        }
+        return response;
+    }
+    if token.is_some() && !state.auth_settings.mode.standalone_enabled() {
+        return fail(StatusCode::FORBIDDEN, "auth_mode_disabled");
+    }
     let Some(token) = token else {
         return fail(StatusCode::UNAUTHORIZED, "unauthorized");
     };
