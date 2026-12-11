@@ -457,15 +457,18 @@ pub(super) async fn vaelspire_login(state: Inject<VaultServerState>, request: Re
     else {
         return fail(StatusCode::NOT_FOUND, "not_found");
     };
+    let mut hosts = request.headers().get_all(header::HOST).iter();
+    let header_host = match (hosts.next(), hosts.next()) {
+        (Some(value), None) => match value.to_str() {
+            Ok(value) => Some(value),
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_host"),
+        },
+        (None, None) => None,
+        _ => return fail(StatusCode::BAD_REQUEST, "invalid_host"),
+    };
     let redirect_uri = if let Some(uri) = state.auth_settings.vaelspire_redirect_uri.as_deref() {
         uri.to_owned()
     } else {
-        let mut hosts = request.headers().get_all(header::HOST).iter();
-        let header_host = match (hosts.next(), hosts.next()) {
-            (Some(value), None) => value.to_str().ok(),
-            (None, None) => None,
-            _ => return fail(StatusCode::BAD_REQUEST, "invalid_host"),
-        };
         let authority = request
             .uri()
             .authority()
@@ -940,6 +943,16 @@ pub(super) async fn sign_in(
                     .into_response(),
                 Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
             };
+            let csrf_hdr = match random_csrf_token() {
+                Ok(token) => format_cookie(
+                    state.csrf_cookie_name(),
+                    &token,
+                    false,
+                    state.cookie_secure,
+                    false,
+                ),
+                Err(response) => return response,
+            };
             let session_hdr = format_cookie(
                 state.session_cookie_name(),
                 token,
@@ -956,10 +969,7 @@ pub(super) async fn sign_in(
                     if state.cookie_secure { "; Secure" } else { "" }
                 ),
             );
-            if let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
-                preserve_set_cookies(&response, &mut resp);
-                return resp;
-            }
+            append_set_cookie(&mut response, &csrf_hdr);
             response
         }
         Ok(FinishedSignIn::PendingToken(token)) => (

@@ -431,11 +431,57 @@ fn extract_user_agent(request: &Request) -> Option<String> {
         .and_then(|s| sanitize_audit_header(s, 512))
 }
 
+async fn run_authenticated(
+    state: &VaultServerState,
+    mut request: Request,
+    next: Next,
+    caller: CallerContext,
+    rotated_csrf: Option<HeaderValue>,
+) -> Response {
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let tenant_id = caller.tenant_id;
+    let user_id = caller.user_id;
+    let ip = caller.ip.clone();
+    let user_agent = caller.user_agent.clone();
+    let otel = caller.otel.clone();
+    request.extensions_mut().insert(caller);
+    let mut response = next.run(request).await;
+    if let Some(cookie) = rotated_csrf {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    let outcome = if response.status().is_success() {
+        VaelxAuditOutcome::Ok
+    } else if matches!(
+        response.status(),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
+        VaelxAuditOutcome::Denied
+    } else {
+        VaelxAuditOutcome::Error
+    };
+    let mut record = AuditRecord::new(format!("api.{method}.{path}"))
+        .with_outcome(outcome)
+        .with_tenant_id(tenant_id.to_string())
+        .with_user_id(user_id.to_string());
+    if let Some(ip) = ip {
+        record = record.with_ip(ip);
+    }
+    if let Some(user_agent) = user_agent {
+        record = record.with_user_agent(user_agent);
+    }
+    if let Some(otel) = otel {
+        record = record.with_otel(otel);
+    }
+    let _ = state.audit_pipeline.emit(record).await;
+    response
+}
+
 /// Dual-channel auth middleware protecting all `/api/v1/**` routes.
 #[allow(clippy::too_many_lines)]
 pub async fn vault_auth_middleware(
     State(state): State<VaultServerState>,
-    mut request: Request,
+    request: Request,
     next: Next,
 ) -> Response {
     let (_standalone_cookie, vaelspire_cookie, _) = match browser_auth_cookies(
@@ -493,15 +539,6 @@ pub async fn vault_auth_middleware(
         caller.ip = extract_peer_ip(&state, &request);
         caller.user_agent = extract_user_agent(&request);
         caller.otel = crate::otel::extract_otel_context(request.headers());
-        let audit = (
-            request.method().as_str().to_owned(),
-            request.uri().path().to_owned(),
-            caller.tenant_id,
-            caller.user_id,
-            caller.ip.clone(),
-            caller.user_agent.clone(),
-            caller.otel.clone(),
-        );
         let rotated_csrf = if unsafe_method {
             match rotated_csrf_cookie_header(&state) {
                 Ok(cookie) => Some(cookie),
@@ -510,36 +547,7 @@ pub async fn vault_auth_middleware(
         } else {
             None
         };
-        request.extensions_mut().insert(caller);
-        let mut response = next.run(request).await;
-        if let Some(cookie) = rotated_csrf {
-            response.headers_mut().append(header::SET_COOKIE, cookie);
-        }
-        let (method, path, tenant_id, user_id, ip, user_agent, otel) = audit;
-        let outcome = if response.status().is_success() {
-            VaelxAuditOutcome::Ok
-        } else if matches!(
-            response.status(),
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-        ) {
-            VaelxAuditOutcome::Denied
-        } else {
-            VaelxAuditOutcome::Error
-        };
-        let mut record = AuditRecord::new(format!("api.{method}.{path}"))
-            .with_outcome(outcome)
-            .with_tenant_id(tenant_id.to_string())
-            .with_user_id(user_id.to_string());
-        if let Some(ip) = ip {
-            record = record.with_ip(ip);
-        }
-        if let Some(user_agent) = user_agent {
-            record = record.with_user_agent(user_agent);
-        }
-        if let Some(otel) = otel {
-            record = record.with_otel(otel);
-        }
-        let _ = state.audit_pipeline.emit(record).await;
+        let response = run_authenticated(&state, request, next, caller, rotated_csrf).await;
         let _ = expires_at;
         return response;
     }
@@ -566,8 +574,6 @@ pub async fn vault_auth_middleware(
     };
 
     let unsafe_method = is_unsafe_method(request.method());
-    let req_method = request.method().as_str().to_owned();
-    let req_path = request.uri().path().to_owned();
     let peer_ip = extract_peer_ip(&state, &request);
     let user_agent = extract_user_agent(&request);
     let otel = crate::otel::extract_otel_context(request.headers());
@@ -773,44 +779,7 @@ pub async fn vault_auth_middleware(
         }
     };
 
-    let audit_caller_tenant = caller.tenant_id;
-    let audit_caller_user = caller.user_id;
-    let audit_caller_ip = caller.ip.clone();
-    let audit_caller_ua = caller.user_agent.clone();
-
-    request.extensions_mut().insert(caller);
-    let mut response = next.run(request).await;
-    if let Some(hdr) = rotated_csrf_hdr {
-        response.headers_mut().append(header::SET_COOKIE, hdr);
-    }
-
-    {
-        let outcome = if response.status().is_success() {
-            VaelxAuditOutcome::Ok
-        } else if response.status() == StatusCode::UNAUTHORIZED
-            || response.status() == StatusCode::FORBIDDEN
-        {
-            VaelxAuditOutcome::Denied
-        } else {
-            VaelxAuditOutcome::Error
-        };
-        let mut record = AuditRecord::new(format!("api.{req_method}.{req_path}"))
-            .with_outcome(outcome)
-            .with_tenant_id(audit_caller_tenant.to_string())
-            .with_user_id(audit_caller_user.to_string());
-        if let Some(otel_ctx) = otel {
-            record = record.with_otel(otel_ctx);
-        }
-        if let Some(ip) = audit_caller_ip {
-            record = record.with_ip(ip);
-        }
-        if let Some(ua) = audit_caller_ua {
-            record = record.with_user_agent(ua);
-        }
-        let _ = state.audit_pipeline.emit(record).await;
-    }
-
-    response
+    run_authenticated(&state, request, next, caller, rotated_csrf_hdr).await
 }
 
 fn id_param(id: Id) -> Parameter {
