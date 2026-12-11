@@ -1,7 +1,12 @@
 <script lang="ts">
+	const newline = '\n';
 	import { onMount } from 'svelte';
+	import { Plus } from '@lucide/svelte';
+	import { tokenizeJson, type PolicyEditorContext } from '#lib/policy-schema';
 	import {
 		listPolicies,
+		listVaults,
+		listBackends,
 		listPolicyBindings,
 		revokePolicy,
 		unbindPolicy,
@@ -10,40 +15,85 @@
 		type PolicyDto,
 		type PolicyBindingDto
 	} from '#lib/vault-api';
-	import { policyTemplate, type Field } from '#lib/workflow';
+	import { policyTemplate } from '#lib/workflow';
 	import WorkflowForm from './WorkflowForm.svelte';
 	let rows = $state<PolicyDto[]>([]);
 	let selected = $state<PolicyDto | null>(null);
 	let bindings = $state<PolicyBindingDto[]>([]);
-	let remote = $state(false);
 	let error = $state('');
 	let bindingKind = $state('user');
-	const fields = $derived<Field[]>([
-		{ name: 'name', label: 'Name', value: selected?.name ?? '' },
-		{
-			name: 'description',
-			label: 'Description',
-			value: selected?.description ?? '',
-			optional: true
-		},
-		{ name: 'priority', label: 'Priority', type: 'number', value: selected?.priority ?? 0 },
-		{
-			name: 'document',
-			label: 'Policy document',
-			type: 'json',
-			value: selected?.document ?? policyTemplate(remote)
-		},
-		...(!selected
-			? [
-					{
-						name: 'bind_caller',
-						label: 'Bind to my identity',
-						type: 'checkbox' as const,
-						value: true
-					}
-				]
-			: [])
-	]);
+	let documentText = $state(JSON.stringify(policyTemplate(), null, 2));
+	let editorContext = $state<PolicyEditorContext>({});
+	let EditorComponent = $state<typeof import('./PolicyJsonEditor.svelte').default | null>(null);
+	let editing = $state(false);
+	let loading = $state(false);
+	let busy = $state(false);
+	let revokeId = $state('');
+	let preview = $derived(tokenizeJson(documentText));
+	function tokenClass(kind: string) {
+		return kind === 'punctuation'
+			? 'syn-punct'
+			: kind === 'invalid'
+				? 'syn-error'
+				: kind === 'null'
+					? 'syn-boolean'
+					: `syn-${kind}`;
+	}
+	async function openEditor() {
+		loading = true;
+		try {
+			EditorComponent = (await import('./PolicyJsonEditor.svelte')).default;
+			editing = true;
+		} catch {
+			error = 'Could not load the editor. Try again.';
+		} finally {
+			loading = false;
+		}
+	}
+	function newPolicy() {
+		selected = null;
+		bindings = [];
+		documentText = JSON.stringify(policyTemplate(), null, 2);
+		editing = false;
+	}
+	async function save(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy) return;
+		const data = new FormData(event.currentTarget as HTMLFormElement);
+		let document: unknown;
+		const priority = Number(data.get('priority'));
+		try {
+			document = JSON.parse(documentText);
+			if (!Number.isSafeInteger(priority)) throw new Error();
+		} catch {
+			error = 'Check the numbers and JSON fields.';
+			return;
+		}
+		const body = {
+			name: (data.get('name') as string) ?? '',
+			...(data.get('description') ? { description: data.get('description') as string } : {}),
+			priority,
+			document,
+			...(!selected
+				? { bind_caller: data.has('bind_caller') }
+				: { row_version: selected.row_version })
+		};
+		busy = true;
+		error = '';
+		try {
+			const row = await workflowRequest<PolicyDto>(
+				selected ? `policies/${selected.id}` : 'policies',
+				selected ? 'PUT' : 'POST',
+				body
+			);
+			await refresh();
+			await choose(row);
+		} catch (e) {
+			error = describeVaultError(e);
+		} finally {
+			busy = false;
+		}
+	}
 	async function refresh() {
 		try {
 			rows = await listPolicies();
@@ -54,6 +104,8 @@
 	}
 	async function choose(row: PolicyDto) {
 		selected = row;
+		documentText = JSON.stringify(row.document, null, 2);
+		editing = false;
 		try {
 			bindings = await listPolicyBindings(row.id);
 		} catch (e) {
@@ -61,7 +113,7 @@
 		}
 	}
 	async function remove(row: PolicyDto) {
-		if (!confirm(`Revoke policy ${row.name}?`)) return;
+		revokeId = '';
 		try {
 			await revokePolicy(row.id);
 			selected = null;
@@ -82,135 +134,221 @@
 	}
 	onMount(() => {
 		void refresh();
+		void listVaults()
+			.then((vaults) => {
+				editorContext = { ...editorContext, vaults };
+			})
+			.catch(() => {});
+		void listBackends()
+			.then((backends) => {
+				editorContext = { ...editorContext, backends };
+			})
+			.catch(() => {});
 	});
 </script>
 
 <section class="workflow" aria-label="Access policies">
-	<h2>Access policies</h2>
-	<button
-		onclick={() => {
-			selected = null;
-			bindings = [];
-		}}
-	>
-		New policy
-	</button>
-	{#if error}<p role="alert">{error}</p>{/if}
-	<ul>
-		{#each rows as row (row.id)}
-			<li>
-				<button onclick={() => void choose(row)}>{row.name}</button>
-				{row.status} · priority {row.priority} · version {row.row_version}
-				<button disabled={row.status !== 'active'} onclick={() => void remove(row)}>Revoke</button>
-			</li>
-		{/each}
-	</ul>
-	{#if !selected}
-		<div class="workflow-actions">
-			<button onclick={() => (remote = false)}>Template: vault1/2/3 read x,y,z; write a,b</button>
-			<button onclick={() => (remote = true)}>Template: remote backend</button>
+	<header class="mb-5 flex flex-wrap items-start justify-between gap-4">
+		<div>
+			<h2>Access policies</h2>
+			<p>Named rules enforced across native vaults and proxied remote stores.</p>
 		</div>
-	{/if}
-	<p>
-		Targets use slug:vault-name, vault:UUID, or backend:name. Read reveals metadata; reveal permits
-		secret access. Edit the template before saving.
-	</p>
-	{#key `${selected?.id ?? 'new'}:${remote}:${selected?.row_version ?? 0}`}
-		<WorkflowForm
-			title={selected ? 'Save policy' : 'Create policy'}
-			{fields}
-			submit={async (body) => {
-				const row = await workflowRequest<PolicyDto>(
-					selected ? `policies/${selected.id}` : 'policies',
-					selected ? 'PUT' : 'POST',
-					{ ...body, ...(selected ? { row_version: selected.row_version } : {}) }
-				);
-				await refresh();
-				await choose(row);
-			}}
-		/>
-	{/key}
-	{#if selected}
-		<h3>Bindings for {selected.name}</h3>
-		<ul>
-			{#each bindings as binding (binding.id)}<li>
-					{binding.principal_kind}: {binding.principal_id ?? binding.external_name}
-					{binding.revoked_at ? '(revoked)' : ''}
-					<button disabled={!!binding.revoked_at} onclick={() => void unbind(binding)}>
-						Unbind
-					</button>
-				</li>{/each}
-		</ul>
-		<label>
-			Principal kind <select bind:value={bindingKind}>
-				<option value="user">User UUID</option><option value="group">Group UUID</option><option
-					value="external"
-				>
-					Vaelspire / IdP group name
-				</option><option value="service_account">Service account UUID</option><option
-					value="agent_token"
-				>
-					Agent token UUID
-				</option>
-			</select>
-		</label>
-		{#key `${selected.id}:${bindingKind}`}
+		<button type="button" onclick={newPolicy}>
+			<Plus size={16} aria-hidden="true" /> New policy
+		</button>
+	</header>
+	{#if error}<p role="alert">{error}</p>{/if}
+	<div class="grid gap-5 lg:grid-cols-[280px_1fr]">
+		<aside
+			aria-label="Policy list"
+			class="border border-[var(--vael-border-default)] bg-[var(--vael-bg-surface)] p-3"
+		>
+			<h3>Policies</h3>
+			<ul>
+				{#each rows as row (row.id)}<li class="border-b border-[var(--vael-border-subtle)] py-2">
+						<button
+							type="button"
+							aria-pressed={selected?.id === row.id}
+							class:bg-[var(--vael-accent-tint)]={selected?.id === row.id}
+							onclick={() => void choose(row)}
+						>
+							{row.name}
+						</button>
+						<p class="tabular-nums">
+							{row.status} · priority {row.priority} · version {row.row_version}
+						</p>
+						{#if revokeId === row.id}<span>Revoke {row.name}?</span>
+							<button type="button" onclick={() => void remove(row)}>Confirm revoke</button>
+							<button type="button" onclick={() => (revokeId = '')}>Cancel</button>{:else}<button
+								type="button"
+								disabled={row.status !== 'active'}
+								onclick={() => (revokeId = row.id)}
+							>
+								Revoke
+							</button>{/if}
+					</li>{:else}<li>No policies yet.</li>{/each}
+			</ul>
+		</aside>
+		<div class="min-w-0">
+			{#key `${selected?.id ?? 'new'}:${selected?.row_version ?? 0}`}
+				<form class="workflow-form" onsubmit={save}>
+					<h3>{selected ? 'Save policy' : 'Create policy'}</h3>
+					<fieldset class="workflow-fields" disabled={busy}>
+						<label>
+							<span>Name</span><input name="name" required value={selected?.name ?? ''} />
+						</label>
+						<label>
+							<span>Description (optional)</span><input
+								name="description"
+								value={selected?.description ?? ''}
+							/>
+						</label>
+						<label>
+							<span>Priority</span><input
+								name="priority"
+								type="number"
+								required
+								value={selected?.priority ?? 0}
+							/>
+						</label>
+						{#if !selected}<label>
+								<span>Bind to my identity</span><input name="bind_caller" type="checkbox" checked />
+							</label>{/if}
+						<div class="col-span-full">
+							<span>Policy document</span>
+							{#if editing && EditorComponent}
+								<button type="button" onclick={() => (editing = false)}>Done editing JSON</button>
+								<EditorComponent
+									name="document"
+									bind:value={documentText}
+									context={editorContext}
+									disabled={busy}
+								/>
+							{:else}
+								<div class="workflow-actions">
+									{#if !selected}<button
+											type="button"
+											onclick={() =>
+												(documentText = JSON.stringify(policyTemplate(false), null, 2))}
+										>
+											Template: vaults
+										</button><button
+											type="button"
+											onclick={() => (documentText = JSON.stringify(policyTemplate(true), null, 2))}
+										>
+											Template: remote backend
+										</button>{/if}<button
+										type="button"
+										disabled={loading}
+										onclick={() => void openEditor()}
+									>
+										Edit JSON (Schema + IntelliSense)
+									</button>{#if loading}<span role="status">Loading editor…</span>{/if}
+								</div>
+								<pre
+									class="code-editor max-h-80 overflow-auto border border-[var(--vael-border-default)] p-3 font-mono text-xs leading-6 whitespace-pre"
+									aria-label="Policy JSON preview">{#each preview as line, i (i)}{#each line as token (token.start)}<span
+												class={tokenClass(token.kind)}>{token.text}</span
+											>{/each}{#if i < preview.length - 1}{newline}{/if}{/each}</pre>
+								<textarea
+									name="document"
+									aria-label="Policy document JSON"
+									class="sr-only"
+									value={documentText}
+									oninput={(e) => (documentText = e.currentTarget.value)}></textarea>
+							{/if}
+						</div>
+					</fieldset>
+					<div class="workflow-actions">
+						<button disabled={busy}>
+							{busy ? 'Working…' : selected ? 'Save policy' : 'Create policy'}
+						</button>
+					</div>
+				</form>
+			{/key}
+			{#if selected}
+				<h3>Bindings for {selected.name}</h3>
+				<ul>
+					{#each bindings as binding (binding.id)}<li>
+							{binding.principal_kind}: {binding.principal_id ?? binding.external_name}
+							{binding.revoked_at ? '(revoked)' : ''}
+							<button disabled={!!binding.revoked_at} onclick={() => void unbind(binding)}>
+								Unbind
+							</button>
+						</li>{/each}
+				</ul>
+				<label>
+					Principal kind <select bind:value={bindingKind}>
+						<option value="user">User UUID</option><option value="group">Group UUID</option><option
+							value="external"
+						>
+							Vaelspire / IdP group name
+						</option><option value="service_account">Service account UUID</option><option
+							value="agent_token"
+						>
+							Agent token UUID
+						</option>
+					</select>
+				</label>
+				{#key `${selected.id}:${bindingKind}`}
+					<WorkflowForm
+						title="Add binding"
+						fields={[
+							{
+								name: bindingKind === 'external' ? 'external_name' : 'principal_id',
+								label: bindingKind === 'external' ? 'External group name' : 'Principal UUID'
+							}
+						]}
+						submit={async (body) => {
+							if (!selected) return;
+							await workflowRequest(`policies/${selected.id}/bindings`, 'POST', {
+								...body,
+								principal_kind: bindingKind === 'external' ? 'group' : bindingKind
+							});
+							await choose(selected);
+						}}
+					/>
+				{/key}
+			{/if}
 			<WorkflowForm
-				title="Add binding"
+				title="Evaluate policy"
 				fields={[
+					{ name: 'target', label: 'Target', value: 'slug:vault1' },
+					{ name: 'entry_id', label: 'Entry ID', optional: true },
+					{ name: 'path', label: 'Path', optional: true },
 					{
-						name: bindingKind === 'external' ? 'external_name' : 'principal_id',
-						label: bindingKind === 'external' ? 'External group name' : 'Principal UUID'
+						name: 'kind',
+						label: 'Kind',
+						options: ['secret', 'cert', 'key', 'login', 'note', 'passkey', 'pki', 'jit', '*']
+					},
+					{
+						name: 'capability',
+						label: 'Capability',
+						options: [
+							'read',
+							'reveal',
+							'write',
+							'delete',
+							'use',
+							'sign',
+							'issue_cert',
+							'revoke_cert',
+							'jit_request',
+							'jit_approve',
+							'jit_revoke',
+							'admin'
+						]
+					},
+					{
+						name: 'principal',
+						label: 'Principal JSON (omit to simulate my identity)',
+						type: 'json',
+						value: '',
+						optional: true
 					}
 				]}
-				submit={async (body) => {
-					if (!selected) return;
-					await workflowRequest(`policies/${selected.id}/bindings`, 'POST', {
-						...body,
-						principal_kind: bindingKind === 'external' ? 'group' : bindingKind
-					});
-					await choose(selected);
-				}}
+				submit={(body) => workflowRequest('policies/evaluate', 'POST', body)}
 			/>
-		{/key}
-	{/if}
-	<WorkflowForm
-		title="Evaluate policy"
-		fields={[
-			{ name: 'target', label: 'Target', value: 'slug:vault1' },
-			{ name: 'entry_id', label: 'Entry ID', optional: true },
-			{ name: 'path', label: 'Path', optional: true },
-			{
-				name: 'kind',
-				label: 'Kind',
-				options: ['secret', 'cert', 'key', 'login', 'note', 'passkey', 'pki', 'jit', '*']
-			},
-			{
-				name: 'capability',
-				label: 'Capability',
-				options: [
-					'read',
-					'reveal',
-					'write',
-					'delete',
-					'use',
-					'sign',
-					'issue_cert',
-					'revoke_cert',
-					'jit_request',
-					'jit_approve',
-					'jit_revoke',
-					'admin'
-				]
-			},
-			{
-				name: 'principal',
-				label: 'Principal JSON (omit to simulate my identity)',
-				type: 'json',
-				value: '',
-				optional: true
-			}
-		]}
-		submit={(body) => workflowRequest('policies/evaluate', 'POST', body)}
-	/>
+		</div>
+	</div>
 </section>
