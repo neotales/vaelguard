@@ -274,8 +274,8 @@
 						<p
 							class="rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
 						>
-							This vault uses <code>client_e2ee_double</code>. Server-side plaintext creation is
-							disabled; you can browse secret metadata or unwrap ciphertext via CLI/desktop.
+							This vault uses client E2EE. Server-side plaintext creation is disabled; you can
+							browse secret metadata or unwrap ciphertext via CLI/desktop.
 						</p>
 					{/if}
 

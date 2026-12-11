@@ -18,7 +18,19 @@
 	import HeaderBar from '#lib/components/HeaderBar.svelte';
 	import SealBanner from '#lib/components/SealBanner.svelte';
 	import SignedOut from '#lib/components/signed-out.svelte';
-	import { Button } from '#lib/components/ui/button/index.js';
+	import {
+		Vault,
+		Search,
+		Database,
+		FileKey,
+		Award,
+		Timer,
+		KeyRound,
+		Users,
+		Shield,
+		ScrollText
+	} from '@lucide/svelte';
+	import { applyTheme, getStoredTheme, type ThemeId } from '#lib/theme';
 	import VaultWorkspace from '#lib/components/VaultWorkspace.svelte';
 	import { parseHealth, type Health } from '#lib/health';
 	import {
@@ -50,17 +62,32 @@
 		| 'security'
 		| 'audit';
 
-	const TABS: Array<{ id: WorkspaceTab; label: string }> = [
-		{ id: 'vaults', label: 'Vaults & Entries' },
-		{ id: 'search', label: 'Search' },
-		{ id: 'remote', label: 'Remote Stores' },
-		{ id: 'policies', label: 'Policies' },
-		{ id: 'pki', label: 'PKI' },
-		{ id: 'jit', label: 'JIT Access' },
-		{ id: 'api-keys', label: 'API Keys' },
-		{ id: 'access', label: 'Access/Roles' },
-		{ id: 'security', label: 'Security' },
-		{ id: 'audit', label: 'Audit' }
+	const GROUPS = [
+		{
+			label: 'Vault',
+			tabs: [
+				{ id: 'vaults', label: 'Vaults & Entries', icon: Vault },
+				{ id: 'search', label: 'Search', icon: Search },
+				{ id: 'remote', label: 'Remote Stores', icon: Database }
+			]
+		},
+		{
+			label: 'Access & Issuing',
+			tabs: [
+				{ id: 'policies', label: 'Policies', icon: FileKey },
+				{ id: 'pki', label: 'PKI', icon: Award },
+				{ id: 'jit', label: 'JIT Access', icon: Timer }
+			]
+		},
+		{
+			label: 'Administration',
+			tabs: [
+				{ id: 'api-keys', label: 'API Keys', icon: KeyRound },
+				{ id: 'access', label: 'Access/Roles', icon: Users },
+				{ id: 'security', label: 'Security', icon: Shield },
+				{ id: 'audit', label: 'Audit', icon: ScrollText }
+			]
+		}
 	];
 
 	let health = $state<Health>({ kind: 'down' });
@@ -77,7 +104,7 @@
 	let loadingVaults = $state(false);
 
 	let activeTab = $state<WorkspaceTab>('vaults');
-	let theme = $state<'dark' | 'light'>('dark');
+	let theme = $state<ThemeId>('fantasy-vault');
 	let locking = $state(false);
 	let signingOut = $state(false);
 	let announcement = $state('');
@@ -85,15 +112,18 @@
 
 	const isLocked = $derived(systemStatus?.locked ?? false);
 
-	function applyTheme(next: 'dark' | 'light') {
+	function setTheme(next: ThemeId) {
 		theme = next;
-		if (typeof document !== 'undefined') {
-			document.documentElement.classList.toggle('dark', next === 'dark');
-		}
+		applyTheme(next);
 	}
 
-	function toggleTheme() {
-		applyTheme(theme === 'dark' ? 'light' : 'dark');
+	function openSearch() {
+		activeTab = 'search';
+		queueMicrotask(() =>
+			document
+				.querySelector<HTMLInputElement>('[aria-label="Search all vaults and remote stores"]')
+				?.focus()
+		);
 	}
 
 	function announce(message: string) {
@@ -272,20 +302,11 @@
 		const shortcut = (event: KeyboardEvent) => {
 			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
 				event.preventDefault();
-				activeTab = 'search';
-				queueMicrotask(() =>
-					document
-						.querySelector<HTMLInputElement>('[aria-label="Search all vaults and remote stores"]')
-						?.focus()
-				);
+				if (phase === 'in') openSearch();
 			}
 		};
 		window.addEventListener('keydown', shortcut);
-		const prefersDark =
-			typeof window !== 'undefined' &&
-			window.matchMedia &&
-			window.matchMedia('(prefers-color-scheme: dark)').matches;
-		applyTheme(prefersDark ? 'dark' : 'light');
+		setTheme(getStoredTheme());
 		void checkHealth();
 		void checkSession();
 		return () => window.removeEventListener('keydown', shortcut);
@@ -305,19 +326,17 @@
 		{theme}
 		{locking}
 		{signingOut}
-		ontoggletheme={toggleTheme}
+		ontheme={setTheme}
+		onsearch={openSearch}
 		onlock={() => void handleLock()}
 		onsignout={() => void handleSignOut()}
 	/>
 
-	<main
-		inert={locking || signingOut}
-		class="mx-auto flex w-full max-w-7xl flex-col gap-6 px-4 py-6 sm:px-6"
-	>
+	<main inert={locking || signingOut} class="flex w-full min-w-0 flex-col">
 		<div class="sr-only" aria-live="polite" role="status">{announcement}</div>
 
 		{#if phase === 'checking'}
-			<p class="text-sm text-muted-foreground">Checking session…</p>
+			<p class="p-6 text-sm text-muted-foreground">Checking session…</p>
 		{:else if phase === 'out'}
 			{#if authFailure !== null}
 				<p class="mx-auto text-sm text-destructive" role="alert">{authFailure}</p>
@@ -343,7 +362,6 @@
 			{#if systemStatus?.locked && me}
 				<SealBanner
 					isAdmin={me.is_admin}
-					{systemStatus}
 					onunlocked={(status: SystemStatusDto) => {
 						systemStatus = status;
 						announce('Vault unlocked.');
@@ -354,92 +372,106 @@
 				/>
 			{/if}
 
-			<nav class="flex flex-wrap gap-2 border-b border-border pb-3" aria-label="Workspace sections">
-				{#each TABS as tab (tab.id)}
-					<Button
-						type="button"
-						size="sm"
-						variant={activeTab === tab.id ? 'default' : 'ghost'}
-						aria-current={activeTab === tab.id ? 'page' : undefined}
-						onclick={() => {
-							activeTab = tab.id;
-						}}
-					>
-						{tab.label}
-					</Button>
-				{/each}
-			</nav>
-
-			{#if activeTab === 'vaults'}
-				<VaultWorkspace
-					initialSecretId={searchEntry?.source_id === selectedVaultId ? searchEntry.id : null}
-					initialTrashed={searchEntry?.status === 'trashed'}
-					{vaults}
-					{selectedVaultId}
-					{loadingVaults}
-					locked={isLocked}
-					isAdmin={me?.is_admin ?? false}
-					onselectvault={(id: string | null) => {
-						searchEntry = null;
-						selectedVaultId = id;
-					}}
-					onvaultschanged={() => void loadVaultList()}
-					onannounce={announce}
-					onlocked={() => void refreshSystemStatus()}
-					onunauthorized={handleUnauthorized}
-				/>
-			{:else if activeTab === 'api-keys'}
-				<ApiKeysPanel onannounce={announce} onunauthorized={handleUnauthorized} />
-			{:else if activeTab === 'search'}
-				<GlobalSearchPanel
-					onvault={(hit: SearchHitDto) => {
-						const vault = vaults.find(
-							(item) => item.id === hit.source_id || item.slug === hit.source_name
-						);
-						if (vault) {
-							selectedVaultId = vault.id;
-							searchEntry = hit;
-							activeTab = 'vaults';
-						}
-					}}
-					onremote={(hit: SearchHitDto) => {
-						remoteHit = hit;
-						activeTab = 'remote';
-					}}
-				/>
-			{:else if activeTab === 'remote'}
-				<RemoteStoresPanel
-					initialBackend={remoteHit?.source_name ?? ''}
-					initialPath={remoteHit?.path ?? ''}
-					initialKind={remoteHit?.kind ?? 'secret'}
-				/>
-			{:else if activeTab === 'policies'}
-				<PoliciesPanel />
-			{:else if activeTab === 'pki'}
-				<PkiPanel />
-			{:else if activeTab === 'jit'}
-				<JitPanel />
-			{:else if activeTab === 'security'}
-				<SecuritySettingsPanel />
-			{:else if activeTab === 'access' && me}
-				<AccessRolesPanel
-					{me}
-					{vaults}
-					{selectedVaultId}
-					locked={isLocked}
-					onannounce={announce}
-					onlocked={() => void refreshSystemStatus()}
-					onunauthorized={handleUnauthorized}
-				/>
-			{:else if activeTab === 'audit'}
-				<AuditLogPanel
-					isAdmin={me?.is_admin ?? false}
-					{vaults}
-					locked={isLocked}
-					onlocked={() => void refreshSystemStatus()}
-					onunauthorized={handleUnauthorized}
-				/>
-			{/if}
+			<div class="flex min-w-0 flex-col lg:min-h-[calc(100vh-4rem)] lg:flex-row">
+				<nav
+					class="workspace-nav flex min-w-0 flex-nowrap overflow-x-auto border-b border-border bg-card lg:w-56 lg:shrink-0 lg:flex-col lg:overflow-x-visible lg:border-r lg:border-b-0 lg:py-4"
+					aria-label="Workspace sections"
+				>
+					{#each GROUPS as group (group.label)}
+						<div class="flex shrink-0 lg:flex-col lg:pb-4">
+							<p class="hidden px-4 py-2 text-xs font-semibold text-muted-foreground lg:block">
+								{group.label}
+							</p>
+							{#each group.tabs as tab (tab.id)}
+								<button
+									type="button"
+									class="flex shrink-0 items-center gap-2 border-b-2 border-transparent px-4 py-3 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring lg:border-b-0 lg:border-l-2 lg:py-2.5"
+									class:bg-accent={activeTab === tab.id}
+									class:text-foreground={activeTab === tab.id}
+									class:font-medium={activeTab === tab.id}
+									class:border-primary={activeTab === tab.id}
+									aria-current={activeTab === tab.id ? 'page' : undefined}
+									onclick={() => (activeTab = tab.id as WorkspaceTab)}
+								>
+									<tab.icon class="size-4" aria-hidden="true" />{tab.label}
+								</button>
+							{/each}
+						</div>
+					{/each}
+				</nav>
+				<div class="min-w-0 flex-1 p-4 sm:p-6">
+					{#if activeTab === 'vaults'}
+						<VaultWorkspace
+							initialSecretId={searchEntry?.source_id === selectedVaultId ? searchEntry.id : null}
+							initialTrashed={searchEntry?.status === 'trashed'}
+							{vaults}
+							{selectedVaultId}
+							{loadingVaults}
+							locked={isLocked}
+							isAdmin={me?.is_admin ?? false}
+							onselectvault={(id: string | null) => {
+								searchEntry = null;
+								selectedVaultId = id;
+							}}
+							onvaultschanged={() => void loadVaultList()}
+							onannounce={announce}
+							onlocked={() => void refreshSystemStatus()}
+							onunauthorized={handleUnauthorized}
+						/>
+					{:else if activeTab === 'api-keys'}
+						<ApiKeysPanel onannounce={announce} onunauthorized={handleUnauthorized} />
+					{:else if activeTab === 'search'}
+						<GlobalSearchPanel
+							onvault={(hit: SearchHitDto) => {
+								const vault = vaults.find(
+									(item) => item.id === hit.source_id || item.slug === hit.source_name
+								);
+								if (vault) {
+									selectedVaultId = vault.id;
+									searchEntry = hit;
+									activeTab = 'vaults';
+								}
+							}}
+							onremote={(hit: SearchHitDto) => {
+								remoteHit = hit;
+								activeTab = 'remote';
+							}}
+						/>
+					{:else if activeTab === 'remote'}
+						<RemoteStoresPanel
+							initialBackend={remoteHit?.source_name ?? ''}
+							initialPath={remoteHit?.path ?? ''}
+							initialKind={remoteHit?.kind ?? 'secret'}
+						/>
+					{:else if activeTab === 'policies'}
+						<PoliciesPanel />
+					{:else if activeTab === 'pki'}
+						<PkiPanel />
+					{:else if activeTab === 'jit'}
+						<JitPanel />
+					{:else if activeTab === 'security'}
+						<SecuritySettingsPanel {systemStatus} />
+					{:else if activeTab === 'access' && me}
+						<AccessRolesPanel
+							{me}
+							{vaults}
+							{selectedVaultId}
+							locked={isLocked}
+							onannounce={announce}
+							onlocked={() => void refreshSystemStatus()}
+							onunauthorized={handleUnauthorized}
+						/>
+					{:else if activeTab === 'audit'}
+						<AuditLogPanel
+							isAdmin={me?.is_admin ?? false}
+							{vaults}
+							locked={isLocked}
+							onlocked={() => void refreshSystemStatus()}
+							onunauthorized={handleUnauthorized}
+						/>
+					{/if}
+				</div>
+			</div>
 		{/if}
 	</main>
 </div>

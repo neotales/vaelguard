@@ -13,12 +13,11 @@
 
 	type Props = {
 		isAdmin: boolean;
-		systemStatus: SystemStatusDto;
 		onunlocked: (status: SystemStatusDto) => void;
 		onunauthorized: () => void;
 	};
 
-	let { isAdmin, systemStatus, onunlocked, onunauthorized }: Props = $props();
+	let { isAdmin, onunlocked, onunauthorized }: Props = $props();
 
 	let mode = $state<'passphrase' | 'kek_hex'>('passphrase');
 	let passphrase = $state('');
@@ -79,13 +78,11 @@
 	<Card.Header>
 		<div class="flex flex-wrap items-center gap-2">
 			<Badge variant="destructive">Locked</Badge>
-			<Badge variant="outline" class="font-mono text-[11px]">db:{systemStatus.db_mode}</Badge>
 		</div>
 		<Card.Title class="text-base">Server encryption key is locked</Card.Title>
 		<Card.Description>
 			{#if isAdmin}
-				Unlock the server KEK in memory to enable vault listing, secret reads, and writes. Nothing
-				is written to browser storage.
+				Unlock the vault to browse and manage entries.
 			{:else}
 				The vault server is currently locked. An administrator or owner must unlock it before vault
 				items can be accessed.
