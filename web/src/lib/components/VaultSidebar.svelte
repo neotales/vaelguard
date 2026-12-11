@@ -287,7 +287,7 @@
 								>
 									<span class="font-mono text-[10px] text-muted-foreground">
 										{#if vault.sync_seq != null}seq {vault.sync_seq} ·
-										{/if}v{vault.row_version}
+										{/if}
 									</span>
 									{#if confirmDeleteId === vault.id}
 										<div class="flex items-center gap-1">

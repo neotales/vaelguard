@@ -678,11 +678,10 @@
 				class="grid grid-cols-1 gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs sm:grid-cols-2"
 			>
 				<div>
-					<dt class="text-muted-foreground">Version / Row</dt>
+					<dt class="text-muted-foreground">Version</dt>
 					<dd class="font-mono">
-						v{detail.secret.current_version_num} (row v{detail.secret
-							.row_version}{#if detail.secret.dek_epoch != null}, DEK epoch {detail.secret
-								.dek_epoch}{/if})
+						v{detail.secret.current_version_num}{#if detail.secret.dek_epoch != null}
+							· DEK epoch {detail.secret.dek_epoch}{/if}
 					</dd>
 				</div>
 				<div>

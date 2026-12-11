@@ -34,6 +34,7 @@
 	let reading = $state(0);
 	let error = $state('');
 	let result = $state('');
+	let dirty = $state(false);
 	let secret = $state<SecretBuffer | null>(null);
 	let alive = true;
 	let generation = 0;
@@ -82,6 +83,7 @@
 		}
 		result = '';
 		error = '';
+		dirty = false;
 	}
 	async function fileChange(field: Field, input: HTMLInputElement) {
 		const previous = values[field.name];
@@ -173,6 +175,8 @@
 </script>
 
 <form
+	oninput={() => (dirty = true)}
+	onchange={() => (dirty = true)}
 	bind:this={form}
 	class="workflow-form"
 	class:workflow-danger={/^(Delete|Revoke|Reset)/.test(title)}
@@ -206,7 +210,9 @@
 							values[field.name] = e.currentTarget.value;
 						}}
 					>
-						{#each field.options as option (option)}<option value={option}>{option}</option>{/each}
+						{#each field.options as option (option)}<option value={option}>
+								{field.optionLabels?.[option] ?? option}
+							</option>{/each}
 					</select>
 				{:else if field.type === 'file' || field.type === 'textfile'}
 					<input
@@ -255,7 +261,9 @@
 		<button disabled={disabled || busy || reading > 0}>
 			{busy ? 'Working…' : reading > 0 ? 'Reading file…' : title}
 		</button>
-		<button type="button" onclick={dismiss}>Dismiss and clear</button>
+		{#if dirty || error || result || secret}
+			<button type="button" onclick={dismiss}>Dismiss and clear</button>
+		{/if}
 	</div>
 	{#if error}<p role="alert">{error}</p>{/if}
 	{#if result}<pre role="status">{result}</pre>{/if}

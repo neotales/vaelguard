@@ -42,6 +42,18 @@
 	});
 	let errors = $derived(validation.diagnostics.filter((d) => d.severity === 'error').length);
 	let warnings = $derived(validation.diagnostics.length - errors);
+	function syncScroll() {
+		if (!textarea || !pre || !gutter) return;
+		pre.scrollTop = textarea.scrollTop;
+		pre.scrollLeft = textarea.scrollLeft;
+		gutter.scrollTop = textarea.scrollTop;
+	}
+	$effect(() => {
+		const current = value;
+		void tick().then(() => {
+			if (value === current) syncScroll();
+		});
+	});
 	function update(next: string) {
 		value = next;
 		onchange?.(next);
@@ -51,9 +63,21 @@
 		textarea.focus();
 		textarea.setSelectionRange(start, end);
 		cursor = start;
+		const line = value.slice(0, start).split('\n').length - 1;
+		const top = 12 + line * 24;
+		if (top < textarea.scrollTop + 24) textarea.scrollTop = Math.max(0, top - 48);
+		else if (top + 24 > textarea.scrollTop + textarea.clientHeight - 24)
+			textarea.scrollTop = top + 72 - textarea.clientHeight;
+		await tick();
+		syncScroll();
 	}
 	function syncCursor() {
 		cursor = textarea.selectionStart;
+		const top = 12 + (value.slice(0, cursor).split('\n').length - 1) * 24;
+		if (top < textarea.scrollTop) textarea.scrollTop = Math.max(0, top - 48);
+		else if (top + 24 > textarea.scrollTop + textarea.clientHeight)
+			textarea.scrollTop = top + 72 - textarea.clientHeight;
+		syncScroll();
 	}
 	function accept(item: PolicyCompletionItem) {
 		const start = completion.replaceStart;
@@ -66,6 +90,7 @@
 		if (result.ok) {
 			update(result.text);
 			message = 'Formatted.';
+			void select(Math.min(cursor, result.text.length));
 		} else message = `Cannot format: ${result.error}`;
 	}
 	function insertRule() {
@@ -81,6 +106,7 @@
 			parsed.rules.push(createRuleSnippet());
 			update(JSON.stringify(parsed, null, 2));
 			message = 'Rule inserted.';
+			void select(Math.min(cursor, value.length));
 		} catch {
 			message = 'Insert a rule after fixing the JSON and adding a rules array.';
 		}
@@ -106,6 +132,9 @@
 			active =
 				(active + (event.key === 'ArrowDown' ? 1 : -1) + completion.items.length) %
 				completion.items.length;
+			void tick().then(() =>
+				document.getElementById(`${id}-opt-${active}`)?.scrollIntoView({ block: 'nearest' })
+			);
 		} else if (open && completion.items.length && event.key === 'Enter') {
 			event.preventDefault();
 			accept(completion.items[Math.min(active, completion.items.length - 1)]);
@@ -129,7 +158,13 @@
 
 <div class="border border-[var(--vael-border-default)] bg-[var(--vael-bg-surface)]">
 	<div class="flex flex-wrap items-center gap-2 border-b border-[var(--vael-border-default)] p-2">
-		<span id={`${id}-status`} class="flex items-center gap-1" role="status">
+		<span
+			id={`${id}-status`}
+			class="flex items-center gap-1 {errors
+				? 'text-[var(--vael-status-danger)]'
+				: 'text-[var(--vael-status-success)]'}"
+			role="status"
+		>
 			{#if errors}<AlertCircle size={16} aria-hidden="true" />{errors}
 				{errors === 1 ? 'error' : 'errors'}{:else}<CheckCircle2 size={16} aria-hidden="true" />Valid
 				schema{/if}{#if warnings}, {warnings} {warnings === 1 ? 'warning' : 'warnings'}{/if}
@@ -147,12 +182,13 @@
 				syncCursor();
 				active = 0;
 				open = !open;
+				if (open) textarea?.focus();
 			}}
 		>
 			Suggestions
 		</button>
 		<button type="button" aria-pressed={indent} onclick={() => (indent = !indent)}>
-			Tab: {indent ? 'indent' : 'focus'}
+			Indent on Tab
 		</button>
 	</div>
 	<div
@@ -161,9 +197,9 @@
 		<div
 			bind:this={gutter}
 			aria-hidden="true"
-			class="h-80 overflow-hidden bg-[var(--vael-bg-surface-2,var(--vael-bg-surface))] py-3 text-right font-mono text-xs leading-6 text-[var(--vael-text-muted)] tabular-nums"
+			class="h-80 overflow-hidden border-r border-[var(--vael-border-default)] bg-[var(--vael-bg-elevated)] py-3 text-right font-mono text-xs leading-6 text-[var(--vael-text-muted)] tabular-nums"
 		>
-			{#each lines as line, i (line)}<div
+			{#each lines.map((_, i) => i) as i (i)}<div
 					class:bg-[var(--vael-status-danger-tint)]={validation.diagnostics.some(
 						(d) => d.severity === 'error' && d.line === i + 1
 					)}
@@ -179,12 +215,16 @@
 				class="pointer-events-none absolute inset-0 m-0 h-80 overflow-hidden p-3 font-mono text-xs leading-6 whitespace-pre">{#each lines as line, i (i)}{#each line as token (token.start)}<span
 							class={tokenClass(token.kind)}>{token.text}</span
 						>{/each}{#if i < lines.length - 1}{newline}{/if}{/each}</pre>
+			<!-- svelte-ignore a11y_role_supports_aria_props_implicit -->
 			<textarea
 				bind:this={textarea}
 				{name}
 				{disabled}
 				aria-label="Policy document JSON"
 				aria-describedby={`${id}-status ${id}-diagnostics`}
+				aria-expanded={open && completion.items.length > 0}
+				aria-controls={open && completion.items.length > 0 ? `${id}-suggestions` : undefined}
+				aria-activedescendant={open && completion.items[active] ? `${id}-opt-${active}` : undefined}
 				{value}
 				spellcheck={false}
 				autocomplete="off"
@@ -195,11 +235,7 @@
 					syncCursor();
 					active = 0;
 				}}
-				onscroll={() => {
-					pre.scrollTop = textarea.scrollTop;
-					pre.scrollLeft = textarea.scrollLeft;
-					gutter.scrollTop = textarea.scrollTop;
-				}}
+				onscroll={syncScroll}
 				onkeyup={syncCursor}
 				onclick={syncCursor}
 				onselect={syncCursor}
@@ -214,6 +250,7 @@
 			</p>{/if}
 		{#if message}<p role="status">{message}</p>{/if}
 		{#if open}<div
+				id={`${id}-suggestions`}
 				role="listbox"
 				aria-label="Policy suggestions"
 				class="my-2 max-h-48 overflow-auto"
@@ -221,8 +258,10 @@
 				{#each completion.items as item, i (item.label)}<button
 						type="button"
 						role="option"
+						id={`${id}-opt-${i}`}
 						aria-selected={i === active}
 						class="block w-full text-left"
+						class:active-suggestion={i === active}
 						onmousedown={(e) => e.preventDefault()}
 						onclick={() => accept(item)}
 					>
