@@ -680,8 +680,9 @@
 				<div>
 					<dt class="text-muted-foreground">Version / Row</dt>
 					<dd class="font-mono">
-						v{detail.secret.current_version_num} (row v{detail.secret.row_version}, DEK epoch {detail
-							.secret.dek_epoch})
+						v{detail.secret.current_version_num} (row v{detail.secret
+							.row_version}{#if detail.secret.dek_epoch != null}, DEK epoch {detail.secret
+								.dek_epoch}{/if})
 					</dd>
 				</div>
 				<div>
@@ -1226,11 +1227,11 @@
 								}}
 								class="h-7 w-full max-w-full min-w-0 rounded-md border border-input bg-background px-2 text-xs"
 							>
-								<option value="cert_key">cert_key</option>
-								<option value="login_ssh_key">login_ssh_key</option>
-								<option value="passphrase">passphrase</option>
-								<option value="login_passkey">login_passkey</option>
-								<option value="rotates_with">rotates_with</option>
+								<option value="cert_key">Certificate key</option>
+								<option value="login_ssh_key">Login SSH key</option>
+								<option value="passphrase">Passphrase</option>
+								<option value="login_passkey">Login passkey</option>
+								<option value="rotates_with">Rotates with</option>
 							</select>
 						</div>
 						<div class="flex min-w-0 flex-1 flex-col gap-1">

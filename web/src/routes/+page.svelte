@@ -30,7 +30,7 @@
 		Shield,
 		ScrollText
 	} from '@lucide/svelte';
-	import { applyTheme, getStoredTheme, type ThemeId } from '#lib/theme';
+	import { applyTheme, getStoredTheme, VAEL_THEMES, type ThemeId } from '#lib/theme';
 	import VaultWorkspace from '#lib/components/VaultWorkspace.svelte';
 	import { parseHealth, type Health } from '#lib/health';
 	import {
@@ -307,9 +307,22 @@
 		};
 		window.addEventListener('keydown', shortcut);
 		setTheme(getStoredTheme());
+		const observer = new MutationObserver(() => {
+			const current = VAEL_THEMES.find(
+				(entry) => entry.id === document.documentElement.dataset.vaelTheme
+			);
+			if (current) theme = current.id;
+		});
+		observer.observe(document.documentElement, {
+			attributes: true,
+			attributeFilter: ['data-vael-theme']
+		});
 		void checkHealth();
 		void checkSession();
-		return () => window.removeEventListener('keydown', shortcut);
+		return () => {
+			window.removeEventListener('keydown', shortcut);
+			observer.disconnect();
+		};
 	});
 </script>
 

@@ -146,7 +146,7 @@
 				>
 					{String(item.title ?? item.path ?? item.id)}
 				</button>
-			</li>{/each}
+			</li>{:else}<li>{selected ? 'No items found.' : 'Choose a store to list items.'}</li>{/each}
 	</ul>
 	{#if selected}
 		<label>Item path <input bind:value={path} oninput={hide} /></label>

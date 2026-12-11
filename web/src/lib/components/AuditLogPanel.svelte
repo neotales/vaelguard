@@ -135,7 +135,7 @@
 			<p class="text-sm text-muted-foreground">No audit events recorded for this filter.</p>
 		{:else}
 			<div class="overflow-x-auto">
-				<table class="w-full border-collapse text-left text-xs">
+				<table class="w-full border-collapse text-left text-xs tabular-nums">
 					<thead>
 						<tr class="border-b border-border text-muted-foreground">
 							<th class="py-2 pr-3 font-medium">Seq</th>

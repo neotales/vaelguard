@@ -40,6 +40,13 @@
 	flex-direction: column;
 	gap: 1rem;
 	min-width: 0;
+	max-width: 68rem;
+}
+.workflow-wide {
+	max-width: none;
+}
+.workflow > button {
+	align-self: flex-start;
 }
 .workflow h2 {
 	font-size: 1.2rem;
@@ -57,6 +64,7 @@
 .workflow li {
 	padding-block: 0.6rem;
 	border-bottom: 1px solid var(--border);
+	font-variant-numeric: tabular-nums;
 }
 .workflow-form {
 	display: flex;
@@ -85,6 +93,7 @@
 	border: 1px solid var(--border);
 	border-radius: 0.25rem;
 	color: var(--foreground);
+	background: var(--vael-bg-input);
 	max-width: 100%;
 }
 .workflow textarea {
@@ -148,6 +157,12 @@
 	background: var(--muted);
 	font-size: 0.8rem;
 }
+.workflow .code-editor pre {
+	background: transparent;
+}
+.workflow .code-editor textarea {
+	box-shadow: none;
+}
 .workflow [role='alert'] {
 	color: var(--destructive);
 }
@@ -167,6 +182,7 @@
 	--vael-bg-surface: #171310;
 	--vael-bg-elevated: #221c17;
 	--vael-bg-sunken: #080605;
+	--vael-bg-input: #080605;
 	--vael-border-subtle: #261f18;
 	--vael-border-default: #3a3026;
 	--vael-border-strong: #524436;
@@ -198,6 +214,7 @@
 	--vael-bg-surface: #ffffff;
 	--vael-bg-elevated: #efeae0;
 	--vael-bg-sunken: #e6dfd2;
+	--vael-bg-input: #faf8f4;
 	--vael-border-subtle: #e6dfd2;
 	--vael-border-default: #c9beb0;
 	--vael-border-strong: #a59785;
@@ -227,6 +244,7 @@
 	--vael-bg-surface: #13111c;
 	--vael-bg-elevated: #1c1829;
 	--vael-bg-sunken: #07060b;
+	--vael-bg-input: #07060b;
 	--vael-border-default: #393152;
 	--vael-text-primary: #f5f3ff;
 	--vael-text-muted: #a499c2;
@@ -245,6 +263,7 @@
 	--vael-bg-surface: #ffffff;
 	--vael-bg-elevated: #f3f0fa;
 	--vael-bg-sunken: #ede8f7;
+	--vael-bg-input: #fcfbff;
 	--vael-border-default: #cfc6e6;
 	--vael-border-subtle: #ede8f7;
 	--vael-border-strong: #5e537a;
@@ -273,6 +292,7 @@
 	--vael-bg-surface: #141110;
 	--vael-bg-elevated: #1c1917;
 	--vael-bg-sunken: #080706;
+	--vael-bg-input: #080706;
 	--vael-border-default: #292524;
 	--vael-text-primary: #fafaf9;
 	--vael-text-muted: #a8a29e;
@@ -285,6 +305,7 @@
 	--vael-bg-surface: #0a1912;
 	--vael-bg-elevated: #122a1e;
 	--vael-bg-sunken: #030906;
+	--vael-bg-input: #030906;
 	--vael-border-default: #1e4230;
 	--vael-text-primary: #e7f4ec;
 	--vael-text-muted: #92b49f;
@@ -301,6 +322,7 @@
 	--vael-bg-surface: #111215;
 	--vael-bg-elevated: #1d1f24;
 	--vael-bg-sunken: #060608;
+	--vael-bg-input: #060608;
 	--vael-border-default: #2a2d36;
 	--vael-border-subtle: #1d1f24;
 	--vael-border-strong: #9da3b0;
@@ -324,6 +346,7 @@
 	--vael-bg-surface: #0d0d0d;
 	--vael-bg-elevated: #171717;
 	--vael-bg-sunken: #000000;
+	--vael-bg-input: #000000;
 	--vael-border-subtle: #ffffff;
 	--vael-border-default: #ffffff;
 	--vael-border-strong: #ffffff;
@@ -345,6 +368,7 @@
 	--vael-bg-surface: #f4f4f5;
 	--vael-bg-elevated: #f4f4f5;
 	--vael-bg-sunken: #ffffff;
+	--vael-bg-input: #ffffff;
 	--vael-border-subtle: #000000;
 	--vael-border-default: #000000;
 	--vael-border-strong: #000000;
@@ -399,7 +423,7 @@
 	--muted: var(--vael-bg-sunken);
 	--destructive: var(--vael-status-danger);
 	--ring: var(--vael-focus-ring);
-	--field-background: var(--vael-bg-sunken);
+	--field-background: var(--vael-bg-input);
 }
 
 @theme inline {

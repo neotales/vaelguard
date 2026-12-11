@@ -22,10 +22,7 @@
 				try {
 					id = localStorage.getItem('vael-theme');
 				} catch {}
-				if (dark.indexOf(id) === -1 && light.indexOf(id) === -1)
-					id = matchMedia('(prefers-color-scheme: light)').matches
-						? 'parchment-vault'
-						: 'fantasy-vault';
+				if (dark.indexOf(id) === -1 && light.indexOf(id) === -1) id = 'fantasy-vault';
 				const mode = dark.indexOf(id) !== -1 ? 'dark' : 'light';
 				const root = document.documentElement;
 				root.dataset.vaelTheme = id;

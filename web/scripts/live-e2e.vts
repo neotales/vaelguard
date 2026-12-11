@@ -29,6 +29,19 @@ const pending = new Map();
 let serverLogBytes = 0;
 let serverSpawnFailed = false;
 const securityErrors = [];
+let evaluate;
+
+async function removeHome() {
+	for (let attempt = 0; attempt < 8; attempt++) {
+		try {
+			await rm(home, { recursive: true, force: true });
+			return;
+		} catch (error) {
+			if (!['ENOTEMPTY', 'EBUSY'].includes(error.code) || attempt === 7) throw error;
+			await new Promise((accept) => setTimeout(accept, 150));
+		}
+	}
+}
 
 try {
 	// Always rebuild: include_dir must embed the current web/build, not stale assets.
@@ -195,7 +208,7 @@ try {
 				window.cspViolations.push({directive: event.effectiveDirective, blocked: event.blockedURI});
 			});`
 	});
-	async function evaluate(expression) {
+	evaluate = async function (expression) {
 		const result = await cdp('Runtime.evaluate', {
 			expression,
 			awaitPromise: true,
@@ -203,7 +216,7 @@ try {
 		});
 		if (result.exceptionDetails) throw Error('Browser evaluation failed (details withheld)');
 		return result.result.value;
-	}
+	};
 	async function wait(expression, label) {
 		const completed = await evaluate(`(async () => {
 			const deadline = Date.now() + 10000;
@@ -316,6 +329,10 @@ try {
 		`document.body.textContent.includes('Bindings for live-browser-admin')`,
 		'persisted named policy'
 	);
+	await click('Edit JSON (Schema + IntelliSense)');
+	await wait(`document.querySelector('.code-editor textarea') && document.querySelector('[aria-label="Policy schema diagnostics"]')`, 'policy editor and diagnostics');
+	assert.ok(await evaluate(`document.querySelector('.code-editor textarea').value.includes('"rules"')`), 'Policy editor document missing');
+	assert.deepEqual(await evaluate('window.cspViolations'), [], 'policy editor CSP violations');
 	await click('Remote Stores', 'nav button');
 	await wait(`document.querySelector('[aria-label="Remote stores"]')`, 'remote stores');
 	await click('PKI', 'nav button');
@@ -394,11 +411,18 @@ try {
 		`Live E2E passed: login, vault/secret create/reveal, global search, named policy, remote stores, root X.509 and SSH CAs, JIT and security; ${requests.length} real API responses; zero console errors, page errors, or unexpected API failures.`
 	);
 } catch (error) {
+	let cspViolations;
+	try {
+		cspViolations = await evaluate?.('window.cspViolations');
+	} catch {
+		cspViolations = 'unavailable';
+	}
 	console.error('Live E2E diagnostics:', {
 		failures,
 		exceptions,
 		consoleErrors,
 		securityErrors,
+		cspViolations,
 		requests
 	});
 	throw error;
@@ -406,7 +430,7 @@ try {
 	for (const callback of pending.values()) clearTimeout(callback.timeout);
 	socket?.close();
 	const cleanup = await Promise.allSettled([stopProcess(browser), stopProcess(server)]);
-	await rm(home, { recursive: true, force: true });
+	await removeHome();
 	assert.ok(
 		cleanup.every((result) => result.status === 'fulfilled'),
 		'Child cleanup failed'

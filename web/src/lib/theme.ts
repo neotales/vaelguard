@@ -25,9 +25,7 @@ export function getStoredTheme(): ThemeId {
 	} catch {
 		// Storage can be unavailable in private browsing.
 	}
-	return window.matchMedia('(prefers-color-scheme: light)').matches
-		? 'parchment-vault'
-		: 'fantasy-vault';
+	return 'fantasy-vault';
 }
 
 export function applyTheme(id: ThemeId): void {
