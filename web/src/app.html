@@ -7,6 +7,38 @@
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">
+		<script>
+			(() => {
+				const dark = [
+					'fantasy-vault',
+					'obsidian-amethyst',
+					'obsidian-forge',
+					'shades-of-jade',
+					'obsidian-silver',
+					'high-contrast-dark'
+				];
+				const light = ['parchment-vault', 'alabaster-amethyst', 'high-contrast-light'];
+				let id;
+				try {
+					id = localStorage.getItem('vael-theme');
+				} catch {}
+				if (dark.indexOf(id) === -1 && light.indexOf(id) === -1)
+					id = matchMedia('(prefers-color-scheme: light)').matches
+						? 'parchment-vault'
+						: 'fantasy-vault';
+				const mode = dark.indexOf(id) !== -1 ? 'dark' : 'light';
+				const root = document.documentElement;
+				root.dataset.vaelTheme = id;
+				root.dataset.theme = mode;
+				root.classList.toggle('dark', mode === 'dark');
+				new MutationObserver(() => {
+					const currentMode = root.classList.contains('dark') ? 'dark' : 'light';
+					if (root.dataset.theme === currentMode) return;
+					root.dataset.vaelTheme = currentMode === 'dark' ? 'fantasy-vault' : 'parchment-vault';
+					root.dataset.theme = currentMode;
+				}).observe(root, { attributes: true, attributeFilter: ['class'] });
+			})();
+		</script>
 		<div class="contents">%sveltekit.body%</div>
 	</body>
 </html>
