@@ -16,6 +16,7 @@ const root = resolve('build');
 const artifacts = resolve('.svelte-kit/ui-smoke');
 await mkdir(artifacts, { recursive: true });
 const requests = [];
+let signedOut = false;
 const policyRows = [];
 const agentPolicies = [];
 const vault = {
@@ -148,6 +149,10 @@ const server = createServer(async (req, res) => {
 			if (req.method !== 'GET') assert.equal(req.headers['x-csrf-token'], 'synthetic-csrf');
 			res.setHeader('set-cookie', 'neotales.csrf=synthetic-csrf; Path=/; SameSite=Strict');
 			res.setHeader('content-type', 'application/json');
+			if (url.pathname === '/session' && signedOut) {
+				res.writeHead(401).end('{}');
+				return;
+			}
 			res.end(JSON.stringify(fixture(url.pathname, req.method, body)));
 			return;
 		}
@@ -283,6 +288,45 @@ try {
 		await evaluate(`smoke.form('Save policy').elements.namedItem('name').value`),
 		'test-policy'
 	);
+	await evaluate(`(async () => {
+		[...document.querySelectorAll('button')].find(b => b.textContent.includes('Edit JSON')).click();
+		for (let i = 0; i < 100 && !document.querySelector('.code-editor textarea'); i++) await smoke.settle();
+	})()`);
+	assert.equal(await evaluate(`!!document.querySelector('.code-editor textarea')`), true);
+	assert.match(
+		await evaluate(`document.getElementById(document.querySelector('.code-editor textarea').getAttribute('aria-describedby').split(' ')[0]).textContent`),
+		/Valid/
+	);
+	const validPolicy = await evaluate(`document.querySelector('.code-editor textarea').value`);
+	await evaluate(`(async () => {
+		const input = document.querySelector('.code-editor textarea');
+		input.value = '{}'; input.dispatchEvent(new Event('input', { bubbles: true }));
+		input.focus(); input.setSelectionRange(1, 1); input.dispatchEvent(new Event('select'));
+		[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Suggestions').click();
+		await smoke.settle();
+	})()`);
+	assert.equal(await evaluate(`!!document.querySelector('[role="listbox"] [role="option"]')`), true);
+	await evaluate(`(async () => {
+		const input = document.querySelector('.code-editor textarea');
+		input.value = '{'; input.dispatchEvent(new Event('input', { bubbles: true }));
+		await smoke.settle();
+	})()`);
+	assert.match(
+		await evaluate(`document.querySelector('[aria-label="Policy schema diagnostics"]').textContent`),
+		/error/i
+	);
+	await evaluate(`(async () => {
+		const input = document.querySelector('.code-editor textarea');
+		input.value = JSON.stringify(JSON.parse(${JSON.stringify(validPolicy)}));
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Format').click();
+		await smoke.settle();
+	})()`);
+	assert.match(await evaluate(`document.querySelector('.code-editor textarea').value`), /\n/);
+	assert.match(
+		await evaluate(`document.getElementById(document.querySelector('.code-editor textarea').getAttribute('aria-describedby').split(' ')[0]).textContent`),
+		/Valid/
+	);
 	await evaluate(
 		`(async () => { await smoke.tab('Remote Stores'); await smoke.select('Store','test-store'); document.querySelector('.workflow li button').click(); await smoke.settle(); [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Reveal value').click(); await smoke.settle(); })()`
 	);
@@ -325,26 +369,103 @@ try {
 		'vgc_synthetic_test_token'
 	);
 	await evaluate(`smoke.form('Issue agent token').querySelector('button[type="button"]').click()`);
-	for (const [width, theme] of [
-		[1440, 'dark'],
-		[390, 'light']
-	]) {
+	for (const width of [1440, 390]) {
 		await cdp('Emulation.setDeviceMetricsOverride', {
 			width,
 			height: 1000,
 			deviceScaleFactor: 1,
 			mobile: width < 500
 		});
-		await evaluate(
-			`document.documentElement.classList.toggle('dark', ${theme === 'dark'}); smoke.settle()`
-		);
-		assert.equal(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), true);
-		const shot = await cdp('Page.captureScreenshot', { format: 'png' });
-		await writeFile(`${artifacts}/${theme}-${width}.png`, Buffer.from(shot.data, 'base64'));
+		for (const theme of ['fantasy-vault', 'parchment-vault', 'high-contrast-dark']) {
+			await evaluate(`(async () => {
+				const select = document.querySelector('[aria-label="Color theme"]');
+				select.value = ${JSON.stringify(theme)};
+				select.dispatchEvent(new Event('change', { bubbles: true }));
+				await smoke.settle();
+			})()`);
+			assert.equal(await evaluate(`document.documentElement.dataset.vaelTheme`), theme);
+			assert.equal(await evaluate(`document.documentElement.scrollWidth <= innerWidth`), true);
+		}
+	}
+	if (process.env.UI_SCREENSHOT_DIR) {
+		const directory = resolve(process.env.UI_SCREENSHOT_DIR);
+		await mkdir(directory, { recursive: true });
+		async function screenshot(name, width, theme) {
+			await cdp('Emulation.setDeviceMetricsOverride', {
+				width,
+				height: 1000,
+				deviceScaleFactor: 1,
+				mobile: width < 500
+			});
+			await evaluate(`(async () => {
+				const select = document.querySelector('[aria-label="Color theme"]');
+				if (select) {
+					select.value = ${JSON.stringify(theme)};
+					select.dispatchEvent(new Event('change', { bubbles: true }));
+				} else {
+					localStorage.setItem('vael-theme', ${JSON.stringify(theme)});
+					location.reload();
+				}
+				await smoke.settle();
+			})()`);
+			const shot = await cdp('Page.captureScreenshot', {
+				format: 'png',
+				captureBeyondViewport: true
+			});
+			await writeFile(resolve(directory, name), Buffer.from(shot.data, 'base64'));
+		}
+		await evaluate(`smoke.tab('Vaults & Entries')`);
+		await screenshot('vaults-dark-1440.png', 1440, 'fantasy-vault');
+		await screenshot('vaults-light-390.png', 390, 'parchment-vault');
+		await evaluate(`smoke.tab('Search')`);
+		await screenshot('search-dark-1440.png', 1440, 'fantasy-vault');
+		await evaluate(`(async () => {
+			await smoke.tab('Policies');
+			[...document.querySelectorAll('button')].find(b => b.textContent.includes('Edit JSON')).click();
+			for (let i = 0; i < 100 && !document.querySelector('.code-editor textarea'); i++) await smoke.settle();
+			const input = document.querySelector('.code-editor textarea');
+			input.value = ${JSON.stringify(validPolicy)}; input.dispatchEvent(new Event('input', { bubbles: true }));
+			const cursor = input.value.indexOf('"allow"') + 2;
+			input.focus(); input.setSelectionRange(cursor, cursor); input.dispatchEvent(new Event('select'));
+			[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Suggestions').click();
+			await smoke.settle();
+		})()`);
+		assert.equal(await evaluate(`!!document.querySelector('[role="listbox"] [role="option"]')`), true);
+		await screenshot('policies-editor-dark-1440.png', 1440, 'fantasy-vault');
+		await screenshot('policies-editor-light-390.png', 390, 'parchment-vault');
+		await evaluate(`smoke.tab('Remote Stores')`);
+		await screenshot('remote-stores-dark-1440.png', 1440, 'fantasy-vault');
+		await evaluate(`smoke.tab('PKI')`);
+		await screenshot('pki-dark-1440.png', 1440, 'fantasy-vault');
+		await evaluate(`smoke.tab('Security')`);
+		await screenshot('security-dark-1440.png', 1440, 'fantasy-vault');
+		await screenshot('security-hc-dark-1440.png', 1440, 'high-contrast-dark');
+		signedOut = true;
+		await evaluate(`localStorage.setItem('vael-theme', 'fantasy-vault')`);
+		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
+		await evaluate(`new Promise((resolve, reject) => {
+			let frames = 0;
+			function check() { if (document.body.textContent.includes('Sign in to Vaelguard')) resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
+			check();
+		})`);
+		const darkShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
+		await writeFile(resolve(directory, 'signin-dark-1440.png'), Buffer.from(darkShot.data, 'base64'));
+		await cdp('Emulation.setDeviceMetricsOverride', {
+			width: 390, height: 1000, deviceScaleFactor: 1, mobile: true
+		});
+		await evaluate(`localStorage.setItem('vael-theme', 'parchment-vault')`);
+		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
+		await evaluate(`new Promise((resolve, reject) => {
+			let frames = 0;
+			function check() { if (document.body.textContent.includes('Sign in to Vaelguard') && document.documentElement.dataset.vaelTheme === 'parchment-vault') resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
+			check();
+		})`);
+		const lightShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
+		await writeFile(resolve(directory, 'signin-light-390.png'), Buffer.from(lightShot.data, 'base64'));
 	}
 	assert.deepEqual(exceptions, []);
 	console.log(
-		`Browser smoke passed: search shortcut and native/remote navigation, policy create/edit hydration, remote reveal, X.509 issuance, JIT issuance, MFA enrollment/recovery/dismissal; ${requests.length} fixture requests; two responsive screenshots; no runtime exceptions.`
+		`Browser smoke passed: search, policy editor, remote reveal, X.509, JIT and security workflows; ${requests.length} fixture requests; no runtime exceptions.`
 	);
 } finally {
 	socket?.close();

@@ -155,11 +155,13 @@
 			Tab: {indent ? 'indent' : 'focus'}
 		</button>
 	</div>
-	<div class="code-editor grid grid-cols-[3rem_1fr]">
+	<div
+		class="code-editor grid grid-cols-[3rem_1fr] border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] focus-within:ring-2 focus-within:ring-[var(--vael-focus-ring)]"
+	>
 		<div
 			bind:this={gutter}
 			aria-hidden="true"
-			class="h-80 overflow-hidden py-3 text-right font-mono text-xs leading-6 text-[var(--vael-text-muted)] tabular-nums"
+			class="h-80 overflow-hidden bg-[var(--vael-bg-surface-2,var(--vael-bg-surface))] py-3 text-right font-mono text-xs leading-6 text-[var(--vael-text-muted)] tabular-nums"
 		>
 			{#each lines as line, i (line)}<div
 					class:bg-[var(--vael-status-danger-tint)]={validation.diagnostics.some(
@@ -187,7 +189,7 @@
 				spellcheck={false}
 				autocomplete="off"
 				wrap="off"
-				class="relative block h-80 w-full resize-none overflow-auto !border-0 !bg-transparent !p-3 !font-mono !text-xs !leading-6 whitespace-pre !text-transparent caret-[var(--vael-accent-solid)] outline-none focus-visible:ring-2 focus-visible:ring-[var(--vael-focus-ring)]"
+				class="relative block h-80 w-full resize-none overflow-auto !border-0 !bg-transparent !p-3 !font-mono !text-xs !leading-6 whitespace-pre !text-transparent caret-[var(--vael-accent-solid)] !outline-none focus-visible:!ring-0 focus-visible:!outline-none"
 				oninput={(e) => {
 					update(e.currentTarget.value);
 					syncCursor();
@@ -224,7 +226,8 @@
 						onmousedown={(e) => e.preventDefault()}
 						onclick={() => accept(item)}
 					>
-						<strong>{item.label}</strong> · {item.kind} — {item.detail}<span class="block">
+						<strong class="font-mono">{item.label}</strong> · {item.kind}{#if item.detail && item.detail !== item.documentation}
+							— {item.detail}{/if}<span class="block">
 							{item.documentation}
 						</span>
 					</button>{:else}<p>No suggestions at the cursor.</p>{/each}

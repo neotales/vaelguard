@@ -51,7 +51,7 @@
 				<kbd class="ml-2 text-muted-foreground">⌘K</kbd>
 			</Button>
 		{/if}
-		<div class="ml-auto flex flex-wrap items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2 sm:ml-auto">
 			{#if me}
 				<span class="text-xs text-muted-foreground" title={me.user_id}>
 					{userEmail ?? `${me.user_id.slice(0, 8)}…${me.user_id.slice(-4)}`} · {me.is_admin

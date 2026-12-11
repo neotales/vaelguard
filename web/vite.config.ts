@@ -39,6 +39,7 @@ const API_PATHS = [
 const apiProxy = Object.fromEntries(API_PATHS.map((path) => [path, { target: API_TARGET }]));
 
 export default defineConfig({
+	build: { assetsInlineLimit: 0 },
 	plugins: [
 		tailwindcss(),
 		sveltekit({

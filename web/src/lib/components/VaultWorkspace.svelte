@@ -241,7 +241,9 @@
 									{selectedVault.slug}
 								</Badge>
 								<Badge variant="secondary" class="text-[11px]">
-									{selectedVault.encryption_mode}
+									{selectedVault.encryption_mode === 'server_sealed'
+										? 'Server-sealed'
+										: 'Client E2EE'}
 								</Badge>
 							</div>
 							{#if selectedVault.description}

@@ -266,9 +266,11 @@
 							>
 								<div class="flex items-center justify-between gap-2">
 									<span class="truncate text-sm font-medium">{vault.name}</span>
-									<Badge variant={selected ? 'default' : 'outline'} class="text-[10px]">
-										{vault.vault_kind}
-									</Badge>
+									{#if vault.vault_kind}
+										<Badge variant={selected ? 'default' : 'outline'} class="text-[10px]">
+											{vault.vault_kind === 'shared' ? 'Shared' : 'Personal'}
+										</Badge>
+									{/if}
 								</div>
 								<div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
 									<code class="truncate">{vault.slug}</code>
@@ -284,7 +286,8 @@
 									class="flex items-center justify-between border-t border-border/60 px-3 py-1.5"
 								>
 									<span class="font-mono text-[10px] text-muted-foreground">
-										seq {vault.sync_seq} · v{vault.row_version}
+										{#if vault.sync_seq != null}seq {vault.sync_seq} ·
+										{/if}v{vault.row_version}
 									</span>
 									{#if confirmDeleteId === vault.id}
 										<div class="flex items-center gap-1">

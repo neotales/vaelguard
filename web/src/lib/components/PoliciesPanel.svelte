@@ -147,13 +147,17 @@
 	});
 </script>
 
-<section class="workflow" aria-label="Access policies">
+<section class="workflow workflow-wide" aria-label="Access policies">
 	<header class="mb-5 flex flex-wrap items-start justify-between gap-4">
 		<div>
 			<h2>Access policies</h2>
 			<p>Named rules enforced across native vaults and proxied remote stores.</p>
 		</div>
-		<button type="button" onclick={newPolicy}>
+		<button
+			class="inline-flex items-center gap-1.5 whitespace-nowrap"
+			type="button"
+			onclick={newPolicy}
+		>
 			<Plus size={16} aria-hidden="true" /> New policy
 		</button>
 	</header>
@@ -165,11 +169,15 @@
 		>
 			<h3>Policies</h3>
 			<ul>
-				{#each rows as row (row.id)}<li class="border-b border-[var(--vael-border-subtle)] py-2">
+				{#each rows as row (row.id)}<li
+						class="my-2 rounded-lg border p-2 {selected?.id === row.id
+							? 'border-[var(--vael-accent-solid)] bg-[var(--vael-accent-tint)]'
+							: 'border-[var(--vael-border-default)]'}"
+					>
 						<button
 							type="button"
 							aria-pressed={selected?.id === row.id}
-							class:bg-[var(--vael-accent-tint)]={selected?.id === row.id}
+							class="w-full text-left"
 							onclick={() => void choose(row)}
 						>
 							{row.name}
@@ -177,15 +185,17 @@
 						<p class="tabular-nums">
 							{row.status} · priority {row.priority} · version {row.row_version}
 						</p>
-						{#if revokeId === row.id}<span>Revoke {row.name}?</span>
-							<button type="button" onclick={() => void remove(row)}>Confirm revoke</button>
-							<button type="button" onclick={() => (revokeId = '')}>Cancel</button>{:else}<button
-								type="button"
-								disabled={row.status !== 'active'}
-								onclick={() => (revokeId = row.id)}
-							>
-								Revoke
-							</button>{/if}
+						<div class="flex flex-wrap items-center justify-end gap-1">
+							{#if revokeId === row.id}<span>Revoke {row.name}?</span>
+								<button type="button" onclick={() => void remove(row)}>Confirm revoke</button>
+								<button type="button" onclick={() => (revokeId = '')}>Cancel</button>{:else}<button
+									type="button"
+									disabled={row.status !== 'active'}
+									onclick={() => (revokeId = row.id)}
+								>
+									Revoke
+								</button>{/if}
+						</div>
 					</li>{:else}<li>No policies yet.</li>{/each}
 			</ul>
 		</aside>

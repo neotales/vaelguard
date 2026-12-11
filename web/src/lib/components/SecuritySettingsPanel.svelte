@@ -109,63 +109,71 @@
 	{/if}
 	{#if error}<p role="alert">{error}</p>{/if}
 	<h3>KEK and quorum</h3>
-	<WorkflowForm
-		title="Rotate KEK"
-		confirm="Rewrap all key slots with the new KEK?"
-		fields={[
-			{ name: 'current_kek_hex', label: 'Current KEK (64 hexadecimal characters)', type: 'secret' },
-			{ name: 'new_kek_hex', label: 'New KEK (64 hexadecimal characters)', type: 'secret' },
-			{ name: 'new_kek_id', label: 'New KEK ID', optional: true }
-		]}
-		submit={(body) => workflowRequest('system/rotate-kek', 'POST', body)}
-	/>
-	<WorkflowForm
-		title="Initialize Shamir quorum"
-		sensitive
-		confirm="Initialize quorum and display recovery shares once?"
-		fields={[
-			{ name: 'threshold', label: 'Required shares', type: 'number', min: 2, max: 255, value: 2 },
-			{ name: 'total_shares', label: 'Total shares', type: 'number', min: 2, max: 255, value: 3 },
-			{
-				name: 'kek_hex',
-				label: 'KEK hex (omit when server is unlocked)',
-				type: 'secret',
-				optional: true
-			}
-		]}
-		submit={(body) => workflowRequest('system/quorum/init', 'POST', body)}
-	/>
-	<WorkflowForm
-		title="Submit unlock share"
-		fields={[
-			{ name: 'share', label: 'Share', type: 'secret' },
-			{ name: 'kek_id', label: 'KEK ID', optional: true }
-		]}
-		submit={(body) => workflowRequest('system/quorum/share', 'POST', body)}
-	/>
-	<WorkflowForm
-		title="Reset quorum"
-		confirm="Clear the quorum configuration and all submitted shares?"
-		submit={() => workflowRequest('system/quorum/reset', 'POST')}
-	/>
+	<div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+		<WorkflowForm
+			title="Rotate KEK"
+			confirm="Rewrap all key slots with the new KEK?"
+			fields={[
+				{
+					name: 'current_kek_hex',
+					label: 'Current KEK (64 hexadecimal characters)',
+					type: 'secret'
+				},
+				{ name: 'new_kek_hex', label: 'New KEK (64 hexadecimal characters)', type: 'secret' },
+				{ name: 'new_kek_id', label: 'New KEK ID', optional: true }
+			]}
+			submit={(body) => workflowRequest('system/rotate-kek', 'POST', body)}
+		/>
+		<WorkflowForm
+			title="Initialize Shamir quorum"
+			sensitive
+			confirm="Initialize quorum and display recovery shares once?"
+			fields={[
+				{ name: 'threshold', label: 'Required shares', type: 'number', min: 2, max: 255, value: 2 },
+				{ name: 'total_shares', label: 'Total shares', type: 'number', min: 2, max: 255, value: 3 },
+				{
+					name: 'kek_hex',
+					label: 'KEK hex (omit when server is unlocked)',
+					type: 'secret',
+					optional: true
+				}
+			]}
+			submit={(body) => workflowRequest('system/quorum/init', 'POST', body)}
+		/>
+		<WorkflowForm
+			title="Submit unlock share"
+			fields={[
+				{ name: 'share', label: 'Share', type: 'secret' },
+				{ name: 'kek_id', label: 'KEK ID', optional: true }
+			]}
+			submit={(body) => workflowRequest('system/quorum/share', 'POST', body)}
+		/>
+		<WorkflowForm
+			title="Reset quorum"
+			confirm="Clear the quorum configuration and all submitted shares?"
+			submit={() => workflowRequest('system/quorum/reset', 'POST')}
+		/>
+	</div>
 	<h3>Authenticator</h3>
-	<WorkflowForm
-		title="Enroll TOTP"
-		sensitive
-		secretField="otpauth_uri"
-		submit={() => workflowRequest('mfa/enroll', 'POST')}
-	/>
-	<WorkflowForm
-		title="Confirm TOTP"
-		fields={[{ name: 'code', label: 'Authenticator code', type: 'secret' }]}
-		submit={(body) => workflowRequest('mfa/confirm', 'POST', body)}
-	/>
-	<WorkflowForm
-		title="Issue recovery code"
-		sensitive
-		secretField="recovery_code"
-		submit={() => workflowRequest('mfa/recovery', 'POST')}
-	/>
+	<div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
+		<WorkflowForm
+			title="Enroll TOTP"
+			sensitive
+			secretField="otpauth_uri"
+			submit={() => workflowRequest('mfa/enroll', 'POST')}
+		/>
+		<WorkflowForm
+			title="Confirm TOTP"
+			fields={[{ name: 'code', label: 'Authenticator code', type: 'secret' }]}
+			submit={(body) => workflowRequest('mfa/confirm', 'POST', body)}
+		/>
+		<WorkflowForm
+			title="Issue recovery code"
+			sensitive
+			secretField="recovery_code"
+			submit={() => workflowRequest('mfa/recovery', 'POST')}
+		/>
+	</div>
 	<h3>Passkeys</h3>
 	<button onclick={() => void refreshPasskeys()}>Refresh passkeys</button>
 	{#if passkeyStatus}<p role="status">{passkeyStatus}</p>{/if}
