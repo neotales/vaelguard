@@ -425,7 +425,7 @@ pub(crate) async fn post_root_mfa_verify(
     if let Ok(hdr) = format_session_cookie(&state, token).parse() {
         resp.headers_mut().append(header::SET_COOKIE, hdr);
     }
-    if state.auth_settings.mode.vaelspire_enabled() {
+    {
         let stale_cookie = format!(
             "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
             state.vaelspire_session_cookie_name(),
@@ -976,7 +976,7 @@ pub(crate) async fn post_root_passkey_login_finish(
     if let Ok(hdr) = format_session_cookie(&state, session_token.as_str()).parse() {
         resp.headers_mut().append(header::SET_COOKIE, hdr);
     }
-    if state.auth_settings.mode.vaelspire_enabled() {
+    {
         let stale_cookie = format!(
             "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
             state.vaelspire_session_cookie_name(),

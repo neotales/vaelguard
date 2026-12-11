@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -13,7 +15,10 @@ use axum::http::HeaderMap;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ring::signature;
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Serialize,
+    de::{MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
@@ -115,14 +120,74 @@ impl fmt::Debug for VaelspireSession {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawOidcTokenResponse {
     access_token: Zeroizing<String>,
-    #[serde(default)]
     id_token: Option<Zeroizing<String>>,
-    #[serde(default)]
     expires_in: Option<u64>,
+}
+
+impl<'de> Deserialize<'de> for RawOidcTokenResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TokenVisitor;
+        impl<'de> Visitor<'de> for TokenVisitor {
+            type Value = RawOidcTokenResponse;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an OAuth token response object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = HashSet::new();
+                let (mut access_token, mut id_token, mut expires_in) = (None, None, None);
+                while let Some(key) = map.next_key::<String>()? {
+                    if keys.len() == 64 || !keys.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(
+                            "duplicate or excessive OAuth fields",
+                        ));
+                    }
+                    match key.as_str() {
+                        "access_token" => {
+                            access_token = Some(map.next_value::<Zeroizing<String>>()?);
+                        }
+                        "id_token" => {
+                            id_token = Some(map.next_value::<Option<Zeroizing<String>>>()?);
+                        }
+                        "expires_in" => expires_in = Some(map.next_value::<Option<u64>>()?),
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RawOidcTokenResponse {
+                    access_token: access_token
+                        .ok_or_else(|| serde::de::Error::missing_field("access_token"))?,
+                    id_token: id_token.flatten(),
+                    expires_in: expires_in.flatten(),
+                })
+            }
+        }
+        deserializer.deserialize_map(TokenVisitor)
+    }
+}
+
+struct JsonCounter(usize);
+impl io::Write for JsonCounter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("length overflow"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn zeroizing_json<T: Serialize>(value: &T) -> Result<Zeroizing<Vec<u8>>, AuthFailure> {
+    let mut counter = JsonCounter(0);
+    serde_json::to_writer(&mut counter, value).map_err(|_| AuthFailure)?;
+    let mut body = Zeroizing::new(Vec::with_capacity(counter.0));
+    serde_json::to_writer(&mut *body, value).map_err(|_| AuthFailure)?;
+    Ok(body)
 }
 
 #[derive(Serialize)]
@@ -594,7 +659,16 @@ pub fn validate_settings(s: &AuthSettings) -> Result<(), &'static str> {
             || (url.scheme() != "https"
                 && !(url.scheme() == "http" && s.vaelspire_allow_loopback_http && loopback_host))
         {
-            return Err("Vaelspire redirect URI must not contain credentials, query or fragment");
+            if url.query().is_some()
+                || url.fragment().is_some()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(
+                    "Vaelspire redirect URI must not contain credentials, query or fragment",
+                );
+            }
+            return Err("Vaelspire redirect URI must use https or loopback http");
         }
     }
     if let Some(scopes) = &s.vaelspire_scopes
@@ -664,12 +738,25 @@ struct Cache {
 }
 
 /// External verifier with a serialized, bounded JWKS refresh cache.
-#[derive(Debug)]
 pub struct VaelspireAuth {
     settings: AuthSettings,
     client_secret: Option<Zeroizing<String>>,
     trusted_cidrs: Vec<crate::CidrNet>,
     cache: Mutex<Cache>,
+}
+
+impl fmt::Debug for VaelspireAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaelspireAuth")
+            .field("settings", &self.settings)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("trusted_cidrs", &self.trusted_cidrs)
+            .field("cache", &"[state]")
+            .finish()
+    }
 }
 
 impl VaelspireAuth {
@@ -808,21 +895,18 @@ impl VaelspireAuth {
             self.settings.vaelspire_token_url.as_deref(),
             "/oauth2/token",
         );
-        let body = Zeroizing::new(
-            serde_json::to_vec(&TokenExchangeRequest {
-                grant_type: "authorization_code",
-                code,
-                redirect_uri,
-                client_id: self
-                    .settings
-                    .vaelspire_client_id
-                    .as_deref()
-                    .ok_or(AuthFailure)?,
-                code_verifier,
-                client_secret: self.client_secret.as_deref().map(String::as_str),
-            })
-            .map_err(|_| AuthFailure)?,
-        );
+        let body = zeroizing_json(&TokenExchangeRequest {
+            grant_type: "authorization_code",
+            code,
+            redirect_uri,
+            client_id: self
+                .settings
+                .vaelspire_client_id
+                .as_deref()
+                .ok_or(AuthFailure)?,
+            code_verifier,
+            client_secret: self.client_secret.as_deref().map(String::as_str),
+        })?;
         let response = self.post_json(&url, body).await?;
         parse_oidc_token_response(&bounded_body(response).await?)
     }
@@ -834,14 +918,13 @@ impl VaelspireAuth {
             self.settings.vaelspire_revoke_url.as_deref(),
             "/oauth2/revoke",
         );
-        let Ok(body) = serde_json::to_vec(&RevokeRequest {
+        let Ok(body) = zeroizing_json(&RevokeRequest {
             token,
             client_id: self.settings.vaelspire_client_id.as_deref().unwrap_or(""),
             client_secret: self.client_secret.as_deref().map(String::as_str),
         }) else {
             return;
         };
-        let body = Zeroizing::new(body);
         let _ = self.post_json(&url, body).await;
     }
 
@@ -1258,6 +1341,10 @@ mod network_tests {
         .unwrap();
         assert_eq!(tokens.access_token.as_str(), "opaque");
         assert_eq!(tokens.expires_in, Some(60));
+        assert!(parse_oidc_token_response(
+            br#"{"access_token":"a","token_type":"Bearer","scope":"openid email profile","refresh_token":"rt-1"}"#
+        ).is_ok());
+        assert!(parse_oidc_token_response(br#"{"access_token":"a","foo":1,"foo":2}"#).is_err());
         assert!(parse_oidc_token_response(br#"{"access_token":"","expires_in":"60"}"#).is_err());
         assert!(parse_oidc_token_response(br#"{"access_token":"a","access_token":"b"}"#).is_err());
         assert!(parse_oidc_token_response(br#"{"access_token":"x","id_token":false}"#).is_err());
@@ -1284,6 +1371,28 @@ mod network_tests {
         assert!(parse_oidc_callback_query(Some("code=a&code=b&state=s")).is_err());
         assert!(parse_oidc_callback_query(Some("state=s&error=x&error=y")).is_err());
         assert!(parse_oidc_callback_query(Some("code=&state=s")).is_err());
+
+        let callback = parse_oidc_callback_query(Some("error=provider-secret")).unwrap();
+        assert!(!format!("{callback:?}").contains("provider-secret"));
+        let transaction = OidcTransaction {
+            state: Zeroizing::new("state-secret".into()),
+            nonce: Zeroizing::new("nonce-secret".into()),
+            code_verifier: Zeroizing::new("verifier-secret".into()),
+            redirect_uri: "https://example.test/callback".into(),
+            expires_at: 1,
+        };
+        let session = VaelspireSession {
+            access_token: Zeroizing::new("session-secret".into()),
+            expires_at: 1,
+        };
+        assert!(!format!("{transaction:?}").contains("state-secret"));
+        assert!(!format!("{session:?}").contains("session-secret"));
+        let auth = VaelspireAuth::new_with_client_secret(
+            AuthSettings::default(),
+            Some(Zeroizing::new("client-secret".into())),
+        )
+        .unwrap();
+        assert!(!format!("{auth:?}").contains("client-secret"));
     }
 
     #[test]

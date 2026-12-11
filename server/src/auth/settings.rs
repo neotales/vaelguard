@@ -90,6 +90,7 @@ impl fmt::Debug for DigestKey {
 pub struct Settings {
     auth: crate::config::AuthSettings,
     vaelspire_client_secret: Option<Zeroizing<String>>,
+    vaelspire_client_secret_invalid: bool,
     database: PathBuf,
     database_url: Option<Zeroizing<String>>,
     vault_database: Option<PathBuf>,
@@ -176,12 +177,19 @@ impl Settings {
         }
         let litestream_managed = std::env::var(LITESTREAM_VARIABLE)
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+        let (vaelspire_client_secret, vaelspire_client_secret_invalid) =
+            match std::env::var_os("VAELGUARD_VAELSPIRE_CLIENT_SECRET") {
+                None => (None, false),
+                Some(value) => match value.into_string() {
+                    Err(_) => (None, true),
+                    Ok(value) if value.is_empty() => (None, false),
+                    Ok(value) => (Some(Zeroizing::new(value)), false),
+                },
+            };
         Self {
             auth: crate::config::AuthSettings::default(),
-            vaelspire_client_secret: std::env::var("VAELGUARD_VAELSPIRE_CLIENT_SECRET")
-                .ok()
-                .filter(|value| !value.is_empty())
-                .map(Zeroizing::new),
+            vaelspire_client_secret,
+            vaelspire_client_secret_invalid,
             database: database.into(),
             database_url: None,
             vault_database: None,
@@ -239,6 +247,7 @@ impl Settings {
     #[must_use]
     pub fn with_vaelspire_client_secret(mut self, secret: Zeroizing<String>) -> Self {
         self.vaelspire_client_secret = (!secret.is_empty()).then_some(secret);
+        self.vaelspire_client_secret_invalid = false;
         self
     }
 
@@ -248,6 +257,10 @@ impl Settings {
 
     pub(crate) fn vaelspire_client_secret(&self) -> Option<&Zeroizing<String>> {
         self.vaelspire_client_secret.as_ref()
+    }
+
+    pub(crate) const fn vaelspire_client_secret_invalid(&self) -> bool {
+        self.vaelspire_client_secret_invalid
     }
 
     /// Configure outbound agent credential-injection HTTP proxy settings.
