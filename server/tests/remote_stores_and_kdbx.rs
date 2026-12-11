@@ -50,10 +50,14 @@ impl Client {
             .header("content-type", "application/json")
             .header(
                 "cookie",
-                format!(
-                    "neotales.session={}; neotales.csrf={}",
-                    self.session, self.csrf
-                ),
+                if self.session.is_empty() {
+                    format!("neotales.csrf={}", self.csrf)
+                } else {
+                    format!(
+                        "neotales.session={}; neotales.csrf={}",
+                        self.session, self.csrf
+                    )
+                },
             );
         if method != Method::GET {
             req = req

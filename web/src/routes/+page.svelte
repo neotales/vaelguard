@@ -221,7 +221,7 @@
 			if (profile.email) userEmail = profile.email;
 			systemStatus = status;
 
-			if (profile.is_admin) {
+			if (profile.is_admin && profile.auth_source !== 'vaelspire') {
 				try {
 					const members = await listMembers();
 					const found = members.find((m) => m.user_id === profile.user_id);

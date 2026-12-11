@@ -180,6 +180,7 @@ impl Settings {
             auth: crate::config::AuthSettings::default(),
             vaelspire_client_secret: std::env::var("VAELGUARD_VAELSPIRE_CLIENT_SECRET")
                 .ok()
+                .filter(|value| !value.is_empty())
                 .map(Zeroizing::new),
             database: database.into(),
             database_url: None,
@@ -237,7 +238,7 @@ impl Settings {
     /// Supply the confidential OAuth client secret; it is never part of non-secret config.
     #[must_use]
     pub fn with_vaelspire_client_secret(mut self, secret: Zeroizing<String>) -> Self {
-        self.vaelspire_client_secret = Some(secret);
+        self.vaelspire_client_secret = (!secret.is_empty()).then_some(secret);
         self
     }
 

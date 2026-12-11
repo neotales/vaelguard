@@ -87,7 +87,7 @@ const fn is_cookie_octet(byte: u8) -> bool {
     byte.is_ascii_graphic() && !matches!(byte, b'"' | b',' | b';' | b'\\')
 }
 
-fn cookie_from_headers_strict<'a>(
+pub(crate) fn cookie_from_headers_strict<'a>(
     headers: &'a HeaderMap,
     name: &str,
 ) -> Result<Option<&'a str>, AuthChannelError> {
@@ -382,15 +382,22 @@ pub async fn vault_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let vaelspire_cookie = crate::auth::cookie(&request, state.vaelspire_session_cookie_name());
+    let (Ok(standalone_cookie), Ok(vaelspire_cookie)) = (
+        cookie_from_headers_strict(request.headers(), state.session_cookie_name()),
+        cookie_from_headers_strict(request.headers(), state.vaelspire_session_cookie_name()),
+    ) else {
+        return fail_json(StatusCode::BAD_REQUEST, "invalid_auth_header");
+    };
+    let api_channel = request.headers().contains_key(header::AUTHORIZATION)
+        || request.headers().contains_key("x-api-key");
+    if usize::from(standalone_cookie.is_some())
+        + usize::from(vaelspire_cookie.is_some())
+        + usize::from(api_channel)
+        > 1
+    {
+        return fail_json(StatusCode::BAD_REQUEST, "mixed_auth");
+    }
     if let Some(token) = vaelspire_cookie {
-        let standalone_cookie =
-            crate::auth::cookie(&request, state.session_cookie_name()).is_some();
-        let api_channel = request.headers().contains_key(header::AUTHORIZATION)
-            || request.headers().contains_key("x-api-key");
-        if standalone_cookie || api_channel {
-            return fail_json(StatusCode::BAD_REQUEST, "mixed_auth");
-        }
         if !state.auth_settings.mode.vaelspire_enabled() {
             return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
         }
@@ -432,6 +439,15 @@ pub async fn vault_auth_middleware(
         caller.ip = extract_peer_ip(&state, &request);
         caller.user_agent = extract_user_agent(&request);
         caller.otel = crate::otel::extract_otel_context(request.headers());
+        let audit = (
+            request.method().as_str().to_owned(),
+            request.uri().path().to_owned(),
+            caller.tenant_id,
+            caller.user_id,
+            caller.ip.clone(),
+            caller.user_agent.clone(),
+            caller.otel.clone(),
+        );
         request.extensions_mut().insert(caller);
         let mut response = next.run(request).await;
         if unsafe_method {
@@ -442,6 +458,31 @@ pub async fn vault_auth_middleware(
                 Err(response) => return response,
             }
         }
+        let (method, path, tenant_id, user_id, ip, user_agent, otel) = audit;
+        let outcome = if response.status().is_success() {
+            VaelxAuditOutcome::Ok
+        } else if matches!(
+            response.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            VaelxAuditOutcome::Denied
+        } else {
+            VaelxAuditOutcome::Error
+        };
+        let mut record = AuditRecord::new(format!("api.{method}.{path}"))
+            .with_outcome(outcome)
+            .with_tenant_id(tenant_id.to_string())
+            .with_user_id(user_id.to_string());
+        if let Some(ip) = ip {
+            record = record.with_ip(ip);
+        }
+        if let Some(user_agent) = user_agent {
+            record = record.with_user_agent(user_agent);
+        }
+        if let Some(otel) = otel {
+            record = record.with_otel(otel);
+        }
+        let _ = state.audit_pipeline.emit(record).await;
         let _ = expires_at;
         return response;
     }

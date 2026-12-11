@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -25,12 +26,12 @@ use crate::vault_auth::{AuthSource, CallerContext};
 
 /// Maximum accepted token, JSON document, or identity-header size.
 pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
-const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// Maximum credential token size accepted by OAuth parsers.
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// OAuth token response with bearer material zeroized on drop.
-#[derive(Debug)]
 pub struct OidcTokenResponse {
     /// Zeroizing provider access credential.
     pub access_token: Zeroizing<String>,
@@ -40,15 +41,35 @@ pub struct OidcTokenResponse {
     pub expires_in: Option<u64>,
 }
 
+impl fmt::Debug for OidcTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcTokenResponse")
+            .field("access_token", &"[redacted]")
+            .field("id_token", &self.id_token.as_ref().map(|_| "[redacted]"))
+            .field("expires_in", &self.expires_in)
+            .finish()
+    }
+}
+
 /// Strictly parsed OAuth callback parameters.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct OidcCallbackQuery {
     /// Authorization code.
-    pub code: Option<String>,
+    pub code: Option<Zeroizing<String>>,
     /// CSRF state.
-    pub state: Option<String>,
+    pub state: Option<Zeroizing<String>>,
     /// Provider error code.
     pub error: Option<String>,
+}
+
+impl fmt::Debug for OidcCallbackQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcCallbackQuery")
+            .field("code", &self.code.as_ref().map(|_| "[redacted]"))
+            .field("state", &self.state.as_ref().map(|_| "[redacted]"))
+            .field("error", &self.error.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// Server-side one-use authorization transaction; all verifier material is zeroized on drop.
@@ -65,6 +86,18 @@ pub struct OidcTransaction {
     pub expires_at: i64,
 }
 
+impl fmt::Debug for OidcTransaction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcTransaction")
+            .field("state", &"[redacted]")
+            .field("nonce", &"[redacted]")
+            .field("code_verifier", &"[redacted]")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 /// Server-side browser session; the provider credential never reaches the browser.
 pub struct VaelspireSession {
     /// Zeroizing provider access credential.
@@ -73,13 +106,42 @@ pub struct VaelspireSession {
     pub expires_at: i64,
 }
 
+impl fmt::Debug for VaelspireSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaelspireSession")
+            .field("access_token", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawOidcTokenResponse {
     access_token: Zeroizing<String>,
     #[serde(default)]
     id_token: Option<Zeroizing<String>>,
     #[serde(default)]
     expires_in: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct TokenExchangeRequest<'a> {
+    grant_type: &'static str,
+    code: &'a str,
+    redirect_uri: &'a str,
+    client_id: &'a str,
+    code_verifier: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RevokeRequest<'a> {
+    token: &'a str,
+    client_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
 }
 
 /// Parse a bounded untrusted OAuth token response.
@@ -92,14 +154,20 @@ pub fn parse_oidc_token_response(bytes: &[u8]) -> Result<OidcTokenResponse, Auth
         return Err(AuthFailure);
     }
     let parsed: RawOidcTokenResponse = serde_json::from_slice(bytes).map_err(|_| AuthFailure)?;
-    let valid_token =
-        |token: &str| !token.is_empty() && token.len() <= MAX_TOKEN_BYTES && token.is_ascii();
+    let valid_token = |token: &str| {
+        !token.is_empty()
+            && token.len() <= MAX_TOKEN_BYTES
+            && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    };
     if !valid_token(&parsed.access_token)
         || parsed
             .id_token
             .as_deref()
             .is_some_and(|token| !valid_token(token))
     {
+        return Err(AuthFailure);
+    }
+    if parsed.expires_in == Some(0) {
         return Err(AuthFailure);
     }
     Ok(OidcTokenResponse {
@@ -124,24 +192,21 @@ pub fn parse_oidc_callback_query(query: Option<&str>) -> Result<OidcCallbackQuer
     let mut out = OidcCallbackQuery::default();
     let mut seen = std::collections::HashSet::new();
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        if !seen.insert(key.to_string()) {
+        if !seen.insert(key.to_string()) || seen.len() > 3 {
             return Err(AuthFailure);
         }
-        let slot = match key.as_ref() {
-            "code" => &mut out.code,
-            "state" => &mut out.state,
-            "error" => &mut out.error,
-            _ => continue,
-        };
-        if slot.is_some()
-            || value.is_empty()
+        if value.is_empty()
             || value.len() > 2048
-            || !value.is_ascii()
-            || value.chars().any(char::is_control)
+            || !value.bytes().all(|b| (0x21..=0x7e).contains(&b))
         {
             return Err(AuthFailure);
         }
-        *slot = Some(value.into_owned());
+        match key.as_ref() {
+            "code" => out.code = Some(Zeroizing::new(value.into_owned())),
+            "state" => out.state = Some(Zeroizing::new(value.into_owned())),
+            "error" => out.error = Some(value.into_owned()),
+            _ => return Err(AuthFailure),
+        }
     }
     Ok(out)
 }
@@ -516,11 +581,18 @@ pub fn validate_settings(s: &AuthSettings) -> Result<(), &'static str> {
         validate_url_with_cidrs(raw, s.vaelspire_allow_loopback_http, &trusted)?;
     }
     if let Some(raw) = &s.vaelspire_redirect_uri {
-        let url = validate_url_with_cidrs(raw, s.vaelspire_allow_loopback_http, &trusted)?;
+        let url = Url::parse(raw).map_err(|_| "invalid Vaelspire redirect URI")?;
+        let loopback_host = matches!(
+            url.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        );
         if url.query().is_some()
             || url.fragment().is_some()
             || !url.username().is_empty()
             || url.password().is_some()
+            || url.host_str().is_none_or(str::is_empty)
+            || (url.scheme() != "https"
+                && !(url.scheme() == "http" && s.vaelspire_allow_loopback_http && loopback_host))
         {
             return Err("Vaelspire redirect URI must not contain credentials, query or fragment");
         }
@@ -620,6 +692,7 @@ impl VaelspireAuth {
     ) -> Result<Self, &'static str> {
         validate_settings(&settings)?;
         let trusted_cidrs = trusted_cidrs(&settings)?;
+        let client_secret = client_secret.filter(|secret| !secret.is_empty());
         Ok(Self {
             settings,
             client_secret,
@@ -683,6 +756,17 @@ impl VaelspireAuth {
         let claims = parse_claims(&payload)?;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         if claims.iss.as_deref() != self.settings.vaelspire_issuer.as_deref()
+            || self
+                .settings
+                .vaelspire_issuer
+                .as_deref()
+                .is_none_or(str::is_empty)
+            || self
+                .settings
+                .vaelspire_client_id
+                .as_deref()
+                .is_none_or(str::is_empty)
+            || expected_nonce.is_empty()
             || claims.aud.as_ref().is_none_or(|aud| {
                 !audience_matches(
                     aud,
@@ -694,6 +778,11 @@ impl VaelspireAuth {
             || claims.iat.is_none_or(|iat| iat > now.saturating_add(30))
             || claims.sub != expected_sub
             || expected_sub.is_empty()
+            || claims.cnf.is_some()
+            || claims.token_use.as_deref().is_some_and(|u| u != "id")
+            || claims.is_bot == Some(true)
+            || claims.act.is_some()
+            || claims.account_kind.as_deref().is_some_and(|k| k != "human")
             || claims.nonce.as_deref().is_none_or(|nonce| {
                 !crate::auth::constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes())
             })
@@ -719,14 +808,21 @@ impl VaelspireAuth {
             self.settings.vaelspire_token_url.as_deref(),
             "/oauth2/token",
         );
-        let mut body = json!({
-            "grant_type":"authorization_code", "code":code, "redirect_uri":redirect_uri,
-            "client_id":self.settings.vaelspire_client_id.as_deref().ok_or(AuthFailure)?,
-            "code_verifier":code_verifier
-        });
-        if let Some(secret) = self.client_secret.as_deref() {
-            body["client_secret"] = Value::String(secret.clone());
-        }
+        let body = Zeroizing::new(
+            serde_json::to_vec(&TokenExchangeRequest {
+                grant_type: "authorization_code",
+                code,
+                redirect_uri,
+                client_id: self
+                    .settings
+                    .vaelspire_client_id
+                    .as_deref()
+                    .ok_or(AuthFailure)?,
+                code_verifier,
+                client_secret: self.client_secret.as_deref().map(String::as_str),
+            })
+            .map_err(|_| AuthFailure)?,
+        );
         let response = self.post_json(&url, body).await?;
         parse_oidc_token_response(&bounded_body(response).await?)
     }
@@ -738,17 +834,18 @@ impl VaelspireAuth {
             self.settings.vaelspire_revoke_url.as_deref(),
             "/oauth2/revoke",
         );
-        let mut body = json!({
-            "token":token,
-            "client_id":self.settings.vaelspire_client_id.as_deref().unwrap_or("")
-        });
-        if let Some(secret) = self.client_secret.as_deref() {
-            body["client_secret"] = Value::String(secret.clone());
-        }
+        let Ok(body) = serde_json::to_vec(&RevokeRequest {
+            token,
+            client_id: self.settings.vaelspire_client_id.as_deref().unwrap_or(""),
+            client_secret: self.client_secret.as_deref().map(String::as_str),
+        }) else {
+            return;
+        };
+        let body = Zeroizing::new(body);
         let _ = self.post_json(&url, body).await;
     }
 
-    async fn post_json(&self, raw: &str, body: Value) -> Result<reqwest::Response, AuthFailure> {
+    async fn outbound_client(&self, raw: &str) -> Result<(Url, reqwest::Client), AuthFailure> {
         let url = validate_url_with_cidrs(
             raw,
             self.settings.vaelspire_allow_loopback_http,
@@ -772,6 +869,7 @@ impl VaelspireAuth {
         ) {
             return Err(AuthFailure);
         }
+        // Pin the checked DNS result; ambient proxies and redirects remain disabled.
         #[allow(deprecated)]
         let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -791,9 +889,22 @@ impl VaelspireAuth {
             .resolve_to_addrs(host, &addrs)
             .build()
             .map_err(|_| AuthFailure)?;
+        Ok((url, client))
+    }
+
+    async fn post_json(
+        &self,
+        raw: &str,
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<reqwest::Response, AuthFailure> {
+        let (url, client) = self.outbound_client(raw).await?;
+        let owned_body = reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+            Ok::<_, std::io::Error>(bytes::Bytes::from_owner(body))
+        }));
         let response = client
             .post(url)
-            .json(&body)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(owned_body)
             .send()
             .await
             .map_err(|_| AuthFailure)?;
@@ -808,49 +919,7 @@ impl VaelspireAuth {
         raw: &str,
         token: Option<&str>,
     ) -> Result<reqwest::Response, AuthFailure> {
-        let url = validate_url_with_cidrs(
-            raw,
-            self.settings.vaelspire_allow_loopback_http,
-            &self.trusted_cidrs,
-        )
-        .map_err(|_| AuthFailure)?;
-        let host = url.host_str().ok_or(AuthFailure)?.trim_matches(['[', ']']);
-        let port = url.port_or_known_default().ok_or(AuthFailure)?;
-        let addrs: Vec<SocketAddr> =
-            tokio::time::timeout(NETWORK_TIMEOUT, tokio::net::lookup_host((host, port)))
-                .await
-                .map_err(|_| AuthFailure)?
-                .map_err(|_| AuthFailure)?
-                .take(17)
-                .collect();
-        if !allowed_addresses(
-            &addrs,
-            host,
-            self.settings.vaelspire_allow_loopback_http,
-            &self.trusted_cidrs,
-        ) {
-            return Err(AuthFailure);
-        }
-        // Pin the checked DNS result into the actual connector. Disable ambient proxies and redirects.
-        #[allow(deprecated)] // Repository policy pins the pure-Rust ring provider.
-        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| AuthFailure)?
-        .with_root_certificates(rustls::RootCertStore::from_iter(
-            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
-        ))
-        .with_no_client_auth();
-        let client = reqwest::Client::builder()
-            .tls_backend_preconfigured(tls)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(NETWORK_TIMEOUT)
-            .resolve_to_addrs(host, &addrs)
-            .build()
-            .map_err(|_| AuthFailure)?;
+        let (url, client) = self.outbound_client(raw).await?;
         let mut request = client.get(url);
         if let Some(t) = token {
             // Native sessions are 32 random bytes encoded as unpadded base64url.
@@ -1192,8 +1261,26 @@ mod network_tests {
         assert!(parse_oidc_token_response(br#"{"access_token":"","expires_in":"60"}"#).is_err());
         assert!(parse_oidc_token_response(br#"{"access_token":"a","access_token":"b"}"#).is_err());
         assert!(parse_oidc_token_response(br#"{"access_token":"x","id_token":false}"#).is_err());
+        assert!(parse_oidc_token_response(br#"{"access_token":"bad token"}"#).is_err());
+        assert!(parse_oidc_token_response(br#"{"access_token":"a","expires_in":0}"#).is_err());
+        let secret_response = parse_oidc_token_response(
+            br#"{"access_token":"access-secret","id_token":"id-secret"}"#,
+        )
+        .unwrap();
+        let debug = format!("{secret_response:?}");
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("id-secret"));
         let callback = parse_oidc_callback_query(Some("code=c&state=s")).unwrap();
-        assert_eq!(callback.code.as_deref(), Some("c"));
+        assert_eq!(
+            callback.code.as_ref().map(|value| value.as_str()),
+            Some("c")
+        );
+        assert!(parse_oidc_callback_query(Some("code=c&state=s&extra=x")).is_err());
+        let callback =
+            parse_oidc_callback_query(Some("code=code-secret&state=state-secret")).unwrap();
+        let debug = format!("{callback:?}");
+        assert!(!debug.contains("code-secret"));
+        assert!(!debug.contains("state-secret"));
         assert!(parse_oidc_callback_query(Some("code=a&code=b&state=s")).is_err());
         assert!(parse_oidc_callback_query(Some("state=s&error=x&error=y")).is_err());
         assert!(parse_oidc_callback_query(Some("code=&state=s")).is_err());

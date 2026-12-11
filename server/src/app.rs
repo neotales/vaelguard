@@ -914,6 +914,14 @@ async fn open_network_stores(
 /// provider boot fails.
 #[allow(clippy::too_many_lines)]
 pub async fn build_laravel_app(settings: Settings) -> Result<Application, StartupError> {
+    if matches!(
+        std::env::var("VAELGUARD_VAELSPIRE_CLIENT_SECRET"),
+        Err(std::env::VarError::NotUnicode(_))
+    ) {
+        return Err(StartupError::Key(
+            "VAELGUARD_VAELSPIRE_CLIENT_SECRET is not valid text",
+        ));
+    }
     crate::auth::vaelspire::validate_settings(settings.auth()).map_err(StartupError::Key)?;
     let key: DigestKey = match settings.key() {
         Some(key) => key.clone(),

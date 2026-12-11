@@ -84,6 +84,7 @@ export type UnlockRequestDto =
 	{ passphrase: string; kek_id?: string } | { kek_hex: string; kek_id?: string };
 
 export type MeResponseDto = {
+	auth_source?: string;
 	tenant_id: string;
 	user_id: string;
 	email?: string | null;
