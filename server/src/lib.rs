@@ -326,6 +326,9 @@ mod ui {
             Some("svg") => Some("image/svg+xml"),
             Some("json") => Some("application/json"),
             Some("txt") => Some("text/plain; charset=utf-8"),
+            Some("woff2") => Some("font/woff2"),
+            Some("woff") => Some("font/woff"),
+            Some("wasm") => Some("application/wasm"),
             _ => None,
         }
     }
@@ -336,6 +339,24 @@ mod ui {
 
         fn html(scripts: &str) -> String {
             format!("<!doctype html><html><head></head><body><div>{scripts}</div></body></html>")
+        }
+
+        #[test]
+        fn content_type_maps_static_ui_extensions() {
+            for (path, expected) in [
+                ("index.html", Some("text/html; charset=utf-8")),
+                ("app.css", Some("text/css; charset=utf-8")),
+                ("app.js", Some("text/javascript; charset=utf-8")),
+                ("icon.svg", Some("image/svg+xml")),
+                ("manifest.json", Some("application/json")),
+                ("robots.txt", Some("text/plain; charset=utf-8")),
+                ("font.woff2", Some("font/woff2")),
+                ("font.woff", Some("font/woff")),
+                ("module.wasm", Some("application/wasm")),
+                ("asset.unknown", None),
+            ] {
+                assert_eq!(content_type(path), expected, "{path}");
+            }
         }
 
         #[test]
@@ -351,6 +372,22 @@ mod ui {
             }
             assert!(!csp.contains("'unsafe-inline'"));
             assert!(script_csp("<!doctype html><html><head><meta charset=\"utf-8\" /><link href=\"/app.css\" rel=\"stylesheet\"/></head><body><script>ok();</script></body></html>").is_some());
+            let theme_boot = "document.documentElement.dataset.theme='dark';";
+            let bootstrap = "start();";
+            let document = format!(
+                "<!doctype html><html><head></head><body><script>{theme_boot}</script><div class=\"contents\"></div><script>{bootstrap}</script></body></html>"
+            );
+            let csp = script_csp(&document).unwrap();
+            let csp = csp.to_str().unwrap();
+            for script in [theme_boot, bootstrap] {
+                assert!(csp.contains(&format!(
+                    "'sha256-{}'",
+                    STANDARD.encode(Sha256::digest(script.as_bytes()))
+                )));
+            }
+            let script_src = csp.split("; style-src").next().unwrap();
+            assert_eq!(script_src.matches("'sha256-").count(), 2);
+            assert!(!csp.contains("'unsafe-inline'"));
             for scripts in [
                 "",
                 "<script>unclosed",
