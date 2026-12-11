@@ -624,7 +624,7 @@ export function getPolicyCompletions(
 					: ''
 				: (frame?.key ?? '');
 	if (property && field) path = `${frame?.path}.${field}`;
-	const doc = docs[field];
+	const doc = Object.hasOwn(docs, field) ? docs[field] : undefined;
 	const hover = doc
 		? {
 				title: field,
