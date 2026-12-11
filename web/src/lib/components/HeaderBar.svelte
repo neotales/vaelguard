@@ -1,25 +1,11 @@
 <script lang="ts">
-	/**
-	 * Top application header bar: brand, vault lock status & DB mode,
-	 * signed-in identity + role badges, Lock button, theme toggle, and Sign Out.
-	 */
+	import { Lock, LogOut, Search } from '@lucide/svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
+	import DragonsGateMark from './DragonsGateMark.svelte';
+	import { VAEL_THEMES, type ThemeId } from '#lib/theme';
 	import type { Health } from '#lib/health';
 	import type { MeResponseDto, SystemStatusDto } from '#lib/vault-api';
-
-	type Props = {
-		health: Health;
-		me: MeResponseDto | null;
-		userEmail: string | null;
-		systemStatus: SystemStatusDto | null;
-		theme: 'dark' | 'light';
-		locking: boolean;
-		signingOut: boolean;
-		ontoggletheme: () => void;
-		onlock: () => void;
-		onsignout: () => void;
-	};
 
 	let {
 		health,
@@ -29,99 +15,68 @@
 		theme,
 		locking,
 		signingOut,
-		ontoggletheme,
+		ontheme,
+		onsearch,
 		onlock,
 		onsignout
-	}: Props = $props();
-
+	}: {
+		health: Health;
+		me: MeResponseDto | null;
+		userEmail: string | null;
+		systemStatus: SystemStatusDto | null;
+		theme: ThemeId;
+		locking: boolean;
+		signingOut: boolean;
+		ontheme: (id: ThemeId) => void;
+		onsearch: () => void;
+		onlock: () => void;
+		onsignout: () => void;
+	} = $props();
 	const isLocked = $derived(
 		systemStatus?.locked ?? (health.kind === 'vault' ? health.locked : null)
 	);
-
-	const shortUserId = $derived(
-		me ? `${me.user_id.slice(0, 8)}…${me.user_id.slice(-4)}` : 'unknown'
-	);
-
-	function roleBadgeVariant(role: string): 'default' | 'secondary' | 'outline' {
-		if (role === 'owner') return 'default';
-		if (role === 'admin') return 'secondary';
-		return 'outline';
-	}
 </script>
 
-<header
-	class="border-b border-border bg-card/70 backdrop-blur supports-[backdrop-filter]:bg-card/60"
->
-	<div
-		class="mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6"
-	>
-		<div class="flex flex-wrap items-center gap-2.5">
-			<div class="flex items-center gap-2">
-				<span
-					class="inline-flex size-7 items-center justify-center rounded-md border border-border bg-primary text-xs font-bold tracking-tight text-primary-foreground"
-					aria-hidden="true"
-				>
-					VG
-				</span>
-				<h1 class="text-lg font-semibold tracking-tight">vaelguard</h1>
-			</div>
-
-			{#if health.kind === 'down'}
-				<Badge variant="destructive">API unreachable</Badge>
-			{:else if isLocked === true}
-				<Badge variant="destructive">Locked</Badge>
-			{:else if isLocked === false}
-				<Badge variant="default">Unlocked</Badge>
-			{:else}
-				<Badge variant="outline">Checking</Badge>
-			{/if}
-
-			{#if systemStatus}
-				<Badge variant="outline" class="font-mono text-[11px]">
-					db:{systemStatus.db_mode}
-				</Badge>
-				{#if !systemStatus.locked && systemStatus.kek_id}
-					<Badge variant="outline" class="font-mono text-[11px]">
-						kek:{systemStatus.kek_id}
-					</Badge>
-				{/if}
-			{/if}
+<header class="border-b border-border bg-card">
+	<div class="flex w-full flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
+		<div class="flex items-center gap-2">
+			<DragonsGateMark class="size-6 text-primary" />
+			<h1 class="text-lg font-semibold">Vaelguard</h1>
 		</div>
-
-		<div class="flex flex-wrap items-center gap-2">
+		{#if health.kind === 'down'}<Badge variant="destructive">API unreachable</Badge>
+		{:else if isLocked}<Badge variant="destructive">Locked</Badge>{/if}
+		{#if me}
+			<Button variant="outline" size="sm" onclick={onsearch}>
+				<Search class="size-4" aria-hidden="true" /> Search
+				<kbd class="ml-2 text-muted-foreground">⌘K</kbd>
+			</Button>
+		{/if}
+		<div class="ml-auto flex flex-wrap items-center gap-2">
 			{#if me}
-				<div
-					class="flex flex-wrap items-center gap-1.5 rounded-lg border border-border px-2.5 py-1"
-				>
-					<span class="text-xs font-medium" title={me.user_id}>
-						{userEmail ?? shortUserId}
-					</span>
-					{#each me.roles as role (role)}
-						<Badge variant={roleBadgeVariant(role)}>{role}</Badge>
-					{/each}
-				</div>
+				<span class="text-xs text-muted-foreground" title={me.user_id}>
+					{userEmail ?? `${me.user_id.slice(0, 8)}…${me.user_id.slice(-4)}`} · {me.is_admin
+						? 'Admin'
+						: (me.roles[0] ?? 'Member')}
+				</span>
 			{/if}
-
 			{#if me?.is_admin && systemStatus && !systemStatus.locked}
 				<Button variant="outline" size="sm" disabled={locking} onclick={onlock}>
-					{locking ? 'Locking…' : 'Lock'}
+					<Lock class="size-4" aria-hidden="true" />{locking ? 'Locking…' : 'Lock'}
 				</Button>
 			{/if}
-
-			<Button
-				variant="outline"
-				size="sm"
-				aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
-				onclick={ontoggletheme}
+			<select
+				aria-label="Color theme"
+				value={theme}
+				onchange={(event) => ontheme(event.currentTarget.value as ThemeId)}
+				class="max-w-40 rounded-md border border-border bg-background px-2 py-1 text-xs"
 			>
-				{theme === 'dark' ? 'Light' : 'Dark'}
-			</Button>
-
-			{#if me}
-				<Button variant="ghost" size="sm" disabled={signingOut} onclick={onsignout}>
-					{signingOut ? 'Signing out…' : 'Sign out'}
-				</Button>
-			{/if}
+				{#each VAEL_THEMES as option (option.id)}<option value={option.id}>
+						{option.name}
+					</option>{/each}
+			</select>
+			{#if me}<Button variant="ghost" size="sm" disabled={signingOut} onclick={onsignout}>
+					<LogOut class="size-4" aria-hidden="true" />{signingOut ? 'Signing out…' : 'Sign out'}
+				</Button>{/if}
 		</div>
 	</div>
 </header>

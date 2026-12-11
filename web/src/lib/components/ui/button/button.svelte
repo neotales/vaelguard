@@ -8,13 +8,13 @@
 		variants: {
 			variant: {
 				default:
-					'border-primary/80 bg-primary text-primary-foreground shadow-[inset_0_1px_0_oklch(1_1_0_/_30%),0_1px_2px_oklch(0_0_0_/_20%)] hover:bg-primary/90 active:bg-primary/80 active:shadow-none',
+					'border-primary bg-primary text-primary-foreground shadow-none hover:bg-primary/90 active:bg-primary/80',
 				outline:
-					'border-border bg-background shadow-[inset_0_1px_0_oklch(1_1_0_/_8%)] hover:bg-muted hover:text-foreground dark:bg-secondary dark:border-border dark:hover:bg-muted aria-expanded:bg-muted aria-expanded:text-foreground',
+					'border-border bg-background shadow-none hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground',
 				secondary:
 					'border-border bg-secondary text-secondary-foreground shadow-[inset_0_1px_0_oklch(1_1_0_/_10%),0_1px_2px_oklch(0_0_0_/_12%)] hover:bg-[color-mix(in_oklch,var(--secondary),var(--foreground)_7%)] active:shadow-none aria-expanded:bg-secondary aria-expanded:text-secondary-foreground',
 				ghost:
-					'hover:bg-muted hover:text-foreground dark:hover:bg-muted/50 aria-expanded:bg-muted aria-expanded:text-foreground',
+					'border-transparent shadow-none hover:bg-muted hover:text-foreground aria-expanded:bg-muted aria-expanded:text-foreground',
 				destructive:
 					'border-destructive/50 bg-destructive/10 text-destructive hover:bg-destructive/20 active:bg-destructive/30 focus-visible:ring-destructive/30 dark:bg-destructive/20 dark:hover:bg-destructive/30',
 				link: 'text-primary underline-offset-4 hover:underline'

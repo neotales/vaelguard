@@ -7,11 +7,13 @@
 		listVaults,
 		describeVaultError,
 		type WorkflowRecord,
-		type VaultDto
+		type VaultDto,
+		type SystemStatusDto
 	} from '#lib/vault-api';
 	import WorkflowForm from './WorkflowForm.svelte';
 	import { text } from '#lib/workflow';
 	import { wipeWorkflowSecrets } from '#lib/workflow-secrets';
+	let { systemStatus = null }: { systemStatus?: SystemStatusDto | null } = $props();
 	let vaults = $state<VaultDto[]>([]);
 	let vault = $state('');
 	let policies = $state<WorkflowRecord[]>([]);
@@ -88,7 +90,25 @@
 
 <section class="workflow" aria-label="Security settings">
 	<h2>Security</h2>
+	{#if systemStatus}
+		<section class="rounded-lg border border-border bg-card p-4" aria-label="System status">
+			<h3>System status</h3>
+			<dl class="mt-3 flex flex-wrap gap-x-10 gap-y-3 text-sm">
+				<div>
+					<dt class="text-muted-foreground">Database mode</dt>
+					<dd>{systemStatus.db_mode}</dd>
+				</div>
+				{#if systemStatus.kek_id}
+					<div>
+						<dt class="text-muted-foreground">Active KEK</dt>
+						<dd class="font-mono">{systemStatus.kek_id}</dd>
+					</div>
+				{/if}
+			</dl>
+		</section>
+	{/if}
 	{#if error}<p role="alert">{error}</p>{/if}
+	<h3>KEK and quorum</h3>
 	<WorkflowForm
 		title="Rotate KEK"
 		confirm="Rewrap all key slots with the new KEK?"

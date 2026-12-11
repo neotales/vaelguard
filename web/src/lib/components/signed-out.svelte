@@ -9,6 +9,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import DragonsGateMark from './DragonsGateMark.svelte';
 
 	type Props = { onauthenticated: (email: string) => void };
 
@@ -61,62 +62,67 @@
 	}
 </script>
 
-<div class="mx-auto flex w-full max-w-md flex-col gap-6 pt-8">
+<div class="mx-auto flex w-full max-w-sm flex-col gap-6 pt-8">
 	<Card.Root>
 		<Card.Header>
-			<Card.Title class="text-lg">Sign in to vaelguard</Card.Title>
-			<Card.Description>
-				Session authentication uses an HttpOnly first-party cookie. Nothing sensitive is persisted
-				in browser storage.
-			</Card.Description>
+			<DragonsGateMark class="size-8 text-primary" />
+			<Card.Title class="text-lg">Sign in to Vaelguard</Card.Title>
+			<Card.Description>Access vaults, certificates, and ephemeral credentials.</Card.Description>
 		</Card.Header>
 		<Card.Content>
 			{#if mode === 'vaelspire' || mode === 'hybrid'}
 				<Button
 					type="button"
-					variant="outline"
+					variant={mode === 'vaelspire' ? 'default' : 'outline'}
 					class="mb-3 w-full"
 					onclick={() => location.assign('/api/v1/auth/vaelspire')}
 				>
 					Sign in with Vaelspire
 				</Button>
 			{/if}
-			<form class="flex flex-col gap-3" onsubmit={signInSubmit}>
-				<div class="flex flex-col gap-1.5">
-					<label for="signin-email" class="text-xs font-medium">Email</label>
-					<Input
-						id="signin-email"
-						bind:value={email}
-						type="email"
-						placeholder="admin@example.com"
-						autocomplete="username"
-						disabled={busy}
-					/>
+			{#if mode === 'hybrid'}
+				<div class="my-4 flex items-center gap-3 text-xs text-muted-foreground">
+					<span class="h-px flex-1 bg-border"></span>or sign in with password<span
+						class="h-px flex-1 bg-border"
+					></span>
 				</div>
+			{/if}
+			{#if mode !== 'vaelspire'}
+				<form class="flex flex-col gap-3" onsubmit={signInSubmit}>
+					<div class="flex flex-col gap-1.5">
+						<label for="signin-email" class="text-xs font-medium">Email</label>
+						<Input
+							id="signin-email"
+							bind:value={email}
+							type="email"
+							placeholder="admin@example.com"
+							autocomplete="username"
+							disabled={busy}
+						/>
+					</div>
 
-				<div class="flex flex-col gap-1.5">
-					<label for="signin-password" class="text-xs font-medium">Password</label>
-					<Input
-						id="signin-password"
-						bind:value={password}
-						type="password"
-						placeholder="Password"
-						autocomplete="current-password"
-						disabled={busy}
-					/>
-				</div>
+					<div class="flex flex-col gap-1.5">
+						<label for="signin-password" class="text-xs font-medium">Password</label>
+						<Input
+							id="signin-password"
+							bind:value={password}
+							type="password"
+							placeholder="Password"
+							autocomplete="current-password"
+							disabled={busy}
+						/>
+					</div>
 
-				{#if mode !== 'vaelspire'}
 					<div class="flex items-center justify-between gap-2 pt-1">
 						<Button type="submit" class="w-full" disabled={busy}>
 							{busy ? 'Signing in…' : 'Sign in'}
 						</Button>
 					</div>
-				{/if}
-				{#if failure !== null}
-					<p class="text-sm text-destructive" role="alert">{failure}</p>
-				{/if}
-			</form>
+					{#if failure !== null}
+						<p class="text-sm text-destructive" role="alert">{failure}</p>
+					{/if}
+				</form>
+			{/if}
 		</Card.Content>
 	</Card.Root>
 </div>
