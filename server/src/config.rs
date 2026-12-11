@@ -60,6 +60,14 @@ pub struct AuthSettings {
     pub vaelspire_audience: Option<String>,
     /// Public OAuth client identifier advertised to clients.
     pub vaelspire_client_id: Option<String>,
+    /// Optional browser OAuth callback URL.
+    pub vaelspire_redirect_uri: Option<String>,
+    /// Optional OAuth token endpoint override.
+    pub vaelspire_token_url: Option<String>,
+    /// Optional OAuth revocation endpoint override.
+    pub vaelspire_revoke_url: Option<String>,
+    /// Optional space-separated OAuth scopes (must include `openid`).
+    pub vaelspire_scopes: Option<String>,
     /// Optional app scope; only global and `slug:role` roles are imported.
     pub vaelspire_app_slug: Option<String>,
     /// Override for `/.well-known/jwks.json`.
@@ -100,6 +108,10 @@ impl Default for AuthSettings {
             vaelspire_issuer: None,
             vaelspire_audience: None,
             vaelspire_client_id: None,
+            vaelspire_redirect_uri: None,
+            vaelspire_token_url: None,
+            vaelspire_revoke_url: None,
+            vaelspire_scopes: None,
             vaelspire_app_slug: None,
             vaelspire_jwks_url: None,
             vaelspire_userinfo_url: None,

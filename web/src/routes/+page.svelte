@@ -218,6 +218,7 @@
 		try {
 			const [profile, status] = await Promise.all([getMe(), getSystemStatus()]);
 			me = profile;
+			if (profile.email) userEmail = profile.email;
 			systemStatus = status;
 
 			if (profile.is_admin) {

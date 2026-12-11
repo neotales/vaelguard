@@ -428,7 +428,7 @@ pub(crate) async fn health() -> Json<Health> {
 pub async fn serve() -> Result<(), StartupError> {
     let cfg = ServerConfig::load(None)
         .map_err(|_| StartupError::Key("invalid VAELGUARD_CONFIG or environment settings"))?;
-    serve_with_config(cfg, shutdown_signal()).await
+    Box::pin(serve_with_config(cfg, shutdown_signal())).await
 }
 
 #[cfg(test)]

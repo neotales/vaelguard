@@ -6,6 +6,7 @@
 	 * to storage, never logged, and is cleared once the request settles.
 	 */
 	import { ApiError, authMode, describe, signIn, type AuthMode } from '#lib/api';
+	import { onMount } from 'svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -23,6 +24,14 @@
 
 	$effect(() => {
 		void authMode().then((discovered) => (mode = discovered));
+	});
+
+	onMount(() => {
+		const code = new URLSearchParams(location.search).get('auth_error');
+		if (code === 'vaelspire_denied') failure = 'Vaelspire sign-in was cancelled.';
+		if (code === 'vaelspire_failed')
+			failure = 'Vaelspire sign-in could not be completed. Please try again.';
+		if (code !== null) history.replaceState(null, '', location.pathname);
 	});
 
 	function fail(message: string) {
@@ -118,10 +127,10 @@
 							{busy ? 'Signing in…' : 'Sign in'}
 						</Button>
 					</div>
-					{#if failure !== null}
-						<p class="text-sm text-destructive" role="alert">{failure}</p>
-					{/if}
 				</form>
+			{/if}
+			{#if failure !== null}
+				<p class="text-sm text-destructive" role="alert">{failure}</p>
 			{/if}
 		</Card.Content>
 	</Card.Root>

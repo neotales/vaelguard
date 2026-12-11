@@ -39,6 +39,8 @@
 35. `cli_csr_identity` — bounded CLI CSR identity and SAN extraction (`vaelguard::pki_input::csr_identity`), without signing, server, or vault access.
 36. `wrap_http_json` — bounded single-use response-wrap request schemas (`POST /api/v1/wrap`, `/unwrap`, `/wrap/lookup`), including the 64 KiB body limit, `ttl_secs` range, closed JSON object shapes, and strict `vgw_` token prefix/length/base64url validation.
 
+37. `vaelspire_oidc_token_parser` — bounded OAuth token-response JSON and strict callback query parsing.
+
 A change that adds a decoder, a header parser, or any function that accepts
 a byte slice from outside the process must add a fuzz target in the same
 change. The target calls that function and checks the invariant. It does

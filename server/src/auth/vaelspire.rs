@@ -29,6 +29,123 @@ const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
+/// OAuth token response with bearer material zeroized on drop.
+#[derive(Debug)]
+pub struct OidcTokenResponse {
+    /// Zeroizing provider access credential.
+    pub access_token: Zeroizing<String>,
+    /// Optional signed `OpenID` identity token.
+    pub id_token: Option<Zeroizing<String>>,
+    /// Provider-reported access-token lifetime.
+    pub expires_in: Option<u64>,
+}
+
+/// Strictly parsed OAuth callback parameters.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct OidcCallbackQuery {
+    /// Authorization code.
+    pub code: Option<String>,
+    /// CSRF state.
+    pub state: Option<String>,
+    /// Provider error code.
+    pub error: Option<String>,
+}
+
+/// Server-side one-use authorization transaction; all verifier material is zeroized on drop.
+pub struct OidcTransaction {
+    /// Expected callback state.
+    pub state: Zeroizing<String>,
+    /// Expected ID-token nonce.
+    pub nonce: Zeroizing<String>,
+    /// PKCE verifier.
+    pub code_verifier: Zeroizing<String>,
+    /// Exact callback URI used in exchange.
+    pub redirect_uri: String,
+    /// Expiry as Unix seconds.
+    pub expires_at: i64,
+}
+
+/// Server-side browser session; the provider credential never reaches the browser.
+pub struct VaelspireSession {
+    /// Zeroizing provider access credential.
+    pub access_token: Zeroizing<String>,
+    /// Expiry as Unix seconds.
+    pub expires_at: i64,
+}
+
+#[derive(Deserialize)]
+struct RawOidcTokenResponse {
+    access_token: Zeroizing<String>,
+    #[serde(default)]
+    id_token: Option<Zeroizing<String>>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+/// Parse a bounded untrusted OAuth token response.
+///
+/// # Errors
+/// Rejects malformed JSON, invalid types, empty access tokens, and oversized values.
+#[allow(clippy::missing_errors_doc)]
+pub fn parse_oidc_token_response(bytes: &[u8]) -> Result<OidcTokenResponse, AuthFailure> {
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(AuthFailure);
+    }
+    let parsed: RawOidcTokenResponse = serde_json::from_slice(bytes).map_err(|_| AuthFailure)?;
+    let valid_token =
+        |token: &str| !token.is_empty() && token.len() <= MAX_TOKEN_BYTES && token.is_ascii();
+    if !valid_token(&parsed.access_token)
+        || parsed
+            .id_token
+            .as_deref()
+            .is_some_and(|token| !valid_token(token))
+    {
+        return Err(AuthFailure);
+    }
+    Ok(OidcTokenResponse {
+        access_token: parsed.access_token,
+        id_token: parsed.id_token,
+        expires_in: parsed.expires_in,
+    })
+}
+
+/// Parse bounded callback values and reject duplicate parameters and unknown input.
+///
+/// # Errors
+/// Rejects missing, malformed, duplicated, non-ASCII, or oversized input.
+#[allow(clippy::missing_errors_doc)]
+pub fn parse_oidc_callback_query(query: Option<&str>) -> Result<OidcCallbackQuery, AuthFailure> {
+    let Some(query) = query else {
+        return Err(AuthFailure);
+    };
+    if query.len() > 8192 || !query.is_ascii() {
+        return Err(AuthFailure);
+    }
+    let mut out = OidcCallbackQuery::default();
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if !seen.insert(key.to_string()) {
+            return Err(AuthFailure);
+        }
+        let slot = match key.as_ref() {
+            "code" => &mut out.code,
+            "state" => &mut out.state,
+            "error" => &mut out.error,
+            _ => continue,
+        };
+        if slot.is_some()
+            || value.is_empty()
+            || value.len() > 2048
+            || !value.is_ascii()
+            || value.chars().any(char::is_control)
+        {
+            return Err(AuthFailure);
+        }
+        *slot = Some(value.into_owned());
+    }
+    Ok(out)
+}
+
 /// Sanitized authentication failure. Never includes credentials or upstream error bodies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthFailure;
@@ -81,6 +198,10 @@ pub struct Claims {
     pub aud: Option<Value>,
     /// Expiration in Unix seconds.
     pub exp: Option<i64>,
+    /// Issued-at time.
+    pub iat: Option<i64>,
+    /// `OpenID` nonce claim.
+    pub nonce: Option<String>,
     /// Not-before in Unix seconds.
     pub nbf: Option<i64>,
     /// Space-delimited access scopes.
@@ -386,11 +507,37 @@ pub fn validate_settings(s: &AuthSettings) -> Result<(), &'static str> {
         &s.vaelspire_jwks_url,
         &s.vaelspire_userinfo_url,
         &s.vaelspire_forward_auth_url,
+        &s.vaelspire_token_url,
+        &s.vaelspire_revoke_url,
     ]
     .into_iter()
     .flatten()
     {
         validate_url_with_cidrs(raw, s.vaelspire_allow_loopback_http, &trusted)?;
+    }
+    if let Some(raw) = &s.vaelspire_redirect_uri {
+        let url = validate_url_with_cidrs(raw, s.vaelspire_allow_loopback_http, &trusted)?;
+        if url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("Vaelspire redirect URI must not contain credentials, query or fragment");
+        }
+    }
+    if let Some(scopes) = &s.vaelspire_scopes
+        && (scopes.len() > 256
+            || scopes.is_empty()
+            || !scopes.is_ascii()
+            || scopes.split(' ').any(|scope| {
+                scope.is_empty()
+                    || scope.bytes().any(|b| {
+                        !b.is_ascii_alphanumeric() && !matches!(b, b':' | b'.' | b'_' | b'-')
+                    })
+            })
+            || !scopes.split(' ').any(|scope| scope == "openid"))
+    {
+        return Err("Vaelspire scopes must be bounded ASCII tokens including openid");
     }
     if s.mode.vaelspire_enabled() {
         if s.vaelspire_url.as_deref().is_none_or(str::is_empty)
@@ -448,6 +595,7 @@ struct Cache {
 #[derive(Debug)]
 pub struct VaelspireAuth {
     settings: AuthSettings,
+    client_secret: Option<Zeroizing<String>>,
     trusted_cidrs: Vec<crate::CidrNet>,
     cache: Mutex<Cache>,
 }
@@ -458,13 +606,201 @@ impl VaelspireAuth {
     /// # Errors
     /// Rejects invalid provider settings.
     pub fn new(settings: AuthSettings) -> Result<Self, &'static str> {
+        Self::new_with_client_secret(settings, None)
+    }
+
+    /// Construct with an optional confidential OAuth client secret held only in zeroizing memory.
+    ///
+    /// # Errors
+    /// Rejects invalid provider configuration.
+    #[allow(clippy::missing_errors_doc)]
+    pub fn new_with_client_secret(
+        settings: AuthSettings,
+        client_secret: Option<Zeroizing<String>>,
+    ) -> Result<Self, &'static str> {
         validate_settings(&settings)?;
         let trusted_cidrs = trusted_cidrs(&settings)?;
         Ok(Self {
             settings,
+            client_secret,
             trusted_cidrs,
             cache: Mutex::new(Cache::default()),
         })
+    }
+
+    /// Build an authorization URL using the validated provider settings.
+    ///
+    /// # Errors
+    /// Rejects invalid provider settings or callback inputs.
+    #[allow(clippy::missing_errors_doc)]
+    pub fn authorize_redirect_url(
+        &self,
+        redirect_uri: &str,
+        state: &str,
+        nonce: &str,
+        code_challenge: &str,
+    ) -> Result<String, AuthFailure> {
+        let mut url = Url::parse(&endpoint(&self.settings, None, "/oauth2/authorize"))
+            .map_err(|_| AuthFailure)?;
+        url.query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair(
+                "client_id",
+                self.settings
+                    .vaelspire_client_id
+                    .as_deref()
+                    .ok_or(AuthFailure)?,
+            )
+            .append_pair("redirect_uri", redirect_uri)
+            .append_pair(
+                "scope",
+                self.settings
+                    .vaelspire_scopes
+                    .as_deref()
+                    .unwrap_or("openid email profile"),
+            )
+            .append_pair("state", state)
+            .append_pair("nonce", nonce)
+            .append_pair("code_challenge", code_challenge)
+            .append_pair("code_challenge_method", "S256");
+        Ok(url.into())
+    }
+
+    /// Verify a signed `OpenID` ID token and bind it to the authorization transaction.
+    ///
+    /// # Errors
+    /// Rejects signature, issuer, audience, time, subject, and nonce mismatches.
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn verify_id_token(
+        &self,
+        token: &str,
+        expected_nonce: &str,
+        expected_sub: &str,
+    ) -> Result<(), AuthFailure> {
+        let (header, payload, signature, input) = split_jwt(token)?;
+        let key = self.key(&header.kid).await?;
+        verify_signature(&header, &key, input.as_bytes(), &signature)?;
+        let claims = parse_claims(&payload)?;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        if claims.iss.as_deref() != self.settings.vaelspire_issuer.as_deref()
+            || claims.aud.as_ref().is_none_or(|aud| {
+                !audience_matches(
+                    aud,
+                    self.settings.vaelspire_client_id.as_deref().unwrap_or(""),
+                )
+            })
+            || claims.exp.is_none_or(|exp| exp <= now.saturating_sub(30))
+            || claims.nbf.is_some_and(|nbf| nbf > now.saturating_add(30))
+            || claims.iat.is_none_or(|iat| iat > now.saturating_add(30))
+            || claims.sub != expected_sub
+            || expected_sub.is_empty()
+            || claims.nonce.as_deref().is_none_or(|nonce| {
+                !crate::auth::constant_time_eq(nonce.as_bytes(), expected_nonce.as_bytes())
+            })
+        {
+            return Err(AuthFailure);
+        }
+        Ok(())
+    }
+
+    /// Exchange an authorization code through the same DNS-pinned, proxy-free outbound policy.
+    ///
+    /// # Errors
+    /// Rejects transport errors and invalid provider token responses.
+    #[allow(clippy::missing_errors_doc)]
+    pub async fn exchange_authorization_code(
+        &self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<OidcTokenResponse, AuthFailure> {
+        let url = endpoint(
+            &self.settings,
+            self.settings.vaelspire_token_url.as_deref(),
+            "/oauth2/token",
+        );
+        let mut body = json!({
+            "grant_type":"authorization_code", "code":code, "redirect_uri":redirect_uri,
+            "client_id":self.settings.vaelspire_client_id.as_deref().ok_or(AuthFailure)?,
+            "code_verifier":code_verifier
+        });
+        if let Some(secret) = self.client_secret.as_deref() {
+            body["client_secret"] = Value::String(secret.clone());
+        }
+        let response = self.post_json(&url, body).await?;
+        parse_oidc_token_response(&bounded_body(response).await?)
+    }
+
+    /// Best-effort provider revocation. Network and provider failures are intentionally ignored.
+    pub async fn revoke_token_best_effort(&self, token: &str) {
+        let url = endpoint(
+            &self.settings,
+            self.settings.vaelspire_revoke_url.as_deref(),
+            "/oauth2/revoke",
+        );
+        let mut body = json!({
+            "token":token,
+            "client_id":self.settings.vaelspire_client_id.as_deref().unwrap_or("")
+        });
+        if let Some(secret) = self.client_secret.as_deref() {
+            body["client_secret"] = Value::String(secret.clone());
+        }
+        let _ = self.post_json(&url, body).await;
+    }
+
+    async fn post_json(&self, raw: &str, body: Value) -> Result<reqwest::Response, AuthFailure> {
+        let url = validate_url_with_cidrs(
+            raw,
+            self.settings.vaelspire_allow_loopback_http,
+            &self.trusted_cidrs,
+        )
+        .map_err(|_| AuthFailure)?;
+        let host = url.host_str().ok_or(AuthFailure)?.trim_matches(['[', ']']);
+        let port = url.port_or_known_default().ok_or(AuthFailure)?;
+        let addrs: Vec<SocketAddr> =
+            tokio::time::timeout(NETWORK_TIMEOUT, tokio::net::lookup_host((host, port)))
+                .await
+                .map_err(|_| AuthFailure)?
+                .map_err(|_| AuthFailure)?
+                .take(17)
+                .collect();
+        if !allowed_addresses(
+            &addrs,
+            host,
+            self.settings.vaelspire_allow_loopback_http,
+            &self.trusted_cidrs,
+        ) {
+            return Err(AuthFailure);
+        }
+        #[allow(deprecated)]
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| AuthFailure)?
+        .with_root_certificates(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(NETWORK_TIMEOUT)
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|_| AuthFailure)?;
+        let response = client
+            .post(url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|_| AuthFailure)?;
+        if !response.status().is_success() {
+            return Err(AuthFailure);
+        }
+        Ok(response)
     }
 
     async fn request(
@@ -844,6 +1180,24 @@ pub fn external_id(issuer: &str, org: &str, kind: &str, subject: &str) -> Id {
 #[cfg(test)]
 mod network_tests {
     use super::*;
+
+    #[test]
+    fn oidc_response_and_callback_parsers_reject_ambiguous_input() {
+        let tokens = parse_oidc_token_response(
+            br#"{"access_token":"opaque","id_token":"jwt","expires_in":60}"#,
+        )
+        .unwrap();
+        assert_eq!(tokens.access_token.as_str(), "opaque");
+        assert_eq!(tokens.expires_in, Some(60));
+        assert!(parse_oidc_token_response(br#"{"access_token":"","expires_in":"60"}"#).is_err());
+        assert!(parse_oidc_token_response(br#"{"access_token":"a","access_token":"b"}"#).is_err());
+        assert!(parse_oidc_token_response(br#"{"access_token":"x","id_token":false}"#).is_err());
+        let callback = parse_oidc_callback_query(Some("code=c&state=s")).unwrap();
+        assert_eq!(callback.code.as_deref(), Some("c"));
+        assert!(parse_oidc_callback_query(Some("code=a&code=b&state=s")).is_err());
+        assert!(parse_oidc_callback_query(Some("state=s&error=x&error=y")).is_err());
+        assert!(parse_oidc_callback_query(Some("code=&state=s")).is_err());
+    }
 
     #[test]
     fn every_resolved_address_must_be_allowed() {
