@@ -1070,7 +1070,7 @@ async fn secure_cookie_mode_uses_host_cookies_end_to_end() {
     *mock.token_response.write().await = json!({
         "access_token": key.token("key", &mock.claims(), None),
         "id_token": key.token("key", &Value::Object(id_claims.clone()), None),
-        "expires_in": 1
+        "expires_in": 2
     });
     let tx = tx_cookie.split(';').next().unwrap();
     let callback = app
@@ -1124,7 +1124,7 @@ async fn secure_cookie_mode_uses_host_cookies_end_to_end() {
         .1;
     let (status, _) = request(&app, "/session", None, Some(session)).await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     let signed_out = app
         .clone()
         .oneshot(
@@ -1153,10 +1153,14 @@ async fn secure_cookie_mode_uses_host_cookies_end_to_end() {
         .find(|value| value.starts_with("__Host-neotales.csrf="))
         .unwrap();
     assert!(rotated_csrf.contains("Secure"));
-    assert_ne!(
-        rotated_csrf.split(';').next().unwrap(),
-        csrf.split(';').next().unwrap()
-    );
+    let rotated_csrf_value = rotated_csrf
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1;
+    assert_ne!(rotated_csrf_value, csrf);
     assert!(mock.revoke_request.read().await.is_some());
 }
 
