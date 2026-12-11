@@ -123,6 +123,12 @@ void test('completion: live target suggestions', () => {
 	assert.ok(result.items.some((item) => item.label === 'slug:home'));
 	assert.ok(result.items.some((item) => item.label === 'backend:remote'));
 });
+void test('completion: prototype property names do not produce hover docs', () => {
+	for (const field of ['toString', 'constructor']) {
+		const source = `{"${field}":`;
+		assert.equal(getPolicyCompletions(source, source.length).hover, null);
+	}
+});
 void test('completion: exclude later siblings and preserve existing colon', () => {
 	const source = '{"version":1,"rules":[{"effect":"allow","targets":["read","reveal"]}]}';
 	const offset = source.indexOf('read') + 2;

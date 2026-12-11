@@ -60,10 +60,12 @@
 		event.preventDefault();
 		if (busy) return;
 		const data = new FormData(event.currentTarget as HTMLFormElement);
+		const rawDoc = data.get('document');
+		const rawDocument = typeof rawDoc === 'string' ? rawDoc : documentText;
 		let document: unknown;
 		const priority = Number(data.get('priority'));
 		try {
-			document = JSON.parse(documentText);
+			document = JSON.parse(rawDocument);
 			if (!Number.isSafeInteger(priority)) throw new Error();
 		} catch {
 			error = 'Check the numbers and JSON fields.';

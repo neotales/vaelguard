@@ -17,7 +17,8 @@ function hslHue(r: number, g: number, b: number): [number, number] {
 	const saturation = delta / (1 - Math.abs(max + min - 1));
 	const hue =
 		max === r ? ((g - b) / delta) % 6 : max === g ? (b - r) / delta + 2 : (r - g) / delta + 4;
-	return [(hue * 60 + 360) % 360, saturation];
+	const degrees = (hue * 60) % 360;
+	return [(degrees + 360) % 360, saturation];
 }
 
 function violations(source: string): string[] {
@@ -58,7 +59,7 @@ function violations(source: string): string[] {
 		if (s >= 0.15 && h >= 165 && h <= 205) problems.push(match[0]);
 	}
 	for (const match of source.matchAll(
-		/\b(hsl|hsla|oklch)\(\s*([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?[,\s]+([.\d]+)%?[,\s]+([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?/gi
+		/\b(hsl|hsla|oklch)\(\s*([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?%?[,\s]+([+-]?(?:\d+\.?\d*|\.\d+))%?[,\s]+([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)?/gi
 	)) {
 		const [, kind, rawFirst, firstUnit, second, rawThird, thirdUnit] = match;
 		const hueDegrees = (value: string, unit?: string): number => {
@@ -74,8 +75,8 @@ function violations(source: string): string[] {
 					return angle;
 			}
 		};
-		const first = hueDegrees(rawFirst, firstUnit);
-		const third = hueDegrees(rawThird, thirdUnit);
+		const first = ((hueDegrees(rawFirst, firstUnit) % 360) + 360) % 360;
+		const third = ((hueDegrees(rawThird, thirdUnit) % 360) + 360) % 360;
 		if (
 			kind.toLowerCase().startsWith('hsl') &&
 			Number(second) >= 15 &&
@@ -116,6 +117,8 @@ void test('color guard detects unsafe examples', () => {
 			[]
 		);
 	}
+	assert.notDeepEqual(violations('oklch(70% 0.2 ' + '-170deg)'), []);
+	assert.notDeepEqual(violations('oklch(70% 0.2 ' + '-0.5turn)'), []);
 	assert.notDeepEqual(violations('rgb(' + '0 255 255)'), []);
 	assert.notDeepEqual(violations('oklch(' + '0.7 0.2 190)'), []);
 	assert.notDeepEqual(violations('bg-' + 'cy' + 'an-500'), []);

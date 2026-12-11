@@ -73,6 +73,7 @@
 	}
 	function syncCursor() {
 		cursor = textarea.selectionStart;
+		if (active >= completion.items.length) active = 0;
 		const top = 12 + (value.slice(0, cursor).split('\n').length - 1) * 24;
 		if (top < textarea.scrollTop) textarea.scrollTop = Math.max(0, top - 48);
 		else if (top + 24 > textarea.scrollTop + textarea.clientHeight)

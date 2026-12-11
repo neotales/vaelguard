@@ -167,7 +167,10 @@ const server = createServer(async (req, res) => {
 				'.js': 'text/javascript',
 				'.css': 'text/css',
 				'.html': 'text/html',
-				'.json': 'application/json'
+				'.json': 'application/json',
+				'.svg': 'image/svg+xml',
+				'.woff2': 'font/woff2',
+				'.woff': 'font/woff'
 			}[extname(path)] ?? 'application/octet-stream'
 		);
 		res.end(await readFile(path));

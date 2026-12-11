@@ -432,7 +432,7 @@
 	--vael-text-on-accent: #ffffff;
 	--vael-focus-ring: #3730a3;
 	--vael-house-purple: #5b21b6;
-	--vael-status-success: #166534;
+	--vael-status-success: #14532d;
 	--vael-status-warn: #78350f;
 	--vael-status-danger: #7f1d1d;
 	--vael-status-danger-solid: #991b1b;
@@ -547,7 +547,8 @@ table {
 .workspace-nav button:focus-visible {
 	outline-offset: -2px;
 }
-:root[data-vael-theme^='high-contrast'] :is(aside, nav, header, section, div)[class~='border-r'] {
+:root[data-vael-theme^='high-contrast']
+	:is(aside, nav, header, section, div):is([class~='border-r'], [class~='lg:border-r']) {
 	border-right-width: var(--vael-border-width);
 }
 :root[data-vael-theme^='high-contrast'] :is(aside, nav, header, section, div)[class~='border-b'] {
