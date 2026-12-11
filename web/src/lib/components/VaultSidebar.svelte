@@ -84,7 +84,7 @@
 		}
 		if (encryptionMode === 'client_e2ee_double') {
 			errorMsg =
-				'client_e2ee_double vaults require client-generated X25519 key slots; use the CLI or create a server_sealed vault here.';
+				'Client E2EE vaults require client-generated key slots; use the CLI or create a server-sealed vault here.';
 			return;
 		}
 
@@ -159,9 +159,6 @@
 					{showCreate ? 'Close' : '+ New'}
 				</Button>
 			</div>
-			<Card.Description class="text-xs">
-				Select a vault to browse or manage entries.
-			</Card.Description>
 		</Card.Header>
 
 		<Card.Content class="flex flex-col gap-3">
@@ -226,8 +223,8 @@
 								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 								disabled={busy}
 							>
-								<option value="server_sealed">server_sealed</option>
-								<option value="client_e2ee_double">client_e2ee_double</option>
+								<option value="server_sealed">Server-sealed</option>
+								<option value="client_e2ee_double">Client E2EE</option>
 							</select>
 						</div>
 					</div>
@@ -276,7 +273,9 @@
 								<div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
 									<code class="truncate">{vault.slug}</code>
 									<span>·</span>
-									<span>{vault.encryption_mode === 'server_sealed' ? 'server' : 'e2ee'}</span>
+									<span>
+										{vault.encryption_mode === 'server_sealed' ? 'Server-sealed' : 'Client E2EE'}
+									</span>
 								</div>
 							</button>
 
