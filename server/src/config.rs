@@ -66,7 +66,7 @@ pub struct AuthSettings {
     pub vaelspire_token_url: Option<String>,
     /// Optional OAuth revocation endpoint override.
     pub vaelspire_revoke_url: Option<String>,
-    /// Optional space-separated OAuth scopes (must include `openid`).
+    /// Optional space-separated OAuth scopes (must include `openid`; defaults to `"openid email profile"`).
     pub vaelspire_scopes: Option<String>,
     /// Optional app scope; only global and `slug:role` roles are imported.
     pub vaelspire_app_slug: Option<String>,

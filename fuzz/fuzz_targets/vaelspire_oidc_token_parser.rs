@@ -3,9 +3,38 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let _ = vaelguard_server::vaelspire::parse_oidc_token_response(data);
+    if let Ok(parsed) = vaelguard_server::vaelspire::parse_oidc_token_response(data) {
+        assert!(!parsed.access_token.is_empty());
+        assert!(parsed.access_token.len() <= vaelguard_server::vaelspire::MAX_TOKEN_BYTES);
+        assert!(
+            parsed
+                .access_token
+                .bytes()
+                .all(|b| (0x21..=0x7e).contains(&b))
+        );
+        assert!(parsed.expires_in != Some(0));
+        if let Some(id_token) = parsed.id_token.as_deref() {
+            assert!(id_token.len() <= vaelguard_server::vaelspire::MAX_TOKEN_BYTES);
+            assert!(id_token.bytes().all(|b| (0x21..=0x7e).contains(&b)));
+        }
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains(parsed.access_token.as_str()));
+        if let Some(id_token) = parsed.id_token.as_deref() {
+            assert!(!debug.contains(id_token.as_str()));
+        }
+    }
     if let Ok(query) = std::str::from_utf8(data) {
-        let _ = vaelguard_server::vaelspire::parse_oidc_callback_query(Some(query));
+        if let Ok(parsed) = vaelguard_server::vaelspire::parse_oidc_callback_query(Some(query)) {
+            let debug = format!("{parsed:?}");
+            for secret in parsed
+                .code
+                .as_deref()
+                .into_iter()
+                .chain(parsed.state.as_deref())
+            {
+                assert!(!debug.contains(secret.as_str()));
+            }
+        }
     } else {
         let _ = vaelguard_server::vaelspire::parse_oidc_callback_query(None);
     }

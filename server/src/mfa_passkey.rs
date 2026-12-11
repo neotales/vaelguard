@@ -425,6 +425,16 @@ pub(crate) async fn post_root_mfa_verify(
     if let Ok(hdr) = format_session_cookie(&state, token).parse() {
         resp.headers_mut().append(header::SET_COOKIE, hdr);
     }
+    if state.auth_settings.mode.vaelspire_enabled() {
+        let stale_cookie = format!(
+            "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+            state.vaelspire_session_cookie_name(),
+            if state.cookie_secure { "; Secure" } else { "" }
+        );
+        if let Ok(hdr) = stale_cookie.parse() {
+            resp.headers_mut().append(header::SET_COOKIE, hdr);
+        }
+    }
     if let Ok(csrf) = format_rotated_csrf_cookie(&state)
         && let Ok(hdr) = csrf.parse()
     {
@@ -965,6 +975,16 @@ pub(crate) async fn post_root_passkey_login_finish(
         .into_response();
     if let Ok(hdr) = format_session_cookie(&state, session_token.as_str()).parse() {
         resp.headers_mut().append(header::SET_COOKIE, hdr);
+    }
+    if state.auth_settings.mode.vaelspire_enabled() {
+        let stale_cookie = format!(
+            "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}",
+            state.vaelspire_session_cookie_name(),
+            if state.cookie_secure { "; Secure" } else { "" }
+        );
+        if let Ok(hdr) = stale_cookie.parse() {
+            resp.headers_mut().append(header::SET_COOKIE, hdr);
+        }
     }
     if let Ok(csrf) = format_rotated_csrf_cookie(&state)
         && let Ok(hdr) = csrf.parse()
