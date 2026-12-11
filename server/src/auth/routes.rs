@@ -162,6 +162,12 @@ fn append_set_cookie(response: &mut Response, value: &str) {
     }
 }
 
+fn preserve_set_cookies(from: &Response, to: &mut Response) {
+    for value in from.headers().get_all(header::SET_COOKIE) {
+        to.headers_mut().append(header::SET_COOKIE, value.clone());
+    }
+}
+
 fn append_rotated_csrf_cookie(
     state: &VaultServerState,
     response: &mut Response,
@@ -454,10 +460,12 @@ pub(super) async fn vaelspire_login(state: Inject<VaultServerState>, request: Re
     let redirect_uri = if let Some(uri) = state.auth_settings.vaelspire_redirect_uri.as_deref() {
         uri.to_owned()
     } else {
-        let header_host = request
-            .headers()
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok());
+        let mut hosts = request.headers().get_all(header::HOST).iter();
+        let header_host = match (hosts.next(), hosts.next()) {
+            (Some(value), None) => value.to_str().ok(),
+            (None, None) => None,
+            _ => return fail(StatusCode::BAD_REQUEST, "invalid_host"),
+        };
         let authority = request
             .uri()
             .authority()
@@ -651,7 +659,10 @@ pub(super) async fn vaelspire_callback(
     let digest = state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", &session_token);
     let csrf_token = match random_csrf_token() {
         Ok(token) => token,
-        Err(response) => return response,
+        Err(mut response) => {
+            append_set_cookie(&mut response, &clear_tx);
+            return response;
+        }
     };
     let csrf_cookie = format_cookie(
         state.csrf_cookie_name(),
@@ -699,28 +710,23 @@ pub(super) async fn vaelspire_callback(
 #[allow(clippy::too_many_lines)]
 pub(super) async fn get_session(state: Inject<VaultServerState>, request: Request) -> Response {
     let had_csrf = cookie(&request, state.csrf_cookie_name()).is_some();
-    let (Ok(standalone), Ok(external)) = (
-        crate::vault_auth::cookie_from_headers_strict(
-            request.headers(),
-            state.session_cookie_name(),
-        ),
-        crate::vault_auth::cookie_from_headers_strict(
-            request.headers(),
-            state.vaelspire_session_cookie_name(),
-        ),
-    ) else {
-        return fail(StatusCode::BAD_REQUEST, "invalid_auth_header");
+    let (standalone, external, _) = match crate::vault_auth::browser_auth_cookies(
+        request.headers(),
+        state.session_cookie_name(),
+        state.vaelspire_session_cookie_name(),
+    ) {
+        Ok(channels) => channels,
+        Err(crate::vault_auth::AuthChannelError::MixedAuth) => {
+            return fail(StatusCode::BAD_REQUEST, "mixed_auth");
+        }
+        Err(
+            crate::vault_auth::AuthChannelError::MalformedHeader
+            | crate::vault_auth::AuthChannelError::Missing,
+        ) => {
+            return fail(StatusCode::BAD_REQUEST, "invalid_auth_header");
+        }
     };
-    let has_header_auth = request.headers().contains_key(header::AUTHORIZATION)
-        || request.headers().contains_key("x-api-key");
-    if usize::from(standalone.is_some())
-        + usize::from(external.is_some())
-        + usize::from(has_header_auth)
-        > 1
-    {
-        return fail(StatusCode::BAD_REQUEST, "mixed_auth");
-    }
-    let token = session_token(&request, state.session_cookie_name());
+    let token = standalone.map(|value| Zeroizing::new(value.to_owned()));
     let external_token = external.map(str::to_owned);
     if let Some(external_token) = external_token {
         let Some(verifier) = state
@@ -739,7 +745,8 @@ pub(super) async fn get_session(state: Inject<VaultServerState>, request: Reques
                     true,
                 ),
             );
-            if !had_csrf && let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            if !had_csrf && let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+                preserve_set_cookies(&response, &mut resp);
                 return resp;
             }
             return response;
@@ -768,7 +775,8 @@ pub(super) async fn get_session(state: Inject<VaultServerState>, request: Reques
                     true,
                 ),
             );
-            if !had_csrf && let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            if !had_csrf && let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+                preserve_set_cookies(&response, &mut resp);
                 return resp;
             }
             return response;
@@ -786,7 +794,8 @@ pub(super) async fn get_session(state: Inject<VaultServerState>, request: Reques
                     true,
                 ),
             );
-            if !had_csrf && let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            if !had_csrf && let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+                preserve_set_cookies(&response, &mut resp);
                 return resp;
             }
             return response;
@@ -807,14 +816,16 @@ pub(super) async fn get_session(state: Inject<VaultServerState>, request: Reques
                     true,
                 ),
             );
-            if !had_csrf && let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            if !had_csrf && let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+                preserve_set_cookies(&response, &mut resp);
                 return resp;
             }
             return response;
         }
         let caller = verifier.caller(&claims, state.tenant_id);
         let mut response = Json(json!({"user_id":caller.user_id.to_string(),"tenant_id":state.tenant_id.to_string(),"expires_at":expires_at,"auth_source":"vaelspire"})).into_response();
-        if !had_csrf && let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+        if !had_csrf && let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            preserve_set_cookies(&response, &mut resp);
             return resp;
         }
         return response;
@@ -945,7 +956,8 @@ pub(super) async fn sign_in(
                     if state.cookie_secure { "; Secure" } else { "" }
                 ),
             );
-            if let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            if let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+                preserve_set_cookies(&response, &mut resp);
                 return resp;
             }
             response
@@ -966,27 +978,22 @@ pub(super) async fn sign_out(
     vael_auth: Inject<VaelAuth>,
     request: Request,
 ) -> Response {
-    let (Ok(standalone_cookie), Ok(external_cookie)) = (
-        crate::vault_auth::cookie_from_headers_strict(
-            request.headers(),
-            state.session_cookie_name(),
-        ),
-        crate::vault_auth::cookie_from_headers_strict(
-            request.headers(),
-            state.vaelspire_session_cookie_name(),
-        ),
-    ) else {
-        return fail(StatusCode::BAD_REQUEST, "invalid_auth_header");
+    let (standalone_cookie, external_cookie, _) = match crate::vault_auth::browser_auth_cookies(
+        request.headers(),
+        state.session_cookie_name(),
+        state.vaelspire_session_cookie_name(),
+    ) {
+        Ok(channels) => channels,
+        Err(crate::vault_auth::AuthChannelError::MixedAuth) => {
+            return fail(StatusCode::BAD_REQUEST, "mixed_auth");
+        }
+        Err(
+            crate::vault_auth::AuthChannelError::MalformedHeader
+            | crate::vault_auth::AuthChannelError::Missing,
+        ) => {
+            return fail(StatusCode::BAD_REQUEST, "invalid_auth_header");
+        }
     };
-    let header_auth = request.headers().contains_key(header::AUTHORIZATION)
-        || request.headers().contains_key("x-api-key");
-    if usize::from(standalone_cookie.is_some())
-        + usize::from(external_cookie.is_some())
-        + usize::from(header_auth)
-        > 1
-    {
-        return fail(StatusCode::BAD_REQUEST, "mixed_auth");
-    }
     if let Err(response) = verify_root_guard(&state, &request) {
         return response;
     }
@@ -997,6 +1004,7 @@ pub(super) async fn sign_out(
         let digest =
             state.vaelspire_cookie_digest("vaelguard.vaelspire.session.v1", external_token);
         let session = state.vaelspire_sessions.lock().await.remove(&digest);
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let authenticated_human = if let (Some(session), Some(verifier)) = (
             session.as_ref(),
             state
@@ -1004,14 +1012,15 @@ pub(super) async fn sign_out(
                 .as_ref()
                 .filter(|_| state.auth_settings.mode.vaelspire_enabled()),
         ) {
-            verifier
-                .authenticate(&session.access_token)
-                .await
-                .is_ok_and(|claims| {
-                    !claims.is_bot.unwrap_or(false)
-                        && claims.act.is_none()
-                        && claims.account_kind.as_deref() == Some("human")
-                })
+            session.expires_at > now
+                && verifier
+                    .authenticate(&session.access_token)
+                    .await
+                    .is_ok_and(|claims| {
+                        !claims.is_bot.unwrap_or(false)
+                            && claims.act.is_none()
+                            && claims.account_kind.as_deref() == Some("human")
+                    })
         } else {
             false
         };
@@ -1043,7 +1052,8 @@ pub(super) async fn sign_out(
                 if state.cookie_secure { "; Secure" } else { "" }
             ),
         );
-        if let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+        if let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+            preserve_set_cookies(&response, &mut resp);
             return resp;
         }
         return response;
@@ -1071,7 +1081,8 @@ pub(super) async fn sign_out(
         true,
     );
     append_set_cookie(&mut response, &cleared);
-    if let Err(resp) = append_rotated_csrf_cookie(&state, &mut response) {
+    if let Err(mut resp) = append_rotated_csrf_cookie(&state, &mut response) {
+        preserve_set_cookies(&response, &mut resp);
         return resp;
     }
     response

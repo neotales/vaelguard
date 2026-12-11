@@ -118,6 +118,62 @@ pub(crate) fn cookie_from_headers_strict<'a>(
     Ok(found)
 }
 
+/// Resolve browser cookies and header-auth presence with one strict parser.
+/// Unlike API middleware channel selection, unrelated cookies (notably the
+/// CSRF double-submit cookie) do not count as a browser credential here.
+pub(crate) fn browser_auth_cookies<'a>(
+    headers: &'a HeaderMap,
+    standalone_name: &str,
+    external_name: &str,
+) -> Result<(Option<&'a str>, Option<&'a str>, bool), AuthChannelError> {
+    let standalone = cookie_from_headers_strict(headers, standalone_name)?;
+    let external = cookie_from_headers_strict(headers, external_name)?;
+    let mut bearer = headers.get_all(header::AUTHORIZATION).iter();
+    let bearer_present = match (bearer.next(), bearer.next()) {
+        (Some(value), None) => {
+            let text = value
+                .to_str()
+                .map_err(|_| AuthChannelError::MalformedHeader)?;
+            let (scheme, token) = text
+                .split_once(' ')
+                .ok_or(AuthChannelError::MalformedHeader)?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return Err(AuthChannelError::MalformedHeader);
+            }
+            validate_api_key_token(token, 16 * 1024)?;
+            true
+        }
+        (Some(_), Some(_)) => return Err(AuthChannelError::MalformedHeader),
+        (None, _) => false,
+    };
+    let mut api_keys = headers.get_all("x-api-key").iter();
+    let api_key_present = match (api_keys.next(), api_keys.next()) {
+        (Some(value), None) => {
+            validate_api_key_token(
+                value
+                    .to_str()
+                    .map_err(|_| AuthChannelError::MalformedHeader)?,
+                16 * 1024,
+            )?;
+            true
+        }
+        (Some(_), Some(_)) => return Err(AuthChannelError::MalformedHeader),
+        (None, _) => false,
+    };
+    if bearer_present && api_key_present {
+        return Err(AuthChannelError::MalformedHeader);
+    }
+    let header_auth = bearer_present || api_key_present;
+    if usize::from(standalone.is_some())
+        + usize::from(external.is_some())
+        + usize::from(header_auth)
+        > 1
+    {
+        return Err(AuthChannelError::MixedAuth);
+    }
+    Ok((standalone, external, header_auth))
+}
+
 /// Extract a named cookie value from `HeaderMap` across split `Cookie` headers.
 #[must_use]
 pub fn cookie_from_headers<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -382,21 +438,19 @@ pub async fn vault_auth_middleware(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let (Ok(standalone_cookie), Ok(vaelspire_cookie)) = (
-        cookie_from_headers_strict(request.headers(), state.session_cookie_name()),
-        cookie_from_headers_strict(request.headers(), state.vaelspire_session_cookie_name()),
-    ) else {
-        return fail_json(StatusCode::BAD_REQUEST, "invalid_auth_header");
+    let (_standalone_cookie, vaelspire_cookie, _) = match browser_auth_cookies(
+        request.headers(),
+        state.session_cookie_name(),
+        state.vaelspire_session_cookie_name(),
+    ) {
+        Ok(channels) => channels,
+        Err(AuthChannelError::MixedAuth) => {
+            return fail_json(StatusCode::BAD_REQUEST, "mixed_auth");
+        }
+        Err(AuthChannelError::MalformedHeader | AuthChannelError::Missing) => {
+            return fail_json(StatusCode::BAD_REQUEST, "invalid_auth_header");
+        }
     };
-    let api_channel = request.headers().contains_key(header::AUTHORIZATION)
-        || request.headers().contains_key("x-api-key");
-    if usize::from(standalone_cookie.is_some())
-        + usize::from(vaelspire_cookie.is_some())
-        + usize::from(api_channel)
-        > 1
-    {
-        return fail_json(StatusCode::BAD_REQUEST, "mixed_auth");
-    }
     if let Some(token) = vaelspire_cookie {
         if !state.auth_settings.mode.vaelspire_enabled() {
             return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -448,15 +502,18 @@ pub async fn vault_auth_middleware(
             caller.user_agent.clone(),
             caller.otel.clone(),
         );
-        request.extensions_mut().insert(caller);
-        let mut response = next.run(request).await;
-        if unsafe_method {
+        let rotated_csrf = if unsafe_method {
             match rotated_csrf_cookie_header(&state) {
-                Ok(cookie) => {
-                    response.headers_mut().append(header::SET_COOKIE, cookie);
-                }
+                Ok(cookie) => Some(cookie),
                 Err(response) => return response,
             }
+        } else {
+            None
+        };
+        request.extensions_mut().insert(caller);
+        let mut response = next.run(request).await;
+        if let Some(cookie) = rotated_csrf {
+            response.headers_mut().append(header::SET_COOKIE, cookie);
         }
         let (method, path, tenant_id, user_id, ip, user_agent, otel) = audit;
         let outcome = if response.status().is_success() {
@@ -727,7 +784,7 @@ pub async fn vault_auth_middleware(
         response.headers_mut().append(header::SET_COOKIE, hdr);
     }
 
-    if let Some(otel_ctx) = otel {
+    {
         let outcome = if response.status().is_success() {
             VaelxAuditOutcome::Ok
         } else if response.status() == StatusCode::UNAUTHORIZED
@@ -740,8 +797,10 @@ pub async fn vault_auth_middleware(
         let mut record = AuditRecord::new(format!("api.{req_method}.{req_path}"))
             .with_outcome(outcome)
             .with_tenant_id(audit_caller_tenant.to_string())
-            .with_user_id(audit_caller_user.to_string())
-            .with_otel(otel_ctx);
+            .with_user_id(audit_caller_user.to_string());
+        if let Some(otel_ctx) = otel {
+            record = record.with_otel(otel_ctx);
+        }
         if let Some(ip) = audit_caller_ip {
             record = record.with_ip(ip);
         }

@@ -490,6 +490,39 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
                 .verify_id_token(&id_token, &query["nonce"], "external-user")
                 .await
                 .unwrap();
+            for (claim, value) in [
+                ("iss", json!("https://wrong.example")),
+                ("aud", json!("wrong-client")),
+                ("exp", json!(0)),
+                ("nbf", json!(i64::MAX)),
+                ("sub", json!("other-user")),
+                ("nonce", json!("wrong-nonce")),
+                ("cnf", json!({"jkt":"bound"})),
+                ("token_use", json!("access")),
+                ("is_bot", json!(true)),
+                ("act", json!({"sub":"delegate"})),
+                ("account_kind", json!("bot")),
+            ] {
+                let mut bad_claims = Value::Object(id_claims.clone());
+                bad_claims[claim] = value;
+                let bad_token = key.token("key", &bad_claims, None);
+                assert!(
+                    oidc_verifier
+                        .verify_id_token(&bad_token, &query["nonce"], "external-user")
+                        .await
+                        .is_err(),
+                    "{claim}"
+                );
+            }
+            let mut missing_iat = Value::Object(id_claims.clone());
+            missing_iat.as_object_mut().unwrap().remove("iat");
+            let missing_iat = key.token("key", &missing_iat, None);
+            assert!(
+                oidc_verifier
+                    .verify_id_token(&missing_iat, &query["nonce"], "external-user")
+                    .await
+                    .is_err()
+            );
             *mock.token_response.write().await = json!({
                 "access_token": token.clone(),
                 "id_token": id_token,
@@ -527,6 +560,67 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
             assert_eq!(
                 denied.headers().get("location").unwrap(),
                 "/?auth_error=vaelspire_denied"
+            );
+            let fresh_login = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/auth/vaelspire")
+                        .header("host", "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let fresh_authorize = Url::parse(
+                fresh_login
+                    .headers()
+                    .get("location")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let fresh_query: std::collections::HashMap<_, _> =
+                fresh_authorize.query_pairs().into_owned().collect();
+            let fresh_cookie = fresh_login
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .find(|value| value.starts_with("neotales.oidc_tx="))
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let _ = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/auth/vaelspire/callback?error=access_denied")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &fresh_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let replay = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/api/v1/auth/vaelspire/callback?code=replayed&state={}",
+                        fresh_query["state"]
+                    ))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", fresh_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                replay.headers().get("location").unwrap(),
+                "/?auth_error=vaelspire_failed"
             );
             let cookies: Vec<String> = callback
                 .headers()
@@ -667,6 +761,18 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
                     .0,
                 StatusCode::UNAUTHORIZED
             );
+        } else {
+            let disabled_login = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/auth/vaelspire")
+                        .header("host", "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(disabled_login.status(), StatusCode::NOT_FOUND);
         }
         let (status, me) = request(&app, "/api/v1/me", Some(&token), None).await;
         if mode == AuthMode::Standalone {
@@ -814,7 +920,10 @@ async fn live_restrictions_are_preserved_and_responses_are_bounded() {
 #[tokio::test]
 async fn confidential_oidc_exchange_and_revocation_send_secret_without_empty_secret() {
     let mock = Mock::new().await;
-    *mock.token_response.write().await = json!({"access_token":"opaque-access","expires_in":60});
+    *mock.token_response.write().await = json!({
+        "access_token":"opaque-access","expires_in":60,"token_type":"Bearer",
+        "scope":"openid email profile","refresh_token":"rt-1"
+    });
     let settings = mock.settings(AuthMode::Vaelspire);
     let confidential = VaelspireAuth::new_with_client_secret(
         settings.clone(),

@@ -33,6 +33,13 @@ fuzz_target!(|data: &[u8]| {
                 .chain(parsed.state.as_deref())
             {
                 assert!(!debug.contains(secret.as_str()));
+                assert!(secret.len() <= 2048);
+                assert!(secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
+            }
+            if let Some(error) = parsed.error.as_deref() {
+                assert!(!debug.contains(error));
+                assert!(error.len() <= 2048);
+                assert!(error.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
             }
         }
     } else {
