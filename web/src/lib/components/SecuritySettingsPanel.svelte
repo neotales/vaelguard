@@ -204,6 +204,7 @@
 	<h3>Vault agent access</h3>
 	<label>
 		Vault <select
+			class="max-w-md"
 			bind:value={vault}
 			onchange={() => {
 				wipeWorkflowSecrets();
@@ -264,7 +265,7 @@
 				{#each tokens as token (text(token.id))}<li>
 						{String(token.label)} · {String(token.token_prefix)} · {token.revoked_at
 							? 'revoked'
-							: 'not revoked'} · expires {text(token.expires_at ?? 'never')}
+							: 'Active'} · expires {text(token.expires_at ?? 'never')}
 						{#if !token.revoked_at}<WorkflowForm
 								title="Revoke agent token"
 								confirm="Revoke this agent token?"

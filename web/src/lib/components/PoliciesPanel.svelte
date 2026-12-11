@@ -225,9 +225,13 @@
 								<span>Bind to my identity</span><input name="bind_caller" type="checkbox" checked />
 							</label>{/if}
 						<div class="col-span-full">
-							<span>Policy document</span>
+							<div class="mb-2 flex items-center justify-between gap-3">
+								<span>Policy document</span>
+								{#if editing && EditorComponent}
+									<button type="button" onclick={() => (editing = false)}>Done editing JSON</button>
+								{/if}
+							</div>
 							{#if editing && EditorComponent}
-								<button type="button" onclick={() => (editing = false)}>Done editing JSON</button>
 								<EditorComponent
 									name="document"
 									bind:value={documentText}
@@ -260,12 +264,7 @@
 									aria-label="Policy JSON preview">{#each preview as line, i (i)}{#each line as token (token.start)}<span
 												class={tokenClass(token.kind)}>{token.text}</span
 											>{/each}{#if i < preview.length - 1}{newline}{/if}{/each}</pre>
-								<textarea
-									name="document"
-									aria-label="Policy document JSON"
-									class="sr-only"
-									value={documentText}
-									oninput={(e) => (documentText = e.currentTarget.value)}></textarea>
+								<input type="hidden" name="document" value={documentText} />
 							{/if}
 						</div>
 					</fieldset>

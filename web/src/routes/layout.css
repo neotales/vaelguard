@@ -35,6 +35,11 @@
 	border-color: var(--vael-accent-solid);
 	color: var(--vael-text-primary);
 }
+@media (max-width: 1023px) {
+	.workspace-nav {
+		mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1rem), transparent);
+	}
+}
 .workflow {
 	display: flex;
 	flex-direction: column;
@@ -50,7 +55,7 @@
 }
 .workflow h2 {
 	font-size: 1.2rem;
-	font-weight: 650;
+	font-weight: 600;
 }
 .workflow h3 {
 	font-size: 1rem;
@@ -71,7 +76,7 @@
 	flex-direction: column;
 	gap: 0.75rem;
 	padding: 1rem;
-	border: 1px solid var(--vael-border-default);
+	border: var(--vael-border-width, 1px) solid var(--vael-border-default);
 	border-radius: 0.5rem;
 	background: var(--vael-bg-surface);
 }
@@ -148,7 +153,7 @@
 	align-items: end;
 	gap: 0.5rem;
 }
-.workflow pre {
+.workflow pre:not(.code-editor pre) {
 	max-height: 24rem;
 	overflow: auto;
 	white-space: pre-wrap;
@@ -157,10 +162,18 @@
 	background: var(--muted);
 	font-size: 0.8rem;
 }
-.workflow .code-editor pre {
+.workflow .code-editor :is(pre, textarea) {
+	font-family: var(--font-mono);
+	font-size: 0.75rem;
+	line-height: 1.5rem;
+	padding: 0.75rem;
+	margin: 0;
+	white-space: pre;
+	overflow-wrap: normal;
+	word-break: normal;
+	tab-size: 2;
+	border: 0;
 	background: transparent;
-}
-.workflow .code-editor textarea {
 	box-shadow: none;
 }
 .workflow [role='alert'] {
@@ -246,7 +259,10 @@
 	--vael-bg-sunken: #07060b;
 	--vael-bg-input: #07060b;
 	--vael-border-default: #393152;
+	--vael-border-subtle: #1c1829;
+	--vael-border-strong: #756a91;
 	--vael-text-primary: #f5f3ff;
+	--vael-text-secondary: #d6cfea;
 	--vael-text-muted: #a499c2;
 	--vael-accent-solid: #6d28d9;
 	--vael-accent-hover: #7c3aed;
@@ -256,6 +272,12 @@
 	--vael-status-success: #4ade80;
 	--vael-status-warn: #fcd34d;
 	--vael-status-danger: #fda4af;
+	--vael-syn-key: #c084fc;
+	--vael-syn-string: #6ce8a5;
+	--vael-syn-number: #a5b4fc;
+	--vael-syn-boolean: #c4b5fd;
+	--vael-syn-punct: #d6cfea;
+	--vael-syn-error: #fda4af;
 }
 :root[data-vael-theme='alabaster-amethyst'] {
 	color-scheme: light;
@@ -268,7 +290,7 @@
 	--vael-border-subtle: #ede8f7;
 	--vael-border-strong: #5e537a;
 	--vael-text-primary: #181326;
-	--vael-text-secondary: #453b30;
+	--vael-text-secondary: #403753;
 	--vael-text-muted: #5e537a;
 	--vael-accent-solid: #6d28d9;
 	--vael-accent-hover: #7c3aed;
@@ -294,11 +316,20 @@
 	--vael-bg-sunken: #080706;
 	--vael-bg-input: #080706;
 	--vael-border-default: #292524;
+	--vael-border-subtle: #1c1917;
+	--vael-border-strong: #78716c;
 	--vael-text-primary: #fafaf9;
+	--vael-text-secondary: #d6d3d1;
 	--vael-text-muted: #a8a29e;
 	--vael-text-on-accent: #0c0a09;
 	--vael-accent-text: #fde68a;
 	--vael-status-warn: #ea580c;
+	--vael-syn-key: #fde68a;
+	--vael-syn-string: #6ce8a5;
+	--vael-syn-number: #c084fc;
+	--vael-syn-boolean: #a5b4fc;
+	--vael-syn-punct: #d6d3d1;
+	--vael-syn-error: #fca5a5;
 }
 :root[data-vael-theme='shades-of-jade'] {
 	--vael-bg-canvas: #040c08;
@@ -307,7 +338,10 @@
 	--vael-bg-sunken: #030906;
 	--vael-bg-input: #030906;
 	--vael-border-default: #1e4230;
+	--vael-border-subtle: #122a1e;
+	--vael-border-strong: #527b60;
 	--vael-text-primary: #e7f4ec;
+	--vael-text-secondary: #c5ddcc;
 	--vael-text-muted: #92b49f;
 	--vael-accent-solid: #6ce8a5;
 	--vael-accent-hover: #4ade80;
@@ -316,6 +350,12 @@
 	--vael-focus-ring: #d4a843;
 	--vael-status-success: #9ef4c4;
 	--vael-status-warn: #d4a843;
+	--vael-syn-key: #9ef4c4;
+	--vael-syn-string: #6ce8a5;
+	--vael-syn-number: #c084fc;
+	--vael-syn-boolean: #a5b4fc;
+	--vael-syn-punct: #c5ddcc;
+	--vael-syn-error: #fca5a5;
 }
 :root[data-vael-theme='obsidian-silver'] {
 	--vael-bg-canvas: #09090b;
@@ -338,8 +378,11 @@
 	--vael-status-warn: #c4cad6;
 	--vael-status-danger: #fda4af;
 	--vael-syn-key: #cbb2ff;
+	--vael-syn-string: #58d68d;
 	--vael-syn-number: #a5b4fc;
+	--vael-syn-boolean: #cbb2ff;
 	--vael-syn-punct: #c4cad6;
+	--vael-syn-error: #fda4af;
 }
 :root[data-vael-theme='high-contrast-dark'] {
 	--vael-bg-canvas: #000000;
@@ -361,6 +404,13 @@
 	--vael-focus-ring: #facc15;
 	--vael-house-purple: #d8b4fe;
 	--vael-status-danger-solid: #991b1b;
+	--vael-status-info: #a5b4fc;
+	--vael-syn-key: #fde047;
+	--vael-syn-string: #6ce8a5;
+	--vael-syn-number: #d8b4fe;
+	--vael-syn-boolean: #a5b4fc;
+	--vael-syn-punct: #ffffff;
+	--vael-syn-error: #fca5a5;
 }
 :root[data-vael-theme='high-contrast-light'] {
 	color-scheme: light;
@@ -384,7 +434,7 @@
 	--vael-house-purple: #5b21b6;
 	--vael-status-success: #166534;
 	--vael-status-warn: #78350f;
-	--vael-status-danger: #991b1b;
+	--vael-status-danger: #7f1d1d;
 	--vael-status-danger-solid: #991b1b;
 	--vael-status-info: #3730a3;
 	--vael-syn-key: #3730a3;
@@ -392,7 +442,7 @@
 	--vael-syn-number: #5b21b6;
 	--vael-syn-boolean: #3730a3;
 	--vael-syn-punct: #000000;
-	--vael-syn-error: #991b1b;
+	--vael-syn-error: #7f1d1d;
 }
 
 :root[data-theme='dark'] {
@@ -487,8 +537,38 @@ table {
 	color: var(--vael-status-danger-fg);
 }
 .code-editor {
-	background: var(--vael-bg-sunken);
+	background: var(--vael-bg-input);
 	color: var(--vael-text-primary);
+}
+:is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+	outline: 2px solid var(--vael-focus-ring);
+	outline-offset: 2px;
+}
+.workspace-nav button:focus-visible {
+	outline-offset: -2px;
+}
+:root[data-vael-theme^='high-contrast'] :is(aside, nav, header, section, div)[class~='border-r'] {
+	border-right-width: var(--vael-border-width);
+}
+:root[data-vael-theme^='high-contrast'] :is(aside, nav, header, section, div)[class~='border-b'] {
+	border-bottom-width: var(--vael-border-width);
+}
+.workflow .code-editor textarea:focus-visible {
+	outline: none;
+}
+.workflow button[aria-pressed='true'],
+.workflow button.active-suggestion {
+	background: var(--vael-accent-tint);
+	border-color: var(--vael-accent-solid);
+	color: var(--vael-text-primary);
+}
+input[type='file']::file-selector-button {
+	background: var(--vael-bg-elevated);
+	color: var(--vael-text-primary);
+	border: var(--vael-border-width, 1px) solid var(--vael-border-default);
+	border-radius: 0.25rem;
+	padding: 0.35rem 0.6rem;
+	margin-right: 0.75rem;
 }
 .code-editor .syn-key {
 	color: var(--vael-syn-key);

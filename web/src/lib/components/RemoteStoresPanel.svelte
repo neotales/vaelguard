@@ -118,7 +118,9 @@
 				<option value="">Choose a store</option>{#each backends as row (row.name)}<option
 						value={row.name}
 					>
-						{row.name} · {row.kind ?? ''}
+						{row.name} · {row.kind === 'kdbx_db'
+							? 'KeePass DB'
+							: (row.kind ?? '').replaceAll('_', ' ')}
 					</option>{/each}
 			</select>
 		</label>
@@ -135,9 +137,11 @@
 		<button disabled={!selected} onclick={() => void browse()}>List items</button>
 	</div>
 	{#if error}<p role="alert">{error}</p>{/if}
+	<h3>Remote items</h3>
 	<ul>
 		{#each items as item, i (i)}<li>
 				<button
+					aria-pressed={path === text(item.path ?? item.id ?? '')}
 					onclick={() => {
 						hide();
 						path = text(item.path ?? item.id ?? '');
@@ -195,14 +199,17 @@
 		{/key}
 	{/if}
 	<h3>KeePass transfer</h3>
-	<p>
-		Vault IDs: {vaults.map((vault) => `${vault.name}: ${vault.id}`).join(' · ') ||
-			'No accessible vaults.'}
-	</p>
 	<WorkflowForm
 		title="Import KeePass database"
 		fields={[
-			{ name: 'vault_id', label: 'Target vault UUID', options: vaults.map((vault) => vault.id) },
+			{
+				name: 'vault_id',
+				label: 'Target vault',
+				options: vaults.map((vault) => vault.id),
+				optionLabels: Object.fromEntries(
+					vaults.map((vault) => [vault.id, `${vault.name} (${vault.slug})`])
+				)
+			},
 			{ name: 'bytes', label: 'KeePass database', type: 'file', accept: '.kdbx' },
 			{ name: 'password', label: 'Database password', type: 'secret' },
 			{ name: 'keyfile', label: 'Key file', type: 'file', optional: true }
@@ -213,7 +220,14 @@
 		title="Export KeePass database"
 		downloadName="vault.kdbx"
 		fields={[
-			{ name: 'vault_id', label: 'Source vault UUID', options: vaults.map((vault) => vault.id) },
+			{
+				name: 'vault_id',
+				label: 'Source vault',
+				options: vaults.map((vault) => vault.id),
+				optionLabels: Object.fromEntries(
+					vaults.map((vault) => [vault.id, `${vault.name} (${vault.slug})`])
+				)
+			},
 			{ name: 'password', label: 'New database password', type: 'secret' }
 		]}
 		submit={(body) => exportKdbx(body)}

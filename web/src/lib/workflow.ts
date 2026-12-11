@@ -6,6 +6,7 @@ export type Field = {
 	type?: 'text' | 'number' | 'checkbox' | 'json' | 'textarea' | 'secret' | 'file' | 'textfile';
 	value?: unknown;
 	options?: string[];
+	optionLabels?: Record<string, string>;
 	optional?: boolean;
 	min?: number;
 	max?: number;

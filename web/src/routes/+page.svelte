@@ -386,6 +386,18 @@
 			{/if}
 
 			<div class="flex min-w-0 flex-col lg:min-h-[calc(100vh-4rem)] lg:flex-row">
+				<label class="flex items-center gap-2 border-b border-border bg-card p-2 text-sm lg:hidden">
+					<span>Section</span>
+					<select
+						aria-label="Workspace section"
+						bind:value={activeTab}
+						class="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1"
+					>
+						{#each GROUPS as group (group.label)}
+							{#each group.tabs as tab (tab.id)}<option value={tab.id}>{tab.label}</option>{/each}
+						{/each}
+					</select>
+				</label>
 				<nav
 					class="workspace-nav flex min-w-0 flex-nowrap overflow-x-auto border-b border-border bg-card lg:w-56 lg:shrink-0 lg:flex-col lg:overflow-x-visible lg:border-r lg:border-b-0 lg:py-4"
 					aria-label="Workspace sections"

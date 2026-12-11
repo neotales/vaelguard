@@ -296,6 +296,8 @@ try {
 		'real search hit'
 	);
 	await click('Policies', 'nav button');
+	await click('Edit JSON (Schema + IntelliSense)');
+	await wait(`document.querySelector('.code-editor textarea')`, 'policy editor');
 	const document = {
 		version: 1,
 		rules: [

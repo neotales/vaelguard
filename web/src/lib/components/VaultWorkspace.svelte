@@ -298,7 +298,7 @@
 					</div>
 
 					<form class="flex flex-wrap items-center gap-2" onsubmit={handleSearchSubmit}>
-						<div class="min-w-0 flex-1 sm:min-w-48">
+						<div class="min-w-0 basis-full sm:min-w-48 sm:flex-1 sm:basis-auto">
 							<label for="secret-search" class="sr-only">Search secrets by path or title</label>
 							<Input
 								id="secret-search"

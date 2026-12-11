@@ -62,7 +62,7 @@
 	}
 </script>
 
-<div class="mx-auto flex w-full max-w-sm flex-col gap-6 pt-8">
+<div class="mx-auto flex w-full max-w-sm flex-col gap-6 px-4 py-8">
 	<Card.Root>
 		<Card.Header>
 			<DragonsGateMark class="size-8 text-primary" />

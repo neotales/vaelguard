@@ -621,7 +621,7 @@
 								spellcheck={false}
 								placeholder="Enter secret value…"
 								disabled={busy}
-								class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+								class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 							></textarea>
 						</div>
 					{:else}
@@ -676,7 +676,7 @@
 							rows={2}
 							placeholder="https://api.example.com"
 							disabled={busy}
-							class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+							class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 						></textarea>
 					</div>
 
@@ -690,7 +690,7 @@
 							spellcheck={false}
 							placeholder="Optional secret notes…"
 							disabled={busy}
-							class="w-full rounded-lg border border-input bg-transparent p-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+							class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 						></textarea>
 					</div>
 
@@ -833,7 +833,7 @@
 								? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
 								: 'Base64 encoded certificate…'}
 							disabled={busy}
-							class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+							class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 						></textarea>
 					</div>
 
@@ -1029,7 +1029,7 @@
 								spellcheck={false}
 								placeholder="Paste key material (PEM, Age key, or Base64 bytes)…"
 								disabled={busy}
-								class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+								class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 							></textarea>
 						</div>
 					{/if}
@@ -1070,7 +1070,7 @@
 							rows={2}
 							placeholder="https://console.example.com"
 							disabled={busy}
-							class="w-full rounded-lg border border-input bg-transparent p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+							class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 font-mono text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 						></textarea>
 					</div>
 
@@ -1084,7 +1084,7 @@
 							spellcheck={false}
 							placeholder="Optional login notes…"
 							disabled={busy}
-							class="w-full rounded-lg border border-input bg-transparent p-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+							class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 						></textarea>
 					</div>
 				</div>
@@ -1099,7 +1099,7 @@
 						spellcheck={false}
 						placeholder="Encrypted note content…"
 						disabled={busy}
-						class="w-full rounded-lg border border-input bg-transparent p-2.5 text-sm focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none dark:bg-input/30"
+						class="w-full rounded-lg border border-[var(--vael-border-strong)] bg-[var(--vael-bg-input)] p-2.5 text-sm focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
 					></textarea>
 				</div>
 			{/if}

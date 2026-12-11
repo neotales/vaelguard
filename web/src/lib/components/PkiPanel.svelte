@@ -152,6 +152,7 @@
 	<h2>Certificate authorities</h2>
 	<label>
 		Certificate family <select
+			class="max-w-md"
 			bind:value={ssh}
 			onchange={() => {
 				ca = '';
@@ -180,6 +181,7 @@
 	{/key}
 	<label>
 		Authority <select
+			class="max-w-md"
 			bind:value={ca}
 			onchange={() => {
 				wipeWorkflowSecrets();

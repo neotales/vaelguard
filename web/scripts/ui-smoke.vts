@@ -431,6 +431,14 @@ try {
 			await smoke.settle();
 		})()`);
 		assert.equal(await evaluate(`!!document.querySelector('[role="listbox"] [role="option"]')`), true);
+		assert.equal(await evaluate(`(() => {
+			const input = document.querySelector('.code-editor textarea');
+			const pre = document.querySelector('.code-editor pre');
+			const gutter = input.closest('.code-editor').firstElementChild;
+			const top = 12 + input.value.slice(0, input.selectionStart).split('\\n').length * 24 - 24;
+			return top >= input.scrollTop && top + 24 <= input.scrollTop + input.clientHeight &&
+				pre.scrollTop === input.scrollTop && gutter.scrollTop === input.scrollTop;
+		})()`), true, 'editor cursor and highlighted code remain visible and synchronized');
 		await screenshot('policies-editor-dark-1440.png', 1440, 'fantasy-vault');
 		await screenshot('policies-editor-light-390.png', 390, 'parchment-vault');
 		await evaluate(`smoke.tab('Remote Stores')`);
@@ -445,7 +453,7 @@ try {
 		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
 		await evaluate(`new Promise((resolve, reject) => {
 			let frames = 0;
-			function check() { if (document.body.textContent.includes('Sign in to Vaelguard')) resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
+			function check() { if (document.body?.textContent.includes('Sign in to Vaelguard')) resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
 			check();
 		})`);
 		const darkShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
@@ -457,7 +465,7 @@ try {
 		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
 		await evaluate(`new Promise((resolve, reject) => {
 			let frames = 0;
-			function check() { if (document.body.textContent.includes('Sign in to Vaelguard') && document.documentElement.dataset.vaelTheme === 'parchment-vault') resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
+			function check() { if (document.body?.textContent.includes('Sign in to Vaelguard') && document.documentElement.dataset.vaelTheme === 'parchment-vault') resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
 			check();
 		})`);
 		const lightShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
