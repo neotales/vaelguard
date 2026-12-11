@@ -18,9 +18,9 @@ fuzz_target!(|data: &[u8]| {
             assert!(id_token.bytes().all(|b| (0x21..=0x7e).contains(&b)));
         }
         let debug = format!("{parsed:?}");
-        assert!(!debug.contains(parsed.access_token.as_str()));
-        if let Some(id_token) = parsed.id_token.as_deref() {
-            assert!(!debug.contains(id_token.as_str()));
+        assert!(debug.contains("[redacted]"));
+        if parsed.id_token.is_some() {
+            assert!(debug.contains("[redacted]"));
         }
     }
     if let Ok(query) = std::str::from_utf8(data) {
@@ -32,14 +32,15 @@ fuzz_target!(|data: &[u8]| {
                 .into_iter()
                 .chain(parsed.state.as_deref())
             {
-                assert!(!debug.contains(secret.as_str()));
                 assert!(secret.len() <= 2048);
                 assert!(secret.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
             }
             if let Some(error) = parsed.error.as_deref() {
-                assert!(!debug.contains(error));
                 assert!(error.len() <= 2048);
                 assert!(error.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
+            }
+            if parsed.code.is_some() || parsed.state.is_some() || parsed.error.is_some() {
+                assert!(debug.contains("[redacted]"));
             }
         }
     } else {

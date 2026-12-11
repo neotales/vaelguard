@@ -244,6 +244,7 @@ impl Settings {
     }
 
     /// Supply the confidential OAuth client secret; it is never part of non-secret config.
+    /// An empty string is normalized to `None` (public-client mode).
     #[must_use]
     pub fn with_vaelspire_client_secret(mut self, secret: Zeroizing<String>) -> Self {
         self.vaelspire_client_secret = (!secret.is_empty()).then_some(secret);

@@ -593,6 +593,21 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
                 .next()
                 .unwrap()
                 .to_owned();
+            let mut denied_claims = mock.claims();
+            let denied_claims = denied_claims.as_object_mut().unwrap();
+            denied_claims.remove("token_use");
+            denied_claims.insert("aud".into(), json!("vaelguard-test"));
+            denied_claims.insert(
+                "iat".into(),
+                json!(time::OffsetDateTime::now_utc().unix_timestamp()),
+            );
+            denied_claims.insert("nonce".into(), fresh_query["nonce"].clone().into());
+            *mock.token_response.write().await = json!({
+                "access_token": token.clone(),
+                "id_token": key.token("key", &Value::Object(denied_claims.clone()), None),
+                "expires_in": 3600
+            });
+            *mock.token_request.write().await = None;
             let _ = app
                 .clone()
                 .oneshot(
@@ -604,6 +619,7 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
                 )
                 .await
                 .unwrap();
+            *mock.token_request.write().await = None;
             let replay = app
                 .clone()
                 .oneshot(
@@ -622,6 +638,85 @@ async fn all_modes_discovery_channels_and_identity_mapping() {
                 replay.headers().get("location").unwrap(),
                 "/?auth_error=vaelspire_failed"
             );
+            assert!(mock.token_request.read().await.is_none());
+            let malformed_login = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/auth/vaelspire")
+                        .header("host", "127.0.0.1:8787")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let malformed_authorize = Url::parse(
+                malformed_login
+                    .headers()
+                    .get("location")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let malformed_query: std::collections::HashMap<_, _> =
+                malformed_authorize.query_pairs().into_owned().collect();
+            let malformed_cookie = malformed_login
+                .headers()
+                .get_all("set-cookie")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .find(|value| value.starts_with("neotales.oidc_tx="))
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let mut malformed_claims = mock.claims();
+            let malformed_claims = malformed_claims.as_object_mut().unwrap();
+            malformed_claims.remove("token_use");
+            malformed_claims.insert("aud".into(), json!("vaelguard-test"));
+            malformed_claims.insert(
+                "iat".into(),
+                json!(time::OffsetDateTime::now_utc().unix_timestamp()),
+            );
+            malformed_claims.insert("nonce".into(), malformed_query["nonce"].clone().into());
+            *mock.token_response.write().await = json!({
+                "access_token": token.clone(),
+                "id_token": key.token("key", &Value::Object(malformed_claims.clone()), None),
+                "expires_in": 3600
+            });
+            *mock.token_request.write().await = None;
+            let malformed = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/auth/vaelspire/callback?unknown=1&code=x")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &malformed_cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(malformed.status(), StatusCode::FOUND);
+            let malformed_replay = app
+                .clone()
+                .oneshot(
+                    Request::get(format!(
+                        "/api/v1/auth/vaelspire/callback?code=good&state={}",
+                        malformed_query["state"]
+                    ))
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", malformed_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                malformed_replay.headers().get("location").unwrap(),
+                "/?auth_error=vaelspire_failed"
+            );
+            assert!(mock.token_request.read().await.is_none());
             let cookies: Vec<String> = callback
                 .headers()
                 .get_all("set-cookie")
@@ -918,6 +1013,154 @@ async fn live_restrictions_are_preserved_and_responses_are_bounded() {
 }
 
 #[tokio::test]
+async fn secure_cookie_mode_uses_host_cookies_end_to_end() {
+    let mock = Mock::new().await;
+    let key = Key::new("EdDSA");
+    *mock.keys.write().await = json!({"keys":[key.jwk("key")]});
+    *mock.info.write().await = mock.claims();
+    let settings = mock.settings(AuthMode::Vaelspire);
+    let dir = canonical_tempdir().unwrap();
+    let app = app_with(
+        Settings::new(dir.path().join("vault.db"))
+            .with_key([21; 32])
+            .with_auth(settings)
+            .with_allowed_origins(["https://127.0.0.1:8787"])
+            .with_cookie_secure(true),
+    )
+    .await
+    .unwrap();
+    let login = app
+        .clone()
+        .oneshot(
+            Request::get("/api/v1/auth/vaelspire")
+                .header("host", "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let tx_cookie = login
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("__Host-neotales.oidc_tx="))
+        .unwrap();
+    for attr in [
+        "HttpOnly",
+        "SameSite=Lax",
+        "Path=/",
+        "Max-Age=600",
+        "Secure",
+    ] {
+        assert!(tx_cookie.contains(attr), "{tx_cookie}");
+    }
+    assert!(!tx_cookie.contains("Domain="));
+    let authorize = Url::parse(login.headers().get("location").unwrap().to_str().unwrap()).unwrap();
+    let query: std::collections::HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+    let mut id_claims = mock.claims();
+    let id_claims = id_claims.as_object_mut().unwrap();
+    id_claims.remove("token_use");
+    id_claims.insert("aud".into(), json!("vaelguard-test"));
+    id_claims.insert(
+        "iat".into(),
+        json!(time::OffsetDateTime::now_utc().unix_timestamp()),
+    );
+    id_claims.insert("nonce".into(), query["nonce"].clone().into());
+    *mock.token_response.write().await = json!({
+        "access_token": key.token("key", &mock.claims(), None),
+        "id_token": key.token("key", &Value::Object(id_claims.clone()), None),
+        "expires_in": 1
+    });
+    let tx = tx_cookie.split(';').next().unwrap();
+    let callback = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/v1/auth/vaelspire/callback?code=good&state={}",
+                query["state"]
+            ))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", tx)
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookies: Vec<_> = callback
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    for cookie_name in [
+        "__Host-neotales.oidc_tx=",
+        "__Host-neotales.vaelspire_session=",
+        "__Host-neotales.csrf=",
+    ] {
+        let cookie = cookies
+            .iter()
+            .find(|value| value.starts_with(cookie_name))
+            .unwrap();
+        assert!(cookie.contains("Secure"), "{cookie}");
+        assert!(!cookie.contains("Domain="), "{cookie}");
+    }
+    let session = cookies
+        .iter()
+        .find(|value| value.starts_with("__Host-neotales.vaelspire_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let csrf = cookies
+        .iter()
+        .find(|value| value.starts_with("__Host-neotales.csrf="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .split_once('=')
+        .unwrap()
+        .1;
+    let (status, _) = request(&app, "/session", None, Some(session)).await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let signed_out = app
+        .clone()
+        .oneshot(
+            Request::post("/sign-out")
+                .header("host", "127.0.0.1:8787")
+                .header("origin", "https://127.0.0.1:8787")
+                .header("cookie", format!("{session}; __Host-neotales.csrf={csrf}"))
+                .header("x-csrf-token", csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(signed_out.status(), StatusCode::UNAUTHORIZED);
+    let signed_out_cookies: Vec<_> = signed_out
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect();
+    assert!(signed_out_cookies.iter().any(|value| {
+        value.starts_with("__Host-neotales.vaelspire_session=") && value.contains("Max-Age=0")
+    }));
+    let rotated_csrf = signed_out_cookies
+        .iter()
+        .find(|value| value.starts_with("__Host-neotales.csrf="))
+        .unwrap();
+    assert!(rotated_csrf.contains("Secure"));
+    assert_ne!(
+        rotated_csrf.split(';').next().unwrap(),
+        csrf.split(';').next().unwrap()
+    );
+    assert!(mock.revoke_request.read().await.is_some());
+}
+
+#[tokio::test]
 async fn confidential_oidc_exchange_and_revocation_send_secret_without_empty_secret() {
     let mock = Mock::new().await;
     *mock.token_response.write().await = json!({
@@ -1034,6 +1277,54 @@ fn trusted_cidrs_are_explicit_https_only_and_never_link_local() {
         settings.vaelspire_trusted_cidrs = vec![cidr.into()];
         settings.vaelspire_url = Some(url.into());
         assert!(vaelspire::validate_settings(&settings).is_err(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn public_debug_implementations_redact_oauth_credentials() {
+    use zeroize::Zeroizing;
+
+    let mock = Mock::new().await;
+    let auth = VaelspireAuth::new_with_client_secret(
+        mock.settings(AuthMode::Vaelspire),
+        Some(Zeroizing::new("secret-client-secret".to_owned())),
+    )
+    .unwrap();
+    let token = vaelspire::OidcTokenResponse {
+        access_token: Zeroizing::new("secret-access-token".to_owned()),
+        id_token: Some(Zeroizing::new("secret-id-token".to_owned())),
+        expires_in: Some(60),
+    };
+    let callback = vaelspire::OidcCallbackQuery {
+        code: Some(Zeroizing::new("secret-code".to_owned())),
+        state: Some(Zeroizing::new("secret-state".to_owned())),
+        error: Some("secret-provider-error".to_owned()),
+    };
+    let tx = vaelspire::OidcTransaction {
+        state: Zeroizing::new("secret-tx-state".to_owned()),
+        nonce: Zeroizing::new("secret-nonce".to_owned()),
+        code_verifier: Zeroizing::new("secret-verifier".to_owned()),
+        redirect_uri: "https://example.test/callback".to_owned(),
+        expires_at: 1,
+    };
+    let session = vaelspire::VaelspireSession {
+        access_token: Zeroizing::new("secret-session-token".to_owned()),
+        expires_at: 1,
+    };
+    for (debug, secret) in [
+        (format!("{auth:?}"), "secret-client-secret"),
+        (format!("{token:?}"), "secret-access-token"),
+        (format!("{token:?}"), "secret-id-token"),
+        (format!("{callback:?}"), "secret-code"),
+        (format!("{callback:?}"), "secret-state"),
+        (format!("{callback:?}"), "secret-provider-error"),
+        (format!("{tx:?}"), "secret-tx-state"),
+        (format!("{tx:?}"), "secret-nonce"),
+        (format!("{tx:?}"), "secret-verifier"),
+        (format!("{session:?}"), "secret-session-token"),
+    ] {
+        assert!(!debug.contains(secret), "{debug}");
+        assert!(debug.contains("[redacted]"), "{debug}");
     }
 }
 

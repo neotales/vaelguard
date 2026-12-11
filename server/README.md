@@ -104,9 +104,15 @@ vaelspire_admin_groups = ["vault-operators"]
 Every `vaelspire_*` key has a matching `VAELGUARD_VAELSPIRE_*` environment
 override. Lists use JSON arrays, booleans use `true`/`false`, and the TTL is an
 integer. Optional `vaelspire_jwks_url`, `vaelspire_userinfo_url`, and
-`vaelspire_forward_auth_url` support relocated routes. Issuer and audience are
-required when external authentication is enabled. No OAuth client secret is
-stored or required.
+`vaelspire_forward_auth_url` support relocated routes. Browser OAuth2 PKCE login
+starts at `/api/v1/auth/vaelspire`; the callback is handled at
+`/api/v1/auth/vaelspire/callback`. Optional `vaelspire_redirect_uri`,
+`vaelspire_token_url`, `vaelspire_revoke_url`, and `vaelspire_scopes` override
+the callback URI, token/revocation endpoints, and requested scopes. Set
+`VAELGUARD_VAELSPIRE_CLIENT_SECRET` to use confidential-client authentication;
+it is held only in zeroizing memory and is never part of non-secret config.
+Empty client secrets normalize to `None` (public-client mode). Issuer and
+audience are required when external authentication is enabled.
 
 For a private Vaelspire endpoint, explicitly set for example
 `vaelspire_trusted_cidrs = ["100.64.0.0/10"]` in `[auth]`, or set

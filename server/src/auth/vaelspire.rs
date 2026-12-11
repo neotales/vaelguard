@@ -769,6 +769,7 @@ impl VaelspireAuth {
     }
 
     /// Construct with an optional confidential OAuth client secret held only in zeroizing memory.
+    /// An empty secret is normalized to `None` (public-client mode).
     ///
     /// # Errors
     /// Rejects invalid provider configuration.
