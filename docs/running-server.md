@@ -1,7 +1,7 @@
 # Running the server
 
 The container serves the embedded web UI and API on loopback by default. Install
-Docker with Compose v2 and VaelJS `v0.0.0-alpha.13`. From the repository root,
+Docker with Compose v2 and VaelJS `v0.0.0-alpha.15`. From the repository root,
 use the tasks from `vael.jsonc`:
 
 ```sh

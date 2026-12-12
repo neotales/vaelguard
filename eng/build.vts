@@ -1,5 +1,5 @@
 import process from 'node:process';
-import fs from 'node:fs';
+import { isNotFoundError, isfileSync, statSync } from 'vael:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
@@ -38,11 +38,14 @@ Environment:
 
 function formatArtifactStatus(relPath: string): string {
 	const absPath = path.join(REPO_ROOT, relPath);
-	if (!fs.existsSync(absPath)) {
+	let size: number;
+	try {
+		size = statSync(absPath).size;
+	} catch (error) {
+		if (!isNotFoundError(error)) throw error;
 		return `missing (${relPath})`;
 	}
-	const bytes = fs.statSync(absPath).size;
-	const mib = (bytes / (1024 * 1024)).toFixed(2);
+	const mib = (size / (1024 * 1024)).toFixed(2);
 	return `${relPath} (${mib} MiB)`;
 }
 
@@ -92,7 +95,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 	);
 
 	const webIndexPath = path.join(REPO_ROOT, 'web', 'build', 'index.html');
-	if (fs.existsSync(webIndexPath)) {
+	if (isfileSync(webIndexPath)) {
 		results.push(
 			await runStep('Embedded UI server build', 'cargo', [
 				'build',

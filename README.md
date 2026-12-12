@@ -93,7 +93,7 @@ and Litestream-managed WAL mode (`--litestream`).
 ## Quick Start (Build, Test, Live Demo)
 
 Zero-dependency engineering scripts live in `eng/` and run with VaelJS
-`v0.0.0-alpha.13`; no root `node_modules` installation is needed. The root
+`v0.0.0-alpha.15`; no root `node_modules` installation is needed. The root
 `vael.jsonc` manifest defines the project tasks. Pass `VAELGUARD_OFFLINE=1`
 for offline Cargo builds and tests.
 

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
+import { chmodSync, isdirSync, isfileSync, isNotFoundError, mkdirSync, rmSync, statSync } from 'vael:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -143,8 +143,10 @@ export function buildPathEnv(basePath: string | undefined = process.env.PATH): s
 	const entries = (basePath ?? '').split(path.delimiter).filter((p) => p.length > 0);
 	const candidates = [MISE_SHIMS_DIR, path.join(os.homedir(), '.vael', 'bin'), path.join(os.homedir(), '.local', 'bin')];
 	for (const candidate of candidates.reverse()) {
-		if (fs.existsSync(candidate) && !entries.includes(candidate)) {
-			entries.unshift(candidate);
+		try {
+			if (isdirSync(candidate) && !entries.includes(candidate)) entries.unshift(candidate);
+		} catch {
+			// Missing or inaccessible optional PATH additions are ignored.
 		}
 	}
 	return entries.join(path.delimiter);
@@ -161,14 +163,7 @@ export function tryFindBin(name: string): string | null {
 		for (const ext of extensions) {
 			const candidate = `${name}${ext}`;
 			try {
-				const stat = fs.statSync(candidate);
-				if (!stat.isFile()) {
-					continue;
-				}
-				if (process.platform !== 'win32') {
-					fs.accessSync(candidate, fs.constants.X_OK);
-				}
-				return candidate;
+				if (isExecutableFileSync(candidate)) return candidate;
 			} catch {
 				// Try next extension.
 			}
@@ -183,14 +178,7 @@ export function tryFindBin(name: string): string | null {
 		for (const ext of extensions) {
 			const candidate = path.join(dir, `${name}${ext}`);
 			try {
-				const stat = fs.statSync(candidate);
-				if (!stat.isFile()) {
-					continue;
-				}
-				if (process.platform !== 'win32') {
-					fs.accessSync(candidate, fs.constants.X_OK);
-				}
-				return candidate;
+				if (isExecutableFileSync(candidate)) return candidate;
 			} catch {
 				// Continue searching PATH directories.
 			}
@@ -355,11 +343,40 @@ export async function waitForHttp(url: string, timeoutMs: number): Promise<Respo
 	throw new Error(`Timed out after ${timeoutMs}ms waiting for ${url} (last error: ${lastError})`);
 }
 
-/** Create a directory recursively and enforce `0o700` permissions. */
-export function ensureDir0700(dir: string): void {
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	fs.chmodSync(dir, 0o700);
+export function removeIfExistsSync(p: string, options?: { recursive?: boolean }): void {
+	try {
+		rmSync(p, options);
+	} catch (error) {
+		if (!isNotFoundError(error)) throw error;
+	}
 }
+
+export function isExecutableFileSync(p: string): boolean {
+	try {
+		const info = statSync(p);
+		return info.isFile && (process.platform === 'win32' || ((info.mode ?? 0) & 0o111) !== 0);
+	} catch (error) {
+		if (isNotFoundError(error)) return false;
+		throw error;
+	}
+}
+
+export function pathExistsSync(p: string): boolean {
+	try {
+		statSync(p);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Create a directory recursively and enforce `0o700` permissions. */
+export function ensurePrivateDir(dir: string): void {
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	if (process.platform !== 'win32') chmodSync(dir, 0o700);
+}
+
+export const ensureDir0700 = ensurePrivateDir;
 
 /** Verify that `host:port` is not already accepting connections before starting a local server. */
 export async function checkPortFree(host: string, port: number): Promise<void> {
