@@ -7,14 +7,14 @@ import { setTimeout, clearTimeout } from 'node:timers';
 import { URL } from 'node:url';
 import { connectWebSocket, stopProcess } from './cdp.vts';
 import { createServer } from 'node:http';
-import { readFile, mkdir, writeFile } from 'node:fs/promises';
+import { ensureDir, readFile, writeFile } from 'vael:fs';
 import { resolve, extname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
 const root = resolve('build');
 const artifacts = resolve('.svelte-kit/ui-smoke');
-await mkdir(artifacts, { recursive: true });
+await ensureDir(artifacts);
 const requests = [];
 let signedOut = false;
 const policyRows = [];
@@ -392,7 +392,7 @@ try {
 	}
 	if (process.env.UI_SCREENSHOT_DIR) {
 		const directory = resolve(process.env.UI_SCREENSHOT_DIR);
-		await mkdir(directory, { recursive: true });
+		await ensureDir(directory);
 		async function screenshot(name, width, theme) {
 			await cdp('Emulation.setDeviceMetricsOverride', {
 				width,

@@ -1,6 +1,6 @@
 import process from 'node:process';
 import { createHash } from 'vael:crypto';
-import fs from 'node:fs';
+import { copyFileSync, isdirSync, isfileSync, mkdirSync, readFileSync, realpathSync, statSync, writeTextFileSync } from 'vael:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -160,7 +160,7 @@ Environment:
 function resolveRealPathBestEffort(candidatePath: string): string {
 	const resolved = path.resolve(candidatePath);
 	try {
-		return fs.realpathSync(resolved);
+		return realpathSync(resolved);
 	} catch {
 		let cur = resolved;
 		const tail: string[] = [];
@@ -172,7 +172,7 @@ function resolveRealPathBestEffort(candidatePath: string): string {
 			tail.push(path.basename(cur));
 			cur = parent;
 			try {
-				const realParent = fs.realpathSync(cur);
+				const realParent = realpathSync(cur);
 				return path.join(realParent, ...tail.reverse());
 			} catch {
 				// Keep walking up until an existing ancestor is found.
@@ -360,8 +360,8 @@ function findCargoSubcommand(name: string): string | null {
 	candidates.push(path.join(os.homedir(), '.cargo', 'bin', exeName));
 	for (const cargoBin of candidates) {
 		try {
-			const stat = fs.statSync(cargoBin);
-			if (stat.isFile()) {
+			const stat = statSync(cargoBin);
+			if (stat.isFile) {
 				return cargoBin;
 			}
 		} catch {
@@ -405,10 +405,10 @@ async function detectToolInventory(): Promise<ToolInventory> {
 	const rawOsxSdk = typeof process.env.OSX_SDK === 'string' ? process.env.OSX_SDK.trim() : '';
 	let appleSdkRoot: string | null = null;
 	let appleSdkEnvVar: string | null = null;
-	if (rawSdkRoot && fs.existsSync(rawSdkRoot)) {
+	if (rawSdkRoot && isdirSync(rawSdkRoot)) {
 		appleSdkRoot = rawSdkRoot;
 		appleSdkEnvVar = 'SDKROOT';
-	} else if (rawOsxSdk && fs.existsSync(rawOsxSdk)) {
+	} else if (rawOsxSdk && isdirSync(rawOsxSdk)) {
 		appleSdkRoot = rawOsxSdk;
 		appleSdkEnvVar = 'OSX_SDK';
 	}
@@ -834,7 +834,7 @@ async function printCheckTools(windowsGnu: boolean): Promise<void> {
 
 function sha256File(filePath: string): string {
 	const hash = createHash('sha256');
-	hash.update(fs.readFileSync(filePath));
+	hash.update(readFileSync(filePath));
 	return hash.digest('hex');
 }
 
@@ -847,7 +847,7 @@ function copyAndChecksumArtifacts(
 ): void {
 	const spec = TARGET_SPECS[targetId];
 	const targetOutDir = path.join(outDir, targetId);
-	fs.mkdirSync(targetOutDir, { recursive: true });
+	mkdirSync(targetOutDir, { recursive: true });
 
 	const artifacts: Array<{ src: string; name: string }> = [];
 	if (only.includes('cli')) {
@@ -875,17 +875,17 @@ function copyAndChecksumArtifacts(
 	const checksumEntries: string[] = [];
 	const sorted = [...artifacts].sort((a, b) => a.name.localeCompare(b.name));
 	for (const item of sorted) {
-		if (!fs.existsSync(item.src)) {
+		if (!isfileSync(item.src)) {
 			throw new Error(`Expected compiled binary missing: ${item.src}`);
 		}
 		const dest = path.join(targetOutDir, item.name);
-		fs.copyFileSync(item.src, dest);
+		copyFileSync(item.src, dest, { overwrite: true });
 		const digest = sha256File(dest);
 		checksumEntries.push(`${digest}  ${item.name}`);
 	}
 
 	const sumsPath = path.join(targetOutDir, 'SHA256SUMS.txt');
-	fs.writeFileSync(sumsPath, `${checksumEntries.join('\n')}\n`, 'utf8');
+	writeTextFileSync(sumsPath, `${checksumEntries.join('\n')}\n`);
 	console.log(`    packaged -> ${path.relative(REPO_ROOT, targetOutDir) || targetOutDir} (SHA256SUMS.txt)`);
 }
 

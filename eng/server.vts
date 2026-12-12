@@ -1,7 +1,7 @@
 import { randomBytes } from 'vael:crypto';
 import { run } from 'vael:exec';
 import { fetch } from 'vael:fetch';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { chmodSync, isAlreadyExistsError, isNotFoundError, lstatSync, mkdirSync, readTextFileSync, writeTextFileSync } from 'vael:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { setTimeout } from 'node:timers';
@@ -15,7 +15,7 @@ Commands: up, down, logs, status, build, dev, help
 Options: --db sqlite|postgres|mysql|mariadb, --port PORT,
          --env-file PATH, --build (up), --volumes (down)
 
-VaelJS v0.0.0-alpha.13 accepts KEY=VALUE prefixes before the script (use VAELGUARD_SERVER_ARGS or vael.jsonc tasks).
+VaelJS v0.0.0-alpha.15 accepts KEY=VALUE prefixes before the script (use VAELGUARD_SERVER_ARGS or vael.jsonc tasks).
 `;
 
 function hex(length: number): string {
@@ -23,8 +23,15 @@ function hex(length: number): string {
 }
 
 function createEnv(file: string, db: string): void {
-	if (existsSync(file)) return;
-	mkdirSync(path.dirname(file), { recursive: true });
+	try {
+		const info = lstatSync(file);
+		if (!info.isFile) throw new Error(`Unexpected env file: ${file}`);
+		return;
+	} catch (error) {
+		if (!isNotFoundError(error)) throw error;
+	}
+	mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	if (process.platform !== 'win32') chmodSync(path.dirname(file), 0o700);
 	const pass = hex(24);
 	const dbPass = hex(24);
 	const rootPass = hex(24);
@@ -40,24 +47,20 @@ function createEnv(file: string, db: string): void {
 		`VAELGUARD_DATABASE_URL=${url}`,
 		''
 	].join('\n');
-	const fd = openSync(file, 'wx', 0o600);
 	try {
-		let offset = 0;
-		while (offset < content.length) {
-			const count = writeSync(fd, content.slice(offset));
-			if (count <= 0) throw new Error('Could not write credentials file');
-			offset += count;
-		}
-	} finally {
-		closeSync(fd);
+		writeTextFileSync(file, content, { createNew: true, mode: 0o600 });
+	} catch (error) {
+		if (!isAlreadyExistsError(error)) throw error;
+		return;
 	}
+	if (process.platform !== 'win32') chmodSync(file, 0o600);
 	console.log(`Created ${file} (keep it private and back it up).`);
 	console.log(`Initial administrator: admin@vaelguard.local\nInitial password: ${pass}`);
 }
 
 function readEnv(file: string): Record<string, string> {
 	const result: Record<string, string> = {};
-	for (const line of readFileSync(file, 'utf8').split('\n')) {
+	for (const line of readTextFileSync(file).split('\n')) {
 		const index = line.indexOf('=');
 		if (index > 0 && !line.startsWith('#')) result[line.slice(0, index)] = line.slice(index + 1);
 	}
@@ -74,24 +77,24 @@ function configForPort(port: number): string {
 
 function ensureConfig(file: string, port: number): void {
 	const content = configForPort(port);
-	mkdirSync(path.dirname(file), { recursive: true });
-	if (existsSync(file)) {
+	mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	try {
 		const info = lstatSync(file);
-		if (!info.isFile() || (info.mode & 0o004) === 0 || readFileSync(file, 'utf8') !== content) {
+		if (!info.isFile || (info.mode & 0o004) === 0 || readTextFileSync(file) !== content) {
 			throw new Error(`Unexpected existing config: ${file}; refusing to overwrite it`);
 		}
 		return;
+	} catch (error) {
+		if (!isNotFoundError(error)) throw error;
 	}
-	const fd = openSync(file, 'wx', 0o644);
 	try {
-		let offset = 0;
-		while (offset < content.length) {
-			const count = writeSync(fd, content.slice(offset));
-			if (count <= 0) throw new Error('Could not write server config');
-			offset += count;
-		}
-	} finally {
-		closeSync(fd);
+		writeTextFileSync(file, content, { createNew: true, mode: 0o644 });
+	} catch (error) {
+		if (!isAlreadyExistsError(error)) throw error;
+	}
+	const info = lstatSync(file);
+	if (!info.isFile || readTextFileSync(file) !== content) {
+		throw new Error(`Unexpected existing config: ${file}; refusing to overwrite it`);
 	}
 	chmodSync(file, 0o644);
 }
@@ -138,9 +141,12 @@ async function main(): Promise<void> {
 	if (action === 'build') return command('docker', ['build', '-t', 'vaelguard-server:local', '.']);
 	const file = path.resolve(root, values['--env-file'] ?? (action === 'dev' ? '.vaelguard/dev.env' : '.vaelguard/server.env'));
 	if (action === 'up' || action === 'dev') createEnv(file, db);
-	if (!existsSync(file)) throw new Error(`Missing ${file}; run up first`);
+	try { lstatSync(file); } catch (error) {
+		if (isNotFoundError(error)) throw new Error(`Missing ${file}; run up first`);
+		throw error;
+	}
 	const info = lstatSync(file);
-	if (!info.isFile() || (process.platform !== 'win32' && (info.mode & 0o077) !== 0)) {
+	if (!info.isFile || (process.platform !== 'win32' && ((info.mode ?? 0) & 0o077) !== 0)) {
 		throw new Error('Env file must be a regular file inaccessible to group and others');
 	}
 	const env = readEnv(file);

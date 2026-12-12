@@ -1,6 +1,6 @@
 import { test } from 'vael:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
+import { isNotFoundError, isdirSync, mkdtempSync, rmSync, statSync, writeTextFileSync } from 'vael:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -12,7 +12,10 @@ import {
 	isMainModule,
 	isTruthyEnv,
 	parseFlags,
-	resolveScriptArgv
+	resolveScriptArgv,
+	ensurePrivateDir,
+	isExecutableFileSync,
+	removeIfExistsSync
 } from './lib.ts';
 
 test('parseFlags separates switches, values, and positionals', () => {
@@ -29,7 +32,43 @@ test('buildPathEnv retains PATH and adds existing user tool directories once', (
 	const entries = buildPathEnv(localBin).split(path.delimiter);
 	assert.equal(entries.filter((entry) => entry === localBin).length, 1);
 	for (const dir of [path.join(os.homedir(), '.vael', 'bin'), path.join(os.homedir(), '.local', 'share', 'mise', 'shims')]) {
-		if (fs.existsSync(dir)) assert.equal(entries.includes(dir), true);
+		if (isdirSync(dir)) assert.equal(entries.includes(dir), true);
+	}
+});
+
+test('ensurePrivateDir creates a private directory', () => {
+	const dir = mkdtempSync({ prefix: 'vaelguard-private-' });
+	try {
+		const nested = path.join(dir, 'private');
+		ensurePrivateDir(nested);
+		assert.equal(statSync(nested).isDirectory, true);
+		if (process.platform !== 'win32') assert.equal((statSync(nested).mode ?? 0) & 0o777, 0o700);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test('removeIfExistsSync ignores missing paths and removes existing paths', () => {
+	const dir = mkdtempSync({ prefix: 'vaelguard-remove-' });
+	const file = path.join(dir, 'file');
+	try {
+		writeTextFileSync(file, 'test');
+		removeIfExistsSync(file);
+		assert.throws(() => statSync(file), (error) => isNotFoundError(error));
+		removeIfExistsSync(file);
+	} finally {
+		rmSync(dir, { recursive: true });
+	}
+});
+
+test('isExecutableFileSync checks executable files', () => {
+	const dir = mkdtempSync({ prefix: 'vaelguard-executable-' });
+	const file = path.join(dir, 'program');
+	try {
+		writeTextFileSync(file, 'test');
+		assert.equal(isExecutableFileSync(file), process.platform === 'win32');
+	} finally {
+		rmSync(dir, { recursive: true });
 	}
 });
 
