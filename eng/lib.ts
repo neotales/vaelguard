@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { chmodSync, isdirSync, isfileSync, isNotFoundError, mkdirSync, rmSync, statSync } from 'vael:fs';
+import { chmodSync, isdirSync, isNotFoundError, mkdirSync, rmSync, statSync } from 'vael:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -343,14 +343,16 @@ export async function waitForHttp(url: string, timeoutMs: number): Promise<Respo
 	throw new Error(`Timed out after ${timeoutMs}ms waiting for ${url} (last error: ${lastError})`);
 }
 
+/** Remove a path if present, optionally recursing into directories. */
 export function removeIfExistsSync(p: string, options?: { recursive?: boolean }): void {
 	try {
-		rmSync(p, options);
+		rmSync(p, options?.recursive !== undefined ? { recursive: options.recursive } : undefined);
 	} catch (error) {
 		if (!isNotFoundError(error)) throw error;
 	}
 }
 
+/** Return whether a path exists as an executable regular file. */
 export function isExecutableFileSync(p: string): boolean {
 	try {
 		const info = statSync(p);
@@ -361,21 +363,13 @@ export function isExecutableFileSync(p: string): boolean {
 	}
 }
 
-export function pathExistsSync(p: string): boolean {
-	try {
-		statSync(p);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 /** Create a directory recursively and enforce `0o700` permissions. */
 export function ensurePrivateDir(dir: string): void {
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	if (process.platform !== 'win32') chmodSync(dir, 0o700);
 }
 
+/** Create or tighten a private directory to `0o700`. */
 export const ensureDir0700 = ensurePrivateDir;
 
 /** Verify that `host:port` is not already accepting connections before starting a local server. */
