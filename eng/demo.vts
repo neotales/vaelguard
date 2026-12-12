@@ -5,7 +5,7 @@ import { randomBytes } from 'vael:crypto';
 import { fetch } from 'vael:fetch';
 import { Buffer } from 'node:buffer';
 import process from 'node:process';
-import fs from 'node:fs';
+import { chmodSync, isfileSync, isNotFoundError, lstatSync, openSync, realpathSync, readTextFileSync, writeFileSync, writeTextFileSync } from 'vael:fs';
 import path from 'node:path';
 
 import {
@@ -22,6 +22,7 @@ import {
 	parseFlags,
 	runCapture,
 	runStep,
+	removeIfExistsSync,
 	resolveScriptArgv,
 	waitForHttp
 } from './lib.ts';
@@ -68,6 +69,20 @@ const DEMO_AGENT_DB_SECRET = 'DemoLocalProdPgSecret!2026';
 const DEMO_LEAKED_PW = 'DemoBreachedSample!123';
 const DEMO_TOTP_URI =
 	'otpauth://totp/VaelguardDemo:ops@vaelguard.local?secret=JBSWY3DPEHPK3PXP&issuer=VaelguardDemo';
+
+function existsPathSync(p: string): boolean {
+	try {
+		lstatSync(p);
+		return true;
+	} catch (err) {
+		if (isNotFoundError(err)) return false;
+		throw err;
+	}
+}
+
+function chmodIfUnix(p: string, mode: number): void {
+	if (process.platform !== 'win32') chmodSync(p, mode);
+}
 
 interface DemoKeys {
 	cliKeyId: string;
@@ -315,13 +330,13 @@ async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard');
 	const offlineArgs: string[] = offline ? ['--offline'] : [];
 
-	if (!fs.existsSync(webIndex)) {
+	if (!isfileSync(webIndex)) {
 		await runStep('Demo preflight: Web UI static build', 'pnpm', ['build'], {
 			cwd: path.join(REPO_ROOT, 'web'),
 			env: { VAELGUARD_UI: 'static' }
 		});
 	}
-	if (!fs.existsSync(serverBin)) {
+	if (!isfileSync(serverBin)) {
 		await runStep('Demo preflight: vaelguard-server (embed-ui)', 'cargo', [
 			'build',
 			'-p',
@@ -332,7 +347,7 @@ async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 			...offlineArgs
 		]);
 	}
-	if (!fs.existsSync(cliBin)) {
+	if (!isfileSync(cliBin)) {
 		await runStep('Demo preflight: vaelguard CLI', 'cargo', [
 			'build',
 			'-p',
@@ -345,7 +360,7 @@ async function ensureArtifactsBuilt(offline: boolean): Promise<void> {
 
 function readServerLogTail(): string {
 	try {
-		const content = fs.readFileSync(SERVER_LOG, 'utf8');
+		const content = readTextFileSync(SERVER_LOG);
 		const lines = content.trim().split('\n');
 		return lines.slice(-30).join('\n');
 	} catch {
@@ -359,9 +374,8 @@ function spawnServer(splitDb: boolean): {
 	stop: () => Promise<void>;
 } {
 	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
-	const logFd = fs.openSync(SERVER_LOG, 'a', 0o600);
-	fs.closeSync(logFd);
-	fs.chmodSync(SERVER_LOG, 0o600);
+	writeFileSync(SERVER_LOG, new Uint8Array(0), { append: true, mode: 0o600 });
+	chmodIfUnix(SERVER_LOG, 0o600);
 
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
@@ -380,8 +394,8 @@ function spawnServer(splitDb: boolean): {
 		env,
 		stdio: ['ignore', 'pipe', 'pipe']
 	});
-	proc.stdout?.on('data', (chunk: Buffer) => fs.appendFileSync(SERVER_LOG, chunk));
-	proc.stderr?.on('data', (chunk: Buffer) => fs.appendFileSync(SERVER_LOG, chunk));
+	proc.stdout?.on('data', (chunk: Buffer) => writeFileSync(SERVER_LOG, chunk, { append: true }));
+	proc.stderr?.on('data', (chunk: Buffer) => writeFileSync(SERVER_LOG, chunk, { append: true }));
 
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -419,9 +433,9 @@ function spawnServer(splitDb: boolean): {
 
 async function ensureDemoApiKeys(session: SessionClient): Promise<DemoKeys> {
 	let cached: Partial<DemoKeys> = {};
-	if (fs.existsSync(KEYS_FILE)) {
+	if (isfileSync(KEYS_FILE)) {
 		try {
-			cached = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8')) as Partial<DemoKeys>;
+			cached = JSON.parse(readTextFileSync(KEYS_FILE)) as Partial<DemoKeys>;
 		} catch {
 			cached = {};
 		}
@@ -458,8 +472,8 @@ async function ensureDemoApiKeys(session: SessionClient): Promise<DemoKeys> {
 	}
 
 	const keys: DemoKeys = { cliKeyId, cliKey, ciKeyId, ciKey };
-	fs.writeFileSync(KEYS_FILE, `${JSON.stringify(keys, null, 2)}\n`, { mode: 0o600 });
-	fs.chmodSync(KEYS_FILE, 0o600);
+	writeTextFileSync(KEYS_FILE, `${JSON.stringify(keys, null, 2)}\n`, { mode: 0o600 });
+	chmodIfUnix(KEYS_FILE, 0o600);
 	return keys;
 }
 
@@ -508,7 +522,7 @@ async function ensureFixtures(): Promise<{
 	const sshKeyPath = path.join(FIXTURES_DIR, 'deploy-prod.ed25519');
 	const notePath = path.join(FIXTURES_DIR, 'incident-recovery.md');
 
-	if (!fs.existsSync(certPemPath) || !fs.existsSync(tlsKeyPemPath)) {
+	if (!isfileSync(certPemPath) || !isfileSync(tlsKeyPemPath)) {
 		let generated = false;
 		try {
 			findBin('openssl');
@@ -535,14 +549,14 @@ async function ensureFixtures(): Promise<{
 		}
 
 		if (!generated) {
-			fs.writeFileSync(tlsKeyPemPath, '-----BEGIN PRIVATE KEY-----\nDEMO-ONLY-NOT-A-PRIVATE-KEY\n-----END PRIVATE KEY-----\n', { mode: 0o600 });
-			fs.writeFileSync(certPemPath, '-----BEGIN CERTIFICATE-----\nDEMO-ONLY-NOT-A-CERTIFICATE\n-----END CERTIFICATE-----\n', { mode: 0o644 });
+			writeTextFileSync(tlsKeyPemPath, '-----BEGIN PRIVATE KEY-----\nDEMO-ONLY-NOT-A-PRIVATE-KEY\n-----END PRIVATE KEY-----\n', { mode: 0o600 });
+			writeTextFileSync(certPemPath, '-----BEGIN CERTIFICATE-----\nDEMO-ONLY-NOT-A-CERTIFICATE\n-----END CERTIFICATE-----\n', { mode: 0o644 });
 		}
-		fs.chmodSync(tlsKeyPemPath, 0o600);
-		fs.chmodSync(certPemPath, 0o644);
+		chmodIfUnix(tlsKeyPemPath, 0o600);
+		chmodIfUnix(certPemPath, 0o644);
 	}
 
-	if (!fs.existsSync(sshKeyPath)) {
+	if (!isfileSync(sshKeyPath)) {
 		let generated = false;
 		try {
 			findBin('ssh-keygen');
@@ -563,7 +577,7 @@ async function ensureFixtures(): Promise<{
 
 		if (generated) {
 			// pem_rfc7468 requires strict 64-char base64 lines; ssh-keygen writes 70-char lines.
-			const rawPem = fs.readFileSync(sshKeyPath, 'utf8');
+			const rawPem = readTextFileSync(sshKeyPath);
 			const lines = rawPem
 				.replace(/\r/g, '')
 				.split('\n')
@@ -571,18 +585,18 @@ async function ensureFixtures(): Promise<{
 				.filter((l) => l.length > 0 && !l.startsWith('-----'));
 			const b64 = lines.join('');
 			const wrapped = b64.match(/.{1,64}/g)?.join('\n') ?? b64;
-			fs.writeFileSync(
+			writeTextFileSync(
 				sshKeyPath,
 				`-----BEGIN OPENSSH PRIVATE KEY-----\n${wrapped}\n-----END OPENSSH PRIVATE KEY-----\n`,
 				{ mode: 0o600 }
 			);
 		} else {
-			fs.writeFileSync(sshKeyPath, randomBytes(32), { mode: 0o600 });
+			writeFileSync(sshKeyPath, randomBytes(32), { mode: 0o600 });
 		}
-		fs.chmodSync(sshKeyPath, 0o600);
+		chmodIfUnix(sshKeyPath, 0o600);
 	}
 
-	if (!fs.existsSync(notePath)) {
+	if (!isfileSync(notePath)) {
 		const noteBody = [
 			'# Incident Recovery Runbook (Demo)',
 			'',
@@ -592,7 +606,7 @@ async function ensureFixtures(): Promise<{
 			'4. Restore local 1-file SQLite replica from `.demo/local-personal-backup.sqlite` if needed.',
 			''
 		].join('\n');
-		fs.writeFileSync(notePath, noteBody, { mode: 0o644 });
+		writeTextFileSync(notePath, noteBody, { mode: 0o644 });
 	}
 
 	return { certPemPath, tlsKeyPemPath, sshKeyPath, notePath };
@@ -639,18 +653,18 @@ function buildLocalV2Env(
 }
 
 function assertVgdb1Container(dbPath: string): void {
-	const fd = fs.openSync(dbPath, 'r');
+	const file = openSync(dbPath, { read: true });
 	try {
-		const magic = Buffer.alloc(6);
-		const bytesRead = fs.readSync(fd, magic, 0, 6, 0);
-		if (bytesRead < 6 || !magic.equals(Buffer.from('VGDB1\0', 'ascii'))) {
+		const magic = new Uint8Array(6);
+		const bytesRead = file.readSync(magic) ?? 0;
+		if (bytesRead < 6 || Buffer.from(magic.subarray(0, bytesRead)).toString('ascii') !== 'VGDB1\0') {
 			throw new Error(`Expected VGDB1\\0 container magic in ${dbPath}`);
 		}
 	} finally {
-		fs.closeSync(fd);
+		file.close();
 	}
 	for (const suffix of ['-wal', '-shm']) {
-		if (fs.existsSync(`${dbPath}${suffix}`)) {
+		if (existsPathSync(`${dbPath}${suffix}`)) {
 			throw new Error(`Unexpected SQLite sidecar ${dbPath}${suffix} for VGDB1 container`);
 		}
 	}
@@ -699,7 +713,7 @@ function sha1Hex(input: string): string {
 
 function readDaemonLogTail(): string {
 	try {
-		const content = fs.readFileSync(DAEMON_LOG, 'utf8');
+		const content = readTextFileSync(DAEMON_LOG);
 		const lines = content.trim().split('\n');
 		return lines.slice(-30).join('\n');
 	} catch {
@@ -709,7 +723,7 @@ function readDaemonLogTail(): string {
 
 async function ensureNoStaleDaemon(cliBin: string): Promise<void> {
 	const sockPath = path.join(LOCAL_V2_SOCK_DIR, 'daemon.sock');
-	if (!fs.existsSync(sockPath)) {
+	if (!existsPathSync(sockPath)) {
 		return;
 	}
 	await runCapture(cliBin, ['daemon', 'stop', '--socket-dir', LOCAL_V2_SOCK_DIR], {
@@ -717,7 +731,7 @@ async function ensureNoStaleDaemon(cliBin: string): Promise<void> {
 		allowFailure: true
 	});
 	const deadline = Date.now() + 3000;
-	while (Date.now() < deadline && fs.existsSync(sockPath)) {
+	while (Date.now() < deadline && existsPathSync(sockPath)) {
 		await new Promise<void>((resolve) => {
 			setTimeout(resolve, 100);
 		});
@@ -725,9 +739,8 @@ async function ensureNoStaleDaemon(cliBin: string): Promise<void> {
 }
 
 function spawnDaemon(cliBin: string): DaemonHandle {
-	const logFd = fs.openSync(DAEMON_LOG, 'a', 0o600);
-	fs.closeSync(logFd);
-	fs.chmodSync(DAEMON_LOG, 0o600);
+	writeFileSync(DAEMON_LOG, new Uint8Array(0), { append: true, mode: 0o600 });
+	chmodIfUnix(DAEMON_LOG, 0o600);
 	const env: NodeJS.ProcessEnv = { ...process.env };
 	for (const [k, v] of Object.entries(buildLocalV2Env())) {
 		if (v === undefined) {
@@ -743,8 +756,8 @@ function spawnDaemon(cliBin: string): DaemonHandle {
 		env,
 		stdio: ['ignore', 'pipe', 'pipe']
 	});
-	proc.stdout?.on('data', (chunk: Buffer) => fs.appendFileSync(DAEMON_LOG, chunk));
-	proc.stderr?.on('data', (chunk: Buffer) => fs.appendFileSync(DAEMON_LOG, chunk));
+	proc.stdout?.on('data', (chunk: Buffer) => writeFileSync(DAEMON_LOG, chunk, { append: true }));
+	proc.stderr?.on('data', (chunk: Buffer) => writeFileSync(DAEMON_LOG, chunk, { append: true }));
 
 	let stopping = false;
 	const earlyExit = new Promise<never>((_resolve, reject) => {
@@ -815,21 +828,21 @@ async function waitForDaemon(cliBin: string, earlyExit: Promise<never>): Promise
 }
 
 async function ensureLocalV2Fixtures(): Promise<string> {
-	if (!fs.existsSync(V2_ATTACHMENT_PATH)) {
-		fs.writeFileSync(
+	if (!isfileSync(V2_ATTACHMENT_PATH)) {
+		writeTextFileSync(
 			V2_ATTACHMENT_PATH,
 			'# Demo Root CA Bundle (non-sensitive demo fixture)\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
 			{ mode: 0o600 }
 		);
 	}
 
-	if (!fs.existsSync(V2_HASHLIST_PATH)) {
+	if (!isfileSync(V2_HASHLIST_PATH)) {
 		const sha1Upper = sha1Hex(DEMO_LEAKED_PW).toUpperCase();
-		fs.writeFileSync(V2_HASHLIST_PATH, `${sha1Upper}:7\n`, { mode: 0o600 });
+		writeTextFileSync(V2_HASHLIST_PATH, `${sha1Upper}:7\n`, { mode: 0o600 });
 	}
 
-	if (!fs.existsSync(V2_DOTENV_PATH)) {
-		fs.writeFileSync(
+	if (!isfileSync(V2_DOTENV_PATH)) {
+		writeTextFileSync(
 			V2_DOTENV_PATH,
 			[
 				'# Demo .env fixture (vg:// reference + literal)',
@@ -841,7 +854,7 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 		);
 	}
 
-	if (!fs.existsSync(V2_AGENT_PROBE_BIN)) {
+	if (!isfileSync(V2_AGENT_PROBE_BIN)) {
 		const probeSrc = [
 			'fn main() {',
 			'    let val = std::env::var("DEMO_DB_SECRET").unwrap_or_default();',
@@ -861,7 +874,7 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 			'}',
 			''
 		].join('\n');
-		fs.writeFileSync(V2_AGENT_PROBE_SRC, probeSrc, { mode: 0o600 });
+		writeTextFileSync(V2_AGENT_PROBE_SRC, probeSrc, { mode: 0o600 });
 		const rustcBin = findBin('rustc');
 		await runCapture(rustcBin, [
 			'--edition=2024',
@@ -869,10 +882,10 @@ async function ensureLocalV2Fixtures(): Promise<string> {
 			'-o',
 			V2_AGENT_PROBE_BIN
 		]);
-		fs.chmodSync(V2_AGENT_PROBE_BIN, 0o700);
+		chmodIfUnix(V2_AGENT_PROBE_BIN, 0o700);
 	}
 
-	return fs.realpathSync(V2_AGENT_PROBE_BIN);
+	return realpathSync(V2_AGENT_PROBE_BIN);
 }
 
 function buildExecProbeScript(expectedLiteral: string, label: string): string {
@@ -897,8 +910,8 @@ async function verifyErgonomicExec(cliBin: string): Promise<void> {
 	const vjsBin = findBin('vjs');
 	const implicitProbe = path.join(FIXTURES_DIR, 'exec-probe-implicit.vts');
 	const explicitProbe = path.join(FIXTURES_DIR, 'exec-probe-explicit.vts');
-	fs.writeFileSync(implicitProbe, buildExecProbeScript('hello', 'vaelguard x implicit'), { mode: 0o600 });
-	fs.writeFileSync(explicitProbe, buildExecProbeScript('hello-explicit', 'vaelguard x explicit'), { mode: 0o600 });
+	writeTextFileSync(implicitProbe, buildExecProbeScript('hello', 'vaelguard x implicit'), { mode: 0o600 });
+	writeTextFileSync(explicitProbe, buildExecProbeScript('hello-explicit', 'vaelguard x explicit'), { mode: 0o600 });
 	const implicitRes = await runCapture(
 		cliBin,
 		[
@@ -992,7 +1005,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 	const probeBinCanon = await ensureLocalV2Fixtures();
 
 	// 1. Initialize personal.vgdb + work.vgdb + fips.vgdb, verify VGDB1\0 magic, create `ops` vault, list DB profiles
-	if (!fs.existsSync(PERSONAL_VGDB)) {
+	if (!isfileSync(PERSONAL_VGDB)) {
 		await runCapture(
 			cliBin,
 			[
@@ -1007,7 +1020,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			{ env: buildLocalV2Env({ DEMO_PERSONAL_VGDB_PASS: PERSONAL_VGDB_PASS }) }
 		);
 	}
-	if (!fs.existsSync(WORK_VGDB)) {
+	if (!isfileSync(WORK_VGDB)) {
 		await runCapture(
 			cliBin,
 			[
@@ -1022,7 +1035,7 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			{ env: buildLocalV2Env({ DEMO_WORK_VGDB_PASS: WORK_VGDB_PASS }) }
 		);
 	}
-	if (!fs.existsSync(FIPS_VGDB)) {
+	if (!isfileSync(FIPS_VGDB)) {
 		await runCapture(
 			cliBin,
 			[
@@ -1525,12 +1538,12 @@ async function setupLocalV2Showcase(cliBin: string): Promise<{
 			''
 		].join('\n');
 		if (
-			!fs.existsSync(TRUSTED_PROJECT_TOML) ||
-			fs.readFileSync(TRUSTED_PROJECT_TOML, 'utf8') !== tomlContent
+			!isfileSync(TRUSTED_PROJECT_TOML) ||
+			readTextFileSync(TRUSTED_PROJECT_TOML) !== tomlContent
 		) {
-			fs.writeFileSync(TRUSTED_PROJECT_TOML, tomlContent, { mode: 0o600 });
+			writeTextFileSync(TRUSTED_PROJECT_TOML, tomlContent, { mode: 0o600 });
 		}
-		fs.chmodSync(TRUSTED_PROJECT_TOML, 0o600);
+		chmodIfUnix(TRUSTED_PROJECT_TOML, 0o600);
 
 		await runCapture(cliBin, ['--json', 'shell', 'trust', TRUSTED_PROJECT_DIR], {
 			env: buildLocalV2Env()
@@ -1773,7 +1786,7 @@ async function runSmokeChecks(
 	}
 
 	// Verify age archive armor header and work.vgdb merge contents.
-	const ageText = fs.readFileSync(V2_EXPORT_AGE, 'utf8');
+	const ageText = readTextFileSync(V2_EXPORT_AGE);
 	if (!ageText.includes('-----BEGIN AGE ENCRYPTED FILE-----')) {
 		throw new Error('Smoke check failed: personal-backup.age missing armored age header');
 	}
@@ -1937,13 +1950,13 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 
 	const cliBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard');
 	const serverBin = path.join(REPO_ROOT, 'target', 'debug', 'vaelguard-server');
-	if (!fs.existsSync(serverBin) || !fs.existsSync(cliBin)) {
+	if (!isfileSync(serverBin) || !isfileSync(cliBin)) {
 		throw new Error('Missing compiled binaries in target/debug/. Run without --no-build first.');
 	}
 
 	if (reset) {
 		console.log('==> Resetting .demo/ directory');
-		fs.rmSync(DEMO_DIR, { recursive: true, force: true });
+		removeIfExistsSync(DEMO_DIR, { recursive: true });
 	}
 
 	ensureDir0700(DEMO_DIR);
@@ -2277,9 +2290,9 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 
 		// Local 1-file SQLite vault with 2FA (passphrase + USB keyfile)
 		console.log('==> Setting up local 1-file SQLite vault (2FA), backup, Litestream, and sync');
-		if (!fs.existsSync(USB_KEYFILE)) {
-			fs.writeFileSync(USB_KEYFILE, randomBytes(32), { mode: 0o600 });
-			fs.chmodSync(USB_KEYFILE, 0o600);
+		if (!isfileSync(USB_KEYFILE)) {
+			writeFileSync(USB_KEYFILE, randomBytes(32), { mode: 0o600 });
+			chmodIfUnix(USB_KEYFILE, 0o600);
 		}
 
 		const localEnv: Record<string, string | undefined> = {
@@ -2296,7 +2309,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 			USB_KEYFILE
 		];
 
-		if (!fs.existsSync(LOCAL_DB)) {
+		if (!isfileSync(LOCAL_DB)) {
 			await runCapture(cliBin, [...localGlobal, 'local', 'init', '--label', 'passphrase+usb'], {
 				env: localEnv
 			});
@@ -2344,7 +2357,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 			);
 		}
 
-		fs.rmSync(LOCAL_BACKUP_DB, { force: true });
+		removeIfExistsSync(LOCAL_BACKUP_DB);
 		await runCapture(cliBin, [...localGlobal, 'local', 'backup', '--out', LOCAL_BACKUP_DB], {
 			env: localEnv
 		});
@@ -2357,7 +2370,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 			'--replica',
 			`file://${path.join(DEMO_DIR, 'litestream-replica')}`
 		]);
-		fs.writeFileSync(LITESTREAM_CFG, litestreamRes.stdout, { mode: 0o600 });
+		writeTextFileSync(LITESTREAM_CFG, litestreamRes.stdout, { mode: 0o600 });
 
 		await runCapture(
 			cliBin,
@@ -2374,7 +2387,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		);
 
 		console.log('==> Verifying `vaelguard run` secret injection and VAELGUARD_* env scrubbing');
-		fs.writeFileSync(
+		writeTextFileSync(
 			path.join(FIXTURES_DIR, 'verify-run-env.vts'),
 			[
 				"import process from 'node:process';",
@@ -2417,7 +2430,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 		process.off('SIGTERM', onSignal);
 		await Promise.allSettled([daemon?.stop() ?? Promise.resolve(), server.stop()]);
 		if (smoke) {
-			fs.rmSync(DEMO_DIR, { recursive: true, force: true });
+			removeIfExistsSync(DEMO_DIR, { recursive: true });
 		}
 	}
 }
