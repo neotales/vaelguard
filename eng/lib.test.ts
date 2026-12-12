@@ -1,6 +1,6 @@
 import { test } from 'vael:test';
 import assert from 'node:assert/strict';
-import { isNotFoundError, isdirSync, mkdtempSync, rmSync, statSync, writeTextFileSync } from 'vael:fs';
+import { chmodSync, isNotFoundError, isdirSync, mkdirSync, mkdtempSync, rmSync, statSync, writeTextFileSync } from 'vael:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -42,7 +42,12 @@ test('ensurePrivateDir creates a private directory', () => {
 		const nested = path.join(dir, 'private');
 		ensurePrivateDir(nested);
 		assert.equal(statSync(nested).isDirectory, true);
-		if (process.platform !== 'win32') assert.equal((statSync(nested).mode ?? 0) & 0o777, 0o700);
+		if (process.platform !== 'win32') {
+			assert.equal((statSync(nested).mode ?? 0) & 0o777, 0o700);
+			chmodSync(nested, 0o755);
+			ensurePrivateDir(nested);
+			assert.equal((statSync(nested).mode ?? 0) & 0o777, 0o700);
+		}
 	} finally {
 		rmSync(dir, { recursive: true });
 	}
@@ -53,6 +58,11 @@ test('removeIfExistsSync ignores missing paths and removes existing paths', () =
 	const file = path.join(dir, 'file');
 	try {
 		writeTextFileSync(file, 'test');
+		const nested = path.join(dir, 'nested', 'child');
+		mkdirSync(nested, { recursive: true });
+		writeTextFileSync(path.join(nested, 'file'), 'test');
+		removeIfExistsSync(path.join(dir, 'nested'), { recursive: true });
+		assert.throws(() => statSync(path.join(dir, 'nested')), (error) => isNotFoundError(error));
 		removeIfExistsSync(file);
 		assert.throws(() => statSync(file), (error) => isNotFoundError(error));
 		removeIfExistsSync(file);
@@ -66,7 +76,12 @@ test('isExecutableFileSync checks executable files', () => {
 	const file = path.join(dir, 'program');
 	try {
 		writeTextFileSync(file, 'test');
-		assert.equal(isExecutableFileSync(file), process.platform === 'win32');
+		if (process.platform !== 'win32') chmodSync(file, 0o700);
+		assert.equal(isExecutableFileSync(file), true);
+		const directory = path.join(dir, 'directory');
+		mkdirSync(directory);
+		assert.equal(isExecutableFileSync(directory), false);
+		assert.equal(isExecutableFileSync(path.join(dir, 'missing')), false);
 	} finally {
 		rmSync(dir, { recursive: true });
 	}

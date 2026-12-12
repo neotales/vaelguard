@@ -80,7 +80,7 @@ function ensureConfig(file: string, port: number): void {
 	mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 	try {
 		const info = lstatSync(file);
-		if (!info.isFile || (info.mode & 0o004) === 0 || readTextFileSync(file) !== content) {
+		if (!info.isFile || (process.platform !== 'win32' && (info.mode === null || (info.mode & 0o004) === 0)) || readTextFileSync(file) !== content) {
 			throw new Error(`Unexpected existing config: ${file}; refusing to overwrite it`);
 		}
 		return;
@@ -96,7 +96,7 @@ function ensureConfig(file: string, port: number): void {
 	if (!info.isFile || readTextFileSync(file) !== content) {
 		throw new Error(`Unexpected existing config: ${file}; refusing to overwrite it`);
 	}
-	chmodSync(file, 0o644);
+	if (process.platform !== 'win32') chmodSync(file, 0o644);
 }
 
 async function command(program: string, args: string[], env: Record<string, string> = {}, cwd = root): Promise<void> {
@@ -146,7 +146,7 @@ async function main(): Promise<void> {
 		throw error;
 	}
 	const info = lstatSync(file);
-	if (!info.isFile || (process.platform !== 'win32' && ((info.mode ?? 0) & 0o077) !== 0)) {
+	if (!info.isFile || (process.platform !== 'win32' && (info.mode === null || (info.mode & 0o077) !== 0))) {
 		throw new Error('Env file must be a regular file inaccessible to group and others');
 	}
 	const env = readEnv(file);

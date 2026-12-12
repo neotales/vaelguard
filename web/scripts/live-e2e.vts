@@ -38,7 +38,11 @@ async function removeDirWithRetry(dir) {
 		} catch (error) {
 			if (isNotFoundError(error)) return;
 			const message = error instanceof Error ? error.message : String(error);
-			if (!(error.code === 'VAEL_FS_DIRECTORY_NOT_EMPTY' || ['ENOTEMPTY', 'EBUSY'].includes(error.code) || /directory is not empty/i.test(message)) || attempt === 7) throw error;
+			const code = error !== null && typeof error === 'object' && 'code' in error ? error.code : undefined;
+			if (
+				!(code === 'VAEL_FS_DIRECTORY_NOT_EMPTY' || ['ENOTEMPTY', 'EBUSY'].includes(code) || /directory is not empty/i.test(message)) ||
+				attempt === 7
+			) throw error;
 			await new Promise((accept) => setTimeout(accept, 150));
 		}
 	}
