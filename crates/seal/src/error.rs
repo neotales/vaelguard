@@ -23,6 +23,8 @@ pub enum SealError {
     UnsupportedKdf,
     /// Unknown critical TLV tag (`tag & 0x8000 != 0`) in `header_ext`.
     UnsupportedHeaderExtension,
+    /// Key algorithm is not supported for the requested operation (e.g. SSH signing).
+    UnsupportedAlgorithm,
     /// AEAD tag verification failed (tampered envelope, wrong key, or AAD context mismatch).
     AuthenticationFailed,
     /// Operating-system CSPRNG (`getrandom`) failed; write aborted fail-closed.
@@ -48,6 +50,7 @@ impl fmt::Display for SealError {
             Self::UnsupportedHeaderExtension => {
                 f.write_str("unsupported critical VG01 header extension")
             }
+            Self::UnsupportedAlgorithm => f.write_str("unsupported algorithm"),
             Self::AuthenticationFailed => f.write_str("VG01 AEAD authentication failed"),
             Self::RngFailure => f.write_str("system CSPRNG failure"),
             Self::InvalidConfig => f.write_str("invalid VG01 seal configuration or key material"),
