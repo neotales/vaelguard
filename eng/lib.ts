@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { chmodSync, isdirSync, isNotFoundError, mkdirSync, rmSync, statSync } from 'vael:fs';
+import { chmodSync, isDirSync, isNotFoundError, mkdirSync, rmSync, statSync } from 'vael:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -144,7 +144,7 @@ export function buildPathEnv(basePath: string | undefined = process.env.PATH): s
 	const candidates = [MISE_SHIMS_DIR, path.join(os.homedir(), '.vael', 'bin'), path.join(os.homedir(), '.local', 'bin')];
 	for (const candidate of candidates.reverse()) {
 		try {
-			if (isdirSync(candidate) && !entries.includes(candidate)) entries.unshift(candidate);
+			if (isDirSync(candidate) && !entries.includes(candidate)) entries.unshift(candidate);
 		} catch {
 			// Missing or inaccessible optional PATH additions are ignored.
 		}

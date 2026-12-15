@@ -1,6 +1,6 @@
 import process from 'node:process';
 import { createHash } from 'vael:crypto';
-import { copyFileSync, isdirSync, isfileSync, mkdirSync, readFileSync, realpathSync, statSync, writeTextFileSync } from 'vael:fs';
+import { copyFileSync, isDirSync, isFileSync, mkdirSync, readFileSync, realpathSync, statSync, writeTextFileSync } from 'vael:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -405,10 +405,10 @@ async function detectToolInventory(): Promise<ToolInventory> {
 	const rawOsxSdk = typeof process.env.OSX_SDK === 'string' ? process.env.OSX_SDK.trim() : '';
 	let appleSdkRoot: string | null = null;
 	let appleSdkEnvVar: string | null = null;
-	if (rawSdkRoot && isdirSync(rawSdkRoot)) {
+	if (rawSdkRoot && isDirSync(rawSdkRoot)) {
 		appleSdkRoot = rawSdkRoot;
 		appleSdkEnvVar = 'SDKROOT';
-	} else if (rawOsxSdk && isdirSync(rawOsxSdk)) {
+	} else if (rawOsxSdk && isDirSync(rawOsxSdk)) {
 		appleSdkRoot = rawOsxSdk;
 		appleSdkEnvVar = 'OSX_SDK';
 	}
@@ -875,7 +875,7 @@ function copyAndChecksumArtifacts(
 	const checksumEntries: string[] = [];
 	const sorted = [...artifacts].sort((a, b) => a.name.localeCompare(b.name));
 	for (const item of sorted) {
-		if (!isfileSync(item.src)) {
+		if (!isFileSync(item.src)) {
 			throw new Error(`Expected compiled binary missing: ${item.src}`);
 		}
 		const dest = path.join(targetOutDir, item.name);

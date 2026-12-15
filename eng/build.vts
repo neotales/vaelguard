@@ -1,5 +1,5 @@
 import process from 'node:process';
-import { isNotFoundError, isfileSync, statSync } from 'vael:fs';
+import { isNotFoundError, isFileSync, statSync } from 'vael:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
@@ -95,7 +95,7 @@ export async function main(argv: readonly string[] = resolveScriptArgv('VAELGUAR
 	);
 
 	const webIndexPath = path.join(REPO_ROOT, 'web', 'build', 'index.html');
-	if (isfileSync(webIndexPath)) {
+	if (isFileSync(webIndexPath)) {
 		results.push(
 			await runStep('Embedded UI server build', 'cargo', [
 				'build',

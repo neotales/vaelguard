@@ -1,6 +1,6 @@
 import { test } from 'vael:test';
 import assert from 'node:assert/strict';
-import { chmodSync, isNotFoundError, isdirSync, mkdirSync, mkdtempSync, rmSync, statSync, writeTextFileSync } from 'vael:fs';
+import { chmodSync, isNotFoundError, isDirSync, mkdirSync, mkdtempSync, rmSync, statSync, writeTextFileSync } from 'vael:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -32,7 +32,7 @@ test('buildPathEnv retains PATH and adds existing user tool directories once', (
 	const entries = buildPathEnv(localBin).split(path.delimiter);
 	assert.equal(entries.filter((entry) => entry === localBin).length, 1);
 	for (const dir of [path.join(os.homedir(), '.vael', 'bin'), path.join(os.homedir(), '.local', 'share', 'mise', 'shims')]) {
-		if (isdirSync(dir)) assert.equal(entries.includes(dir), true);
+		if (isDirSync(dir)) assert.equal(entries.includes(dir), true);
 	}
 });
 
