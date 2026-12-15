@@ -149,7 +149,8 @@ async fn fixture() -> (tempfile::TempDir, BuiltApp, Client) {
     (dir, built, admin)
 }
 fn rule(targets: Value, caps: Value) -> Value {
-    let mut rule = json!({"effect":"allow","targets":[],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":[]});
+    // Mark 2 PolicyRule has deny_unknown_fields and every field is required.
+    let mut rule = json!({"effect":"allow","targets":[],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":[],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]});
     rule["targets"] = targets;
     rule["capabilities"] = caps;
     rule
@@ -240,7 +241,7 @@ impl DbExecutor for MockDb {
 async fn db_pending_compensation_activation_failure_manual_revoke_and_reaper() {
     let (_dir, built, mut admin) = fixture().await;
     let t = target(&mut admin, "database", db_config("postgres"), false).await;
-    let tenant = id(&t["tenant_id"]);
+    let tenant = id(&t["scope_id"]);
     let db = MockDb::new(&built, tenant);
     built
         .vault_state
@@ -441,7 +442,7 @@ async fn member(admin: &mut Client, email: &str) -> (Value, Value) {
 async fn approval_single_use_self_approval_and_user_group_policy_gates() {
     let (_dir, built, mut admin) = fixture().await;
     let t = target(&mut admin, "approveddb", db_config("postgres"), true).await;
-    let db = MockDb::new(&built, id(&t["tenant_id"]));
+    let db = MockDb::new(&built, id(&t["scope_id"]));
     built
         .vault_state
         .ext
@@ -712,7 +713,7 @@ struct Sources;
 async fn automatic_cleanup_rechecks_eligibility_and_manual_cleanup_reloads_stale_rows() {
     let (_dir, built, mut admin) = fixture().await;
     let target = target(&mut admin, "recoveryrace", db_config("postgres"), false).await;
-    let tenant = id(&target["tenant_id"]);
+    let tenant = id(&target["scope_id"]);
     let db = MockDb::new(&built, tenant);
     built
         .vault_state
@@ -725,7 +726,7 @@ async fn automatic_cleanup_rechecks_eligibility_and_manual_cleanup_reloads_stale
     let created = now - time::Duration::seconds(40);
     let pending = JitLease {
         id: Id::now_v7(),
-        tenant_id: tenant,
+        scope_id: tenant,
         target_id: id(&target["id"]),
         request_id: None,
         endpoint_fingerprint: None,
@@ -741,6 +742,7 @@ async fn automatic_cleanup_rechecks_eligibility_and_manual_cleanup_reloads_stale
         credential_hash: [0; 32],
         created_at: created,
         updated_at: created,
+        row_version: 0,
     };
     store.reserve(&pending, 60).await.unwrap();
     assert_eq!(store.overdue(now, None).await.unwrap().len(), 1);
@@ -840,7 +842,7 @@ async fn three_cloud_exchanges_are_mocked_and_never_list_tokens() {
     let first = target(&mut admin, configs[0].0, configs[0].1.clone(), false).await;
     let cloud = Arc::new(CloudMock {
         store: built.vault_state.ext.jit_store(),
-        tenant: id(&first["tenant_id"]),
+        tenant: id(&first["scope_id"]),
         calls: AtomicUsize::new(0),
     });
     built
@@ -924,7 +926,7 @@ async fn vm_real_user_certificate_linked_to_lease_revoked_in_krl_and_locked_reap
         .decode(issued["certificate"].as_str().unwrap())
         .unwrap();
     neotales_x509::ssh_cert::parse_certificate(&blob).unwrap();
-    let tenant = id(&t["tenant_id"]);
+    let tenant = id(&t["scope_id"]);
     let lease_id = id(&issued["lease"]["id"]);
     let stored: JitLease = built
         .vault_state

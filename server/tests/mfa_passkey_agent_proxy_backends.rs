@@ -656,19 +656,14 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
             &app,
             &format!("/api/v1/vaults/{vault_id}/secrets"),
             &json!({
-                "secret_kind": "secret",
-                "path": "github/token",
-                "title": "GitHub API Token",
-                "payload": {
-                    "kind": "secret",
-                    "mode": "opaque",
-                    "value": BASE64_STD.encode(raw_api_secret.as_bytes()),
-                }
+                "key": "github/token",
+                "create_missing_groups": true,
+                "value": BASE64_STD.encode(raw_api_secret.as_bytes()),
             }),
         )
         .await;
     assert_eq!(s_resp.status(), StatusCode::CREATED);
-    let secret_id = body_json(s_resp).await["id"]
+    let secret_id = body_json(s_resp).await["secret"]["id"]
         .as_str()
         .expect("secret id")
         .to_owned();
@@ -828,7 +823,8 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
     let policy = admin.post(&app,"/api/v1/policies",&json!({
         "name":"remote-resolver","bind_caller":true,"document":{"version":1,"rules":[{
             "effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],
-            "capabilities":["admin","read","reveal","write","delete"]
+            "capabilities":["admin","read","reveal","write","delete"],
+            "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]
         }]}
     })).await;
     assert_eq!(policy.status(), StatusCode::CREATED);
@@ -837,25 +833,28 @@ async fn agent_credential_injection_proxy_and_vg_external_backends_end_to_end() 
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://ext-aws/secrets/db/prod#password"}),
+            &json!({"uri": "vg://~ext-aws/db/prod#password"}),
         )
         .await;
     assert_eq!(ext_res.status(), StatusCode::OK);
     let ext_json = body_json(ext_res).await;
-    assert_eq!(ext_json["source"], "external_backend");
-    assert_eq!(ext_json["value"], "aws-sm-super-secret-999");
+    assert_eq!(ext_json["key"], "db/prod");
+    assert_eq!(ext_json["value_text"], "aws-sm-super-secret-999");
 
     let local_res = admin
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://proxy-ops/secrets/github/token"}),
+            &json!({"uri": "vg://proxy-ops/github/token"}),
         )
         .await;
     assert_eq!(local_res.status(), StatusCode::OK);
     let local_json = body_json(local_res).await;
-    assert_eq!(local_json["source"], "local_vault");
-    assert_eq!(local_json["value"], raw_api_secret);
+    assert_eq!(local_json["canonical_target"], "value");
+    assert_eq!(
+        local_json["value_bytes"],
+        BASE64_STD.encode(raw_api_secret.as_bytes())
+    );
 }
 
 struct StubNeotalesDriver {
@@ -942,41 +941,42 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
     let policy = admin.post(&app,"/api/v1/policies",&json!({
         "name":"remote-resolver","bind_caller":true,"document":{"version":1,"rules":[{
             "effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],
-            "capabilities":["admin","read","reveal"]
+            "capabilities":["admin","read","reveal"],
+            "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]
         }]}
     })).await;
     assert_eq!(policy.status(), StatusCode::CREATED);
 
-    // 2. Raw secret resolution through `vg://`.
+    // 2. Raw secret resolution through `vg://~<mount>/`.
     let raw_resp = admin
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://nv-ext/secrets/db/password"}),
+            &json!({"uri": "vg://~nv-ext/db/password"}),
         )
         .await;
     assert_eq!(raw_resp.status(), StatusCode::OK);
     let raw_json = body_json(raw_resp).await;
-    assert_eq!(raw_json["source"], "external_backend");
-    assert_eq!(raw_json["value"], "nv-raw-secret-123");
+    assert_eq!(raw_json["key"], "db/password");
+    assert_eq!(raw_json["value_text"], "nv-raw-secret-123");
 
     // 3. JSON field extraction via `#field`.
     let field_resp = admin
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://nv-ext/secrets/stripe/creds#api_key"}),
+            &json!({"uri": "vg://~nv-ext/stripe/creds#api_key"}),
         )
         .await;
     assert_eq!(field_resp.status(), StatusCode::OK);
-    assert_eq!(body_json(field_resp).await["value"], "sk_nv_999");
+    assert_eq!(body_json(field_resp).await["value_text"], "sk_nv_999");
 
     // 4. Missing field & missing secret map cleanly to 404.
     let missing_field = admin
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://nv-ext/secrets/stripe/creds#nope"}),
+            &json!({"uri": "vg://~nv-ext/stripe/creds#nope"}),
         )
         .await;
     assert_eq!(missing_field.status(), StatusCode::NOT_FOUND);
@@ -985,7 +985,7 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://nv-ext/secrets/does/not/exist"}),
+            &json!({"uri": "vg://~nv-ext/does/not/exist"}),
         )
         .await;
     assert_eq!(missing_secret.status(), StatusCode::NOT_FOUND);
@@ -995,7 +995,7 @@ async fn neotales_vaults_adapter_resolves_raw_and_json_fields_behind_vg_uri() {
         .post(
             &app,
             "/api/v1/vg/resolve",
-            &json!({"uri": "vg://nv-ext/secrets/broken/upstream"}),
+            &json!({"uri": "vg://~nv-ext/broken/upstream"}),
         )
         .await;
     assert_eq!(broken.status(), StatusCode::BAD_GATEWAY);

@@ -202,10 +202,12 @@ async fn trusted_proxy_ip_otel_trace_and_graceful_shutdown_zeroize_kek() {
     assert!(!built.vault_state.is_locked().await);
 
     // Verify `vault_audit` captured resolved client IP `203.0.113.55`.
+    // Mark 2 audit chains are keyed by chain scope (`scope_id`), not the
+    // auth tenant id.
     let audit_rows = built
         .vault_state
         .vault_store
-        .list_audit(built.vault_state.tenant_id, None, 0, 50)
+        .list_audit(built.vault_state.scope_id, None, 0, 50)
         .await
         .expect("list vault audit");
     assert!(

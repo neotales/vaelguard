@@ -119,7 +119,8 @@ impl Client {
     }
 }
 fn rule(targets: Value, ids: Value, caps: Value) -> Value {
-    let mut rule = json!({"effect":"allow","path_patterns":[],"kinds":["*"]});
+    // Mark 2 PolicyRule has deny_unknown_fields and every field is required.
+    let mut rule = json!({"effect":"allow","path_patterns":[],"kinds":["*"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]});
     rule["targets"] = targets;
     rule["entry_ids"] = ids;
     rule["capabilities"] = caps;
@@ -160,6 +161,13 @@ fn fixture(password: &str) -> Vec<u8> {
         entry.id = *Id::now_v7().as_bytes();
         entry.username = "fixture-user".into();
         entry.password = Some(SecretBytes::from_slice(b"fixture-value"));
+        // Mark 2 strict tags: `x` carries clean key=value pairs; `y` carries a
+        // legacy bare tag that must map explicitly to `kdbx=legacy` on import.
+        if path == "x" {
+            entry.tags = vec!["env=test".into(), "team=remote".into()];
+        } else if path == "y" {
+            entry.tags = vec!["legacy".into()];
+        }
         bundle.upsert(path, entry).unwrap();
     }
     export_bytes(&bundle, &KdbxCredentialsInput::password_only(password)).unwrap()
@@ -202,7 +210,8 @@ async fn kdbx_only_unlock_checks_every_live_envelope_and_rotation_rebinds_revisi
             .await;
     }
     let state = &built.vault_state;
-    let tenant = state.tenant_id;
+    // Mark 2: KEK slots and KDBX blobs are keyed by scope_id.
+    let tenant = state.scope_id;
     assert_eq!(
         state
             .vault_store
@@ -528,7 +537,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
             StatusCode::NO_CONTENT,
         )
         .await;
-    let root = json!({"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal","write","delete"]))]});
+    let root = json!({"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal","write","delete","manage_access_tags"]))]});
     admin
         .req(
             Method::POST,
@@ -765,7 +774,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
         .vault_state
         .ext
         .remote_blobs()
-        .get(built.vault_state.tenant_id, "database")
+        .get(built.vault_state.scope_id, "database")
         .await
         .unwrap();
     assert!(row.blob_cipher.starts_with(b"VG01"));
@@ -798,6 +807,65 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
             StatusCode::CREATED,
         )
         .await;
+    // Mark 2 strict tags survive native import: clean key=value pairs stay
+    // verbatim; the legacy bare tag maps explicitly to `kdbx=legacy` and is
+    // never stored as a bare tag.
+    let native_list = admin
+        .req(
+            Method::GET,
+            &format!("/api/v1/vaults/{vault_id}/secrets"),
+            Value::Null,
+            StatusCode::OK,
+        )
+        .await;
+    let tags_of = |key: &str| -> Vec<Value> {
+        native_list["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["key"] == key)
+            .expect("imported secret")["tags"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert!(
+        tags_of("x")
+            .iter()
+            .any(|t| t["key"] == "env" && t["value"] == "test")
+    );
+    assert!(
+        tags_of("x")
+            .iter()
+            .any(|t| t["key"] == "team" && t["value"] == "remote")
+    );
+    assert!(
+        tags_of("y")
+            .iter()
+            .any(|t| t["key"] == "kdbx" && t["value"] == "legacy")
+    );
+    // A tag outside the strict key=value grammar fails the whole import
+    // closed (422) before anything is written.
+    let mut bad_bundle = KdbxBundle::new("Bad tags");
+    let mut bad_entry = KdbxEntry::new("bad");
+    bad_entry.id = *Id::now_v7().as_bytes();
+    bad_entry.password = Some(SecretBytes::from_slice(b"fixture-value"));
+    bad_entry.tags = vec!["BAD KEY=x".into()];
+    bad_bundle.upsert("bad", bad_entry).unwrap();
+    let bad_bytes = export_bytes(
+        &bad_bundle,
+        &KdbxCredentialsInput::password_only(password.as_bytes()),
+    )
+    .unwrap();
+    let rejected = admin
+        .req(
+            Method::POST,
+            "/api/v1/kdbx/import",
+            json!({"vault_id":vault_id,"bytes":STANDARD.encode(&bad_bytes),"password":password}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+    assert_eq!(rejected["error"], "unsupported_kdbx_entry");
     let (status, output) = admin
         .raw(
             Method::POST,
@@ -817,7 +885,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
         bundle.get("x").unwrap().password_text(),
         Some("fixture-value")
     );
-    let deny = json!({"version":1,"rules":[{"effect":"deny","targets":[format!("vault:{vault_id}")],"entry_ids":[],"path_patterns":["hidden/**"],"kinds":["*"],"capabilities":["reveal"]}]});
+    let deny = json!({"version":1,"rules":[{"effect":"deny","targets":[format!("vault:{vault_id}")],"entry_ids":[],"path_patterns":["hidden/**"],"kinds":["*"],"capabilities":["reveal"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]}]});
     admin
         .req(
             Method::POST,
@@ -852,7 +920,7 @@ async fn exact_entry_policy_across_memory_disk_db_object_and_native_transfer() {
             "/api/v1/policies",
             json!({"name":"no-object-path-readable","bind_caller":true,
         "document":{"version":1,"rules":[{"effect":"deny","targets":["backend:object"],
-            "entry_ids":[],"path_patterns":["**"],"kinds":["*"],"capabilities":["read"]}]}}),
+            "entry_ids":[],"path_patterns":["**"],"kinds":["*"],"capabilities":["read"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]}]}}),
             StatusCode::CREATED,
         )
         .await;
@@ -934,21 +1002,57 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
         .req(
             Method::POST,
             "/api/v1/vg/resolve",
-            json!({"uri":"vg://counted/secrets/x"}),
+            json!({"uri":"vg://~counted/x"}),
             StatusCode::FORBIDDEN,
         )
         .await;
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     admin.req(Method::POST,"/api/v1/policies",json!({"name":"root","bind_caller":true,
         "document":{"version":1,"rules":[rule(json!(["*"]),json!([]),json!(["admin","read","reveal"]))]}}),StatusCode::CREATED).await;
+    let resolved = admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://~counted/x"}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_eq!(resolved["key"], "x");
+    assert_eq!(resolved["value_text"], "public-test-fixture");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Capability fail-closed: `#attachment:` requires the distinct
+    // `download_attachment` capability, which the root policy does not
+    // grant — refused (403) before any backend dispatch.
     admin
         .req(
             Method::POST,
             "/api/v1/vg/resolve",
-            json!({"uri":"vg://counted/secrets/x"}),
-            StatusCode::OK,
+            json!({"uri":"vg://~counted/x#attachment:manifest"}),
+            StatusCode::FORBIDDEN,
         )
         .await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // With the capability granted, the external-backend adapter still
+    // refuses the selector fail-closed: `RemoteError::Unsupported` maps to
+    // 400 `unsupported_selector` BEFORE the backend is ever called.
+    admin
+        .req(
+            Method::POST,
+            "/api/v1/policies",
+            json!({"name":"attach","bind_caller":true,
+        "document":{"version":1,"rules":[rule(json!(["backend:counted"]),json!([]),json!(["download_attachment"]))]}}),
+            StatusCode::CREATED,
+        )
+        .await;
+    let unsupported = admin
+        .req(
+            Method::POST,
+            "/api/v1/vg/resolve",
+            json!({"uri":"vg://~counted/x#attachment:manifest"}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(unsupported["error"], "unsupported_selector");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     admin
         .req(
@@ -956,7 +1060,7 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
             "/api/v1/policies",
             json!({"name":"deny","bind_caller":true,
         "document":{"version":1,"rules":[{"effect":"deny","targets":["backend:counted"],
-            "entry_ids":["x"],"path_patterns":[],"kinds":["secret"],"capabilities":["reveal"]}]}}),
+            "entry_ids":["x"],"path_patterns":[],"kinds":["secret"],"capabilities":["reveal"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]}]}}),
             StatusCode::CREATED,
         )
         .await;
@@ -964,15 +1068,18 @@ async fn resolver_refuses_before_dispatch_without_policy_and_with_explicit_deny(
         .req(
             Method::POST,
             "/api/v1/vg/resolve",
-            json!({"uri":"vg://counted/secrets/x"}),
+            json!({"uri":"vg://~counted/x"}),
             StatusCode::FORBIDDEN,
         )
         .await;
+    // The explicit deny still wins for the primary value, and the
+    // unsupported attachment selector still fails closed with 400 —
+    // neither reaches the backend.
     admin
         .req(
             Method::POST,
             "/api/v1/vg/resolve",
-            json!({"uri":"vg://counted/keys/x"}),
+            json!({"uri":"vg://~counted/x#attachment:manifest"}),
             StatusCode::BAD_REQUEST,
         )
         .await;

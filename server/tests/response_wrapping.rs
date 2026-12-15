@@ -19,7 +19,7 @@ use vaelguard_server::{ServerConfig, Settings, app_with_handles};
 use vaelguard_store::ext::wrap::{
     MAX_WRAP_HTTP_BODY_BYTES, WRAP_TOKEN_PREFIX, WrappedResponse, WrappedResponseStore,
 };
-use vaelguard_store::params::{id as id_param, ts_p};
+use vaelguard_store::params::{id as id_param, text as text_param, ts_p, u64_p as u64_param};
 
 const PASSWORD: &str = "wrap-fixture-passphrase-123";
 const OLD_KEK: [u8; 32] = [23; 32];
@@ -179,7 +179,8 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
     .await
     .unwrap();
     let state = &built.vault_state;
-    let tenant = state.tenant_id;
+    // Mark 2: wrapped-response rows and audit chains are keyed by scope_id.
+    let tenant = state.scope_id;
     let mut admin = Client::new(built.router.clone());
     admin.login("owner@wrap.test").await;
 
@@ -417,8 +418,30 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
         .await;
     assert_eq!(expired_meta["consumed"], false);
 
-    // 4. A token issued to another tenant is invisible to this caller.
+    // 4. A token issued to another scope is invisible to this caller.
     let other_tenant = Id::now_v7();
+    // Mark 2 enforces vault_wrapped_response.scope_id -> vault_scope(id), so
+    // the foreign scope must exist as a row (the store API enforces a single
+    // bootstrapped scope, hence the direct fixture insert).
+    {
+        let scope_now = floor_micros(Timestamp::now_utc()).unwrap();
+        let mut db = state.ext.pool.acquire_async().await.unwrap();
+        db.execute_async(
+            "INSERT INTO vault_scope (id, flavor, status, created_at, updated_at, row_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            neotales_dbapi::QueryOptions::new()
+                .bind_all(&[
+                    id_param(other_tenant),
+                    text_param("user"),
+                    text_param("active"),
+                    ts_p(scope_now).unwrap(),
+                    ts_p(scope_now).unwrap(),
+                    u64_param(0).unwrap(),
+                ])
+                .indexed([]),
+        )
+        .await
+        .unwrap();
+    }
     let cross_token = sample_token('Y');
     let cross_id = Id::now_v7();
     let now = floor_micros(Timestamp::now_utc()).unwrap();
@@ -437,7 +460,7 @@ async fn wrap_lookup_unwrap_replay_expiry_bounds_and_kek_rotation() {
     store
         .insert_wrapped(&WrappedResponse {
             id: cross_id,
-            tenant_id: other_tenant,
+            scope_id: other_tenant,
             token_digest: token_digest(&cross_token),
             kek_id: "kek-v1".into(),
             payload_cipher: cipher,

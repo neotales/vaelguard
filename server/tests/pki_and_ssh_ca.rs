@@ -574,7 +574,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
     let mut admin = Client::new(built.router.clone());
     admin.login("owner@store.test").await;
     admin.req(Method::POST,"/api/v1/policies",json!({"name":"root","bind_caller":true,
-        "document":{"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":["admin","read","issue_cert","revoke_cert","sign"]}]}}),StatusCode::CREATED).await;
+        "document":{"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":["admin","read","issue_cert","revoke_cert","sign"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]}]}}),StatusCode::CREATED).await;
     let ca = admin
         .req(
             Method::POST,
@@ -583,7 +583,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
             StatusCode::CREATED,
         )
         .await;
-    let tenant = id(&ca["tenant_id"]);
+    let tenant = id(&ca["scope_id"]);
     let ca_id = id(&ca["id"]);
     let store = built.vault_state.ext.pki();
     let row: PkiCa = store.get(tenant, ca_id).await.unwrap();
@@ -654,7 +654,7 @@ async fn store_crud_crl_refresh_concurrency_and_jit_service() {
     let der = vaelguard_pki::build_crl(&quiet.cert_der, key.as_bytes(), 1, now, next, &[]).unwrap();
     let first = PkiCrl {
         id: Id::now_v7(),
-        tenant_id: tenant,
+        scope_id: tenant,
         ca_id: quiet.id,
         crl_seq: 1,
         crl_sha256: Sha256::digest(&der).into(),
@@ -885,7 +885,8 @@ fn cert_der(v: &Value) -> Vec<u8> {
     pem::decode(v["certificate_pem"].as_str().unwrap(), "CERTIFICATE").unwrap()
 }
 fn rule(targets: Value, ids: Value, caps: Value) -> Value {
-    let mut rule = json!({"effect":"allow","path_patterns":[],"kinds":["pki"]});
+    // Mark 2 PolicyRule has deny_unknown_fields and every field is required.
+    let mut rule = json!({"effect":"allow","path_patterns":[],"kinds":["pki"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]});
     rule["targets"] = targets;
     rule["entry_ids"] = ids;
     rule["capabilities"] = caps;
@@ -1080,7 +1081,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         )
         .await;
     admin.req(Method::POST, "/api/v1/policies", json!({"name":"root","bind_caller":true,
-        "document":{"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":["admin","read","reveal","write","issue_cert","revoke_cert","sign"]}]}}), StatusCode::CREATED).await;
+        "document":{"version":1,"rules":[{"effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],"kinds":["*"],"capabilities":["admin","read","reveal","write","issue_cert","revoke_cert","sign"],"secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]}]}}), StatusCode::CREATED).await;
     let root = admin
         .req(
             Method::POST,
@@ -1171,7 +1172,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
     );
     let ext = &built.vault_state.ext;
     // Use the tenant carried by the public CA row, not identity database access.
-    let tenant_id = id(&intermediate["tenant_id"]);
+    let tenant_id = id(&intermediate["scope_id"]);
     let row: PkiCa = ext
         .pki()
         .get(tenant_id, id(&intermediate["id"]))
@@ -1536,12 +1537,17 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         )
         .await;
     let native_id = native["id"].as_str().unwrap();
-    let secret = admin.req(Method::POST, &format!("/api/v1/vaults/{native_id}/secrets"),
-        json!({"secret_kind":"secret","path":"rotation","title":"Rotation",
-            "payload":{"kind":"secret","mode":"opaque","value":STANDARD.encode(b"native-fixture")}}), StatusCode::CREATED).await;
+    let secret = admin
+        .req(
+            Method::POST,
+            &format!("/api/v1/vaults/{native_id}/secrets"),
+            json!({"key":"rotation","value":STANDARD.encode(b"native-fixture")}),
+            StatusCode::CREATED,
+        )
+        .await;
     let reveal_url = format!(
         "/api/v1/vaults/{native_id}/secrets/{}/reveal",
-        secret["id"].as_str().unwrap()
+        secret["secret"]["id"].as_str().unwrap()
     );
     let mut bundle = vaelguard_remote::KdbxBundle::new("Rotation fixture");
     let mut entry = vaelguard_remote::KdbxEntry::new("entry");
@@ -1606,7 +1612,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         vaelguard_store::PoolVaultStore::new(vaelguard_store::PoolVaultSessionProvider::new(
             std::sync::Arc::clone(&ext.pool),
             vaelguard_store::SqlDialect::from_dbapi(ext.dialect).unwrap(),
-            vaelguard_core::StoreKind::Server,
+            vaelguard_store::StoreFormat::RemoteServer,
         ));
     for conflict_table in 0..4 {
         use vaelguard_store::ext::kek::{CaKeyRewrap, KekRewrap};
@@ -1621,7 +1627,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         let mut plan = KekRewrap {
             slots: slots
                 .into_iter()
-                .map(|r| (r.id, r.row_version, r.wrapped_dek))
+                .map(|r| (r.id, r.row_version, r.wrapped_key))
                 .collect(),
             pki: ext
                 .pki()
@@ -1657,7 +1663,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         }
         let audit = vaelguard_core::VaultAuditInput {
             id: Id::now_v7(),
-            tenant_id: Some(tenant_id),
+            scope_id: Some(tenant_id),
             vault_id: None,
             actor_kind: vaelguard_core::ActorKind::System,
             actor_id: None,
@@ -1693,7 +1699,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         {
             let mut db = ext.pool.acquire_async().await.unwrap();
             db.execute_trusted_script_async(
-            "CREATE TRIGGER rotation_conflict AFTER UPDATE OF wrapped_dek ON vault_key_slot BEGIN UPDATE vault_kdbx_blob SET row_version = row_version + 1; END",
+            "CREATE TRIGGER rotation_conflict AFTER UPDATE OF wrapped_key ON vault_key_slot BEGIN UPDATE vault_kdbx_blob SET row_version = row_version + 1; END",
             neotales_dbapi::QueryOptions::new(),
         ).await.unwrap();
         }
@@ -1916,7 +1922,7 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
     assert_eq!(
         admin
             .req(Method::POST, &reveal_url, json!({}), StatusCode::OK)
-            .await["payload"]["value"],
+            .await["value"],
         STANDARD.encode(b"native-fixture")
     );
     let issued = admin
@@ -2002,18 +2008,22 @@ async fn rotation_snapshot(
     use neotales_dbapi::query::prelude::Select;
     let mut db = pool.acquire_async().await.unwrap();
     let mut result = Vec::new();
-    for (table, cipher) in [
-        ("vault_key_slot", "wrapped_dek"),
-        ("vault_pki_ca", "ca_key_cipher"),
-        ("vault_ssh_ca", "ca_key_cipher"),
-        ("vault_kdbx_blob", "blob_cipher"),
+    // Mark 2: ext tables are scoped by `scope_id`; `vault_key_slot` carries
+    // no scope column (its scope derives through the owning vault), so it is
+    // snapshotted unfiltered on this single-scope deployment.
+    for (table, cipher, scoped) in [
+        ("vault_key_slot", "wrapped_key", false),
+        ("vault_pki_ca", "ca_key_cipher", true),
+        ("vault_ssh_ca", "ca_key_cipher", true),
+        ("vault_kdbx_blob", "blob_cipher", true),
     ] {
-        let q = Select::from_table(table)
-            .select_all()
-            .where_eq("tenant_id", tenant.as_bytes().to_vec())
-            .order_asc("id")
-            .render(dialect)
-            .unwrap();
+        let select = Select::from_table(table).select_all();
+        let select = if scoped {
+            select.where_eq("scope_id", tenant.as_bytes().to_vec())
+        } else {
+            select
+        };
+        let q = select.order_asc("id").render(dialect).unwrap();
         for row in db
             .fetch_all_async(
                 q.sql(),
@@ -2028,7 +2038,7 @@ async fn rotation_snapshot(
                 "table":table, "id":row.read::<Vec<u8>>("id").unwrap(),
                 "version":row.read::<i64>("row_version").unwrap(),
                 "cipher":row.read::<Vec<u8>>(cipher).unwrap(),
-                "updated_at":row.read::<String>("updated_at").unwrap(),
+                "updated_at":row.read::<i64>("updated_at").unwrap(),
             });
             if table != "vault_key_slot" {
                 value["kek_id"] = json!(row.read::<String>("kek_id").unwrap());

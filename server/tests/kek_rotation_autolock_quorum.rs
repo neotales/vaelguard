@@ -161,19 +161,14 @@ async fn kek_rotation_idle_autolock_and_quorum_unlock_end_to_end() {
             app,
             &format!("/api/v1/vaults/{vault_id}/secrets"),
             &json!({
-                "secret_kind": "secret",
-                "path": "prod/db",
-                "title": "Prod DB",
-                "payload": {
-                    "kind": "secret",
-                    "mode": "opaque",
-                    "value": secret_b64,
-                }
+                "key": "prod/db",
+                "create_missing_groups": true,
+                "value": secret_b64,
             }),
         )
         .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let secret_id = body_json(resp).await["id"]
+    let secret_id = body_json(resp).await["secret"]["id"]
         .as_str()
         .expect("secret id")
         .to_owned();
@@ -217,7 +212,7 @@ async fn kek_rotation_idle_autolock_and_quorum_unlock_end_to_end() {
         )
         .await;
     assert_eq!(reveal.status(), StatusCode::OK);
-    assert_eq!(body_json(reveal).await["payload"]["value"], secret_b64);
+    assert_eq!(body_json(reveal).await["value"], secret_b64);
 
     // 4. Lock -> old kek-v1 MUST be rejected, new kek-v2 unlocks cleanly.
     let resp = admin.post(app, "/api/v1/system/lock", &json!({})).await;
@@ -336,7 +331,7 @@ async fn kek_rotation_idle_autolock_and_quorum_unlock_end_to_end() {
         )
         .await;
     assert_eq!(reveal2.status(), StatusCode::OK);
-    assert_eq!(body_json(reveal2).await["payload"]["value"], secret_b64);
+    assert_eq!(body_json(reveal2).await["value"], secret_b64);
 
     // Audit hash chain remains cryptographically valid across lock/unlock/rotate/quorum!
     let verify = admin.get(app, "/api/v1/audit/verify").await;
