@@ -43,7 +43,7 @@ impl AccessPolicyRecord {
     pub fn evaluation_policy(&self) -> crate::Policy {
         crate::Policy {
             id: self.id,
-            tenant_id: self.tenant_id,
+            scope_id: self.scope_id,
             priority: self.priority,
             document: self.document.clone(),
             status: if self.revoked_at.is_some() {
@@ -63,7 +63,7 @@ impl AccessPolicyBindingRecord {
     #[must_use]
     pub fn evaluation_binding(&self) -> crate::Binding {
         crate::Binding {
-            tenant_id: self.tenant_id,
+            scope_id: self.scope_id,
             policy_id: self.policy_id,
             kind: self.principal_kind,
             principal_id: self.principal_id,
@@ -99,7 +99,7 @@ pub struct UpdatePolicyRequestDto {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PolicyDto {
     pub id: Id,
-    pub tenant_id: Id,
+    pub scope_id: Id,
     pub name: String,
     pub description: Option<String>,
     pub priority: i64,
@@ -123,7 +123,7 @@ pub struct CreatePolicyBindingRequestDto {
 pub struct PolicyBindingDto {
     pub id: Id,
     pub policy_id: Id,
-    pub tenant_id: Id,
+    pub scope_id: Id,
     pub principal_kind: PrincipalKind,
     pub principal_id: Option<Id>,
     pub external_name: Option<String>,
@@ -141,6 +141,18 @@ pub struct EvaluatePolicyRequestDto {
     pub kind: AccessKind,
     pub capability: AccessCapability,
     pub principal: Option<Principal>,
+    #[serde(default)]
+    pub scope_id: Option<Id>,
+    #[serde(default)]
+    pub secret_id: Option<Id>,
+    #[serde(default)]
+    pub secret_type: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub field_key: Option<String>,
+    #[serde(default)]
+    pub field_id: Option<Id>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -164,7 +176,7 @@ impl From<AccessDecision> for AccessDecisionDto {
 #[derive(Clone)]
 pub struct AccessPolicyRecord {
     pub id: Id,
-    pub tenant_id: Id,
+    pub scope_id: Id,
     pub name: String,
     pub description: Option<String>,
     pub document: String,
@@ -181,7 +193,7 @@ pub struct AccessPolicyRecord {
 #[derive(Clone)]
 pub struct AccessPolicyBindingRecord {
     pub id: Id,
-    pub tenant_id: Id,
+    pub scope_id: Id,
     pub policy_id: Id,
     pub principal_kind: PrincipalKind,
     pub principal_id: Option<Id>,
