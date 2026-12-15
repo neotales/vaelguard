@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use vaelguard_core::{Id, KeyBytes, SecretBytes, VaultSecretKind};
+use vaelguard_core::{Id, KeyBytes, SecretBytes};
 use vaelguard_seal::{
     AEAD_TAG_LEN, CipherId, ContextAad, HeaderExt, KeyKind, KeyMaterial, MAX_DECODED_INNER_BYTES,
     OpenLimits, SealConfig, VgEnvelope, WriteKdfConfig, parse_header,
@@ -38,7 +38,58 @@ fuzz_target!(|data: &[u8]| {
     let x_sk = KeyBytes::new([0x77u8; 32]);
     let x_pub = PublicKey::from(&StaticSecret::from(*x_sk.expose())).to_bytes();
     let pw = SecretBytes::from_slice(b"fuzz-synthetic-passphrase");
-    let aad = ContextAad::from_raw(b"fuzz-vg01-aad".to_vec());
+    let scope_id = Id::from_bytes([0x01; 16]);
+    let vault_id = Id::from_bytes([0x02; 16]);
+    let item_id = Id::from_bytes([0x03; 16]);
+    let seal_id = Id::from_bytes([0x04; 16]);
+    let key_id = Id::from_bytes([0x05; 16]);
+    let field_id = Id::from_bytes([0x06; 16]);
+    let attachment_id = Id::from_bytes([0x07; 16]);
+    let outer_key_id = Id::from_bytes([0x08; 16]);
+    let aad = ContextAad::secret_value(scope_id, vault_id, item_id, seal_id, key_id, 1)
+        .expect("valid Mark 2 value AAD");
+    let aads = [
+        aad.clone(),
+        ContextAad::secret_notes(scope_id, vault_id, item_id, seal_id, key_id, 1)
+            .expect("valid Mark 2 notes AAD"),
+        ContextAad::secret_field(scope_id, vault_id, item_id, field_id, seal_id, key_id, 1)
+            .expect("valid Mark 2 field AAD"),
+        ContextAad::secret_attachment(
+            scope_id,
+            vault_id,
+            item_id,
+            attachment_id,
+            seal_id,
+            key_id,
+            1,
+        )
+        .expect("valid Mark 2 attachment AAD"),
+        ContextAad::vault_cert(scope_id, vault_id, item_id, seal_id, key_id, 1)
+            .expect("valid Mark 2 cert AAD"),
+        ContextAad::vault_key(scope_id, vault_id, item_id, seal_id, key_id, 1)
+            .expect("valid Mark 2 key AAD"),
+        ContextAad::outer_secret_value(
+            scope_id,
+            vault_id,
+            item_id,
+            seal_id,
+            key_id,
+            1,
+            outer_key_id,
+            1,
+        )
+        .expect("valid Mark 2 outer value AAD"),
+    ];
+    let _ = ContextAad::from_raw(data.to_vec());
+    for context_aad in &aads {
+        let _ = VgEnvelope::open(
+            KeyMaterial::Symmetric(&key),
+            KeyKind::SymmetricKey,
+            &limits,
+            context_aad,
+            data,
+        );
+    }
 
     // Arbitrary byte inputs must never panic or succeed with forged authentication.
     let _ = VgEnvelope::open(
@@ -119,32 +170,12 @@ fuzz_target!(|data: &[u8]| {
                 Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 5]);
             let outer_dek_id =
                 Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 6]);
-            let outer_aad = ContextAad::outer_secret_version(
-                tid,
-                vid,
-                VaultSecretKind::Secret,
-                iid,
-                ver_id,
-                1,
-                outer_dek_id,
-                1,
-                dek_id,
-                1,
-            )
-            .expect("outer aad");
-            let swapped_outer_aad = ContextAad::outer_secret_version(
-                tid,
-                vid,
-                VaultSecretKind::Secret,
-                iid,
-                ver_id,
-                2,
-                outer_dek_id,
-                1,
-                dek_id,
-                1,
-            )
-            .expect("swapped outer aad");
+            let outer_aad =
+                ContextAad::outer_secret_value(tid, vid, iid, ver_id, dek_id, 1, outer_dek_id, 1)
+                    .expect("outer Mark 2 AAD");
+            let swapped_outer_aad =
+                ContextAad::outer_secret_value(tid, vid, iid, ver_id, dek_id, 2, outer_dek_id, 1)
+                    .expect("swapped outer Mark 2 AAD");
             let outer = VgEnvelope::seal_outer_envelope(
                 &SealConfig::outer_default(),
                 &outer_key,

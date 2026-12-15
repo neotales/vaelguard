@@ -5,8 +5,8 @@
 1. `cookie_origin` — cookie and origin handling (`vaelguard-server` / `neotales-x-auth`).
 2. `auth_token_and_hex` — auth token and hex decoding.
 3. `envelope_decoder` — `VG01` header parsing, pre-KDF DoS bounds, X25519/double-layer (`outer -> inner`) open, `OpenLimits::for_key_backup()`, and bit-flip tamper rejection.
-4. `secret_body_codec` — `PayloadCodec` binary decoding, canonical round-trip stability, SSH/cert validation, and `Debug` `[redacted]` sentinel checks.
-5. `vg_uri_and_path` — `VaultSlug`, `VaultPath` (including `.`/`..` traversal rejection), and `VgUri` parsing and key/certificate fragment refusal.
+4. `vgpm2_codec` — `Vgpm2Codec` decoding and canonical round-trip stability, expected-tag validation, legacy-prefix rejection, and wrapped DEK/local-MK/principal-key-backup bodies.
+5. `vg_uri_parser` — Mark 2 `VgUri`, slug, path/key/selector parsers, plaintext URL validation, and secret-tag pair parsing; checks canonical URI round trips and non-echoing errors.
 6. `local_unlock_slot_codec` — `FactorManifest::decode` and pre-KDF `unlock_local_mk` rejection.
 7. `grant_permissions_and_manifest` — `parse_canonical_permissions`, `parse_field_manifest`, RFC3339 microsecond timestamp parsing, and `validate_sqlite_open_path` (including arbitrary non-UTF-8 `OsStr` bytes on Unix).
 8. `api_filter_and_bounds` — `vaelguard_server::parse_auth_channel` (dual-channel auth parsing, mixed cookie+API-key rejection, redacted `Debug`) and `/api/v1/**` query/filter bounds (`parse_items_query`, `parse_changes_query`, `parse_audit_query`, `parse_purge_query`, `parse_delete_secret_query`, `parse_optional_secret_id_query`).
