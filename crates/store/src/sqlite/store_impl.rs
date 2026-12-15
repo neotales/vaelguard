@@ -13,7 +13,7 @@ use neotales_dbapi::{
     TxOptions,
 };
 use neotales_dbapi_sqlite::SqlitePoolProvider;
-use vaelguard_core::{StoreError, StoreKind};
+use vaelguard_core::{StoreError, StoreFormat};
 
 use crate::sqlite::open::configure_session;
 
@@ -39,7 +39,7 @@ impl VaultWriteSession for SqliteWriteSession {
 #[derive(Debug, Clone)]
 struct SqliteVaultProvider<P> {
     pool: P,
-    store_kind: StoreKind,
+    store_format: StoreFormat,
     is_disk: bool,
     litestream_managed: bool,
 }
@@ -89,8 +89,8 @@ impl<P: SqlitePool> VaultSessionProvider for SqliteVaultProvider<P> {
         SqlDialect::Sqlite
     }
 
-    fn store_kind(&self) -> StoreKind {
-        self.store_kind
+    fn store_format(&self) -> StoreFormat {
+        self.store_format
     }
 
     async fn acquire_session(&self) -> Result<Box<dyn VaultWriteSession>, StoreError> {
@@ -113,28 +113,46 @@ pub struct SqliteVaultStore<P = DefaultProvider> {
 }
 
 impl<P: SqlitePool> SqliteVaultStore<P> {
-    /// Wrap an already-migrated pool with default `Server` store options.
+    /// Wrap an already-migrated pool with default `RemoteServer` store options.
     #[must_use]
     pub fn new(pool: P) -> Self {
-        Self::with_options(pool, StoreKind::Server, true, false)
+        Self::with_options(pool, StoreFormat::RemoteServer, true, false)
     }
 
-    /// Wrap an already-migrated pool with explicit store mode and WAL management options.
+    /// Wrap an already-migrated pool with explicit store format and WAL management options.
     #[must_use]
     pub fn with_options(
         pool: P,
-        store_kind: StoreKind,
+        store_format: StoreFormat,
         is_disk: bool,
         litestream_managed: bool,
     ) -> Self {
         Self {
             inner: DbapiVaultStore::new(SqliteVaultProvider {
                 pool,
-                store_kind,
+                store_format,
                 is_disk,
                 litestream_managed,
             }),
         }
+    }
+
+    /// Reseal one bounded DEK-epoch batch (see [`crate::DbapiVaultStore::apply_dek_epoch_reseal_batch`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on CAS/batch validation or database failure.
+    pub async fn apply_dek_epoch_reseal_batch(
+        &self,
+        scope_id: vaelguard_core::Id,
+        vault_id: vaelguard_core::Id,
+        old_key_id: vaelguard_core::Id,
+        replacements: &[crate::DekEpochReseal],
+        now: vaelguard_core::Timestamp,
+        audit: Option<vaelguard_core::VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .apply_dek_epoch_reseal_batch(scope_id, vault_id, old_key_id, replacements, now, audit)
+            .await
     }
 
     /// Borrow the underlying `neotales-dbapi` SQLite pool.

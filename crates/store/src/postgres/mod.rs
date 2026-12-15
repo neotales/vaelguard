@@ -2,8 +2,10 @@
 //! `neotales-migration-postgres`.
 //!
 //! Supports server single-DB (coexisting alongside `auth_*` tables in PostgreSQL with zero
-//! hard SQL foreign keys into `auth_*`) and server split-DB topologies. All `VaultStore`
-//! queries execute through the shared dialect-neutral [`crate::DbapiVaultStore`].
+//! hard SQL foreign keys into `auth_*`) and server split-DB topologies. PostgreSQL strictly
+//! serves `StoreFormat::RemoteServer` (Mark 2 `vault_meta.schema_family = 'vgmk2'`,
+//! `schema_version = 1`); all `VaultStore` queries execute through the shared
+//! dialect-neutral [`crate::DbapiVaultStore`].
 
 /// Compatibility exports for the shared PostgreSQL migration driver.
 pub mod migrations {

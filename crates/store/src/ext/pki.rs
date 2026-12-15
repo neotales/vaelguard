@@ -1,4 +1,4 @@
-//! Tenant-bound PKI persistence. Issuer mutations serialize on the vault singleton.
+//! Scope-bound PKI persistence. Issuer mutations serialize on the vault singleton.
 //!
 //! Revocation and CRL publication commit together; SSH serial selection, signing,
 //! and insertion share the same transaction. No issuer key is stored in plaintext.
@@ -10,7 +10,7 @@ use neotales_dbapi::query::prelude::{Expr, Insert, Query, Select, Update, col};
 use neotales_dbapi::{DbType, Dialect, Pool, QueryOptions, Row, TxOptions, Value};
 use serde::{Serialize, Serializer};
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, Timestamp, validate_uuid_v7};
+use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
 
 trait Field: Sized {
     fn bind(&self) -> Result<Expr, StoreError>;
@@ -86,7 +86,9 @@ fn u64_p(v: u64) -> Result<Expr, StoreError> {
     )))
 }
 fn ts_p(v: Timestamp) -> Result<Expr, StoreError> {
-    Ok(text(&vaelguard_core::format_rfc3339_micros(v)?))
+    Ok(Expr::Param(Value::I64(
+        vaelguard_core::timestamp_to_unix_micros(v)?,
+    )))
 }
 fn opt_id(v: Option<Id>) -> Expr {
     v.map_or(Expr::Param(Value::Null(DbType::Bytes)), id)
@@ -98,7 +100,7 @@ fn opt_bytes(v: Option<&[u8]>) -> Expr {
     v.map_or(Expr::Param(Value::Null(DbType::Bytes)), bytes)
 }
 fn opt_ts_p(v: Option<Timestamp>) -> Result<Expr, StoreError> {
-    v.map_or(Ok(Expr::Param(Value::Null(DbType::Text))), ts_p)
+    v.map_or(Ok(Expr::Param(Value::Null(DbType::I64))), ts_p)
 }
 
 mod sealed {
@@ -108,8 +110,8 @@ mod sealed {
 pub trait Record: sealed::Sealed + Sized + Send + Sync {
     /// Owned table.
     const TABLE: &'static str;
-    /// Tenant boundary.
-    fn tenant(&self) -> Id;
+    /// Scope boundary.
+    fn scope_id(&self) -> Id;
     /// Row identifier.
     fn id(&self) -> Id;
     /// Decode a typed row.
@@ -126,8 +128,8 @@ macro_rules! record {
         pub struct $name {
             /// Row identifier.
             pub id: Id,
-            /// Tenant boundary.
-            pub tenant_id: Id,
+            /// Scope boundary.
+            pub scope_id: Id,
             $(
                 #[doc = stringify!($f)]
                 $(#[$attr])*
@@ -143,19 +145,19 @@ macro_rules! record {
         impl sealed::Sealed for $name {}
         impl Record for $name {
             const TABLE: &'static str = $table;
-            fn tenant(&self) -> Id { self.tenant_id }
+            fn scope_id(&self) -> Id { self.scope_id }
             fn id(&self) -> Id { self.id }
             fn from_row(row: &Row) -> Result<Self, StoreError> {
-                Ok(Self { id: read_id(row, "id")?, tenant_id: read_id(row, "tenant_id")?,
+                Ok(Self { id: read_id(row, "id")?, scope_id: read_id(row, "scope_id")?,
                     $($f: <$ty as Field>::read(row, stringify!($f))?,)* })
             }
             fn insert(&self) -> Result<Insert, StoreError> {
                 let $v = self;
-                if !validate_uuid_v7(self.id) || self.tenant_id.is_nil() || !($valid) {
+                if !validate_uuid_v7(self.id) || self.scope_id.is_nil() || !($valid) {
                     return Err(StoreError::Invalid);
                 }
                 let mut q = Insert::into(Self::TABLE)
-                    .set("id", id(self.id)).set("tenant_id", id(self.tenant_id));
+                    .set("id", id(self.id)).set("scope_id", id(self.scope_id));
                 $(q = q.set(stringify!($f), self.$f.bind()?);)*
                 Ok(q)
             }
@@ -281,6 +283,7 @@ record!(
 pub struct PkiStore {
     pool: Arc<dyn Pool>,
     dialect: Dialect,
+    store_format: StoreFormat,
 }
 
 async fn lock(tx: &mut dyn neotales_dbapi::Transaction<'_>) -> Result<(), StoreError> {
@@ -311,13 +314,13 @@ async fn insert<R: Record>(
 async fn live(
     tx: &mut dyn neotales_dbapi::Transaction<'_>,
     table: &str,
-    tenant: Id,
+    scope_id: Id,
     ca: Id,
     d: Dialect,
 ) -> Result<(), StoreError> {
     let q = Select::from_table(table)
         .select("id")
-        .where_eq("tenant_id", id(tenant))
+        .where_eq("scope_id", id(scope_id))
         .where_eq("id", id(ca))
         .where_eq("status", "active")
         .where_null("revoked_at");
@@ -331,14 +334,14 @@ async fn live(
 async fn budget(
     tx: &mut dyn neotales_dbapi::Transaction<'_>,
     table: &str,
-    tenant: Id,
+    scope_id: Id,
     ca: Id,
     cap: u64,
     d: Dialect,
 ) -> Result<(), StoreError> {
     let q = Select::from_table(table)
         .select(Expr::count_all().as_("cnt"))
-        .where_eq("tenant_id", id(tenant))
+        .where_eq("scope_id", id(scope_id))
         .where_eq("ca_id", id(ca));
     let (sql, opts) = render(&q, d)?;
     let row = tx
@@ -354,14 +357,14 @@ async fn budget(
 async fn live_role(
     tx: &mut dyn neotales_dbapi::Transaction<'_>,
     table: &str,
-    tenant: Id,
+    scope_id: Id,
     role: Id,
     expected: u64,
     d: Dialect,
 ) -> Result<(), StoreError> {
     let q = Select::from_table(table)
         .select("id")
-        .where_eq("tenant_id", id(tenant))
+        .where_eq("scope_id", id(scope_id))
         .where_eq("id", id(role))
         .where_eq("row_version", u64_p(expected)?)
         .where_eq("status", "active")
@@ -377,12 +380,13 @@ impl PkiStore {
     /// Replace a live role using a validated revision-zero draft. Issuer and
     /// creation time are immutable; the persisted revision advances by one.
     pub async fn update_role<R: Record>(&self, draft: &R, expected: u64) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         if !matches!(R::TABLE, "vault_pki_role" | "vault_ssh_role") {
             return Err(StoreError::Invalid);
         }
         draft.insert()?;
         let mut q = Update::table(R::TABLE)
-            .where_eq("tenant_id", id(draft.tenant()))
+            .where_eq("scope_id", id(draft.scope_id()))
             .where_eq("id", id(draft.id()))
             .where_eq("row_version", u64_p(expected)?)
             .where_null("revoked_at")
@@ -412,12 +416,13 @@ impl PkiStore {
     /// Rename a live CA without modifying its immutable certificate/key pair.
     pub async fn rename_ca<R: Record>(
         &self,
-        tenant: Id,
+        scope_id: Id,
         key: Id,
         new_name: &str,
         expected: u64,
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         if !matches!(R::TABLE, "vault_pki_ca" | "vault_ssh_ca") || !name(new_name) {
             return Err(StoreError::Invalid);
         }
@@ -428,7 +433,7 @@ impl PkiStore {
                 "row_version",
                 u64_p(expected.checked_add(1).ok_or(StoreError::Invalid)?)?,
             )
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("id", id(key))
             .where_eq("row_version", u64_p(expected)?)
             .where_null("revoked_at");
@@ -444,14 +449,37 @@ impl PkiStore {
         }
         tx.commit_async().await.map_err(map_db_error)
     }
-    /// Use the vault pool, including when identity uses another database.
+    /// Use the vault pool, including when identity uses another database
+    /// (remote-server topology).
     #[must_use]
     pub fn new(pool: Arc<dyn Pool>, dialect: Dialect) -> Self {
-        Self { pool, dialect }
+        Self::with_store_format(pool, dialect, StoreFormat::RemoteServer)
+    }
+
+    /// Construct with an explicit store format. Operations on
+    /// [`StoreFormat::LocalSqlite`] fail with [`StoreError::Unsupported`].
+    #[must_use]
+    pub fn with_store_format(
+        pool: Arc<dyn Pool>,
+        dialect: Dialect,
+        store_format: StoreFormat,
+    ) -> Self {
+        Self {
+            pool,
+            dialect,
+            store_format,
+        }
+    }
+
+    /// Physical store topology carried by this handle.
+    #[must_use]
+    pub const fn store_format(&self) -> StoreFormat {
+        self.store_format
     }
 
     /// Whether rotating only legacy key slots would strand any CA envelopes.
     pub async fn has_ca_keys(&self) -> Result<bool, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         for table in [PkiCa::TABLE, SshCa::TABLE] {
             let q = Select::from_table(table).select("id").limit(1);
@@ -469,17 +497,18 @@ impl PkiStore {
     /// Bounded, indexed keyset listing for HTTP metadata endpoints.
     pub async fn list_page<R: Record>(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Option<Id>,
         after: Option<Id>,
         limit: u64,
     ) -> Result<Vec<R>, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         if !(1..=500).contains(&limit) {
             return Err(StoreError::Invalid);
         }
         let mut q = Select::from_table(R::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .order_asc("id")
             .limit(limit);
         if let Some(ca) = ca {
@@ -500,13 +529,13 @@ impl PkiStore {
     async fn status(
         &self,
         table: &str,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         serial: Expr,
     ) -> Result<&'static str, StoreError> {
         let q = Select::from_table(table)
             .select("status")
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .where_eq("serial", serial);
         let (sql, opts) = render(&q, self.dialect)?;
@@ -524,33 +553,37 @@ impl PkiStore {
             _ => Err(StoreError::Corrupt),
         }
     }
-    /// Status-only lookup against the unique tenant/issuer/serial index.
+    /// Status-only lookup against the unique scope/issuer/serial index.
     pub async fn pki_status(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         serial: &str,
     ) -> Result<&'static str, StoreError> {
-        self.status(PkiCert::TABLE, tenant, ca, text(serial)).await
+        super::ensure_remote_server(self.store_format)?;
+        self.status(PkiCert::TABLE, scope_id, ca, text(serial))
+            .await
     }
     /// Status-only SSH lookup. Missing serials are never reported good.
     pub async fn ssh_status(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         serial: u64,
     ) -> Result<&'static str, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         if serial > i64::MAX.unsigned_abs() {
             return Ok("unknown");
         }
-        self.status(SshCert::TABLE, tenant, ca, u64_p(serial)?)
+        self.status(SshCert::TABLE, scope_id, ca, u64_p(serial)?)
             .await
     }
     /// Only revoked serials, not certificate blobs, for complete KRL publication.
-    pub async fn revoked_ssh_serials(&self, tenant: Id, ca: Id) -> Result<Vec<u64>, StoreError> {
+    pub async fn revoked_ssh_serials(&self, scope_id: Id, ca: Id) -> Result<Vec<u64>, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let q = Select::from_table(SshCert::TABLE)
             .select("serial")
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .where_eq("status", "revoked")
             .order_asc("serial");
@@ -563,11 +596,12 @@ impl PkiStore {
             .map(|r| read_u64(r, "serial"))
             .collect()
     }
-    /// Tenant-bound point lookup.
-    pub async fn get<R: Record>(&self, tenant: Id, key: Id) -> Result<R, StoreError> {
+    /// Scope-bound point lookup.
+    pub async fn get<R: Record>(&self, scope_id: Id, key: Id) -> Result<R, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let q = Select::from_table(R::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("id", id(key));
         let (sql, opts) = render(&q, self.dialect)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
@@ -578,11 +612,16 @@ impl PkiStore {
             .ok_or(StoreError::NotFound)?;
         R::from_row(&row)
     }
-    /// List tenant rows, optionally restricted to an issuer.
-    pub async fn list<R: Record>(&self, tenant: Id, ca: Option<Id>) -> Result<Vec<R>, StoreError> {
+    /// List scope rows, optionally restricted to an issuer.
+    pub async fn list<R: Record>(
+        &self,
+        scope_id: Id,
+        ca: Option<Id>,
+    ) -> Result<Vec<R>, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut q = Select::from_table(R::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .order_asc("id");
         if let Some(ca) = ca {
             q = q.where_eq("ca_id", id(ca));
@@ -598,6 +637,7 @@ impl PkiStore {
     }
     /// Insert a role or SSH CA. Certificates and CRLs use transactional methods below.
     pub async fn create<R: Record>(&self, row: &R) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         if !matches!(
             R::TABLE,
             "vault_pki_role" | "vault_ssh_role" | "vault_ssh_ca"
@@ -615,7 +655,8 @@ impl PkiStore {
     }
     /// Atomically create a CA and its initial empty CRL.
     pub async fn create_ca(&self, ca: &PkiCa, crl: &PkiCrl) -> Result<(), StoreError> {
-        if ca.tenant_id != crl.tenant_id || ca.id != crl.ca_id || crl.crl_seq != 1 {
+        super::ensure_remote_server(self.store_format)?;
+        if ca.scope_id != crl.scope_id || ca.id != crl.ca_id || crl.crl_seq != 1 {
             return Err(StoreError::Invalid);
         }
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
@@ -625,7 +666,7 @@ impl PkiStore {
             .map_err(map_db_error)?;
         lock(&mut *tx).await?;
         if let Some(parent) = ca.parent_ca_id {
-            live(&mut *tx, PkiCa::TABLE, ca.tenant_id, parent, self.dialect).await?;
+            live(&mut *tx, PkiCa::TABLE, ca.scope_id, parent, self.dialect).await?;
         }
         insert(&mut *tx, ca, self.dialect).await?;
         insert(&mut *tx, crl, self.dialect).await?;
@@ -633,6 +674,7 @@ impl PkiStore {
     }
     /// Insert a newly issued leaf only while its issuer and role remain active.
     pub async fn issue(&self, cert: &PkiCert, role_version: u64) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = s
             .begin_async(TxOptions::default())
@@ -642,7 +684,7 @@ impl PkiStore {
         live(
             &mut *tx,
             PkiCa::TABLE,
-            cert.tenant_id,
+            cert.scope_id,
             cert.ca_id,
             self.dialect,
         )
@@ -650,7 +692,7 @@ impl PkiStore {
         live_role(
             &mut *tx,
             PkiRole::TABLE,
-            cert.tenant_id,
+            cert.scope_id,
             cert.role_id,
             role_version,
             self.dialect,
@@ -661,7 +703,7 @@ impl PkiStore {
         budget(
             &mut *tx,
             PkiCert::TABLE,
-            cert.tenant_id,
+            cert.scope_id,
             cert.ca_id,
             10_000,
             self.dialect,
@@ -671,10 +713,11 @@ impl PkiStore {
         tx.commit_async().await.map_err(map_db_error)
     }
     /// Latest signed issuer-wide CRL.
-    pub async fn latest_crl(&self, tenant: Id, ca: Id) -> Result<PkiCrl, StoreError> {
+    pub async fn latest_crl(&self, scope_id: Id, ca: Id) -> Result<PkiCrl, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let q = Select::from_table(PkiCrl::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .order_desc("crl_seq")
             .limit(1);
@@ -689,10 +732,11 @@ impl PkiStore {
     }
     /// Refresh a CRL within one hour of expiry, rebuilding its complete revoked
     /// set under the same write lock and monotonically advancing the sequence.
-    pub async fn refresh_crl<F>(&self, tenant: Id, ca: Id, build: F) -> Result<PkiCrl, StoreError>
+    pub async fn refresh_crl<F>(&self, scope_id: Id, ca: Id, build: F) -> Result<PkiCrl, StoreError>
     where
         F: FnOnce(u64, Timestamp, &[PkiCert]) -> Result<PkiCrl, StoreError> + Send,
     {
+        super::ensure_remote_server(self.store_format)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = s
             .begin_async(TxOptions::default())
@@ -702,7 +746,7 @@ impl PkiStore {
         let now = vaelguard_core::floor_micros(Timestamp::now_utc())?;
         let q = Select::from_table(PkiCrl::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .order_desc("crl_seq")
             .limit(1);
@@ -719,7 +763,7 @@ impl PkiStore {
         }
         let q = Select::from_table(PkiCert::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .where_eq("status", "revoked");
         let (sql, opts) = render(&q, self.dialect)?;
@@ -735,7 +779,7 @@ impl PkiStore {
             return Err(StoreError::Refused);
         }
         let crl = build(seq, now, &revoked)?;
-        if crl.tenant_id != tenant
+        if crl.scope_id != scope_id
             || crl.ca_id != ca
             || crl.crl_seq != seq
             || crl.this_update > now
@@ -751,7 +795,7 @@ impl PkiStore {
     /// signer or insert rolls back both revocation and publication.
     pub async fn revoke_pki<F>(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         serial: &str,
         reason: Option<&str>,
@@ -760,6 +804,7 @@ impl PkiStore {
     where
         F: FnOnce(u64, Timestamp, &[PkiCert]) -> Result<PkiCrl, StoreError> + Send,
     {
+        super::ensure_remote_server(self.store_format)?;
         if reason.is_some_and(|v| {
             v.parse::<u8>()
                 .map_or(true, |v| !matches!(v, 0..=6 | 9..=10))
@@ -778,7 +823,7 @@ impl PkiStore {
             .set("revoked_at", ts_p(now)?)
             .set("updated_at", ts_p(now)?)
             .set("revocation_reason", opt_text(reason))
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .where_eq("serial", serial)
             .where_eq("status", "good");
@@ -788,7 +833,7 @@ impl PkiStore {
         }
         let q = Select::from_table(PkiCert::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .where_eq("status", "revoked");
         let (sql, opts) = render(&q, self.dialect)?;
@@ -801,7 +846,7 @@ impl PkiStore {
             .collect::<Result<Vec<_>, _>>()?;
         let q = Select::from_table(PkiCrl::TABLE)
             .select_all()
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .order_desc("crl_seq")
             .limit(1);
@@ -817,7 +862,7 @@ impl PkiStore {
             return Err(StoreError::Refused);
         }
         let crl = build(seq, now, &revoked)?;
-        if crl.tenant_id != tenant || crl.ca_id != ca || crl.crl_seq != seq {
+        if crl.scope_id != scope_id || crl.ca_id != ca || crl.crl_seq != seq {
             return Err(StoreError::Invalid);
         }
         insert(&mut *tx, &crl, self.dialect).await?;
@@ -828,7 +873,7 @@ impl PkiStore {
     /// produced by the caller, atomically. Failed signing consumes no serial.
     pub async fn sign_ssh<F>(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         role: Id,
         role_version: u64,
@@ -837,7 +882,8 @@ impl PkiStore {
     where
         F: FnOnce(u64) -> Result<SshCert, StoreError> + Send,
     {
-        self.sign_ssh_linked(tenant, ca, role, role_version, None, build)
+        super::ensure_remote_server(self.store_format)?;
+        self.sign_ssh_linked(scope_id, ca, role, role_version, None, build)
             .await
     }
     /// As `sign_ssh`, but atomically records the certificate serial on a pending
@@ -845,7 +891,7 @@ impl PkiStore {
     #[allow(clippy::too_many_arguments)]
     pub async fn sign_ssh_linked<F>(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         role: Id,
         role_version: u64,
@@ -855,26 +901,35 @@ impl PkiStore {
     where
         F: FnOnce(u64) -> Result<SshCert, StoreError> + Send,
     {
+        super::ensure_remote_server(self.store_format)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = s
             .begin_async(TxOptions::default())
             .await
             .map_err(map_db_error)?;
         lock(&mut *tx).await?;
-        live(&mut *tx, SshCa::TABLE, tenant, ca, self.dialect).await?;
+        live(&mut *tx, SshCa::TABLE, scope_id, ca, self.dialect).await?;
         live_role(
             &mut *tx,
             SshRole::TABLE,
-            tenant,
+            scope_id,
             role,
             role_version,
             self.dialect,
         )
         .await?;
-        budget(&mut *tx, SshCert::TABLE, tenant, ca, 100_000, self.dialect).await?;
+        budget(
+            &mut *tx,
+            SshCert::TABLE,
+            scope_id,
+            ca,
+            100_000,
+            self.dialect,
+        )
+        .await?;
         let q = Select::from_table(SshCert::TABLE)
             .select("serial")
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .order_desc("serial")
             .limit(1);
@@ -889,7 +944,7 @@ impl PkiStore {
         if let Some(lease) = jit_lease {
             let q = Update::table("vault_jit_lease")
                 .set("ssh_cert_serial", u64_p(seq)?)
-                .where_eq("tenant_id", id(tenant))
+                .where_eq("scope_id", id(scope_id))
                 .where_eq("id", id(lease))
                 .where_eq("ssh_ca_id", id(ca))
                 .where_eq("status", "pending")
@@ -901,7 +956,7 @@ impl PkiStore {
             }
         }
         let cert = build(seq)?;
-        if cert.tenant_id != tenant
+        if cert.scope_id != scope_id
             || cert.ca_id != ca
             || cert.role_id != role
             || cert.serial != seq
@@ -912,20 +967,21 @@ impl PkiStore {
         tx.commit_async().await.map_err(map_db_error)?;
         Ok(cert)
     }
-    /// Atomic tenant/issuer-bound SSH certificate revocation. An already
+    /// Atomic scope/issuer-bound SSH certificate revocation. An already
     /// revoked or missing serial returns a conflict without changing history.
     pub async fn revoke_ssh(
         &self,
-        tenant: Id,
+        scope_id: Id,
         ca: Id,
         serial: u64,
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let q = Update::table(SshCert::TABLE)
             .set("status", "revoked")
             .set("revoked_at", ts_p(now)?)
             .set("updated_at", ts_p(now)?)
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("ca_id", id(ca))
             .where_eq("serial", u64_p(serial)?)
             .where_eq("status", "good");
@@ -940,11 +996,12 @@ impl PkiStore {
     /// history is retained. No hard delete is exposed.
     pub async fn revoke<R: Record>(
         &self,
-        tenant: Id,
+        scope_id: Id,
         key: Id,
         expected: u64,
         now: Timestamp,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         if !matches!(
             R::TABLE,
             "vault_pki_ca" | "vault_pki_role" | "vault_ssh_ca" | "vault_ssh_role"
@@ -956,7 +1013,7 @@ impl PkiStore {
             .set("revoked_at", ts_p(now)?)
             .set("updated_at", ts_p(now)?)
             .set("row_version", col("row_version").plus(1_i64))
-            .where_eq("tenant_id", id(tenant))
+            .where_eq("scope_id", id(scope_id))
             .where_eq("id", id(key))
             .where_eq("row_version", u64_p(expected)?)
             .where_null("revoked_at");

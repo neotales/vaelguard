@@ -1,6 +1,7 @@
-//! Dialect-neutral transactional helpers: `sync_seq` increments, `vault_change_log`,
-//! `vault_audit` chaining (with PostgreSQL advisory transaction lock serialization),
-//! folder ancestor lineage checks, and `vault_grant` ACL evaluation.
+//! Dialect-neutral Mark 2 transactional helpers: `sync_seq` increments, `vault_change_log`,
+//! `vault_audit` chaining (with PostgreSQL advisory-lock serialization), group ancestor
+//! lineage, built-in template seeding, singleton-scope assertion, and `vault_grant` ACL
+//! evaluation.
 
 #![allow(missing_docs, clippy::missing_errors_doc)]
 
@@ -10,19 +11,20 @@ use neotales_dbapi::query::prelude::{Expr, Insert, LockMode, Select, Update, col
 use neotales_dbapi::{QueryOptions, RowLimit};
 use sha2::{Digest, Sha256};
 use vaelguard_core::{
-    ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, Id, StoreError, Timestamp,
-    VaultAudit, VaultAuditInput, VaultCapability, VaultSecretKind, parse_canonical_permissions,
+    ChangeEntityKind, ChangeOp, EvalGrantRequest, GrantEffect, GrantScopeKind, Id, ROOT_UUID,
+    StoreError, Timestamp, VaultAudit, VaultAuditInput, VaultCapability,
+    parse_canonical_permissions,
 };
 
 use crate::dialect::SqlDialect;
 use crate::params::{
-    bytes, i64_p, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_opt_ts, read_u64,
-    text, ts_p, u64_p,
+    bool_p, bytes, i64_p, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_opt_ts,
+    read_u64, text, ts_p, u64_p,
 };
 use crate::provider::DialectTx;
 
-/// Maximum folder nesting depth (`8`).
-pub use vaelguard_core::MAX_FOLDER_DEPTH;
+/// Maximum group nesting depth (`8`).
+pub use vaelguard_core::{MAX_FOLDER_DEPTH, MAX_GROUP_DEPTH};
 
 /// Stable 64-bit PostgreSQL transaction advisory lock key for serializing `vault_audit` appends
 /// per `chain_scope` (including the all-zeroes global scope).
@@ -59,20 +61,40 @@ pub async fn lock_vault_meta(tx: &mut DialectTx<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Assert the Core single-instance invariant: exactly one `vault_scope` row exists and it is
+/// not the reserved all-zero [`ROOT_UUID`]. Returns the sole instance `scope_id`.
+pub async fn assert_single_instance_scope(tx: &mut DialectTx<'_>) -> Result<Id, StoreError> {
+    let rows = tx
+        .fetch_all_query_async(
+            &Select::from_table("vault_scope").select("id").limit(2),
+            RowLimit::new(2, 64).map_err(map_db_error)?,
+        )
+        .await
+        .map_err(map_db_error)?;
+    if rows.len() != 1 {
+        return Err(StoreError::CorruptSchema);
+    }
+    let scope_id = read_id(&rows[0], "id")?;
+    if scope_id == ROOT_UUID {
+        return Err(StoreError::CorruptSchema);
+    }
+    Ok(scope_id)
+}
+
 /// Atomically increment `vault.sync_seq` inside an active write transaction.
 pub async fn bump_sync_seq(
     tx: &mut DialectTx<'_>,
-    tenant_id: Id,
+    scope_id: Id,
     vault_id: Id,
     now: Timestamp,
 ) -> Result<u64, StoreError> {
     let now_p = ts_p(now)?;
-    let params = [now_p, id(tenant_id), id(vault_id)];
+    let params = [now_p, id(scope_id), id(vault_id)];
     let update = Update::table("vault")
         .set("sync_seq", col("sync_seq").plus(1_i64))
         .set("updated_at", params[0].value().clone())
         .set("row_version", col("row_version").plus(1_i64))
-        .where_eq("tenant_id", params[1].value().clone())
+        .where_eq("scope_id", params[1].value().clone())
         .where_eq("id", params[2].value().clone())
         .where_null("deleted_at");
     match tx.dialect() {
@@ -92,7 +114,7 @@ pub async fn bump_sync_seq(
                 .fetch_first_async(
                     "UPDATE vault SET sync_seq = sync_seq + 1, updated_at = ?1, row_version = row_version + 1 \
                      OUTPUT INSERTED.sync_seq \
-                     WHERE tenant_id = ?2 AND id = ?3 AND deleted_at IS NULL",
+                     WHERE scope_id = ?2 AND id = ?3 AND deleted_at IS NULL",
                     QueryOptions::new()
                         .bind_all(&params)
                         .limit(RowLimit::new(1, 1024).map_err(map_db_error)?),
@@ -114,7 +136,7 @@ pub async fn bump_sync_seq(
                 .fetch_first_query_async(
                     &Select::from_table("vault")
                         .select("sync_seq")
-                        .where_eq("tenant_id", id(tenant_id).value().clone())
+                        .where_eq("scope_id", id(scope_id).value().clone())
                         .where_eq("id", id(vault_id).value().clone())
                         .where_null("deleted_at"),
                     RowLimit::new(1, 1024).map_err(map_db_error)?,
@@ -129,26 +151,24 @@ pub async fn bump_sync_seq(
 
 /// Insert a metadata-only entry or tombstone into `vault_change_log`.
 #[allow(clippy::too_many_arguments)]
-pub async fn insert_change_log(
+pub async fn append_change_log(
     tx: &mut DialectTx<'_>,
     vault_id: Id,
     sync_seq: u64,
-    tenant_id: Id,
-    folder_id: Option<Id>,
+    scope_id: Id,
+    group_id: Option<Id>,
     entity_kind: ChangeEntityKind,
     entity_id: Id,
-    secret_kind: Option<VaultSecretKind>,
     op: ChangeOp,
     now: Timestamp,
 ) -> Result<(), StoreError> {
     let params = [
         id(vault_id),
         u64_p(sync_seq)?,
-        id(tenant_id),
-        opt_id(folder_id),
+        id(scope_id),
+        opt_id(group_id),
         text(entity_kind.as_str()),
         id(entity_id),
-        opt_text(secret_kind.map(VaultSecretKind::as_str)),
         text(op.as_str()),
         ts_p(now)?,
     ];
@@ -157,11 +177,10 @@ pub async fn insert_change_log(
             .columns([
                 "vault_id",
                 "sync_seq",
-                "tenant_id",
-                "folder_id",
+                "scope_id",
+                "group_id",
                 "entity_kind",
                 "entity_id",
-                "item_kind",
                 "op",
                 "created_at",
             ])
@@ -179,7 +198,7 @@ pub async fn insert_change_log(
 /// `chain_scope` BEFORE reading the current chain tail so concurrent appends serialize cleanly
 /// without `chain_seq` conflicts.
 #[allow(clippy::too_many_lines)]
-pub async fn insert_audit_in_tx(
+pub async fn append_audit_row(
     tx: &mut DialectTx<'_>,
     input: VaultAuditInput,
 ) -> Result<VaultAudit, StoreError> {
@@ -200,8 +219,6 @@ pub async fn insert_audit_in_tx(
                 .map_err(map_db_error)?;
         }
         SqlDialect::MySql | SqlDialect::MariaDb | SqlDialect::Mssql => {
-            // Transaction-scoped row locking works through the generic driver;
-            // it neither leaks GET_LOCK leases nor needs a blocked MSSQL batch.
             lock_vault_meta(tx).await?;
         }
         SqlDialect::Sqlite | SqlDialect::LibSql | SqlDialect::D1 => {}
@@ -213,8 +230,6 @@ pub async fn insert_audit_in_tx(
         .order_desc("chain_seq")
         .limit(1);
     if matches!(tx.dialect(), SqlDialect::MySql | SqlDialect::MariaDb) {
-        // InnoDB locking reads see the current tail even if a caller established
-        // a REPEATABLE READ snapshot before obtaining the singleton lock.
         tail_query = tail_query.lock(LockMode::ForUpdate);
     }
     let tail = tx
@@ -237,7 +252,7 @@ pub async fn insert_audit_in_tx(
         id(input.id),
         id(chain_scope),
         u64_p(chain_seq)?,
-        opt_id(input.tenant_id),
+        opt_id(input.scope_id),
         opt_id(input.vault_id),
         text(input.actor_kind.as_str()),
         opt_id(input.actor_id),
@@ -260,7 +275,7 @@ pub async fn insert_audit_in_tx(
                     "id",
                     "chain_scope",
                     "chain_seq",
-                    "tenant_id",
+                    "scope_id",
                     "vault_id",
                     "actor_kind",
                     "actor_id",
@@ -282,7 +297,6 @@ pub async fn insert_audit_in_tx(
         .await
         .map_err(map_db_error)?;
     if inserted != 1 {
-        // A trigger may suppress an insert without reporting a statement error.
         return Err(StoreError::Store);
     }
 
@@ -290,7 +304,7 @@ pub async fn insert_audit_in_tx(
         id: input.id,
         chain_scope,
         chain_seq,
-        tenant_id: input.tenant_id,
+        scope_id: input.scope_id,
         vault_id: input.vault_id,
         actor_kind: input.actor_kind,
         actor_id: input.actor_id,
@@ -308,19 +322,137 @@ pub async fn insert_audit_in_tx(
     })
 }
 
-/// Verify destination `parent_id` exists in the same `(tenant_id, vault_id)` with `deleted_at IS NULL`,
-/// contains no cycle with `moving_folder_id`, and stays within `MAX_FOLDER_DEPTH = 8`.
+/// Idempotently seed every built-in `vault_secret_template` definition (all 9), its field
+/// definitions, and its aliases. Published built-in revisions are immutable, so existing
+/// `(secret_type, revision)` rows are left untouched.
+#[allow(clippy::too_many_lines)]
+pub async fn seed_builtin_templates(tx: &mut DialectTx<'_>) -> Result<(), StoreError> {
+    let now = vaelguard_core::floor_micros(Timestamp::now_utc())?;
+    for manifest in vaelguard_core::builtin_templates() {
+        let exists = count_rows(
+            tx,
+            Select::from_table("vault_secret_template")
+                .where_eq("secret_type", text(&manifest.secret_type).value().clone())
+                .where_eq("revision", i64_p(manifest.revision).value().clone()),
+        )
+        .await?;
+        if exists > 0 {
+            continue;
+        }
+
+        let template_params = [
+            text(&manifest.secret_type),
+            i64_p(manifest.revision),
+            opt_id(manifest.owner_scope_id),
+            text(&manifest.display_name),
+            text(&manifest.leaf_label),
+            text(&manifest.value_label),
+            text(manifest.state.as_str()),
+            ts_p(now)?,
+        ];
+        let inserted = tx
+            .execute_query_async(
+                &Insert::into("vault_secret_template")
+                    .columns([
+                        "secret_type",
+                        "revision",
+                        "owner_scope_id",
+                        "display_name",
+                        "leaf_label",
+                        "value_label",
+                        "state",
+                        "created_at",
+                    ])
+                    .values(
+                        template_params
+                            .iter()
+                            .map(|p| p.value().clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                None,
+            )
+            .await
+            .map_err(map_db_error)?;
+        if inserted != 1 {
+            return Err(StoreError::Store);
+        }
+
+        for field in &manifest.fields {
+            let field_params = [
+                text(&manifest.secret_type),
+                i64_p(manifest.revision),
+                text(field.field_key.as_str()),
+                text(field.target.as_str()),
+                text(&field.label),
+                text(field.type_hint.as_str()),
+                text(field.storage.as_str()),
+                bool_p(field.required),
+                bool_p(field.featured),
+                i64_p(field.sort_order),
+            ];
+            tx.execute_query_async(
+                &Insert::into("vault_secret_template_field")
+                    .columns([
+                        "secret_type",
+                        "revision",
+                        "field_key",
+                        "target",
+                        "label",
+                        "type_hint",
+                        "storage",
+                        "required",
+                        "featured",
+                        "sort_order",
+                    ])
+                    .values(
+                        field_params
+                            .iter()
+                            .map(|p| p.value().clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                None,
+            )
+            .await
+            .map_err(map_db_error)?;
+        }
+
+        for alias in &manifest.aliases {
+            let alias_params = [
+                text(&manifest.secret_type),
+                i64_p(manifest.revision),
+                text(alias.alias.as_str()),
+                text(alias.field_key.as_str()),
+            ];
+            tx.execute_query_async(
+                &Insert::into("vault_secret_template_alias")
+                    .columns(["secret_type", "revision", "alias", "field_key"])
+                    .values(
+                        alias_params
+                            .iter()
+                            .map(|p| p.value().clone())
+                            .collect::<Vec<_>>(),
+                    ),
+                None,
+            )
+            .await
+            .map_err(map_db_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verify destination `parent_id` exists in the same `vault_id`, contains no cycle with
+/// `moving_group_id`, and stays within `MAX_GROUP_DEPTH = 8`.
 ///
-/// Returns the depth of `parent_id` (`1` for a top-level folder).
-pub async fn verify_folder_lineage(
+/// Returns the depth of `parent_id` (`1` for a top-level group).
+pub async fn verify_group_lineage(
     tx: &mut DialectTx<'_>,
-    tenant_id: Id,
     vault_id: Id,
     parent_id: Id,
-    moving_folder_id: Option<Id>,
+    moving_group_id: Option<Id>,
 ) -> Result<usize, StoreError> {
     let mut visited = HashSet::new();
-    if let Some(moving) = moving_folder_id {
+    if let Some(moving) = moving_group_id {
         if moving == parent_id {
             return Err(StoreError::Conflict);
         }
@@ -329,69 +461,47 @@ pub async fn verify_folder_lineage(
 
     let mut current = Some(parent_id);
     let mut depth = 0usize;
-    while let Some(fid) = current {
+    while let Some(gid) = current {
         depth += 1;
-        if depth > MAX_FOLDER_DEPTH || !visited.insert(fid) {
+        if depth > MAX_GROUP_DEPTH || !visited.insert(gid) {
             return Err(StoreError::Conflict);
         }
         let row = tx
             .fetch_first_query_async(
-                &Select::from_table("vault_folder")
-                    .select(["parent_id", "deleted_at"])
-                    .where_eq("tenant_id", id(tenant_id).value().clone())
+                &Select::from_table("vault_group")
+                    .select("parent_id")
                     .where_eq("vault_id", id(vault_id).value().clone())
-                    .where_eq("id", id(fid).value().clone()),
+                    .where_eq("id", id(gid).value().clone()),
                 RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
             .map_err(map_db_error)?
             .ok_or(StoreError::Conflict)?;
-        let deleted: Option<String> = row.read("deleted_at").map_err(map_db_error)?;
-        if deleted.is_some() {
-            return Err(StoreError::Conflict);
-        }
         current = read_opt_id(&row, "parent_id")?;
     }
     Ok(depth)
 }
 
-async fn collect_ancestor_folders(
+/// Collect upward group ancestor IDs (`[direct, parent, ..., root]`, depth `<= 8`).
+pub async fn collect_ordered_ancestor_groups(
     tx: &mut DialectTx<'_>,
-    tenant_id: Id,
     vault_id: Id,
-    start_folder_id: Option<Id>,
-) -> Result<HashSet<Id>, StoreError> {
-    Ok(
-        collect_ordered_ancestor_folders(tx, tenant_id, vault_id, start_folder_id)
-            .await?
-            .into_iter()
-            .collect(),
-    )
-}
-
-/// Collect upward folder ancestor IDs (`[direct, parent, ..., root]`, depth `<= 8`) without
-/// filtering `deleted_at IS NULL` so trashed folders cannot detach parent `deny` policies.
-pub async fn collect_ordered_ancestor_folders(
-    tx: &mut DialectTx<'_>,
-    tenant_id: Id,
-    vault_id: Id,
-    start_folder_id: Option<Id>,
+    start_group_id: Option<Id>,
 ) -> Result<Vec<Id>, StoreError> {
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
-    let mut cur = start_folder_id;
-    while let Some(fid) = cur {
-        if ordered.len() >= MAX_FOLDER_DEPTH || !seen.insert(fid) {
+    let mut cur = start_group_id;
+    while let Some(gid) = cur {
+        if ordered.len() >= MAX_GROUP_DEPTH || !seen.insert(gid) {
             return Err(StoreError::Conflict);
         }
-        ordered.push(fid);
+        ordered.push(gid);
         let row = tx
             .fetch_first_query_async(
-                &Select::from_table("vault_folder")
+                &Select::from_table("vault_group")
                     .select("parent_id")
-                    .where_eq("tenant_id", id(tenant_id).value().clone())
                     .where_eq("vault_id", id(vault_id).value().clone())
-                    .where_eq("id", id(fid).value().clone()),
+                    .where_eq("id", id(gid).value().clone()),
                 RowLimit::new(1, 1024).map_err(map_db_error)?,
             )
             .await
@@ -402,11 +512,7 @@ pub async fn collect_ordered_ancestor_folders(
     Ok(ordered)
 }
 
-/// Evaluate effective permissions for `(principal, groups)` across `vault -> folder ancestors -> item`.
-///
-/// Ancestor traversal deliberately does NOT filter `deleted_at IS NULL` so a trashed ancestor
-/// cannot detach a parent `deny` grant. Fails closed with [`StoreError::CorruptAcl`] if any
-/// matching grant row carries unparseable or unknown permission JSON.
+/// Evaluate effective permissions for `(principal, groups)` across `vault -> group ancestors -> secret`.
 pub async fn eval_grants_in_tx(
     tx: &mut DialectTx<'_>,
     req: &EvalGrantRequest,
@@ -425,7 +531,7 @@ pub async fn eval_grants_with_denies_in_tx(
         .fetch_first_query_async(
             &Select::from_table("vault")
                 .select("deleted_at")
-                .where_eq("tenant_id", id(req.tenant_id).value().clone())
+                .where_eq("scope_id", id(req.scope_id).value().clone())
                 .where_eq("id", id(req.vault_id).value().clone()),
             RowLimit::new(1, 256).map_err(map_db_error)?,
         )
@@ -436,13 +542,12 @@ pub async fn eval_grants_with_denies_in_tx(
         return Err(StoreError::NotFound);
     }
 
-    let mut folder_id = req.folder_id;
+    let mut start_group_id = req.group_id;
     if let Some(secret_id) = req.secret_id {
         let row = tx
             .fetch_first_query_async(
-                &Select::from_table("vault_secrets")
-                    .select("folder_id")
-                    .where_eq("tenant_id", id(req.tenant_id).value().clone())
+                &Select::from_table("vault_secret")
+                    .select("group_id")
                     .where_eq("vault_id", id(req.vault_id).value().clone())
                     .where_eq("id", id(secret_id).value().clone()),
                 RowLimit::new(1, 1024).map_err(map_db_error)?,
@@ -450,27 +555,30 @@ pub async fn eval_grants_with_denies_in_tx(
             .await
             .map_err(map_db_error)?
             .ok_or(StoreError::NotFound)?;
-        folder_id = read_opt_id(&row, "folder_id")?;
+        start_group_id = read_opt_id(&row, "group_id")?;
     }
 
-    // Walk ancestor folder chain WITHOUT filtering `deleted_at IS NULL`.
-    let folder_set = collect_ancestor_folders(tx, req.tenant_id, req.vault_id, folder_id).await?;
+    // Walk ancestor group chain; groups carry no `deleted_at` in Mark 2.
+    let ancestor_set: HashSet<Id> =
+        collect_ordered_ancestor_groups(tx, req.vault_id, start_group_id)
+            .await?
+            .into_iter()
+            .collect();
 
-    // Fetch all unrevoked, unexpired grants in this vault for this principal or their groups.
     let now_p = ts_p(req.now)?;
     let rows = tx
         .fetch_all_query_async(
             &Select::from_table("vault_grant")
                 .select([
-                    "scope_kind",
-                    "folder_id",
-                    "item_id",
+                    "grant_scope",
+                    "group_id",
+                    "secret_id",
                     "principal_kind",
                     "principal_id",
                     "effect",
                     "permissions",
                 ])
-                .where_eq("tenant_id", id(req.tenant_id).value().clone())
+                .where_eq("scope_id", id(req.scope_id).value().clone())
                 .where_eq("vault_id", id(req.vault_id).value().clone())
                 .where_null("revoked_at")
                 .where_expr(
@@ -499,14 +607,16 @@ pub async fn eval_grants_with_denies_in_tx(
             continue;
         }
 
-        let scope: String = row.read("scope_kind").map_err(map_db_error)?;
-        let scope_matches = match scope.as_str() {
-            "vault" => true,
-            "folder" => {
-                read_opt_id(&row, "folder_id")?.is_some_and(|fid| folder_set.contains(&fid))
+        let scope: String = row.read("grant_scope").map_err(map_db_error)?;
+        let scope_kind = GrantScopeKind::parse(&scope).map_err(|_| StoreError::CorruptAcl)?;
+        let scope_matches = match scope_kind {
+            GrantScopeKind::Vault => true,
+            GrantScopeKind::Group => {
+                read_opt_id(&row, "group_id")?.is_some_and(|gid| ancestor_set.contains(&gid))
             }
-            "item" => req.secret_id.is_some() && read_opt_id(&row, "item_id")? == req.secret_id,
-            _ => return Err(StoreError::CorruptAcl),
+            GrantScopeKind::Secret => {
+                req.secret_id.is_some() && read_opt_id(&row, "secret_id")? == req.secret_id
+            }
         };
         if !scope_matches {
             continue;

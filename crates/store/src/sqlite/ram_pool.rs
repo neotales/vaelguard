@@ -25,10 +25,10 @@ use neotales_dbapi_sqlite::SqlitePoolProvider;
 use rusqlite::fallible_iterator::FallibleIterator as _;
 use rusqlite::types::ValueRef;
 use rusqlite::{Batch, Connection, MAIN_DB, Statement};
-use vaelguard_core::{StoreError, VaultLocalFactorHint, VaultLocalUnlockSlot};
+use vaelguard_core::{StoreError, VaultLocalUnlockSlot};
 use zeroize::Zeroizing;
 
-use crate::rows::{row_to_local_factor_hint, row_to_local_unlock_slot};
+use crate::rows::row_to_local_unlock_slot;
 use crate::sqlite::open::{OpenError, verify_ram_pragmas_on_conn};
 
 /// Default busy timeout applied to RAM-only SQLite connections (`5000 ms`).
@@ -36,14 +36,13 @@ const RAM_BUSY_TIMEOUT_MS: u64 = 5_000;
 /// Maximum permitted SQLite image size (`256 MiB`, matching `MAX_VGDB1_PLAINTEXT_BYTES`).
 const MAX_RAM_SQLITE_BYTES: usize = 268_435_456;
 
-/// Serialized in-memory SQLite snapshot paired with current unlock slots and factor hints.
+/// Serialized in-memory SQLite snapshot paired with current unlock slots.
+/// (Mark 2 factor hints live in the `VGDB1` header, not in a database table.)
 pub struct RamSnapshot {
     /// Complete serialized SQLite database image inside a zeroizing buffer.
     pub sqlite_bytes: Zeroizing<Vec<u8>>,
     /// All rows from `vault_local_unlock_slot` ordered by `(created_at, id)`.
     pub slots: Vec<VaultLocalUnlockSlot>,
-    /// All rows from `vault_local_factor_hint` ordered by `(slot_id, factor_idx)`.
-    pub hints: Vec<VaultLocalFactorHint>,
 }
 
 impl fmt::Debug for RamSnapshot {
@@ -51,7 +50,6 @@ impl fmt::Debug for RamSnapshot {
         f.debug_struct("RamSnapshot")
             .field("sqlite_bytes_len", &self.sqlite_bytes.len())
             .field("slots_len", &self.slots.len())
-            .field("hints_len", &self.hints.len())
             .finish()
     }
 }
@@ -60,15 +58,11 @@ impl fmt::Debug for RamSnapshot {
 #[async_trait]
 pub trait Vgdb1Persister: Send + Sync {
     /// Validate slot count (`<= 64`) and encoded `VGDB1` header bounds (`<= 256 KiB`) before
-    /// SQLite commits a slot or factor-hint mutation.
+    /// SQLite commits a slot mutation.
     ///
     /// # Errors
     /// Returns [`StoreError`] if slot/header bounds or policy checks fail.
-    fn validate_pre_commit(
-        &self,
-        slots: &[VaultLocalUnlockSlot],
-        hints: &[VaultLocalFactorHint],
-    ) -> Result<(), StoreError>;
+    fn validate_pre_commit(&self, slots: &[VaultLocalUnlockSlot]) -> Result<(), StoreError>;
 
     /// Persist `snapshot` atomically to the encrypted `VGDB1` container on disk.
     ///
@@ -270,7 +264,7 @@ impl BatchPersistGuard {
                 && self.pool.shared.dirty.load(Ordering::Acquire)
             {
                 let snapshot = self.pool.snapshot_full_locked().await?;
-                persister.validate_pre_commit(&snapshot.slots, &snapshot.hints)?;
+                persister.validate_pre_commit(&snapshot.slots)?;
                 persister.persist_snapshot(snapshot).await?;
                 self.pool.shared.dirty.store(false, Ordering::Release);
             }
@@ -470,8 +464,7 @@ impl RamSqlitePool {
         rx.await.map_err(|_| StoreError::Store)?
     }
 
-    /// Serialize the current in-memory SQLite database along with `vault_local_unlock_slot` and
-    /// `vault_local_factor_hint` rows.
+    /// Serialize the current in-memory SQLite database along with `vault_local_unlock_slot` rows.
     ///
     /// # Errors
     /// Returns [`StoreError`] if the pool is closed, tainted, or serialization fails.
@@ -1298,7 +1291,7 @@ fn handle_worker_execute(
     }
     let snapshot = build_full_snapshot(conn).map_err(map_store_error_to_db)?;
     if let Some(p) = persister {
-        p.validate_pre_commit(&snapshot.slots, &snapshot.hints)
+        p.validate_pre_commit(&snapshot.slots)
             .map_err(map_store_error_to_db)?;
     }
     Ok((changed, true, Some(snapshot)))
@@ -1388,7 +1381,7 @@ fn handle_worker_script(
     }
     let snapshot = build_full_snapshot(conn).map_err(map_store_error_to_db)?;
     if let Some(p) = persister {
-        p.validate_pre_commit(&snapshot.slots, &snapshot.hints)
+        p.validate_pre_commit(&snapshot.slots)
             .map_err(map_store_error_to_db)?;
     }
     Ok((true, Some(snapshot)))
@@ -1426,8 +1419,8 @@ fn handle_worker_commit(
         && let Some(p) = persister
     {
         // Validate slot/header bounds BEFORE committing SQLite transaction so oversized
-        // slot/hint mutations roll back cleanly without mutating in-memory DB state.
-        let (slots, hints) = match read_slots_and_hints(conn) {
+        // slot mutations roll back cleanly without mutating in-memory DB state.
+        let slots = match read_slots(conn) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
@@ -1436,7 +1429,7 @@ fn handle_worker_commit(
                 return Err(map_store_error_to_db(e));
             }
         };
-        if let Err(e) = p.validate_pre_commit(&slots, &hints) {
+        if let Err(e) = p.validate_pre_commit(&slots) {
             let _ = conn.execute_batch("ROLLBACK");
             state.last_total_changes = conn.total_changes();
             state.tx_wrote_ddl = false;
@@ -1483,11 +1476,9 @@ fn serialize_conn_zeroizing(conn: &mut Connection) -> Result<Zeroizing<Vec<u8>>,
     Ok(out)
 }
 
-fn read_slots_and_hints(
-    conn: &Connection,
-) -> Result<(Vec<VaultLocalUnlockSlot>, Vec<VaultLocalFactorHint>), StoreError> {
+fn read_slots(conn: &Connection) -> Result<Vec<VaultLocalUnlockSlot>, StoreError> {
     if !snapshot_table_exists(conn, "vault_local_unlock_slot")? {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
 
     let slot_rows = fetch_rusqlite_rows(
@@ -1498,37 +1489,15 @@ fn read_slots_and_hints(
             .order_asc("id"),
         RowLimit::new(256, 4 * 1024 * 1024).map_err(|_| StoreError::Store)?,
     )?;
-    let slots = slot_rows
-        .iter()
-        .map(row_to_local_unlock_slot)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    if !snapshot_table_exists(conn, "vault_local_factor_hint")? {
-        return Ok((slots, Vec::new()));
-    }
-
-    let hint_rows = fetch_rusqlite_rows(
-        conn,
-        &Select::from_table("vault_local_factor_hint")
-            .select_all()
-            .order_asc("slot_id")
-            .order_asc("factor_idx"),
-        RowLimit::new(1024, 2 * 1024 * 1024).map_err(|_| StoreError::Store)?,
-    )?;
-    let hints = hint_rows
-        .iter()
-        .map(row_to_local_factor_hint)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((slots, hints))
+    slot_rows.iter().map(row_to_local_unlock_slot).collect()
 }
 
 fn build_full_snapshot(conn: &mut Connection) -> Result<RamSnapshot, StoreError> {
     let sqlite_bytes = serialize_conn_zeroizing(conn)?;
-    let (slots, hints) = read_slots_and_hints(conn)?;
+    let slots = read_slots(conn)?;
     Ok(RamSnapshot {
         sqlite_bytes,
         slots,
-        hints,
     })
 }
 

@@ -1,5 +1,8 @@
 //! `PostgresVaultStore` implementing [`vaelguard_core::VaultStore`] by delegating all SQL
 //! operations to the shared dialect-neutral [`crate::DbapiVaultStore`].
+//!
+//! PostgreSQL strictly serves [`StoreFormat::RemoteServer`]; [`crate::postgres::open_with_pool`]
+//! rejects any other requested format before migration.
 
 use crate::params::map_db_error;
 use crate::{
@@ -9,12 +12,12 @@ use crate::{
 use async_trait::async_trait;
 use neotales_dbapi::Pool as _;
 use neotales_dbapi_postgres::PostgresPool;
-use vaelguard_core::{StoreError, StoreKind};
+use vaelguard_core::{StoreError, StoreFormat};
 
 #[derive(Debug, Clone)]
 struct PostgresVaultProvider {
     pool: PostgresPool,
-    store_kind: StoreKind,
+    store_format: StoreFormat,
 }
 
 #[async_trait]
@@ -23,8 +26,8 @@ impl VaultSessionProvider for PostgresVaultProvider {
         SqlDialect::Postgres
     }
 
-    fn store_kind(&self) -> StoreKind {
-        self.store_kind
+    fn store_format(&self) -> StoreFormat {
+        self.store_format
     }
 
     async fn acquire_session(&self) -> Result<Box<dyn VaultWriteSession>, StoreError> {
@@ -40,18 +43,38 @@ pub struct PostgresVaultStore {
 }
 
 impl PostgresVaultStore {
-    /// Wrap an already-migrated [`PostgresPool`] with default `Server` store options.
+    /// Wrap an already-migrated [`PostgresPool`] with default [`StoreFormat::RemoteServer`]
+    /// store options.
     #[must_use]
     pub const fn new(pool: PostgresPool) -> Self {
-        Self::with_store_kind(pool, StoreKind::Server)
+        Self::with_store_format(pool, StoreFormat::RemoteServer)
     }
 
-    /// Wrap an already-migrated [`PostgresPool`] with an explicit [`StoreKind`].
+    /// Wrap an already-migrated [`PostgresPool`] with an explicit [`StoreFormat`]
+    /// (opening via [`crate::postgres::open_with_pool`] restricts this to `RemoteServer`).
     #[must_use]
-    pub const fn with_store_kind(pool: PostgresPool, store_kind: StoreKind) -> Self {
+    pub const fn with_store_format(pool: PostgresPool, store_format: StoreFormat) -> Self {
         Self {
-            inner: DbapiVaultStore::new(PostgresVaultProvider { pool, store_kind }),
+            inner: DbapiVaultStore::new(PostgresVaultProvider { pool, store_format }),
         }
+    }
+
+    /// Reseal one bounded DEK-epoch batch (see [`crate::DbapiVaultStore::apply_dek_epoch_reseal_batch`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on CAS/batch validation or database failure.
+    pub async fn apply_dek_epoch_reseal_batch(
+        &self,
+        scope_id: vaelguard_core::Id,
+        vault_id: vaelguard_core::Id,
+        old_key_id: vaelguard_core::Id,
+        replacements: &[crate::DekEpochReseal],
+        now: vaelguard_core::Timestamp,
+        audit: Option<vaelguard_core::VaultAuditInput>,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .apply_dek_epoch_reseal_batch(scope_id, vault_id, old_key_id, replacements, now, audit)
+            .await
     }
 
     /// Borrow the underlying [`PostgresPool`].

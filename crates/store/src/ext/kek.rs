@@ -3,11 +3,11 @@
 
 use neotales_dbapi::query::prelude::{Expr, Select, Update, col};
 use neotales_dbapi::{DbType, RowLimit};
-use vaelguard_core::{Id, StoreError, Timestamp, VaultAuditInput};
+use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, VaultAuditInput};
 
 use crate::params::{bytes, id, map_db_error, opt_bytes, read_u64, text, ts_p, u64_p};
 use crate::provider::{VaultSessionProvider, acquire_dialect_session};
-use crate::tx_helpers::{insert_audit_in_tx, lock_vault_meta};
+use crate::tx_helpers::{append_audit_row, lock_vault_meta};
 use crate::{DbapiVaultStore, DialectTx};
 
 use super::remote::KdbxBlob;
@@ -32,7 +32,7 @@ pub struct WrappedResponseRewrap {
     pub payload_cipher: Vec<u8>,
 }
 
-/// Complete tenant snapshot prepared while holding the server KEK write lease.
+/// Complete scope snapshot prepared while holding the server KEK write lease.
 #[derive(Default)]
 pub struct KekRewrap {
     /// Non-revoked `ServerKek` slots: identifier, expected revision, ciphertext.
@@ -60,10 +60,10 @@ impl From<StoreError> for KekRewrapError {
     }
 }
 
-fn scope(table: &str, tenant: Id, now: Timestamp) -> Result<Select, StoreError> {
+fn scope(table: &str, scope_id: Id, now: Timestamp) -> Result<Select, StoreError> {
     let q = Select::from_table(table)
         .select(Expr::count_all().as_("cnt"))
-        .where_eq("tenant_id", id(tenant).value().clone());
+        .where_eq("scope_id", id(scope_id).value().clone());
     Ok(match table {
         "vault_key_slot" => q
             .where_eq("principal_kind", "server_kek")
@@ -79,13 +79,13 @@ fn scope(table: &str, tenant: Id, now: Timestamp) -> Result<Select, StoreError> 
 async fn check_count(
     tx: &mut DialectTx<'_>,
     table: &str,
-    tenant: Id,
+    scope_id: Id,
     expected: usize,
     now: Timestamp,
 ) -> Result<(), StoreError> {
     let r = tx
         .fetch_first_query_async(
-            &scope(table, tenant, now)?,
+            &scope(table, scope_id, now)?,
             RowLimit::new(1, 256).map_err(map_db_error)?,
         )
         .await
@@ -99,7 +99,7 @@ async fn check_count(
 
 fn versioned_replacement(
     table: &str,
-    tenant: Id,
+    scope_id: Id,
     key: Id,
     expected: u64,
 ) -> Result<Update, StoreError> {
@@ -107,19 +107,19 @@ fn versioned_replacement(
     u64_p(expected.checked_add(1).ok_or(StoreError::Invalid)?)?;
     Ok(Update::table(table)
         .set("row_version", col("row_version").plus(1_i64))
-        .where_eq("tenant_id", id(tenant).value().clone())
+        .where_eq("scope_id", id(scope_id).value().clone())
         .where_eq("id", id(key).value().clone())
         .where_eq("row_version", u64_p(expected)?.value().clone()))
 }
 
 fn replacement(
     table: &str,
-    tenant: Id,
+    scope_id: Id,
     key: Id,
     expected: u64,
     now: Timestamp,
 ) -> Result<Update, StoreError> {
-    Ok(versioned_replacement(table, tenant, key, expected)?
+    Ok(versioned_replacement(table, scope_id, key, expected)?
         .set("updated_at", ts_p(now)?.value().clone()))
 }
 
@@ -139,6 +139,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     /// Wait for any prior in-flight KEK transaction to settle before a fresh
     /// verification scan. Roll back the no-op barrier instead of committing it.
     pub async fn kek_recovery_barrier(&self) -> Result<(), StoreError> {
+        if self.provider().store_format() == StoreFormat::LocalSqlite {
+            return Err(StoreError::Unsupported);
+        }
         let mut session = acquire_dialect_session(self.provider()).await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_vault_meta(&mut tx).await?;
@@ -156,13 +159,13 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     /// See [`Self::rewrap_all_server_kek_with_wrapped`].
     pub async fn rewrap_all_server_kek(
         &self,
-        tenant: Id,
+        scope_id: Id,
         kek_id: &str,
         plan: &KekRewrap,
         now: Timestamp,
         audit: VaultAuditInput,
     ) -> Result<u64, KekRewrapError> {
-        self.rewrap_all_server_kek_with_wrapped(tenant, kek_id, plan, &[], now, audit)
+        self.rewrap_all_server_kek_with_wrapped(scope_id, kek_id, plan, &[], now, audit)
             .await
     }
 
@@ -173,14 +176,17 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
     #[allow(clippy::too_many_lines)]
     pub async fn rewrap_all_server_kek_with_wrapped(
         &self,
-        tenant: Id,
+        scope_id: Id,
         kek_id: &str,
         plan: &KekRewrap,
         wrapped: &[WrappedResponseRewrap],
         now: Timestamp,
         audit: VaultAuditInput,
     ) -> Result<u64, KekRewrapError> {
-        if audit.tenant_id != Some(tenant) {
+        if self.provider().store_format() == StoreFormat::LocalSqlite {
+            return Err(StoreError::Unsupported.into());
+        }
+        if audit.scope_id != Some(scope_id) {
             return Err(StoreError::Invalid.into());
         }
         let slot_count = u64::try_from(plan.slots.len()).map_err(|_| StoreError::Invalid)?;
@@ -196,29 +202,29 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             ("vault_kdbx_blob", plan.kdbx.len()),
             ("vault_wrapped_response", wrapped.len()),
         ] {
-            check_count(&mut tx, table, tenant, len, now).await?;
+            check_count(&mut tx, table, scope_id, len, now).await?;
         }
         for (key, expected, cipher) in &plan.slots {
-            let q = replacement("vault_key_slot", tenant, *key, *expected, now)?
-                .set("wrapped_dek", bytes(cipher).value().clone())
+            let q = replacement("vault_key_slot", scope_id, *key, *expected, now)?
+                .set("wrapped_key", bytes(cipher).value().clone())
                 .where_eq("principal_kind", "server_kek")
                 .where_ne("status", "revoked");
             apply(&mut tx, q).await?;
         }
         for (table, rows) in [("vault_pki_ca", &plan.pki), ("vault_ssh_ca", &plan.ssh)] {
             for row in rows {
-                let q = replacement(table, tenant, row.id, row.row_version, now)?
+                let q = replacement(table, scope_id, row.id, row.row_version, now)?
                     .set("kek_id", text(kek_id).value().clone())
                     .set("ca_key_cipher", bytes(&row.cipher).value().clone());
                 apply(&mut tx, q).await?;
             }
         }
         for row in &plan.kdbx {
-            if row.tenant_id != tenant || row.kek_id != kek_id {
+            if row.scope_id != scope_id || row.kek_id != kek_id {
                 return Err(StoreError::Invalid.into());
             }
             let expected = row.row_version.checked_sub(1).ok_or(StoreError::Invalid)?;
-            let mut q = replacement("vault_kdbx_blob", tenant, row.id, expected, now)?
+            let mut q = replacement("vault_kdbx_blob", scope_id, row.id, expected, now)?
                 .set("kek_id", text(kek_id).value().clone())
                 .set("blob_cipher", bytes(&row.blob_cipher).value().clone())
                 .set(
@@ -236,13 +242,13 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         }
         for row in wrapped {
             let expected = row.row_version.checked_sub(1).ok_or(StoreError::Invalid)?;
-            let q = versioned_replacement("vault_wrapped_response", tenant, row.id, expected)?
+            let q = versioned_replacement("vault_wrapped_response", scope_id, row.id, expected)?
                 .set("kek_id", text(kek_id).value().clone())
                 .set("payload_cipher", bytes(&row.payload_cipher).value().clone())
                 .where_null("consumed_at");
             apply(&mut tx, q).await?;
         }
-        insert_audit_in_tx(&mut tx, audit).await?;
+        append_audit_row(&mut tx, audit).await?;
         tx.commit_async()
             .await
             .map_err(|_| KekRewrapError::CommitUncertain)?;
@@ -259,7 +265,7 @@ mod tests {
 
     #[test]
     fn rewrap_queries_render_with_native_bindings_for_every_portable_dialect() {
-        let tenant = Id::now_v7();
+        let scope_id = Id::now_v7();
         for dialect in crate::PORTABLE_DIALECTS {
             for table in [
                 "vault_key_slot",
@@ -268,7 +274,7 @@ mod tests {
                 "vault_kdbx_blob",
                 "vault_wrapped_response",
             ] {
-                let query = scope(table, tenant, Timestamp::now_utc())
+                let query = scope(table, scope_id, Timestamp::now_utc())
                     .unwrap()
                     .render(dialect)
                     .unwrap();
@@ -277,10 +283,10 @@ mod tests {
                 assert_eq!(sql, query.sql());
                 assert_eq!(params, query.parameters());
                 let update =
-                    replacement(table, tenant, Id::now_v7(), 7, Timestamp::now_utc()).unwrap();
+                    replacement(table, scope_id, Id::now_v7(), 7, Timestamp::now_utc()).unwrap();
                 let update = match table {
                     "vault_key_slot" => update
-                        .set("wrapped_dek", vec![1u8; 80])
+                        .set("wrapped_key", vec![1u8; 80])
                         .where_eq("principal_kind", "server_kek")
                         .where_ne("status", "revoked"),
                     "vault_kdbx_blob" => update
@@ -292,7 +298,7 @@ mod tests {
                         .where_eq("backend_name", "database")
                         .where_null("deleted_at"),
                     "vault_wrapped_response" => {
-                        versioned_replacement("vault_wrapped_response", tenant, Id::now_v7(), 7)
+                        versioned_replacement("vault_wrapped_response", scope_id, Id::now_v7(), 7)
                             .unwrap()
                             .set("kek_id", "next")
                             .set("payload_cipher", vec![1u8; 80])
@@ -318,7 +324,7 @@ mod tests {
         assert!(
             replacement(
                 "vault_pki_ca",
-                tenant,
+                scope_id,
                 Id::now_v7(),
                 u64::try_from(i64::MAX).unwrap(),
                 Timestamp::now_utc()

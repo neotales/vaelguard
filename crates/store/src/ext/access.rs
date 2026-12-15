@@ -1,4 +1,7 @@
-//! Tenant-isolated named policy persistence over indexed dbapi parameters.
+//! Scope-isolated named policy persistence over indexed dbapi parameters.
+//!
+//! Server-only: every operation rejects [`vaelguard_core::StoreFormat::LocalSqlite`]
+//! with [`StoreError::Unsupported`].
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
 use crate::params::{
@@ -10,13 +13,14 @@ use std::sync::Arc;
 use vaelguard_access::{
     AccessPolicyBindingRecord, AccessPolicyRecord, PolicyDocument, PrincipalKind,
 };
-use vaelguard_core::{ActorKind, Id, StoreError, Timestamp, validate_uuid_v7};
+use vaelguard_core::{ActorKind, Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
 
 /// Extension pool. Never uses the identity pool for split database deployments.
 #[derive(Clone)]
 pub struct AccessStore {
     pool: Arc<dyn Pool>,
     dialect: Dialect,
+    store_format: StoreFormat,
 }
 
 fn options(params: &[Parameter]) -> QueryOptions {
@@ -46,24 +50,24 @@ async fn lock_policy_set(tx: &mut dyn neotales_dbapi::Transaction<'_>) -> Result
 // and unbound live policies, weakening corruption and legacy-fallback checks.
 async fn check_admin(
     tx: &mut dyn neotales_dbapi::Transaction<'_>,
-    tenant: Id,
+    scope_id: Id,
     principal: &vaelguard_access::PrincipalContext,
     after_change: bool,
 ) -> Result<(), StoreError> {
-    if principal.tenant_id != tenant {
+    if principal.scope_id != scope_id {
         return Err(StoreError::Denied);
     }
     let ps = tx
         .fetch_all_async(
-            "SELECT * FROM vault_access_policy WHERE tenant_id = ?1",
-            options(&[id(tenant)]),
+            "SELECT * FROM vault_access_policy WHERE scope_id = ?1",
+            options(&[id(scope_id)]),
         )
         .await
         .map_err(map_db_error)?;
     let bs = tx
         .fetch_all_async(
-            "SELECT * FROM vault_access_policy_binding WHERE tenant_id = ?1",
-            options(&[id(tenant)]),
+            "SELECT * FROM vault_access_policy_binding WHERE scope_id = ?1",
+            options(&[id(scope_id)]),
         )
         .await
         .map_err(map_db_error)?;
@@ -75,6 +79,8 @@ async fn check_admin(
         path: None,
         kind: vaelguard_access::AccessKind::Secret,
         capability: vaelguard_access::AccessCapability::Admin,
+        scope_id: Some(scope_id),
+        ..Default::default()
     };
     let decision = vaelguard_access::evaluate(
         &policies
@@ -124,7 +130,7 @@ fn valid_text(text: &str, min: usize, max: usize) -> bool {
 
 fn validate_policy(p: &AccessPolicyRecord) -> Result<(), StoreError> {
     if !validate_uuid_v7(p.id)
-        || p.tenant_id.is_nil()
+        || p.scope_id.is_nil()
         || !valid_text(&p.name, 1, 128)
         || p.description
             .as_ref()
@@ -140,7 +146,7 @@ fn validate_policy(p: &AccessPolicyRecord) -> Result<(), StoreError> {
 
 fn validate_binding(b: &AccessPolicyBindingRecord) -> Result<(), StoreError> {
     if !validate_uuid_v7(b.id)
-        || b.tenant_id.is_nil()
+        || b.scope_id.is_nil()
         || b.revoked_at.is_some()
         || !matches!((b.principal_id, b.external_name.as_deref()),
             (Some(id), None) if !id.is_nil())
@@ -156,7 +162,7 @@ fn policy_row(r: &Row) -> Result<AccessPolicyRecord, StoreError> {
     let actor: String = r.read("created_by_kind").map_err(map_db_error)?;
     Ok(AccessPolicyRecord {
         id: read_id(r, "id")?,
-        tenant_id: read_id(r, "tenant_id")?,
+        scope_id: read_id(r, "scope_id")?,
         name: r.read("name").map_err(map_db_error)?,
         description: r.read("description").map_err(map_db_error)?,
         document: r.read("document").map_err(map_db_error)?,
@@ -175,7 +181,7 @@ fn binding_row(r: &Row) -> Result<AccessPolicyBindingRecord, StoreError> {
     let kind: String = r.read("principal_kind").map_err(map_db_error)?;
     Ok(AccessPolicyBindingRecord {
         id: read_id(r, "id")?,
-        tenant_id: read_id(r, "tenant_id")?,
+        scope_id: read_id(r, "scope_id")?,
         policy_id: read_id(r, "policy_id")?,
         principal_kind: read_kind(&kind)?,
         principal_id: read_opt_id(r, "principal_id")?,
@@ -186,13 +192,13 @@ fn binding_row(r: &Row) -> Result<AccessPolicyBindingRecord, StoreError> {
     })
 }
 
-const INSERT_POLICY: &str = "INSERT INTO vault_access_policy (id, tenant_id, name, description, document, priority, status, created_by_kind, created_by_id, created_at, updated_at, row_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10, 0)";
-const INSERT_BINDING: &str = "INSERT INTO vault_access_policy_binding (id, tenant_id, policy_id, principal_kind, principal_id, external_name, created_at, row_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)";
+const INSERT_POLICY: &str = "INSERT INTO vault_access_policy (id, scope_id, vault_id, name, description, document, priority, status, created_by_kind, created_by_id, created_at, updated_at, row_version) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, 'active', ?7, ?8, ?9, ?10, 0)";
+const INSERT_BINDING: &str = "INSERT INTO vault_access_policy_binding (id, scope_id, policy_id, principal_kind, principal_id, external_name, created_at, row_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)";
 
 fn binding_params(b: &AccessPolicyBindingRecord) -> Result<Vec<Parameter>, StoreError> {
     Ok(vec![
         id(b.id),
-        id(b.tenant_id),
+        id(b.scope_id),
         id(b.policy_id),
         text(kind_name(b.principal_kind)),
         opt_id(b.principal_id),
@@ -202,10 +208,31 @@ fn binding_params(b: &AccessPolicyBindingRecord) -> Result<Vec<Parameter>, Store
 }
 
 impl AccessStore {
-    /// Construct a handle for the vault database.
+    /// Construct a handle for the vault database (remote-server topology).
     #[must_use]
     pub fn new(pool: Arc<dyn Pool>, dialect: Dialect) -> Self {
-        Self { pool, dialect }
+        Self::with_store_format(pool, dialect, StoreFormat::RemoteServer)
+    }
+
+    /// Construct a handle for the vault database with an explicit store format.
+    /// Operations on [`StoreFormat::LocalSqlite`] fail with [`StoreError::Unsupported`].
+    #[must_use]
+    pub fn with_store_format(
+        pool: Arc<dyn Pool>,
+        dialect: Dialect,
+        store_format: StoreFormat,
+    ) -> Self {
+        Self {
+            pool,
+            dialect,
+            store_format,
+        }
+    }
+
+    /// Physical store topology carried by this handle.
+    #[must_use]
+    pub const fn store_format(&self) -> StoreFormat {
+        self.store_format
     }
 
     /// Active dialect.
@@ -223,13 +250,14 @@ impl AccessStore {
         binding: Option<&AccessPolicyBindingRecord>,
         principal: &vaelguard_access::PrincipalContext,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         validate_policy(p)?;
-        if principal.tenant_id != p.tenant_id || Some(principal.id) != p.created_by_id {
+        if principal.scope_id != p.scope_id || Some(principal.id) != p.created_by_id {
             return Err(StoreError::Denied);
         }
         if let Some(b) = binding {
             validate_binding(b)?;
-            if b.tenant_id != p.tenant_id || b.policy_id != p.id {
+            if b.scope_id != p.scope_id || b.policy_id != p.id {
                 return Err(StoreError::Invalid);
             }
         }
@@ -240,11 +268,11 @@ impl AccessStore {
             .map_err(map_db_error)?;
         // The singleton exists on every provider. Acquire a write lock before counting.
         lock_policy_set(tx.as_mut()).await?;
-        check_admin(tx.as_mut(), p.tenant_id, principal, false).await?;
+        check_admin(tx.as_mut(), p.scope_id, principal, false).await?;
         let rows = tx
             .fetch_all_async(
-                "SELECT * FROM vault_access_policy WHERE tenant_id = ?1 AND revoked_at IS NULL",
-                options(&[id(p.tenant_id)]),
+                "SELECT * FROM vault_access_policy WHERE scope_id = ?1 AND revoked_at IS NULL",
+                options(&[id(p.scope_id)]),
             )
             .await
             .map_err(map_db_error)?;
@@ -254,6 +282,8 @@ impl AccessStore {
             path: None,
             kind: vaelguard_access::AccessKind::Secret,
             capability: vaelguard_access::AccessCapability::Admin,
+            scope_id: Some(p.scope_id),
+            ..Default::default()
         };
         let (policies, bindings) = if rows.is_empty() {
             let b = binding.ok_or(StoreError::Denied)?;
@@ -261,8 +291,8 @@ impl AccessStore {
         } else {
             let binding_rows = tx
                 .fetch_all_async(
-                    "SELECT * FROM vault_access_policy_binding WHERE tenant_id = ?1",
-                    options(&[id(p.tenant_id)]),
+                    "SELECT * FROM vault_access_policy_binding WHERE scope_id = ?1",
+                    options(&[id(p.scope_id)]),
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -298,8 +328,8 @@ impl AccessStore {
             && b.principal_kind == PrincipalKind::AgentToken
         {
             let token = tx.fetch_first_async(
-                "SELECT id FROM vault_agent_token WHERE tenant_id = ?1 AND id = ?2 AND revoked_at IS NULL",
-                options(&[id(b.tenant_id), opt_id(b.principal_id)]),
+                "SELECT id FROM vault_agent_token WHERE scope_id = ?1 AND id = ?2 AND revoked_at IS NULL",
+                options(&[id(b.scope_id), opt_id(b.principal_id)]),
             ).await.map_err(map_db_error)?;
             if token.is_none() {
                 return Err(StoreError::Invalid);
@@ -307,7 +337,7 @@ impl AccessStore {
         }
         let params = vec![
             id(p.id),
-            id(p.tenant_id),
+            id(p.scope_id),
             text(&p.name),
             opt_text(p.description.as_deref()),
             text(&p.document),
@@ -326,15 +356,16 @@ impl AccessStore {
                 .await
                 .map_err(map_db_error)?;
         }
-        check_admin(tx.as_mut(), p.tenant_id, principal, true).await?;
+        check_admin(tx.as_mut(), p.scope_id, principal, true).await?;
         tx.commit_async().await.map_err(map_db_error)
     }
 
     /// Read policies and bindings in one transaction. Revoked rows remain available for CRUD.
-    pub async fn list_tenant_policies_and_bindings(
+    pub async fn list_scope_policies_and_bindings(
         &self,
-        tenant: Id,
+        scope_id: Id,
     ) -> Result<(Vec<AccessPolicyRecord>, Vec<AccessPolicyBindingRecord>), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = session
             .begin_async(snapshot_options(self.dialect))
@@ -342,15 +373,15 @@ impl AccessStore {
             .map_err(map_db_error)?;
         let ps = tx
             .fetch_all_async(
-                "SELECT * FROM vault_access_policy WHERE tenant_id = ?1 ORDER BY id",
-                options(&[id(tenant)]),
+                "SELECT * FROM vault_access_policy WHERE scope_id = ?1 ORDER BY id",
+                options(&[id(scope_id)]),
             )
             .await
             .map_err(map_db_error)?;
         let bs = tx
             .fetch_all_async(
-                "SELECT * FROM vault_access_policy_binding WHERE tenant_id = ?1 ORDER BY id",
-                options(&[id(tenant)]),
+                "SELECT * FROM vault_access_policy_binding WHERE scope_id = ?1 ORDER BY id",
+                options(&[id(scope_id)]),
             )
             .await
             .map_err(map_db_error)?;
@@ -362,17 +393,18 @@ impl AccessStore {
         Ok(result)
     }
 
-    /// Read a tenant-scoped policy.
+    /// Read a scope_id-scoped policy.
     pub async fn get_policy(
         &self,
-        tenant: Id,
+        scope_id: Id,
         policy: Id,
     ) -> Result<AccessPolicyRecord, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let r = session
             .fetch_first_async(
-                "SELECT * FROM vault_access_policy WHERE tenant_id = ?1 AND id = ?2",
-                options(&[id(tenant), id(policy)]),
+                "SELECT * FROM vault_access_policy WHERE scope_id = ?1 AND id = ?2",
+                options(&[id(scope_id), id(policy)]),
             )
             .await
             .map_err(map_db_error)?
@@ -387,6 +419,7 @@ impl AccessStore {
         expected: u64,
         principal: &vaelguard_access::PrincipalContext,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         validate_policy(p)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = session
@@ -394,56 +427,58 @@ impl AccessStore {
             .await
             .map_err(map_db_error)?;
         lock_policy_set(tx.as_mut()).await?;
-        check_admin(tx.as_mut(), p.tenant_id, principal, false).await?;
+        check_admin(tx.as_mut(), p.scope_id, principal, false).await?;
         let params = vec![
             text(&p.name),
             opt_text(p.description.as_deref()),
             text(&p.document),
             i64_p(p.priority),
             ts_p(p.updated_at)?,
-            id(p.tenant_id),
+            id(p.scope_id),
             id(p.id),
             u64_p(expected)?,
         ];
-        let n = tx.execute_async("UPDATE vault_access_policy SET name = ?1, description = ?2, document = ?3, priority = ?4, updated_at = ?5, row_version = row_version + 1 WHERE tenant_id = ?6 AND id = ?7 AND row_version = ?8 AND revoked_at IS NULL", options(&params)).await.map_err(map_db_error)?;
+        let n = tx.execute_async("UPDATE vault_access_policy SET name = ?1, description = ?2, document = ?3, priority = ?4, updated_at = ?5, row_version = row_version + 1 WHERE scope_id = ?6 AND id = ?7 AND row_version = ?8 AND revoked_at IS NULL", options(&params)).await.map_err(map_db_error)?;
         if n != 1 {
             return Err(StoreError::Conflict);
         }
-        check_admin(tx.as_mut(), p.tenant_id, principal, true).await?;
+        check_admin(tx.as_mut(), p.scope_id, principal, true).await?;
         tx.commit_async().await.map_err(map_db_error)
     }
 
     /// Soft revoke a policy and all its bindings atomically.
     pub async fn revoke_policy(
         &self,
-        tenant: Id,
+        scope_id: Id,
         policy: Id,
         expected: u64,
         now: Timestamp,
         principal: &vaelguard_access::PrincipalContext,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = session
             .begin_async(TxOptions::default())
             .await
             .map_err(map_db_error)?;
         lock_policy_set(tx.as_mut()).await?;
-        check_admin(tx.as_mut(), tenant, principal, false).await?;
-        let n = tx.execute_async("UPDATE vault_access_policy SET status = 'revoked', revoked_at = ?1, updated_at = ?2, row_version = row_version + 1 WHERE tenant_id = ?3 AND id = ?4 AND row_version = ?5 AND revoked_at IS NULL", options(&[ts_p(now)?, ts_p(now)?, id(tenant), id(policy), u64_p(expected)?])).await.map_err(map_db_error)?;
+        check_admin(tx.as_mut(), scope_id, principal, false).await?;
+        let n = tx.execute_async("UPDATE vault_access_policy SET status = 'revoked', revoked_at = ?1, updated_at = ?2, row_version = row_version + 1 WHERE scope_id = ?3 AND id = ?4 AND row_version = ?5 AND revoked_at IS NULL", options(&[ts_p(now)?, ts_p(now)?, id(scope_id), id(policy), u64_p(expected)?])).await.map_err(map_db_error)?;
         if n != 1 {
             return Err(StoreError::Conflict);
         }
-        tx.execute_async("UPDATE vault_access_policy_binding SET revoked_at = ?1, row_version = row_version + 1 WHERE tenant_id = ?2 AND policy_id = ?3 AND revoked_at IS NULL", options(&[ts_p(now)?, id(tenant), id(policy)])).await.map_err(map_db_error)?;
-        check_admin(tx.as_mut(), tenant, principal, true).await?;
+        tx.execute_async("UPDATE vault_access_policy_binding SET revoked_at = ?1, row_version = row_version + 1 WHERE scope_id = ?2 AND policy_id = ?3 AND revoked_at IS NULL", options(&[ts_p(now)?, id(scope_id), id(policy)])).await.map_err(map_db_error)?;
+        check_admin(tx.as_mut(), scope_id, principal, true).await?;
         tx.commit_async().await.map_err(map_db_error)
     }
 
-    /// Bind an existing live policy. Agent token identities must exist in this tenant.
+    /// Bind an existing live policy. Agent token identities must exist in this scope.
     pub async fn create_binding(
         &self,
         b: &AccessPolicyBindingRecord,
         principal: &vaelguard_access::PrincipalContext,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         validate_binding(b)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = session
@@ -451,13 +486,13 @@ impl AccessStore {
             .await
             .map_err(map_db_error)?;
         lock_policy_set(tx.as_mut()).await?;
-        check_admin(tx.as_mut(), b.tenant_id, principal, false).await?;
-        let n = tx.execute_async("UPDATE vault_access_policy SET updated_at = updated_at WHERE tenant_id = ?1 AND id = ?2 AND revoked_at IS NULL", options(&[id(b.tenant_id), id(b.policy_id)])).await.map_err(map_db_error)?;
+        check_admin(tx.as_mut(), b.scope_id, principal, false).await?;
+        let n = tx.execute_async("UPDATE vault_access_policy SET updated_at = updated_at WHERE scope_id = ?1 AND id = ?2 AND revoked_at IS NULL", options(&[id(b.scope_id), id(b.policy_id)])).await.map_err(map_db_error)?;
         if n != 1 {
             return Err(StoreError::NotFound);
         }
         if b.principal_kind == PrincipalKind::AgentToken {
-            let token = tx.fetch_first_async("SELECT id FROM vault_agent_token WHERE tenant_id = ?1 AND id = ?2 AND revoked_at IS NULL", options(&[id(b.tenant_id), opt_id(b.principal_id)])).await.map_err(map_db_error)?;
+            let token = tx.fetch_first_async("SELECT id FROM vault_agent_token WHERE scope_id = ?1 AND id = ?2 AND revoked_at IS NULL", options(&[id(b.scope_id), opt_id(b.principal_id)])).await.map_err(map_db_error)?;
             if token.is_none() {
                 return Err(StoreError::Invalid);
             }
@@ -465,32 +500,33 @@ impl AccessStore {
         tx.execute_async(INSERT_BINDING, options(&binding_params(b)?))
             .await
             .map_err(map_db_error)?;
-        check_admin(tx.as_mut(), b.tenant_id, principal, true).await?;
+        check_admin(tx.as_mut(), b.scope_id, principal, true).await?;
         tx.commit_async().await.map_err(map_db_error)
     }
 
     /// Soft revoke one binding with optimistic concurrency.
     pub async fn revoke_binding(
         &self,
-        tenant: Id,
+        scope_id: Id,
         policy: Id,
         binding: Id,
         expected: u64,
         now: Timestamp,
         principal: &vaelguard_access::PrincipalContext,
     ) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let mut tx = session
             .begin_async(TxOptions::default())
             .await
             .map_err(map_db_error)?;
         lock_policy_set(tx.as_mut()).await?;
-        check_admin(tx.as_mut(), tenant, principal, false).await?;
-        let n = tx.execute_async("UPDATE vault_access_policy_binding SET revoked_at = ?1, row_version = row_version + 1 WHERE tenant_id = ?2 AND policy_id = ?3 AND id = ?4 AND row_version = ?5 AND revoked_at IS NULL", options(&[ts_p(now)?, id(tenant), id(policy), id(binding), u64_p(expected)?])).await.map_err(map_db_error)?;
+        check_admin(tx.as_mut(), scope_id, principal, false).await?;
+        let n = tx.execute_async("UPDATE vault_access_policy_binding SET revoked_at = ?1, row_version = row_version + 1 WHERE scope_id = ?2 AND policy_id = ?3 AND id = ?4 AND row_version = ?5 AND revoked_at IS NULL", options(&[ts_p(now)?, id(scope_id), id(policy), id(binding), u64_p(expected)?])).await.map_err(map_db_error)?;
         if n != 1 {
             return Err(StoreError::Conflict);
         }
-        check_admin(tx.as_mut(), tenant, principal, true).await?;
+        check_admin(tx.as_mut(), scope_id, principal, true).await?;
         tx.commit_async().await.map_err(map_db_error)
     }
 }

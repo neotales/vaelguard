@@ -8,7 +8,7 @@ use neotales_dbapi::query::Query;
 use neotales_dbapi::{
     DbError, Pool, QueryOptions, Row, RowLimit, Session, Transaction, TxOptions, Value,
 };
-use vaelguard_core::{StoreError, StoreKind};
+use vaelguard_core::{StoreError, StoreFormat};
 
 use crate::dialect::SqlDialect;
 use crate::params::map_db_error;
@@ -47,8 +47,8 @@ pub trait VaultSessionProvider: Send + Sync {
     /// SQL dialect spoken by this backend (`Sqlite` or `Postgres`).
     fn dialect(&self) -> SqlDialect;
 
-    /// Vault operating topology (`Server`, `OfflineReplica`, or `LocalSingleUser`).
-    fn store_kind(&self) -> StoreKind;
+    /// Physical store topology (`vault_meta.store_format`: `LocalSqlite` vs `RemoteServer`).
+    fn store_format(&self) -> StoreFormat;
 
     /// Acquire a session ready for read queries or write/read transactions.
     ///
@@ -392,26 +392,26 @@ impl VaultWriteSession for GenericWriteSession {
 pub struct PoolVaultSessionProvider {
     pool: Arc<dyn Pool>,
     dialect: SqlDialect,
-    store_kind: StoreKind,
+    store_format: StoreFormat,
 }
 
 impl fmt::Debug for PoolVaultSessionProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PoolVaultSessionProvider")
             .field("dialect", &self.dialect)
-            .field("store_kind", &self.store_kind)
+            .field("store_format", &self.store_format)
             .finish_non_exhaustive()
     }
 }
 
 impl PoolVaultSessionProvider {
-    /// Wrap `pool` for `dialect` and `store_kind`.
+    /// Wrap `pool` for `dialect` and `store_format`.
     #[must_use]
-    pub fn new(pool: Arc<dyn Pool>, dialect: SqlDialect, store_kind: StoreKind) -> Self {
+    pub fn new(pool: Arc<dyn Pool>, dialect: SqlDialect, store_format: StoreFormat) -> Self {
         Self {
             pool,
             dialect,
-            store_kind,
+            store_format,
         }
     }
 
@@ -428,8 +428,8 @@ impl VaultSessionProvider for PoolVaultSessionProvider {
         self.dialect
     }
 
-    fn store_kind(&self) -> StoreKind {
-        self.store_kind
+    fn store_format(&self) -> StoreFormat {
+        self.store_format
     }
 
     async fn acquire_session(&self) -> Result<Box<dyn VaultWriteSession>, StoreError> {

@@ -1,22 +1,33 @@
-//! Database opening, Unix permissions (`0700`/`0600`), symlink/URI rejection, PRAGMA verification,
-//! migration execution, `vault_meta` checks, and crash-safe `VACUUM INTO` backups.
+//! Database opening, Unix permissions (`0700`/`0600`), symlink/URI rejection, PRAGMA
+//! verification, Mark 2 migration execution, `vault_meta` schema-family/format checks,
+//! built-in template seeding, local singleton bootstrap, and crash-safe `VACUUM INTO` backups.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::params::{map_db_error, text};
+use crate::params::{id, map_db_error, opt_id, opt_text, opt_ts_p, text, ts_p, u64_p};
 use crate::rows::row_to_audit;
-use neotales_dbapi::query::prelude::{Expr, Query, Select, Update};
+use crate::{SCHEMA_FAMILY, SqlDialect, StoreFormat, migrations_store_format};
+use neotales_dbapi::query::prelude::{Query, Select};
 use neotales_dbapi::{
-    DbError, ErrorKind, Pool as DbPool, QueryOptions, RowLimit, Session as DbSession, SqlitePool,
-    Value,
+    DbError, ErrorKind, QueryOptions, RowLimit, Session as DbSession, SqlitePool, Value,
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
-use vaelguard_core::{Id, StoreError, StoreKind};
+use vaelguard_core::{Id, StoreError, Vault, VaultKeyEpoch, VaultKeySlot, VaultScope};
 
-pub use crate::sqlite::migrations::{SUPPORTED_SCHEMA_VERSION, render_sqlite_schema};
+pub use crate::sqlite::migrations::SUPPORTED_SCHEMA_VERSION;
 use crate::sqlite::store_impl::SqliteVaultStore;
+
+/// Render the Mark 2 SQLite vault schema (tables + indexes + `vault_meta` seed) for `format`.
+///
+/// Returns `None` only if the fail-closed renderer returns `None` (never panics).
+#[must_use]
+pub fn render_sqlite_schema(format: StoreFormat) -> Option<String> {
+    vaelguard_migrations::drivers::sqlite::render_sqlite_schema(crate::migrations_store_format(
+        format,
+    ))
+}
 
 impl From<crate::sqlite::migrations::SqliteMigrationError> for OpenError {
     fn from(error: crate::sqlite::migrations::SqliteMigrationError) -> Self {
@@ -28,31 +39,39 @@ impl From<crate::sqlite::migrations::SqliteMigrationError> for OpenError {
     }
 }
 
-/// Apply or verify the vault schema on the default SQLite pool.
+/// Apply or verify the Mark 2 vault schema on the default SQLite pool.
 ///
 /// # Errors
 /// Returns [`OpenError::Migration`] on migration or ledger failure.
-pub async fn migrate(provider: &SqlitePoolProvider) -> Result<(), OpenError> {
-    vaelguard_migrations::drivers::sqlite::migrate(provider)
+pub async fn migrate(provider: &SqlitePoolProvider, format: StoreFormat) -> Result<(), OpenError> {
+    vaelguard_migrations::drivers::sqlite::migrate(provider, migrations_store_format(format))
         .await
         .map_err(Into::into)
 }
 
-/// Apply or verify the vault schema on an existing SQLite pool.
+/// Apply or verify the Mark 2 vault schema on an existing SQLite pool.
 ///
 /// # Errors
 /// Returns [`OpenError::Migration`] on migration or ledger failure.
-pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), OpenError> {
-    vaelguard_migrations::drivers::sqlite::migrate_with_pool(provider)
-        .await
-        .map_err(Into::into)
+pub async fn migrate_with_pool(
+    provider: &dyn SqlitePool,
+    format: StoreFormat,
+) -> Result<(), OpenError> {
+    vaelguard_migrations::drivers::sqlite::migrate_with_pool(
+        provider,
+        migrations_store_format(format),
+    )
+    .await
+    .map_err(Into::into)
 }
 
 /// Options controlling how [`open_with_options`] opens and manages a SQLite vault database.
 #[derive(Debug, Clone)]
 pub struct OpenOptions {
-    /// Expected operating topology (`Server`, `OfflineReplica`, or `LocalSingleUser`).
-    pub store_kind: StoreKind,
+    /// Physical store topology (`vault_meta.store_format`). SQLite supports both
+    /// [`StoreFormat::LocalSqlite`] (one vault/scope per file) and
+    /// [`StoreFormat::RemoteServer`] (single-instance multi-vault server backend).
+    pub store_format: StoreFormat,
     /// When `true`, disables automatic `PRAGMA wal_checkpoint(TRUNCATE)` so Litestream manages WAL.
     pub litestream_managed: bool,
     /// Maximum pool connections (`5` default).
@@ -64,7 +83,7 @@ pub struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
-            store_kind: StoreKind::Server,
+            store_format: StoreFormat::LocalSqlite,
             litestream_managed: false,
             max_connections: 5,
             busy_timeout: Duration::from_secs(5),
@@ -79,9 +98,9 @@ pub enum OpenError {
     Database(DbError),
     /// Migration ledger mismatch or untracked conflicting objects.
     Migration(neotales_migration_sqlite::Error),
-    /// `vault_meta` row is missing or malformed.
+    /// `vault_meta` row is missing, is not `schema_family = 'vgmk2'`, or is otherwise malformed.
     CorruptSchema,
-    /// Existing database `store_kind` does not match requested [`OpenOptions::store_kind`].
+    /// Existing database `store_format` does not match requested [`OpenOptions::store_format`].
     StoreModeMismatch,
     /// Database schema version is newer than [`SUPPORTED_SCHEMA_VERSION`].
     UnsupportedSchemaVersion {
@@ -90,6 +109,8 @@ pub enum OpenError {
         /// Persisted `min_reader_version`.
         min_reader_version: i64,
     },
+    /// Built-in `vault_secret_template` seeding failed.
+    Seed(StoreError),
     /// Supplied path is empty, uses a `file:` URI, or traverses a symlink.
     InvalidPath,
 }
@@ -100,7 +121,7 @@ impl fmt::Display for OpenError {
             Self::Database(e) => write!(f, "database error: {e}"),
             Self::Migration(e) => write!(f, "migration error: {e}"),
             Self::CorruptSchema => f.write_str("corrupt vault_meta schema header"),
-            Self::StoreModeMismatch => f.write_str("vault store_kind mismatch"),
+            Self::StoreModeMismatch => f.write_str("vault store_format mismatch"),
             Self::UnsupportedSchemaVersion {
                 schema_version,
                 min_reader_version,
@@ -108,6 +129,7 @@ impl fmt::Display for OpenError {
                 f,
                 "unsupported vault schema version (schema={schema_version}, min_reader={min_reader_version})"
             ),
+            Self::Seed(e) => write!(f, "template seed error: {e}"),
             Self::InvalidPath => f.write_str("invalid or symlinked SQLite path"),
         }
     }
@@ -291,8 +313,8 @@ pub(crate) fn prepare_non_unix_sqlite_path(path: &Path) -> Result<(), OpenError>
 }
 
 /// Enforce mandatory session PRAGMAs (`foreign_keys`, `recursive_triggers`, `secure_delete`,
-/// `journal_mode`, `synchronous`, `wal_autocheckpoint`, `busy_timeout`) and assert active enforcement
-/// before returning a session.
+/// `journal_mode`, `synchronous`, `wal_autocheckpoint`, `busy_timeout`) and assert active
+/// enforcement before returning a session.
 pub(crate) async fn configure_session(
     session: &mut dyn DbSession,
     is_disk: bool,
@@ -416,31 +438,15 @@ pub(crate) fn verify_ram_pragmas_on_conn(conn: &rusqlite::Connection) -> Result<
     Ok(())
 }
 
-async fn vault_meta_table_exists(session: &mut dyn DbSession) -> Result<bool, OpenError> {
-    let query = Select::from_table("sqlite_master")
-        .select_expr(1_i64)
-        .where_eq("type", "table")
-        .where_eq("name", "vault_meta")
-        .render(neotales_dbapi::Dialect::Sqlite)
-        .map_err(OpenError::Database)?;
-    let row = session
-        .fetch_first_async(
-            query.sql(),
-            QueryOptions::new()
-                .bind_all(query.parameters())
-                .limit(RowLimit::new(1, 64).map_err(OpenError::Database)?),
-        )
-        .await
-        .map_err(OpenError::Database)?;
-    Ok(row.is_some())
-}
-
-pub(crate) async fn verify_and_init_vault_meta(
+/// Verify the Mark 2 `vault_meta` header: `schema_family == 'vgmk2'`,
+/// `schema_version == SUPPORTED_SCHEMA_VERSION`, `min_reader_version <= SUPPORTED_SCHEMA_VERSION`,
+/// and `store_format` matching `requested_format`. Pre-Mark-2 (`vaelguard-vault/v1`) or unknown
+/// schema families fail closed with [`OpenError::CorruptSchema`].
+pub(crate) async fn verify_mark2_vault_meta(
     pool: &dyn SqlitePool,
-    requested_kind: StoreKind,
+    requested_format: StoreFormat,
     is_disk: bool,
     litestream_managed: bool,
-    allow_initial_mode_set: bool,
 ) -> Result<(), OpenError> {
     let mut session = pool
         .acquire_sqlite_async()
@@ -449,9 +455,13 @@ pub(crate) async fn verify_and_init_vault_meta(
     configure_session(&mut *session, is_disk, litestream_managed)
         .await
         .map_err(OpenError::Database)?;
-    // Read-only check first so pure unlock / read opens never execute a write transaction.
     let query = Select::from_table("vault_meta")
-        .select(["schema_version", "min_reader_version", "store_kind"])
+        .select([
+            "schema_family",
+            "schema_version",
+            "min_reader_version",
+            "store_format",
+        ])
         .where_eq("singleton", 1_i64)
         .render(neotales_dbapi::Dialect::Sqlite)
         .map_err(OpenError::Database)?;
@@ -466,66 +476,217 @@ pub(crate) async fn verify_and_init_vault_meta(
         .map_err(OpenError::Database)?
         .ok_or(OpenError::CorruptSchema)?;
 
+    let schema_family: String = row
+        .read("schema_family")
+        .map_err(|_| OpenError::CorruptSchema)?;
+    if schema_family != SCHEMA_FAMILY {
+        return Err(OpenError::CorruptSchema);
+    }
     let schema_version: i64 = row
         .read("schema_version")
         .map_err(|_| OpenError::CorruptSchema)?;
     let min_reader_version: i64 = row
         .read("min_reader_version")
         .map_err(|_| OpenError::CorruptSchema)?;
-    let persisted_kind_str: String = row
-        .read("store_kind")
-        .map_err(|_| OpenError::CorruptSchema)?;
-    let persisted_kind =
-        StoreKind::parse(&persisted_kind_str).map_err(|_| OpenError::CorruptSchema)?;
-
     if schema_version > SUPPORTED_SCHEMA_VERSION || min_reader_version > SUPPORTED_SCHEMA_VERSION {
         return Err(OpenError::UnsupportedSchemaVersion {
             schema_version,
             min_reader_version,
         });
     }
-
-    if persisted_kind != requested_kind {
-        if !allow_initial_mode_set {
-            return Err(OpenError::StoreModeMismatch);
-        }
-        let mut tx = session
-            .begin_immediate_async()
-            .await
-            .map_err(OpenError::Database)?;
-        let count = Select::from_table("vault")
-            .select(Expr::count_all().as_("cnt"))
-            .render(neotales_dbapi::Dialect::Sqlite)
-            .map_err(OpenError::Database)?;
-        let count_row = tx
-            .fetch_first_async(
-                count.sql(),
-                QueryOptions::new().limit(RowLimit::new(1, 128).map_err(OpenError::Database)?),
-            )
-            .await
-            .map_err(OpenError::Database)?
-            .ok_or(OpenError::CorruptSchema)?;
-        let vault_count: i64 = count_row
-            .read("cnt")
-            .map_err(|_| OpenError::CorruptSchema)?;
-        if vault_count > 0 {
-            return Err(OpenError::StoreModeMismatch);
-        }
-        let update = Update::table("vault_meta")
-            .set("store_kind", requested_kind.as_str())
-            .where_eq("singleton", 1_i64)
-            .render(neotales_dbapi::Dialect::Sqlite)
-            .map_err(OpenError::Database)?;
-        tx.execute_async(
-            update.sql(),
-            QueryOptions::new().bind_all(update.parameters()),
-        )
-        .await
-        .map_err(OpenError::Database)?;
-        tx.commit_async().await.map_err(OpenError::Database)?;
+    if schema_version != SUPPORTED_SCHEMA_VERSION {
+        return Err(OpenError::CorruptSchema);
+    }
+    let persisted_format_str: String = row
+        .read("store_format")
+        .map_err(|_| OpenError::CorruptSchema)?;
+    let persisted_format =
+        StoreFormat::parse(&persisted_format_str).map_err(|_| OpenError::CorruptSchema)?;
+    if persisted_format != requested_format {
+        return Err(OpenError::StoreModeMismatch);
     }
 
     Ok(())
+}
+
+/// Idempotently seed the 9 built-in `vault_secret_template` definitions on an open SQLite pool.
+async fn seed_builtin_templates_on_pool(
+    pool: &dyn SqlitePool,
+    is_disk: bool,
+    litestream_managed: bool,
+) -> Result<(), OpenError> {
+    let mut session = pool
+        .acquire_sqlite_async()
+        .await
+        .map_err(OpenError::Database)?;
+    configure_session(&mut *session, is_disk, litestream_managed)
+        .await
+        .map_err(OpenError::Database)?;
+    let tx = session
+        .begin_immediate_async()
+        .await
+        .map_err(OpenError::Database)?;
+    let mut dialect_tx = crate::provider::DialectTx::from_transaction(SqlDialect::Sqlite, tx);
+    crate::tx_helpers::seed_builtin_templates(&mut dialect_tx)
+        .await
+        .map_err(OpenError::Seed)?;
+    dialect_tx.commit_async().await.map_err(OpenError::Database)
+}
+
+/// Materialized bootstrap for a [`StoreFormat::LocalSqlite`] database: the sole instance
+/// `vault_scope` (`flavor = 'user'`), the sole `vault` row, its initial key epochs, and its
+/// initial key slots. Inserted in one transaction inside [`bootstrap_local_sqlite`].
+#[derive(Debug, Clone)]
+pub struct LocalSqliteBootstrap {
+    /// The sole `vault_scope` row (must carry `flavor = 'user'`).
+    pub scope: VaultScope,
+    /// The sole `vault` row.
+    pub vault: Vault,
+    /// Initial `vault_key_epoch` rows (including the vault's `current_inner_key_id` row).
+    pub epochs: Vec<VaultKeyEpoch>,
+    /// Initial `vault_key_slot` rows.
+    pub slots: Vec<VaultKeySlot>,
+}
+
+/// Initialize the sole `vault_scope` (`flavor = 'user'`) and sole `vault` row (plus initial
+/// key epochs and slots) inside one transaction for a local SQLite store.
+///
+/// # Errors
+/// Returns [`StoreError`] on a non-`user` scope flavor, a validation failure, or a
+/// database/constraint error (the schema `singleton` constraint makes a second scope or vault
+/// impossible at the SQL-engine level).
+#[allow(clippy::too_many_lines)]
+pub async fn bootstrap_local_sqlite(
+    pool: &dyn SqlitePool,
+    is_disk: bool,
+    litestream_managed: bool,
+    bootstrap: &LocalSqliteBootstrap,
+) -> Result<(), StoreError> {
+    if bootstrap.scope.flavor != vaelguard_core::InstanceFlavor::User {
+        return Err(StoreError::Invalid);
+    }
+    if bootstrap.scope.id == vaelguard_core::ROOT_UUID
+        || bootstrap.vault.scope_id != bootstrap.scope.id
+    {
+        return Err(StoreError::Invalid);
+    }
+    let mut session = pool.acquire_sqlite_async().await.map_err(map_db_error)?;
+    configure_session(&mut *session, is_disk, litestream_managed)
+        .await
+        .map_err(map_db_error)?;
+    let mut tx = session
+        .begin_immediate_async()
+        .await
+        .map_err(map_db_error)?;
+
+    let scope = &bootstrap.scope;
+    let scope_params = [
+        id(scope.id),
+        text(scope.flavor.as_str()),
+        text(scope.status.as_str()),
+        ts_p(scope.created_at)?,
+        ts_p(scope.updated_at)?,
+        u64_p(scope.row_version)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault_scope (id, flavor, status, created_at, updated_at, row_version) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        QueryOptions::new().bind_all(&scope_params),
+    )
+    .await
+    .map_err(map_db_error)?;
+
+    let vault = &bootstrap.vault;
+    let vault_params = [
+        id(vault.id),
+        id(vault.scope_id),
+        text(vault.slug.as_str()),
+        text(&vault.name),
+        opt_text(vault.description.as_deref()),
+        text(vault.vault_kind.as_str()),
+        text(vault.encryption_mode.as_str()),
+        id(vault.current_inner_key_id),
+        opt_id(vault.current_outer_key_id),
+        crate::params::bool_p(vault.rekey_required),
+        u64_p(vault.sync_seq)?,
+        ts_p(vault.created_at)?,
+        ts_p(vault.updated_at)?,
+        opt_ts_p(vault.deleted_at)?,
+        u64_p(vault.row_version)?,
+    ];
+    tx.execute_async(
+        "INSERT INTO vault (id, scope_id, slug, name, description, vault_kind, encryption_mode, \
+         current_inner_key_id, current_outer_key_id, rekey_required, sync_seq, created_at, \
+         updated_at, deleted_at, row_version) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        QueryOptions::new().bind_all(&vault_params),
+    )
+    .await
+    .map_err(map_db_error)?;
+
+    for epoch in &bootstrap.epochs {
+        let params = [
+            id(epoch.vault_id),
+            id(epoch.id),
+            text(epoch.layer.as_str()),
+            u64_p(epoch.epoch)?,
+            ts_p(epoch.created_at)?,
+            opt_ts_p(epoch.retired_at)?,
+        ];
+        tx.execute_async(
+            "INSERT INTO vault_key_epoch (vault_id, id, layer, epoch, created_at, retired_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    }
+
+    for slot in &bootstrap.slots {
+        let params = [
+            id(slot.vault_id),
+            id(slot.id),
+            id(slot.key_id),
+            text(slot.layer.as_str()),
+            u64_p(slot.epoch)?,
+            text(slot.principal_kind.as_str()),
+            id(slot.principal_id),
+            opt_id(slot.recipient_key_id),
+            crate::params::bytes(&slot.wrapped_key),
+            text(slot.status.as_str()),
+            opt_ts_p(slot.expires_at)?,
+            ts_p(slot.created_at)?,
+            ts_p(slot.updated_at)?,
+            opt_ts_p(slot.revoked_at)?,
+            u64_p(slot.row_version)?,
+        ];
+        tx.execute_async(
+            "INSERT INTO vault_key_slot (vault_id, id, key_id, layer, epoch, principal_kind, \
+             principal_id, recipient_key_id, wrapped_key, status, expires_at, created_at, \
+             updated_at, revoked_at, row_version) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            QueryOptions::new().bind_all(&params),
+        )
+        .await
+        .map_err(map_db_error)?;
+    }
+
+    tx.commit_async().await.map_err(map_db_error)
+}
+
+/// Alias for [`bootstrap_local_sqlite`]: initialize the sole local scope and vault
+/// (plus initial key epochs and slots) inside one transaction.
+///
+/// # Errors
+/// Returns [`StoreError`] on validation or database/constraint failure; see
+/// [`bootstrap_local_sqlite`].
+pub async fn bootstrap_local_singleton(
+    pool: &dyn SqlitePool,
+    is_disk: bool,
+    litestream_managed: bool,
+    bootstrap: &LocalSqliteBootstrap,
+) -> Result<(), StoreError> {
+    bootstrap_local_sqlite(pool, is_disk, litestream_managed, bootstrap).await
 }
 
 /// Open or create a SQLite vault store at `path` with default [`OpenOptions`].
@@ -541,7 +702,7 @@ pub async fn open(path: impl Into<PathBuf>) -> Result<SqliteVaultStore, OpenErro
 ///
 /// # Errors
 /// Returns [`OpenError`] on invalid/symlinked paths, permission errors, migration conflicts,
-/// `vault_meta` mode mismatches, or unsupported schema versions.
+/// `vault_meta` format mismatches, or unsupported schema versions.
 pub async fn open_with_options(
     path: impl Into<PathBuf>,
     options: OpenOptions,
@@ -568,36 +729,26 @@ pub async fn open_with_options(
     let provider = SqlitePoolProvider::connect(cfg)
         .await
         .map_err(OpenError::Database)?;
-    let vault_meta_existed = {
-        let mut session = provider
-            .acquire_async()
-            .await
-            .map_err(OpenError::Database)?;
-        configure_session(&mut *session, is_disk, options.litestream_managed)
-            .await
-            .map_err(OpenError::Database)?;
-        vault_meta_table_exists(&mut *session).await?
-    };
-    migrate(&provider).await?;
-    verify_and_init_vault_meta(
+    migrate(&provider, options.store_format).await?;
+    verify_mark2_vault_meta(
         &provider,
-        options.store_kind,
+        options.store_format,
         is_disk,
         options.litestream_managed,
-        !vault_meta_existed,
     )
     .await?;
+    seed_builtin_templates_on_pool(&provider, is_disk, options.litestream_managed).await?;
 
     Ok(SqliteVaultStore::with_options(
         provider,
-        options.store_kind,
+        options.store_format,
         is_disk,
         options.litestream_managed,
     ))
 }
 
 /// Adopt an already-connected SQLite pool (e.g., shared with `auth_*` in single-DB mode),
-/// apply the `"vault"` migration, and initialize/verify `vault_meta`.
+/// apply the `"vault"` Mark 2 migration, and verify/seed `vault_meta` and built-in templates.
 ///
 /// # Errors
 /// Returns [`OpenError`] on migration, PRAGMA, or `vault_meta` errors.
@@ -606,25 +757,18 @@ pub async fn open_with_pool<P: SqlitePool>(
     options: OpenOptions,
     is_disk: bool,
 ) -> Result<SqliteVaultStore<P>, OpenError> {
-    let vault_meta_existed = {
-        let mut session = pool.acquire_async().await.map_err(OpenError::Database)?;
-        configure_session(&mut *session, is_disk, options.litestream_managed)
-            .await
-            .map_err(OpenError::Database)?;
-        vault_meta_table_exists(&mut *session).await?
-    };
-    migrate_with_pool(&pool).await?;
-    verify_and_init_vault_meta(
+    migrate_with_pool(&pool, options.store_format).await?;
+    verify_mark2_vault_meta(
         &pool,
-        options.store_kind,
+        options.store_format,
         is_disk,
         options.litestream_managed,
-        !vault_meta_existed,
     )
     .await?;
+    seed_builtin_templates_on_pool(&pool, is_disk, options.litestream_managed).await?;
     Ok(SqliteVaultStore::with_options(
         pool,
-        options.store_kind,
+        options.store_format,
         is_disk,
         options.litestream_managed,
     ))
@@ -702,12 +846,8 @@ async fn run_staged_backup(
             .map_err(|_| StoreError::Store)?;
     }
 
-    // Verify backup integrity, foreign keys, vault_meta, and vault_audit hash chains synchronously
-    // on a dedicated read-only rusqlite handle and close it explicitly before renaming (avoids
-    // sqlx::SqlitePool async-drop sharing violations on Windows).
     verify_staged_backup_sync(staging_file)?;
 
-    // Windows FlushFileBuffers requires a handle opened with write access.
     std::fs::OpenOptions::new()
         .write(true)
         .open(staging_file)
@@ -869,6 +1009,16 @@ async fn verify_session_integrity_and_audit(
     if meta != Value::I64(1) {
         return Err(StoreError::CorruptSchema);
     }
+    let family = check_sess
+        .fetch_scalar_async(
+            "SELECT schema_family FROM vault_meta WHERE singleton = 1",
+            QueryOptions::new(),
+        )
+        .await
+        .map_err(map_db_error)?;
+    if family != Value::Text(SCHEMA_FAMILY.to_owned()) {
+        return Err(StoreError::CorruptSchema);
+    }
     verify_backup_audit_chains(check_sess).await
 }
 
@@ -929,144 +1079,6 @@ async fn verify_backup_audit_chains(session: &mut dyn DbSession) -> Result<(), S
             break;
         }
     }
-    Ok(())
-}
-
-/// Batch of re-sealed FIPS `VG01` envelopes applied atomically inside a single SQLite transaction
-/// when upgrading a legacy plaintext `.vgdb` to `VGDB1` `FIPS_MODE`.
-#[derive(Debug, Default)]
-pub struct FipsResealBatch {
-    /// Optional updated `(slot_id, factor_manifest, wrapped_local_mk)` for the active unlock slot.
-    pub active_slot_seal: Option<(vaelguard_core::Id, Vec<u8>, Vec<u8>)>,
-    /// Updated `(key_slot_id, wrapped_dek)` pairs.
-    pub key_slot_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
-    /// Updated `(folder_id, label_cipher)` pairs.
-    pub folder_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
-    /// Updated `(secret_id, metadata_cipher)` pairs.
-    pub secret_meta_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
-    /// Updated `(version_id, ciphertext)` pairs.
-    pub version_updates: Vec<(vaelguard_core::Id, Vec<u8>)>,
-    /// Updated `(attachment_id, meta_cipher, blob_cipher)` triples.
-    pub attachment_updates: Vec<(vaelguard_core::Id, Vec<u8>, Vec<u8>)>,
-}
-
-/// Read all raw `vault_secret_versions` rows for `secret_id` (including revoked keys) strictly for
-/// in-place `VG01` envelope re-sealing during `seal_plaintext_vgdb`.
-///
-/// # Errors
-/// Returns [`StoreError::Store`] or [`StoreError::Corrupt`] on DB or row decode errors.
-pub async fn list_raw_secret_versions_for_reseal(
-    pool: &crate::sqlite::ram_pool::VaultSqlitePool,
-    tenant_id: vaelguard_core::Id,
-    vault_id: vaelguard_core::Id,
-    secret_id: vaelguard_core::Id,
-) -> Result<Vec<vaelguard_core::VaultSecretVersion>, StoreError> {
-    let mut session = pool
-        .acquire_sqlite_async()
-        .await
-        .map_err(|_| StoreError::Store)?;
-    let params = [
-        crate::params::id(tenant_id),
-        crate::params::id(vault_id),
-        crate::params::id(secret_id),
-    ];
-    let rows = session
-        .fetch_all_async(
-            "SELECT * FROM vault_secret_versions WHERE tenant_id = ? AND vault_id = ? AND item_id = ? ORDER BY version_num ASC",
-            QueryOptions::new()
-                .bind_all(&params)
-                .limit(RowLimit::new(4096, 64 * 1024 * 1024).map_err(map_db_error)?),
-        )
-        .await
-        .map_err(map_db_error)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in &rows {
-        out.push(crate::rows::row_to_secret_version(row)?);
-    }
-    Ok(out)
-}
-
-/// Apply a [`FipsResealBatch`] atomically in a single `BEGIN IMMEDIATE` transaction.
-///
-/// # Errors
-/// Returns [`StoreError::Store`] if acquiring a session, executing any update, or committing fails.
-pub async fn apply_fips_reseal_batch(
-    pool: &crate::sqlite::ram_pool::VaultSqlitePool,
-    batch: FipsResealBatch,
-) -> Result<(), StoreError> {
-    let mut session = pool
-        .acquire_sqlite_async()
-        .await
-        .map_err(|_| StoreError::Store)?;
-    let mut tx = session
-        .begin_immediate_async()
-        .await
-        .map_err(|_| StoreError::Store)?;
-
-    if let Some((sid, new_manifest, new_wrapped)) = batch.active_slot_seal {
-        let params = [
-            crate::params::bytes(&new_manifest),
-            crate::params::bytes(&new_wrapped),
-            crate::params::id(sid),
-        ];
-        tx.execute_async(
-            "UPDATE vault_local_unlock_slot SET factor_manifest = ?, wrapped_local_mk = ? WHERE id = ?",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(|_| StoreError::Store)?;
-    }
-    for (ks_id, wrapped) in batch.key_slot_updates {
-        let params = [crate::params::bytes(&wrapped), crate::params::id(ks_id)];
-        tx.execute_async(
-            "UPDATE vault_key_slot SET wrapped_dek = ? WHERE id = ?",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(|_| StoreError::Store)?;
-    }
-    for (fid, label_cipher) in batch.folder_updates {
-        let params = [crate::params::bytes(&label_cipher), crate::params::id(fid)];
-        tx.execute_async(
-            "UPDATE vault_folder SET label_cipher = ? WHERE id = ?",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(|_| StoreError::Store)?;
-    }
-    for (sid, meta_cipher) in batch.secret_meta_updates {
-        let params = [crate::params::bytes(&meta_cipher), crate::params::id(sid)];
-        tx.execute_async(
-            "UPDATE vault_secrets SET metadata_cipher = ? WHERE id = ?",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(|_| StoreError::Store)?;
-    }
-    for (vid, ct) in batch.version_updates {
-        let params = [crate::params::bytes(&ct), crate::params::id(vid)];
-        tx.execute_async(
-            "UPDATE vault_secret_versions SET ciphertext = ? WHERE id = ?",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(|_| StoreError::Store)?;
-    }
-    for (aid, meta_c, blob_c) in batch.attachment_updates {
-        let params = [
-            crate::params::bytes(&meta_c),
-            crate::params::bytes(&blob_c),
-            crate::params::id(aid),
-        ];
-        tx.execute_async(
-            "UPDATE vault_secret_files SET meta_cipher = ?, blob_cipher = ? WHERE id = ?",
-            QueryOptions::new().bind_all(&params),
-        )
-        .await
-        .map_err(|_| StoreError::Store)?;
-    }
-
-    tx.commit_async().await.map_err(|_| StoreError::Store)?;
     Ok(())
 }
 
@@ -1157,19 +1169,24 @@ mod tests {
             SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
                 .await
                 .expect("connect memory");
-        let result: Result<(), OpenError> = crate::sqlite::migrations::migrate(&provider).await;
+        let result: Result<(), OpenError> =
+            crate::sqlite::migrations::migrate(&provider, StoreFormat::RemoteServer).await;
         result.expect("migrate");
         let result: Result<(), OpenError> =
-            crate::sqlite::migrations::migrate_with_pool(&provider).await;
+            crate::sqlite::migrations::migrate_with_pool(&provider, StoreFormat::RemoteServer)
+                .await;
         result.expect("verify ledger");
-        let result: Result<(), OpenError> = crate::sqlite::migrate(&provider).await;
+        let result: Result<(), OpenError> =
+            crate::sqlite::migrate(&provider, StoreFormat::RemoteServer).await;
         result.expect("root migrate");
-        let result: Result<(), OpenError> = crate::sqlite::migrate_with_pool(&provider).await;
+        let result: Result<(), OpenError> =
+            crate::sqlite::migrate_with_pool(&provider, StoreFormat::RemoteServer).await;
         result.expect("root verify ledger");
     }
 
     #[tokio::test]
     async fn configure_session_enables_recursive_triggers() {
+        use neotales_dbapi::Pool as _;
         let provider =
             SqlitePoolProvider::connect(SqliteConfig::new(":memory:").max_connections(1))
                 .await

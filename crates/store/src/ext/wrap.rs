@@ -1,8 +1,8 @@
-//! Tenant-scoped, single-use wrapped-response persistence.
+//! Scope-scoped, single-use wrapped-response persistence.
 //!
 //! Only a SHA-256 digest of the raw `vgw_` token is stored. The payload is an opaque `VG01`
 //! ciphertext bound by [`ContextAad::wrapped_response`](vaelguard_seal::ContextAad::wrapped_response)
-//! to the tenant, wrap row, and the row revision observed before consumption. Consuming a row
+//! to the scope, wrap row, and the row revision observed before consumption. Consuming a row
 //! is one conditional write inside the extension write transaction; a replay sees
 //! `consumed_at` set and is indistinguishable from an unknown or expired token.
 #![allow(clippy::missing_errors_doc)]
@@ -15,7 +15,7 @@ use neotales_dbapi::{Dialect, Executor as _, Parameter, Pool, QueryOptions, Row,
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::sync::Arc;
-use vaelguard_core::{Id, StoreError, Timestamp, validate_uuid_v7};
+use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
 use zeroize::Zeroizing;
 
 /// Raw wrapped-response token prefix.
@@ -43,8 +43,8 @@ const MIN_ENVELOPE_BYTES: usize = 73;
 pub struct WrappedResponse {
     /// Row UUID.
     pub id: Id,
-    /// Tenant boundary.
-    pub tenant_id: Id,
+    /// Scope boundary.
+    pub scope_id: Id,
     /// SHA-256 of the raw `vgw_` token.
     pub token_digest: [u8; 32],
     /// Active server KEK identifier used by the envelope header.
@@ -69,7 +69,7 @@ impl std::fmt::Debug for WrappedResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WrappedResponse")
             .field("id", &self.id)
-            .field("tenant_id", &self.tenant_id)
+            .field("scope_id", &self.scope_id)
             .field("kek_id", &self.kek_id)
             .field("row_version", &self.row_version)
             .finish_non_exhaustive()
@@ -94,8 +94,8 @@ pub struct WrappedResponseMeta {
 pub struct SealedWrappedResponse {
     /// Row UUID.
     pub id: Id,
-    /// Tenant boundary.
-    pub tenant_id: Id,
+    /// Scope boundary.
+    pub scope_id: Id,
     /// Wrapping KEK identifier.
     pub kek_id: String,
     /// Sealed canonical JSON payload.
@@ -123,8 +123,8 @@ impl std::fmt::Debug for SealedWrappedResponse {
 pub struct ConsumedWrappedResponse {
     /// Row UUID.
     pub id: Id,
-    /// Tenant boundary.
-    pub tenant_id: Id,
+    /// Scope boundary.
+    pub scope_id: Id,
     /// Wrapping KEK identifier.
     pub kek_id: String,
     /// Sealed canonical JSON payload, opened by the caller.
@@ -152,6 +152,7 @@ impl std::fmt::Debug for ConsumedWrappedResponse {
 pub struct WrappedResponseStore {
     pool: Arc<dyn Pool>,
     dialect: Dialect,
+    store_format: StoreFormat,
 }
 
 fn options(params: &[Parameter]) -> QueryOptions {
@@ -160,7 +161,7 @@ fn options(params: &[Parameter]) -> QueryOptions {
 
 fn validate(row: &WrappedResponse) -> Result<(), StoreError> {
     if !validate_uuid_v7(row.id)
-        || row.tenant_id.is_nil()
+        || row.scope_id.is_nil()
         || row.kek_id.is_empty()
         || row.kek_id.len() > MAX_KEK_ID_BYTES
         || !row
@@ -197,7 +198,7 @@ fn row_to_meta(row: &Row) -> Result<WrappedResponseMeta, StoreError> {
 fn row_to_sealed(row: &Row) -> Result<SealedWrappedResponse, StoreError> {
     Ok(SealedWrappedResponse {
         id: read_id(row, "id")?,
-        tenant_id: read_id(row, "tenant_id")?,
+        scope_id: read_id(row, "scope_id")?,
         kek_id: row.read("kek_id").map_err(map_db_error)?,
         payload_cipher: row.read("payload_cipher").map_err(map_db_error)?,
         created_at: read_ts(row, "created_at")?,
@@ -209,7 +210,7 @@ fn row_to_sealed(row: &Row) -> Result<SealedWrappedResponse, StoreError> {
 fn row_to_consumed(row: &Row) -> Result<ConsumedWrappedResponse, StoreError> {
     Ok(ConsumedWrappedResponse {
         id: read_id(row, "id")?,
-        tenant_id: read_id(row, "tenant_id")?,
+        scope_id: read_id(row, "scope_id")?,
         kek_id: row.read("kek_id").map_err(map_db_error)?,
         payload_cipher: row.read("payload_cipher").map_err(map_db_error)?,
         created_at: read_ts(row, "created_at")?,
@@ -282,10 +283,31 @@ pub fn validate_wrap_http_json(bytes: &[u8]) -> bool {
 }
 
 impl WrappedResponseStore {
-    /// Construct from the vault pool, never the identity pool.
+    /// Construct from the vault pool, never the identity pool (remote-server topology).
     #[must_use]
     pub fn new(pool: Arc<dyn Pool>, dialect: Dialect) -> Self {
-        Self { pool, dialect }
+        Self::with_store_format(pool, dialect, StoreFormat::RemoteServer)
+    }
+
+    /// Construct with an explicit store format. Operations on
+    /// [`StoreFormat::LocalSqlite`] fail with [`StoreError::Unsupported`].
+    #[must_use]
+    pub fn with_store_format(
+        pool: Arc<dyn Pool>,
+        dialect: Dialect,
+        store_format: StoreFormat,
+    ) -> Self {
+        Self {
+            pool,
+            dialect,
+            store_format,
+        }
+    }
+
+    /// Physical store topology carried by this handle.
+    #[must_use]
+    pub const fn store_format(&self) -> StoreFormat {
+        self.store_format
     }
 
     /// Native dialect.
@@ -298,17 +320,18 @@ impl WrappedResponseStore {
         let provider = crate::PoolVaultSessionProvider::new(
             Arc::clone(&self.pool),
             crate::SqlDialect::from_dbapi(self.dialect).ok_or(StoreError::Unsupported)?,
-            vaelguard_core::StoreKind::Server,
+            StoreFormat::RemoteServer,
         );
         crate::provider::acquire_dialect_session(&provider).await
     }
 
     /// Insert one sealed response at revision `0`.
     pub async fn insert_wrapped(&self, row: &WrappedResponse) -> Result<(), StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         validate(row)?;
         let params = [
             id(row.id),
-            id(row.tenant_id),
+            id(row.scope_id),
             bytes(&row.token_digest),
             text(&row.kek_id),
             bytes(&row.payload_cipher),
@@ -321,7 +344,7 @@ impl WrappedResponseStore {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         crate::tx_helpers::lock_vault_meta(&mut tx).await?;
         tx.execute_async(
-            "INSERT INTO vault_wrapped_response (id, tenant_id, token_digest, kek_id, payload_cipher, created_by_kind, created_by_id, created_at, expires_at, consumed_at, row_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 0)",
+            "INSERT INTO vault_wrapped_response (id, scope_id, token_digest, kek_id, payload_cipher, created_by_kind, created_by_id, created_at, expires_at, consumed_at, row_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, 0)",
             options(&params),
         )
         .await
@@ -332,14 +355,15 @@ impl WrappedResponseStore {
     /// Return non-secret metadata for the token digest, including consumed state.
     pub async fn lookup_by_digest(
         &self,
-        tenant: Id,
+        scope_id: Id,
         token_digest: &[u8; 32],
     ) -> Result<WrappedResponseMeta, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let row = session
             .fetch_first_async(
-                "SELECT id, created_at, expires_at, consumed_at FROM vault_wrapped_response WHERE tenant_id = ?1 AND token_digest = ?2",
-                options(&[id(tenant), bytes(token_digest)])
+                "SELECT id, created_at, expires_at, consumed_at FROM vault_wrapped_response WHERE scope_id = ?1 AND token_digest = ?2",
+                options(&[id(scope_id), bytes(token_digest)])
                     .limit(RowLimit::new(1, 4096).map_err(map_db_error)?),
             )
             .await
@@ -356,9 +380,10 @@ impl WrappedResponseStore {
     /// `row_version` is the pre-consume revision; open the payload AAD with exactly that value.
     pub async fn consume_by_digest(
         &self,
-        tenant: Id,
+        scope_id: Id,
         token_digest: &[u8; 32],
     ) -> Result<ConsumedWrappedResponse, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let mut session = self.write_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         crate::tx_helpers::lock_vault_meta(&mut tx).await?;
@@ -366,8 +391,8 @@ impl WrappedResponseStore {
         let now_p = ts_p(now)?;
         let row = tx
             .fetch_first_async(
-                "SELECT id, tenant_id, kek_id, payload_cipher, created_at, expires_at, row_version FROM vault_wrapped_response WHERE tenant_id = ?1 AND token_digest = ?2 AND consumed_at IS NULL AND expires_at > ?3",
-                options(&[id(tenant), bytes(token_digest), now_p.clone()])
+                "SELECT id, scope_id, kek_id, payload_cipher, created_at, expires_at, row_version FROM vault_wrapped_response WHERE scope_id = ?1 AND token_digest = ?2 AND consumed_at IS NULL AND expires_at > ?3",
+                options(&[id(scope_id), bytes(token_digest), now_p.clone()])
                     .limit(RowLimit::new(1, MAX_WRAP_CIPHER_BYTES + 4096).map_err(map_db_error)?),
             )
             .await
@@ -376,10 +401,10 @@ impl WrappedResponseStore {
         let consumed = row_to_consumed(&row)?;
         let updated = tx
             .execute_async(
-                "UPDATE vault_wrapped_response SET consumed_at = ?1, row_version = row_version + 1 WHERE tenant_id = ?2 AND token_digest = ?3 AND consumed_at IS NULL AND expires_at > ?4 AND row_version = ?5",
+                "UPDATE vault_wrapped_response SET consumed_at = ?1, row_version = row_version + 1 WHERE scope_id = ?2 AND token_digest = ?3 AND consumed_at IS NULL AND expires_at > ?4 AND row_version = ?5",
                 options(&[
                     now_p.clone(),
-                    id(tenant),
+                    id(scope_id),
                     bytes(token_digest),
                     now_p,
                     u64_p(consumed.row_version)?,
@@ -397,15 +422,16 @@ impl WrappedResponseStore {
     /// Keyset page of active rows for unlock verification and KEK rotation.
     pub async fn list_active_page(
         &self,
-        tenant: Id,
+        scope_id: Id,
         now: Timestamp,
         after: Option<Id>,
         limit: usize,
     ) -> Result<Vec<SealedWrappedResponse>, StoreError> {
+        super::ensure_remote_server(self.store_format)?;
         let capped = limit.clamp(1, 500);
         let mut q = Select::from_table("vault_wrapped_response")
             .select_all()
-            .where_eq("tenant_id", id(tenant).value().clone())
+            .where_eq("scope_id", id(scope_id).value().clone())
             .where_null("consumed_at")
             .where_gt("expires_at", ts_p(now)?.value().clone())
             .order_asc("id")
@@ -473,11 +499,11 @@ mod tests {
 
     #[test]
     fn token_digest_column_is_exact_and_never_returned_by_lookup() {
-        let tenant = Id::now_v7();
+        let scope_id = Id::now_v7();
         let source = "SELECT id, created_at, expires_at, consumed_at FROM vault_wrapped_response \
-                      WHERE tenant_id = ?1 AND token_digest = ?2";
+                      WHERE scope_id = ?1 AND token_digest = ?2";
         assert!(!source.contains("payload_cipher"));
         assert!(source.contains("consumed_at"));
-        assert!(!tenant.is_nil());
+        assert!(!scope_id.is_nil());
     }
 }

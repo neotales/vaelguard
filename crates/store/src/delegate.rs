@@ -9,386 +9,381 @@ macro_rules! delegate_vault_store {
     };
     (impl [$($gen:tt)*] for $ty:ty => $field:ident) => {
         #[::async_trait::async_trait]
+        #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
         impl <$($gen)*> ::vaelguard_core::VaultStore for $ty {
-            fn store_kind(&self) -> ::vaelguard_core::StoreKind {
-                self.$field.store_kind()
+            fn store_format(&self) -> ::vaelguard_core::StoreFormat {
+                self.$field.store_format()
             }
-            async fn upsert_encryption_policy(
-        &self,
-        policy: &::vaelguard_core::VaultEncryptionPolicy,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.upsert_encryption_policy(policy).await
+            async fn create_scope(&self, scope: &::vaelguard_core::VaultScope, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.create_scope(scope, audit).await
             }
-            async fn get_encryption_policy(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        scope_kind: ::vaelguard_core::PolicyScopeKind,
-        scope_id: ::vaelguard_core::Id,
-    ) -> Result<Option<::vaelguard_core::VaultEncryptionPolicy>, ::vaelguard_core::StoreError> {
-                self.$field.get_encryption_policy(tenant_id, scope_kind, scope_id).await
+            async fn get_scope(&self, scope_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultScope, ::vaelguard_core::StoreError> {
+                self.$field.get_scope(scope_id).await
             }
-            async fn create_vault(
-        &self,
-        vault: &::vaelguard_core::Vault,
-        initial_slots: &[::vaelguard_core::VaultKeySlot],
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.create_vault(vault, initial_slots, audit).await
+            async fn list_scopes(&self) -> Result<Vec<::vaelguard_core::VaultScope>, ::vaelguard_core::StoreError> {
+                self.$field.list_scopes().await
             }
-            async fn get_vault(&self, tenant_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::Vault, ::vaelguard_core::StoreError> {
-                self.$field.get_vault(tenant_id, vault_id).await
+            async fn update_scope(&self, scope: &::vaelguard_core::VaultScope, expected_row_version: u64, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.update_scope(scope, expected_row_version, audit).await
             }
-            async fn get_vault_by_slug(&self, tenant_id: ::vaelguard_core::Id, slug: &::vaelguard_core::VaultSlug)
-    -> Result<::vaelguard_core::Vault, ::vaelguard_core::StoreError> {
-                self.$field.get_vault_by_slug(tenant_id, slug).await
+            async fn set_scope_status(&self, scope_id: ::vaelguard_core::Id, status: ::vaelguard_core::ScopeStatus, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.set_scope_status(scope_id, status, expected_row_version, now, audit).await
             }
-            async fn list_vaults(&self, tenant_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::Vault>, ::vaelguard_core::StoreError> {
-                self.$field.list_vaults(tenant_id).await
+            async fn create_vault(&self, vault: &::vaelguard_core::Vault, initial_epochs: &[::vaelguard_core::VaultKeyEpoch], initial_slots: &[::vaelguard_core::VaultKeySlot], audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.create_vault(vault, initial_epochs, initial_slots, audit).await
             }
-            async fn trash_vault(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.trash_vault(tenant_id, vault_id, expected_row_version, now, audit).await
+            async fn get_vault(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::Vault, ::vaelguard_core::StoreError> {
+                self.$field.get_vault(scope_id, vault_id).await
             }
-            async fn rotate_vault_dek(&self, req: ::vaelguard_core::RotateVaultDekRequest) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.rotate_vault_dek(req).await
+            async fn get_vault_by_slug(&self, scope_id: ::vaelguard_core::Id, slug: &::vaelguard_core::VaultSlug) -> Result<::vaelguard_core::Vault, ::vaelguard_core::StoreError> {
+                self.$field.get_vault_by_slug(scope_id, slug).await
             }
-            async fn create_folder(
-        &self,
-        folder: &::vaelguard_core::VaultFolder,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.create_folder(folder, audit).await
+            async fn list_vaults(&self, scope_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::Vault>, ::vaelguard_core::StoreError> {
+                self.$field.list_vaults(scope_id).await
             }
-            async fn get_folder(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        folder_id: ::vaelguard_core::Id,
-    ) -> Result<::vaelguard_core::VaultFolder, ::vaelguard_core::StoreError> {
-                self.$field.get_folder(tenant_id, vault_id, folder_id).await
+            async fn update_vault(&self, vault: &::vaelguard_core::Vault, expected_row_version: u64, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.update_vault(vault, expected_row_version, audit).await
             }
-            async fn move_folder(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        folder_id: ::vaelguard_core::Id,
-        new_parent_id: Option<::vaelguard_core::Id>,
-        new_label_cipher: &[u8],
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.move_folder(tenant_id, vault_id, folder_id, new_parent_id, new_label_cipher, expected_row_version, now, audit).await
+            async fn trash_vault(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.trash_vault(scope_id, vault_id, expected_row_version, now, audit).await
             }
-            async fn trash_folder(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        folder_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.trash_folder(tenant_id, vault_id, folder_id, expected_row_version, now, audit).await
+            async fn restore_vault(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.restore_vault(scope_id, vault_id, expected_row_version, now, audit).await
             }
-            async fn list_folders(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        include_deleted: bool,
-    ) -> Result<Vec<::vaelguard_core::VaultFolder>, ::vaelguard_core::StoreError> {
-                self.$field.list_folders(tenant_id, vault_id, include_deleted).await
+            async fn create_key_epoch(&self, scope_id: ::vaelguard_core::Id, epoch: &::vaelguard_core::VaultKeyEpoch, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.create_key_epoch(scope_id, epoch, audit).await
+            }
+            async fn get_key_epoch(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultKeyEpoch, ::vaelguard_core::StoreError> {
+                self.$field.get_key_epoch(scope_id, vault_id, key_id).await
+            }
+            async fn list_key_epochs(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, include_retired: bool) -> Result<Vec<::vaelguard_core::VaultKeyEpoch>, ::vaelguard_core::StoreError> {
+                self.$field.list_key_epochs(scope_id, vault_id, include_retired).await
+            }
+            async fn retire_key_epoch(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.retire_key_epoch(scope_id, vault_id, key_id, now, audit).await
+            }
+            async fn upsert_key_slot(&self, scope_id: ::vaelguard_core::Id, slot: &::vaelguard_core::VaultKeySlot, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.upsert_key_slot(scope_id, slot, audit).await
+            }
+            async fn list_key_slots(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultKeySlot>, ::vaelguard_core::StoreError> {
+                self.$field.list_key_slots(scope_id, vault_id).await
+            }
+            async fn get_key_slot(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, slot_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultKeySlot, ::vaelguard_core::StoreError> {
+                self.$field.get_key_slot(scope_id, vault_id, slot_id).await
+            }
+            async fn revoke_key_slot(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, slot_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.revoke_key_slot(scope_id, vault_id, slot_id, expected_row_version, now, audit).await
+            }
+            async fn list_server_kek_slots(&self, scope_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultKeySlot>, ::vaelguard_core::StoreError> {
+                self.$field.list_server_kek_slots(scope_id).await
+            }
+            async fn rewrap_server_kek_slots(&self, scope_id: ::vaelguard_core::Id, updates: &[(::vaelguard_core::Id, u64, Vec<u8>)], now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.rewrap_server_kek_slots(scope_id, updates, now, audit).await
+            }
+            async fn upsert_icon(&self, scope_id: ::vaelguard_core::Id, icon: &::vaelguard_core::VaultIcon, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.upsert_icon(scope_id, icon, audit).await
+            }
+            async fn get_icon(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, icon_id: &str) -> Result<::vaelguard_core::VaultIcon, ::vaelguard_core::StoreError> {
+                self.$field.get_icon(scope_id, vault_id, icon_id).await
+            }
+            async fn list_icons(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultIcon>, ::vaelguard_core::StoreError> {
+                self.$field.list_icons(scope_id, vault_id).await
+            }
+            async fn delete_icon(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, icon_id: &str, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.delete_icon(scope_id, vault_id, icon_id, now, audit).await
+            }
+            async fn create_group(&self, scope_id: ::vaelguard_core::Id, group: &::vaelguard_core::VaultGroup, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.create_group(scope_id, group, audit).await
+            }
+            async fn get_group(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultGroup, ::vaelguard_core::StoreError> {
+                self.$field.get_group(scope_id, vault_id, group_id).await
+            }
+            async fn get_group_by_prefix(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, prefix: &::vaelguard_core::GroupPrefix) -> Result<::vaelguard_core::VaultGroup, ::vaelguard_core::StoreError> {
+                self.$field.get_group_by_prefix(scope_id, vault_id, prefix).await
+            }
+            async fn list_groups(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultGroup>, ::vaelguard_core::StoreError> {
+                self.$field.list_groups(scope_id, vault_id).await
+            }
+            async fn list_group_children(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, parent_id: Option<::vaelguard_core::Id>) -> Result<Vec<::vaelguard_core::VaultGroup>, ::vaelguard_core::StoreError> {
+                self.$field.list_group_children(scope_id, vault_id, parent_id).await
+            }
+            async fn update_group(&self, scope_id: ::vaelguard_core::Id, group: &::vaelguard_core::VaultGroup, expected_row_version: u64, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.update_group(scope_id, group, expected_row_version, audit).await
+            }
+            async fn move_group(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id, new_parent_id: Option<::vaelguard_core::Id>, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.move_group(scope_id, vault_id, group_id, new_parent_id, expected_row_version, now, audit).await
+            }
+            async fn delete_group(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.delete_group(scope_id, vault_id, group_id, expected_row_version, now, audit).await
+            }
+            async fn reorder_groups(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, parent_id: Option<::vaelguard_core::Id>, ordered_ids: &[::vaelguard_core::Id], now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.reorder_groups(scope_id, vault_id, parent_id, ordered_ids, now, audit).await
             }
             async fn create_secret(&self, req: ::vaelguard_core::CreateSecretRequest) -> Result<u64, ::vaelguard_core::StoreError> {
                 self.$field.create_secret(req).await
             }
-            async fn create_secret_with_passkey_index(
-        &self,
-        req: ::vaelguard_core::CreateSecretRequest,
-        passkey_index: Option<&::vaelguard_core::VaultPasskeyIndex>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.create_secret_with_passkey_index(req, passkey_index).await
+            async fn get_secret(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultSecret, ::vaelguard_core::StoreError> {
+                self.$field.get_secret(scope_id, vault_id, secret_id).await
             }
-            async fn get_secret(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<::vaelguard_core::VaultSecret, ::vaelguard_core::StoreError> {
-                self.$field.get_secret(tenant_id, vault_id, secret_id).await
+            async fn get_secret_by_key(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key: &::vaelguard_core::SecretKey) -> Result<::vaelguard_core::VaultSecret, ::vaelguard_core::StoreError> {
+                self.$field.get_secret_by_key(scope_id, vault_id, key).await
             }
-            async fn get_secret_by_path(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_kind: ::vaelguard_core::VaultSecretKind,
-        path: &::vaelguard_core::VaultPath,
-    ) -> Result<::vaelguard_core::VaultSecret, ::vaelguard_core::StoreError> {
-                self.$field.get_secret_by_path(tenant_id, vault_id, secret_kind, path).await
+            async fn list_secrets(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, include_trashed: bool) -> Result<Vec<::vaelguard_core::VaultSecret>, ::vaelguard_core::StoreError> {
+                self.$field.list_secrets(scope_id, vault_id, include_trashed).await
             }
-            async fn list_secrets(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        include_deleted: bool,
-    ) -> Result<Vec<::vaelguard_core::VaultSecret>, ::vaelguard_core::StoreError> {
-                self.$field.list_secrets(tenant_id, vault_id, include_deleted).await
+            async fn list_secrets_in_group(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, group_id: Option<::vaelguard_core::Id>, include_trashed: bool) -> Result<Vec<::vaelguard_core::VaultSecret>, ::vaelguard_core::StoreError> {
+                self.$field.list_secrets_in_group(scope_id, vault_id, group_id, include_trashed).await
             }
-            async fn put_secret_version(&self, req: ::vaelguard_core::PutSecretVersionRequest) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.put_secret_version(req).await
+            async fn update_secret(&self, req: ::vaelguard_core::UpdateSecretRequest) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.update_secret(req).await
             }
-            async fn put_secret_version_with_passkey_index(
-        &self,
-        req: ::vaelguard_core::PutSecretVersionRequest,
-        passkey_index: Option<&::vaelguard_core::VaultPasskeyIndex>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.put_secret_version_with_passkey_index(req, passkey_index).await
+            async fn update_secret_metadata(&self, req: ::vaelguard_core::UpdateSecretMetadataRequest) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.update_secret_metadata(req).await
             }
-            async fn get_secret_version(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        version_num: Option<u64>,
-    ) -> Result<::vaelguard_core::VaultSecretVersion, ::vaelguard_core::StoreError> {
-                self.$field.get_secret_version(tenant_id, vault_id, secret_id, version_num).await
+            async fn reorder_secrets(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, group_id: Option<::vaelguard_core::Id>, ordered_ids: &[::vaelguard_core::Id], now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.reorder_secrets(scope_id, vault_id, group_id, ordered_ids, now, audit).await
             }
-            async fn list_secret_versions(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultSecretVersionMeta>, ::vaelguard_core::StoreError> {
-                self.$field.list_secret_versions(tenant_id, vault_id, secret_id).await
+            async fn trash_secret(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.trash_secret(scope_id, vault_id, secret_id, expected_row_version, now, audit).await
             }
-            async fn soft_delete_secret(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.soft_delete_secret(tenant_id, vault_id, secret_id, expected_row_version, now, audit).await
+            async fn restore_secret(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.restore_secret(scope_id, vault_id, secret_id, expected_row_version, now, audit).await
             }
-            async fn restore_secret(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.restore_secret(tenant_id, vault_id, secret_id, expected_row_version, now, audit).await
+            async fn purge_secret(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.purge_secret(scope_id, vault_id, secret_id, expected_row_version, now, audit).await
             }
-            async fn purge_secret(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.purge_secret(tenant_id, vault_id, secret_id, expected_row_version, now, audit).await
+            async fn set_secret_icon(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, icon_id: Option<&str>, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.set_secret_icon(scope_id, vault_id, secret_id, icon_id, expected_row_version, now, audit).await
             }
-            async fn read_key_meta(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<::vaelguard_core::VaultKeyMeta, ::vaelguard_core::StoreError> {
-                self.$field.read_key_meta(tenant_id, vault_id, secret_id).await
+            async fn put_secret_field(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, field: &::vaelguard_core::VaultSecretField, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.put_secret_field(scope_id, vault_id, secret_id, field, expected_row_version, now, audit).await
             }
-            async fn revoke_key(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        expected_key_row_version: u64,
-        expected_secret_row_version: u64,
-        actor_kind: ::vaelguard_core::ActorKind,
-        actor_id: Option<::vaelguard_core::Id>,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.revoke_key(tenant_id, vault_id, secret_id, expected_key_row_version, expected_secret_row_version, actor_kind, actor_id, now, audit).await
+            async fn delete_secret_field(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, field_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.delete_secret_field(scope_id, vault_id, secret_id, field_id, expected_row_version, now, audit).await
             }
-            async fn read_cert_meta(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<::vaelguard_core::VaultCertMeta, ::vaelguard_core::StoreError> {
-                self.$field.read_cert_meta(tenant_id, vault_id, secret_id).await
+            async fn get_secret_field(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, field_key: &::vaelguard_core::FieldKey) -> Result<::vaelguard_core::VaultSecretField, ::vaelguard_core::StoreError> {
+                self.$field.get_secret_field(scope_id, vault_id, secret_id, field_key).await
             }
-            async fn lookup_login_index(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        match_kind: ::vaelguard_core::LoginMatchKind,
-        origin_hmac: &[u8; 32],
-        now: ::vaelguard_core::Timestamp,
-    ) -> Result<Vec<::vaelguard_core::VaultSecret>, ::vaelguard_core::StoreError> {
-                self.$field.lookup_login_index(tenant_id, vault_id, match_kind, origin_hmac, now).await
+            async fn list_secret_fields(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultSecretField>, ::vaelguard_core::StoreError> {
+                self.$field.list_secret_fields(scope_id, vault_id, secret_id).await
             }
-            async fn create_secret_link(
-        &self,
-        link: &::vaelguard_core::VaultSecretLink,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.create_secret_link(link, audit).await
+            async fn cas_update_stateful_field(&self, req: ::vaelguard_core::StatefulFieldAdvanceRequest) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.cas_update_stateful_field(req).await
             }
-            async fn delete_secret_link(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        link_kind: ::vaelguard_core::SecretLinkKind,
-        source_id: ::vaelguard_core::Id,
-        target_id: ::vaelguard_core::Id,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.delete_secret_link(tenant_id, vault_id, link_kind, source_id, target_id, now, audit).await
+            async fn advance_stateful_field(&self, req: ::vaelguard_core::StatefulFieldAdvanceRequest) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.advance_stateful_field(req).await
             }
-            async fn list_secret_links(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultSecretLink>, ::vaelguard_core::StoreError> {
-                self.$field.list_secret_links(tenant_id, vault_id, secret_id).await
+            async fn find_secret_ids_by_field(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, field_key: &::vaelguard_core::FieldKey, plain_digest: &[u8; 32]) -> Result<Vec<::vaelguard_core::Id>, ::vaelguard_core::StoreError> {
+                self.$field.find_secret_ids_by_field(scope_id, vault_id, field_key, plain_digest).await
             }
-            async fn list_vault_links(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultSecretLink>, ::vaelguard_core::StoreError> {
-                self.$field.list_vault_links(tenant_id, vault_id).await
+            async fn set_secret_tags(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, tags: &[::vaelguard_core::VaultSecretTag], expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.set_secret_tags(scope_id, vault_id, secret_id, tags, expected_row_version, now, audit).await
             }
-            async fn upsert_key_slot(
-        &self,
-        slot: &::vaelguard_core::VaultKeySlot,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.upsert_key_slot(slot, audit).await
+            async fn list_secret_tags(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultSecretTag>, ::vaelguard_core::StoreError> {
+                self.$field.list_secret_tags(scope_id, vault_id, secret_id).await
             }
-            async fn list_key_slots(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultKeySlot>, ::vaelguard_core::StoreError> {
-                self.$field.list_key_slots(tenant_id, vault_id).await
+            async fn find_secret_ids_by_tag(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, tag_key: &str, tag_value: Option<&str>) -> Result<Vec<::vaelguard_core::Id>, ::vaelguard_core::StoreError> {
+                self.$field.find_secret_ids_by_tag(scope_id, vault_id, tag_key, tag_value).await
             }
-            async fn list_server_kek_slots(&self, tenant_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultKeySlot>, ::vaelguard_core::StoreError> {
-                self.$field.list_server_kek_slots(tenant_id).await
+            async fn put_secret_attachment(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, attachment: &::vaelguard_core::VaultAttachment, expected_row_version: u64, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.put_secret_attachment(scope_id, vault_id, attachment, expected_row_version, audit).await
             }
-            async fn rewrap_server_kek_slots(
-                &self,
-                tenant_id: ::vaelguard_core::Id,
-                updates: &[(::vaelguard_core::Id, u64, Vec<u8>)],
-                now: ::vaelguard_core::Timestamp,
-                audit: Option<::vaelguard_core::VaultAuditInput>,
-            ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.rewrap_server_kek_slots(tenant_id, updates, now, audit).await
+            async fn list_secret_attachments(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultAttachmentMeta>, ::vaelguard_core::StoreError> {
+                self.$field.list_secret_attachments(scope_id, vault_id, secret_id).await
             }
-            async fn revoke_key_slot(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        slot_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.revoke_key_slot(tenant_id, vault_id, slot_id, expected_row_version, now, audit).await
+            async fn get_secret_attachment(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, attachment_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultAttachment, ::vaelguard_core::StoreError> {
+                self.$field.get_secret_attachment(scope_id, vault_id, secret_id, attachment_id).await
             }
-            async fn create_grant(
-        &self,
-        grant: &::vaelguard_core::VaultGrant,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.create_grant(grant, audit).await
+            async fn get_secret_attachment_by_name(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, name: &::vaelguard_core::AttachmentKey) -> Result<::vaelguard_core::VaultAttachment, ::vaelguard_core::StoreError> {
+                self.$field.get_secret_attachment_by_name(scope_id, vault_id, secret_id, name).await
             }
-            async fn revoke_grant(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        grant_id: ::vaelguard_core::Id,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.revoke_grant(tenant_id, vault_id, grant_id, now, audit).await
+            async fn delete_secret_attachment(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, attachment_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.delete_secret_attachment(scope_id, vault_id, secret_id, attachment_id, expected_row_version, now, audit).await
             }
-            async fn get_grant(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        grant_id: ::vaelguard_core::Id,
-    ) -> Result<::vaelguard_core::VaultGrant, ::vaelguard_core::StoreError> {
-                self.$field.get_grant(tenant_id, vault_id, grant_id).await
+            async fn list_secret_versions(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultSecretVersion>, ::vaelguard_core::StoreError> {
+                self.$field.list_secret_versions(scope_id, vault_id, secret_id).await
             }
-            async fn list_grants(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultGrant>, ::vaelguard_core::StoreError> {
-                self.$field.list_grants(tenant_id, vault_id).await
+            async fn list_secret_version_meta(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultSecretVersionMeta>, ::vaelguard_core::StoreError> {
+                self.$field.list_secret_version_meta(scope_id, vault_id, secret_id).await
             }
-            async fn evaluate_permissions(
-        &self,
-        req: &::vaelguard_core::EvalGrantRequest,
-    ) -> Result<Vec<::vaelguard_core::VaultCapability>, ::vaelguard_core::StoreError> {
+            async fn get_secret_version(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, row_version: u64) -> Result<::vaelguard_core::VaultSecretVersion, ::vaelguard_core::StoreError> {
+                self.$field.get_secret_version(scope_id, vault_id, secret_id, row_version).await
+            }
+            async fn list_secret_version_fields(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, row_version: u64) -> Result<Vec<::vaelguard_core::VaultSecretVersionField>, ::vaelguard_core::StoreError> {
+                self.$field.list_secret_version_fields(scope_id, vault_id, secret_id, row_version).await
+            }
+            async fn restore_secret_version(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, secret_id: ::vaelguard_core::Id, row_version: u64, expected_row_version: u64, updated_by_kind: ::vaelguard_core::ActorKind, updated_by_id: Option<::vaelguard_core::Id>, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.restore_secret_version(scope_id, vault_id, secret_id, row_version, expected_row_version, updated_by_kind, updated_by_id, now, audit).await
+            }
+            async fn create_cert(&self, scope_id: ::vaelguard_core::Id, cert: &::vaelguard_core::VaultCert, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.create_cert(scope_id, cert, audit).await
+            }
+            async fn get_cert(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, cert_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultCert, ::vaelguard_core::StoreError> {
+                self.$field.get_cert(scope_id, vault_id, cert_id).await
+            }
+            async fn get_cert_meta(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, cert_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultCertMeta, ::vaelguard_core::StoreError> {
+                self.$field.get_cert_meta(scope_id, vault_id, cert_id).await
+            }
+            async fn list_certs(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, include_deleted: bool) -> Result<Vec<::vaelguard_core::VaultCertMeta>, ::vaelguard_core::StoreError> {
+                self.$field.list_certs(scope_id, vault_id, include_deleted).await
+            }
+            async fn update_cert(&self, scope_id: ::vaelguard_core::Id, cert: &::vaelguard_core::VaultCert, expected_row_version: u64, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.update_cert(scope_id, cert, expected_row_version, audit).await
+            }
+            async fn trash_cert(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, cert_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.trash_cert(scope_id, vault_id, cert_id, expected_row_version, now, audit).await
+            }
+            async fn purge_cert(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, cert_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.purge_cert(scope_id, vault_id, cert_id, expected_row_version, now, audit).await
+            }
+            async fn create_key(&self, scope_id: ::vaelguard_core::Id, key: &::vaelguard_core::VaultKey, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.create_key(scope_id, key, audit).await
+            }
+            async fn get_key(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultKey, ::vaelguard_core::StoreError> {
+                self.$field.get_key(scope_id, vault_id, key_id).await
+            }
+            async fn get_key_meta(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultKeyMeta, ::vaelguard_core::StoreError> {
+                self.$field.get_key_meta(scope_id, vault_id, key_id).await
+            }
+            async fn list_keys(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, include_deleted: bool) -> Result<Vec<::vaelguard_core::VaultKeyMeta>, ::vaelguard_core::StoreError> {
+                self.$field.list_keys(scope_id, vault_id, include_deleted).await
+            }
+            async fn update_key(&self, scope_id: ::vaelguard_core::Id, key: &::vaelguard_core::VaultKey, expected_row_version: u64, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.update_key(scope_id, key, expected_row_version, audit).await
+            }
+            async fn revoke_key(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.revoke_key(scope_id, vault_id, key_id, expected_row_version, now, audit).await
+            }
+            async fn trash_key(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.trash_key(scope_id, vault_id, key_id, expected_row_version, now, audit).await
+            }
+            async fn purge_key(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, key_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.purge_key(scope_id, vault_id, key_id, expected_row_version, now, audit).await
+            }
+            async fn publish_template(&self, manifest: &::vaelguard_core::SecretTemplateManifest, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.publish_template(manifest, audit).await
+            }
+            async fn get_template(&self, secret_type: &str, revision: i64) -> Result<::vaelguard_core::SecretTemplateManifest, ::vaelguard_core::StoreError> {
+                self.$field.get_template(secret_type, revision).await
+            }
+            async fn list_templates(&self, owner_scope_id: Option<::vaelguard_core::Id>, include_retired: bool) -> Result<Vec<::vaelguard_core::SecretTemplateManifest>, ::vaelguard_core::StoreError> {
+                self.$field.list_templates(owner_scope_id, include_retired).await
+            }
+            async fn list_all_templates(&self, include_retired: bool) -> Result<Vec<::vaelguard_core::SecretTemplateManifest>, ::vaelguard_core::StoreError> {
+                self.$field.list_all_templates(include_retired).await
+            }
+            async fn retire_template(&self, secret_type: &str, revision: i64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.retire_template(secret_type, revision, now, audit).await
+            }
+            async fn upsert_member(&self, member: &::vaelguard_core::VaultMember, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.upsert_member(member, audit).await
+            }
+            async fn get_member(&self, scope_id: ::vaelguard_core::Id, principal_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultMember, ::vaelguard_core::StoreError> {
+                self.$field.get_member(scope_id, principal_id).await
+            }
+            async fn list_members(&self, scope_id: ::vaelguard_core::Id, include_revoked: bool) -> Result<Vec<::vaelguard_core::VaultMember>, ::vaelguard_core::StoreError> {
+                self.$field.list_members(scope_id, include_revoked).await
+            }
+            async fn set_member_role_state(&self, scope_id: ::vaelguard_core::Id, principal_id: ::vaelguard_core::Id, role: ::vaelguard_core::MemberRole, state: ::vaelguard_core::MemberState, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.set_member_role_state(scope_id, principal_id, role, state, expected_row_version, now, audit).await
+            }
+            async fn upsert_member_group(&self, group: &::vaelguard_core::VaultMemberGroup, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.upsert_member_group(group, audit).await
+            }
+            async fn get_member_group(&self, scope_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultMemberGroup, ::vaelguard_core::StoreError> {
+                self.$field.get_member_group(scope_id, group_id).await
+            }
+            async fn list_member_groups(&self, scope_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultMemberGroup>, ::vaelguard_core::StoreError> {
+                self.$field.list_member_groups(scope_id).await
+            }
+            async fn delete_member_group(&self, scope_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.delete_member_group(scope_id, group_id, expected_row_version, now, audit).await
+            }
+            async fn add_member_group_member(&self, scope_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id, principal_id: ::vaelguard_core::Id, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.add_member_group_member(scope_id, group_id, principal_id, audit).await
+            }
+            async fn remove_member_group_member(&self, scope_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id, principal_id: ::vaelguard_core::Id, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.remove_member_group_member(scope_id, group_id, principal_id, audit).await
+            }
+            async fn list_member_group_members(&self, scope_id: ::vaelguard_core::Id, group_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::Id>, ::vaelguard_core::StoreError> {
+                self.$field.list_member_group_members(scope_id, group_id).await
+            }
+            async fn create_grant(&self, scope_id: ::vaelguard_core::Id, grant: &::vaelguard_core::VaultGrant, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.create_grant(scope_id, grant, audit).await
+            }
+            async fn get_grant(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, grant_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultGrant, ::vaelguard_core::StoreError> {
+                self.$field.get_grant(scope_id, vault_id, grant_id).await
+            }
+            async fn list_grants(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultGrant>, ::vaelguard_core::StoreError> {
+                self.$field.list_grants(scope_id, vault_id).await
+            }
+            async fn revoke_grant(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, grant_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.revoke_grant(scope_id, vault_id, grant_id, expected_row_version, now, audit).await
+            }
+            async fn evaluate_permissions(&self, req: &::vaelguard_core::EvalGrantRequest) -> Result<Vec<::vaelguard_core::VaultCapability>, ::vaelguard_core::StoreError> {
                 self.$field.evaluate_permissions(req).await
             }
-            async fn evaluate_effective_grants(
-        &self,
-        req: &::vaelguard_core::EvalGrantRequest,
-    ) -> Result<(Vec<::vaelguard_core::VaultCapability>, Vec<::vaelguard_core::VaultCapability>), ::vaelguard_core::StoreError> {
+            async fn evaluate_effective_grants(&self, req: &::vaelguard_core::EvalGrantRequest) -> Result<(Vec<::vaelguard_core::VaultCapability>, Vec<::vaelguard_core::VaultCapability>), ::vaelguard_core::StoreError> {
                 self.$field.evaluate_effective_grants(req).await
+            }
+            async fn create_member_share(&self, share: &::vaelguard_core::VaultMemberShare, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.create_member_share(share, audit).await
+            }
+            async fn get_member_share(&self, scope_id: ::vaelguard_core::Id, share_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultMemberShare, ::vaelguard_core::StoreError> {
+                self.$field.get_member_share(scope_id, share_id).await
+            }
+            async fn revoke_member_share(&self, scope_id: ::vaelguard_core::Id, share_id: ::vaelguard_core::Id, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.revoke_member_share(scope_id, share_id, now, audit).await
+            }
+            async fn redeem_member_share(&self, req: &::vaelguard_core::RedeemMemberShareRequest) -> Result<::vaelguard_core::MemberShareRedemption, ::vaelguard_core::StoreError> {
+                self.$field.redeem_member_share(req).await
+            }
+            async fn upsert_agent_policy(&self, scope_id: ::vaelguard_core::Id, policy: &::vaelguard_core::VaultAgentPolicy, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.upsert_agent_policy(scope_id, policy, audit).await
+            }
+            async fn get_agent_policy(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, policy_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultAgentPolicy, ::vaelguard_core::StoreError> {
+                self.$field.get_agent_policy(scope_id, vault_id, policy_id).await
+            }
+            async fn list_agent_policies(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, include_revoked: bool) -> Result<Vec<::vaelguard_core::VaultAgentPolicy>, ::vaelguard_core::StoreError> {
+                self.$field.list_agent_policies(scope_id, vault_id, include_revoked).await
+            }
+            async fn revoke_agent_policy(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, policy_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<u64, ::vaelguard_core::StoreError> {
+                self.$field.revoke_agent_policy(scope_id, vault_id, policy_id, expected_row_version, now, audit).await
+            }
+            async fn create_agent_token(&self, scope_id: ::vaelguard_core::Id, token: &::vaelguard_core::VaultAgentToken, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.create_agent_token(scope_id, token, audit).await
+            }
+            async fn list_agent_tokens(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, include_revoked: bool) -> Result<Vec<::vaelguard_core::VaultAgentToken>, ::vaelguard_core::StoreError> {
+                self.$field.list_agent_tokens(scope_id, vault_id, include_revoked).await
+            }
+            async fn revoke_agent_token(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, token_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
+                self.$field.revoke_agent_token(scope_id, vault_id, token_id, expected_row_version, now, audit).await
+            }
+            async fn verify_and_consume_agent_token(&self, req: &::vaelguard_core::AgentTokenConsumeRequest) -> Result<::vaelguard_core::AgentTokenConsumeResult, ::vaelguard_core::StoreError> {
+                self.$field.verify_and_consume_agent_token(req).await
+            }
+            async fn verify_and_consume_agent_token_batch(&self, reqs: &[::vaelguard_core::AgentTokenConsumeRequest]) -> Result<::vaelguard_core::AgentTokenConsumeResult, ::vaelguard_core::StoreError> {
+                self.$field.verify_and_consume_agent_token_batch(reqs).await
+            }
+            async fn verify_agent_token_status(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, token_prefix: &str, presented_token_hash: &::vaelguard_core::KeyBytes, now: ::vaelguard_core::Timestamp) -> Result<::vaelguard_core::VaultAgentToken, ::vaelguard_core::StoreError> {
+                self.$field.verify_agent_token_status(scope_id, vault_id, token_prefix, presented_token_hash, now).await
             }
             async fn append_audit(&self, audit: ::vaelguard_core::VaultAuditInput) -> Result<::vaelguard_core::VaultAudit, ::vaelguard_core::StoreError> {
                 self.$field.append_audit(audit).await
             }
-            async fn list_audit(
-        &self,
-        chain_scope: ::vaelguard_core::Id,
-        vault_id: Option<::vaelguard_core::Id>,
-        after_seq: u64,
-        limit: usize,
-    ) -> Result<Vec<::vaelguard_core::VaultAudit>, ::vaelguard_core::StoreError> {
+            async fn list_audit(&self, chain_scope: ::vaelguard_core::Id, vault_id: Option<::vaelguard_core::Id>, after_seq: u64, limit: usize) -> Result<Vec<::vaelguard_core::VaultAudit>, ::vaelguard_core::StoreError> {
                 self.$field.list_audit(chain_scope, vault_id, after_seq, limit).await
             }
-            async fn list_changes(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        after_sync_seq: u64,
-        limit: usize,
-    ) -> Result<Vec<::vaelguard_core::VaultChangeLog>, ::vaelguard_core::StoreError> {
-                self.$field.list_changes(tenant_id, vault_id, after_sync_seq, limit).await
+            async fn list_changes(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, after_sync_seq: u64, limit: usize) -> Result<Vec<::vaelguard_core::VaultChangeLog>, ::vaelguard_core::StoreError> {
+                self.$field.list_changes(scope_id, vault_id, after_sync_seq, limit).await
             }
             async fn upsert_sync_cursor(&self, cursor: &::vaelguard_core::VaultSyncCursor) -> Result<(), ::vaelguard_core::StoreError> {
                 self.$field.upsert_sync_cursor(cursor).await
             }
-            async fn get_sync_cursor(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        device_id: ::vaelguard_core::Id,
-    ) -> Result<Option<::vaelguard_core::VaultSyncCursor>, ::vaelguard_core::StoreError> {
-                self.$field.get_sync_cursor(tenant_id, vault_id, device_id).await
+            async fn get_sync_cursor(&self, scope_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id, device_id: ::vaelguard_core::Id) -> Result<Option<::vaelguard_core::VaultSyncCursor>, ::vaelguard_core::StoreError> {
+                self.$field.get_sync_cursor(scope_id, vault_id, device_id).await
             }
-            async fn create_local_unlock_slot(&self, slot: &::vaelguard_core::VaultLocalUnlockSlot)
-    -> Result<(), ::vaelguard_core::StoreError> {
+            async fn create_local_unlock_slot(&self, slot: &::vaelguard_core::VaultLocalUnlockSlot) -> Result<(), ::vaelguard_core::StoreError> {
                 self.$field.create_local_unlock_slot(slot).await
             }
             async fn list_local_unlock_slots(&self) -> Result<Vec<::vaelguard_core::VaultLocalUnlockSlot>, ::vaelguard_core::StoreError> {
@@ -397,282 +392,8 @@ macro_rules! delegate_vault_store {
             async fn get_local_unlock_slot(&self, slot_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultLocalUnlockSlot, ::vaelguard_core::StoreError> {
                 self.$field.get_local_unlock_slot(slot_id).await
             }
-            async fn revoke_local_unlock_slot(
-        &self,
-        slot_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
+            async fn revoke_local_unlock_slot(&self, slot_id: ::vaelguard_core::Id, expected_row_version: u64, now: ::vaelguard_core::Timestamp) -> Result<(), ::vaelguard_core::StoreError> {
                 self.$field.revoke_local_unlock_slot(slot_id, expected_row_version, now).await
-            }
-            async fn upsert_sync_remote(&self, remote: &::vaelguard_core::VaultSyncRemote) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.upsert_sync_remote(remote).await
-            }
-            async fn list_sync_remotes(&self, vault_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultSyncRemote>, ::vaelguard_core::StoreError> {
-                self.$field.list_sync_remotes(vault_id).await
-            }
-            async fn insert_org_ca(&self, ca: &::vaelguard_core::VaultOrgCa) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.insert_org_ca(ca).await
-            }
-            async fn insert_org_ca_crl(&self, crl: &::vaelguard_core::VaultOrgCaCrl) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.insert_org_ca_crl(crl).await
-            }
-            async fn insert_principal_key(&self, key: &::vaelguard_core::VaultPrincipalKey) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.insert_principal_key(key).await
-            }
-            async fn revoke_principal_key(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        key_id: ::vaelguard_core::Id,
-        reason: Option<&str>,
-        now: ::vaelguard_core::Timestamp,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.revoke_principal_key(tenant_id, key_id, reason, now).await
-            }
-            async fn upsert_icon(&self, icon: &::vaelguard_core::VaultIcon) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.upsert_icon(icon).await
-            }
-            async fn get_icon(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        icon_id: &str,
-    ) -> Result<::vaelguard_core::VaultIcon, ::vaelguard_core::StoreError> {
-                self.$field.get_icon(tenant_id, vault_id, icon_id).await
-            }
-            async fn list_icons(&self, tenant_id: ::vaelguard_core::Id, vault_id: ::vaelguard_core::Id) -> Result<Vec<::vaelguard_core::VaultIcon>, ::vaelguard_core::StoreError> {
-                self.$field.list_icons(tenant_id, vault_id).await
-            }
-            async fn delete_icon(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        icon_id: &str,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.delete_icon(tenant_id, vault_id, icon_id).await
-            }
-            async fn set_secret_tags(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        tags: &[::vaelguard_core::VaultSecretTag],
-        now: ::vaelguard_core::Timestamp,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.set_secret_tags(tenant_id, vault_id, secret_id, tags, now).await
-            }
-            async fn list_secret_tags(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultSecretTag>, ::vaelguard_core::StoreError> {
-                self.$field.list_secret_tags(tenant_id, vault_id, secret_id).await
-            }
-            async fn find_secret_ids_by_tag(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        tag_key: &str,
-        tag_value: Option<&str>,
-    ) -> Result<Vec<::vaelguard_core::Id>, ::vaelguard_core::StoreError> {
-                self.$field.find_secret_ids_by_tag(tenant_id, vault_id, tag_key, tag_value).await
-            }
-            async fn put_secret_attachment(
-        &self,
-        attachment: &::vaelguard_core::VaultAttachment,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.put_secret_attachment(attachment, audit).await
-            }
-            async fn list_secret_attachments(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultAttachmentMeta>, ::vaelguard_core::StoreError> {
-                self.$field.list_secret_attachments(tenant_id, vault_id, secret_id).await
-            }
-            async fn get_secret_attachment(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        attachment_id: ::vaelguard_core::Id,
-    ) -> Result<::vaelguard_core::VaultAttachment, ::vaelguard_core::StoreError> {
-                self.$field.get_secret_attachment(tenant_id, vault_id, attachment_id).await
-            }
-            async fn delete_secret_attachment(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        attachment_id: ::vaelguard_core::Id,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.delete_secret_attachment(tenant_id, vault_id, attachment_id, now, audit).await
-            }
-            async fn upsert_passkey_index(&self, index: &::vaelguard_core::VaultPasskeyIndex) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.upsert_passkey_index(index).await
-            }
-            async fn list_passkeys_by_rp(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        rp_id_hmac: &[u8; 32],
-        now: ::vaelguard_core::Timestamp,
-    ) -> Result<Vec<::vaelguard_core::VaultSecret>, ::vaelguard_core::StoreError> {
-                self.$field.list_passkeys_by_rp(tenant_id, vault_id, rp_id_hmac, now).await
-            }
-            async fn upsert_agent_policy(
-        &self,
-        policy: &::vaelguard_core::VaultAgentPolicy,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.upsert_agent_policy(policy, audit).await
-            }
-            async fn list_agent_policies(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        include_revoked: bool,
-    ) -> Result<Vec<::vaelguard_core::VaultAgentPolicy>, ::vaelguard_core::StoreError> {
-                self.$field.list_agent_policies(tenant_id, vault_id, include_revoked).await
-            }
-            async fn revoke_agent_policy(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        policy_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.revoke_agent_policy(tenant_id, vault_id, policy_id, expected_row_version, now, audit).await
-            }
-            async fn create_agent_token(
-        &self,
-        token: &::vaelguard_core::VaultAgentToken,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.create_agent_token(token, audit).await
-            }
-            async fn list_agent_tokens(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        include_revoked: bool,
-    ) -> Result<Vec<::vaelguard_core::VaultAgentToken>, ::vaelguard_core::StoreError> {
-                self.$field.list_agent_tokens(tenant_id, vault_id, include_revoked).await
-            }
-            async fn revoke_agent_token(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        token_id: ::vaelguard_core::Id,
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.revoke_agent_token(tenant_id, vault_id, token_id, expected_row_version, now, audit).await
-            }
-            async fn verify_and_consume_agent_token(
-        &self,
-        req: &::vaelguard_core::AgentTokenConsumeRequest,
-    ) -> Result<::vaelguard_core::AgentTokenConsumeResult, ::vaelguard_core::StoreError> {
-                self.$field.verify_and_consume_agent_token(req).await
-            }
-            async fn verify_and_consume_agent_token_batch(
-        &self,
-        reqs: &[::vaelguard_core::AgentTokenConsumeRequest],
-    ) -> Result<::vaelguard_core::AgentTokenConsumeResult, ::vaelguard_core::StoreError> {
-                self.$field.verify_and_consume_agent_token_batch(reqs).await
-            }
-            async fn verify_agent_token_status(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        token_prefix: &str,
-        presented_token_hash: &::vaelguard_core::KeyBytes,
-        now: ::vaelguard_core::Timestamp,
-    ) -> Result<::vaelguard_core::VaultAgentToken, ::vaelguard_core::StoreError> {
-                self.$field.verify_agent_token_status(tenant_id, vault_id, token_prefix, presented_token_hash, now).await
-            }
-            async fn set_secret_icon(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        icon_id: Option<&str>,
-        new_metadata_cipher: &[u8],
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.set_secret_icon(tenant_id, vault_id, secret_id, icon_id, new_metadata_cipher, expected_row_version, now, audit).await
-            }
-            async fn set_folder_icon(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        folder_id: ::vaelguard_core::Id,
-        icon_id: Option<&str>,
-        new_label_cipher: &[u8],
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.set_folder_icon(tenant_id, vault_id, folder_id, icon_id, new_label_cipher, expected_row_version, now, audit).await
-            }
-            async fn set_secret_status(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-        secret_id: ::vaelguard_core::Id,
-        disabled: bool,
-        expires_at: Option<::vaelguard_core::Timestamp>,
-        new_metadata_cipher: &[u8],
-        expected_row_version: u64,
-        now: ::vaelguard_core::Timestamp,
-        audit: Option<::vaelguard_core::VaultAuditInput>,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.set_secret_status(tenant_id, vault_id, secret_id, disabled, expires_at, new_metadata_cipher, expected_row_version, now, audit).await
-            }
-            async fn upsert_local_factor_hint(
-        &self,
-        hint: &::vaelguard_core::VaultLocalFactorHint,
-    ) -> Result<(), ::vaelguard_core::StoreError> {
-                self.$field.upsert_local_factor_hint(hint).await
-            }
-            async fn list_local_factor_hints(
-        &self,
-        slot_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<::vaelguard_core::VaultLocalFactorHint>, ::vaelguard_core::StoreError> {
-                self.$field.list_local_factor_hints(slot_id).await
-            }
-            async fn update_folder_and_cascade_paths(
-        &self,
-        req: ::vaelguard_core::UpdateFolderCascadeRequest,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.update_folder_and_cascade_paths(req).await
-            }
-            async fn update_secret_metadata(
-        &self,
-        req: ::vaelguard_core::UpdateSecretMetadataRequest,
-    ) -> Result<u64, ::vaelguard_core::StoreError> {
-                self.$field.update_secret_metadata(req).await
-            }
-            async fn commit_import_bundle(
-        &self,
-        req: ::vaelguard_core::ImportBundleRequest,
-    ) -> Result<::vaelguard_core::ImportBundleResult, ::vaelguard_core::StoreError> {
-                self.$field.commit_import_bundle(req).await
-            }
-            async fn list_secret_key_meta(
-        &self,
-        tenant_id: ::vaelguard_core::Id,
-        vault_id: ::vaelguard_core::Id,
-    ) -> Result<Vec<(::vaelguard_core::Id, ::vaelguard_core::KeyUsage, Option<::vaelguard_core::KeyKind>)>, ::vaelguard_core::StoreError> {
-                self.$field.list_secret_key_meta(tenant_id, vault_id).await
             }
         }
     };
