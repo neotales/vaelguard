@@ -34,10 +34,9 @@ pub(super) fn router() -> Router<VaultServerState> {
 fn admin_request() -> AccessRequest {
     AccessRequest {
         targets: vec!["*".into()],
-        entry_id: None,
-        path: None,
         kind: AccessKind::Secret,
         capability: AccessCapability::Admin,
+        ..AccessRequest::default()
     }
 }
 
@@ -54,7 +53,7 @@ async fn require_admin(state: &VaultServerState, caller: &CallerContext) -> Resu
     if !caller.is_admin {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
-    if authz::has_live_policies(state, caller.tenant_id).await? {
+    if authz::has_live_policies(state, caller.scope_id).await? {
         authz::require_access(state, caller, &admin_request(), EmptyPolicy::Deny).await?;
     }
     Ok(())
@@ -63,7 +62,7 @@ async fn require_admin(state: &VaultServerState, caller: &CallerContext) -> Resu
 fn policy_dto(p: AccessPolicyRecord) -> Result<PolicyDto, Response> {
     Ok(PolicyDto {
         id: p.id,
-        tenant_id: p.tenant_id,
+        scope_id: p.scope_id,
         name: p.name,
         description: p.description,
         priority: p.priority,
@@ -80,7 +79,7 @@ fn policy_dto(p: AccessPolicyRecord) -> Result<PolicyDto, Response> {
 fn binding_dto(b: AccessPolicyBindingRecord) -> Result<PolicyBindingDto, Response> {
     Ok(PolicyBindingDto {
         id: b.id,
-        tenant_id: b.tenant_id,
+        scope_id: b.scope_id,
         policy_id: b.policy_id,
         principal_kind: b.principal_kind,
         principal_id: b.principal_id,
@@ -122,7 +121,7 @@ async fn list(
     let (policies, _) = state
         .ext
         .access()
-        .list_tenant_policies_and_bindings(caller.tenant_id)
+        .list_scope_policies_and_bindings(caller.scope_id)
         .await
         .map_err(map_store_error)?;
     let policies = policies
@@ -142,7 +141,7 @@ async fn show(
         state
             .ext
             .access()
-            .get_policy(caller.tenant_id, id)
+            .get_policy(caller.scope_id, id)
             .await
             .map_err(map_store_error)?,
     )?)
@@ -163,7 +162,7 @@ async fn create(
         .map_err(|_| map_store_error(StoreError::Invalid))?;
     let p = AccessPolicyRecord {
         id: Id::now_v7(),
-        tenant_id: caller.tenant_id,
+        scope_id: caller.scope_id,
         name: req.name,
         description: req.description,
         document,
@@ -179,7 +178,7 @@ async fn create(
     let principal = principal_context(&caller);
     let binding = req.bind_caller.then(|| AccessPolicyBindingRecord {
         id: Id::now_v7(),
-        tenant_id: caller.tenant_id,
+        scope_id: caller.scope_id,
         policy_id: p.id,
         principal_kind: principal.kind,
         principal_id: Some(caller.user_id),
@@ -191,13 +190,13 @@ async fn create(
     // Test the complete proposed document: matching deny always beats an admin allow.
     let candidate = Policy {
         id: p.id,
-        tenant_id: p.tenant_id,
+        scope_id: p.scope_id,
         priority: p.priority,
         status: PolicyStatus::Active,
         document: p.document.clone(),
     };
     let caller_binding = Binding {
-        tenant_id: p.tenant_id,
+        scope_id: p.scope_id,
         policy_id: p.id,
         kind: principal.kind,
         principal_id: Some(principal.id),
@@ -213,7 +212,7 @@ async fn create(
     )
     .effect
         == Effect::Allow;
-    let live = authz::has_live_policies(&state, caller.tenant_id).await?;
+    let live = authz::has_live_policies(&state, caller.scope_id).await?;
     if !live && (binding.is_none() || !grants_admin) {
         return Err(fail(
             StatusCode::FORBIDDEN,
@@ -245,7 +244,7 @@ async fn update(
     let mut p = state
         .ext
         .access()
-        .get_policy(caller.tenant_id, id)
+        .get_policy(caller.scope_id, id)
         .await
         .map_err(map_store_error)?;
     p.name = req.name;
@@ -277,7 +276,7 @@ async fn revoke(
     let p = state
         .ext
         .access()
-        .get_policy(caller.tenant_id, id)
+        .get_policy(caller.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let expected = expected_version(&body, p.row_version)?;
@@ -285,7 +284,7 @@ async fn revoke(
         .ext
         .access()
         .revoke_policy(
-            caller.tenant_id,
+            caller.scope_id,
             id,
             expected,
             now_micros()?,
@@ -319,13 +318,13 @@ async fn bindings(
     state
         .ext
         .access()
-        .get_policy(caller.tenant_id, id)
+        .get_policy(caller.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let (_, bs) = state
         .ext
         .access()
-        .list_tenant_policies_and_bindings(caller.tenant_id)
+        .list_scope_policies_and_bindings(caller.scope_id)
         .await
         .map_err(map_store_error)?;
     let bs = bs
@@ -346,7 +345,7 @@ async fn bind(
     let req: CreatePolicyBindingRequestDto = parse_json_bytes(&body)?;
     let b = AccessPolicyBindingRecord {
         id: Id::now_v7(),
-        tenant_id: caller.tenant_id,
+        scope_id: caller.scope_id,
         policy_id: id,
         principal_kind: req.principal_kind,
         principal_id: req.principal_id,
@@ -375,13 +374,13 @@ async fn unbind(
     state
         .ext
         .access()
-        .get_policy(caller.tenant_id, id)
+        .get_policy(caller.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let (_, bs) = state
         .ext
         .access()
-        .list_tenant_policies_and_bindings(caller.tenant_id)
+        .list_scope_policies_and_bindings(caller.scope_id)
         .await
         .map_err(map_store_error)?;
     let b = bs
@@ -392,7 +391,7 @@ async fn unbind(
         .ext
         .access()
         .revoke_binding(
-            caller.tenant_id,
+            caller.scope_id,
             id,
             binding_id,
             expected_version(&body, b.row_version)?,
@@ -413,19 +412,19 @@ async fn simulate(
     require_admin(&state, &caller).await?;
     let req: EvaluatePolicyRequestDto = parse_json_bytes(&body)?;
     let principal = req.principal.unwrap_or_else(|| principal_context(&caller));
-    if principal.tenant_id != caller.tenant_id {
+    if principal.scope_id != caller.scope_id {
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
     let native = if let Some(raw_id) = req.target.strip_prefix("vault:") {
         match raw_id.parse::<Id>() {
-            Ok(id) => state.vault_store.get_vault(caller.tenant_id, id).await.ok(),
+            Ok(id) => state.vault_store.get_vault(caller.scope_id, id).await.ok(),
             Err(_) => None,
         }
     } else if let Some(raw_slug) = req.target.strip_prefix("slug:") {
         match vaelguard_core::VaultSlug::parse(raw_slug) {
             Ok(slug) => state
                 .vault_store
-                .get_vault_by_slug(caller.tenant_id, &slug)
+                .get_vault_by_slug(caller.scope_id, &slug)
                 .await
                 .ok(),
             Err(_) => None,
@@ -444,12 +443,33 @@ async fn simulate(
             }
         }
     }
+    let mut tags = Vec::with_capacity(req.tags.len());
+    for raw in &req.tags {
+        match vaelguard_core::VaultSecretTag::parse_pair(raw) {
+            Ok(tag) => tags.push(tag),
+            Err(_) => return Err(fail(StatusCode::BAD_REQUEST, "invalid_tag")),
+        }
+    }
     let request = AccessRequest {
         targets,
         entry_id: req.entry_id,
-        path: req.path,
+        path: req.path.clone(),
         kind: req.kind,
         capability: req.capability,
+        scope_id: Some(caller.scope_id),
+        secret_id: req.secret_id,
+        secret_key: req
+            .path
+            .as_deref()
+            .and_then(|p| vaelguard_core::SecretKey::parse(p).ok()),
+        secret_type: req.secret_type,
+        tags,
+        field_key: req
+            .field_key
+            .as_deref()
+            .and_then(|k| vaelguard_core::FieldKey::parse(k).ok()),
+        field_id: req.field_id,
+        ..AccessRequest::default()
     };
     let decision =
         authz::evaluate_for_principal(&state, &principal, &request, EmptyPolicy::Deny).await?;

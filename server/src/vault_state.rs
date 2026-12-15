@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 use vaelguard_core::api::{DbModeDto, SystemStatusDto};
 use vaelguard_core::{
-    AuditOutcome, Id, KeyBytes, Payload, PayloadCodec, SecretText, StoreError, Timestamp,
-    VaultAuditInput, VaultStore, floor_micros,
+    AuditOutcome, Id, InstanceFlavor, KeyBytes, SecretText, SlotLayer, StoreError, StoreFormat,
+    Timestamp, VaultAuditInput, VaultStore, WrappedDekBody, floor_micros,
 };
 use vaelguard_seal::{
     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
@@ -86,8 +86,14 @@ pub struct VaultServerState {
     pub auth_dialect: SqlDialect,
     /// Dialect-neutral vault store (`vault_*` tables: SQLite or PostgreSQL, shared or separate).
     pub vault_store: Arc<dyn VaultStore>,
-    /// Tenant UUID (`vaelguard`).
+    /// Tenant UUID (`vaelguard`, for `vaelx-auth` `auth_*` queries only).
     pub tenant_id: Id,
+    /// Sole Mark 2 `vault_scope.id` for this single-instance deployment.
+    pub scope_id: Id,
+    /// Single-instance flavor (`user` / `family` / `business`).
+    pub instance_flavor: InstanceFlavor,
+    /// Effective Certs/Keys UI visibility.
+    pub cert_key_ui_enabled: bool,
     /// 32-byte digest key used by `vaelx-auth`.
     pub digest_key: DigestKey,
     /// Exact allowed browser `Origin` strings.
@@ -124,6 +130,9 @@ impl fmt::Debug for VaultServerState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VaultServerState")
             .field("tenant_id", &self.tenant_id)
+            .field("scope_id", &self.scope_id)
+            .field("instance_flavor", &self.instance_flavor)
+            .field("cert_key_ui_enabled", &self.cert_key_ui_enabled)
             .field("cookie_secure", &self.cookie_secure)
             .field("db_mode", &self.db_mode)
             .finish_non_exhaustive()
@@ -175,6 +184,9 @@ impl VaultServerState {
         auth_dialect: SqlDialect,
         vault_store: Arc<dyn VaultStore>,
         tenant_id: Id,
+        scope_id: Id,
+        instance_flavor: InstanceFlavor,
+        cert_key_ui_enabled: bool,
         digest_key: DigestKey,
         allowed_origins: Arc<[String]>,
         cookie_secure: bool,
@@ -202,6 +214,9 @@ impl VaultServerState {
             auth_dialect,
             vault_store,
             tenant_id,
+            scope_id,
+            instance_flavor,
+            cert_key_ui_enabled,
             digest_key,
             allowed_origins,
             cookie_secure,
@@ -392,14 +407,14 @@ impl VaultServerState {
 
     /// Deterministically derive a 32-byte server KEK from a passphrase via Argon2id.
     ///
-    /// Salt is `SHA256("vaelguard-server-kek-salt-v1\0" || tenant_id || kek_id)` so restarts
+    /// Salt is `SHA256("vaelguard-server-kek-salt-v1\0" || scope_id || kek_id)` so restarts
     /// with the same passphrase re-derive the identical KEK without extra schema columns.
     ///
     /// # Errors
     /// Returns [`UnlockError::InvalidInput`] for an empty passphrase or invalid `kek_id`, or
     /// [`UnlockError::Internal`] if Argon2id or the blocking task fails.
     pub async fn derive_kek_from_passphrase(
-        tenant_id: Id,
+        scope_id: Id,
         kek_id: &str,
         passphrase: SecretText,
     ) -> Result<KeyBytes, UnlockError> {
@@ -409,7 +424,7 @@ impl VaultServerState {
         }
         let mut hasher = Sha256::new();
         hasher.update(b"vaelguard-server-kek-salt-v1\0");
-        hasher.update(tenant_id.as_bytes());
+        hasher.update(scope_id.as_bytes());
         hasher.update(kek_id.as_bytes());
         let salt: [u8; 32] = hasher.finalize().into();
 
@@ -462,17 +477,17 @@ impl VaultServerState {
             .map_err(|_| UnlockError::Internal)?;
         let slots = self
             .vault_store
-            .list_server_kek_slots(self.tenant_id)
+            .list_server_kek_slots(self.scope_id)
             .await
             .map_err(|_| UnlockError::Internal)?;
         for slot in slots {
             let aad = ContextAad::key_slot(
-                slot.tenant_id,
+                self.scope_id,
                 slot.vault_id,
-                slot.slot_layer,
+                SlotLayer::from_epoch_layer(slot.layer),
                 slot.id,
-                slot.dek_id,
-                slot.dek_epoch,
+                slot.key_id,
+                u32::try_from(slot.epoch).map_err(|_| UnlockError::Internal)?,
                 slot.principal_kind,
                 slot.principal_id,
                 slot.recipient_key_id,
@@ -483,7 +498,7 @@ impl VaultServerState {
                 KeyKind::SymmetricKey,
                 &OpenLimits::standard(),
                 &aad,
-                &slot.wrapped_dek,
+                &slot.wrapped_key,
             )
             .map_err(|_| UnlockError::InvalidKey)?;
             if let Some(expected) = expected_kek_id
@@ -499,10 +514,7 @@ impl VaultServerState {
                 );
                 return Err(UnlockError::InvalidKey);
             }
-            if !matches!(
-                PayloadCodec::decode(pt.expose()),
-                Ok(Payload::WrappedDek(_))
-            ) {
+            if WrappedDekBody::decode(pt.expose()).is_err() {
                 return Err(UnlockError::Internal);
             }
         }
@@ -512,7 +524,7 @@ impl VaultServerState {
             let rows = self
                 .ext
                 .remote_blobs()
-                .list_live_page(self.tenant_id, after)
+                .list_live_page(self.scope_id, after)
                 .await
                 .map_err(|_| UnlockError::Internal)?;
             if rows.is_empty() {
@@ -529,7 +541,7 @@ impl VaultServerState {
         let mut after = None;
         loop {
             let rows = wrapped
-                .list_active_page(self.tenant_id, now, after, 100)
+                .list_active_page(self.scope_id, now, after, 100)
                 .await
                 .map_err(|_| UnlockError::Internal)?;
             if rows.is_empty() {
@@ -539,7 +551,7 @@ impl VaultServerState {
                 if expected_kek_id.is_some_and(|id| id != row.kek_id) {
                     return Err(UnlockError::InvalidKey);
                 }
-                let aad = ContextAad::wrapped_response(row.tenant_id, row.id, row.row_version)
+                let aad = ContextAad::wrapped_response(self.scope_id, row.id, row.row_version)
                     .map_err(|_| UnlockError::Internal)?;
                 VgEnvelope::open(
                     KeyMaterial::Symmetric(candidate_kek),
@@ -567,7 +579,7 @@ impl VaultServerState {
             let rows = self
                 .ext
                 .pki()
-                .list_page::<vaelguard_store::ext::pki::PkiCa>(self.tenant_id, None, after, 100)
+                .list_page::<vaelguard_store::ext::pki::PkiCa>(self.scope_id, None, after, 100)
                 .await
                 .map_err(|_| UnlockError::Internal)?;
             if rows.is_empty() {
@@ -580,7 +592,7 @@ impl VaultServerState {
                 vaelguard_pki::open_ca_key(
                     &ca.ca_key_cipher,
                     candidate_kek,
-                    ca.tenant_id,
+                    self.scope_id,
                     ca.id,
                     "pki",
                 )
@@ -593,7 +605,7 @@ impl VaultServerState {
             let rows = self
                 .ext
                 .pki()
-                .list_page::<vaelguard_store::ext::pki::SshCa>(self.tenant_id, None, after, 100)
+                .list_page::<vaelguard_store::ext::pki::SshCa>(self.scope_id, None, after, 100)
                 .await
                 .map_err(|_| UnlockError::Internal)?;
             if rows.is_empty() {
@@ -606,7 +618,7 @@ impl VaultServerState {
                 vaelguard_pki::open_ca_key(
                     &ca.ca_key_cipher,
                     candidate_kek,
-                    ca.tenant_id,
+                    self.scope_id,
                     ca.id,
                     "ssh-ca",
                 )
@@ -644,7 +656,7 @@ impl VaultServerState {
                 self.vault_store
                     .append_audit(VaultAuditInput {
                         id: Id::now_v7(),
-                        tenant_id: Some(self.tenant_id),
+                        scope_id: Some(self.scope_id),
                         vault_id: None,
                         actor_kind: caller.principal_kind,
                         actor_id: Some(caller.user_id),
@@ -686,7 +698,7 @@ impl VaultServerState {
                 self.vault_store
                     .append_audit(VaultAuditInput {
                         id: Id::now_v7(),
-                        tenant_id: Some(self.tenant_id),
+                        scope_id: Some(self.scope_id),
                         vault_id: None,
                         actor_kind: caller.principal_kind,
                         actor_id: Some(caller.user_id),
@@ -709,7 +721,7 @@ impl VaultServerState {
         self.vault_store
             .append_audit(VaultAuditInput {
                 id: Id::now_v7(),
-                tenant_id: Some(self.tenant_id),
+                scope_id: Some(self.scope_id),
                 vault_id: None,
                 actor_kind: caller.principal_kind,
                 actor_id: Some(caller.user_id),
@@ -753,7 +765,7 @@ impl VaultServerState {
         self.vault_store
             .append_audit(VaultAuditInput {
                 id: Id::now_v7(),
-                tenant_id: Some(self.tenant_id),
+                scope_id: Some(self.scope_id),
                 vault_id: None,
                 actor_kind: caller.principal_kind,
                 actor_id: Some(caller.user_id),
@@ -849,19 +861,19 @@ impl VaultServerState {
 
         let slots = self
             .vault_store
-            .list_server_kek_slots(self.tenant_id)
+            .list_server_kek_slots(self.scope_id)
             .await
             .map_err(|_| RotateKekError::Internal)?;
 
         let mut updates = Vec::with_capacity(slots.len());
         for slot in &slots {
             let aad = ContextAad::key_slot(
-                slot.tenant_id,
+                self.scope_id,
                 slot.vault_id,
-                slot.slot_layer,
+                SlotLayer::from_epoch_layer(slot.layer),
                 slot.id,
-                slot.dek_id,
-                slot.dek_epoch,
+                slot.key_id,
+                u32::try_from(slot.epoch).map_err(|_| RotateKekError::Internal)?,
                 slot.principal_kind,
                 slot.principal_id,
                 slot.recipient_key_id,
@@ -873,22 +885,18 @@ impl VaultServerState {
                 KeyKind::SymmetricKey,
                 &OpenLimits::standard(),
                 &aad,
-                &slot.wrapped_dek,
+                &slot.wrapped_key,
             )
             .map_err(|_| RotateKekError::Internal)?;
 
-            let Payload::WrappedDek(wrapped_dek) =
-                PayloadCodec::decode(plaintext.expose()).map_err(|_| RotateKekError::Internal)?
-            else {
-                return Err(RotateKekError::Internal);
-            };
+            let wrapped_dek =
+                WrappedDekBody::decode(plaintext.expose()).map_err(|_| RotateKekError::Internal)?;
 
-            let encoded = PayloadCodec::encode(&Payload::WrappedDek(wrapped_dek))
-                .map_err(|_| RotateKekError::Internal)?;
+            let encoded = wrapped_dek.encode();
             let ext = HeaderExt {
                 kek_id: Some(new_kek_id.clone()),
-                dek_id: Some(slot.dek_id),
-                dek_epoch: Some(slot.dek_epoch),
+                dek_id: Some(slot.key_id),
+                dek_epoch: Some(u32::try_from(slot.epoch).map_err(|_| RotateKekError::Internal)?),
                 slot_id: Some(slot.id),
                 ..HeaderExt::default()
             };
@@ -921,7 +929,7 @@ impl VaultServerState {
         .await?;
         let audit = VaultAuditInput {
             id: Id::now_v7(),
-            tenant_id: Some(self.tenant_id),
+            scope_id: Some(self.scope_id),
             vault_id: None,
             actor_kind: caller.principal_kind,
             actor_id: Some(caller.user_id),
@@ -939,7 +947,7 @@ impl VaultServerState {
         let store = self.kek_store().map_err(|_| RotateKekError::Internal)?;
         let result = store
             .rewrap_all_server_kek_with_wrapped(
-                self.tenant_id,
+                self.scope_id,
                 &new_kek_id,
                 &plan,
                 &wrapped,
@@ -984,7 +992,7 @@ impl VaultServerState {
             vaelguard_store::PoolVaultSessionProvider::new(
                 Arc::clone(&self.ext.pool),
                 dialect,
-                vaelguard_core::StoreKind::Server,
+                StoreFormat::RemoteServer,
             ),
         ))
     }
@@ -1014,7 +1022,7 @@ impl VaultServerState {
             let rows = self
                 .ext
                 .pki()
-                .list_page::<PkiCa>(self.tenant_id, None, after, 100)
+                .list_page::<PkiCa>(self.scope_id, None, after, 100)
                 .await
                 .map_err(|_| RotateKekError::Internal)?;
             if rows.is_empty() {
@@ -1027,7 +1035,7 @@ impl VaultServerState {
                 let key = vaelguard_pki::open_ca_key(
                     &ca.ca_key_cipher,
                     old_key,
-                    ca.tenant_id,
+                    self.scope_id,
                     ca.id,
                     "pki",
                 )
@@ -1038,7 +1046,7 @@ impl VaultServerState {
                     cipher: vaelguard_pki::seal_ca_key(
                         &key,
                         new_key,
-                        ca.tenant_id,
+                        self.scope_id,
                         ca.id,
                         "pki",
                         crate::pki_ssh_signer::fips_mode(),
@@ -1053,7 +1061,7 @@ impl VaultServerState {
             let rows = self
                 .ext
                 .pki()
-                .list_page::<SshCa>(self.tenant_id, None, after, 100)
+                .list_page::<SshCa>(self.scope_id, None, after, 100)
                 .await
                 .map_err(|_| RotateKekError::Internal)?;
             if rows.is_empty() {
@@ -1066,7 +1074,7 @@ impl VaultServerState {
                 let key = vaelguard_pki::open_ca_key(
                     &ca.ca_key_cipher,
                     old_key,
-                    ca.tenant_id,
+                    self.scope_id,
                     ca.id,
                     "ssh-ca",
                 )
@@ -1077,7 +1085,7 @@ impl VaultServerState {
                     cipher: vaelguard_pki::seal_ca_key(
                         &key,
                         new_key,
-                        ca.tenant_id,
+                        self.scope_id,
                         ca.id,
                         "ssh-ca",
                         crate::pki_ssh_signer::fips_mode(),
@@ -1092,7 +1100,7 @@ impl VaultServerState {
             let rows = self
                 .ext
                 .remote_blobs()
-                .list_live_page(self.tenant_id, after)
+                .list_live_page(self.scope_id, after)
                 .await
                 .map_err(|_| RotateKekError::Internal)?;
             if rows.is_empty() {
@@ -1110,7 +1118,7 @@ impl VaultServerState {
         let mut after = None;
         loop {
             let rows = wrap_store
-                .list_active_page(self.tenant_id, now, after, 100)
+                .list_active_page(self.scope_id, now, after, 100)
                 .await
                 .map_err(|_| RotateKekError::Internal)?;
             if rows.is_empty() {
@@ -1120,7 +1128,7 @@ impl VaultServerState {
                 if row.kek_id != old_id {
                     return Err(RotateKekError::Internal);
                 }
-                let aad = ContextAad::wrapped_response(row.tenant_id, row.id, row.row_version)
+                let aad = ContextAad::wrapped_response(self.scope_id, row.id, row.row_version)
                     .map_err(|_| RotateKekError::Internal)?;
                 let (_hdr, plaintext) = VgEnvelope::open(
                     KeyMaterial::Symmetric(old_key),
@@ -1134,7 +1142,7 @@ impl VaultServerState {
                     .row_version
                     .checked_add(1)
                     .ok_or(RotateKekError::Internal)?;
-                let aad = ContextAad::wrapped_response(row.tenant_id, row.id, next)
+                let aad = ContextAad::wrapped_response(self.scope_id, row.id, next)
                     .map_err(|_| RotateKekError::Internal)?;
                 let ext = HeaderExt {
                     kek_id: Some(new_id.to_owned()),

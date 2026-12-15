@@ -55,7 +55,7 @@ struct FencedPoolExecutor {
     pool: Arc<dyn neotales_dbapi::Pool>,
     username: String,
     vault: JitStore,
-    tenant: Id,
+    scope: Id,
     lease: Id,
 }
 #[async_trait]
@@ -96,7 +96,7 @@ impl DbExecutor for FencedPoolExecutor {
             // create an account against a terminal/cancelled lease.
             let current: JitLease = self
                 .vault
-                .get(self.tenant, self.lease)
+                .get(self.scope, self.lease)
                 .await
                 .map_err(|_| JitError::Database)?;
             if current.status != "pending" || current.revoked_at.is_some() {
@@ -276,7 +276,7 @@ impl JitService {
             pool: manager.pool(None).map_err(|_| StoreError::Refused)?,
             username: username.into(),
             vault: state.ext.jit_store(),
-            tenant: lease.tenant_id,
+            scope: lease.scope_id,
             lease: lease.id,
         }))))
     }
@@ -299,7 +299,7 @@ impl JitService {
             pool: manager.pool(None).map_err(|_| StoreError::Refused)?,
             username: lease.external_username.clone(),
             vault: state.ext.jit_store(),
-            tenant: lease.tenant_id,
+            scope: lease.scope_id,
             lease: lease.id,
         }))))
     }
@@ -336,7 +336,7 @@ impl JitService {
         let seconds = unix(now)?;
         let mut lease = JitLease {
             id: Id::now_v7(),
-            tenant_id: target.tenant_id,
+            scope_id: target.scope_id,
             target_id: target.id,
             request_id: options.request_id,
             endpoint_fingerprint: None,
@@ -353,6 +353,7 @@ impl JitService {
             credential_hash: [0; 32],
             created_at: now,
             updated_at: now,
+            row_version: 0,
         };
         let db = matches!(
             config.provider(),
@@ -384,7 +385,7 @@ impl JitService {
             let ca = state
                 .ext
                 .pki()
-                .list::<SshCa>(target.tenant_id, None)
+                .list::<SshCa>(target.scope_id, None)
                 .await?
                 .into_iter()
                 .find(|ca| ca.name == c.ca_id.as_str() && ca.status == "active")
@@ -392,7 +393,7 @@ impl JitService {
             let role = state
                 .ext
                 .pki()
-                .list::<SshRole>(target.tenant_id, Some(ca.id))
+                .list::<SshRole>(target.scope_id, Some(ca.id))
                 .await?
                 .into_iter()
                 .find(|r| r.name == c.role_id.as_str() && r.status == "active")
@@ -416,7 +417,7 @@ impl JitService {
         };
         // Reload serial committed atomically with VM signing, also after a
         // failed/indeterminate commit. Never infer success from a returned blob.
-        let current = store.get::<JitLease>(lease.tenant_id, lease.id).await;
+        let current = store.get::<JitLease>(lease.scope_id, lease.id).await;
         if let Ok(ref row) = current {
             lease.ssh_cert_serial = row.ssh_cert_serial;
         }
@@ -475,7 +476,7 @@ impl JitService {
         } else {
             None
         };
-        let current: JitLease = state.ext.jit_store().get(lease.tenant_id, lease.id).await?;
+        let current: JitLease = state.ext.jit_store().get(lease.scope_id, lease.id).await?;
         if current.status != "pending" || current.revoked_at.is_some() {
             return Err(StoreError::Conflict);
         }
@@ -504,7 +505,7 @@ impl JitService {
         let TargetProvider::SshVm(c) = config.provider() else {
             return Err(StoreError::Invalid);
         };
-        let signer = state.ext.ssh_ca.load(state, lease.tenant_id, ca.id).await?;
+        let signer = state.ext.ssh_ca.load(state, lease.scope_id, ca.id).await?;
         let driver = VmDriver::new(
             signer,
             c.ca_id.clone(),
@@ -531,7 +532,7 @@ impl JitService {
             .ext
             .pki()
             .sign_ssh_linked(
-                lease.tenant_id,
+                lease.scope_id,
                 ca.id,
                 role.id,
                 role.row_version,
@@ -542,7 +543,7 @@ impl JitService {
                         .map_err(jit_error)?;
                     let cert = SshCert {
                         id: Id::now_v7(),
-                        tenant_id: lease.tenant_id,
+                        scope_id: lease.scope_id,
                         ca_id: ca.id,
                         role_id: role.id,
                         serial,
@@ -585,7 +586,7 @@ impl JitService {
             let target = state
                 .ext
                 .jit_store()
-                .get(lease.tenant_id, lease.target_id)
+                .get(lease.scope_id, lease.target_id)
                 .await?;
             service.revoke_inner(&state, &target, &lease, false).await
         })
@@ -620,7 +621,7 @@ impl JitService {
         let store = state.ext.jit_store();
         store
             .request_cleanup(
-                lease.tenant_id,
+                lease.scope_id,
                 lease.id,
                 floor_micros(Timestamp::now_utc())?,
                 None,
@@ -641,7 +642,7 @@ impl JitService {
             // Intent is already committed. Never retain a vault connection while
             // taking a provider lock: an issuer may hold that lock while doing
             // its authoritative vault read, even on a single-connection vault.
-            let current: JitLease = store.get(lease.tenant_id, lease.id).await?;
+            let current: JitLease = store.get(lease.scope_id, lease.id).await?;
             if matches!(current.status.as_str(), "revoked" | "expired") {
                 return Ok(());
             }
@@ -668,7 +669,7 @@ impl JitService {
             .await
             .map_err(|_| StoreError::Refused)?;
         let authoritative = store
-            .lock_operation(&mut *tx, lease.tenant_id, lease.id)
+            .lock_operation(&mut *tx, lease.scope_id, lease.id)
             .await?;
         let lease = &authoritative;
         if matches!(lease.status.as_str(), "revoked" | "expired") {
@@ -694,7 +695,7 @@ impl JitService {
                     store
                         .revoke_ssh_operation(
                             &mut *tx,
-                            lease.tenant_id,
+                            lease.scope_id,
                             ca,
                             serial,
                             floor_micros(Timestamp::now_utc())?,
@@ -740,13 +741,13 @@ impl JitService {
             }
             for lease in rows {
                 after = Some(lease.id);
-                let target: JitTarget = store.get(lease.tenant_id, lease.target_id).await?;
+                let target: JitTarget = store.get(lease.scope_id, lease.target_id).await?;
                 if target.target_kind == "ssh_vm" && state.is_locked().await {
                     continue;
                 }
                 if !store
                     .request_cleanup(
-                        lease.tenant_id,
+                        lease.scope_id,
                         lease.id,
                         floor_micros(Timestamp::now_utc())?,
                         Some(now),
@@ -755,7 +756,7 @@ impl JitService {
                 {
                     continue;
                 }
-                let lease: JitLease = store.get(lease.tenant_id, lease.id).await?;
+                let lease: JitLease = store.get(lease.scope_id, lease.id).await?;
                 if self
                     .revoke_inner(
                         state,
@@ -890,7 +891,7 @@ async fn audit_lease(
         .vault_store
         .append_audit(VaultAuditInput {
             id: Id::now_v7(),
-            tenant_id: Some(lease.tenant_id),
+            scope_id: Some(lease.scope_id),
             vault_id: None,
             actor_kind: ActorKind::System,
             actor_id: None,

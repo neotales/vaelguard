@@ -42,9 +42,9 @@ fn request(target: Option<&JitTarget>, cap: Cap) -> AccessRequest {
     AccessRequest {
         targets,
         entry_id: target.map(|t| t.id.to_string()),
-        path: None,
         kind: AccessKind::Jit,
         capability: cap,
+        ..AccessRequest::default()
     }
 }
 async fn gate(
@@ -97,7 +97,7 @@ async fn target(
     let t = s
         .ext
         .jit_store()
-        .get(c.tenant_id, id)
+        .get(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     gate(s, c, Some(&t), cap).await?;
@@ -143,7 +143,7 @@ fn approval_default() -> bool {
     true
 }
 impl CreateTarget {
-    fn row(self, tenant: Id) -> Result<JitTarget, Response> {
+    fn row(self, scope: Id) -> Result<JitTarget, Response> {
         let bytes = serde_json::to_vec(&self.config).map_err(|_| bad())?;
         let config = TargetConfig::parse(&bytes).map_err(|_| bad())?;
         let max_ttl_secs = self.config["max_ttl_secs"].as_u64().ok_or_else(bad)?;
@@ -155,7 +155,7 @@ impl CreateTarget {
         let now = now_micros()?;
         Ok(JitTarget {
             id: Id::now_v7(),
-            tenant_id: tenant,
+            scope_id: scope,
             name: self.name,
             target_kind,
             config_json: serde_json::to_string(&config).map_err(|_| bad())?,
@@ -175,7 +175,7 @@ async fn create_target(
     Extension(c): Extension<CallerContext>,
     Json(body): Json<CreateTarget>,
 ) -> ApiResult {
-    let row = body.row(c.tenant_id)?;
+    let row = body.row(c.scope_id)?;
     gate(&s, &c, Some(&row), Cap::Admin).await?;
     s.ext
         .jit_store()
@@ -193,7 +193,7 @@ async fn revoke_target(
     let t = target(&s, &c, id, Cap::Admin).await?;
     s.ext
         .jit_store()
-        .revoke_target(c.tenant_id, t.id, now_micros()?)
+        .revoke_target(c.scope_id, t.id, now_micros()?)
         .await
         .map_err(map_store_error)?;
     audit(&s, &c, "jit.target.revoke", id).await?;
@@ -226,7 +226,7 @@ async fn list_targets(
     let rows = s
         .ext
         .jit_store()
-        .list::<JitTarget>(c.tenant_id, q.after, q.limit()?)
+        .list::<JitTarget>(c.scope_id, q.after, q.limit()?)
         .await
         .map_err(map_store_error)?;
     let mut result = Vec::new();
@@ -259,7 +259,7 @@ async fn create_request(
     let now = now_micros()?;
     let row = JitRequest {
         id: Id::now_v7(),
-        tenant_id: c.tenant_id,
+        scope_id: c.scope_id,
         target_id: id,
         requester_kind: kind(&c),
         requester_id: c.user_id,
@@ -288,13 +288,13 @@ async fn list_requests(
     gate(&s, &c, None, Cap::Read).await?;
     let store = s.ext.jit_store();
     let rows = store
-        .list::<JitRequest>(c.tenant_id, q.after, q.limit()?)
+        .list::<JitRequest>(c.scope_id, q.after, q.limit()?)
         .await
         .map_err(map_store_error)?;
     let mut result = Vec::new();
     for r in rows {
         let t = store
-            .get(c.tenant_id, r.target_id)
+            .get(c.scope_id, r.target_id)
             .await
             .map_err(map_store_error)?;
         if visible(&s, &c, &t).await? {
@@ -305,17 +305,17 @@ async fn list_requests(
 }
 async fn decide(s: VaultServerState, c: CallerContext, id: Id, approve: bool) -> ApiResult {
     let store = s.ext.jit_store();
-    let r: JitRequest = store.get(c.tenant_id, id).await.map_err(map_store_error)?;
+    let r: JitRequest = store.get(c.scope_id, id).await.map_err(map_store_error)?;
     target(&s, &c, r.target_id, Cap::JitApprove).await?;
     store
-        .decide(c.tenant_id, id, c.user_id, approve, now_micros()?)
+        .decide(c.scope_id, id, c.user_id, approve, now_micros()?)
         .await
         .map_err(map_store_error)?;
     audit(&s, &c, if approve { "jit.approve" } else { "jit.deny" }, id).await?;
     Ok(reply(
         StatusCode::OK,
         store
-            .get::<JitRequest>(c.tenant_id, id)
+            .get::<JitRequest>(c.scope_id, id)
             .await
             .map_err(map_store_error)?,
     ))
@@ -386,13 +386,13 @@ async fn list_leases(
     gate(&s, &c, None, Cap::Read).await?;
     let store = s.ext.jit_store();
     let rows = store
-        .list::<JitLease>(c.tenant_id, q.after, q.limit()?)
+        .list::<JitLease>(c.scope_id, q.after, q.limit()?)
         .await
         .map_err(map_store_error)?;
     let mut result = Vec::new();
     for row in rows {
         let t = store
-            .get(c.tenant_id, row.target_id)
+            .get(c.scope_id, row.target_id)
             .await
             .map_err(map_store_error)?;
         if visible(&s, &c, &t).await? {
@@ -409,7 +409,7 @@ async fn revoke_lease(
     let row: JitLease = s
         .ext
         .jit_store()
-        .get(c.tenant_id, id)
+        .get(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     target(&s, &c, row.target_id, Cap::JitRevoke).await?;

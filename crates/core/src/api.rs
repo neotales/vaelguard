@@ -26,8 +26,8 @@ use crate::templates::{
 use crate::types::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
     GrantPrincipalKind, GrantScopeKind, Id, InstanceFlavor, KeyKind, KeyUsage, KeyVisibility,
-    MemberRole, MemberState, SecretAddressWrite, ShareDomain, StoreFormat, VaultCapability,
-    VaultKind,
+    MemberRole, MemberState, PrincipalKind, SecretAddressWrite, ShareDomain, StoreFormat,
+    VaultCapability, VaultKind,
 };
 use crate::uri::{FieldKey, PathSegment, SecretKey};
 
@@ -593,7 +593,27 @@ pub struct ListVaultsResponseDto {
     pub vaults: Vec<VaultDto>,
 }
 
+/// Client E2EE inner-key slot supplied during vault creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateKeySlotDto {
+    /// Optional `UUIDv7` slot identifier (generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    /// Recipient principal category.
+    pub principal_kind: PrincipalKind,
+    /// Recipient principal identifier.
+    pub principal_id: Id,
+    /// Recipient public-key identifier (`None` for recovery slots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_key_id: Option<Id>,
+    /// Client-wrapped DEK bytes (standard base64 on the wire).
+    pub wrapped_key: Base64Bytes,
+}
+
 /// `POST /api/v1/vaults` request (server only; rejected on `local/sqlite`).
+///
+/// Client E2EE double-encryption requests provide the client-generated inner-key
+/// identifier and its initial recipient-wrapped slots. The server never sees that key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateVaultDto {
     /// Optional vault UUID (generated if omitted).
@@ -612,6 +632,12 @@ pub struct CreateVaultDto {
     /// Requested encryption mode (defaults to `server_sealed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_mode: Option<EncryptionMode>,
+    /// Client-generated active inner key identifier for client E2EE double encryption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_inner_key_id: Option<Id>,
+    /// Initial client-created inner-key recipient slots for client E2EE double encryption.
+    #[serde(default)]
+    pub initial_slots: Vec<CreateKeySlotDto>,
 }
 
 /// Alias retained for pre-Mark-2 callers.

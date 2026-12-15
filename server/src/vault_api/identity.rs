@@ -1,53 +1,26 @@
-//! Identity, API key, role, and tenant member management handlers.
+//! Identity, API key, role, and member management handlers (Mark 2).
 
-#![allow(unused_imports, clippy::result_large_err)]
-
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::{Extension, Path, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
 use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use time::Duration;
 use vaelguard_core::api::{
-    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
-    CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
-    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, ParentIdPatch,
-    RevealSecretRequestDto, RevealSecretResponseDto, RoleDto, RowVersionRequestDto,
-    SecretDetailDto, SecretLinkDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UnlockRequestDto, UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
+    ApiKeyMetaDto, CapabilitiesDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
+    ListApiKeysResponseDto, ListRolesResponseDto, MeDto, MemberDto, MemberGroupDto, RoleDto,
     WireSecretText,
 };
 use vaelguard_core::{
-    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
-    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind,
-    PutSecretVersionRequest, SecretBody, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer,
-    StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
-    validate_uuid_v7,
-};
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
-    parse_cert_metadata,
+    ActorKind, AuditOutcome, EncryptionMode, Id, InstanceFlavor, MemberRole, MemberState,
+    SecretText, StoreError, StoreFormat, Timestamp, VaultMember, VaultMemberGroup, VaultStore,
+    format_rfc3339_micros, parse_rfc3339_micros,
 };
 use vaelguard_store::SqlDialect;
 use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
@@ -55,51 +28,79 @@ use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;
 
 use crate::audit::VaelxAuditHook;
-
-use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
-use crate::vault_query::{
-    ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
-    parse_row_version_query, parse_version_selector,
-};
-use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
+use crate::vault_auth::{API_KEY_PREFIX, CallerContext};
+use crate::vault_state::VaultServerState;
 
 use super::{
-    ALLOWED_API_KEY_SCOPES, fail, fmt_ts, id_param, is_role_owner, make_audit_input,
-    map_auth_error, map_store_error, now_micros, parse_json_bytes, read_id_col, read_opt_id_col,
-    record_denied_audit, require_scope, text_param,
+    ALLOWED_API_KEY_SCOPES, check_if_match, fail, fmt_ts, id_param, is_role_owner,
+    make_audit_input, map_auth_error, map_store_error, now_micros, parse_json_bytes, read_id_col,
+    read_opt_id_col, record_denied_audit, require_scope, resolve_if_match_row_version, text_param,
 };
 
 // ---------------------------------------------------------------------------
 // Identity, API Keys, Roles, Members Endpoints
 // ---------------------------------------------------------------------------
 
-pub(super) async fn get_me(Extension(caller): Extension<CallerContext>) -> Response {
+pub(super) async fn get_me(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
     if let Err(resp) = require_scope(&caller, "vault:read") {
         return resp;
     }
-    let groups = caller.groups.clone();
-    let source = caller.auth_source;
-    let email = caller.email.clone();
-    let org = caller.external_org.clone();
-    let actor = caller.actor.clone();
-    let mut document = serde_json::to_value(MeResponseDto {
-        tenant_id: caller.tenant_id,
-        user_id: caller.user_id,
+    let mut document = serde_json::to_value(MeDto {
+        scope_id: caller.scope_id,
+        principal_id: caller.user_id,
         principal_kind: caller.principal_kind,
-        roles: caller.roles,
-        group_ids: caller.group_ids,
+        role: caller.member_role,
+        state: caller.member_state,
+        group_ids: caller.group_ids.clone(),
         token_id: caller.token_id,
         is_admin: caller.is_admin,
         channel: caller.channel,
     })
     .expect("identity DTO serializes");
-    document["groups"] = json!(groups);
-    document["auth_source"] = json!(source);
-    document["email"] = json!(email);
-    document["org"] = json!(org);
-    document["actor"] = json!(actor);
+    document["auth_source"] = json!(caller.auth_source);
+    document["roles"] = json!(caller.roles);
+    document["groups"] = json!(caller.groups);
+    document["email"] = json!(caller.email);
+    document["org"] = json!(caller.external_org);
+    document["actor"] = json!(caller.actor);
+    document["flavor"] = json!(state.instance_flavor);
+    document["tenant_id"] = json!(caller.tenant_id);
+    document["user_id"] = json!(caller.user_id);
     Json(document).into_response()
+}
+
+/// `GET /api/v1/capabilities` (works while the vault KEK is locked).
+pub(super) async fn get_capabilities(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
+    let auth_sources: Vec<String> = match state.auth_settings.mode {
+        crate::config::AuthMode::Standalone => vec!["standalone".to_owned()],
+        crate::config::AuthMode::Vaelspire => vec!["vaelspire".to_owned()],
+        crate::config::AuthMode::Hybrid => vec!["standalone".to_owned(), "vaelspire".to_owned()],
+    };
+    Json(CapabilitiesDto {
+        store_format: StoreFormat::RemoteServer,
+        scope_id: Some(state.scope_id),
+        flavor: Some(state.instance_flavor),
+        certs_enabled: state.cert_key_ui_enabled,
+        keys_enabled: state.cert_key_ui_enabled,
+        multi_vault: true,
+        multi_tenant: false,
+        sharing_enabled: state.instance_flavor != InstanceFlavor::User,
+        encryption_modes: vec![
+            EncryptionMode::ServerSealed,
+            EncryptionMode::ClientE2eeDouble,
+        ],
+        auth_sources,
+    })
+    .into_response()
 }
 
 pub(super) async fn list_api_keys(
@@ -137,7 +138,7 @@ pub(super) async fn list_api_keys(
     };
     let mut api_keys = Vec::with_capacity(rows.len());
     for row in rows {
-        match row_to_api_key_meta(&row) {
+        match row_to_api_key_meta(&row, state.scope_id) {
             Ok(meta) => api_keys.push(meta),
             Err(resp) => return resp,
         }
@@ -172,7 +173,7 @@ pub(super) fn read_auth_ts_req(row: &neotales_dbapi::Row, col: &str) -> Result<S
         .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
 }
 
-fn row_to_api_key_meta(row: &neotales_dbapi::Row) -> Result<ApiKeyMetaDto, Response> {
+fn row_to_api_key_meta(row: &neotales_dbapi::Row, scope_id: Id) -> Result<ApiKeyMetaDto, Response> {
     let scopes_json: String = row
         .read("scopes")
         .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
@@ -181,6 +182,7 @@ fn row_to_api_key_meta(row: &neotales_dbapi::Row) -> Result<ApiKeyMetaDto, Respo
     Ok(ApiKeyMetaDto {
         id: read_id_col(row, "id")?,
         tenant_id: read_id_col(row, "tenant_id")?,
+        scope_id: Some(scope_id),
         user_id: read_opt_id_col(row, "user_id")?,
         service_account_id: read_opt_id_col(row, "service_account_id")?,
         name: row
@@ -324,7 +326,7 @@ pub(super) async fn create_api_key(
     else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     };
-    let meta = match row_to_api_key_meta(&row) {
+    let meta = match row_to_api_key_meta(&row, state.scope_id) {
         Ok(m) => m,
         Err(resp) => return resp,
     };
@@ -500,15 +502,20 @@ pub(super) async fn list_members(
         let roles = roles_by_membership
             .remove(&membership_id)
             .unwrap_or_default();
-        members.push(MemberDto {
-            membership_id,
-            user_id,
-            email,
-            status,
-            roles,
-        });
+        members.push(json!({
+            "membership_id": membership_id,
+            "user_id": user_id,
+            "email": email,
+            "status": status,
+            "roles": roles,
+        }));
     }
-    Json(ListMembersResponseDto { members }).into_response()
+    Json(json!({ "members": members })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AssignRoleRequest {
+    role: String,
 }
 
 pub(super) async fn assign_member_role(
@@ -523,7 +530,7 @@ pub(super) async fn assign_member_role(
     if caller.principal_kind != ActorKind::User || !caller.is_admin {
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
-    let req: AssignMemberRoleRequestDto = match parse_json_bytes(&body) {
+    let req: AssignRoleRequest = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -813,6 +820,629 @@ pub(super) async fn remove_member_role(
             None,
             now,
         ))
+        .await
+    {
+        return map_store_error(err);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Mark 2 scope member & member-group management (`/vault-members/**`)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateVaultMemberRequest {
+    principal_id: Id,
+    #[serde(default)]
+    role: Option<MemberRole>,
+    #[serde(default)]
+    state: Option<MemberState>,
+}
+
+#[derive(Deserialize)]
+struct UpdateVaultMemberRequest {
+    #[serde(default)]
+    role: Option<MemberRole>,
+    #[serde(default)]
+    state: Option<MemberState>,
+    #[serde(default)]
+    expected_row_version: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CreateVaultMemberGroupRequest {
+    #[serde(default)]
+    id: Option<Id>,
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateVaultMemberGroupRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    expected_row_version: Option<u64>,
+}
+
+fn member_dto(member: &VaultMember) -> Result<MemberDto, Response> {
+    Ok(MemberDto {
+        scope_id: member.scope_id,
+        principal_id: member.principal_id,
+        role: member.role,
+        state: member.state,
+        created_at: fmt_ts(member.created_at)?,
+        updated_at: fmt_ts(member.updated_at)?,
+        row_version: member.row_version,
+    })
+}
+
+fn member_group_dto(group: &VaultMemberGroup) -> Result<MemberGroupDto, Response> {
+    Ok(MemberGroupDto {
+        scope_id: group.scope_id,
+        id: group.id,
+        name: group.name.clone(),
+        created_at: fmt_ts(group.created_at)?,
+        updated_at: fmt_ts(group.updated_at)?,
+        row_version: group.row_version,
+    })
+}
+
+async fn require_member_admin(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    action: &str,
+    subject_id: Option<Id>,
+) -> Result<(), Response> {
+    require_scope(caller, "vault:admin")?;
+    let admin = caller.is_admin
+        || matches!(
+            caller.member_role,
+            Some(MemberRole::Owner | MemberRole::Admin)
+        );
+    if !admin {
+        record_denied_audit(
+            state,
+            caller,
+            None,
+            action,
+            Some("vault_member"),
+            subject_id,
+            "admin_required",
+        )
+        .await?;
+        return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    Ok(())
+}
+
+fn valid_group_name(name: &str) -> Result<String, Response> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_input"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub(super) async fn list_vault_members(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    if let Err(resp) = require_member_admin(&state, &caller, "vault_member.list", None).await {
+        return resp;
+    }
+    let include_revoked = raw
+        .as_deref()
+        .is_some_and(|q| q.contains("include_revoked=true"));
+    let members = match state
+        .vault_store
+        .list_members(state.scope_id, include_revoked)
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => return map_store_error(err),
+    };
+    let mut dtos = Vec::with_capacity(members.len());
+    for member in &members {
+        match member_dto(member) {
+            Ok(d) => dtos.push(d),
+            Err(resp) => return resp,
+        }
+    }
+    Json(json!({ "members": dtos })).into_response()
+}
+
+pub(super) async fn create_vault_member(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_member_admin(&state, &caller, "vault_member.create", None).await {
+        return resp;
+    }
+    let req: CreateVaultMemberRequest = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match state
+        .vault_store
+        .get_member(state.scope_id, req.principal_id)
+        .await
+    {
+        Ok(_) => return fail(StatusCode::CONFLICT, "conflict"),
+        Err(StoreError::NotFound) => {}
+        Err(err) => return map_store_error(err),
+    }
+    if state.instance_flavor == InstanceFlavor::User {
+        let existing = match state.vault_store.list_members(state.scope_id, false).await {
+            Ok(m) => m,
+            Err(err) => return map_store_error(err),
+        };
+        if existing.iter().any(|m| m.principal_id != req.principal_id) {
+            return fail(StatusCode::CONFLICT, "conflict");
+        }
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let member = VaultMember {
+        scope_id: state.scope_id,
+        principal_id: req.principal_id,
+        role: req.role.unwrap_or(MemberRole::Member),
+        state: req.state.unwrap_or(MemberState::Active),
+        created_at: now,
+        updated_at: now,
+        row_version: 0,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member.create",
+        Some("vault_member"),
+        Some(req.principal_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state.vault_store.upsert_member(&member, Some(audit)).await {
+        return map_store_error(err);
+    }
+    match member_dto(&member) {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub(super) async fn update_vault_member(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    headers: HeaderMap,
+    Path(principal_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) =
+        require_member_admin(&state, &caller, "vault_member.update", Some(principal_id)).await
+    {
+        return resp;
+    }
+    let req: UpdateVaultMemberRequest = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let current = match state
+        .vault_store
+        .get_member(state.scope_id, principal_id)
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => return map_store_error(err),
+    };
+    let expected =
+        match resolve_if_match_row_version(&headers, req.expected_row_version, current.row_version)
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    if state.instance_flavor == InstanceFlavor::User
+        && req.state == Some(MemberState::Active)
+        && current.state != MemberState::Active
+    {
+        let others = state
+            .vault_store
+            .list_members(state.scope_id, false)
+            .await
+            .unwrap_or_default();
+        if others.iter().any(|m| m.principal_id != principal_id) {
+            return fail(StatusCode::CONFLICT, "conflict");
+        }
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member.update",
+        Some("vault_member"),
+        Some(principal_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .set_member_role_state(
+            state.scope_id,
+            principal_id,
+            req.role.unwrap_or(current.role),
+            req.state.unwrap_or(current.state),
+            expected,
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        return map_store_error(err);
+    }
+    match state
+        .vault_store
+        .get_member(state.scope_id, principal_id)
+        .await
+    {
+        Ok(m) => match member_dto(&m) {
+            Ok(dto) => Json(dto).into_response(),
+            Err(resp) => resp,
+        },
+        Err(err) => map_store_error(err),
+    }
+}
+
+pub(super) async fn delete_vault_member(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    headers: HeaderMap,
+    Path(principal_id): Path<Id>,
+) -> Response {
+    if let Err(resp) =
+        require_member_admin(&state, &caller, "vault_member.revoke", Some(principal_id)).await
+    {
+        return resp;
+    }
+    let current = match state
+        .vault_store
+        .get_member(state.scope_id, principal_id)
+        .await
+    {
+        Ok(m) => m,
+        Err(err) => return map_store_error(err),
+    };
+    let expected = match check_if_match(&headers, current.row_version) {
+        Ok(Some(v)) => v,
+        Ok(None) => current.row_version,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member.revoke",
+        Some("vault_member"),
+        Some(principal_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .set_member_role_state(
+            state.scope_id,
+            principal_id,
+            current.role,
+            MemberState::Revoked,
+            expected,
+            now,
+            Some(audit),
+        )
+        .await
+    {
+        return map_store_error(err);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn list_vault_member_groups(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+) -> Response {
+    if let Err(resp) = require_member_admin(&state, &caller, "vault_member_group.list", None).await
+    {
+        return resp;
+    }
+    let groups = match state.vault_store.list_member_groups(state.scope_id).await {
+        Ok(g) => g,
+        Err(err) => return map_store_error(err),
+    };
+    let mut dtos = Vec::with_capacity(groups.len());
+    for group in &groups {
+        match member_group_dto(group) {
+            Ok(d) => dtos.push(d),
+            Err(resp) => return resp,
+        }
+    }
+    Json(json!({ "member_groups": dtos })).into_response()
+}
+
+pub(super) async fn create_vault_member_group(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) =
+        require_member_admin(&state, &caller, "vault_member_group.create", None).await
+    {
+        return resp;
+    }
+    let req: CreateVaultMemberGroupRequest = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let name = match valid_group_name(&req.name) {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let group = VaultMemberGroup {
+        scope_id: state.scope_id,
+        id: req.id.unwrap_or_else(Id::now_v7),
+        name,
+        created_at: now,
+        updated_at: now,
+        row_version: 0,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member_group.create",
+        Some("vault_member_group"),
+        Some(group.id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .upsert_member_group(&group, Some(audit))
+        .await
+    {
+        return map_store_error(err);
+    }
+    match member_group_dto(&group) {
+        Ok(dto) => (StatusCode::CREATED, Json(dto)).into_response(),
+        Err(resp) => resp,
+    }
+}
+
+pub(super) async fn update_vault_member_group(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    headers: HeaderMap,
+    Path(group_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) =
+        require_member_admin(&state, &caller, "vault_member_group.update", Some(group_id)).await
+    {
+        return resp;
+    }
+    let req: UpdateVaultMemberGroupRequest = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let current = match state
+        .vault_store
+        .get_member_group(state.scope_id, group_id)
+        .await
+    {
+        Ok(g) => g,
+        Err(err) => return map_store_error(err),
+    };
+    let expected =
+        match resolve_if_match_row_version(&headers, req.expected_row_version, current.row_version)
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let name = match &req.name {
+        Some(n) => match valid_group_name(n) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        },
+        None => current.name.clone(),
+    };
+    let updated = VaultMemberGroup {
+        scope_id: state.scope_id,
+        id: group_id,
+        name,
+        created_at: current.created_at,
+        updated_at: now,
+        row_version: expected + 1,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member_group.update",
+        Some("vault_member_group"),
+        Some(group_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .upsert_member_group(&updated, Some(audit))
+        .await
+    {
+        return map_store_error(err);
+    }
+    match state
+        .vault_store
+        .get_member_group(state.scope_id, group_id)
+        .await
+    {
+        Ok(g) => match member_group_dto(&g) {
+            Ok(dto) => Json(dto).into_response(),
+            Err(resp) => resp,
+        },
+        Err(err) => map_store_error(err),
+    }
+}
+
+pub(super) async fn delete_vault_member_group(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    headers: HeaderMap,
+    Path(group_id): Path<Id>,
+) -> Response {
+    if let Err(resp) =
+        require_member_admin(&state, &caller, "vault_member_group.delete", Some(group_id)).await
+    {
+        return resp;
+    }
+    let current = match state
+        .vault_store
+        .get_member_group(state.scope_id, group_id)
+        .await
+    {
+        Ok(g) => g,
+        Err(err) => return map_store_error(err),
+    };
+    let expected = match check_if_match(&headers, current.row_version) {
+        Ok(Some(v)) => v,
+        Ok(None) => current.row_version,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member_group.delete",
+        Some("vault_member_group"),
+        Some(group_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .delete_member_group(state.scope_id, group_id, expected, now, Some(audit))
+        .await
+    {
+        return map_store_error(err);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn add_vault_member_group_member(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((group_id, principal_id)): Path<(Id, Id)>,
+) -> Response {
+    if let Err(resp) = require_member_admin(
+        &state,
+        &caller,
+        "vault_member_group.add_member",
+        Some(group_id),
+    )
+    .await
+    {
+        return resp;
+    }
+    if let Err(err) = state
+        .vault_store
+        .get_member_group(state.scope_id, group_id)
+        .await
+    {
+        return map_store_error(err);
+    }
+    if let Err(err) = state
+        .vault_store
+        .get_member(state.scope_id, principal_id)
+        .await
+    {
+        return map_store_error(err);
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member_group.add_member",
+        Some("vault_member"),
+        Some(principal_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .add_member_group_member(state.scope_id, group_id, principal_id, Some(audit))
+        .await
+    {
+        return map_store_error(err);
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+pub(super) async fn remove_vault_member_group_member(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path((group_id, principal_id)): Path<(Id, Id)>,
+) -> Response {
+    if let Err(resp) = require_member_admin(
+        &state,
+        &caller,
+        "vault_member_group.remove_member",
+        Some(group_id),
+    )
+    .await
+    {
+        return resp;
+    }
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let audit = make_audit_input(
+        &caller,
+        None,
+        "vault_member_group.remove_member",
+        Some("vault_member"),
+        Some(principal_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .remove_member_group_member(state.scope_id, group_id, principal_id, Some(audit))
         .await
     {
         return map_store_error(err);

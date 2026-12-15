@@ -1,135 +1,92 @@
-//! Vault CRUD handlers and server KEK / vault DEK wrapping helpers.
+//! Vault CRUD handlers and server KEK / vault DEK wrapping helpers (Mark 2).
 
-#![allow(unused_imports, clippy::result_large_err)]
-
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-
+use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::{Extension, Path, RawQuery, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::json;
-use sha2::{Digest, Sha256};
-use time::Duration;
-use vaelguard_core::api::{
-    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
-    CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
-    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, ParentIdPatch,
-    RevealSecretRequestDto, RevealSecretResponseDto, RoleDto, RowVersionRequestDto,
-    SecretDetailDto, SecretLinkDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UnlockRequestDto, UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
-    WireSecretText,
-};
+use vaelguard_access::{AccessKind, AccessRequest, EmptyPolicy};
+use vaelguard_core::api::{CreateVaultDto, ListVaultsResponseDto, UpdateVaultDto, VaultDto};
 use vaelguard_core::{
-    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
-    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind,
-    PutSecretVersionRequest, SecretBody, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer,
-    StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
-    validate_uuid_v7,
+    ActorKind, AuditOutcome, EncryptionMode, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
+    InstanceFlavor, KeyBytes, KeyEpochLayer, KeyStatus, PrincipalKind, SlotLayer, Timestamp, Vault,
+    VaultCapability, VaultGrant, VaultKeyEpoch, VaultKeySlot, VaultKind, VaultSlug, VaultStore,
+    WrappedDekBody, validate_uuid_v7,
 };
 use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
-    parse_cert_metadata,
+    ContextAad, CustodyPolicy, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, SlotIntent,
+    VgEnvelope,
 };
-use vaelguard_store::SqlDialect;
-use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
-use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
 use zeroize::Zeroizing;
 
-use crate::audit::VaelxAuditHook;
-
-use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
-use crate::vault_query::{
-    ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
-    parse_row_version_query, parse_version_selector,
-};
-use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
+use crate::vault_auth::CallerContext;
+use crate::vault_query::parse_row_version_query;
+use crate::vault_state::VaultServerState;
 
 use super::{
-    authorize_vault, fail, fmt_ts, is_vault_owner, make_audit_input, map_store_error, now_micros,
-    parse_json_bytes, record_denied_audit, require_scope, resolve_expected_row_version,
+    authorize_vault, fail, fmt_ts, is_vault_owner, make_audit_input, map_cas_error,
+    map_store_error, not_found, now_micros, parse_json_bytes, require_scope,
+    resolve_expected_row_version, resolve_if_match_row_version,
 };
-
-// ---------------------------------------------------------------------------
-// Vault & Folder Endpoints
-// ---------------------------------------------------------------------------
 
 pub(super) fn vault_to_dto(v: &Vault) -> Result<VaultDto, Response> {
     Ok(VaultDto {
         id: v.id,
-        tenant_id: v.tenant_id,
-        vault_kind: v.vault_kind,
-        owner_kind: v.owner_kind,
-        owner_id: v.owner_id,
+        scope_id: v.scope_id,
         slug: v.slug.as_str().to_owned(),
         name: v.name.clone(),
         description: v.description.clone(),
+        vault_kind: v.vault_kind,
         encryption_mode: v.encryption_mode,
-        current_dek_id: v.current_dek_id,
-        current_dek_epoch: v.current_dek_epoch,
-        outer_dek_id: v.outer_dek_id,
-        outer_dek_epoch: v.outer_dek_epoch,
+        current_inner_key_id: v.current_inner_key_id,
+        current_outer_key_id: v.current_outer_key_id,
         rekey_required: v.rekey_required,
         sync_seq: v.sync_seq,
-        min_sync_seq: v.min_sync_seq,
         created_at: fmt_ts(v.created_at)?,
         updated_at: fmt_ts(v.updated_at)?,
+        deleted_at: match v.deleted_at {
+            Some(ts) => Some(fmt_ts(ts)?),
+            None => None,
+        },
         row_version: v.row_version,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn make_server_kek_slot(
-    tenant_id: Id,
+    scope_id: Id,
     vault_id: Id,
-    slot_layer: SlotLayer,
+    layer: KeyEpochLayer,
     dek_id: Id,
-    dek_epoch: u32,
+    dek_epoch: u64,
     dek: &KeyBytes,
     kek_id: &str,
     server_kek: &KeyBytes,
     now: Timestamp,
 ) -> Result<VaultKeySlot, Response> {
     let slot_id = Id::now_v7();
-    let body = PayloadCodec::encode(&Payload::WrappedDek(vaelguard_core::WrappedDekBody {
+    let epoch_u32 = u32::try_from(dek_epoch)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let body = WrappedDekBody {
         dek: KeyBytes::new(*dek.expose()),
-    }))
-    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    }
+    .encode();
     let ext = HeaderExt {
         kek_id: Some(kek_id.to_owned()),
         dek_id: Some(dek_id),
-        dek_epoch: Some(dek_epoch),
+        dek_epoch: Some(epoch_u32),
         slot_id: Some(slot_id),
         ..HeaderExt::default()
     };
     let aad = ContextAad::key_slot(
-        tenant_id,
+        scope_id,
         vault_id,
-        slot_layer,
+        SlotLayer::from_epoch_layer(layer),
         slot_id,
         dek_id,
-        dek_epoch,
+        epoch_u32,
         PrincipalKind::ServerKek,
-        tenant_id,
+        scope_id,
         None,
     )
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
@@ -143,16 +100,15 @@ pub(super) fn make_server_kek_slot(
     .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
 
     Ok(VaultKeySlot {
-        id: slot_id,
-        tenant_id,
         vault_id,
-        slot_layer,
-        dek_id,
-        dek_epoch,
+        id: slot_id,
+        key_id: dek_id,
+        layer,
+        epoch: dek_epoch,
         principal_kind: PrincipalKind::ServerKek,
-        principal_id: tenant_id,
+        principal_id: scope_id,
         recipient_key_id: None,
-        wrapped_dek: wrapped,
+        wrapped_key: wrapped,
         status: KeyStatus::Active,
         expires_at: None,
         created_at: now,
@@ -162,6 +118,7 @@ pub(super) fn make_server_kek_slot(
     })
 }
 
+#[allow(dead_code)]
 pub(super) async fn unwrap_vault_server_key_with_id(
     state: &VaultServerState,
     vault: &Vault,
@@ -171,25 +128,25 @@ pub(super) async fn unwrap_vault_server_key_with_id(
 ) -> Result<(Id, KeyBytes), Response> {
     let slots = state
         .vault_store
-        .list_key_slots(vault.tenant_id, vault.id)
+        .list_key_slots(state.scope_id, vault.id)
         .await
         .map_err(map_store_error)?;
     let slot = slots
         .into_iter()
         .find(|s| {
-            s.slot_layer == slot_layer
+            SlotLayer::from_epoch_layer(s.layer) == slot_layer
                 && s.principal_kind == PrincipalKind::ServerKek
-                && s.dek_epoch == target_epoch
-                && s.status != KeyStatus::Revoked
+                && s.epoch == u64::from(target_epoch)
+                && s.revoked_at.is_none()
         })
         .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "missing_server_slot"))?;
     let aad = ContextAad::key_slot(
-        slot.tenant_id,
+        state.scope_id,
         slot.vault_id,
-        slot.slot_layer,
+        SlotLayer::from_epoch_layer(slot.layer),
         slot.id,
-        slot.dek_id,
-        slot.dek_epoch,
+        slot.key_id,
+        target_epoch,
         slot.principal_kind,
         slot.principal_id,
         slot.recipient_key_id,
@@ -200,15 +157,16 @@ pub(super) async fn unwrap_vault_server_key_with_id(
         KeyKind::SymmetricKey,
         &OpenLimits::standard(),
         &aad,
-        &slot.wrapped_dek,
+        &slot.wrapped_key,
     )
     .map_err(|_| fail(StatusCode::FORBIDDEN, "unlock_key_mismatch"))?;
-    match PayloadCodec::decode(pt.expose()) {
-        Ok(Payload::WrappedDek(w)) => Ok((slot.dek_id, w.dek)),
+    match WrappedDekBody::decode(pt.expose()) {
+        Ok(w) => Ok((slot.key_id, w.dek)),
         _ => Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_key_slot")),
     }
 }
 
+#[allow(dead_code)]
 pub(super) async fn unwrap_vault_server_key(
     state: &VaultServerState,
     vault: &Vault,
@@ -228,6 +186,28 @@ pub(super) fn random_32() -> Result<KeyBytes, Response> {
     Ok(KeyBytes::from_zeroizing(raw))
 }
 
+fn validate_custody(scope_id: Id, vault_id: Id) -> Result<(), Response> {
+    // Core permits no OrgEscrowQuorum slots (Locked Decision 4).
+    let policy = vaelguard_seal::CoreCustodyPolicy;
+    policy
+        .validate_slot_intent(scope_id, vault_id, SlotIntent::ServerKek)
+        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_key_slot"))?;
+    if !SlotIntent::ServerKek.is_core_permitted() {
+        return Err(fail(StatusCode::BAD_REQUEST, "invalid_key_slot"));
+    }
+    Ok(())
+}
+
+async fn secret_key_string(
+    state: &VaultServerState,
+    secret: &vaelguard_core::VaultSecret,
+) -> String {
+    match super::authz::secret_key_for(state, secret).await {
+        Some(k) => k.as_str().to_owned(),
+        None => secret.leaf_key.as_str().to_owned(),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) async fn list_vaults(
     State(state): State<VaultServerState>,
@@ -239,57 +219,51 @@ pub(super) async fn list_vaults(
     if let Err(resp) = state.require_unlocked_kek().await {
         return resp;
     }
-    let vaults = match state.vault_store.list_vaults(caller.tenant_id).await {
+    let vaults = match state.vault_store.list_vaults(caller.scope_id).await {
         Ok(v) => v,
         Err(err) => return map_store_error(err),
-    };
-    let snapshot = match super::authz::load_snapshot(&state, &caller).await {
-        Ok(snapshot) => snapshot,
-        Err(r) => return r,
     };
 
     let mut out = Vec::new();
     for vault in vaults {
-        let decision = snapshot.evaluate(
-            &super::authz::native_request(&vault, None, vaelguard_access::AccessCapability::Read),
-            vaelguard_access::EmptyPolicy::DeferToLegacyGrant,
-        );
-        // Only NoMatch permits looking for readable children. Explicit denies and
-        // corrupt bindings must never be converted into child-based visibility.
-        if !decision.defer_legacy
-            && decision.effect != vaelguard_access::Effect::Allow
-            && decision.reason != "no_match"
-        {
-            continue;
+        let mut visible = is_vault_owner(&vault, &caller);
+        if !visible {
+            match super::common::has_effective_capability(
+                &state,
+                &caller,
+                &vault,
+                None,
+                None,
+                VaultCapability::ReadMetadata,
+                match now_micros() {
+                    Ok(t) => t,
+                    Err(resp) => return resp,
+                },
+            )
+            .await
+            {
+                Ok(v) => visible = v,
+                Err(resp) => return resp,
+            }
         }
-        let (mut visible, terminal_deny) = match super::authz::snapshot_entry_allowed(
-            &state, &caller, &snapshot, &vault, None, None,
-        )
-        .await
-        {
-            Ok(visible) => visible,
-            Err(r) => return r,
-        };
-        if terminal_deny {
-            continue;
-        }
-        if !visible && !decision.defer_legacy && decision.reason == "no_match" {
+        if !visible {
             let entries = match state
                 .vault_store
-                .list_secrets(caller.tenant_id, vault.id, false)
+                .list_secrets(caller.scope_id, vault.id, false)
                 .await
             {
                 Ok(entries) => entries,
                 Err(err) => return map_store_error(err),
             };
             for entry in entries {
-                match super::authz::snapshot_entry_allowed(
+                let key = secret_key_string(&state, &entry).await;
+                match super::authz::entry_allowed(
                     &state,
                     &caller,
-                    &snapshot,
                     &vault,
-                    Some((entry.id, entry.path.as_str(), entry.secret_kind)),
-                    entry.folder_id,
+                    (entry.id, &key, AccessKind::Secret),
+                    entry.group_id,
+                    VaultCapability::ReadMetadata,
                 )
                 .await
                 {
@@ -298,7 +272,7 @@ pub(super) async fn list_vaults(
                         break;
                     }
                     Ok((false, _)) => {}
-                    Err(r) => return r,
+                    Err(resp) => return resp,
                 }
             }
         }
@@ -312,6 +286,161 @@ pub(super) async fn list_vaults(
     Json(ListVaultsResponseDto { vaults: out }).into_response()
 }
 
+async fn load_live_vault(
+    state: &VaultServerState,
+    caller: &CallerContext,
+    vault_id: Id,
+) -> Result<Vault, Response> {
+    match state.vault_store.get_vault(caller.scope_id, vault_id).await {
+        Ok(v) if v.deleted_at.is_none() => Ok(v),
+        Ok(_) | Err(vaelguard_core::StoreError::NotFound) => Err(not_found()),
+        Err(err) => Err(map_store_error(err)),
+    }
+}
+
+pub(super) async fn get_vault(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    Path(vault_id): Path<Id>,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:read") {
+        return resp;
+    }
+    if let Err(resp) = state.require_unlocked_kek().await {
+        return resp;
+    }
+    let vault = match load_live_vault(&state, &caller, vault_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::ReadMetadata,
+        "vault.get",
+    )
+    .await
+    {
+        return if is_vault_owner(&vault, &caller) {
+            resp
+        } else {
+            not_found()
+        };
+    }
+    match vault_to_dto(&vault) {
+        Ok(dto) => Json(dto).into_response(),
+        Err(r) => r,
+    }
+}
+
+pub(super) async fn update_vault(
+    State(state): State<VaultServerState>,
+    Extension(caller): Extension<CallerContext>,
+    headers: HeaderMap,
+    Path(vault_id): Path<Id>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
+    }
+    if let Err(resp) = state.require_unlocked_kek().await {
+        return resp;
+    }
+    let req: UpdateVaultDto = match parse_json_bytes(&body) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let vault = match load_live_vault(&state, &caller, vault_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::ManageVault,
+        "vault.update",
+    )
+    .await
+    {
+        return resp;
+    }
+    if req
+        .encryption_mode
+        .is_some_and(|mode| mode != vault.encryption_mode)
+    {
+        return fail(StatusCode::CONFLICT, "encryption_mode_immutable");
+    }
+    let expected = match resolve_if_match_row_version(
+        &headers,
+        Some(req.expected_row_version),
+        vault.row_version,
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let now = match now_micros() {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+    let mut updated = vault.clone();
+    if let Some(slug) = &req.slug {
+        updated.slug = match VaultSlug::parse(slug) {
+            Ok(s) => s,
+            Err(_) => return fail(StatusCode::BAD_REQUEST, "invalid_slug"),
+        };
+    }
+    if let Some(name) = &req.name {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 128 {
+            return fail(StatusCode::BAD_REQUEST, "invalid_name");
+        }
+        updated.name = trimmed.to_owned();
+    }
+    if req.description.is_some() {
+        updated.description = req.description.clone();
+    }
+    if let Some(kind) = req.vault_kind {
+        updated.vault_kind = kind;
+    }
+    if let Some(mode) = req.encryption_mode {
+        updated.encryption_mode = mode;
+    }
+    if let Some(rekey) = req.rekey_required {
+        updated.rekey_required = rekey;
+    }
+    updated.updated_at = now;
+    let audit = make_audit_input(
+        &caller,
+        Some(vault_id),
+        "vault.update",
+        Some("vault"),
+        Some(vault_id),
+        AuditOutcome::Ok,
+        None,
+        now,
+    );
+    if let Err(err) = state
+        .vault_store
+        .update_vault(&updated, expected, Some(audit))
+        .await
+    {
+        return map_cas_error(err);
+    }
+    match state.vault_store.get_vault(caller.scope_id, vault_id).await {
+        Ok(v) => match vault_to_dto(&v) {
+            Ok(dto) => Json(dto).into_response(),
+            Err(r) => r,
+        },
+        Err(err) => map_store_error(err),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) async fn create_vault(
     State(state): State<VaultServerState>,
@@ -321,15 +450,13 @@ pub(super) async fn create_vault(
     if let Err(resp) = require_scope(&caller, "vault:write") {
         return resp;
     }
-    // Hold the KEK read lease across slot sealing AND DB commit so `rotate_kek` (which takes
-    // `lock_key.write()`) cleanly fences concurrent in-process vault creation until commit.
     let kek_lease = state.lock_key.read().await;
     let Some(active_kek) = kek_lease.as_ref() else {
         return fail(StatusCode::SERVICE_UNAVAILABLE, "vault_locked");
     };
     let kek_id = active_kek.kek_id.clone();
     let server_kek = KeyBytes::new(*active_kek.kek.expose());
-    let req: CreateVaultRequestDto = match parse_json_bytes(&body) {
+    let req: CreateVaultDto = match parse_json_bytes(&body) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
@@ -344,48 +471,7 @@ pub(super) async fn create_vault(
         return fail(StatusCode::BAD_REQUEST, "invalid_description");
     }
 
-    let owner_kind = req.owner_kind.unwrap_or(if caller.is_admin {
-        VaultOwnerKind::Tenant
-    } else {
-        match caller.principal_kind {
-            ActorKind::ServiceAccount => VaultOwnerKind::ServiceAccount,
-            _ => VaultOwnerKind::User,
-        }
-    });
-    let (owner_kind, owner_id, default_vault_kind) = match owner_kind {
-        VaultOwnerKind::Tenant => {
-            if !caller.is_admin {
-                if let Err(resp) = record_denied_audit(
-                    &state,
-                    &caller,
-                    None,
-                    "vault.create",
-                    Some("vault"),
-                    None,
-                    "admin_required_for_tenant_vault",
-                )
-                .await
-                {
-                    return resp;
-                }
-                return fail(StatusCode::FORBIDDEN, "forbidden");
-            }
-            (VaultOwnerKind::Tenant, caller.tenant_id, VaultKind::Shared)
-        }
-        VaultOwnerKind::User => (VaultOwnerKind::User, caller.user_id, VaultKind::Personal),
-        VaultOwnerKind::ServiceAccount => {
-            if caller.principal_kind == ActorKind::ServiceAccount || caller.is_admin {
-                (
-                    VaultOwnerKind::ServiceAccount,
-                    caller.user_id,
-                    VaultKind::Service,
-                )
-            } else {
-                return fail(StatusCode::FORBIDDEN, "forbidden");
-            }
-        }
-    };
-    let vault_kind = req.vault_kind.unwrap_or(default_vault_kind);
+    let vault_kind = req.vault_kind.unwrap_or(VaultKind::Personal);
     let encryption_mode = req.encryption_mode.unwrap_or(EncryptionMode::ServerSealed);
     let now = match now_micros() {
         Ok(t) => t,
@@ -395,138 +481,190 @@ pub(super) async fn create_vault(
     if !validate_uuid_v7(vault_id) {
         return fail(StatusCode::BAD_REQUEST, "invalid_vault_id");
     }
-    let request = vaelguard_access::AccessRequest {
+    if let Err(resp) = validate_custody(caller.scope_id, vault_id) {
+        return resp;
+    }
+    let request = AccessRequest {
         targets: vec![
             format!("vault:{vault_id}"),
             format!("slug:{}", slug.as_str()),
         ],
         entry_id: None,
         path: None,
-        kind: vaelguard_access::AccessKind::Secret,
+        kind: AccessKind::Secret,
         capability: vaelguard_access::AccessCapability::Write,
+        ..AccessRequest::default()
     };
-    if let Err(resp) = super::authz::require_access(
+    let decision = match super::authz::require_access(
         &state,
         &caller,
         &request,
-        vaelguard_access::EmptyPolicy::DeferToLegacyGrant,
+        EmptyPolicy::DeferToLegacyGrant,
     )
     .await
     {
-        return resp;
+        Ok(decision) => decision,
+        Err(resp) => return resp,
+    };
+    if state.instance_flavor == InstanceFlavor::User && vault_kind == VaultKind::Shared {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
+    if decision.defer_legacy
+        && match vault_kind {
+            VaultKind::Personal => false,
+            VaultKind::Shared => !caller.is_admin,
+            VaultKind::Service => {
+                !caller.is_admin && caller.principal_kind != ActorKind::ServiceAccount
+            }
+        }
+    {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
     }
 
-    let (dek_id, outer_dek_id, outer_dek_epoch, slots) = match encryption_mode {
-        EncryptionMode::ServerSealed => {
-            let dek_id = Id::now_v7();
-            let dek = match random_32() {
-                Ok(k) => k,
-                Err(r) => return r,
-            };
-            let slot = match make_server_kek_slot(
-                caller.tenant_id,
-                vault_id,
-                SlotLayer::VaultDek,
-                dek_id,
-                1,
-                &dek,
-                &kek_id,
-                &server_kek,
-                now,
-            ) {
-                Ok(s) => s,
-                Err(r) => return r,
-            };
-            (dek_id, None, None, vec![slot])
+    let mut epochs = Vec::new();
+    let mut slots = Vec::new();
+    let inner_key_id;
+    let mut outer_key_id = None;
+    if encryption_mode == EncryptionMode::ServerSealed {
+        if !req.initial_slots.is_empty() || req.current_inner_key_id.is_some() {
+            return fail(StatusCode::BAD_REQUEST, "invalid_input");
         }
-        EncryptionMode::ClientE2eeDouble => {
-            let Some(dek_id) = req.dek_id else {
-                return fail(StatusCode::BAD_REQUEST, "missing_client_dek_id");
-            };
-            if !validate_uuid_v7(dek_id) {
-                return fail(StatusCode::BAD_REQUEST, "invalid_dek_id");
-            }
-            if req.initial_slots.is_empty() {
-                return fail(StatusCode::BAD_REQUEST, "missing_initial_slots");
-            }
-            let mut slots = Vec::with_capacity(req.initial_slots.len() + 1);
-            for s in req.initial_slots {
-                let slot_id = s.id.unwrap_or_else(Id::now_v7);
-                if !validate_uuid_v7(slot_id) || s.wrapped_dek.0.len() < 62 {
-                    return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
-                }
-                let valid_principal = match s.principal_kind {
-                    PrincipalKind::User
-                    | PrincipalKind::ServiceAccount
-                    | PrincipalKind::OrgEscrow => s.recipient_key_id.is_some(),
-                    PrincipalKind::Recovery => s.recipient_key_id.is_none(),
-                    PrincipalKind::ServerKek | PrincipalKind::LocalMk => false,
-                };
-                if !valid_principal {
-                    return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
-                }
-                slots.push(VaultKeySlot {
-                    id: slot_id,
-                    tenant_id: caller.tenant_id,
-                    vault_id,
-                    slot_layer: SlotLayer::VaultDek,
-                    dek_id,
-                    dek_epoch: 1,
-                    principal_kind: s.principal_kind,
-                    principal_id: s.principal_id,
-                    recipient_key_id: s.recipient_key_id,
-                    wrapped_dek: s.wrapped_dek.0,
-                    status: KeyStatus::Active,
-                    expires_at: None,
-                    created_at: now,
-                    updated_at: now,
-                    revoked_at: None,
-                    row_version: 1,
-                });
-            }
-            let outer_id = Id::now_v7();
-            let outer_dek = match random_32() {
-                Ok(k) => k,
-                Err(r) => return r,
-            };
-            let outer_slot = match make_server_kek_slot(
-                caller.tenant_id,
-                vault_id,
-                SlotLayer::OuterServerDek,
-                outer_id,
-                1,
-                &outer_dek,
-                &kek_id,
-                &server_kek,
-                now,
-            ) {
-                Ok(s) => s,
-                Err(r) => return r,
-            };
-            slots.push(outer_slot);
-            (dek_id, Some(outer_id), Some(1), slots)
+        inner_key_id = Id::now_v7();
+        let inner_dek = match random_32() {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        epochs.push(VaultKeyEpoch {
+            vault_id,
+            id: inner_key_id,
+            layer: KeyEpochLayer::Inner,
+            epoch: 1,
+            created_at: now,
+            retired_at: None,
+        });
+        let inner_slot = match make_server_kek_slot(
+            caller.scope_id,
+            vault_id,
+            KeyEpochLayer::Inner,
+            inner_key_id,
+            1,
+            &inner_dek,
+            &kek_id,
+            &server_kek,
+            now,
+        ) {
+            Ok(slot) => slot,
+            Err(resp) => return resp,
+        };
+        slots.push(inner_slot);
+    } else {
+        let Some(client_inner_id) = req.current_inner_key_id else {
+            return fail(StatusCode::BAD_REQUEST, "invalid_input");
+        };
+        if !validate_uuid_v7(client_inner_id)
+            || req.initial_slots.is_empty()
+            || req.initial_slots.len() > 32
+        {
+            return fail(StatusCode::BAD_REQUEST, "invalid_input");
         }
-    };
+        inner_key_id = client_inner_id;
+        epochs.push(VaultKeyEpoch {
+            vault_id,
+            id: inner_key_id,
+            layer: KeyEpochLayer::Inner,
+            epoch: 1,
+            created_at: now,
+            retired_at: None,
+        });
+        let policy = vaelguard_seal::CoreCustodyPolicy;
+        for client_slot in req.initial_slots {
+            let slot_id = client_slot.id.unwrap_or_else(Id::now_v7);
+            if !validate_uuid_v7(slot_id) || client_slot.wrapped_key.0.len() < 62 {
+                return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
+            }
+            let (intent, recipient_required) = match client_slot.principal_kind {
+                PrincipalKind::User | PrincipalKind::ServiceAccount => {
+                    (SlotIntent::UserPrincipal, true)
+                }
+                PrincipalKind::Recovery => (SlotIntent::UserPassphrase, false),
+                PrincipalKind::ServerKek
+                | PrincipalKind::LocalMk
+                | PrincipalKind::OrgEscrow
+                | PrincipalKind::System => return fail(StatusCode::FORBIDDEN, "invalid_key_slot"),
+            };
+            if client_slot.recipient_key_id.is_some() != recipient_required {
+                return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
+            }
+            if policy
+                .validate_slot_intent(caller.scope_id, vault_id, intent)
+                .is_err()
+                || !intent.is_core_permitted()
+            {
+                return fail(StatusCode::BAD_REQUEST, "invalid_key_slot");
+            }
+            slots.push(VaultKeySlot {
+                vault_id,
+                id: slot_id,
+                key_id: inner_key_id,
+                layer: KeyEpochLayer::Inner,
+                epoch: 1,
+                principal_kind: client_slot.principal_kind,
+                principal_id: client_slot.principal_id,
+                recipient_key_id: client_slot.recipient_key_id,
+                wrapped_key: client_slot.wrapped_key.0,
+                status: KeyStatus::Active,
+                expires_at: None,
+                created_at: now,
+                updated_at: now,
+                revoked_at: None,
+                row_version: 1,
+            });
+        }
+    }
+    if encryption_mode == EncryptionMode::ClientE2eeDouble {
+        let outer_id = Id::now_v7();
+        let outer_dek = match random_32() {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        let outer_slot = match make_server_kek_slot(
+            caller.scope_id,
+            vault_id,
+            KeyEpochLayer::Outer,
+            outer_id,
+            1,
+            &outer_dek,
+            &kek_id,
+            &server_kek,
+            now,
+        ) {
+            Ok(s) => s,
+            Err(r) => return r,
+        };
+        epochs.push(VaultKeyEpoch {
+            vault_id,
+            id: outer_id,
+            layer: KeyEpochLayer::Outer,
+            epoch: 1,
+            created_at: now,
+            retired_at: None,
+        });
+        slots.push(outer_slot);
+        outer_key_id = Some(outer_id);
+    }
 
     let vault = Vault {
         id: vault_id,
-        tenant_id: caller.tenant_id,
-        vault_kind,
-        owner_kind,
-        owner_id,
+        scope_id: caller.scope_id,
         slug,
         name: trimmed_name.to_owned(),
         description: req.description,
+        vault_kind,
         encryption_mode,
-        current_dek_id: dek_id,
-        current_dek_epoch: 1,
-        outer_dek_id,
-        outer_dek_epoch,
+        current_inner_key_id: inner_key_id,
+        current_outer_key_id: outer_key_id,
         rekey_required: false,
         sync_seq: 0,
-        min_sync_seq: 0,
-        created_by_kind: caller.principal_kind,
-        created_by_id: Some(caller.user_id),
         created_at: now,
         updated_at: now,
         deleted_at: None,
@@ -545,10 +683,44 @@ pub(super) async fn create_vault(
     );
     if let Err(err) = state
         .vault_store
-        .create_vault(&vault, &slots, Some(audit))
+        .create_vault(&vault, &epochs, &slots, Some(audit))
         .await
     {
         return map_store_error(err);
+    }
+    if decision.defer_legacy && !caller.is_admin && vault_kind == VaultKind::Personal {
+        let grant = VaultGrant {
+            scope_id: caller.scope_id,
+            vault_id,
+            id: Id::now_v7(),
+            grant_scope: GrantScopeKind::Vault,
+            group_id: None,
+            secret_id: None,
+            principal_kind: match caller.principal_kind {
+                ActorKind::User => GrantPrincipalKind::User,
+                ActorKind::ServiceAccount => GrantPrincipalKind::ServiceAccount,
+                ActorKind::System | ActorKind::Anonymous => {
+                    return fail(StatusCode::FORBIDDEN, "forbidden");
+                }
+            },
+            principal_id: caller.user_id,
+            effect: GrantEffect::Allow,
+            permissions: VaultCapability::ALL.to_vec(),
+            expires_at: None,
+            granted_by_kind: caller.principal_kind,
+            granted_by_id: Some(caller.user_id),
+            created_at: now,
+            updated_at: now,
+            revoked_at: None,
+            row_version: 1,
+        };
+        if let Err(err) = state
+            .vault_store
+            .create_grant(caller.scope_id, &grant, None)
+            .await
+        {
+            return map_store_error(err);
+        }
     }
 
     match vault_to_dto(&vault) {
@@ -574,14 +746,9 @@ pub(super) async fn delete_vault(
     let Ok(query_ver) = parse_row_version_query(raw_query.as_deref().unwrap_or("")) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_query");
     };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
-        Err(err) => return map_store_error(err),
+    let vault = match load_live_vault(&state, &caller, vault_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     if let Err(resp) = authorize_vault(
         &state,
@@ -589,7 +756,7 @@ pub(super) async fn delete_vault(
         &vault,
         None,
         None,
-        VaultCapability::Delete,
+        VaultCapability::ManageVault,
         "vault.delete",
     )
     .await
@@ -618,7 +785,7 @@ pub(super) async fn delete_vault(
     match state
         .vault_store
         .trash_vault(
-            caller.tenant_id,
+            caller.scope_id,
             vault_id,
             expected_row_version,
             now,
@@ -626,7 +793,7 @@ pub(super) async fn delete_vault(
         )
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(err) => map_store_error(err),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => map_cas_error(err),
     }
 }

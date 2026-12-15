@@ -1,79 +1,37 @@
 //! `/api/v1/**` Vault, Identity, API Key, Role, System Lock/Unlock, Sync, and Audit HTTP handlers.
+//!
+//! Phase 3A mounts the Wave-1 modules only. `items`, `links_grants`, `agent`,
+//! `search`, and `kdbx_transfer` remain on disk undeclared until Task 3B.
 
 #![allow(unused_imports, clippy::result_large_err)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::Json;
+use axum::Router;
+use axum::extract::{DefaultBodyLimit, Extension, Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use axum::routing::{delete, get, patch, post};
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use time::Duration;
-use vaelguard_core::api::{
-    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
-    CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
-    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, ParentIdPatch,
-    RevealSecretRequestDto, RevealSecretResponseDto, RoleDto, RowVersionRequestDto,
-    SecretDetailDto, SecretLinkDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UnlockRequestDto, UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
-    WireSecretText,
-};
-use vaelguard_core::{
-    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
-    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind,
-    PutSecretVersionRequest, SecretBody, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer,
-    StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
-    validate_uuid_v7,
-};
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
-    parse_cert_metadata,
-};
-use vaelguard_store::SqlDialect;
-use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
-use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
-use zeroize::Zeroizing;
 
-use crate::audit::VaelxAuditHook;
-
-use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
-use crate::vault_query::{
-    ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
-    parse_row_version_query, parse_version_selector,
+use crate::vault_auth::{CallerContext, vault_auth_middleware};
+use crate::vault_state::VaultServerState;
+#[allow(unused_imports)]
+use common::{
+    authorize_vault, check_if_match, eval_grant_request, fail, fmt_ts, get_cached_key,
+    has_effective_capability, id_param, is_role_owner, is_vault_owner, make_audit_input,
+    map_auth_error, map_cas_error, map_store_error, not_found, now_micros, parse_json_bytes,
+    parse_optional_row_version, precondition_failed, read_id_col, read_opt_id_col,
+    record_denied_audit, require_scope, resolve_expected_row_version, resolve_if_match_row_version,
+    secret_reply, text_param,
 };
-use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
 
-mod agent;
 mod audit_sync;
 pub mod authz;
 mod common;
-mod folders;
+mod groups;
 mod identity;
-mod items;
 mod jit;
-mod kdbx_transfer;
-mod links_grants;
 mod pki;
 mod policies;
 mod remote_items;
@@ -81,41 +39,24 @@ mod system;
 mod vaults;
 mod wrap;
 
-use agent::{
-    create_agent_token, delete_agent_policy, delete_agent_token, list_agent_policies,
-    list_agent_tokens, list_backends, post_vg_resolve, upsert_agent_policy,
-};
-use audit_sync::{list_audit, list_changes, verify_audit_chain};
-use common::{
-    authorize_vault, fail, fmt_ts, has_effective_capability, id_param, is_role_owner,
-    is_vault_owner, make_audit_input, map_auth_error, map_store_error, now_micros,
-    parse_json_bytes, parse_optional_row_version, pre_authorize_vault_or_scoped, read_id_col,
-    read_opt_id_col, record_denied_audit, require_scope, resolve_expected_row_version, text_param,
-};
-use folders::{create_folder, delete_folder, get_cached_key, list_folders, update_folder};
-use identity::{
-    assign_member_role, create_api_key, delete_api_key, deny_with_audit, get_me, list_api_keys,
-    list_members, list_roles, remove_member_role,
-};
-use items::{
-    create_typed_secret, delete_typed_secret, get_typed_secret, get_typed_secret_version,
-    link_to_dto, list_items, list_typed_secret_versions, list_typed_secrets, restore_typed_secret,
-    restore_typed_secret_version, reveal_typed_secret, reveal_typed_secret_version,
-    revoke_typed_key_secret, update_typed_secret,
-};
+pub use crate::vault_query::parse_composite_link_id;
 pub use jit::validate_jit_http_json;
-pub use links_grants::parse_composite_link_id;
-use links_grants::{create_grant, create_link, delete_grant, delete_link, list_grants, list_links};
 pub use pki::validate_pki_http_json;
 pub use remote_items::validate_upload_json;
+
+use audit_sync::{list_audit, list_changes, verify_audit_chain};
+use identity::{
+    add_vault_member_group_member, assign_member_role, create_api_key, create_vault_member,
+    create_vault_member_group, delete_api_key, delete_vault_member, delete_vault_member_group,
+    get_capabilities, get_me, list_api_keys, list_members, list_roles, list_vault_member_groups,
+    list_vault_members, remove_member_role, remove_vault_member_group_member, update_vault_member,
+    update_vault_member_group,
+};
 use system::{
     get_system_status, post_system_lock, post_system_quorum_init, post_system_quorum_reset,
     post_system_quorum_share, post_system_rotate_kek, post_system_unlock,
 };
-use vaults::{
-    create_vault, delete_vault, list_vaults, unwrap_vault_server_key,
-    unwrap_vault_server_key_with_id,
-};
+use vaults::{create_vault, delete_vault, get_vault, list_vaults, update_vault};
 
 /// Maximum JSON request body size across `/api/v1/**` (`256 KiB`).
 pub(super) const MAX_API_BODY_BYTES: usize = 256 * 1024;
@@ -155,7 +96,12 @@ async fn require_system_admin_middleware(
     if let Err(resp) = require_scope(&caller, "vault:admin") {
         return resp;
     }
-    if !caller.is_admin {
+    let is_admin = caller.is_admin
+        || matches!(
+            caller.member_role,
+            Some(vaelguard_core::MemberRole::Owner | vaelguard_core::MemberRole::Admin)
+        );
+    if !is_admin {
         let path = request.uri().path();
         let action = if path.ends_with("/lock") {
             "system.lock"
@@ -195,118 +141,21 @@ async fn require_standalone_identity(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Typed resource URL segment mappings mounted under `/api/v1/vaults/{vault}/...`.
-const TYPED_RESOURCE_PREFIXES: [(&str, VaultSecretKind); 6] = [
-    ("secrets", VaultSecretKind::Secret),
-    ("certs", VaultSecretKind::Certificate),
-    ("certificates", VaultSecretKind::Certificate),
-    ("keys", VaultSecretKind::Key),
-    ("logins", VaultSecretKind::Login),
-    ("notes", VaultSecretKind::Note),
-];
-
-fn mount_typed_routes(mut router: Router<VaultServerState>) -> Router<VaultServerState> {
-    for (prefix, kind) in TYPED_RESOURCE_PREFIXES {
-        router = router
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}"),
-                get(move |s, c, Path(v), q| list_typed_secrets(s, c, v, kind, q))
-                    .post(move |s, c, Path(v), b| create_typed_secret(s, c, v, kind, b)),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}"),
-                get(move |s, c, Path((v, n))| get_typed_secret(s, c, v, kind, n))
-                    .put(move |s, c, Path((v, n)), b| update_typed_secret(s, c, v, kind, n, b))
-                    .delete(move |s, c, Path((v, n)), q, h, b| {
-                        delete_typed_secret(s, c, v, kind, n, q, h, b)
-                    }),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/reveal"),
-                post(move |s, c, Path((v, n)), b| reveal_typed_secret(s, c, v, kind, n, b)),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/versions"),
-                get(move |s, c, Path((v, n))| list_typed_secret_versions(s, c, v, kind, n)),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/restore"),
-                post(move |s, c, Path((v, n)), b| restore_typed_secret(s, c, v, kind, n, b)),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/{{version}}"),
-                get(move |s, c, Path((v, n, ver))| get_typed_secret_version(s, c, v, kind, n, ver)),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/{{version}}/reveal"),
-                post(move |s, c, Path((v, n, ver))| {
-                    reveal_typed_secret_version(s, c, v, kind, n, ver)
-                }),
-            )
-            .route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/{{version}}/restore"),
-                post(move |s, c, Path((v, n, ver)), b| {
-                    restore_typed_secret_version(s, c, v, kind, n, ver, b)
-                }),
-            );
-        if kind == VaultSecretKind::Key {
-            router = router.route(
-                &format!("/vaults/{{vault_id}}/{prefix}/{{name_or_id}}/revoke"),
-                post(move |s, c, Path((v, n)), b| revoke_typed_key_secret(s, c, v, n, b)),
-            );
-        }
-    }
-    router
-}
-
 /// Build the `/api/v1` router protected by dual-channel auth, body limit, and `no-store`.
 pub fn vault_api_router(state: VaultServerState) -> Router {
     let vaults_router = Router::new()
         .route("/vaults", get(list_vaults).post(create_vault))
-        .route("/vaults/{vault_id}", delete(delete_vault))
         .route(
-            "/vaults/{vault_id}/folders",
-            get(list_folders).post(create_folder),
+            "/vaults/{vault_id}",
+            get(get_vault).patch(update_vault).delete(delete_vault),
         )
-        .route(
-            "/vaults/{vault_id}/folders/{folder_id}",
-            put(update_folder).delete(delete_folder),
-        )
-        .route("/vaults/{vault_id}/items", get(list_items))
-        .route(
-            "/vaults/{vault_id}/links",
-            get(list_links).post(create_link),
-        )
-        .route("/vaults/{vault_id}/links/{link_id}", delete(delete_link))
-        .route(
-            "/vaults/{vault_id}/grants",
-            get(list_grants).post(create_grant),
-        )
-        .route("/vaults/{vault_id}/grants/{grant_id}", delete(delete_grant))
-        .route(
-            "/vaults/{vault_id}/agent-policies",
-            get(list_agent_policies).post(upsert_agent_policy),
-        )
-        .route(
-            "/vaults/{vault_id}/agent-policies/{policy_id}",
-            delete(delete_agent_policy),
-        )
-        .route(
-            "/vaults/{vault_id}/agent-tokens",
-            get(list_agent_tokens).post(create_agent_token),
-        )
-        .route(
-            "/vaults/{vault_id}/agent-tokens/{token_id}",
-            delete(delete_agent_token),
-        )
-        .route("/vaults/{vault_id}/changes", get(list_changes));
-
-    let vaults_router = mount_typed_routes(vaults_router)
+        .route("/vaults/{vault_id}/changes", get(list_changes))
+        .merge(groups::router())
         .merge(policies::router())
         .merge(pki::router())
         .merge(jit::router())
-        .merge(remote_items::search_router())
         .merge(wrap::router())
+        .merge(remote_items::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_unlocked_middleware,
@@ -325,19 +174,43 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         ));
 
     let identity = Router::new()
-        // Identity, API keys, roles, members
         .route("/api-keys", get(list_api_keys).post(create_api_key))
         .route("/api-keys/{id}", delete(delete_api_key))
         .route("/roles", get(list_roles))
         .route("/members", get(list_members))
         .route("/members/{user_id}/roles", post(assign_member_role))
-        .route("/members/{user_id}/roles/{role}", delete(remove_member_role))
-        // TOTP MFA and Pure-Rust Passkeys
+        .route(
+            "/members/{user_id}/roles/{role}",
+            delete(remove_member_role),
+        )
+        .route(
+            "/vault-members",
+            get(list_vault_members).post(create_vault_member),
+        )
+        .route(
+            "/vault-members/{principal_id}",
+            patch(update_vault_member).delete(delete_vault_member),
+        )
+        .route(
+            "/vault-member-groups",
+            get(list_vault_member_groups).post(create_vault_member_group),
+        )
+        .route(
+            "/vault-member-groups/{group_id}",
+            patch(update_vault_member_group).delete(delete_vault_member_group),
+        )
+        .route(
+            "/vault-member-groups/{group_id}/members/{principal_id}",
+            post(add_vault_member_group_member).delete(remove_vault_member_group_member),
+        )
         .route("/mfa/enroll", post(crate::mfa_passkey::post_mfa_enroll))
         .route("/mfa/confirm", post(crate::mfa_passkey::post_mfa_confirm))
         .route("/mfa/recovery", post(crate::mfa_passkey::post_mfa_recovery))
         .route("/passkeys", get(crate::mfa_passkey::get_list_passkeys))
-        .route("/passkeys/{credential_id}", delete(crate::mfa_passkey::delete_passkey))
+        .route(
+            "/passkeys/{credential_id}",
+            delete(crate::mfa_passkey::delete_passkey),
+        )
         .route(
             "/passkeys/register/begin",
             post(crate::mfa_passkey::post_passkey_register_begin),
@@ -349,13 +222,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route_layer(middleware::from_fn(require_standalone_identity));
     let authed = Router::new()
         .route("/me", get(get_me))
+        // Capabilities must work even when the vault KEK is locked: mounted on
+        // `authed`, outside `require_unlocked_middleware`.
+        .route("/capabilities", get(get_capabilities))
         .merge(identity)
-        .merge(remote_items::router())
-        .merge(kdbx_transfer::router())
-        // External vg:// backends and canonical resolver
-        .route("/backends", get(list_backends))
-        .route("/vg/resolve", post(post_vg_resolve))
-        // System status (accessible to authenticated vault:read users) and admin lock/unlock
         .route("/system/status", get(get_system_status))
         .route("/audit", get(list_audit))
         .route("/audit/verify", get(verify_audit_chain))

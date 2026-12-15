@@ -2,67 +2,18 @@
 
 #![allow(unused_imports, clippy::result_large_err)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::Json;
+use axum::extract::{Extension, Path, RawQuery, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
-use serde_json::json;
-use sha2::{Digest, Sha256};
-use time::Duration;
 use vaelguard_core::api::{
-    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
-    CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
-    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, ParentIdPatch,
-    RevealSecretRequestDto, RevealSecretResponseDto, RoleDto, RowVersionRequestDto,
-    SecretDetailDto, SecretLinkDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UnlockRequestDto, UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
-    WireSecretText,
+    AuditEntryDto, ChangeLogEntryDto, ListAuditResponseDto, ListChangesResponseDto,
 };
-use vaelguard_core::{
-    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
-    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind,
-    PutSecretVersionRequest, SecretBody, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer,
-    StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
-    validate_uuid_v7,
-};
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
-    parse_cert_metadata,
-};
-use vaelguard_store::SqlDialect;
-use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
-use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
-use zeroize::Zeroizing;
+use vaelguard_core::{Id, VaultAudit, VaultCapability, VaultStore};
 
-use crate::audit::VaelxAuditHook;
-
-use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
-use crate::vault_query::{
-    ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
-    parse_row_version_query, parse_version_selector,
-};
-use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
+use crate::vault_auth::CallerContext;
+use crate::vault_query::{parse_audit_query, parse_changes_query};
+use crate::vault_state::VaultServerState;
 
 use super::{authorize_vault, fail, fmt_ts, map_store_error, record_denied_audit, require_scope};
 
@@ -81,11 +32,7 @@ pub(super) async fn list_changes(
     let Ok(filter) = parse_changes_query(raw_query.as_deref().unwrap_or("")) else {
         return fail(StatusCode::BAD_REQUEST, "invalid_query");
     };
-    let vault = match state
-        .vault_store
-        .get_vault(caller.tenant_id, vault_id)
-        .await
-    {
+    let vault = match state.vault_store.get_vault(caller.scope_id, vault_id).await {
         Ok(v) if v.deleted_at.is_none() => v,
         Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
         Err(err) => return map_store_error(err),
@@ -96,7 +43,7 @@ pub(super) async fn list_changes(
         &vault,
         None,
         None,
-        VaultCapability::ReadMeta,
+        VaultCapability::ReadMetadata,
         "vault.changes",
     )
     .await
@@ -106,7 +53,7 @@ pub(super) async fn list_changes(
 
     let raw = match state
         .vault_store
-        .list_changes(caller.tenant_id, vault_id, filter.since_seq, filter.limit)
+        .list_changes(caller.scope_id, vault_id, filter.since_seq, filter.limit)
         .await
     {
         Ok(c) => c,
@@ -119,10 +66,10 @@ pub(super) async fn list_changes(
         };
         changes.push(ChangeLogEntryDto {
             sync_seq: c.sync_seq,
-            folder_id: c.folder_id,
+            scope_id: c.scope_id,
+            group_id: c.group_id,
             entity_kind: c.entity_kind,
             entity_id: c.entity_id,
-            secret_kind: c.secret_kind,
             op: c.op,
             created_at,
         });
@@ -130,7 +77,6 @@ pub(super) async fn list_changes(
     Json(ListChangesResponseDto {
         vault_id,
         sync_seq: vault.sync_seq,
-        min_sync_seq: vault.min_sync_seq,
         changes,
     })
     .into_response()
@@ -140,7 +86,7 @@ fn audit_to_dto(a: &VaultAudit) -> Result<AuditEntryDto, Response> {
     Ok(AuditEntryDto {
         id: a.id,
         chain_seq: a.chain_seq,
-        tenant_id: a.tenant_id,
+        scope_id: a.scope_id,
         vault_id: a.vault_id,
         actor_kind: a.actor_kind,
         actor_id: a.actor_id,
@@ -169,11 +115,7 @@ pub(super) async fn list_audit(
         return fail(StatusCode::BAD_REQUEST, "invalid_query");
     };
     if let Some(vault_id) = filter.vault_id {
-        let vault = match state
-            .vault_store
-            .get_vault(caller.tenant_id, vault_id)
-            .await
-        {
+        let vault = match state.vault_store.get_vault(caller.scope_id, vault_id).await {
             Ok(v) if v.deleted_at.is_none() => v,
             Ok(_) => return fail(StatusCode::NOT_FOUND, "not_found"),
             Err(err) => return map_store_error(err),
@@ -184,7 +126,7 @@ pub(super) async fn list_audit(
             &vault,
             None,
             None,
-            VaultCapability::ReadMeta,
+            VaultCapability::ReadMetadata,
             "audit.list",
         )
         .await
@@ -211,7 +153,7 @@ pub(super) async fn list_audit(
     let rows = match state
         .vault_store
         .list_audit(
-            caller.tenant_id,
+            caller.scope_id,
             filter.vault_id,
             filter.after_seq,
             filter.limit,
@@ -254,7 +196,7 @@ pub(super) async fn verify_audit_chain(
         }
         return fail(StatusCode::FORBIDDEN, "forbidden");
     }
-    match crate::audit::verify_tenant_audit_chain(&*state.vault_store, caller.tenant_id).await {
+    match crate::audit::verify_scope_audit_chain(&*state.vault_store, caller.scope_id).await {
         Ok(report) => Json(report).into_response(),
         Err(err) => map_store_error(err),
     }

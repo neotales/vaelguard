@@ -44,7 +44,8 @@ pub use app::{
 };
 pub use audit::{
     AuditChainVerificationDto, VaelxAuditHook, build_alert_handle, build_alert_handle_from_config,
-    build_audit_pipeline, flush_audit_bounded, notify_security_event, verify_tenant_audit_chain,
+    build_audit_pipeline, flush_audit_bounded, notify_security_event, verify_scope_audit_chain,
+    verify_tenant_audit_chain,
 };
 pub use auth::{
     DEFAULT_DATABASE, DigestKey, KEY_FILE, KEY_LEN, Settings, StartupError, app, app_with,

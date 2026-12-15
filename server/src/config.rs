@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use neotales_config::{Builder as ConfigBuilder, TomlFile};
 use serde::{Deserialize, Serialize};
 
+use vaelguard_core::InstanceFlavor;
+
 use crate::proxy::TrustedProxySet;
 
 /// Environment variable pointing to an optional non-secret TOML server configuration file.
@@ -354,6 +356,10 @@ impl Default for AgentProxySettings {
     }
 }
 
+const fn default_business_flavor() -> InstanceFlavor {
+    InstanceFlavor::Business
+}
+
 /// Validated non-secret server configuration loaded from `neotales-config`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -386,6 +392,15 @@ pub struct ServerConfig {
     pub backends: Vec<ExternalBackendSettings>,
     /// Outbound agent credential-injection HTTP proxy configuration.
     pub agent_proxy: AgentProxySettings,
+    /// Single-instance scope flavor (`user`, `family`, or `business`; default `business`).
+    #[serde(default = "default_business_flavor")]
+    pub instance_flavor: InstanceFlavor,
+    /// Whether `instance_flavor` was explicitly configured (TOML/env/manual).
+    #[serde(default, skip)]
+    pub instance_flavor_explicit: bool,
+    /// Certs/Keys UI visibility override (`None` = flavor default: business on, others off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_key_ui_enabled: Option<bool>,
 }
 
 impl Default for ServerConfig {
@@ -413,11 +428,23 @@ impl Default for ServerConfig {
             logging: LoggingSettings::default(),
             backends: Vec::new(),
             agent_proxy: AgentProxySettings::default(),
+            instance_flavor: InstanceFlavor::Business,
+            instance_flavor_explicit: false,
+            cert_key_ui_enabled: None,
         }
     }
 }
 
 impl ServerConfig {
+    /// Effective Certs/Keys UI visibility for this config's flavor.
+    #[must_use]
+    pub const fn cert_key_ui_enabled_effective(&self) -> bool {
+        match self.cert_key_ui_enabled {
+            Some(v) => v,
+            None => matches!(self.instance_flavor, InstanceFlavor::Business),
+        }
+    }
+
     /// Load non-secret configuration from optional TOML (`VAELGUARD_CONFIG` or `path`) via
     /// `neotales-config`, applying safe non-secret environment overlays and validating fail-closed.
     ///
@@ -436,6 +463,7 @@ impl ServerConfig {
                     .filter(|s| !s.is_empty())
             });
 
+        let file_path_for_detect = file_path.clone();
         let mut cfg = if let Some(path) = file_path {
             builder = builder.toml_file("vaelguard-toml", TomlFile::new(path));
             let snapshot = builder
@@ -453,6 +481,14 @@ impl ServerConfig {
             Self::default()
         };
 
+        if !cfg.instance_flavor_explicit
+            && file_path_for_detect
+                .as_deref()
+                .is_some_and(toml_mentions_instance_flavor)
+        {
+            cfg.instance_flavor_explicit = true;
+        }
+
         // Non-secret env overlays
         if let Ok(listen) = std::env::var(LISTEN_ADDR_VARIABLE) {
             let trimmed = listen.trim();
@@ -469,6 +505,19 @@ impl ServerConfig {
                 .map_err(|_| "VAELGUARD_AUTO_LOCK_SECS must be an unsigned integer".to_owned())?;
         }
 
+        if let Ok(val) = std::env::var("VAELGUARD_INSTANCE_FLAVOR")
+            && !val.trim().is_empty()
+        {
+            cfg.instance_flavor = InstanceFlavor::parse(val.trim()).map_err(|_| {
+                "VAELGUARD_INSTANCE_FLAVOR must be 'user', 'family', or 'business'".to_owned()
+            })?;
+            cfg.instance_flavor_explicit = true;
+        }
+        if let Ok(val) = std::env::var("VAELGUARD_CERT_KEY_UI_ENABLED")
+            && !val.trim().is_empty()
+        {
+            cfg.cert_key_ui_enabled = Some(parse_bool_env(&val)?);
+        }
         cfg.auth.apply_env()?;
         cfg.validate()?;
         Ok(cfg)
@@ -585,6 +634,23 @@ impl ServerConfig {
 
         Ok(())
     }
+}
+
+fn parse_bool_env(val: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err("VAELGUARD_CERT_KEY_UI_ENABLED must be 'true' or 'false'".to_owned()),
+    }
+}
+
+fn toml_mentions_instance_flavor(path: &str) -> bool {
+    std::fs::read_to_string(path).is_ok_and(|text| {
+        text.lines().any(|line| {
+            let line = line.trim();
+            !line.starts_with('#') && line.starts_with("instance_flavor")
+        })
+    })
 }
 
 /// Validate an outbound HTTPS URL (allowing plaintext `http://` ONLY on loopback for local testing).

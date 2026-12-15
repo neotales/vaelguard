@@ -2,7 +2,7 @@
 //!
 //! `POST /api/v1/wrap` seals a caller-supplied JSON value under the active server KEK and
 //! returns a one-shot token. `POST /api/v1/unwrap` consumes that token atomically; a second
-//! call, an expired token, or a token from another tenant is indistinguishable from unknown.
+//! call, an expired token, or a token from another scope is indistinguishable from unknown.
 //! `POST /api/v1/wrap/lookup` reports non-secret lifecycle metadata without decrypting or
 //! consuming anything. Every response is `Cache-Control: no-store`.
 #![allow(clippy::result_large_err)]
@@ -229,7 +229,7 @@ async fn create_wrap(
             "vault_locked",
         ));
     };
-    let aad = ContextAad::wrapped_response(caller.tenant_id, wrap_id, 0)
+    let aad = ContextAad::wrapped_response(caller.scope_id, wrap_id, 0)
         .map_err(|_| fail_no_store(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let header_ext = HeaderExt {
         kek_id: Some(active.kek_id.clone()),
@@ -245,7 +245,7 @@ async fn create_wrap(
     .map_err(|_| fail_no_store(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let row = WrappedResponse {
         id: wrap_id,
-        tenant_id: caller.tenant_id,
+        scope_id: caller.scope_id,
         token_digest: digest,
         kek_id: active.kek_id.clone(),
         payload_cipher: cipher,
@@ -303,7 +303,7 @@ async fn unwrap(
         ));
     };
     let consumed = store(&state)
-        .consume_by_digest(caller.tenant_id, &digest)
+        .consume_by_digest(caller.scope_id, &digest)
         .await;
     let row = match consumed {
         Ok(row) => row,
@@ -332,7 +332,7 @@ async fn unwrap(
             "internal_error",
         ));
     }
-    let aad = ContextAad::wrapped_response(row.tenant_id, row.id, row.row_version)
+    let aad = ContextAad::wrapped_response(caller.scope_id, row.id, row.row_version)
         .map_err(|_| fail_no_store(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
     let (_header, plaintext) = VgEnvelope::open(
         KeyMaterial::Symmetric(&active.kek),
@@ -379,7 +379,7 @@ async fn lookup(
         return Err(fail_no_store(StatusCode::BAD_REQUEST, "invalid_token"));
     }
     let meta = match store(&state)
-        .lookup_by_digest(caller.tenant_id, &token_digest(&request.token))
+        .lookup_by_digest(caller.scope_id, &token_digest(&request.token))
         .await
     {
         Ok(meta) => meta,

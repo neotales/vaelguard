@@ -17,8 +17,12 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use neotales_dbapi::{DbType, Parameter, QueryOptions, Value};
 use serde_json::json;
+use vaelguard_access::{CoreScopeResolver, ScopeResolver, ScopeSelection, VerifiedPrincipal};
 use vaelguard_core::api::AuthChannelKind;
-use vaelguard_core::{ActorKind, Id, SecretText};
+use vaelguard_core::{
+    ActorKind, AuditOutcome, Id, MemberRole, MemberState, SecretText, StoreError, VaultAuditInput,
+    floor_micros,
+};
 use vaelx_audit_core::{AuditOutcome as VaelxAuditOutcome, AuditRecord, OtelContext};
 use vaelx_auth::{ApiKeys, Auth, Policy};
 use vaelx_auth_core::{AuthError, MembershipStatus, Timestamp};
@@ -292,8 +296,14 @@ pub struct CallerContext {
     pub external_org: Option<String>,
     /// Verified delegation chain.
     pub actor: Option<crate::auth::vaelspire::Actor>,
-    /// Tenant UUID.
+    /// Tenant UUID (auth_* only).
     pub tenant_id: Id,
+    /// Sole Mark 2 `vault_scope.id` resolved for this request.
+    pub scope_id: Id,
+    /// Scope member role, when a `vault_member` row exists.
+    pub member_role: Option<MemberRole>,
+    /// Scope member state, when a `vault_member` row exists.
+    pub member_state: Option<MemberState>,
     /// User or service-account UUID.
     pub user_id: Id,
     /// Principal kind (`User` or `ServiceAccount`).
@@ -432,6 +442,88 @@ fn extract_user_agent(request: &Request) -> Option<String> {
         .and_then(|s| sanitize_audit_header(s, 512))
 }
 
+/// Enforce the transactional revocation barrier + `CoreScopeResolver` for one caller.
+///
+/// # Errors
+/// Returns a `403 forbidden` response when an existing `vault_member` is not
+/// active (audited), or `500` on resolver/store failure (fail closed).
+async fn apply_member_barrier(
+    state: &VaultServerState,
+    caller: &mut CallerContext,
+) -> Result<(), Response> {
+    caller.scope_id = state.scope_id;
+    let resolver = CoreScopeResolver::new(state.scope_id)
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let verified = VerifiedPrincipal {
+        principal_id: caller.user_id,
+        kind: match caller.principal_kind {
+            ActorKind::ServiceAccount => vaelguard_access::PrincipalKind::ServiceAccount,
+            _ => vaelguard_access::PrincipalKind::User,
+        },
+        group_ids: caller.group_ids.clone(),
+        external_group_names: caller.groups.clone(),
+        token_id: caller.token_id,
+    };
+    resolver
+        .resolve_scope(&verified, ScopeSelection::new(state.scope_id))
+        .map_err(|_| fail_json(StatusCode::FORBIDDEN, "forbidden"))?;
+    match state
+        .vault_store
+        .get_member(state.scope_id, caller.user_id)
+        .await
+    {
+        Ok(member) if member.state != MemberState::Active => {
+            let now = floor_micros(Timestamp::now_utc()).unwrap_or_else(|_| Timestamp::now_utc());
+            let _ = state
+                .vault_store
+                .append_audit(VaultAuditInput {
+                    id: Id::now_v7(),
+                    scope_id: Some(state.scope_id),
+                    vault_id: None,
+                    actor_kind: caller.principal_kind,
+                    actor_id: Some(caller.user_id),
+                    token_id: caller.token_id,
+                    action: "member.access_denied".to_owned(),
+                    subject_kind: Some("vault_member".to_owned()),
+                    subject_id: Some(caller.user_id),
+                    outcome: AuditOutcome::Denied,
+                    ip: caller.ip.clone(),
+                    user_agent: caller.user_agent.clone(),
+                    detail_code: Some("member_not_active".to_owned()),
+                    created_at: now,
+                })
+                .await;
+            Err(fail_json(StatusCode::FORBIDDEN, "forbidden"))
+        }
+        Ok(member) => {
+            caller.member_role = Some(member.role);
+            caller.member_state = Some(member.state);
+            if matches!(member.role, MemberRole::Owner | MemberRole::Admin) {
+                caller.is_admin = true;
+            }
+            if let Ok(groups) = state.vault_store.list_member_groups(state.scope_id).await {
+                for group in groups {
+                    if let Ok(members) = state
+                        .vault_store
+                        .list_member_group_members(state.scope_id, group.id)
+                        .await
+                        && members.contains(&caller.user_id)
+                        && !caller.group_ids.contains(&group.id)
+                    {
+                        caller.group_ids.push(group.id);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(StoreError::NotFound) => Ok(()),
+        Err(_) => Err(fail_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+        )),
+    }
+}
+
 async fn run_authenticated(
     state: &VaultServerState,
     mut request: Request,
@@ -548,6 +640,9 @@ pub async fn vault_auth_middleware(
         } else {
             None
         };
+        if let Err(response) = apply_member_barrier(&state, &mut caller).await {
+            return response;
+        }
         let response = run_authenticated(&state, request, next, caller, rotated_csrf).await;
         let _ = expires_at;
         return response;
@@ -698,6 +793,9 @@ pub async fn vault_auth_middleware(
                         external_org: None,
                         actor: None,
                         tenant_id: state.tenant_id,
+                        scope_id: state.scope_id,
+                        member_role: None,
+                        member_state: None,
                         user_id: session.user_id,
                         principal_kind: ActorKind::User,
                         roles,
@@ -771,6 +869,9 @@ pub async fn vault_auth_middleware(
                     external_org: None,
                     actor: None,
                     tenant_id: state.tenant_id,
+                    scope_id: state.scope_id,
+                    member_role: None,
+                    member_state: None,
                     user_id,
                     principal_kind: ActorKind::User,
                     roles,
@@ -788,6 +889,10 @@ pub async fn vault_auth_middleware(
         }
     };
 
+    let (mut caller, rotated_csrf_hdr) = (caller, rotated_csrf_hdr);
+    if let Err(response) = apply_member_barrier(&state, &mut caller).await {
+        return response;
+    }
     run_authenticated(&state, request, next, caller, rotated_csrf_hdr).await
 }
 

@@ -9,7 +9,7 @@ use vaelguard_remote::{
     KdbxRemoteStore, MemoryRemoteStore, NeotalesVaultsRemote, ProviderSettings, RemoteStore,
 };
 
-/// A configured mount. Database KDBX gets a tenant/KEK-specific handle per request.
+/// A configured mount. Database KDBX gets a scope/KEK-specific handle per request.
 pub struct RemoteMount {
     /// Non-secret mount settings.
     pub settings: ExternalBackendSettings,
@@ -29,7 +29,10 @@ impl RemoteRegistry {
     /// # Errors
     /// Invalid configuration, duplicate mounts, unsupported object provider.
     #[allow(clippy::too_many_lines)]
-    pub fn from_settings(settings: &[ExternalBackendSettings]) -> Result<Self, &'static str> {
+    pub fn from_settings(
+        settings: &[ExternalBackendSettings],
+        scope_id: Option<vaelguard_core::Id>,
+    ) -> Result<Self, &'static str> {
         let mut registry = Self::default();
         for cfg in settings {
             if vaelguard_core::VaultSlug::parse(&cfg.name).is_err()
@@ -80,6 +83,7 @@ impl RemoteRegistry {
                             project: cfg.project.clone(),
                             secret_path: cfg.secret_path.clone(),
                             allow_http_loopback: cfg.allow_http_loopback,
+                            scope_id,
                         },
                     )))
                 }

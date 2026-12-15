@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use vaelguard_core::api::VaultHealthDto;
-use vaelguard_core::{KeyBytes, format_rfc3339_micros};
+use vaelguard_core::{InstanceFlavor, KeyBytes, format_rfc3339_micros};
 use vaelguard_store::SqlDialect;
 use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
 use vaelguard_store::sqlite::OpenError as VaultOpenError;
@@ -86,6 +86,7 @@ impl fmt::Debug for DigestKey {
 /// environment is read only for what is missing, and the administrator
 /// variables are read only when the store has no user yet (or during single-user
 /// recovery verification).
+#[allow(clippy::struct_excessive_bools)]
 pub struct Settings {
     auth: crate::config::AuthSettings,
     vaelspire_client_secret: Option<Zeroizing<String>>,
@@ -109,6 +110,9 @@ pub struct Settings {
     extra_backends: Vec<Arc<dyn ExternalSecretBackend>>,
     agent_proxy: AgentProxySettings,
     proof_delivery: Option<SharedProofDelivery>,
+    instance_flavor: InstanceFlavor,
+    instance_flavor_explicit: bool,
+    cert_key_ui_enabled: Option<bool>,
 }
 
 impl fmt::Debug for Settings {
@@ -148,6 +152,9 @@ impl fmt::Debug for Settings {
             .field("extra_backends_count", &self.extra_backends.len())
             .field("agent_proxy", &self.agent_proxy)
             .field("proof_delivery", &self.proof_delivery)
+            .field("instance_flavor", &self.instance_flavor)
+            .field("instance_flavor_explicit", &self.instance_flavor_explicit)
+            .field("cert_key_ui_enabled", &self.cert_key_ui_enabled)
             .finish_non_exhaustive()
     }
 }
@@ -185,7 +192,7 @@ impl Settings {
                     Ok(value) => (Some(Zeroizing::new(value)), false),
                 },
             };
-        Self {
+        let mut settings = Self {
             auth: crate::config::AuthSettings::default(),
             vaelspire_client_secret,
             vaelspire_client_secret_invalid,
@@ -215,6 +222,27 @@ impl Settings {
             extra_backends: Vec::new(),
             agent_proxy: AgentProxySettings::default(),
             proof_delivery: None,
+            instance_flavor: InstanceFlavor::Business,
+            instance_flavor_explicit: false,
+            cert_key_ui_enabled: None,
+        };
+        settings.apply_flavor_env();
+        settings
+    }
+
+    fn apply_flavor_env(&mut self) {
+        if let Ok(val) = std::env::var("VAELGUARD_INSTANCE_FLAVOR")
+            && let Ok(flavor) = InstanceFlavor::parse(val.trim())
+        {
+            self.instance_flavor = flavor;
+            self.instance_flavor_explicit = true;
+        }
+        if let Ok(val) = std::env::var("VAELGUARD_CERT_KEY_UI_ENABLED") {
+            self.cert_key_ui_enabled = match val.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => self.cert_key_ui_enabled,
+            };
         }
     }
 
@@ -232,7 +260,53 @@ impl Settings {
         self.auto_lock_secs = cfg.auto_lock_secs;
         self.backends = cfg.backends;
         self.agent_proxy = cfg.agent_proxy;
+        self.instance_flavor = cfg.instance_flavor;
+        self.instance_flavor_explicit = cfg.instance_flavor_explicit
+            || !matches!(cfg.instance_flavor, InstanceFlavor::Business);
+        self.cert_key_ui_enabled = cfg.cert_key_ui_enabled;
         self
+    }
+
+    /// Set the single-instance flavor explicitly (conflicts with a persisted scope fail closed).
+    #[must_use]
+    pub const fn with_instance_flavor(mut self, flavor: InstanceFlavor) -> Self {
+        self.instance_flavor = flavor;
+        self.instance_flavor_explicit = true;
+        self
+    }
+
+    /// Set Certs/Keys UI visibility explicitly.
+    #[must_use]
+    pub const fn with_cert_key_ui_enabled(mut self, enabled: bool) -> Self {
+        self.cert_key_ui_enabled = Some(enabled);
+        self
+    }
+
+    /// Configured single-instance flavor (default `Business`).
+    #[must_use]
+    pub const fn instance_flavor(&self) -> InstanceFlavor {
+        self.instance_flavor
+    }
+
+    /// Whether the flavor was explicitly configured (vs adoptable from the persisted scope).
+    #[must_use]
+    pub const fn instance_flavor_explicit(&self) -> bool {
+        self.instance_flavor_explicit
+    }
+
+    /// Effective Certs/Keys UI visibility for `flavor` (explicit setting wins; else Business on).
+    #[must_use]
+    pub const fn cert_key_ui_enabled_for(&self, flavor: InstanceFlavor) -> bool {
+        match self.cert_key_ui_enabled {
+            Some(v) => v,
+            None => matches!(flavor, InstanceFlavor::Business),
+        }
+    }
+
+    /// Effective Certs/Keys UI visibility for the configured flavor.
+    #[must_use]
+    pub fn cert_key_ui_enabled(&self) -> bool {
+        self.cert_key_ui_enabled_for(self.instance_flavor)
     }
 
     /// Configure accepted authentication providers.

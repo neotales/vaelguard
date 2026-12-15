@@ -106,10 +106,10 @@ impl ServerSshCaService {
     pub(crate) async fn load(
         &self,
         state: &VaultServerState,
-        tenant: Id,
+        scope: Id,
         ca_id: Id,
     ) -> Result<LoadedSshCaSigner, StoreError> {
-        let ca: SshCa = self.store.get(tenant, ca_id).await?;
+        let ca: SshCa = self.store.get(scope, ca_id).await?;
         if ca.status != "active" || ca.revoked_at.is_some() {
             return Err(StoreError::Denied);
         }
@@ -121,7 +121,7 @@ impl ServerSshCaService {
             return Err(StoreError::Corrupt);
         }
         Ok(LoadedSshCaSigner {
-            key: open_ca_key(&ca.ca_key_cipher, &kek, tenant, ca.id, "ssh-ca")
+            key: open_ca_key(&ca.ca_key_cipher, &kek, scope, ca.id, "ssh-ca")
                 .map_err(|_| StoreError::Corrupt)?,
             algorithm: algorithm(&ca.algorithm).map_err(|_| StoreError::Corrupt)?,
             fips: fips_mode(),
@@ -135,27 +135,27 @@ impl ServerSshCaService {
     pub async fn issue(
         &self,
         state: &VaultServerState,
-        tenant: Id,
+        scope: Id,
         ca: Id,
         role_id: Id,
         req: &SshSignRequest,
         now: Timestamp,
     ) -> Result<SshCert, StoreError> {
-        let role: SshRole = self.store.get(tenant, role_id).await?;
+        let role: SshRole = self.store.get(scope, role_id).await?;
         if role.ca_id != ca {
             return Err(StoreError::Denied);
         }
         let policy = role_policy(&role).map_err(|_| StoreError::Invalid)?;
-        let signer = self.load(state, tenant, ca).await?;
+        let signer = self.load(state, scope, ca).await?;
         let seconds = u64::try_from(now.unix_timestamp()).map_err(|_| StoreError::Invalid)?;
         self.store
-            .sign_ssh(tenant, ca, role_id, role.row_version, |serial| {
+            .sign_ssh(scope, ca, role_id, role.row_version, |serial| {
                 let certificate = signer
                     .sign(&policy, req, serial, seconds)
                     .map_err(|_| StoreError::Invalid)?;
                 Ok(SshCert {
                     id: Id::now_v7(),
-                    tenant_id: tenant,
+                    scope_id: scope,
                     ca_id: ca,
                     role_id,
                     serial,
@@ -184,11 +184,11 @@ impl ServerSshCaService {
     /// Missing certificate or persistence failure.
     pub async fn revoke(
         &self,
-        tenant: Id,
+        scope: Id,
         ca: Id,
         serial: u64,
         now: Timestamp,
     ) -> Result<(), StoreError> {
-        self.store.revoke_ssh(tenant, ca, serial, now).await
+        self.store.revoke_ssh(scope, ca, serial, now).await
     }
 }

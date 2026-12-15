@@ -1,75 +1,63 @@
-//! Shared error mapping, JSON parsing, RBAC/grant authorization, and DB helpers.
+//! Shared error mapping, JSON parsing, RBAC/grant authorization, and DB helpers (Mark 2).
 
-#![allow(unused_imports, clippy::result_large_err)]
+use std::collections::HashMap;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-
+use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
-use serde::Deserialize;
+use neotales_dbapi::{DbType, Parameter, Value};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use time::Duration;
-use vaelguard_core::api::{
-    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
-    CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
-    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, ParentIdPatch,
-    RevealSecretRequestDto, RevealSecretResponseDto, RoleDto, RowVersionRequestDto,
-    SecretDetailDto, SecretLinkDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UnlockRequestDto, UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
-    WireSecretText,
-};
+use vaelguard_core::api::RowVersionRequestDto;
 use vaelguard_core::{
-    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
-    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind,
-    PutSecretVersionRequest, SecretBody, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer,
-    StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
-    validate_uuid_v7,
+    ActorKind, AuditOutcome, EvalGrantRequest, GrantEffect, GrantPrincipalKind, Id, KeyBytes,
+    MemberRole, PrincipalKind, SlotLayer, StoreError, Timestamp, Vault, VaultAuditInput,
+    VaultCapability, VaultStore, WrappedDekBody, floor_micros, format_rfc3339_micros,
 };
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
-    parse_cert_metadata,
-};
-use vaelguard_store::SqlDialect;
-use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
-use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
+use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelx_auth_core::AuthError;
 use zeroize::Zeroizing;
 
-use crate::audit::VaelxAuditHook;
-
-use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
-use crate::vault_query::{
-    ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
-    parse_row_version_query, parse_version_selector,
-};
-use crate::vault_state::{DEFAULT_KEK_ID, UnlockError, VaultServerState, decode_key_hex};
-
-// ---------------------------------------------------------------------------
-// Error / Parsing / AuthZ Helpers
-// ---------------------------------------------------------------------------
+use crate::vault_auth::CallerContext;
+use crate::vault_state::VaultServerState;
 
 pub(super) fn fail(status: StatusCode, code: &'static str) -> Response {
     (status, Json(json!({ "error": code }))).into_response()
+}
+
+/// Uniform 404 for unauthorized/missing items on unprivileged callers (no existence oracle).
+pub(super) fn not_found() -> Response {
+    fail(StatusCode::NOT_FOUND, "not_found")
+}
+
+pub(super) fn precondition_failed() -> Response {
+    fail(StatusCode::PRECONDITION_FAILED, "precondition_failed")
+}
+
+/// Zeroized secret-bearing JSON reply (`Cache-Control: no-store`, owned zeroizing bytes).
+#[allow(dead_code)]
+pub(super) fn secret_reply<T: Serialize>(
+    status: StatusCode,
+    value: &T,
+    capacity: usize,
+) -> Response {
+    let mut buf = Zeroizing::new(Vec::with_capacity(capacity));
+    if serde_json::to_writer(&mut *buf, value).is_err() {
+        return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+    }
+    let mut response = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(axum::body::Body::from(Bytes::from_owner(buf)))
+        .expect("secret reply response");
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 pub(super) fn map_store_error(err: StoreError) -> Response {
@@ -89,6 +77,15 @@ pub(super) fn map_store_error(err: StoreError) -> Response {
         | StoreError::UnsupportedSchemaVersion { .. }
         | StoreError::Store
         | StoreError::Unsupported => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    }
+}
+
+/// Map a CAS `Conflict` (stale `expected_row_version`) to `412`; other errors as [`map_store_error`].
+pub(super) fn map_cas_error(err: StoreError) -> Response {
+    if matches!(err, StoreError::Conflict) {
+        precondition_failed()
+    } else {
+        map_store_error(err)
     }
 }
 
@@ -117,7 +114,7 @@ pub(super) fn parse_optional_row_version(bytes: &[u8]) -> Result<Option<u64>, Re
     Ok(Some(body.expected_row_version))
 }
 
-fn parse_if_match_row_version(headers: &HeaderMap) -> Result<Option<u64>, Response> {
+pub(super) fn parse_if_match_row_version(headers: &HeaderMap) -> Result<Option<u64>, Response> {
     let mut vals = headers.get_all(header::IF_MATCH).iter();
     let Some(first) = vals.next() else {
         return Ok(None);
@@ -139,14 +136,52 @@ fn parse_if_match_row_version(headers: &HeaderMap) -> Result<Option<u64>, Respon
     Ok(Some(ver))
 }
 
+/// `412 Precondition Failed` when a present `If-Match` mismatches `current_ver`.
+pub(super) fn check_if_match(
+    headers: &HeaderMap,
+    current_ver: u64,
+) -> Result<Option<u64>, Response> {
+    let parsed = parse_if_match_row_version(headers)?;
+    if parsed.is_some_and(|ver| ver != current_ver) {
+        return Err(precondition_failed());
+    }
+    Ok(parsed)
+}
+
+/// Resolve expected row version from `If-Match` / body, failing `412` on staleness vs `current_ver`.
+pub(super) fn resolve_if_match_row_version(
+    headers: &HeaderMap,
+    body_expected: Option<u64>,
+    current_ver: u64,
+) -> Result<u64, Response> {
+    let if_match_ver = parse_if_match_row_version(headers)?;
+    let mut chosen = None;
+    for candidate in [if_match_ver, body_expected].into_iter().flatten() {
+        if let Some(prev) = chosen
+            && prev != candidate
+        {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "conflicting_expected_row_version",
+            ));
+        }
+        chosen = Some(candidate);
+    }
+    match chosen {
+        Some(ver) if ver != current_ver => Err(precondition_failed()),
+        Some(ver) => Ok(ver),
+        None => Ok(current_ver),
+    }
+}
+
 pub(super) fn resolve_expected_row_version(
     headers: &HeaderMap,
     query_ver: Option<u64>,
     body: &[u8],
     current_ver: u64,
 ) -> Result<u64, Response> {
-    let if_match_ver = parse_if_match_row_version(headers)?;
     let body_ver = parse_optional_row_version(body)?;
+    let if_match_ver = parse_if_match_row_version(headers)?;
     let mut chosen = None;
     for candidate in [query_ver, if_match_ver, body_ver].into_iter().flatten() {
         if let Some(prev) = chosen
@@ -159,7 +194,11 @@ pub(super) fn resolve_expected_row_version(
         }
         chosen = Some(candidate);
     }
-    Ok(chosen.unwrap_or(current_ver))
+    match chosen {
+        Some(ver) if ver != current_ver => Err(precondition_failed()),
+        Some(ver) => Ok(ver),
+        None => Ok(current_ver),
+    }
 }
 
 pub(super) fn require_scope(caller: &CallerContext, scope: &str) -> Result<(), Response> {
@@ -179,21 +218,19 @@ pub(super) fn fmt_ts(ts: Timestamp) -> Result<String, Response> {
     format_rfc3339_micros(ts).map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
 }
 
-pub(super) fn is_vault_owner(vault: &Vault, caller: &CallerContext) -> bool {
-    match vault.owner_kind {
-        VaultOwnerKind::User => {
-            caller.principal_kind == ActorKind::User && vault.owner_id == caller.user_id
-        }
-        VaultOwnerKind::ServiceAccount => {
-            caller.principal_kind == ActorKind::ServiceAccount && vault.owner_id == caller.user_id
-        }
-        VaultOwnerKind::Tenant => false,
-    }
+/// Mark 2 vaults have no owner columns: admin fallback is `is_admin` / scope Owner|Admin.
+pub(super) fn is_vault_owner(_vault: &Vault, caller: &CallerContext) -> bool {
+    caller.is_admin
+        || matches!(
+            caller.member_role,
+            Some(MemberRole::Owner | MemberRole::Admin)
+        )
 }
 
 pub(super) fn is_role_owner(caller: &CallerContext) -> bool {
-    caller.auth_source == crate::vault_auth::AuthSource::Standalone
-        && caller.roles.iter().any(|r| r == "owner")
+    caller.member_role == Some(MemberRole::Owner)
+        || (caller.auth_source == crate::vault_auth::AuthSource::Standalone
+            && caller.roles.iter().any(|r| r == "owner"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -209,7 +246,7 @@ pub(super) fn make_audit_input(
 ) -> VaultAuditInput {
     VaultAuditInput {
         id: Id::now_v7(),
-        tenant_id: Some(caller.tenant_id),
+        scope_id: Some(caller.scope_id),
         vault_id,
         actor_kind: caller.principal_kind,
         actor_id: Some(caller.user_id),
@@ -252,27 +289,46 @@ pub(super) async fn record_denied_audit(
     Ok(())
 }
 
+const fn grant_principal_kind(kind: ActorKind) -> GrantPrincipalKind {
+    match kind {
+        ActorKind::ServiceAccount | ActorKind::System => GrantPrincipalKind::ServiceAccount,
+        ActorKind::User | ActorKind::Anonymous => GrantPrincipalKind::User,
+    }
+}
+
+pub(super) fn eval_grant_request(
+    caller: &CallerContext,
+    vault_id: Id,
+    group_id: Option<Id>,
+    secret_id: Option<Id>,
+    now: Timestamp,
+) -> EvalGrantRequest {
+    EvalGrantRequest {
+        scope_id: caller.scope_id,
+        vault_id,
+        group_id,
+        secret_id,
+        principal_kind: grant_principal_kind(caller.principal_kind),
+        principal_id: caller.user_id,
+        group_ids: caller.group_ids.clone(),
+        now,
+    }
+}
+
 pub(super) async fn has_effective_capability(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
-    folder_id: Option<Id>,
+    group_id: Option<Id>,
     secret_id: Option<Id>,
     required: VaultCapability,
     now: Timestamp,
 ) -> Result<bool, Response> {
     let (allowed, explicit_denied) = state
         .vault_store
-        .evaluate_effective_grants(&EvalGrantRequest {
-            tenant_id: caller.tenant_id,
-            vault_id: vault.id,
-            folder_id,
-            secret_id,
-            principal_kind: caller.principal_kind,
-            principal_id: caller.user_id,
-            group_ids: caller.group_ids.clone(),
-            now,
-        })
+        .evaluate_effective_grants(&eval_grant_request(
+            caller, vault.id, group_id, secret_id, now,
+        ))
         .await
         .map_err(map_store_error)?;
     if explicit_denied.contains(&required) {
@@ -284,13 +340,15 @@ pub(super) async fn has_effective_capability(
     {
         return Ok(decision.effect == vaelguard_access::Effect::Allow);
     }
-    Ok(caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required))
+    Ok(is_vault_owner(vault, caller) || allowed.contains(&required))
 }
 
+#[allow(dead_code)]
 pub(super) struct PreAuth {
     pub(super) has_vault_level: bool,
 }
 
+#[allow(dead_code)]
 pub(super) async fn pre_authorize_vault_or_scoped(
     state: &VaultServerState,
     caller: &CallerContext,
@@ -301,16 +359,7 @@ pub(super) async fn pre_authorize_vault_or_scoped(
     let now = now_micros()?;
     let (allowed, explicit_denied) = state
         .vault_store
-        .evaluate_effective_grants(&EvalGrantRequest {
-            tenant_id: caller.tenant_id,
-            vault_id: vault.id,
-            folder_id: None,
-            secret_id: None,
-            principal_kind: caller.principal_kind,
-            principal_id: caller.user_id,
-            group_ids: caller.group_ids.clone(),
-            now,
-        })
+        .evaluate_effective_grants(&eval_grant_request(caller, vault.id, None, None, now))
         .await
         .map_err(map_store_error)?;
     if explicit_denied.contains(&required) {
@@ -326,14 +375,12 @@ pub(super) async fn pre_authorize_vault_or_scoped(
         .await?;
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
-    if super::authz::has_live_policies(state, caller.tenant_id).await? {
-        // Resolve metadata only; the exact item gate below decides access before any decrypt.
+    if super::authz::has_live_policies(state, caller.scope_id).await? {
         return Ok(PreAuth {
             has_vault_level: false,
         });
     }
-    let has_vault_level =
-        caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required);
+    let has_vault_level = is_vault_owner(vault, caller) || allowed.contains(&required);
     if has_vault_level {
         return Ok(PreAuth {
             has_vault_level: true,
@@ -342,7 +389,7 @@ pub(super) async fn pre_authorize_vault_or_scoped(
 
     let grants = state
         .vault_store
-        .list_grants(caller.tenant_id, vault.id)
+        .list_grants(caller.scope_id, vault.id)
         .await
         .map_err(map_store_error)?;
     let has_scoped = grants.iter().any(|g| {
@@ -383,7 +430,7 @@ pub(super) async fn authorize_vault(
     state: &VaultServerState,
     caller: &CallerContext,
     vault: &Vault,
-    folder_id: Option<Id>,
+    group_id: Option<Id>,
     secret_id: Option<Id>,
     required: VaultCapability,
     action: &str,
@@ -391,16 +438,9 @@ pub(super) async fn authorize_vault(
     let now = now_micros()?;
     let (allowed, explicit_denied) = state
         .vault_store
-        .evaluate_effective_grants(&EvalGrantRequest {
-            tenant_id: caller.tenant_id,
-            vault_id: vault.id,
-            folder_id,
-            secret_id,
-            principal_kind: caller.principal_kind,
-            principal_id: caller.user_id,
-            group_ids: caller.group_ids.clone(),
-            now,
-        })
+        .evaluate_effective_grants(&eval_grant_request(
+            caller, vault.id, group_id, secret_id, now,
+        ))
         .await
         .map_err(map_store_error)?;
 
@@ -437,7 +477,7 @@ pub(super) async fn authorize_vault(
         .await?;
         return Err(fail(StatusCode::FORBIDDEN, "forbidden"));
     }
-    if caller.is_admin || is_vault_owner(vault, caller) || allowed.contains(&required) {
+    if is_vault_owner(vault, caller) || allowed.contains(&required) {
         return Ok(());
     }
 
@@ -452,6 +492,62 @@ pub(super) async fn authorize_vault(
     )
     .await?;
     Err(fail(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+/// Unwrap a vault DEK epoch key from its `ServerKek` slot, cached by `(SlotLayer, key_id)`.
+#[allow(dead_code)]
+pub(super) async fn get_cached_key(
+    state: &VaultServerState,
+    vault: &Vault,
+    server_kek: &KeyBytes,
+    cache: &mut HashMap<(SlotLayer, Id), KeyBytes>,
+    layer: SlotLayer,
+    key_id: Id,
+) -> Result<KeyBytes, Response> {
+    if let Some(k) = cache.get(&(layer, key_id)) {
+        return Ok(KeyBytes::new(*k.expose()));
+    }
+    let slots = state
+        .vault_store
+        .list_key_slots(state.scope_id, vault.id)
+        .await
+        .map_err(map_store_error)?;
+    let slot = slots
+        .into_iter()
+        .find(|s| {
+            SlotLayer::from_epoch_layer(s.layer) == layer
+                && s.key_id == key_id
+                && s.principal_kind == PrincipalKind::ServerKek
+                && s.revoked_at.is_none()
+        })
+        .ok_or_else(|| fail(StatusCode::INTERNAL_SERVER_ERROR, "missing_server_slot"))?;
+    let epoch = u32::try_from(slot.epoch)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let aad = ContextAad::key_slot(
+        state.scope_id,
+        slot.vault_id,
+        layer,
+        slot.id,
+        slot.key_id,
+        epoch,
+        slot.principal_kind,
+        slot.principal_id,
+        slot.recipient_key_id,
+    )
+    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let (_hdr, pt) = VgEnvelope::open(
+        KeyMaterial::Symmetric(server_kek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+        &aad,
+        &slot.wrapped_key,
+    )
+    .map_err(|_| fail(StatusCode::FORBIDDEN, "unlock_key_mismatch"))?;
+    let dek = WrappedDekBody::decode(pt.expose())
+        .map(|body| body.dek)
+        .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_key_slot"))?;
+    cache.insert((layer, key_id), KeyBytes::new(*dek.expose()));
+    Ok(dek)
 }
 
 pub(super) fn id_param(id: Id) -> Parameter {

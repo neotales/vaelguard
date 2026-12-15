@@ -30,10 +30,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use url::Url;
 use vaelguard_core::{
-    ActorKind, AgentCapability, AgentTokenConsumeRequest, AuditOutcome, Id, KeyBytes, Payload,
-    PayloadCodec, SecretBody, SlotLayer, StoreError, Timestamp, VaultAuditInput, floor_micros,
+    ActorKind, AgentCapability, AgentTokenConsumeRequest, AuditOutcome, CanonicalSelector,
+    EncryptionMode, FieldKey, FieldStorage, Id, KeyBytes, PrincipalKind, SecretTemplateManifest,
+    SlotLayer, StoreError, Timestamp, Vault, VaultAuditInput, VaultSecret, VgSelector, Vgpm2Codec,
+    Vgpm2Payload, WrappedDekBody, builtin_templates, floor_micros, resolve_selector, vgpm2_tag,
 };
-use vaelguard_seal::{KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
 use zeroize::Zeroizing;
 
 use crate::vault_state::VaultServerState;
@@ -95,7 +97,11 @@ pub struct ValidatedProxyTarget {
 }
 
 fn fail_json(status: StatusCode, code: &'static str) -> Response {
-    (status, Json(json!({ "error": code }))).into_response()
+    let mut response = (status, Json(json!({ "error": code }))).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 /// Returns `true` if `ip` is loopback, private, link-local, metadata, unspecified, or multicast.
@@ -315,74 +321,119 @@ fn extract_agent_token(headers: &HeaderMap) -> Option<Zeroizing<String>> {
 }
 
 pub(crate) fn extract_secret_field_value(
-    payload: &Payload,
+    payload: &Vgpm2Payload,
     field: Option<&str>,
 ) -> Result<Zeroizing<String>, &'static str> {
     let bytes_to_str = |b: &[u8]| -> Result<Zeroizing<String>, &'static str> {
         let s = std::str::from_utf8(b).map_err(|_| "non_utf8_secret")?;
         Ok(Zeroizing::new(s.to_owned()))
     };
-
-    let (inner, ext_custom) = match payload {
-        Payload::Extended {
-            inner,
-            custom_fields,
-            ..
-        } => (inner.as_ref(), Some(custom_fields.as_slice())),
-        other => (other, None),
-    };
-
-    if let (Some(f), Some(cfs)) = (field, ext_custom)
-        && let Some(cf) = cfs.iter().find(|c| c.name == f)
-    {
-        return bytes_to_str(cf.value.expose());
-    }
-
-    match inner {
-        Payload::Secret(SecretBody::Opaque(bytes)) => {
-            if let Some(f) = field
-                && f != "value"
-            {
-                return Err("field_not_found");
-            }
-            bytes_to_str(bytes.expose())
-        }
-        Payload::Secret(SecretBody::KvFields(fields)) => {
-            let key = field.unwrap_or("value");
-            let found = fields
-                .iter()
-                .find(|f| f.name == key)
-                .ok_or("field_not_found")?;
-            bytes_to_str(found.value.expose())
-        }
-        Payload::Login(login) => {
-            let key = field.unwrap_or("password");
-            match key {
-                "password" => bytes_to_str(login.password.expose()),
-                "username" => bytes_to_str(login.username.expose()),
-                other => login
-                    .custom_fields
-                    .iter()
-                    .find(|c| c.name == other)
-                    .ok_or("field_not_found")
-                    .and_then(|c| bytes_to_str(c.value.expose())),
-            }
-        }
-        Payload::Note(note) => match field {
-            None | Some("body") => bytes_to_str(note.body.expose()),
-            Some(other) => note
-                .custom_fields
-                .iter()
-                .find(|c| c.name == other)
-                .ok_or("field_not_found")
-                .and_then(|c| bytes_to_str(c.value.expose())),
+    match payload {
+        Vgpm2Payload::Value(bytes) => match field {
+            None | Some("value") => bytes_to_str(bytes.expose()),
+            Some(_) => Err("field_not_found"),
         },
-        _ => Err("unsupported_secret_payload"),
+        Vgpm2Payload::Notes(text) => match field {
+            None | Some("notes" | "body") => bytes_to_str(text.as_bytes()),
+            Some(_) => Err("field_not_found"),
+        },
+        Vgpm2Payload::Field(text) => bytes_to_str(text.as_bytes()),
+        Vgpm2Payload::Certificate(_) | Vgpm2Payload::Key(_) => Err("unsupported_secret_payload"),
     }
+}
+
+/// One pre-resolved injection plan (selector resolved against the pinned template
+/// BEFORE the agent token is consumed).
+struct InjectionPlan {
+    secret: VaultSecret,
+    canonical: CanonicalSelector,
+}
+
+async fn epoch_for(state: &VaultServerState, vault_id: Id, key_id: Id) -> Result<u32, Response> {
+    let epoch = state
+        .vault_store
+        .get_key_epoch(state.scope_id, vault_id, key_id)
+        .await
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?
+        .epoch;
+    u32::try_from(epoch).map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))
+}
+
+async fn dek_for(
+    state: &VaultServerState,
+    vault: &Vault,
+    server_kek: &KeyBytes,
+    cache: &mut HashMap<Id, KeyBytes>,
+    key_id: Id,
+) -> Result<KeyBytes, Response> {
+    if let Some(cached) = cache.get(&key_id) {
+        return Ok(KeyBytes::new(*cached.expose()));
+    }
+    let slots = state
+        .vault_store
+        .list_key_slots(state.scope_id, vault.id)
+        .await
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let slot = slots
+        .into_iter()
+        .find(|s| {
+            s.layer == vaelguard_core::KeyEpochLayer::Inner
+                && s.key_id == key_id
+                && s.principal_kind == PrincipalKind::ServerKek
+                && s.revoked_at.is_none()
+        })
+        .ok_or_else(|| fail_json(StatusCode::UNPROCESSABLE_ENTITY, "secret_not_server_sealed"))?;
+    let epoch = epoch_for(state, vault.id, key_id).await?;
+    let aad = ContextAad::key_slot(
+        state.scope_id,
+        vault.id,
+        SlotLayer::VaultDek,
+        slot.id,
+        slot.key_id,
+        epoch,
+        slot.principal_kind,
+        slot.principal_id,
+        slot.recipient_key_id,
+    )
+    .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let (_, pt) = VgEnvelope::open(
+        KeyMaterial::Symmetric(server_kek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+        &aad,
+        &slot.wrapped_key,
+    )
+    .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let dek = WrappedDekBody::decode(pt.expose())
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?
+        .dek;
+    cache.insert(key_id, KeyBytes::new(*dek.expose()));
+    Ok(dek)
+}
+
+fn open_text(
+    dek: &KeyBytes,
+    aad: &ContextAad,
+    cipher: &[u8],
+    expected_tag: u8,
+) -> Result<Zeroizing<String>, Response> {
+    let (_, pt) = VgEnvelope::open(
+        KeyMaterial::Symmetric(dek),
+        KeyKind::SymmetricKey,
+        &OpenLimits::standard(),
+        aad,
+        cipher,
+    )
+    .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    let payload = Vgpm2Codec::decode_expected(pt.expose(), expected_tag)
+        .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
+    extract_secret_field_value(&payload, None)
+        .map_err(|_| fail_json(StatusCode::BAD_REQUEST, "field_not_found"))
 }
 
 /// `POST /api/v1/agent/proxy` — agent credential-injection outbound HTTP proxy.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::manual_let_else)]
 pub async fn post_agent_http_proxy(
     State(state): State<VaultServerState>,
     request: Request,
@@ -475,18 +526,90 @@ pub async fn post_agent_http_proxy(
         target.host
     );
 
+    // 2b. Resolve every injection's selector against the secret's pinned template
+    // BEFORE consuming the agent token (aliases canonicalize first).
     // 3. Atomically verify and consume the vgc_* token for EVERY injected secret (`UseSecret`).
+    let vault = match state
+        .vault_store
+        .get_vault(state.scope_id, req.vault_id)
+        .await
+    {
+        Ok(v) if v.deleted_at.is_none() => v,
+        Ok(_) | Err(StoreError::NotFound) => return fail_json(StatusCode::NOT_FOUND, "not_found"),
+        Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    if vault.encryption_mode != EncryptionMode::ServerSealed {
+        return fail_json(StatusCode::UNPROCESSABLE_ENTITY, "secret_not_server_sealed");
+    }
+
+    let mut plans: Vec<InjectionPlan> = Vec::with_capacity(req.injections.len());
+    for inj in &req.injections {
+        let secret = match state
+            .vault_store
+            .get_secret(state.scope_id, req.vault_id, inj.secret_id)
+            .await
+        {
+            Ok(s) if s.deleted_at.is_none() => s,
+            Ok(_) | Err(StoreError::NotFound) => {
+                return fail_json(StatusCode::NOT_FOUND, "secret_not_found");
+            }
+            Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        if secret.value_outer_key_id.is_some() {
+            return fail_json(StatusCode::UNPROCESSABLE_ENTITY, "secret_not_server_sealed");
+        }
+        let template: SecretTemplateManifest = match state
+            .vault_store
+            .get_template(&secret.secret_type, secret.template_revision)
+            .await
+        {
+            Ok(t) => t,
+            Err(StoreError::NotFound) => match builtin_templates().into_iter().find(|t| {
+                t.secret_type == secret.secret_type && t.revision == secret.template_revision
+            }) {
+                Some(t) => t,
+                None => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+            },
+            Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        let fields = state
+            .vault_store
+            .list_secret_fields(state.scope_id, req.vault_id, secret.id)
+            .await
+            .map_err(|_| fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"));
+        let fields = match fields {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let custom_keys: Vec<FieldKey> = fields.iter().map(|f| f.field_key.clone()).collect();
+        let selector = match inj.field.as_deref() {
+            None => None,
+            Some(raw) => match VgSelector::parse(raw) {
+                Ok(s) => Some(s),
+                Err(_) => return fail_json(StatusCode::BAD_REQUEST, "field_not_found"),
+            },
+        };
+        let Ok(canonical) = resolve_selector(&template, selector.as_ref(), &custom_keys) else {
+            return fail_json(StatusCode::BAD_REQUEST, "field_not_found");
+        };
+        if matches!(canonical, CanonicalSelector::Attachment(_)) {
+            return fail_json(StatusCode::BAD_REQUEST, "unsupported_selector");
+        }
+        plans.push(InjectionPlan { secret, canonical });
+    }
+
     let consume_reqs: Vec<AgentTokenConsumeRequest> = req
         .injections
         .iter()
-        .map(|inj| AgentTokenConsumeRequest {
-            tenant_id: state.tenant_id,
+        .zip(&plans)
+        .map(|(inj, plan)| AgentTokenConsumeRequest {
+            scope_id: state.scope_id,
             vault_id: req.vault_id,
             secret_id: inj.secret_id,
             token_prefix: token_prefix.clone(),
             presented_token_hash: KeyBytes::new(*token_hash.expose()),
             capability: AgentCapability::UseSecret,
-            field_name: inj.field.clone(),
+            field_name: Some(plan.canonical.to_string()),
             command: Some(canonical_cmd.clone()),
             now,
         })
@@ -503,7 +626,7 @@ pub async fn post_agent_http_proxy(
                 .vault_store
                 .append_audit(VaultAuditInput {
                     id: Id::now_v7(),
-                    tenant_id: Some(state.tenant_id),
+                    scope_id: Some(state.scope_id),
                     vault_id: Some(req.vault_id),
                     actor_kind: ActorKind::ServiceAccount,
                     actor_id: None,
@@ -512,7 +635,7 @@ pub async fn post_agent_http_proxy(
                     subject_kind: Some("http_proxy".to_owned()),
                     subject_id: None,
                     outcome: AuditOutcome::Denied,
-                    ip: peer_ip,
+                    ip: peer_ip.clone(),
                     user_agent: None,
                     detail_code: Some(format!("host={}", target.host)),
                     created_at: now,
@@ -523,120 +646,143 @@ pub async fn post_agent_http_proxy(
         Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
     };
 
-    // 4. Decrypt each authorized secret server-side in `Zeroizing`.
-    let vault = match state
-        .vault_store
-        .get_vault(state.tenant_id, req.vault_id)
-        .await
-    {
-        Ok(v) if v.deleted_at.is_none() => v,
-        Ok(_) | Err(StoreError::NotFound) => return fail_json(StatusCode::NOT_FOUND, "not_found"),
-        Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-    };
-
-    let mut dek_cache: HashMap<(SlotLayer, u32), KeyBytes> = HashMap::new();
+    // 4. Decrypt each authorized secret server-side in `Zeroizing` buffers.
+    let mut dek_cache: HashMap<Id, KeyBytes> = HashMap::new();
     let mut injected_headers: Vec<(HeaderName, Zeroizing<String>)> =
         Vec::with_capacity(req.injections.len());
     let mut secret_values: Vec<Zeroizing<String>> = Vec::with_capacity(req.injections.len());
 
-    for inj in &req.injections {
-        let secret = match state
-            .vault_store
-            .get_secret(state.tenant_id, req.vault_id, inj.secret_id)
-            .await
-        {
-            Ok(s) if s.deleted_at.is_none() => s,
-            Ok(_) | Err(StoreError::NotFound) => {
-                return fail_json(StatusCode::NOT_FOUND, "secret_not_found");
-            }
-            Err(_) => return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
-        };
-        let Ok(version) = state
-            .vault_store
-            .get_secret_version(state.tenant_id, req.vault_id, secret.id, None)
-            .await
-        else {
-            return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-        };
-
-        let dek = if let Some(cached) = dek_cache.get(&(SlotLayer::VaultDek, version.dek_epoch)) {
-            KeyBytes::new(*cached.expose())
-        } else {
-            let Ok(slots) = state
-                .vault_store
-                .list_key_slots(state.tenant_id, vault.id)
+    for (inj, plan) in req.injections.iter().zip(&plans) {
+        let secret = &plan.secret;
+        let secret_val: Zeroizing<String> = match &plan.canonical {
+            CanonicalSelector::Value => {
+                let dek = match dek_for(
+                    &state,
+                    &vault,
+                    &server_kek,
+                    &mut dek_cache,
+                    secret.value_key_id,
+                )
                 .await
-            else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let Some(slot) = slots.into_iter().find(|s| {
-                s.slot_layer == SlotLayer::VaultDek
-                    && s.dek_epoch == version.dek_epoch
-                    && s.principal_kind == vaelguard_core::PrincipalKind::ServerKek
-                    && s.status != vaelguard_core::KeyStatus::Revoked
-            }) else {
-                return fail_json(StatusCode::UNPROCESSABLE_ENTITY, "secret_not_server_sealed");
-            };
-            let Ok(slot_aad) = vaelguard_seal::ContextAad::key_slot(
-                slot.tenant_id,
-                slot.vault_id,
-                slot.slot_layer,
-                slot.id,
-                slot.dek_id,
-                slot.dek_epoch,
-                slot.principal_kind,
-                slot.principal_id,
-                slot.recipient_key_id,
-            ) else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let Ok((_, pt)) = VgEnvelope::open(
-                KeyMaterial::Symmetric(&server_kek),
-                KeyKind::SymmetricKey,
-                &OpenLimits::standard(),
-                &slot_aad,
-                &slot.wrapped_dek,
-            ) else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let Ok(Payload::WrappedDek(wrapped)) = PayloadCodec::decode(pt.expose()) else {
-                return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            };
-            let unwrapped = wrapped.dek;
-            dek_cache.insert(
-                (SlotLayer::VaultDek, version.dek_epoch),
-                KeyBytes::new(*unwrapped.expose()),
-            );
-            unwrapped
-        };
-
-        let Ok(ver_aad) = vaelguard_seal::ContextAad::secret_version(
-            secret.tenant_id,
-            secret.vault_id,
-            secret.secret_kind,
-            secret.id,
-            version.id,
-            version.version_num,
-            version.dek_id,
-            version.dek_epoch,
-        ) else {
-            return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-        };
-        let Ok((_, pt)) = VgEnvelope::open(
-            KeyMaterial::Symmetric(&dek),
-            KeyKind::SymmetricKey,
-            &OpenLimits::standard(),
-            &ver_aad,
-            &version.ciphertext,
-        ) else {
-            return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-        };
-        let Ok(payload) = PayloadCodec::decode(pt.expose()) else {
-            return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-        };
-        let secret_val = match extract_secret_field_value(&payload, inj.field.as_deref()) {
-            Ok(v) => v,
-            Err(code) => return fail_json(StatusCode::BAD_REQUEST, code),
+                {
+                    Ok(d) => d,
+                    Err(resp) => return resp,
+                };
+                let epoch = match epoch_for(&state, vault.id, secret.value_key_id).await {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+                let Ok(aad) = ContextAad::secret_value(
+                    state.scope_id,
+                    vault.id,
+                    secret.id,
+                    secret.value_seal_id,
+                    secret.value_key_id,
+                    epoch,
+                ) else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                match open_text(&dek, &aad, &secret.value_cipher, vgpm2_tag::VALUE) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                }
+            }
+            CanonicalSelector::Notes => {
+                let (Some(cipher), Some(seal_id), Some(key_id)) = (
+                    &secret.notes_cipher,
+                    secret.notes_seal_id,
+                    secret.notes_key_id,
+                ) else {
+                    return fail_json(StatusCode::BAD_REQUEST, "field_not_found");
+                };
+                let dek = match dek_for(&state, &vault, &server_kek, &mut dek_cache, key_id).await {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+                let epoch = match epoch_for(&state, vault.id, key_id).await {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                };
+                let Ok(aad) = ContextAad::secret_notes(
+                    state.scope_id,
+                    vault.id,
+                    secret.id,
+                    seal_id,
+                    key_id,
+                    epoch,
+                ) else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                match open_text(&dek, &aad, cipher, vgpm2_tag::NOTES) {
+                    Ok(v) => v,
+                    Err(resp) => return resp,
+                }
+            }
+            CanonicalSelector::Username => match &secret.username {
+                Some(u) => Zeroizing::new(u.clone()),
+                None => return fail_json(StatusCode::BAD_REQUEST, "field_not_found"),
+            },
+            CanonicalSelector::Url => match &secret.url {
+                Some(u) => Zeroizing::new(u.clone()),
+                None => return fail_json(StatusCode::BAD_REQUEST, "field_not_found"),
+            },
+            CanonicalSelector::CustomField(field_key) => {
+                let Ok(fields) = state
+                    .vault_store
+                    .list_secret_fields(state.scope_id, req.vault_id, secret.id)
+                    .await
+                else {
+                    return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let Some(field) = fields.iter().find(|f| &f.field_key == field_key) else {
+                    return fail_json(StatusCode::BAD_REQUEST, "field_not_found");
+                };
+                if field.storage == FieldStorage::Plain {
+                    match &field.plain_value {
+                        Some(v) => Zeroizing::new(v.clone()),
+                        None => return fail_json(StatusCode::BAD_REQUEST, "field_not_found"),
+                    }
+                } else {
+                    let (Some(cipher), Some(seal_id), Some(key_id)) =
+                        (&field.sealed_value, field.seal_id, field.key_id)
+                    else {
+                        return fail_json(StatusCode::BAD_REQUEST, "field_not_found");
+                    };
+                    if field.outer_key_id.is_some() {
+                        return fail_json(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "secret_not_server_sealed",
+                        );
+                    }
+                    let dek =
+                        match dek_for(&state, &vault, &server_kek, &mut dek_cache, key_id).await {
+                            Ok(v) => v,
+                            Err(resp) => return resp,
+                        };
+                    let epoch = match epoch_for(&state, vault.id, key_id).await {
+                        Ok(v) => v,
+                        Err(resp) => return resp,
+                    };
+                    let Ok(aad) = ContextAad::secret_field(
+                        state.scope_id,
+                        vault.id,
+                        secret.id,
+                        field.field_id,
+                        seal_id,
+                        key_id,
+                        epoch,
+                    ) else {
+                        return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                    };
+                    match open_text(&dek, &aad, cipher, vgpm2_tag::FIELD) {
+                        Ok(v) => v,
+                        Err(resp) => return resp,
+                    }
+                }
+            }
+            CanonicalSelector::Attachment(_) => {
+                return fail_json(StatusCode::BAD_REQUEST, "unsupported_selector");
+            }
         };
         if has_header_ctl(secret_val.as_str()) {
             return fail_json(StatusCode::BAD_REQUEST, "secret_not_header_safe");
@@ -720,7 +866,7 @@ pub async fn post_agent_http_proxy(
         .vault_store
         .append_audit(VaultAuditInput {
             id: Id::now_v7(),
-            tenant_id: Some(state.tenant_id),
+            scope_id: Some(state.scope_id),
             vault_id: Some(req.vault_id),
             actor_kind: ActorKind::ServiceAccount,
             actor_id: None,
@@ -736,13 +882,17 @@ pub async fn post_agent_http_proxy(
         })
         .await;
 
-    Json(json!({
+    let mut response = Json(json!({
         "status": upstream_status,
         "headers": scrubbed_headers,
         "body": scrubbed_body,
         "token_uses_remaining": consumed.token.max_uses.map(|m| m.saturating_sub(consumed.token.used_count)),
     }))
-    .into_response()
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 #[cfg(test)]

@@ -1160,6 +1160,10 @@ impl VaelspireAuth {
                     .any(|g| self.settings.vaelspire_admin_groups.contains(g)));
         CallerContext {
             tenant_id: local_tenant,
+            // Placeholder: vault_auth overwrites with the resolved scope_id.
+            scope_id: local_tenant,
+            member_role: None,
+            member_state: None,
             user_id: external_id(issuer, org, "user", &c.sub),
             principal_kind: if is_bot {
                 ActorKind::ServiceAccount

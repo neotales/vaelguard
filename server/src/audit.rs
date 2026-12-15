@@ -575,13 +575,13 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-/// Verify the cryptographic hash chain of all `vault_audit` entries for `tenant_id`.
+/// Verify the cryptographic hash chain of all `vault_audit` entries for `scope_id`.
 ///
 /// # Errors
 /// Returns [`StoreError`] if querying `vault_audit` fails.
-pub async fn verify_tenant_audit_chain(
+pub async fn verify_scope_audit_chain(
     store: &dyn VaultStore,
-    tenant_id: Id,
+    scope_id: Id,
 ) -> Result<AuditChainVerificationDto, StoreError> {
     const PAGE_SIZE: usize = 1000;
 
@@ -593,7 +593,7 @@ pub async fn verify_tenant_audit_chain(
 
     loop {
         let entries = store
-            .list_audit(tenant_id, None, after_seq, PAGE_SIZE)
+            .list_audit(scope_id, None, after_seq, PAGE_SIZE)
             .await?;
         if entries.is_empty() {
             break;
@@ -611,7 +611,7 @@ pub async fn verify_tenant_audit_chain(
             }
             let input = VaultAuditInput {
                 id: row.id,
-                tenant_id: row.tenant_id,
+                scope_id: row.scope_id,
                 vault_id: row.vault_id,
                 actor_kind: row.actor_kind,
                 actor_id: row.actor_id,
@@ -658,4 +658,15 @@ pub async fn verify_tenant_audit_chain(
         last_entry_hash_hex: last_hash.map(|h| hex_lower(&h)),
         first_invalid_seq: None,
     })
+}
+
+/// Compatibility alias for [`verify_scope_audit_chain`].
+///
+/// # Errors
+/// Returns [`StoreError`] if querying `vault_audit` fails.
+pub async fn verify_tenant_audit_chain(
+    store: &dyn VaultStore,
+    tenant_id: Id,
+) -> Result<AuditChainVerificationDto, StoreError> {
+    verify_scope_audit_chain(store, tenant_id).await
 }

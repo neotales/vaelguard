@@ -455,7 +455,7 @@ impl BackendRegistry {
     /// # Errors
     /// Returns an error string on duplicate names, invalid slugs, or invalid backend config.
     pub fn from_settings(configs: &[ExternalBackendSettings]) -> Result<Self, String> {
-        let remotes = crate::remote_registry::RemoteRegistry::from_settings(configs)
+        let remotes = crate::remote_registry::RemoteRegistry::from_settings(configs, None)
             .map_err(str::to_owned)?;
         let mut reg = Self::default();
         for cfg in configs {

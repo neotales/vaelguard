@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 #[derive(Clone)]
 pub(crate) struct DatabaseKdbxStorage {
     pub state: VaultServerState,
-    pub tenant: Id,
+    pub scope: Id,
     pub backend: String,
 }
 fn store_error(e: StoreError) -> RemoteError {
@@ -26,7 +26,7 @@ fn store_error(e: StoreError) -> RemoteError {
 }
 fn seal(
     key: &KeyBytes,
-    tenant: Id,
+    scope: Id,
     backend: &str,
     version: u64,
     purpose: &str,
@@ -35,7 +35,7 @@ fn seal(
     if bytes.len() > MAX_OBJECT_BYTES {
         return Err(RemoteError::Invalid);
     }
-    let aad = ContextAad::kdbx_blob(tenant, backend, version, purpose)
+    let aad = ContextAad::kdbx_blob(scope, backend, version, purpose)
         .map_err(|_| RemoteError::Invalid)?;
     let mut config = SealConfig::attachment_default();
     config.max_plaintext_len = MAX_OBJECT_BYTES;
@@ -61,7 +61,7 @@ fn open(
     if bytes.len() > MAX_OBJECT_BYTES {
         return Err(RemoteError::Invalid);
     }
-    let aad = ContextAad::kdbx_blob(b.tenant_id, &b.backend_name, b.row_version, purpose)
+    let aad = ContextAad::kdbx_blob(b.scope_id, &b.backend_name, b.row_version, purpose)
         .map_err(|_| RemoteError::Invalid)?;
     let (header, plain) = VgEnvelope::open(
         KeyMaterial::Symmetric(key),
@@ -128,10 +128,10 @@ impl DatabaseKdbxStorage {
         bytes: &[u8],
         credentials: &KdbxCredentialsInput,
     ) -> Result<KdbxBlob, RemoteError> {
-        let blob_cipher = seal(key, self.tenant, &self.backend, version, "blob", bytes)?;
+        let blob_cipher = seal(key, self.scope, &self.backend, version, "blob", bytes)?;
         let passphrase_cipher = seal(
             key,
-            self.tenant,
+            self.scope,
             &self.backend,
             version,
             "passphrase",
@@ -139,13 +139,13 @@ impl DatabaseKdbxStorage {
         )?;
         let keyfile_cipher = credentials
             .keyfile()
-            .map(|b| seal(key, self.tenant, &self.backend, version, "keyfile", b))
+            .map(|b| seal(key, self.scope, &self.backend, version, "keyfile", b))
             .transpose()?;
         let now =
             vaelguard_core::floor_micros(time::OffsetDateTime::now_utc()).map_err(store_error)?;
         Ok(KdbxBlob {
             id,
-            tenant_id: self.tenant,
+            scope_id: self.scope,
             backend_name: self.backend.clone(),
             kek_id,
             sha256: Sha256::digest(&blob_cipher).into(),
@@ -169,7 +169,7 @@ impl DatabaseKdbxStorage {
             .state
             .ext
             .remote_blobs()
-            .get(self.tenant, &self.backend)
+            .get(self.scope, &self.backend)
             .await
             .map_err(store_error)?;
         if existing.row_version != snapshot.version {
@@ -208,7 +208,7 @@ impl KdbxStorage for DatabaseKdbxStorage {
             .state
             .ext
             .remote_blobs()
-            .get(self.tenant, &self.backend)
+            .get(self.scope, &self.backend)
             .await
             .map_err(store_error)?;
         if &b.kek_id != kek_id || <[u8; 32]>::from(Sha256::digest(&b.blob_cipher)) != b.sha256 {
@@ -273,7 +273,7 @@ pub(crate) fn rewrap_blob(
         let plain = open(old_key, b, purpose, cipher)?;
         seal(
             new_key,
-            b.tenant_id,
+            b.scope_id,
             &b.backend_name,
             version,
             purpose,
@@ -335,7 +335,7 @@ mod tests {
         .unwrap();
         let storage = DatabaseKdbxStorage {
             state: state.clone(),
-            tenant: state.tenant_id,
+            scope: state.scope_id,
             backend: "cancelled".into(),
         };
         let caller = tokio::spawn(async move {
@@ -401,7 +401,7 @@ mod tests {
         match state
             .ext
             .remote_blobs()
-            .get(state.tenant_id, "cancelled")
+            .get(state.scope_id, "cancelled")
             .await
         {
             Ok(row) => verify_blob(&row, Some("kek-v1"), &KeyBytes::new([23; 32])).unwrap(),
@@ -415,25 +415,24 @@ mod tests {
 
     #[test]
     fn rotation_preserves_a_full_size_legacy_envelope_with_a_longer_kek_label() {
-        let tenant = Id::now_v7();
+        let scope = Id::now_v7();
         let old_key = KeyBytes::new([31; 32]);
         let new_key = KeyBytes::new([32; 32]);
-        let probe = seal(&old_key, tenant, "large", 0, "blob", b"x").unwrap();
+        let probe = seal(&old_key, scope, "large", 0, "blob", b"x").unwrap();
         let plain = Zeroizing::new(vec![7; MAX_OBJECT_BYTES - (probe.len() - 1)]);
-        let blob_cipher = seal(&old_key, tenant, "large", 0, "blob", &plain).unwrap();
+        let blob_cipher = seal(&old_key, scope, "large", 0, "blob", &plain).unwrap();
         assert_eq!(blob_cipher.len(), MAX_OBJECT_BYTES);
         let now = time::OffsetDateTime::now_utc();
         let row = KdbxBlob {
             id: Id::now_v7(),
-            tenant_id: tenant,
+            scope_id: scope,
             backend_name: "large".into(),
             kek_id: "old".into(),
             sha256: Sha256::digest(&blob_cipher).into(),
             blob_cipher,
-            passphrase_cipher: seal(&old_key, tenant, "large", 0, "passphrase", b"fixture")
-                .unwrap(),
+            passphrase_cipher: seal(&old_key, scope, "large", 0, "passphrase", b"fixture").unwrap(),
             keyfile_cipher: Some(
-                seal(&old_key, tenant, "large", 0, "keyfile", b"fixture-keyfile").unwrap(),
+                seal(&old_key, scope, "large", 0, "keyfile", b"fixture-keyfile").unwrap(),
             ),
             created_at: now,
             updated_at: now,

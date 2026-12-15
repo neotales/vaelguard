@@ -245,7 +245,7 @@ pub(crate) async fn post_mfa_enroll(
             .vault_store
             .append_audit(VaultAuditInput {
                 id: Id::now_v7(),
-                tenant_id: Some(caller.tenant_id),
+                scope_id: Some(caller.scope_id),
                 vault_id: None,
                 actor_kind: caller.principal_kind,
                 actor_id: Some(caller.user_id),
@@ -308,7 +308,7 @@ pub(crate) async fn post_mfa_confirm(
                     .vault_store
                     .append_audit(VaultAuditInput {
                         id: Id::now_v7(),
-                        tenant_id: Some(caller.tenant_id),
+                        scope_id: Some(caller.scope_id),
                         vault_id: None,
                         actor_kind: caller.principal_kind,
                         actor_id: Some(caller.user_id),

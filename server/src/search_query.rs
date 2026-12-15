@@ -3,7 +3,9 @@
 
 use crate::vault_query::{MAX_SEARCH_QUERY_BYTES, QueryParseError, iter_pairs};
 use vaelguard_access::AccessKind;
-use vaelguard_core::{Id, VaultPath, VaultSlug, validate_tag_key, validate_tag_value};
+use vaelguard_core::{
+    Id, SecretKey, VaultSlug, validate_plaintext_url, validate_tag_key, validate_tag_value,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
@@ -11,7 +13,11 @@ pub struct SearchQuery {
     pub kind: Option<AccessKind>,
     pub vault: Option<String>,
     pub backend: Option<String>,
+    pub group: Option<String>,
+    /// Compatibility alias mirroring `group` (`?folder=`).
     pub folder: Option<String>,
+    pub secret_type: Option<String>,
+    pub url_origin: Option<String>,
     pub tag: Option<(String, Option<String>)>,
     pub status: Option<String>,
     pub expiring_within_days: Option<u16>,
@@ -26,7 +32,10 @@ impl Default for SearchQuery {
             kind: None,
             vault: None,
             backend: None,
+            group: None,
             folder: None,
+            secret_type: None,
+            url_origin: None,
             tag: None,
             status: None,
             expiring_within_days: None,
@@ -40,6 +49,7 @@ impl Default for SearchQuery {
 ///
 /// # Errors
 /// Rejects invalid encoding, controls, syntax, or bounds.
+#[allow(clippy::too_many_lines)]
 pub fn parse_search_query(raw: &str) -> Result<SearchQuery, QueryParseError> {
     let invalid = QueryParseError::InvalidValue;
     let mut query = SearchQuery::default();
@@ -74,13 +84,43 @@ pub fn parse_search_query(raw: &str) -> Result<SearchQuery, QueryParseError> {
                 VaultSlug::parse(&value).map_err(|_| invalid)?;
                 query.backend = Some(value);
             }
-            "folder" => {
-                if Id::parse_str(&value).is_err() && VaultPath::parse(&value).is_err() {
+            "group" | "folder" => {
+                if Id::parse_str(&value).is_err()
+                    && SecretKey::parse(&value).is_err()
+                    && value != "root"
+                {
                     return Err(invalid);
                 }
+                query.group = Some(value.clone());
                 query.folder = Some(value);
             }
+            "secret_type" => {
+                if value.is_empty()
+                    || value.len() > 64
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err(invalid);
+                }
+                query.secret_type = Some(value);
+            }
+            "url_origin" => {
+                if value.len() > 320 {
+                    return Err(invalid);
+                }
+                let origin = validate_plaintext_url(&value)
+                    .map_err(|_| invalid)?
+                    .ok_or(invalid)?;
+                if origin.as_str() != value {
+                    return Err(invalid);
+                }
+                query.url_origin = Some(value);
+            }
             "tag" => {
+                if value.split_once('=').is_some_and(|(_, v)| v.is_empty()) {
+                    return Err(invalid);
+                }
                 let (key, val) = value
                     .split_once('=')
                     .map_or((value.as_str(), None), |(k, v)| (k, Some(v)));
@@ -141,6 +181,10 @@ mod tests {
             "q=a&q=b",
             "tag==value",
             "folder=../bad",
+            "group=../bad",
+            "tag=env%3D",
+            "secret_type=Bad%20Type",
+            "url_origin=https%3A%2F%2Fuser%3Apass%40example.com",
             "backend=https://example.test",
         ] {
             assert!(parse_search_query(invalid).is_err(), "{invalid}");
@@ -160,8 +204,14 @@ mod tests {
             Some(("team".into(), None))
         );
         assert_eq!(
-            parse_search_query("tag=env%3D").unwrap().tag,
-            Some(("env".into(), Some(String::new())))
+            parse_search_query("group=prod%2Fapi").unwrap().group,
+            Some("prod/api".into())
+        );
+        assert_eq!(
+            parse_search_query("secret_type=ssh&url_origin=https%3A%2F%2Fexample.com%3A8443")
+                .unwrap()
+                .secret_type,
+            Some("ssh".into())
         );
         assert!(parse_search_query(&"a".repeat(2049)).is_err());
         let query = parse_search_query("q=hello+world&kind=certificate&tag=env%3Dprod&limit=200&expiring_within_days=365&sort=expiry&status=expired").unwrap();

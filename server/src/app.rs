@@ -24,7 +24,11 @@ use neotales_dbapi::{Pool as DbPool, SqlitePool};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
 use neotales_notification_sinks::{AlertDispatcher, AlertHandle};
 use vaelguard_core::api::DbModeDto;
-use vaelguard_core::{KeyBytes, StoreKind, VaultStore};
+use vaelguard_core::{
+    Id as CoreId, InstanceFlavor, KeyBytes, MemberRole, MemberState, ScopeStatus, StoreError,
+    StoreFormat, Timestamp, VaultMember, VaultScope, VaultStore, floor_micros,
+};
+use vaelguard_store::SqlDialect;
 use vaelguard_store::postgres::{
     OpenOptions as PgVaultOpenOptions, connect_postgres_url, open_url as open_pg_vault_url,
     open_with_pool as open_pg_vault_with_pool,
@@ -33,16 +37,13 @@ use vaelguard_store::sqlite::{
     OpenOptions as VaultOpenOptions, open_with_options as open_vault_with_options,
     open_with_pool as open_vault_with_pool, validate_sqlite_open_path,
 };
-use vaelguard_store::{PoolVaultSessionProvider, PoolVaultStore, SqlDialect};
 use vaelx_audit::AuditPipeline;
 use vaelx_auth_core::{AuthModules, Id};
 use vaelx_auth_store_postgres::PostgresStore as PgAuthStore;
 use vaelx_auth_store_sqlite::{OpenError, SqliteStore};
 use vaelx_laravel_auth::{SharedAuthStore, VaelAuthConfig, VaelAuthExt, auth_migration_modules};
 use vaelx_laravel_config::{LaravelConfigBridge, NeotalesConfigExt};
-use vaelx_laravel_dbapi::{
-    DbapiConfig, DbapiConnectionConfig, DbapiExt, DbapiManager, MigrationRegistry,
-};
+use vaelx_laravel_dbapi::{DbapiConfig, DbapiConnectionConfig, DbapiExt, DbapiManager};
 use vaelx_laravel_resilience::ResilienceServiceProvider;
 use zeroize::Zeroizing;
 
@@ -50,15 +51,13 @@ use crate::agent_proxy::{MAX_AGENT_PROXY_BODY_BYTES, post_agent_http_proxy};
 use crate::audit::{VaelxAuditHook, build_alert_handle_from_config, build_audit_pipeline};
 use crate::auth::{
     DATABASE_URL_VARIABLE, DigestKey, KEY_VARIABLE, Settings, StartupError,
-    VAULT_DATABASE_URL_VARIABLE, VAULT_DB_VARIABLE, VAULT_KEK_VARIABLE, bootstrap_network_db,
-    bootstrap_postgres, bootstrap_sqlite, decode_hex, host_allowlist, load_or_create_key,
-    mount_hardened_auth_routes, security_headers,
+    VAULT_DATABASE_URL_VARIABLE, VAULT_DB_VARIABLE, VAULT_KEK_VARIABLE, bootstrap_postgres,
+    bootstrap_sqlite, decode_hex, host_allowlist, load_or_create_key, mount_hardened_auth_routes,
+    security_headers,
 };
 use crate::backends::BackendRegistry;
 use crate::config::CONFIG_FILE_VARIABLE;
-use crate::migrations::{
-    vaelguard_audit_sink_module, vaelguard_bootstrap_module, vaelguard_vault_module,
-};
+use crate::migrations::{vaelguard_audit_sink_module, vaelguard_bootstrap_module};
 use crate::proxy::TrustedProxySet;
 use crate::throttle::{RateLimitState, gcra_rate_limit_middleware};
 use crate::vault_api::vault_api_router;
@@ -70,6 +69,8 @@ pub const AUTH_MIGRATION_LEDGER: &str = "auth_schema_history";
 
 /// Separate migration ledger for portable vault schema modules.
 pub const VAULT_MIGRATION_LEDGER: &str = "vault_schema_history";
+
+const PROVIDER_GATE_ERROR: &str = "SQLite and PostgreSQL are enabled in Mark 2 runtime pending MySQL/MariaDB/MSSQL/libSQL conformance & auth CI clearance";
 
 const D1_RUNTIME_ERROR: &str = "Cloudflare D1 (d1://) requires a Workers wasm32 runtime; neotales-dbapi-d1 fails closed on interactive server Pool transactions";
 
@@ -101,67 +102,6 @@ pub(crate) fn startup_db_failure(
 ) -> StartupError {
     tracing::error!(step, error_variant = ?error.kind(), "database startup failed");
     StartupError::Query
-}
-
-fn startup_manager_failure(
-    step: &'static str,
-    error: &vaelx_laravel_dbapi::DbapiManagerError,
-) -> StartupError {
-    use vaelx_laravel_dbapi::DbapiManagerError;
-    match error {
-        DbapiManagerError::Db(error) => startup_db_failure(step, *error),
-        DbapiManagerError::UnknownConnection(_) => startup_query_failure(step, "UnknownConnection"),
-        DbapiManagerError::ConfigAlreadyConsumed(_) => {
-            startup_query_failure(step, "ConfigAlreadyConsumed")
-        }
-        DbapiManagerError::Io(_) => startup_query_failure(step, "Io"),
-    }
-}
-
-fn startup_migration_failure(
-    step: &'static str,
-    error: &vaelx_laravel_dbapi::MigrationRegistryError,
-) -> StartupError {
-    use vaelx_laravel_dbapi::MigrationRegistryError as E;
-    let variant = match error {
-        E::Manager(error) => return startup_manager_failure(step, error),
-        E::Backend(_) => "Backend",
-        E::InvalidModule(_) => "InvalidModule",
-        E::DuplicateModule(_) => "DuplicateModule",
-        E::MissingDependency { .. } => "MissingDependency",
-        E::DisabledDependency { .. } => "DisabledDependency",
-        E::DependentModuleActive { .. } => "DependentModuleActive",
-        E::CyclicDependency(_) => "CyclicDependency",
-        E::OverlappingManagedObject { .. } => "OverlappingManagedObject",
-        E::UnsupportedDialect(_) => "UnsupportedDialect",
-        E::MissingDialectMigrations { .. } => "MissingDialectMigrations",
-    };
-    startup_query_failure(step, variant)
-}
-
-fn startup_mysql_auth_failure(error: &vaelx_auth_store_mysql::OpenError) -> StartupError {
-    use std::error::Error as _;
-    use vaelx_auth_store_mysql::OpenError;
-    match error {
-        OpenError::QueryDatabase(kind) => {
-            startup_db_failure("mysql.auth_database", neotales_dbapi::DbError::new(*kind))
-        }
-        OpenError::InvalidDatabase => {
-            startup_query_failure("mysql.auth_database", "InvalidDatabase")
-        }
-        OpenError::Migration(error) => {
-            // The native backend retains typed DbError sources; the generic registry
-            // erases these. Log only the safe category, never Display/Debug payloads.
-            let mut source = error.source();
-            while let Some(cause) = source {
-                if let Some(db) = cause.downcast_ref::<neotales_dbapi::DbError>() {
-                    return startup_db_failure("mysql.auth_migrate", *db);
-                }
-                source = cause.source();
-            }
-            startup_query_failure("mysql.auth_migrate", "Migration")
-        }
-    }
 }
 
 /// Laravel [`ServiceProvider`] registering `vaelguard`'s vault state, audit pipeline, alert
@@ -484,48 +424,6 @@ fn mariadb_options(parsed: &url::Url) -> Result<BTreeMap<&'static str, String>, 
     Ok(options)
 }
 
-async fn migrate_vault(manager: &DbapiManager) -> Result<(), StartupError> {
-    let module = vaelguard_vault_module()
-        .map_err(|_| startup_query_failure("vault.module", "InvalidDefinitions"))?;
-    MigrationRegistry::new(VAULT_MIGRATION_LEDGER)
-        .and_then(|registry| registry.register(module))
-        .and_then(|registry| {
-            registry.register(
-                vaelguard_migrations::ext::access::vaelguard_vault_ext_access()
-                    .expect("static access module"),
-            )
-        })
-        .and_then(|registry| {
-            registry.register(
-                vaelguard_migrations::ext::remote::vaelguard_vault_ext_remote()
-                    .expect("static remote module"),
-            )
-        })
-        .and_then(|registry| {
-            registry.register(
-                vaelguard_migrations::ext::pki::vaelguard_vault_ext_pki()
-                    .expect("static pki module"),
-            )
-        })
-        .and_then(|registry| {
-            registry.register(
-                vaelguard_migrations::ext::jit::vaelguard_vault_ext_jit()
-                    .expect("static jit module"),
-            )
-        })
-        .and_then(|registry| {
-            registry.register(
-                vaelguard_migrations::ext::wrap::vaelguard_vault_ext_wrap()
-                    .expect("static wrap module"),
-            )
-        })
-        .map_err(|error| startup_migration_failure("vault.registry", &error))?
-        .migrate_up(manager, None)
-        .await
-        .map_err(|error| startup_migration_failure("vault.migrate", &error))?;
-    Ok(())
-}
-
 fn is_d1_url(value: &str) -> bool {
     value
         .get(..5)
@@ -541,50 +439,35 @@ async fn open_vault_from_url(
         let connection = DbapiConnectionConfig::postgres_pool(store.pool().clone());
         return Ok((Arc::new(store), Some(connection)));
     }
-    let (connection, dialect) = if trimmed.starts_with("mysql://") {
-        (
-            DbapiConnectionConfig::mysql_url(trimmed)
-                .map_err(|error| startup_db_failure("vault.mysql_url", error))?,
-            SqlDialect::MySql,
-        )
-    } else if trimmed.starts_with("mariadb://") {
-        (mariadb_url(trimmed)?, SqlDialect::MariaDb)
-    } else if trimmed.starts_with("mssql://") || trimmed.starts_with("sqlserver://") {
-        (
-            DbapiConnectionConfig::mssql_url(trimmed).map_err(|_| StartupError::Query)?,
-            SqlDialect::Mssql,
-        )
-    } else if ["libsql://", "https://", "http://"]
+    // Locked Decision 1: validate syntax credential-safely first (malformed -> Query),
+    // then fail closed with the runtime provider gate for unsupported providers.
+    if trimmed.starts_with("mysql://") {
+        DbapiConnectionConfig::mysql_url(trimmed)
+            .map_err(|error| startup_db_failure("vault.mysql_url", error))?;
+        return Err(StartupError::Key(PROVIDER_GATE_ERROR));
+    }
+    if trimmed.starts_with("mariadb://") {
+        mariadb_url(trimmed)?;
+        return Err(StartupError::Key(PROVIDER_GATE_ERROR));
+    }
+    if trimmed.starts_with("mssql://") || trimmed.starts_with("sqlserver://") {
+        DbapiConnectionConfig::mssql_url(trimmed).map_err(|_| StartupError::Query)?;
+        return Err(StartupError::Key(PROVIDER_GATE_ERROR));
+    }
+    if ["libsql://", "https://", "http://"]
         .iter()
         .any(|scheme| trimmed.starts_with(scheme))
     {
-        (
-            DbapiConnectionConfig::libsql_url(trimmed).map_err(|_| StartupError::Query)?,
-            SqlDialect::LibSql,
-        )
-    } else if is_d1_url(trimmed) {
+        DbapiConnectionConfig::libsql_url(trimmed).map_err(|_| StartupError::Query)?;
+        return Err(StartupError::Key(PROVIDER_GATE_ERROR));
+    }
+    if is_d1_url(trimmed) {
         DbapiConnectionConfig::d1_url(trimmed).map_err(|_| StartupError::Query)?;
         return Err(StartupError::Key(D1_RUNTIME_ERROR));
-    } else {
-        return Err(StartupError::Key(
-            "unsupported VAELGUARD_VAULT_DATABASE_URL scheme (supported: postgres://, mysql://, mariadb://, mssql://, libsql://, d1://)",
-        ));
-    };
-    let config = DbapiConfig::with_default("vault", connection).auto_migrate(false);
-    let manager = DbapiManager::connect(&config)
-        .await
-        .map_err(|error| startup_manager_failure("vault.connect", &error))?;
-    migrate_vault(&manager).await?;
-    let pool = manager
-        .default_pool()
-        .map_err(|error| startup_manager_failure("vault.pool", &error))?;
-    let connection = DbapiConnectionConfig::custom(Arc::clone(&pool));
-    let store = PoolVaultStore::new(PoolVaultSessionProvider::new(
-        pool,
-        dialect,
-        StoreKind::Server,
-    ));
-    Ok((Arc::new(store), Some(connection)))
+    }
+    Err(StartupError::Key(
+        "unsupported VAELGUARD_VAULT_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://, SQLite path; gated: mysql://, mariadb://, mssql://, sqlserver://, libsql://; Workers-only: d1://)",
+    ))
 }
 
 async fn open_sqlite_stores(settings: &Settings) -> Result<OpenedStores, StartupError> {
@@ -644,7 +527,7 @@ async fn open_sqlite_stores(settings: &Settings) -> Result<OpenedStores, Startup
         let s = open_vault_with_options(
             vault_path,
             VaultOpenOptions {
-                store_kind: StoreKind::Server,
+                store_format: StoreFormat::RemoteServer,
                 litestream_managed: settings.litestream_managed(),
                 ..VaultOpenOptions::default()
             },
@@ -661,7 +544,7 @@ async fn open_sqlite_stores(settings: &Settings) -> Result<OpenedStores, Startup
         let s = open_vault_with_pool(
             auth_pool_provider.clone(),
             VaultOpenOptions {
-                store_kind: StoreKind::Server,
+                store_format: StoreFormat::RemoteServer,
                 litestream_managed: settings.litestream_managed(),
                 ..VaultOpenOptions::default()
             },
@@ -764,173 +647,149 @@ async fn open_postgres_stores(
     })
 }
 
-async fn open_mysql_stores(
+/// Single-instance `vault_scope` bootstrap + member seeding (Locked Decision 4).
+///
+/// # Errors
+/// Returns [`StartupError::Key`] on multiple scopes, inactive scope, or an
+/// explicitly configured flavor conflicting with the persisted scope.
+async fn bootstrap_vault_scope(
+    opened: &OpenedStores,
     settings: &Settings,
-    database_url: &str,
-) -> Result<OpenedStores, StartupError> {
-    let connection = DbapiConnectionConfig::mysql_url(database_url)
-        .map_err(|error| startup_db_failure("mysql.url", error))?;
-    open_network_stores(settings, connection, SqlDialect::MySql).await
-}
-
-async fn open_mssql_stores(
-    settings: &Settings,
-    database_url: &str,
-) -> Result<OpenedStores, StartupError> {
-    let connection =
-        DbapiConnectionConfig::mssql_url(database_url).map_err(|_| StartupError::Query)?;
-    open_network_stores(settings, connection, SqlDialect::Mssql).await
-}
-
-#[allow(clippy::too_many_lines)]
-async fn open_network_stores(
-    settings: &Settings,
-    connection: DbapiConnectionConfig,
-    dialect: SqlDialect,
-) -> Result<OpenedStores, StartupError> {
-    let config = build_dbapi_config("auth", connection, None, false)
-        .map_err(|_| startup_query_failure("auth.modules", "InvalidDefinitions"))?;
-    let manager = DbapiManager::connect(&config)
+) -> Result<(CoreId, InstanceFlavor), StartupError> {
+    let scopes = opened
+        .vault_store
+        .list_scopes()
         .await
-        .map_err(|error| startup_manager_failure("auth.connect", &error))?;
-    let auth_pool = manager
-        .default_pool()
-        .map_err(|error| startup_manager_failure("auth.pool", &error))?;
-    // Both providers may defer socket establishment until their first acquisition.
-    drop(
-        auth_pool
-            .acquire_async()
-            .await
-            .map_err(|error| startup_db_failure("auth.acquire", error))?,
-    );
-    let auth_store = match dialect {
-        SqlDialect::MySql => {
-            let pool = manager
-                .mysql_pool(None)
-                .ok_or_else(|| startup_query_failure("mysql.auth_pool", "MissingProvider"))?;
-            vaelx_auth_store_mysql::migrate_with_modules_on_ledger(
-                pool.as_ref(),
-                AuthModules::all().with_passkeys(false),
-                AUTH_MIGRATION_LEDGER,
-            )
-            .await
-            .map_err(|error| startup_mysql_auth_failure(&error))?;
-            SharedAuthStore(Arc::new(vaelx_auth_store_mysql::MySqlStore::with_modules(
-                pool,
-                AuthModules::all().with_passkeys(false),
-            )))
+        .map_err(|_| StartupError::Query)?;
+    let scope = match scopes.len() {
+        0 => {
+            let now = floor_micros(Timestamp::now_utc()).map_err(|_| StartupError::Query)?;
+            let scope = VaultScope {
+                id: CoreId::now_v7(),
+                flavor: settings.instance_flavor(),
+                status: ScopeStatus::Active,
+                created_at: now,
+                updated_at: now,
+                row_version: 0,
+            };
+            opened
+                .vault_store
+                .create_scope(&scope, None)
+                .await
+                .map_err(|_| StartupError::Query)?;
+            scope
         }
-        SqlDialect::Mssql => {
-            let pool = manager.mssql_pool(None).ok_or(StartupError::Query)?;
-            vaelx_auth_store_mssql::migrate_with_modules_and_ledger(
-                pool.as_ref(),
-                AuthModules::all().with_passkeys(false),
-                AUTH_MIGRATION_LEDGER,
-            )
+        1 => {
+            let scope = scopes.into_iter().next().expect("len 1");
+            if scope.status != ScopeStatus::Active {
+                return Err(StartupError::Key("vault_scope is not active"));
+            }
+            if settings.instance_flavor_explicit() && settings.instance_flavor() != scope.flavor {
+                return Err(StartupError::Key(
+                    "configured instance_flavor conflicts with persisted vault_scope flavor",
+                ));
+            }
+            scope
+        }
+        _ => {
+            return Err(StartupError::Key(
+                "Core deployment refuses multiple vault_scope rows",
+            ));
+        }
+    };
+    seed_vault_members(opened, &scope).await?;
+    Ok((scope.id, scope.flavor))
+}
+
+/// Seed active `vault_member` rows for standalone admin/owner users (zero FKs into `auth_*`).
+///
+/// # Errors
+/// Returns [`StartupError::Query`] on auth/vault store failures.
+async fn seed_vault_members(opened: &OpenedStores, scope: &VaultScope) -> Result<(), StartupError> {
+    use neotales_dbapi::{DbType, Parameter, QueryOptions, Value};
+    let rows = opened
+        .auth_pool
+        .fetch_all_async(
+            "SELECT DISTINCT m.user_id AS user_id, r.name AS role_name FROM auth_membership m \
+             JOIN auth_membership_role mr ON mr.membership_id = m.id \
+             JOIN auth_role r ON r.id = mr.role_id \
+             WHERE m.tenant_id = ?1 AND r.tenant_id = ?2 AND m.status = 'active' \
+             AND r.name IN ('owner', 'admin') ORDER BY m.user_id ASC",
+            QueryOptions::new()
+                .bind(
+                    Parameter::new(
+                        DbType::Bytes,
+                        Value::Bytes(opened.tenant.as_bytes().to_vec()),
+                    )
+                    .map_err(|_| StartupError::Query)?,
+                )
+                .bind(
+                    Parameter::new(
+                        DbType::Bytes,
+                        Value::Bytes(opened.tenant.as_bytes().to_vec()),
+                    )
+                    .map_err(|_| StartupError::Query)?,
+                ),
+        )
+        .await
+        .map_err(|_| StartupError::Query)?;
+    let mut seeded_user_flavor = false;
+    if scope.flavor == InstanceFlavor::User
+        && opened
+            .vault_store
+            .list_members(scope.id, false)
+            .await
+            .is_ok_and(|members| !members.is_empty())
+    {
+        seeded_user_flavor = true;
+    }
+    let now = floor_micros(Timestamp::now_utc()).map_err(|_| StartupError::Query)?;
+    for row in rows {
+        let raw: Vec<u8> = row.read("user_id").map_err(|_| StartupError::Query)?;
+        let principal_id = CoreId::from_slice(&raw).map_err(|_| StartupError::Query)?;
+        let role_name: String = row.read("role_name").map_err(|_| StartupError::Query)?;
+        let role = if role_name == "owner" {
+            MemberRole::Owner
+        } else {
+            MemberRole::Admin
+        };
+        match opened.vault_store.get_member(scope.id, principal_id).await {
+            Ok(_) => continue,
+            Err(StoreError::NotFound) => {}
+            Err(_) => return Err(StartupError::Query),
+        }
+        if scope.flavor == InstanceFlavor::User {
+            if seeded_user_flavor {
+                continue;
+            }
+            seeded_user_flavor = true;
+        }
+        let member = VaultMember {
+            scope_id: scope.id,
+            principal_id,
+            role,
+            state: MemberState::Active,
+            created_at: now,
+            updated_at: now,
+            row_version: 0,
+        };
+        opened
+            .vault_store
+            .upsert_member(&member, None)
             .await
             .map_err(|_| StartupError::Query)?;
-            SharedAuthStore(Arc::new(vaelx_auth_store_mssql::MssqlStore::with_modules(
-                pool,
-                AuthModules::all().with_passkeys(false),
-            )))
-        }
-        _ => return Err(StartupError::Query),
-    };
-    // Upstream MySQL migrations do not specify an engine. Never accept a
-    // nontransactional auth table: passkey deletion and its audit must commit together.
-    if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
-        let row = auth_pool
-            .fetch_first_async(
-                "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('auth_passkey', 'auth_audit') AND UPPER(engine) = 'INNODB'",
-                neotales_dbapi::QueryOptions::new(),
-            )
-            .await
-            .map_err(|_| startup_query_failure("mysql.auth_engines", "Query"))?
-            .ok_or_else(|| startup_query_failure("mysql.auth_engines", "MissingResult"))?;
-        if row.read::<i64>("n").unwrap_or(0) != 2 {
-            return Err(startup_query_failure(
-                "mysql.auth_engines",
-                "NonTransactional",
-            ));
-        }
     }
-    // Keep module boundaries in diagnostics even though both share the native auth ledger.
-    for (step, module) in [
-        ("auth.bootstrap_migrate", vaelguard_bootstrap_module()),
-        ("auth.audit_migrate", vaelguard_audit_sink_module()),
-    ] {
-        let module = module.map_err(|_| startup_query_failure(step, "InvalidDefinitions"))?;
-        MigrationRegistry::new(AUTH_MIGRATION_LEDGER)
-            .and_then(|registry| registry.register(module))
-            .map_err(|error| startup_migration_failure(step, &error))?
-            .migrate_up(&manager, None)
-            .await
-            .map_err(|error| startup_migration_failure(step, &error))?;
-    }
-    // InnoDB is required for consistent REPEATABLE READ snapshot resumption in build_audit_pipeline.
-    if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
-        let row = auth_pool
-            .fetch_first_async(
-                "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'vaelx_audit_events' AND UPPER(engine) = 'INNODB'",
-                neotales_dbapi::QueryOptions::new(),
-            )
-            .await
-            .map_err(|_| startup_query_failure("mysql.audit_engine", "Query"))?
-            .ok_or_else(|| startup_query_failure("mysql.audit_engine", "MissingResult"))?;
-        if row.read::<i64>("n").unwrap_or(0) != 1 {
-            return Err(startup_query_failure(
-                "mysql.audit_engine",
-                "NonTransactional",
-            ));
-        }
-    }
-    let tenant = bootstrap_network_db(auth_pool.as_ref(), dialect, settings)
-        .await
-        .inspect_err(|error| log_startup_failure("auth.bootstrap", error))?;
-    let (vault_store, db_mode, vault_connection): (
-        Arc<dyn VaultStore>,
-        DbModeDto,
-        Option<DbapiConnectionConfig>,
-    ) = if let Some(url) = vault_database_url(settings)? {
-        let (store, connection) = open_vault_from_url(&url)
-            .await
-            .inspect_err(|error| log_startup_failure("vault.open_separate", error))?;
-        (store, DbModeDto::Separate, connection)
-    } else {
-        migrate_vault(&manager).await?;
-        let store = PoolVaultStore::new(PoolVaultSessionProvider::new(
-            Arc::clone(&auth_pool),
-            dialect,
-            StoreKind::Server,
-        ));
-        (Arc::new(store), DbModeDto::Shared, None)
-    };
-    let dbapi_cfg = build_dbapi_config(
-        "auth",
-        DbapiConnectionConfig::custom(Arc::clone(&auth_pool)),
-        vault_connection,
-        false,
-    )
-    .inspect_err(|error| log_startup_failure("auth.final_config", error))?
-    .auto_migrate(false);
-    Ok(OpenedStores {
-        auth_store,
-        auth_pool,
-        auth_dialect: dialect,
-        vault_store,
-        db_mode,
-        tenant,
-        dbapi_cfg,
-    })
+    Ok(())
 }
 
 /// Build and boot a native Laravel Rust [`Application`] configured with `vaelx-laravel-config`,
 /// `vaelx-laravel-dbapi`, `vaelx-laravel-auth`, `vaelx-laravel-resilience`, and
 /// [`VaultServiceProvider`].
 ///
-/// Selects PostgreSQL, MySQL, or MSSQL using [`Settings::with_database_url`] or
+/// Selects PostgreSQL using [`Settings::with_database_url`] or
 /// `VAELGUARD_DATABASE_URL`, otherwise uses SQLite (`settings.database()`).
-/// MariaDB and libSQL are vault-only providers; D1 requires a Workers runtime.
+/// Locked Decision 1: MySQL/MariaDB/MSSQL/libSQL URLs are syntax-validated, then
+/// fail closed pending conformance & auth CI clearance; D1 requires a Workers runtime.
 ///
 /// # Errors
 /// Returns [`StartupError`] when the digest key, KEK, store, migrations, bootstrap, or Laravel
@@ -1003,30 +862,31 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
             open_postgres_stores(&settings, trimmed).await?
         } else if trimmed.starts_with("mysql://") {
-            open_mysql_stores(&settings, trimmed).await?
+            DbapiConnectionConfig::mysql_url(trimmed)
+                .map_err(|error| startup_db_failure("auth.mysql_url", error))?;
+            return Err(StartupError::Key(PROVIDER_GATE_ERROR));
         } else if trimmed.starts_with("mssql://") || trimmed.starts_with("sqlserver://") {
-            open_mssql_stores(&settings, trimmed).await?
+            DbapiConnectionConfig::mssql_url(trimmed).map_err(|_| StartupError::Query)?;
+            return Err(StartupError::Key(PROVIDER_GATE_ERROR));
         } else if trimmed.starts_with("mariadb://") {
             mariadb_url(trimmed)?;
-            return Err(StartupError::Key(
-                "mariadb:// is supported for VAELGUARD_VAULT_DATABASE_URL (split-DB); use mysql:// for MariaDB auth until vaelx-auth-store-mariadb is published",
-            ));
+            return Err(StartupError::Key(PROVIDER_GATE_ERROR));
         } else if trimmed.starts_with("libsql://") {
             DbapiConnectionConfig::libsql_url(trimmed).map_err(|_| StartupError::Query)?;
-            return Err(StartupError::Key(
-                "libsql:// is supported for VAELGUARD_VAULT_DATABASE_URL (split-DB); vaelx-auth-store-libsql is not yet published",
-            ));
+            return Err(StartupError::Key(PROVIDER_GATE_ERROR));
         } else if is_d1_url(trimmed) {
             DbapiConnectionConfig::d1_url(trimmed).map_err(|_| StartupError::Query)?;
             return Err(StartupError::Key(D1_RUNTIME_ERROR));
         } else {
             return Err(StartupError::Key(
-                "unsupported VAELGUARD_DATABASE_URL scheme (auth: postgres://, postgresql://, mysql://, mssql://, sqlserver://; vault-only: mariadb://, libsql://; Workers-only: d1://; omit URL for SQLite)",
+                "unsupported VAELGUARD_DATABASE_URL scheme (supported at runtime: postgres://, postgresql://; omit URL for SQLite; Workers-only: d1://)",
             ));
         }
     } else {
         open_sqlite_stores(&settings).await?
     };
+
+    let (scope_id, instance_flavor) = bootstrap_vault_scope(&opened, &settings).await?;
 
     let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool))
         .await
@@ -1073,8 +933,11 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
                 .ok_or(StartupError::Query)?,
         )),
         remotes: Arc::new(
-            crate::remote_registry::RemoteRegistry::from_settings(settings.backends())
-                .map_err(StartupError::Key)?,
+            crate::remote_registry::RemoteRegistry::from_settings(
+                settings.backends(),
+                Some(scope_id),
+            )
+            .map_err(StartupError::Key)?,
         ),
         pool: ext_manager
             .pool(vault_connection)
@@ -1090,6 +953,9 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         opened.auth_dialect,
         opened.vault_store,
         opened.tenant,
+        scope_id,
+        instance_flavor,
+        settings.cert_key_ui_enabled_for(instance_flavor),
         key.clone(),
         Arc::clone(&allowed_origins),
         settings.cookie_secure(),

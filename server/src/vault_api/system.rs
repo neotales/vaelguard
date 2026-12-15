@@ -2,70 +2,21 @@
 
 #![allow(unused_imports, clippy::result_large_err)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-
+use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, RawQuery, Request, State};
-use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
-use neotales_dbapi::{DbType, Parameter, QueryOptions, TxOptions, Value};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::json;
-use sha2::{Digest, Sha256};
-use time::Duration;
-use vaelguard_core::api::{
-    ApiKeyMetaDto, AssignMemberRoleRequestDto, AuditEntryDto, Base64Bytes, CertMetaDto,
-    CertMetaInputDto, ChangeLogEntryDto, CreateApiKeyRequestDto, CreateApiKeyResponseDto,
-    CreateFolderRequestDto, CreateGrantRequestDto, CreateSecretLinkRequestDto,
-    CreateSecretRequestDto, CreateVaultRequestDto, FolderDto, GrantDto, KeyMetaDto,
-    KeyMetaInputDto, ListApiKeysResponseDto, ListAuditResponseDto, ListChangesResponseDto,
-    ListFoldersResponseDto, ListGrantsResponseDto, ListItemsResponseDto, ListLinksResponseDto,
-    ListMembersResponseDto, ListRolesResponseDto, ListSecretVersionsResponseDto,
-    ListVaultsResponseDto, LoginIndexInputDto, MeResponseDto, MemberDto, ParentIdPatch,
-    RevealSecretRequestDto, RevealSecretResponseDto, RoleDto, RowVersionRequestDto,
-    SecretDetailDto, SecretLinkDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UnlockRequestDto, UpdateFolderRequestDto, UpdateSecretRequestDto, VaultDto, VaultPayloadDto,
-    WireSecretText,
-};
-use vaelguard_core::{
-    ActorKind, AuditOutcome, CascadeItemPathUpdate, CreateSecretRequest, EncryptionMode,
-    EvalGrantRequest, FolderLabelBody, GrantEffect, GrantPrincipalKind, GrantScopeKind, Id,
-    KeyBody, KeyBodyFormat, KeyBytes, KeyKind as CoreKeyKind, KeyStatus, KeyUsage, KeyVisibility,
-    LoginMatchKind, MAX_FOLDER_DEPTH, Payload, PayloadCodec, PrincipalKind,
-    PutSecretVersionRequest, SecretBody, SecretLinkKind, SecretMetadataBody, SecretText, SlotLayer,
-    StoreError, Timestamp, UpdateFolderCascadeRequest, Vault, VaultAudit, VaultAuditInput,
-    VaultCapability, VaultCertMeta, VaultFolder, VaultGrant, VaultKeyMeta, VaultKeySlot, VaultKind,
-    VaultLoginIndex, VaultOwnerKind, VaultPath, VaultSecret, VaultSecretKind, VaultSecretLink,
-    VaultSecretVersion, VaultSlug, derive_canonical_path, floor_micros, format_rfc3339_micros,
-    parse_rfc3339_micros, public_blob_has_private_markers, slugify_segment, validate_icon_id,
-    validate_uuid_v7,
-};
-use vaelguard_seal::{
-    ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
-    parse_cert_metadata,
-};
-use vaelguard_store::SqlDialect;
-use vaelx_auth::{ApiKeys, Auth, Policy, token_digest};
-use vaelx_auth_core::{AuthError, AuthStore as _, MembershipStatus};
-use zeroize::Zeroizing;
-
-use crate::audit::VaelxAuditHook;
+use vaelguard_core::api::{UnlockRequestDto, WireSecretText};
+use vaelguard_core::{AuditOutcome, VaultStore};
 
 use crate::quorum::{
     QuorumError, QuorumSubmission, derive_quorum_mac_key, parse_quorum_share_authenticated,
     split_kek_into_shares_authenticated,
 };
-use crate::vault_auth::{API_KEY_PREFIX, CallerContext, vault_auth_middleware};
-use crate::vault_query::{
-    ItemsQueryFilter, VersionSelector, parse_audit_query, parse_changes_query,
-    parse_delete_secret_query, parse_items_query, parse_optional_secret_id_query,
-    parse_row_version_query, parse_version_selector,
-};
+use crate::vault_auth::CallerContext;
 use crate::vault_state::{
     DEFAULT_KEK_ID, RotateKekError, UnlockError, VaultServerState, decode_key_hex,
 };
@@ -129,7 +80,7 @@ pub(super) async fn post_system_unlock(
         }
         (None, Some(pass)) => {
             match VaultServerState::derive_kek_from_passphrase(
-                caller.tenant_id,
+                caller.scope_id,
                 &kek_id,
                 pass.into_inner(),
             )
@@ -215,7 +166,7 @@ pub(super) async fn post_system_rotate_kek(
         }
         (None, Some(pass)) => {
             match VaultServerState::derive_kek_from_passphrase(
-                caller.tenant_id,
+                caller.scope_id,
                 &active_kek_id,
                 pass.into_inner(),
             )
@@ -255,7 +206,7 @@ pub(super) async fn post_system_rotate_kek(
         }
         (None, Some(pass)) => {
             match VaultServerState::derive_kek_from_passphrase(
-                caller.tenant_id,
+                caller.scope_id,
                 &new_kek_id,
                 pass.into_inner(),
             )

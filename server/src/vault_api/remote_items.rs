@@ -27,11 +27,6 @@ use vaelguard_remote::{
 };
 use zeroize::Zeroizing;
 
-// Keep the shared router integration to a single merge line.
-#[path = "search.rs"]
-mod search;
-pub(super) use search::router as search_router;
-
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
         .route("/backends/{name}/items",get(list))
@@ -66,6 +61,7 @@ pub(super) fn request(
             RemoteKind::Key => AccessKind::Key,
         },
         capability,
+        ..AccessRequest::default()
     }
 }
 
@@ -76,6 +72,7 @@ pub(super) fn remote_error(e: RemoteError) -> Response {
         RemoteError::Unavailable => fail(StatusCode::BAD_GATEWAY, "backend_unavailable"),
         RemoteError::Conflict => fail(StatusCode::CONFLICT, "conflict"),
         RemoteError::Locked => fail(StatusCode::SERVICE_UNAVAILABLE, "vault_locked"),
+        RemoteError::Unsupported => fail(StatusCode::NOT_IMPLEMENTED, "unsupported"),
     }
 }
 
@@ -118,7 +115,7 @@ pub(super) async fn store(
     Ok(Arc::new(KdbxRemoteStore::new(Arc::new(
         DatabaseKdbxStorage {
             state: state.clone(),
-            tenant: caller.tenant_id,
+            scope: caller.scope_id,
             backend: name.into(),
         },
     ))))
@@ -189,7 +186,7 @@ pub(super) async fn list_gate(
     let (policies, bindings) = state
         .ext
         .access()
-        .list_tenant_policies_and_bindings(caller.tenant_id)
+        .list_scope_policies_and_bindings(caller.scope_id)
         .await
         .map_err(map_store_error)?;
     let evaluated_policies = policies
@@ -238,6 +235,7 @@ pub(super) async fn list_gate(
 }
 
 /// Search admission uses exactly the same policy snapshot as per-item filtering.
+#[allow(dead_code)]
 pub(super) async fn list_gate_with_snapshot(
     state: &VaultServerState,
     caller: &CallerContext,
@@ -544,7 +542,7 @@ async fn upload(
         .map_err(remote_error)?;
         DatabaseKdbxStorage {
             state: state.clone(),
-            tenant: caller.tenant_id,
+            scope: caller.scope_id,
             backend: name,
         }
         .upload(bytes, credentials)

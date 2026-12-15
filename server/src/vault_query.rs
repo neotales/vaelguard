@@ -1,6 +1,6 @@
 //! Pure query-string parsers with strict bounds for `/api/v1/**` endpoints.
 
-use vaelguard_core::{Id, VaultSecretKind};
+use vaelguard_core::{Id, parse_tag_pair, validate_plaintext_url, validate_tag_key};
 
 /// Maximum UTF-8 byte length for item substring search (`?q=...`).
 pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
@@ -23,8 +23,14 @@ pub enum QueryParseError {
 /// Parsed filter for `GET /api/v1/vaults/{vault_id}/items`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ItemsQueryFilter {
-    /// Optional secret kind filter (`?kind=secret|login|key|certificate|note`).
-    pub kind: Option<VaultSecretKind>,
+    /// Optional secret type filter (`?secret_type=login|ssh|...`).
+    pub secret_type: Option<String>,
+    /// Optional group filter (`?group_id=<uuid>`; `folder_id`/`folder` accepted as aliases).
+    pub group_id: Option<Id>,
+    /// Optional strict tag filter (`?tag=key` or `?tag=key=value`; empty value rejected).
+    pub tag: Option<(String, Option<String>)>,
+    /// Optional canonical URL origin filter (`?url_origin=https://host[:port]`).
+    pub url_origin: Option<String>,
     /// Whether to include trashed items (`?include_deleted=true|false`).
     pub include_deleted: bool,
     /// Optional bounded search substring (`?q=...`, `<= 256` bytes, no control bytes).
@@ -153,11 +159,41 @@ pub fn parse_items_query(raw: &str) -> Result<ItemsQueryFilter, QueryParseError>
     let mut filter = ItemsQueryFilter::default();
     for (k, v) in iter_pairs(raw)? {
         match k.as_str() {
-            "kind" => {
+            "secret_type" | "kind" => {
                 if !v.is_empty() {
-                    let kind =
-                        VaultSecretKind::parse(&v).map_err(|_| QueryParseError::InvalidValue)?;
-                    filter.kind = Some(kind);
+                    if v.len() > 64
+                        || !v
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                    {
+                        return Err(QueryParseError::InvalidValue);
+                    }
+                    filter.secret_type = Some(v);
+                }
+            }
+            "group_id" | "folder_id" | "folder" => {
+                if !v.is_empty() {
+                    filter.group_id =
+                        Some(Id::parse_str(&v).map_err(|_| QueryParseError::InvalidValue)?);
+                }
+            }
+            "tag" => {
+                if !v.is_empty() {
+                    filter.tag = Some(parse_tag_filter(&v)?);
+                }
+            }
+            "url_origin" => {
+                if !v.is_empty() {
+                    if v.len() > 320 {
+                        return Err(QueryParseError::InvalidValue);
+                    }
+                    let origin = validate_plaintext_url(&v)
+                        .map_err(|_| QueryParseError::InvalidValue)?
+                        .ok_or(QueryParseError::InvalidValue)?;
+                    if origin.as_str() != v {
+                        return Err(QueryParseError::InvalidValue);
+                    }
+                    filter.url_origin = Some(v);
                 }
             }
             "include_deleted" => {
@@ -177,6 +213,44 @@ pub fn parse_items_query(raw: &str) -> Result<ItemsQueryFilter, QueryParseError>
         }
     }
     Ok(filter)
+}
+
+/// Strict tag filter: `key` or `key=value` with a non-empty value.
+pub(crate) fn parse_tag_filter(v: &str) -> Result<(String, Option<String>), QueryParseError> {
+    if let Some((_key, value)) = v.split_once('=') {
+        if value.is_empty() {
+            return Err(QueryParseError::InvalidValue);
+        }
+        let (k, val) = parse_tag_pair(v).map_err(|_| QueryParseError::InvalidValue)?;
+        Ok((k, Some(val)))
+    } else {
+        validate_tag_key(v).map_err(|_| QueryParseError::InvalidValue)?;
+        Ok((v.to_owned(), None))
+    }
+}
+
+/// Parse a composite link id (`<kind>:<source_uuid>:<target_uuid>`).
+///
+/// # Errors
+/// Returns [`QueryParseError`] on malformed segments or UUIDs.
+pub fn parse_composite_link_id(raw: &str) -> Result<(String, Id, Id), QueryParseError> {
+    let mut parts = raw.split(':');
+    let (Some(kind), Some(src), Some(dst), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(QueryParseError::InvalidValue);
+    };
+    if kind.is_empty()
+        || kind.len() > 64
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(QueryParseError::InvalidValue);
+    }
+    let src = Id::parse_str(src).map_err(|_| QueryParseError::InvalidValue)?;
+    let dst = Id::parse_str(dst).map_err(|_| QueryParseError::InvalidValue)?;
+    Ok((kind.to_owned(), src, dst))
 }
 
 /// Parse `?since_seq=...&limit=...` for `/changes`, clamping `limit` to `1..=4096`.

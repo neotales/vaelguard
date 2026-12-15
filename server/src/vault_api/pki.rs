@@ -75,6 +75,7 @@ fn request(ssh: bool, ca: Option<Id>, cap: Cap) -> AccessRequest {
         path: None,
         kind: AccessKind::Pki,
         capability: cap,
+        ..AccessRequest::default()
     }
 }
 async fn gate(
@@ -191,8 +192,8 @@ fn cert_json(cert: &PkiCert) -> serde_json::Value {
     v.as_object_mut().expect("row object").remove("cert_der");
     v
 }
-async fn active_ca(s: &VaultServerState, tenant: Id, id: Id) -> Result<PkiCa, Response> {
-    let ca: PkiCa = s.ext.pki().get(tenant, id).await.map_err(map_store_error)?;
+async fn active_ca(s: &VaultServerState, scope: Id, id: Id) -> Result<PkiCa, Response> {
+    let ca: PkiCa = s.ext.pki().get(scope, id).await.map_err(map_store_error)?;
     if ca.status != "active" || ca.revoked_at.is_some() {
         return Err(fail(StatusCode::FORBIDDEN, "ca_inactive"));
     }
@@ -203,7 +204,7 @@ async fn ca_key(s: &VaultServerState, ca: &PkiCa) -> Result<vaelguard_pki::KeyBy
     if kid != ca.kek_id {
         return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "pki_unavailable"));
     }
-    open_ca_key(&ca.ca_key_cipher, &kek, ca.tenant_id, ca.id, "pki").map_err(crypto_error)
+    open_ca_key(&ca.ca_key_cipher, &kek, ca.scope_id, ca.id, "pki").map_err(crypto_error)
 }
 fn build_crl(
     ca: &PkiCa,
@@ -245,7 +246,7 @@ fn build_crl(
     .map_err(|_| StoreError::Invalid)?;
     Ok(PkiCrl {
         id: Id::now_v7(),
-        tenant_id: ca.tenant_id,
+        scope_id: ca.scope_id,
         ca_id: ca.id,
         crl_seq: seq,
         crl_sha256: Sha256::digest(&der).into(),
@@ -283,7 +284,7 @@ async fn create_ca(
         algorithm: algorithm(&input.algorithm).map_err(crypto_error)?,
     };
     let generated = if let Some(id) = input.parent_ca_id {
-        let parent = active_ca(&s, c.tenant_id, id).await?;
+        let parent = active_ca(&s, c.scope_id, id).await?;
         let key = ca_key(&s, &parent).await?;
         create_intermediate_ca(&parent.cert_der, key.as_bytes(), &spec, fips_mode())
     } else {
@@ -300,7 +301,7 @@ async fn create_ca(
     let cipher = seal_ca_key(
         &generated.private_key_pkcs8,
         &active.kek,
-        c.tenant_id,
+        c.scope_id,
         id,
         "pki",
         fips_mode(),
@@ -311,7 +312,7 @@ async fn create_ca(
     let now = now_micros()?;
     let ca = PkiCa {
         id,
-        tenant_id: c.tenant_id,
+        scope_id: c.scope_id,
         name: input.name,
         ca_level: if input.parent_ca_id.is_some() {
             "intermediate"
@@ -361,7 +362,7 @@ async fn list_cas(
     for ca in s
         .ext
         .pki()
-        .list_page::<PkiCa>(c.tenant_id, None, q.after, q.limit()?)
+        .list_page::<PkiCa>(c.scope_id, None, q.after, q.limit()?)
         .await
         .map_err(map_store_error)?
     {
@@ -380,7 +381,7 @@ async fn get_ca(
     let ca: PkiCa = s
         .ext
         .pki()
-        .get(c.tenant_id, id)
+        .get(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let mut chain = Vec::new();
@@ -394,7 +395,7 @@ async fn get_ca(
         let ancestor: PkiCa = s
             .ext
             .pki()
-            .get(c.tenant_id, id)
+            .get(c.scope_id, id)
             .await
             .map_err(map_store_error)?;
         chain.push(pem("CERTIFICATE", &ancestor.cert_der));
@@ -449,11 +450,11 @@ async fn create_role(
     Json(input): Json<RoleInput>,
 ) -> ApiResult {
     gate(&s, &c, false, Some(id), Cap::Admin).await?;
-    active_ca(&s, c.tenant_id, id).await?;
+    active_ca(&s, c.scope_id, id).await?;
     let now = now_micros()?;
     let role = PkiRole {
         id: Id::now_v7(),
-        tenant_id: c.tenant_id,
+        scope_id: c.scope_id,
         ca_id: id,
         name: input.name,
         ttl_secs: input.ttl_secs,
@@ -483,7 +484,7 @@ async fn list_roles(
     gate(&s, &c, false, Some(id), Cap::Read).await?;
     Ok(reply(
         StatusCode::OK,
-        json!({"roles":s.ext.pki().list_page::<PkiRole>(c.tenant_id, Some(id), q.after, q.limit()?).await.map_err(map_store_error)?}),
+        json!({"roles":s.ext.pki().list_page::<PkiRole>(c.scope_id, Some(id), q.after, q.limit()?).await.map_err(map_store_error)?}),
     ))
 }
 #[derive(Deserialize)]
@@ -529,11 +530,11 @@ async fn issue_inner(
     csr: bool,
 ) -> ApiResult {
     gate(&s, &c, false, Some(id), Cap::IssueCert).await?;
-    let ca = active_ca(&s, c.tenant_id, id).await?;
+    let ca = active_ca(&s, c.scope_id, id).await?;
     let role: PkiRole = s
         .ext
         .pki()
-        .get(c.tenant_id, input.role_id)
+        .get(c.scope_id, input.role_id)
         .await
         .map_err(map_store_error)?;
     if role.ca_id != id {
@@ -567,7 +568,7 @@ async fn issue_inner(
     let now = now_micros()?;
     let cert = PkiCert {
         id: Id::now_v7(),
-        tenant_id: c.tenant_id,
+        scope_id: c.scope_id,
         ca_id: id,
         role_id: role.id,
         serial: meta.serial,
@@ -614,7 +615,7 @@ async fn list_certs(
     let certs = s
         .ext
         .pki()
-        .list_page::<PkiCert>(c.tenant_id, Some(id), q.after, q.limit()?)
+        .list_page::<PkiCert>(c.scope_id, Some(id), q.after, q.limit()?)
         .await
         .map_err(map_store_error)?;
     Ok(reply(
@@ -646,14 +647,14 @@ async fn revoke(
     if input.reason.is_some_and(|v| !matches!(v, 0..=6 | 9..=10)) {
         return Err(bad());
     }
-    let ca = active_ca(&s, c.tenant_id, q.ca_id).await?;
+    let ca = active_ca(&s, c.scope_id, q.ca_id).await?;
     let key = ca_key(&s, &ca).await?;
     let reason = input.reason.map(|v| v.to_string());
     let crl = s
         .ext
         .pki()
         .revoke_pki(
-            c.tenant_id,
+            c.scope_id,
             ca.id,
             &serial,
             reason.as_deref(),
@@ -678,7 +679,7 @@ async fn status(
     let status = s
         .ext
         .pki()
-        .pki_status(c.tenant_id, q.ca_id, &serial)
+        .pki_status(c.scope_id, q.ca_id, &serial)
         .await
         .map_err(map_store_error)?;
     Ok(reply(StatusCode::OK, json!({"status":status})))
@@ -698,14 +699,14 @@ async fn crl(
     let ca: PkiCa = s
         .ext
         .pki()
-        .get(c.tenant_id, id)
+        .get(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let key = ca_key(&s, &ca).await?;
     let crl = s
         .ext
         .pki()
-        .refresh_crl(c.tenant_id, id, |seq, published_at, revoked| {
+        .refresh_crl(c.scope_id, id, |seq, published_at, revoked| {
             build_crl(&ca, &key, seq, published_at, revoked)
         })
         .await
@@ -748,7 +749,7 @@ async fn create_ssh(
     let kek_id = active.kek_id.clone();
     let ca = SshCa {
         id,
-        tenant_id: c.tenant_id,
+        scope_id: c.scope_id,
         name: input.name,
         algorithm: input.algorithm,
         public_key_wire: generated.public_key,
@@ -756,7 +757,7 @@ async fn create_ssh(
         ca_key_cipher: seal_ca_key(
             &generated.private_key_pkcs8,
             &active.kek,
-            c.tenant_id,
+            c.scope_id,
             id,
             "ssh-ca",
             fips_mode(),
@@ -784,7 +785,7 @@ async fn list_ssh(
     for ca in s
         .ext
         .pki()
-        .list_page::<SshCa>(c.tenant_id, None, q.after, q.limit()?)
+        .list_page::<SshCa>(c.scope_id, None, q.after, q.limit()?)
         .await
         .map_err(map_store_error)?
     {
@@ -822,7 +823,7 @@ async fn create_ssh_role(
     let ca: SshCa = s
         .ext
         .pki()
-        .get(c.tenant_id, id)
+        .get(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     if ca.status != "active" || ca.revoked_at.is_some() {
@@ -831,7 +832,7 @@ async fn create_ssh_role(
     let now = now_micros()?;
     let role = SshRole {
         id: Id::now_v7(),
-        tenant_id: c.tenant_id,
+        scope_id: c.scope_id,
         ca_id: id,
         name: input.name,
         cert_type: input.cert_type,
@@ -861,7 +862,7 @@ async fn list_ssh_roles(
     gate(&s, &c, true, Some(id), Cap::Read).await?;
     Ok(reply(
         StatusCode::OK,
-        json!({"roles":s.ext.pki().list_page::<SshRole>(c.tenant_id, Some(id), q.after, q.limit()?).await.map_err(map_store_error)?}),
+        json!({"roles":s.ext.pki().list_page::<SshRole>(c.scope_id, Some(id), q.after, q.limit()?).await.map_err(map_store_error)?}),
     ))
 }
 #[derive(Deserialize)]
@@ -883,7 +884,7 @@ async fn sign_ssh(
     let role: SshRole = s
         .ext
         .pki()
-        .get(c.tenant_id, input.role_id)
+        .get(c.scope_id, input.role_id)
         .await
         .map_err(map_store_error)?;
     let key_alg = input
@@ -900,7 +901,7 @@ async fn sign_ssh(
     let cert = s
         .ext
         .ssh_ca
-        .issue(&s, c.tenant_id, id, input.role_id, &req, now_micros()?)
+        .issue(&s, c.scope_id, id, input.role_id, &req, now_micros()?)
         .await
         .map_err(map_store_error)?;
     let line = format!(
@@ -924,7 +925,7 @@ async fn list_ssh_certs(
     for cert in s
         .ext
         .pki()
-        .list_page::<SshCert>(c.tenant_id, Some(id), q.after, q.limit()?)
+        .list_page::<SshCert>(c.scope_id, Some(id), q.after, q.limit()?)
         .await
         .map_err(map_store_error)?
     {
@@ -943,7 +944,7 @@ async fn revoke_ssh(
     gate(&s, &c, true, Some(q.ca_id), Cap::RevokeCert).await?;
     s.ext
         .ssh_ca
-        .revoke(c.tenant_id, q.ca_id, serial, now_micros()?)
+        .revoke(c.scope_id, q.ca_id, serial, now_micros()?)
         .await
         .map_err(map_store_error)?;
     audit(&s, &c, "ssh.revoke", q.ca_id).await?;
@@ -959,7 +960,7 @@ async fn ssh_status(
     let status = s
         .ext
         .pki()
-        .ssh_status(c.tenant_id, q.ca_id, serial)
+        .ssh_status(c.scope_id, q.ca_id, serial)
         .await
         .map_err(map_store_error)?;
     Ok(reply(StatusCode::OK, json!({"status":status})))
@@ -973,13 +974,13 @@ async fn krl(
     let ca: SshCa = s
         .ext
         .pki()
-        .get(c.tenant_id, id)
+        .get(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let revoked = s
         .ext
         .pki()
-        .revoked_ssh_serials(c.tenant_id, id)
+        .revoked_ssh_serials(c.scope_id, id)
         .await
         .map_err(map_store_error)?;
     let data = build_ssh_krl(
