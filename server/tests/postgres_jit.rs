@@ -73,7 +73,18 @@ impl Session {
             .await
             .unwrap();
         // Never print successful credential bodies.
-        assert_eq!(response.status().as_u16(), expected, "{path}");
+        let actual = response.status();
+        if actual.as_u16() != expected {
+            let error = if actual.is_success() {
+                String::from("<successful response body omitted>")
+            } else {
+                response.text().await.unwrap_or_default()
+            };
+            panic!(
+                "{path}: expected status {expected}, got {}: {error}",
+                actual.as_u16()
+            );
+        }
         if expected == 204 {
             Value::Null
         } else {

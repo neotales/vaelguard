@@ -1,7 +1,7 @@
 # Upstream schema compatibility
 
-Dependency baseline: DBAPI and migration **0.1.1**, auth **0.1.0**,
-audit and Laravel-DBAPI **0.1.0**.
+Dependency baseline: DBAPI and migration **0.1.2**, notification sinks **0.1.0**,
+vaults **0.1.1**, auth **0.1.0**, audit and Laravel-DBAPI **0.1.0**.
 
 ## Adoption and migration identity
 
@@ -45,7 +45,7 @@ SQLite `BLOB` affinity alone permits text, whose `length()` counts characters.
 
 ## Historical alpha.4 gaps and current schema policy
 
-The findings below describe the published alpha.4 baseline only, not 0.1.1.
+The findings below describe the published alpha.4 baseline only, not 0.1.2.
 Compatibility canaries live in
 `crates/migrations/tests/upstream_schema.rs`.
 
@@ -82,7 +82,7 @@ Compatibility canaries live in
    adding prefix/fallback support, replacing the vault renderer requires frozen
    historical scripts and a forward-only migration strategy.
 
-DBAPI schema 0.1.1 supplies `IndexColumn::prefix(length)` for MySQL/MariaDB
+DBAPI schema 0.1.2 supplies `IndexColumn::prefix(length)` for MySQL/MariaDB
 index prefixes and `PartialIndexFallback::DropPredicateNonUnique` for explicit
 partial-index fallback. The local vault renderer is retained to preserve frozen
 v1 vault migration SQL and ledger checksums across existing databases, not
@@ -107,7 +107,7 @@ The following are **supported**, not upstream gaps:
   rather than upstream native `uuid()` and `timestamp()` representations.
 - Dialect-specific/custom SQL types and descending index columns.
 
-## Portable binding compatibility (DBAPI 0.1.1)
+## Portable binding compatibility (DBAPI 0.1.2)
 
 Runtime store queries and bootstrap CRUD use upstream query ASTs/fluent builders.
 `Query::render(dialect)` emits native placeholders; the store wrappers pass its
@@ -116,13 +116,13 @@ Remaining raw store and auth SQL use static indexed `?1`, `?2`, … placeholders
 upstream `QueryOptions::indexed`, not an application SQL rewriter. The originally
 intended `QueryOptions::positional` path is blocked on PostgreSQL:
 
-- PostgreSQL 0.1.1 still rejects **bare `?`** in full statements, including
+- PostgreSQL 0.1.2 still rejects **bare `?`** in full statements, including
   `SELECT ?` and
   `SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _l`.
   `bind::compile(sql, &Params::Positional(&[i64_parameter]), Dialect::Postgres)`
   returns `DbError { kind: InvalidArgument }`. The `::` cast is not the cause.
   Indexed mode compiles the corresponding `?1` statements to `$1` correctly.
-- MSSQL 0.1.1 supports single-statement T-SQL `@` variables and procedure
+- MSSQL 0.1.2 supports single-statement T-SQL `@` variables and procedure
   arguments. It also renders `UPDATE ... OUTPUT INSERTED` and targeted conflict
   clauses where supported. The compiler intentionally rejects multi-statement
   input such as
@@ -138,7 +138,7 @@ PostgreSQL casts and binary `X'...'` literals. This is lexical compatibility
 coverage, not a substitute for live SQL execution. Multi-statement rejection is
 documented upstream policy, not a newly introduced migration bug.
 
-## Query builder adoption and 0.1.1 capabilities
+## Query builder adoption and 0.1.2 capabilities
 
 The published `src/query/{ast,fluent,render,dialect}.rs` APIs are the baseline.
 This adoption replaces 228 handwritten CRUD SQL templates across the store,
@@ -171,7 +171,7 @@ Standalone `Select::from_table` does **not** implicitly project `*`: use
 `InvalidArgument` (`EmptyProjection`). A production-source canary checks
 referenced/local select chains for explicit projections.
 
-DBAPI 0.1.1 ships `ConflictAction::DoUpdate { predicate, .. }` and
+DBAPI 0.1.2 ships `ConflictAction::DoUpdate { predicate, .. }` and
 `ConflictBuilder::{do_update_where, do_update_excluded_where}` for guarded
 upserts; `BinOp::IsNotDistinctFrom` / `Expr::is_not_distinct_from`; `CastType` /
 `Expr::cast`; and MSSQL `UPDATE ... OUTPUT INSERTED` plus targeted conflict
@@ -205,7 +205,7 @@ rejected fail-closed.
 
 ## Other API changes
 
-The 0.1.0/0.1.1 baseline includes `vaelx-audit::with_chained_sync_sink`;
+The 0.1.0/0.1.2 baseline includes `vaelx-audit::with_chained_sync_sink`;
 `vaelx-auth` adds `ApiKeys::allowed_scopes` and `AuthError::AuditDelivery`;
 `vaelx-laravel-resilience` adds `RateLimitDecision`; DBAPI adds
 `preflight_trusted_script`; `neotales-x509` adds `VerificationPolicy`; and

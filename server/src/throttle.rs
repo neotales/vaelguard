@@ -203,7 +203,7 @@ mod tests {
                 api_per_minute: 100,
             },
             Arc::new(TrustedProxySet::default()),
-            crate::audit::build_alert_handle(),
+            crate::audit::build_alert_handle().0,
         );
         let app = Router::new()
             .route("/sign-in", post(|| async { StatusCode::OK }))

@@ -1,4 +1,4 @@
-//! Binding compatibility canaries for the published DBAPI 0.1.1 compiler.
+//! Binding compatibility canaries for the published DBAPI 0.1.2 compiler.
 //!
 //! Read SQL literals from production sources so new queries join this coverage
 //! automatically. These check lexical compilation, not server SQL semantics.
@@ -217,7 +217,7 @@ fn upstream_postgres_positional_rejects_anonymous_markers_but_indexed_works() {
     ] {
         let params = [parameter()];
         let error = compile(sql, &Params::Positional(&params), Dialect::Postgres)
-            .expect_err("DBAPI 0.1.1 rejects bare ? on PostgreSQL");
+            .expect_err("DBAPI 0.1.2 rejects bare ? on PostgreSQL");
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         let options = QueryOptions::new().indexed(params);
         let indexed = sql.replace('?', "?1");

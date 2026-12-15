@@ -70,6 +70,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e9d4ee0d472d1cd2e28c97dfa124b3d8d992e10eb0a035f33f5d12e3a177ba3b"
 
 [[package]]
+name = "android_system_properties"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -317,7 +326,7 @@ dependencies = [
  "serde_urlencoded",
  "sync_wrapper",
  "tokio",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
  "tracing",
@@ -408,7 +417,7 @@ checksum = "144e573728da132683b9488acd528274c790e07fc06ff81ee29f9d8f8b1041e0"
 dependencies = [
  "blowfish",
  "pbkdf2",
- "sha2 0.11.3",
+ "sha2",
  "zeroize",
 ]
 
@@ -736,16 +745,6 @@ name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
-
-[[package]]
-name = "combine"
-version = "4.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
-dependencies = [
- "bytes",
- "memchr",
-]
 
 [[package]]
 name = "comfy-table"
@@ -1189,7 +1188,7 @@ dependencies = [
  "curve25519-dalek",
  "ed25519",
  "serde",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "subtle",
  "zeroize",
@@ -1699,7 +1698,7 @@ dependencies = [
  "p384",
  "p521",
  "rand_core 0.10.1",
- "sha2 0.11.3",
+ "sha2",
  "sha3",
  "shake",
  "subtle",
@@ -1808,7 +1807,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
- "webpki-roots",
 ]
 
 [[package]]
@@ -2214,32 +2212,31 @@ dependencies = [
 
 [[package]]
 name = "jni"
-version = "0.22.4"
+version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5efd9a482cf3a427f00d6b35f14332adc7902ce91efb778580e180ff90fa3498"
+checksum = "4248e6ad2d64f22d2571c2797765524dd5b54edb4fa77179bdee2130d85baf34"
 dependencies = [
+ "android_system_properties",
  "cfg-if",
- "combine",
  "jni-macros",
  "jni-sys",
  "log",
  "simd_cesu8",
  "thiserror",
- "walkdir",
- "windows-link 0.2.1",
+ "windows-link 0.100.0",
 ]
 
 [[package]]
 name = "jni-macros"
-version = "0.22.4"
+version = "0.22.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a00109accc170f0bdb141fed3e393c565b6f5e072365c3bd58f5b062591560a3"
+checksum = "672258ce91341391d5c8d2cea722d54890592df5f63c388d8316d01814fb38f9"
 dependencies = [
  "proc-macro2",
  "quote",
  "rustc_version",
  "simd_cesu8",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2354,13 +2351,13 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "shlex",
  "signal-hook",
  "subtle",
  "thiserror",
  "tokio",
- "tower 0.5.3",
+ "tower",
  "tracing",
  "tracing-appender",
  "tracing-log",
@@ -2385,7 +2382,7 @@ dependencies = [
  "laravel-rust-redis",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -2406,7 +2403,7 @@ dependencies = [
  "laravel-rust-core",
  "mime_guess",
  "percent-encoding",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
@@ -2478,7 +2475,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
@@ -2568,7 +2565,7 @@ dependencies = [
  "laravel-rust-macros",
  "serde",
  "serde_json",
- "tower 0.5.3",
+ "tower",
  "tracing",
 ]
 
@@ -2614,18 +2611,18 @@ dependencies = [
  "num-bigint 0.5.1",
  "percent-encoding",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "serde_urlencoded",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "sync_wrapper",
  "tempfile",
  "thiserror",
  "tokio",
- "tower 0.5.3",
+ "tower",
  "tower-http 0.7.1",
  "tracing",
  "ulid",
@@ -2714,7 +2711,7 @@ dependencies = [
  "laravel-rust-database",
  "laravel-rust-queue-macros",
  "laravel-rust-redis",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",
@@ -2774,7 +2771,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "shlex",
  "tokio",
  "tracing",
@@ -3147,7 +3144,7 @@ dependencies = [
  "p256",
  "rsa",
  "scrypt",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "x25519-dalek",
  "zeroize",
@@ -3170,9 +3167,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "186d85192bbcc91b4cd45c689382326345c5875c45fea7c257fae8a52573d4cf"
+checksum = "f5f03787719f3352354b5f15f86537d80b23d2ab6c1b63720f0eff6fbe2aebb8"
 dependencies = [
  "futures-core",
  "neotales-dbapi-macros",
@@ -3184,9 +3181,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-d1"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c294844f47ca31066470c5d26ef38089761365a9c9fcc8c029a373ac052b86c"
+checksum = "a58fd86cf3547e9be354e8aed163b40cc69356d1a493a0c7ad5ea9cf01640aad"
 dependencies = [
  "futures-core",
  "neotales-dbapi",
@@ -3195,9 +3192,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-libsql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26dcdbfe04e1a6016d2b4563de3f504863d889b3e8980b4ef08c52b85ca8f493"
+checksum = "79b7d1799c6b38b3c40cad0f629cd13d4e61134af0672891d54b1586d90811e0"
 dependencies = [
  "neotales-dbapi",
  "neotales-libsql",
@@ -3209,9 +3206,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-macros"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7174605bf11f3be11d8f0490c84cf382ebc3e1c2260ae0b3a4d3ddacf6fb984"
+checksum = "9a75414adb5d251f3f135e54f0e36e01d19b8264de03178c73f5e2571b458787"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3220,9 +3217,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mariadb"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1850dce1a2fb6551aa21bda1a8e569cd0dd45b5431b43143a71a03692297be6e"
+checksum = "35d3cec82aebfb1fe7287194d319413aab11ca0d619374594d663d22880c4d3d"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mysql",
@@ -3230,9 +3227,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mssql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d442174bff7c28172013c7c6b8d1576b091417d1c1d5c01eea360ce161734575"
+checksum = "42c1bfe3face7dca6b5c4af4ea329c2cddf67e7a5519af4cdeebfdebba6cf776"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -3247,9 +3244,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-mysql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc6f4a76738e8ba7f4799e900f32effd986acdff123635372036aa0cee87b8a3"
+checksum = "38c525eb839f8960df5ed5b736b977f67302a6421d21687fb859e79de74da7e5"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-tls",
@@ -3260,9 +3257,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-postgres"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fb62856d45b270ef3b408d9cfa2db27bbb1cc560ea44e7324f7fc72011afdc7"
+checksum = "70f46f82037d55955a5f04de62a5c3eeb900de8e89289769a211d7829cbed732"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
@@ -3273,9 +3270,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-sqlite"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "655a2b6df1ca92896846e10bb5098ff4d74531c2a99a84a44b140eb3b6dcf433"
+checksum = "d0c2c6c04ee54cb2f6371393b2afd367d36e1d34167c16e8e603c0f4a8aac1e1"
 dependencies = [
  "neotales-dbapi",
  "rusqlite",
@@ -3284,15 +3281,15 @@ dependencies = [
 
 [[package]]
 name = "neotales-dbapi-tls"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "883cb74ab97b90f4927b4b7c7dafe86db0b0d5ef15c34791d5e40ec1ff0549d0"
+checksum = "2ccae03655be53f336dbdc5754c610617ed9f726e1e17b56536e013edaa78b19"
 dependencies = [
  "neotales-dbapi",
  "rustix",
  "rustls",
  "rustls-pki-types",
- "sha2 0.11.3",
+ "sha2",
  "tokio",
  "tokio-rustls",
  "webpki-roots",
@@ -3331,7 +3328,7 @@ dependencies = [
  "quick-xml 0.42.0",
  "salsa20",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
  "time",
  "zeroize",
@@ -3339,9 +3336,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-libsql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4d9777ec184c7f3a28f864fd894b358cbb01ecd9f9a3a21abdb90e972c16ba4"
+checksum = "de48a5fbae0c4e562677aa189d37021c603a9e10235f71e42fa930894d9e8670"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3363,7 +3360,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "tower 0.4.13",
+ "tower",
  "tracing",
  "url",
  "zeroize",
@@ -3371,20 +3368,20 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e0ca184dd17099ad524ac2d8a5b2a9a76a8390607845836655d3e8b02d59f5"
+checksum = "de6916978e128779790d17e401cc04fce98c3e9fb2c418a749acee9dacf27a05"
 dependencies = [
  "futures-util",
  "neotales-dbapi",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
 name = "neotales-migration-libsql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52889e615e5563d21bfee826c3889e259205c63fcda2f43902260927bcb8c875"
+checksum = "90d9558991cf788560e37364d017fb059c463b26447d3cc37ddb0e4d28ed69f3"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-libsql",
@@ -3394,61 +3391,61 @@ dependencies = [
 
 [[package]]
 name = "neotales-migration-mariadb"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb19f510dc9552342b600cccbcb73e464f5c692a6d5cf20beefb559cd948e4d"
+checksum = "ec66f94d5b442753fe1211af172a5e850ff89cdfab713466bb23e3103db46438"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mariadb",
  "neotales-migration",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
 name = "neotales-migration-mssql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37accfbb11227f9b85e6a49b24f22d8dc19e12850432dc8abc48b34dd1f5dc16"
+checksum = "226b14348ceb7132b38c6bd89fe65477178bf2389899e80ccc99b7cc242d4ce9"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mssql",
  "neotales-migration",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
 name = "neotales-migration-mysql"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cfda8e696cdfe7b68c7acef945931c51d5043458add856058ec5e374b110fa3"
+checksum = "d7d354756ca4dfe4970cc0a3b4c2f310958ee0f28278e167bd278cb56c9a3c7e"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-mysql",
  "neotales-migration",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
 name = "neotales-migration-postgres"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79548a908f6eb584dd5fbc1ba77a882ccdf7c749ab634bcb430ed93393197f6d"
+checksum = "04474f3db194340959008bffb477940458cf4bdbc81858bc95ad28d8c0975216"
 dependencies = [
  "neotales-dbapi",
  "neotales-migration",
- "sha2 0.11.3",
+ "sha2",
  "thiserror",
  "tokio",
 ]
 
 [[package]]
 name = "neotales-migration-sqlite"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce81692a39ff19cbe48a1d8ab04a8d7d3cf5d40cf67bf4a23a3dad867a2f9db"
+checksum = "b2fe2e97afb35ded467ac5edf18967dd87cf5b16d2f8186a8f61d86a8a02d950"
 dependencies = [
  "neotales-dbapi",
  "neotales-dbapi-sqlite",
@@ -3458,38 +3455,36 @@ dependencies = [
 
 [[package]]
 name = "neotales-mysql-wire"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e179c1b9e3262cd9248567e80b8d565b08ff61d1dc9fec58af93374537ae934b"
+checksum = "0e7c29e758c58709e60581b521a5b5abd146844e4cc47855677a40c3468d3020"
 dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "neotales-dbapi",
  "neotales-dbapi-tls",
- "sha2 0.11.3",
+ "sha2",
  "tokio",
  "zeroize",
 ]
 
 [[package]]
 name = "neotales-notification-sinks"
-version = "0.0.0-alpha.2"
+version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d65e1aa5bfa23cf5e4d1a9c6e5ab553b91497e92e41c57be5e116d676f03c7c"
+checksum = "436fed2c04ce1e0b3406926ed2805947416beadc8df83268821f56b3825d18d2"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "getrandom 0.4.4",
  "hex",
- "hmac 0.12.1",
+ "hmac 0.13.0",
  "http",
- "neotales-resilience-http 0.0.0-alpha.2",
- "neotales-retry 0.0.0-alpha.2",
- "reqwest 0.12.28",
+ "neotales-resilience-http",
+ "neotales-retry",
+ "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "thiserror",
+ "sha2",
  "time",
  "tokio",
  "tracing",
@@ -3503,16 +3498,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330d5b6145160e43485e2316b7bdcd3aa6f89c4427531f8bcea95c79f5c90f93"
 dependencies = [
- "neotales-retry 0.1.0",
-]
-
-[[package]]
-name = "neotales-resilience-http"
-version = "0.0.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66edc9b6be98240408ca48fbd126bd627d5481c62deb77ac5447fe861d8b31d5"
-dependencies = [
- "http",
+ "neotales-retry",
 ]
 
 [[package]]
@@ -3526,21 +3512,15 @@ dependencies = [
 
 [[package]]
 name = "neotales-retry"
-version = "0.0.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "620c549f75d1c9fe0494f69cc228db787cd255383cd30a71eecfbf989531c9db"
-
-[[package]]
-name = "neotales-retry"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df16144f483b12768f1bb3aef32eaaa887dd0ca2df78ec6de9c79c586289df6d"
 
 [[package]]
 name = "neotales-tokio-postgres"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f487a0c7bfd6d816ae318014606fd0bb9b4249ab89d4c497183b9f5428714c15"
+checksum = "058557bd7d96e5a3a3267b5a76d6475ac8089a17e81f5051deeeaed522af00aa"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -3564,9 +3544,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-vaults"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6692131b113d5a8eebb4f8d0b3d8f87fbde95ae1064c31e109284596d4cbae0"
+checksum = "8039ae1923c7e5302701bcb491cbd9906aacfc4a7b4e4f98731df548419fe642"
 dependencies = [
  "base64 0.23.1",
  "crc32c",
@@ -3574,11 +3554,11 @@ dependencies = [
  "hmac 0.13.0",
  "libc",
  "neotales-resilience",
- "neotales-retry 0.1.0",
+ "neotales-retry",
  "percent-encoding",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "time",
  "ureq",
  "url",
@@ -3604,7 +3584,7 @@ dependencies = [
  "p521",
  "pkcs1",
  "rsa",
- "sha2 0.11.3",
+ "sha2",
  "shake",
  "subtle",
  "time",
@@ -3846,7 +3826,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3860,7 +3840,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3874,7 +3854,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -3918,7 +3898,7 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac 0.13.0",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -4152,7 +4132,7 @@ dependencies = [
  "md-5",
  "memchr",
  "rand 0.10.5",
- "sha2 0.11.3",
+ "sha2",
  "stringprep",
 ]
 
@@ -4302,6 +4282,7 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
@@ -4488,44 +4469,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tower 0.5.3",
- "tower-http 0.6.11",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "webpki-roots",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -4545,6 +4488,7 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "pin-project-lite",
+ "quinn",
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
@@ -4555,7 +4499,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "tower 0.5.3",
+ "tower",
  "tower-http 0.6.11",
  "tower-service",
  "url",
@@ -4615,7 +4559,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "spki",
  "zeroize",
@@ -4808,15 +4752,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "same-file"
-version = "1.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
-dependencies = [
- "winapi-util",
-]
-
-[[package]]
 name = "saphyr"
 version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4859,7 +4794,7 @@ dependencies = [
  "cfg-if",
  "pbkdf2",
  "salsa20",
- "sha2 0.11.3",
+ "sha2",
 ]
 
 [[package]]
@@ -5050,17 +4985,6 @@ name = "sha1_smol"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
 
 [[package]]
 name = "sha2"
@@ -5611,21 +5535,6 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"
-version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8fa9be0de6cf49e536ce1851f987bd21a43b771b09473c3549a6c853db37c1c"
-dependencies = [
- "futures-core",
- "futures-util",
- "pin-project",
- "pin-project-lite",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
@@ -5652,7 +5561,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
  "url",
@@ -6011,7 +5920,7 @@ dependencies = [
  "p256",
  "pem-rfc7468",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "rpassword",
  "rustls",
  "serde",
@@ -6056,13 +5965,13 @@ dependencies = [
  "hmac 0.13.0",
  "libc",
  "neotales-age",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "security-framework",
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "tempfile",
  "time",
@@ -6099,7 +6008,7 @@ dependencies = [
  "sec1",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "spki",
  "subtle",
  "time",
@@ -6120,7 +6029,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "tempfile",
  "tokio",
@@ -6151,11 +6060,11 @@ dependencies = [
  "neotales-dbapi",
  "neotales-x509",
  "quick-xml 0.42.0",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "time",
  "tokio",
  "url",
@@ -6171,12 +6080,11 @@ name = "vaelguard-migrations"
 version = "0.0.0-alpha.0"
 dependencies = [
  "neotales-dbapi",
- "neotales-dbapi-postgres",
  "neotales-dbapi-sqlite",
  "neotales-migration",
  "neotales-migration-postgres",
  "neotales-migration-sqlite",
- "sha2 0.11.3",
+ "sha2",
  "tempfile",
  "tokio",
  "vaelx-audit-sink-dbapi",
@@ -6194,7 +6102,7 @@ dependencies = [
  "p256",
  "rcgen",
  "rustls-pki-types",
- "sha2 0.11.3",
+ "sha2",
  "time",
  "vaelguard-core",
  "vaelguard-seal",
@@ -6211,10 +6119,10 @@ dependencies = [
  "hmac 0.13.0",
  "neotales-vaults",
  "percent-encoding",
- "reqwest 0.13.5",
+ "reqwest",
  "rustls",
  "serde",
- "sha2 0.11.3",
+ "sha2",
  "tempfile",
  "time",
  "tokio",
@@ -6258,7 +6166,7 @@ dependencies = [
  "rsa",
  "sec1",
  "sha1 0.11.0",
- "sha2 0.11.3",
+ "sha2",
  "spki",
  "subtle",
  "tempfile",
@@ -6306,20 +6214,20 @@ dependencies = [
  "neotales-vaults",
  "neotales-x509",
  "rcgen",
- "reqwest 0.13.5",
+ "reqwest",
  "ring",
  "rsa",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "subtle",
  "tempfile",
  "time",
  "tokio",
  "tokio-rustls",
- "tower 0.5.3",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -6362,7 +6270,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "syn 2.0.119",
  "tempfile",
  "time",
@@ -6389,9 +6297,9 @@ checksum = "a068db0797da1f9b5cbd08d81296120bf06c882df23c136fa3ed8c1edf26bfae"
 dependencies = [
  "async-trait",
  "hex",
- "neotales-retry 0.1.0",
+ "neotales-retry",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tokio",
  "uuid",
  "vaelx-audit-core",
@@ -6619,13 +6527,13 @@ dependencies = [
  "http",
  "laravel-rust",
  "neotales-resilience",
- "neotales-resilience-http 0.1.0",
- "neotales-retry 0.1.0",
- "reqwest 0.13.5",
+ "neotales-resilience-http",
+ "neotales-retry",
+ "reqwest",
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "sha2",
  "tokio",
 ]
 
@@ -6646,16 +6554,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "walkdir"
-version = "2.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
-dependencies = [
- "same-file",
- "winapi-util",
-]
 
 [[package]]
 name = "want"
@@ -6918,15 +6816,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
 
 [[package]]
-name = "winapi-util"
-version = "0.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "winapi-x86_64-pc-windows-gnu"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6937,6 +6826,12 @@ name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
 
 [[package]]
 name = "windows-link"

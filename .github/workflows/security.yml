@@ -59,23 +59,18 @@ jobs:
 
       - name: Audit root workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)
         run: |
-          # Upstream neotales-dbapi-tls 0.0.0-alpha.4 (via MySQL/PostgreSQL adapters)
-          # pulls rustls-pemfile 2.2.0
-          # (RUSTSEC-2025-0134, unmaintained). vaelguard-server uses rustls-pki-types directly.
-          # neotales-dbapi-d1 0.0.0-alpha.4 -> worker 0.9.0 pulls chrono 0.4.45
+          # neotales-dbapi-d1 -> worker 0.9.0 pulls chrono 0.4.45
           # on wasm32 (RUSTSEC-2026-0543, unmaintained); vaelguard uses time.
-          cargo audit -f Cargo.lock -D warnings --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543
+          cargo audit -f Cargo.lock -D warnings --ignore RUSTSEC-2026-0543
 
       - name: Audit fuzz workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)
-        run: cargo audit -f fuzz/Cargo.lock -D warnings --ignore RUSTSEC-2025-0134 --ignore RUSTSEC-2026-0543
+        run: cargo audit -f fuzz/Cargo.lock -D warnings --ignore RUSTSEC-2026-0543
 
       - name: Audit desktop workspace lockfile (deny vulnerabilities, yanked, unsound, and new warnings)
         run: |
           # Upstream accesskit_unix (via Rune) still pulls zbus 5 -> zvariant/zbus_names
-          # (RUSTSEC-2026-0370/0371/0372) and neotales-dbapi-tls pulls rustls-pemfile 2.2.0
-          # (RUSTSEC-2025-0134), all unmaintained with no upstream fix yet.
+          # (RUSTSEC-2026-0370/0371/0372), all unmaintained with no upstream fix yet.
           cargo audit -f desktop/Cargo.lock -D warnings \
-            --ignore RUSTSEC-2025-0134 \
             --ignore RUSTSEC-2026-0543 \
             --ignore RUSTSEC-2026-0370 \
             --ignore RUSTSEC-2026-0371 \
@@ -86,7 +81,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

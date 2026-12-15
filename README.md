@@ -81,7 +81,8 @@ is present, but native server startup fails closed: D1 requires a Workers
 Schemas and migrations are 100% pure Rust and DB-agnostic, rendered to each
 dialect by Rust blueprints and tracked by dialect-native migration backends
 (no SQL migration files). SQLite/PostgreSQL retain additional database triggers.
-DBAPI/migration 0.1.1, auth/audit/Laravel-DBAPI 0.1.0 are the current
+DBAPI/migration 0.1.2, notification sinks 0.1.0, vaults 0.1.1, and
+auth/audit/Laravel-DBAPI 0.1.0 are the current
 baseline; [schema compatibility](server/SCHEMA.md) documents upstream
 bootstrap plans, frozen ledger SQL, remaining vault renderer requirements, and
 transitive advisory status. Application TLS selects ring, but upstream rustls

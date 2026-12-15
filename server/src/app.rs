@@ -22,7 +22,7 @@ use laravel::foundation::ServiceProvider;
 use neotales_config::Value as ConfigValue;
 use neotales_dbapi::{Pool as DbPool, SqlitePool};
 use neotales_dbapi_sqlite::{SqliteConfig, SqlitePoolProvider};
-use neotales_notification_sinks::AlertHandle;
+use neotales_notification_sinks::{AlertDispatcher, AlertHandle};
 use vaelguard_core::api::DbModeDto;
 use vaelguard_core::{KeyBytes, StoreKind, VaultStore};
 use vaelguard_store::postgres::{
@@ -171,6 +171,7 @@ pub struct VaultServiceProvider {
     vault_state: VaultServerState,
     audit_pipeline: Arc<AuditPipeline>,
     alert_handle: AlertHandle,
+    alert_dispatcher: Arc<AlertDispatcher>,
 }
 
 impl std::fmt::Debug for VaultServiceProvider {
@@ -188,11 +189,13 @@ impl VaultServiceProvider {
         vault_state: VaultServerState,
         audit_pipeline: Arc<AuditPipeline>,
         alert_handle: AlertHandle,
+        alert_dispatcher: Arc<AlertDispatcher>,
     ) -> Self {
         Self {
             vault_state,
             audit_pipeline,
             alert_handle,
+            alert_dispatcher,
         }
     }
 }
@@ -202,6 +205,7 @@ impl ServiceProvider for VaultServiceProvider {
         app.instance(self.vault_state.clone());
         app.instance(Arc::clone(&self.audit_pipeline));
         app.instance(self.alert_handle.clone());
+        app.instance(Arc::clone(&self.alert_dispatcher));
 
         // `vaelguard`'s own `host_allowlist` layer enforces exact host:port matching
         // (`421 Misdirected Request` / `400 Bad Request`), so disable Laravel's `TrustHosts`
@@ -701,7 +705,7 @@ async fn open_postgres_stores(
     // DB-agnostic modules (`vg_system_bootstrap`, `vaelx_audit_events`).
     vaelx_auth_store_postgres::migrate_with_modules_and_ledger(
         &auth_pg_pool,
-        AuthModules::all(),
+        AuthModules::all().with_passkeys(false),
         AUTH_MIGRATION_LEDGER,
     )
     .await
@@ -804,28 +808,28 @@ async fn open_network_stores(
                 .ok_or_else(|| startup_query_failure("mysql.auth_pool", "MissingProvider"))?;
             vaelx_auth_store_mysql::migrate_with_modules_on_ledger(
                 pool.as_ref(),
-                AuthModules::all(),
+                AuthModules::all().with_passkeys(false),
                 AUTH_MIGRATION_LEDGER,
             )
             .await
             .map_err(|error| startup_mysql_auth_failure(&error))?;
             SharedAuthStore(Arc::new(vaelx_auth_store_mysql::MySqlStore::with_modules(
                 pool,
-                AuthModules::all(),
+                AuthModules::all().with_passkeys(false),
             )))
         }
         SqlDialect::Mssql => {
             let pool = manager.mssql_pool(None).ok_or(StartupError::Query)?;
             vaelx_auth_store_mssql::migrate_with_modules_and_ledger(
                 pool.as_ref(),
-                AuthModules::all(),
+                AuthModules::all().with_passkeys(false),
                 AUTH_MIGRATION_LEDGER,
             )
             .await
             .map_err(|_| StartupError::Query)?;
             SharedAuthStore(Arc::new(vaelx_auth_store_mssql::MssqlStore::with_modules(
                 pool,
-                AuthModules::all(),
+                AuthModules::all().with_passkeys(false),
             )))
         }
         _ => return Err(StartupError::Query),
@@ -1006,8 +1010,9 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
     };
 
     let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool));
-    let alert_handle = build_alert_handle_from_config(settings.alerts())
+    let (alert_handle, alert_dispatcher) = build_alert_handle_from_config(settings.alerts())
         .map_err(|_| StartupError::Key("invalid alert sink configuration"))?;
+    let alert_dispatcher = Arc::new(alert_dispatcher);
     let trusted_proxies = Arc::new(
         TrustedProxySet::parse_list(settings.trusted_proxies())
             .map_err(|_| StartupError::Key("invalid trusted_proxies CIDR configuration"))?,
@@ -1099,10 +1104,15 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
 
     let config_bridge = build_config_bridge(&settings, opened.db_mode, opened.auth_dialect);
 
+    let auth_modules = if opened.auth_dialect == SqlDialect::Sqlite {
+        AuthModules::all()
+    } else {
+        AuthModules::all().with_passkeys(false)
+    };
     let mut vael_auth_cfg = auth_config
         .tenant_id(opened.tenant)
         .migration_ledger(AUTH_MIGRATION_LEDGER)
-        .modules(AuthModules::all())
+        .modules(auth_modules)
         .cookie_secure(settings.cookie_secure())
         .allowed_origins(settings.allowed_origins().iter().cloned())
         .api_keys(API_KEY_PREFIX)
@@ -1118,7 +1128,8 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
             .csrf_cookie("__Host-neotales.csrf");
     }
 
-    let vault_provider = VaultServiceProvider::new(vault_state, audit_pipeline, alert_handle);
+    let vault_provider =
+        VaultServiceProvider::new(vault_state, audit_pipeline, alert_handle, alert_dispatcher);
 
     let app = Application::configure()
         .with_neotales_config(config_bridge)
@@ -1145,6 +1156,8 @@ pub struct BuiltApp {
     pub audit_pipeline: Arc<AuditPipeline>,
     /// Non-blocking alert dispatcher handle (drained with bounded deadline on shutdown).
     pub alert_handle: AlertHandle,
+    /// Alert dispatcher lifecycle guard retained until server shutdown.
+    pub alert_dispatcher: Arc<AlertDispatcher>,
     /// Parsed trusted-proxy CIDR set shared across rate limiting and request metadata extraction.
     pub trusted_proxies: Arc<TrustedProxySet>,
 }
@@ -1168,6 +1181,7 @@ pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupErr
         .map_err(|_| StartupError::Query)?;
     let audit_pipeline = (*laravel_app.resolve::<Arc<AuditPipeline>>().await).clone();
     let alert_handle = (*laravel_app.resolve::<AlertHandle>().await).clone();
+    let alert_dispatcher = (*laravel_app.resolve::<Arc<AlertDispatcher>>().await).clone();
     let trusted_proxies = Arc::clone(&vault_state.trusted_proxies);
     let rate_limit_state = RateLimitState::new(
         &rate_limit_settings,
@@ -1211,6 +1225,7 @@ pub async fn app_with_handles(settings: Settings) -> Result<BuiltApp, StartupErr
         vault_state,
         audit_pipeline,
         alert_handle,
+        alert_dispatcher,
         trusted_proxies,
     })
 }

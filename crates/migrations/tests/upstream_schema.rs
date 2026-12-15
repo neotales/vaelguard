@@ -1,4 +1,4 @@
-//! Executable compatibility boundaries for neotales-dbapi schema 0.1.1.
+//! Executable compatibility boundaries for neotales-dbapi schema 0.1.2.
 //!
 //! Keep these canaries alongside the local vault renderer so a later upstream
 //! upgrade can make its removal an explicit, tested decision.

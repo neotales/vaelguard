@@ -14,7 +14,8 @@ use async_trait::async_trait;
 use neotales_dbapi::Pool;
 use neotales_notification_sinks::sinks::webhook::{WebhookConfig, WebhookSink};
 use neotales_notification_sinks::{
-    AlertEvent, AlertHandle, AlertRouter, LogSink, Severity, SinkRule,
+    AlertDispatcher, AlertEvent, AlertHandle, AlertRouter, DispatcherConfig, LogSink, Severity,
+    SinkRule,
 };
 use serde::Serialize;
 use subtle::ConstantTimeEq as _;
@@ -123,7 +124,7 @@ fn parse_severity(raw: &str) -> Severity {
 /// # Panics
 /// Never panics in practice: the default log-only alert configuration has no fallible sinks.
 #[must_use]
-pub fn build_alert_handle() -> AlertHandle {
+pub fn build_alert_handle() -> (AlertHandle, AlertDispatcher) {
     build_alert_handle_from_config(&AlertsSettings::default())
         .expect("default alert settings always construct cleanly")
 }
@@ -136,17 +137,20 @@ pub fn build_alert_handle() -> AlertHandle {
 /// # Errors
 /// Returns an error string if a configured webhook sink cannot be constructed or its
 /// referenced `signing_secret_env` variable is empty/missing.
-pub fn build_alert_handle_from_config(settings: &AlertsSettings) -> Result<AlertHandle, String> {
+pub fn build_alert_handle_from_config(
+    settings: &AlertsSettings,
+) -> Result<(AlertHandle, AlertDispatcher), String> {
     let mut router = AlertRouter::new()
         .with_dedupe_window(Duration::from_secs(settings.dedupe_window_secs.max(1)))
         .with_rule(
-            SinkRule::new(Arc::new(LogSink::new("vaelguard-log")))
+            SinkRule::new(LogSink::new("vaelguard-log"))
                 .min_severity(parse_severity(&settings.min_log_severity)),
         );
 
     for wh in &settings.webhooks {
-        let mut cfg = WebhookConfig::new(&wh.url).with_name(&wh.name);
-        cfg.timeout_secs = wh.timeout_secs.clamp(1, 60);
+        let mut cfg = WebhookConfig::new(&wh.url)
+            .with_name(&wh.name)
+            .with_timeout_secs(wh.timeout_secs.clamp(1, 60));
         if let Some(env_name) = &wh.signing_secret_env {
             let secret = Zeroizing::new(
                 std::env::var(env_name)
@@ -159,12 +163,13 @@ pub fn build_alert_handle_from_config(settings: &AlertsSettings) -> Result<Alert
         }
         let sink = WebhookSink::new(cfg)
             .map_err(|e| format!("failed to build webhook sink '{}': {e}", wh.name))?;
-        router = router.with_rule(
-            SinkRule::new(Arc::new(sink)).min_severity(parse_severity(&wh.min_severity)),
-        );
+        router =
+            router.with_rule(SinkRule::new(sink).min_severity(parse_severity(&wh.min_severity)));
     }
 
-    Ok(Arc::new(router).spawn_dispatcher(256))
+    Arc::new(router)
+        .spawn_dispatcher(DispatcherConfig::new().with_queue_capacity(256))
+        .map_err(|_| "invalid alert dispatcher configuration".to_owned())
 }
 
 /// Emit a non-blocking security alert through `handle` without leaking secret material.

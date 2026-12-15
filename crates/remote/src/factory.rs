@@ -330,7 +330,7 @@ mod tests {
             provider: "gcp".into(),
             endpoint: String::new(),
             project: Some("test-project".into()),
-            credential_env: Some("HOME".into()),
+            credential_env: Some("CARGO_PKG_NAME".into()),
             ..ProviderSettings::default()
         };
         assert!(matches!(settings.client(), Err(RemoteError::Invalid)));

@@ -202,7 +202,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d vaelguard_test"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -215,7 +215,7 @@ jobs:
         with:
           toolchain: "1.100.0"
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.90.16
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-postgres
 
@@ -257,7 +257,7 @@ jobs:
         ports:
           - 3306:3306
         options: >-
-          --health-cmd "mysqladmin ping -h 127.0.0.1 -u root -pvaelguard"
+          --health-cmd "mysqladmin ping --protocol=TCP -h 127.0.0.1 -u root -pvaelguard"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20

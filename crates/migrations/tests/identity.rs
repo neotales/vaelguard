@@ -1,6 +1,6 @@
 //! SQL and metadata identity pinned before migration consolidation at ea3e828.
 //!
-//! neotales-migration 0.1.1 redacts raw SQL in `Migration`'s `Debug`; its
+//! neotales-migration 0.1.2 redacts raw SQL in `Migration`'s `Debug`; its
 //! representation still pins every dialect's version, name, checksum, fingerprint,
 //! and managed-object list. Explicit SQL digests below separately catch SQL drift.
 

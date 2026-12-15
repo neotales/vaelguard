@@ -11,7 +11,7 @@ description = "Shared portable schema definitions and migration drivers for vael
 [features]
 default = []
 sqlite = ["dep:neotales-dbapi-sqlite", "dep:neotales-migration-sqlite"]
-postgres = ["dep:neotales-dbapi-postgres", "dep:neotales-migration-postgres"]
+postgres = ["dep:neotales-migration-postgres"]
 server = ["dep:vaelx-laravel-dbapi", "dep:vaelx-audit-sink-dbapi"]
 
 [dependencies]
@@ -19,7 +19,6 @@ neotales-dbapi.workspace = true
 neotales-migration.workspace = true
 neotales-dbapi-sqlite = { workspace = true, optional = true }
 neotales-migration-sqlite = { workspace = true, optional = true }
-neotales-dbapi-postgres = { workspace = true, optional = true }
 neotales-migration-postgres = { workspace = true, optional = true }
 vaelx-laravel-dbapi = { workspace = true, default-features = false, optional = true }
 vaelx-audit-sink-dbapi = { workspace = true, default-features = false, optional = true }

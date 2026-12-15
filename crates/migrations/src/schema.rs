@@ -1,7 +1,7 @@
 //! DB-agnostic Rust schema & table blueprint builder rendering dialect-native DDL across
 //! SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
 //!
-//! Upstream schema 0.1.1 ships `IndexColumn::prefix` and
+//! Upstream schema 0.1.2 ships `IndexColumn::prefix` and
 //! `PartialIndexFallback::DropPredicateNonUnique`. This local renderer remains
 //! to preserve frozen v1 vault migration SQL and ledger checksums across existing
 //! databases. See `server/SCHEMA.md` and `tests/upstream_schema.rs`.

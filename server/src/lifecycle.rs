@@ -98,7 +98,7 @@ pub async fn run_graceful_shutdown(
         },
     )
     .with_source("vaelguard-server");
-    let _ = tokio::time::timeout(alert_deadline, built.alert_handle.dispatch_now(&event)).await;
+    let _ = tokio::time::timeout(alert_deadline, built.alert_handle.dispatch_now(event)).await;
 }
 
 /// Boot and serve `vaelguard-server` using a validated [`ServerConfig`] and explicit `shutdown`
