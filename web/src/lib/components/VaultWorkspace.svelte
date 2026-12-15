@@ -8,14 +8,18 @@
 	import * as Card from '#lib/components/ui/card/index.js';
 	import * as Empty from '#lib/components/ui/empty/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { ChevronDown, ChevronRight } from '@lucide/svelte';
+	import { buildGroupTree, humanize, type GroupTreeNode } from '#lib/hierarchy';
 	import {
 		describeVaultError,
 		isLockedError,
 		isUnauthorizedError,
 		listAllItems,
+		listFolders,
 		listTypedSecrets,
 		type SecretDetailDto,
 		type SecretSummaryDto,
+		type FolderDto,
 		type VaultDto,
 		type VaultSecretKind
 	} from '#lib/vault-api';
@@ -73,6 +77,9 @@
 
 	let secrets = $state<SecretSummaryDto[]>([]);
 	let allVaultSecrets = $state<SecretSummaryDto[]>([]);
+	let folders = $state<FolderDto[]>([]);
+	let selectedGroup = $state('');
+	let expandedGroups = $state<string[]>([]);
 	let loadingSecrets = $state(false);
 	let secretsError = $state<string | null>(null);
 
@@ -82,15 +89,33 @@
 	let editDetail = $state<SecretDetailDto | null>(null);
 
 	const selectedVault = $derived(vaults.find((v) => v.id === selectedVaultId) ?? null);
-	const selectedSecret = $derived(secrets.find((i) => i.id === selectedSecretId) ?? null);
+	const groupTree = $derived(buildGroupTree(folders, allVaultSecrets));
+	const visibleSecrets = $derived(
+		secrets.filter((item) => !selectedGroup || item.path.startsWith(`${selectedGroup}/`))
+	);
+	const selectedSecret = $derived(visibleSecrets.find((i) => i.id === selectedSecretId) ?? null);
 	const availableKeys = $derived(
 		allVaultSecrets.filter((i) => i.secret_kind === 'key' && i.deleted_at === null)
 	);
+
+	$effect(() => {
+		void selectedVaultId;
+		selectedGroup = '';
+		expandedGroups = [];
+	});
+
+	$effect(() => {
+		function contains(nodes: GroupTreeNode[], path: string): boolean {
+			return nodes.some((node) => node.path === path || contains(node.children, path));
+		}
+		if (selectedGroup && !contains(groupTree, selectedGroup)) selectedGroup = '';
+	});
 
 	async function loadSecrets() {
 		if (!selectedVault || locked) {
 			secrets = [];
 			allVaultSecrets = [];
+			folders = [];
 			return;
 		}
 		loadingSecrets = true;
@@ -106,12 +131,14 @@
 					: kindFilter === 'ssh_keys' || kindFilter === 'age_keys' || kindFilter === 'other_keys'
 						? 'key'
 						: kindFilter;
-			const [rawFiltered, full] = await Promise.all([
+			const [rawFiltered, full, loadedFolders] = await Promise.all([
 				apiKind === null
 					? listAllItems(selectedVault.id, opts)
 					: listTypedSecrets(selectedVault.id, apiKind, opts),
-				listAllItems(selectedVault.id, { include_deleted: false })
+				listAllItems(selectedVault.id, { include_deleted: false }),
+				listFolders(selectedVault.id)
 			]);
+			folders = loadedFolders;
 			const filtered =
 				kindFilter === 'ssh_keys'
 					? rawFiltered.filter((s) => s.key_usage === 'ssh')
@@ -193,6 +220,7 @@
 		{isAdmin}
 		onselect={(v: VaultDto) => {
 			selectedSecretId = null;
+			selectedGroup = '';
 			onselectvault(v.id);
 		}}
 		oncreated={(v: VaultDto) => {
@@ -316,6 +344,19 @@
 					{#if secretsError}
 						<p class="text-sm text-destructive" role="alert">{secretsError}</p>
 					{/if}
+					<div aria-label="Entry groups" class="text-sm">
+						<button
+							type="button"
+							aria-current={!selectedGroup ? 'true' : undefined}
+							class="rounded-md border-l-2 px-2 py-1 text-left {selectedGroup === ''
+								? 'border-primary bg-primary/5 font-semibold text-foreground'
+								: 'border-transparent hover:bg-muted/40'}"
+							onclick={() => (selectedGroup = '')}
+						>
+							All entries ({allVaultSecrets.length})
+						</button>
+						{@render groups(groupTree)}
+					</div>
 				</Card.Content>
 			</Card.Root>
 
@@ -332,6 +373,9 @@
 								: kindFilter}
 						editDetail={formMode === 'edit' ? editDetail : null}
 						{availableKeys}
+						{groupTree}
+						items={allVaultSecrets}
+						initialGroup={selectedGroup}
 						onclose={() => {
 							formMode = 'closed';
 							editDetail = null;
@@ -347,16 +391,16 @@
 			<div class="grid min-w-0 gap-4 xl:grid-cols-[minmax(240px,340px)_1fr]">
 				<Card.Root class="h-fit min-w-0">
 					<Card.Header class="pb-2">
-						<Card.Title class="text-sm">Entries ({secrets.length})</Card.Title>
+						<Card.Title class="text-sm">Entries ({visibleSecrets.length})</Card.Title>
 					</Card.Header>
 					<Card.Content class="min-w-0">
 						{#if loadingSecrets}
 							<p class="text-xs text-muted-foreground">Loading entries…</p>
-						{:else if secrets.length === 0}
+						{:else if visibleSecrets.length === 0}
 							<p class="text-xs text-muted-foreground">No matching entries in this vault.</p>
 						{:else}
 							<ul class="flex min-w-0 flex-col gap-1.5">
-								{#each secrets as secret (secret.id)}
+								{#each visibleSecrets as secret (secret.id)}
 									{@const active = secret.id === selectedSecretId}
 									<li class="min-w-0">
 										<button
@@ -377,9 +421,9 @@
 												</span>
 												<Badge variant="outline" class="text-[10px]">
 													{#if secret.secret_kind === 'key' && (secret.key_kind || secret.key_usage)}
-														key · {secret.key_kind ?? secret.key_usage}
+														Key · {humanize(secret.key_kind ?? secret.key_usage ?? '')}
 													{:else}
-														{secret.secret_kind}
+														{humanize(secret.secret_kind)}
 													{/if}
 												</Badge>
 											</div>
@@ -436,3 +480,42 @@
 		{/if}
 	</section>
 </div>
+
+{#snippet groups(nodes: GroupTreeNode[])}
+	{#if nodes.length}
+		<ul class="ml-3 border-l border-[var(--vael-border-subtle)] pl-2">
+			{#each nodes as node (node.path)}
+				<li>
+					<div class="flex items-center gap-1">
+						{#if node.children.length}
+							<button
+								type="button"
+								aria-label={`${expandedGroups.includes(node.path) ? 'Collapse' : 'Expand'} ${node.name}`}
+								aria-expanded={expandedGroups.includes(node.path)}
+								onclick={() =>
+									(expandedGroups = expandedGroups.includes(node.path)
+										? expandedGroups.filter((p) => p !== node.path)
+										: [...expandedGroups, node.path])}
+							>
+								{#if expandedGroups.includes(node.path)}<ChevronDown
+										class="size-4"
+									/>{:else}<ChevronRight class="size-4" />{/if}
+							</button>
+						{/if}
+						<button
+							type="button"
+							aria-current={selectedGroup === node.path ? 'true' : undefined}
+							class="rounded-md border-l-2 px-2 py-1 text-left {selectedGroup === node.path
+								? 'border-primary bg-primary/5 font-semibold text-foreground'
+								: 'border-transparent hover:bg-muted/40'}"
+							onclick={() => (selectedGroup = node.path)}
+						>
+							{node.name} ({node.count})
+						</button>
+					</div>
+					{#if expandedGroups.includes(node.path)}{@render groups(node.children)}{/if}
+				</li>
+			{/each}
+		</ul>
+	{/if}
+{/snippet}

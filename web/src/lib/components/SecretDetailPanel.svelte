@@ -9,6 +9,7 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Separator } from '#lib/components/ui/separator/index.js';
+	import { humanize, parseTag } from '#lib/hierarchy';
 	import {
 		copySecretToClipboard,
 		createAutoWipeTimer,
@@ -122,6 +123,7 @@
 	let errorMsg = $state<string | null>(null);
 	let noticeMsg = $state<string | null>(null);
 	let confirmPurge = $state(false);
+	let confirmTrash = $state(false);
 	let confirmRevoke = $state(false);
 
 	// Link creation state
@@ -352,6 +354,7 @@
 		hideAndWipe();
 		noticeMsg = null;
 		confirmPurge = false;
+		confirmTrash = false;
 		confirmRevoke = false;
 		void loadDetailAndVersions();
 		return () => {
@@ -428,6 +431,7 @@
 		} finally {
 			busy = false;
 			confirmPurge = false;
+			confirmTrash = false;
 		}
 	}
 
@@ -584,7 +588,7 @@
 		<div class="flex flex-wrap items-start justify-between gap-2">
 			<div class="flex min-w-0 flex-col gap-1">
 				<div class="flex flex-wrap items-center gap-2">
-					<Badge variant="outline">{secretSummary.secret_kind}</Badge>
+					<Badge variant="outline">{humanize(secretSummary.secret_kind)}</Badge>
 					<Card.Title class="min-w-0 text-base break-words">
 						{secretSummary.title ?? secretSummary.path}
 					</Card.Title>
@@ -649,15 +653,34 @@
 						</Button>
 					{/if}
 				{:else if detail}
-					<Button
-						size="sm"
-						variant="ghost"
-						class="text-destructive hover:text-destructive"
-						disabled={busy}
-						onclick={() => void handleTrashOrPurge(false)}
-					>
-						Trash
-					</Button>
+					{#if confirmTrash}
+						<Button
+							size="sm"
+							variant="destructive"
+							disabled={busy}
+							onclick={() => void handleTrashOrPurge(false)}
+						>
+							Confirm Trash
+						</Button>
+						<Button
+							size="sm"
+							variant="ghost"
+							disabled={busy}
+							onclick={() => (confirmTrash = false)}
+						>
+							Cancel
+						</Button>
+					{:else}
+						<Button
+							size="sm"
+							variant="ghost"
+							class="text-destructive hover:text-destructive"
+							disabled={busy}
+							onclick={() => (confirmTrash = true)}
+						>
+							Trash
+						</Button>
+					{/if}
 				{/if}
 			</div>
 		</div>
@@ -693,7 +716,14 @@
 						<dt class="text-muted-foreground">Tags</dt>
 						<dd class="mt-1 flex flex-wrap gap-1">
 							{#each detail.secret.tags as tag (tag)}
-								<Badge variant="secondary">{tag}</Badge>
+								{@const parsed = parseTag(tag)}
+								<Badge variant="secondary">
+									{#if 'key' in parsed}<span class="inline-flex items-center">
+											<span class="text-muted-foreground">{parsed.key}=</span><span>
+												{parsed.value}
+											</span>
+										</span>{:else}{parsed.raw}{/if}
+								</Badge>
 							{/each}
 						</dd>
 					</div>

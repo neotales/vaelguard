@@ -9,6 +9,8 @@
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { untrack } from 'svelte';
+	import { derivePath, parseTag, pathSuggestions, type GroupTreeNode } from '#lib/hierarchy';
 	import { encodeUtf8ToBase64, hexToBase64, parseOpenSshPublicKeyLine } from '#lib/secret-buffer';
 	import {
 		createLink,
@@ -37,6 +39,9 @@
 		defaultKind: VaultSecretKind;
 		editDetail?: SecretDetailDto | null;
 		availableKeys: SecretSummaryDto[];
+		groupTree: GroupTreeNode[];
+		items: SecretSummaryDto[];
+		initialGroup: string;
 		onclose: () => void;
 		onsaved: (secret: SecretSummaryDto, isNew: boolean) => void;
 		onlocked: () => void;
@@ -48,6 +53,9 @@
 		defaultKind,
 		editDetail = null,
 		availableKeys,
+		groupTree,
+		items,
+		initialGroup,
 		onclose,
 		onsaved,
 		onlocked,
@@ -59,9 +67,24 @@
 	// Shared metadata fields
 	let kind = $state<VaultSecretKind>('secret');
 	let path = $state('');
+	let group = $state(untrack(() => initialGroup));
+	let pathOverridden = $state(false);
 	let title = $state('');
 	let tagsInput = $state('');
 	let summary = $state('');
+	const suggestions = $derived(pathSuggestions(groupTree, items));
+	const groupPaths = $derived(suggestions.filter((value) => value.endsWith('/')));
+	const tagsPreview = $derived(
+		tagsInput
+			.split(',')
+			.map((tag) => tag.trim())
+			.filter(Boolean)
+			.map(parseTag)
+	);
+
+	$effect(() => {
+		if (!isEditing && !pathOverridden) path = derivePath(group, title);
+	});
 
 	// Secret fields
 	let secretMode = $state<'opaque' | 'kv_fields'>('opaque');
@@ -115,6 +138,7 @@
 		if (editDetail) {
 			kind = editDetail.secret.secret_kind;
 			path = editDetail.secret.path;
+			group = editDetail.secret.path.split('/').slice(0, -1).join('/');
 			title = editDetail.secret.title ?? '';
 			tagsInput = editDetail.secret.tags.join(', ');
 			summary = editDetail.secret.summary ?? '';
@@ -547,14 +571,42 @@
 				</div>
 
 				<div class="flex flex-col gap-1.5">
+					<label for="secret-group" class="text-xs font-medium">Group / Folder</label>
+					<select
+						id="secret-group"
+						bind:value={group}
+						onchange={(event) => {
+							const nextGroup = event.currentTarget.value;
+							const leaf = path.split('/').at(-1) ?? '';
+							path = [nextGroup, leaf].filter(Boolean).join('/');
+						}}
+						disabled={busy || isEditing}
+						class="h-8 rounded-lg border border-input bg-background px-2.5 text-sm"
+					>
+						<option value="">All entries (root)</option>
+						{#if isEditing && group && !groupPaths.includes(`${group}/`)}
+							<option value={group}>{group}</option>
+						{/if}
+						{#each groupPaths as groupPath (groupPath)}<option value={groupPath.slice(0, -1)}>
+								{groupPath.slice(0, -1)}
+							</option>{/each}
+					</select>
+				</div>
+				<div class="flex flex-col gap-1.5">
 					<label for="secret-path" class="text-xs font-medium">Path / Name</label>
 					<Input
 						id="secret-path"
 						bind:value={path}
+						oninput={() => (pathOverridden = true)}
+						list="secret-path-suggestions"
 						class="font-mono text-xs"
 						placeholder="prod/api/token"
 						disabled={busy}
 					/>
+					<datalist id="secret-path-suggestions">
+						{#each suggestions as suggestion (suggestion)}<option value={suggestion}
+							></option>{/each}
+					</datalist>
 				</div>
 
 				<div class="flex flex-col gap-1.5">
@@ -575,6 +627,19 @@
 						placeholder="prod, backend"
 						disabled={busy}
 					/>
+					{#if tagsPreview.length}
+						<div class="flex flex-wrap gap-1" aria-label="Tag preview">
+							{#each tagsPreview as tag, index (index)}
+								<span
+									class="rounded-md border border-[var(--vael-border-subtle)] px-2 py-0.5 text-xs"
+								>
+									{#if 'key' in tag}<span class="inline-flex items-center">
+											<span class="text-muted-foreground">{tag.key}=</span><span>{tag.value}</span>
+										</span>{:else}{tag.raw}{/if}
+								</span>
+							{/each}
+						</div>
+					{/if}
 				</div>
 			</div>
 

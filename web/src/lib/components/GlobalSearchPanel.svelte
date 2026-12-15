@@ -2,6 +2,7 @@
 	import { searchItems, type SearchHitDto } from '#lib/vault-api';
 	import { onMount } from 'svelte';
 	import { Search } from '@lucide/svelte';
+	import { humanize } from '#lib/hierarchy';
 	let query = $state('');
 	let kind = $state('');
 	let source = $state('');
@@ -167,7 +168,9 @@
 							{hit.source_name} · {hit.path}
 						</span>
 					</span>
-					<span class="shrink-0 text-xs text-muted-foreground">{hit.kind} · {hit.status}</span>
+					<span class="shrink-0 text-xs text-muted-foreground">
+						{humanize(hit.kind)}{hit.status === 'live' ? '' : ` · ${humanize(hit.status)}`}
+					</span>
 				</button>
 			</li>
 		{/each}

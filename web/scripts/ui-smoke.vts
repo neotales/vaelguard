@@ -7,7 +7,7 @@ import { setTimeout, clearTimeout } from 'node:timers';
 import { URL } from 'node:url';
 import { connectWebSocket, stopProcess } from './cdp.vts';
 import { createServer } from 'node:http';
-import { ensureDir, readFile, writeFile } from 'vael:fs';
+import { ensureDir, readFileSync, writeFile } from 'vael:fs';
 import { resolve, extname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -173,7 +173,7 @@ const server = createServer(async (req, res) => {
 				'.woff': 'font/woff'
 			}[extname(path)] ?? 'application/octet-stream'
 		);
-		res.end(await readFile(path));
+		res.end(readFileSync(path));
 	} catch (error) {
 		res.writeHead(500).end(String(error));
 	}
@@ -233,6 +233,7 @@ try {
 	const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
 	const cdp = (method, params) => send(method, params, sessionId);
 	await cdp('Runtime.enable');
+	await cdp('Page.enable');
 	async function evaluate(expression) {
 		const result = await cdp('Runtime.evaluate', {
 			expression,
@@ -243,11 +244,23 @@ try {
 		return result.result.value;
 	}
 	await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
-	await evaluate(`new Promise((resolve, reject) => {
-		let frames = 0;
-		function check() { if (document.querySelector('nav button')) resolve(); else if (++frames > 600) reject(Error('UI did not load')); else requestAnimationFrame(check); }
-		check();
-	})`);
+	async function waitForPage(expression, label) {
+		const deadline = Date.now() + 15000;
+		while (Date.now() < deadline) {
+			try {
+				if (await evaluate(expression)) return;
+			} catch {
+				// Navigation may replace the execution context between evaluations.
+			}
+			await new Promise((accept) => setTimeout(accept, 50));
+		}
+		throw new Error(`Timed out: ${label}; Runtime exceptions: ${JSON.stringify(exceptions)}`);
+	}
+	await waitForPage(
+		`location.href.startsWith('http://127.0.0.1:') && document.readyState !== 'loading'`,
+		'navigation'
+	);
+	await waitForPage(`!!document.querySelector('nav button')`, 'UI did not load');
 	await evaluate(`window.smoke = {
 		async settle() { await new Promise(r => setTimeout(r, 150)); },
 		async tab(name) { const button = [...document.querySelectorAll('nav button')].find(b => b.textContent.trim() === name); if (!button) throw Error('Missing tab '+name); button.click(); await this.settle(); },
@@ -454,11 +467,7 @@ try {
 		signedOut = true;
 		await evaluate(`localStorage.setItem('vael-theme', 'fantasy-vault')`);
 		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
-		await evaluate(`new Promise((resolve, reject) => {
-			let frames = 0;
-			function check() { if (document.body?.textContent.includes('Sign in to Vaelguard')) resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
-			check();
-		})`);
+		await waitForPage(`document.body?.textContent.includes('Sign in to Vaelguard')`, 'Sign in did not load');
 		const darkShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
 		await writeFile(resolve(directory, 'signin-dark-1440.png'), Buffer.from(darkShot.data, 'base64'));
 		await cdp('Emulation.setDeviceMetricsOverride', {
@@ -466,11 +475,7 @@ try {
 		});
 		await evaluate(`localStorage.setItem('vael-theme', 'parchment-vault')`);
 		await cdp('Page.navigate', { url: `http://127.0.0.1:${server.address().port}` });
-		await evaluate(`new Promise((resolve, reject) => {
-			let frames = 0;
-			function check() { if (document.body?.textContent.includes('Sign in to Vaelguard') && document.documentElement.dataset.vaelTheme === 'parchment-vault') resolve(); else if (++frames > 600) reject(Error('Sign in did not load')); else requestAnimationFrame(check); }
-			check();
-		})`);
+		await waitForPage(`document.body?.textContent.includes('Sign in to Vaelguard') && document.documentElement.dataset.vaelTheme === 'parchment-vault'`, 'Sign in did not load');
 		const lightShot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
 		await writeFile(resolve(directory, 'signin-light-390.png'), Buffer.from(lightShot.data, 'base64'));
 	}

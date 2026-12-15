@@ -22,7 +22,12 @@
 	const base = $derived(`${prefix}/cas/${encodeURIComponent(ca)}`);
 	const caFields = $derived<Field[]>([
 		{ name: 'name', label: 'Name' },
-		{ name: 'algorithm', label: 'Algorithm', options: ['ed25519', 'ec-p256'] },
+		{
+			name: 'algorithm',
+			label: 'Algorithm',
+			options: ['ed25519', 'ec-p256'],
+			optionLabels: { ed25519: 'Ed25519', 'ec-p256': 'EC P-256' }
+		},
 		...(!ssh
 			? [
 					{ name: 'common_name', label: 'Common name' },
@@ -193,7 +198,7 @@
 			<option value="">Choose an authority</option>{#each cas as row (text(row.id))}<option
 					value={String(row.id)}
 				>
-					{String(row.name)} · {String(row.id)}
+					{String(row.name)}
 				</option>{/each}
 		</select>
 	</label>
@@ -211,14 +216,14 @@
 		<h3>Roles</h3>
 		<ul>
 			{#each roles as role (text(role.id))}<li>
-					{String(role.name)} · {String(role.id)} · maximum TTL {String(role.max_ttl_secs)}s
+					{String(role.name)} · maximum TTL {String(role.max_ttl_secs)}s
 				</li>{/each}
 		</ul>
 		<label>
 			Issuance role <select bind:value={roleId} onchange={wipeWorkflowSecrets}>
 				<option value="">Choose a role</option>
 				{#each roles as role (text(role.id))}<option value={text(role.id)}>
-						{text(role.name)} · {text(role.id)}
+						{text(role.name)}
 					</option>{/each}
 			</select>
 		</label>

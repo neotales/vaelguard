@@ -172,15 +172,17 @@
 						await browse();
 					}}
 				/>
-				<WorkflowForm
-					title="Delete item"
-					confirm={`Delete ${path} from ${selected}?`}
-					submit={async () => {
-						hide();
-						await workflowRequest(`${itemRoute()}?kind=${kind}`, 'DELETE');
-						await browse();
-					}}
-				/>
+				{#if path}
+					<WorkflowForm
+						title="Delete item"
+						confirm={`Delete ${path} from ${selected}?`}
+						submit={async () => {
+							hide();
+							await workflowRequest(`${itemRoute()}?kind=${kind}`, 'DELETE');
+							await browse();
+						}}
+					/>
+				{/if}
 			{:else}<p>This store does not allow writes.</p>{/if}
 			{#if backend?.kind === 'kdbx_db'}
 				<WorkflowForm

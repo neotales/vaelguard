@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { humanize } from '#lib/hierarchy';
 	import { onMount } from 'svelte';
 	import { deletePasskey } from '#lib/api';
 	import {
@@ -96,7 +97,7 @@
 			<dl class="mt-3 flex flex-wrap gap-x-10 gap-y-3 text-sm">
 				<div>
 					<dt class="text-muted-foreground">Database mode</dt>
-					<dd>{systemStatus.db_mode}</dd>
+					<dd>{humanize(systemStatus.db_mode)}</dd>
 				</div>
 				{#if systemStatus.kek_id}
 					<div>
@@ -179,7 +180,7 @@
 	{#if passkeyStatus}<p role="status">{passkeyStatus}</p>{/if}
 	<ul>
 		{#each passkeys as key (text(key.credential_id))}<li>
-				{String(key.label)} · {String(key.credential_id)} · {String(key.alg)}
+				{String(key.label)} · {humanize(String(key.alg))}
 				{#if confirmingPasskey === text(key.credential_id)}
 					<span>Delete this passkey?</span>
 					<button
