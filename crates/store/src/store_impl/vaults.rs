@@ -153,11 +153,8 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_vault_meta(&mut tx).await?;
-        let existing = crate::tx_helpers::count_rows(
-            &mut tx,
-            Select::from_table("vault_scope").select(["id"]),
-        )
-        .await?;
+        let existing =
+            crate::tx_helpers::count_rows(&mut tx, Select::from_table("vault_scope")).await?;
         if existing > 0 {
             return Err(StoreError::Conflict);
         }
@@ -1307,9 +1304,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         if slot.status == KeyStatus::Active {
             let active_count = crate::tx_helpers::count_rows(
                 &mut tx,
-                Select::from_table("vault_local_unlock_slot")
-                    .select("id")
-                    .where_eq("status", "active"),
+                Select::from_table("vault_local_unlock_slot").where_eq("status", "active"),
             )
             .await?;
             if active_count <= 1 {

@@ -174,34 +174,38 @@ pub(crate) async fn purge_unreferenced_blobs_tx(
         ));
     }
     for (attachment_id, seal_id) in blobs {
+        // NOTE: fetch up to two rows instead of `fetch_first`: historical
+        // manifests legitimately match once per retained snapshot, and a
+        // one-row bounded fetch drains into an Overflow error on the
+        // second match instead of reporting existence.
         let live = tx
-            .fetch_first_query_async(
+            .fetch_all_query_async(
                 &Select::from_table("vault_attachment")
                     .select("attachment_id")
                     .where_eq("vault_id", id(vault_id).value().clone())
                     .where_eq("secret_id", id(secret_id).value().clone())
                     .where_eq("attachment_id", id(attachment_id).value().clone())
                     .where_eq("seal_id", id(seal_id).value().clone()),
-                row_limit(1),
+                row_limit(2),
             )
             .await
             .map_err(map_db_error)?;
-        if live.is_some() {
+        if !live.is_empty() {
             continue;
         }
         let hist = tx
-            .fetch_first_query_async(
+            .fetch_all_query_async(
                 &Select::from_table("vault_secret_version_attachment")
                     .select("attachment_id")
                     .where_eq("vault_id", id(vault_id).value().clone())
                     .where_eq("secret_id", id(secret_id).value().clone())
                     .where_eq("attachment_id", id(attachment_id).value().clone())
                     .where_eq("seal_id", id(seal_id).value().clone()),
-                row_limit(1),
+                row_limit(2),
             )
             .await
             .map_err(map_db_error)?;
-        if hist.is_some() {
+        if !hist.is_empty() {
             continue;
         }
         tx.execute_query_async(

@@ -61,13 +61,36 @@ impl From<StoreError> for KekRewrapError {
 }
 
 fn scope(table: &str, scope_id: Id, now: Timestamp) -> Result<Select, StoreError> {
+    // `vault_key_slot` carries no `scope_id` column (its scope is derived
+    // through the owning vault); counting it by a `scope_id` predicate would
+    // silently match zero rows on SQLite (double-quoted string fallback).
+    if table == "vault_key_slot" {
+        return Ok(Select::from_table(
+            neotales_dbapi::query::prelude::tbl("vault_key_slot").as_("s"),
+        )
+        .select(Expr::count_all().as_("cnt"))
+        .inner_join(
+            neotales_dbapi::query::prelude::tbl("vault").as_("v"),
+            neotales_dbapi::query::prelude::qcol("v", "id")
+                .eq(neotales_dbapi::query::prelude::qcol("s", "vault_id")),
+        )
+        .where_eq(
+            neotales_dbapi::query::prelude::qcol("v", "scope_id"),
+            id(scope_id).value().clone(),
+        )
+        .where_eq(
+            neotales_dbapi::query::prelude::qcol("s", "principal_kind"),
+            "server_kek",
+        )
+        .where_ne(
+            neotales_dbapi::query::prelude::qcol("s", "status"),
+            "revoked",
+        ));
+    }
     let q = Select::from_table(table)
         .select(Expr::count_all().as_("cnt"))
         .where_eq("scope_id", id(scope_id).value().clone());
     Ok(match table {
-        "vault_key_slot" => q
-            .where_eq("principal_kind", "server_kek")
-            .where_ne("status", "revoked"),
         "vault_kdbx_blob" => q.where_null("deleted_at"),
         "vault_wrapped_response" => q
             .where_null("consumed_at")
@@ -205,8 +228,41 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             check_count(&mut tx, table, scope_id, len, now).await?;
         }
         for (key, expected, cipher) in &plan.slots {
-            let q = replacement("vault_key_slot", scope_id, *key, *expected, now)?
+            // `vault_key_slot` has no `scope_id` column: resolve the owning
+            // vault through the scope join, then CAS on (vault_id, id).
+            u64_p(expected.checked_add(1).ok_or(StoreError::Invalid)?)?;
+            let vault_row = tx
+                .fetch_first_query_async(
+                    &Select::from_table(
+                        neotales_dbapi::query::prelude::tbl("vault_key_slot").as_("s"),
+                    )
+                    .select(neotales_dbapi::query::prelude::qcol("s", "vault_id"))
+                    .inner_join(
+                        neotales_dbapi::query::prelude::tbl("vault").as_("v"),
+                        neotales_dbapi::query::prelude::qcol("v", "id")
+                            .eq(neotales_dbapi::query::prelude::qcol("s", "vault_id")),
+                    )
+                    .where_eq(
+                        neotales_dbapi::query::prelude::qcol("v", "scope_id"),
+                        id(scope_id).value().clone(),
+                    )
+                    .where_eq(
+                        neotales_dbapi::query::prelude::qcol("s", "id"),
+                        id(*key).value().clone(),
+                    ),
+                    RowLimit::new(1, 256).map_err(map_db_error)?,
+                )
+                .await
+                .map_err(map_db_error)?
+                .ok_or(StoreError::Conflict)?;
+            let vault_id = crate::params::read_id(&vault_row, "vault_id")?;
+            let q = Update::table("vault_key_slot")
+                .set("row_version", col("row_version").plus(1_i64))
+                .set("updated_at", ts_p(now)?.value().clone())
                 .set("wrapped_key", bytes(cipher).value().clone())
+                .where_eq("vault_id", id(vault_id).value().clone())
+                .where_eq("id", id(*key).value().clone())
+                .where_eq("row_version", u64_p(*expected)?.value().clone())
                 .where_eq("principal_kind", "server_kek")
                 .where_ne("status", "revoked");
             apply(&mut tx, q).await?;

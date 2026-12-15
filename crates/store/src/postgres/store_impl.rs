@@ -77,6 +77,51 @@ impl PostgresVaultStore {
             .await
     }
 
+    /// Settle any prior in-flight KEK transaction (see [`crate::DbapiVaultStore::kek_recovery_barrier`]).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on failure.
+    pub async fn kek_recovery_barrier(&self) -> Result<(), StoreError> {
+        self.inner.kek_recovery_barrier().await
+    }
+
+    /// Rewrap every server-KEK-backed table in one transaction (see
+    /// [`crate::DbapiVaultStore::rewrap_all_server_kek`]).
+    ///
+    /// # Errors
+    /// Returns [`crate::ext::kek::KekRewrapError`] on failure.
+    pub async fn rewrap_all_server_kek(
+        &self,
+        scope_id: vaelguard_core::Id,
+        kek_id: &str,
+        plan: &crate::ext::kek::KekRewrap,
+        now: vaelguard_core::Timestamp,
+        audit: vaelguard_core::VaultAuditInput,
+    ) -> Result<u64, crate::ext::kek::KekRewrapError> {
+        self.inner
+            .rewrap_all_server_kek(scope_id, kek_id, plan, now, audit)
+            .await
+    }
+
+    /// Rewrap every server-KEK-backed table plus active wrapped responses in
+    /// one transaction (see [`crate::DbapiVaultStore::rewrap_all_server_kek_with_wrapped`]).
+    ///
+    /// # Errors
+    /// Returns [`crate::ext::kek::KekRewrapError`] on failure.
+    pub async fn rewrap_all_server_kek_with_wrapped(
+        &self,
+        scope_id: vaelguard_core::Id,
+        kek_id: &str,
+        plan: &crate::ext::kek::KekRewrap,
+        wrapped: &[crate::ext::kek::WrappedResponseRewrap],
+        now: vaelguard_core::Timestamp,
+        audit: vaelguard_core::VaultAuditInput,
+    ) -> Result<u64, crate::ext::kek::KekRewrapError> {
+        self.inner
+            .rewrap_all_server_kek_with_wrapped(scope_id, kek_id, plan, wrapped, now, audit)
+            .await
+    }
+
     /// Borrow the underlying [`PostgresPool`].
     #[must_use]
     pub const fn pool(&self) -> &PostgresPool {

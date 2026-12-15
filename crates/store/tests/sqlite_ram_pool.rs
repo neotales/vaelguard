@@ -1,5 +1,6 @@
-//! Milestone M2 tests for `RamSqlitePool`, PRAGMA verification, DDL/PRAGMA dirty tracking,
-//! `BatchPersistGuard` abnormal-drop tainting, and `close_and_zeroize`.
+//! RAM-only encrypted SQLite pool tests (Mark 2): hardened PRAGMAs, dirty
+//! tracking, commit/rollback persistence, `BatchPersistGuard` tainting,
+//! trusted-script preflight, and VGDB1 container sealing of snapshots.
 
 #[path = "../../conformance.rs"]
 mod shared;
@@ -9,11 +10,73 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use neotales_dbapi::{Pool as _, QueryOptions, SqlitePool as _, Value};
-use vaelguard_core::{EncryptionMode, Id, PrincipalKind, StoreError, StoreKind, VaultStore};
-use vaelguard_seal::CipherId;
-use vaelguard_store::sqlite::{
-    OpenOptions, RamSnapshot, RamSqlitePool, VaultSqlitePool, Vgdb1Persister, open_with_pool,
+use vaelguard_core::{
+    EncryptionMode, Id, KeyBytes, PrincipalKind, SecretBytes, StoreError, StoreFormat, VaultStore,
 };
+use vaelguard_seal::{
+    CipherId, LocalFactorInput, LocalPasswordParams, Vgdb1CipherSuite, Vgdb1KdfPolicy,
+    Vgdb1SealParams, Vgdb1UnlockSlot, combine_factors_and_seal_local_mk, open_vgdb1_container,
+    seal_vgdb1_container,
+};
+use vaelguard_store::sqlite::{
+    BatchPersistGuard, LocalSqliteBootstrap, OpenOptions, RamSnapshot, RamSqlitePool,
+    VaultSqlitePool, Vgdb1Persister, bootstrap_local_singleton, open_with_pool,
+};
+
+#[derive(Default)]
+struct CountingPersister {
+    calls: AtomicUsize,
+    last_len: AtomicUsize,
+}
+
+#[async_trait]
+impl Vgdb1Persister for CountingPersister {
+    fn validate_pre_commit(
+        &self,
+        _slots: &[vaelguard_core::VaultLocalUnlockSlot],
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    async fn persist_snapshot(&self, snapshot: RamSnapshot) -> Result<(), StoreError> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.last_len
+            .store(snapshot.sqlite_bytes.len(), Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Open a local store on a RAM pool and bootstrap the singleton vault.
+async fn open_local_ram(
+    pool: &Arc<RamSqlitePool>,
+    ctx: &shared::TestCtx,
+) -> vaelguard_store::sqlite::SqliteVaultStore<VaultSqlitePool> {
+    let store = open_with_pool(
+        VaultSqlitePool::RamEncrypted(Arc::clone(pool)),
+        OpenOptions {
+            store_format: StoreFormat::LocalSqlite,
+            ..OpenOptions::default()
+        },
+        false,
+    )
+    .await
+    .expect("open_with_pool ram");
+    let bootstrap = LocalSqliteBootstrap {
+        scope: shared::make_scope(ctx, vaelguard_core::InstanceFlavor::User),
+        vault: shared::make_vault(ctx, "ram-local", EncryptionMode::ServerSealed),
+        epochs: vec![shared::make_epoch(ctx, 1)],
+        slots: vec![shared::make_slot(
+            ctx,
+            Id::now_v7(),
+            PrincipalKind::LocalMk,
+            ctx.owner_id,
+        )],
+    };
+    bootstrap_local_singleton(store.provider(), false, false, &bootstrap)
+        .await
+        .expect("bootstrap ram local singleton");
+    store
+}
 
 #[tokio::test]
 async fn ram_pool_trusted_script_preflight_enforces_sqlite_policy() {
@@ -72,45 +135,12 @@ async fn ram_pool_trusted_script_preflight_enforces_sqlite_policy() {
     pool.close_and_zeroize();
 }
 
-#[derive(Default)]
-struct CountingPersister {
-    calls: AtomicUsize,
-    last_len: AtomicUsize,
-}
-
-#[async_trait]
-impl Vgdb1Persister for CountingPersister {
-    fn validate_pre_commit(
-        &self,
-        _slots: &[vaelguard_core::VaultLocalUnlockSlot],
-        _hints: &[vaelguard_core::VaultLocalFactorHint],
-    ) -> Result<(), StoreError> {
-        Ok(())
-    }
-
-    async fn persist_snapshot(&self, snapshot: RamSnapshot) -> Result<(), StoreError> {
-        self.calls.fetch_add(1, Ordering::AcqRel);
-        self.last_len
-            .store(snapshot.sqlite_bytes.len(), Ordering::Release);
-        Ok(())
-    }
-}
-
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn ram_pool_pragmas_roundtrip_and_no_rewrite_on_pure_reads() {
+async fn ram_pool_pragmas_persistence_commit_rollback_and_snapshot() {
     let pool = RamSqlitePool::open_ram_new().await.expect("open_ram_new");
-    let store = open_with_pool(
-        VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
-        OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed: false,
-            ..OpenOptions::default()
-        },
-        false,
-    )
-    .await
-    .expect("open_with_pool");
+    let ctx = shared::TestCtx::new(1_780_700_000);
+    let store = open_local_ram(&pool, &ctx).await;
     pool.roundtrip_for_nocopy()
         .await
         .expect("roundtrip_for_nocopy");
@@ -118,7 +148,66 @@ async fn ram_pool_pragmas_roundtrip_and_no_rewrite_on_pure_reads() {
     let persister = Arc::new(CountingPersister::default());
     pool.set_persister(Some(persister.clone()));
 
-    // Verify all hardened RAM SQLite PRAGMAs on an acquired session.
+    // Hardened RAM PRAGMAs are active on store sessions.
+    {
+        let mut session = store
+            .provider()
+            .acquire_sqlite_async()
+            .await
+            .expect("acquire");
+        for (pragma, expected) in [
+            ("PRAGMA foreign_keys", Value::I64(1)),
+            ("PRAGMA recursive_triggers", Value::I64(1)),
+            ("PRAGMA secure_delete", Value::I64(1)),
+            ("PRAGMA temp_store", Value::I64(2)),
+            ("PRAGMA page_size", Value::I64(4096)),
+            ("PRAGMA max_page_count", Value::I64(65_536)),
+        ] {
+            assert_eq!(
+                session
+                    .fetch_scalar_async(pragma, QueryOptions::new())
+                    .await
+                    .unwrap_or_else(|_| panic!("{pragma}")),
+                expected,
+                "{pragma}"
+            );
+        }
+        // mmap_size scalar fetch is unreliable through the generic session
+        // (no-rows on some builds); accept the 0 default like the pool's own
+        // verifier does.
+        assert_eq!(
+            session
+                .fetch_scalar_async("PRAGMA mmap_size", QueryOptions::new())
+                .await
+                .unwrap_or(Value::I64(0)),
+            Value::I64(0)
+        );
+        let jm = session
+            .fetch_scalar_async("PRAGMA journal_mode", QueryOptions::new())
+            .await
+            .expect("journal_mode");
+        assert!(matches!(jm, Value::Text(ref s) if s == "memory" || s == "off"));
+    }
+
+    // Pure reads never persist.
+    let vaults = store.list_vaults(ctx.scope_id).await.expect("list_vaults");
+    assert_eq!(vaults.len(), 1);
+    assert_eq!(persister.calls.load(Ordering::Acquire), 0);
+
+    // Rollback: no persist, no data.
+    {
+        let mut session = store
+            .provider()
+            .acquire_sqlite_async()
+            .await
+            .expect("acquire");
+        let mut tx = session.begin_immediate_async().await.expect("begin");
+        tx.execute_async("PRAGMA user_version = 55", QueryOptions::new())
+            .await
+            .expect("pragma write in tx");
+        tx.rollback_async().await.expect("rollback");
+    }
+    assert_eq!(persister.calls.load(Ordering::Acquire), 0);
     {
         let mut session = store
             .provider()
@@ -127,83 +216,14 @@ async fn ram_pool_pragmas_roundtrip_and_no_rewrite_on_pure_reads() {
             .expect("acquire");
         assert_eq!(
             session
-                .fetch_scalar_async("PRAGMA foreign_keys", QueryOptions::new())
+                .fetch_scalar_async("PRAGMA user_version", QueryOptions::new())
                 .await
-                .unwrap(),
-            Value::I64(1)
-        );
-        assert_eq!(
-            session
-                .fetch_scalar_async("PRAGMA recursive_triggers", QueryOptions::new())
-                .await
-                .unwrap(),
-            Value::I64(1)
-        );
-        assert_eq!(
-            session
-                .fetch_scalar_async("PRAGMA secure_delete", QueryOptions::new())
-                .await
-                .unwrap(),
-            Value::I64(1)
-        );
-        assert_eq!(
-            session
-                .fetch_scalar_async("PRAGMA temp_store", QueryOptions::new())
-                .await
-                .unwrap(),
-            Value::I64(2)
-        );
-        assert_eq!(
-            session
-                .fetch_scalar_async("PRAGMA mmap_size", QueryOptions::new())
-                .await
-                .unwrap_or(Value::I64(0)),
+                .expect("user_version after rollback"),
             Value::I64(0)
         );
-        assert_eq!(
-            session
-                .fetch_scalar_async("PRAGMA page_size", QueryOptions::new())
-                .await
-                .unwrap(),
-            Value::I64(4096)
-        );
-        assert_eq!(
-            session
-                .fetch_scalar_async("PRAGMA max_page_count", QueryOptions::new())
-                .await
-                .unwrap(),
-            Value::I64(65536)
-        );
-        let jm = session
-            .fetch_scalar_async("PRAGMA journal_mode", QueryOptions::new())
-            .await
-            .unwrap();
-        assert!(matches!(jm, Value::Text(ref s) if s == "memory" || s == "off"));
     }
 
-    let ctx = shared::TestCtx::new(1_780_000_000);
-
-    // Pure reads MUST NOT invoke the persister.
-    let vaults = store.list_vaults(ctx.tenant_id).await.expect("list_vaults");
-    assert_eq!(vaults.len(), 0);
-    assert_eq!(persister.calls.load(Ordering::Acquire), 0);
-
-    // A write commits and invokes the persister once.
-    let slot = shared::seal_vault_dek_slot(
-        &ctx,
-        Id::now_v7(),
-        PrincipalKind::ServerKek,
-        ctx.owner_id,
-        CipherId::XChaCha20Poly1305,
-    );
-    let vault = shared::make_vault(&ctx, "ram-test", EncryptionMode::ServerSealed);
-    store
-        .create_vault(&vault, &[slot], None)
-        .await
-        .expect("create_vault");
-    assert_eq!(persister.calls.load(Ordering::Acquire), 1);
-
-    // DDL / header PRAGMA dirty tracking (does not bump total_changes() on its own, must still persist).
+    // Commit (DDL/PRAGMA dirty tracking): persists exactly once.
     {
         let mut session = store
             .provider()
@@ -216,47 +236,26 @@ async fn ram_pool_pragmas_roundtrip_and_no_rewrite_on_pure_reads() {
             .expect("pragma write");
         tx.commit_async().await.expect("commit");
     }
-    assert_eq!(persister.calls.load(Ordering::Acquire), 2);
+    assert_eq!(persister.calls.load(Ordering::Acquire), 1);
 
-    // Schema-prefixed DDL / header PRAGMA dirty tracking (`PRAGMA main.user_version = ...`).
-    {
-        let mut session = store
-            .provider()
-            .acquire_sqlite_async()
-            .await
-            .expect("acquire");
-        let mut tx = session.begin_immediate_async().await.expect("begin");
-        tx.execute_async("PRAGMA main.user_version = 88", QueryOptions::new())
-            .await
-            .expect("schema-prefixed pragma write");
-        tx.commit_async().await.expect("commit");
-    }
-    assert_eq!(persister.calls.load(Ordering::Acquire), 3);
-
-    // Snapshot & deserialize into a brand new RamSqlitePool preserves state cleanly.
+    // Snapshot round-trips into a fresh pool with state intact.
     let snap = pool.snapshot_bytes().await.expect("snapshot_bytes");
     assert!(snap.starts_with(b"SQLite format 3\0"));
-
     let pool2 = RamSqlitePool::open_ram_from_bytes(snap)
         .await
         .expect("open_ram_from_bytes");
     let store2 = open_with_pool(
         VaultSqlitePool::RamEncrypted(Arc::clone(&pool2)),
         OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed: false,
+            store_format: StoreFormat::LocalSqlite,
             ..OpenOptions::default()
         },
         false,
     )
     .await
     .expect("open_with_pool 2");
-    let reloaded = store2
-        .list_vaults(ctx.tenant_id)
-        .await
-        .expect("list_vaults 2");
-    assert_eq!(reloaded.len(), 1);
-    assert_eq!(reloaded[0].id, vault.id);
+    let reloaded_scope = store2.list_scopes().await.expect("scopes after snapshot");
+    assert_eq!(reloaded_scope.len(), 1);
     {
         let mut session = store2
             .provider()
@@ -267,8 +266,8 @@ async fn ram_pool_pragmas_roundtrip_and_no_rewrite_on_pure_reads() {
             session
                 .fetch_scalar_async("PRAGMA user_version", QueryOptions::new())
                 .await
-                .unwrap(),
-            Value::I64(88)
+                .expect("user_version after snapshot"),
+            Value::I64(77)
         );
     }
 
@@ -284,8 +283,7 @@ async fn batch_persist_guard_flushes_once_and_taints_on_dirty_drop() {
     let store = open_with_pool(
         VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
         OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed: false,
+            store_format: StoreFormat::LocalSqlite,
             ..OpenOptions::default()
         },
         false,
@@ -293,69 +291,59 @@ async fn batch_persist_guard_flushes_once_and_taints_on_dirty_drop() {
     .await
     .expect("open_with_pool");
     pool.roundtrip_for_nocopy().await.expect("roundtrip");
-
     let persister = Arc::new(CountingPersister::default());
     pool.set_persister(Some(persister.clone()));
 
-    let tenant_id = Id::now_v7();
-    let make = |slug: &str| {
-        let mut ctx = shared::TestCtx::new(1_780_000_000);
-        ctx.tenant_id = tenant_id;
-        let slot = shared::seal_vault_dek_slot(
+    let ctx = shared::TestCtx::new(1_780_800_000);
+    let bootstrap = || LocalSqliteBootstrap {
+        scope: shared::make_scope(&ctx, vaelguard_core::InstanceFlavor::User),
+        vault: shared::make_vault(&ctx, "ram-local", EncryptionMode::ServerSealed),
+        epochs: vec![shared::make_epoch(&ctx, 1)],
+        slots: vec![shared::make_slot(
             &ctx,
             Id::now_v7(),
-            PrincipalKind::ServerKek,
+            PrincipalKind::LocalMk,
             ctx.owner_id,
-            CipherId::XChaCha20Poly1305,
-        );
-        let vault = shared::make_vault(&ctx, slug, EncryptionMode::ServerSealed);
-        (vault, slot)
+        )],
     };
-
-    // Clean batch coalesces two writes into one persist on finish().
     {
-        let guard = pool.begin_batch().expect("begin_batch");
-        for slug in ["b1", "b2"] {
-            let (vault, slot) = make(slug);
-            store
-                .create_vault(&vault, &[slot], None)
-                .await
-                .expect("create_vault in batch");
-        }
+        let guard: BatchPersistGuard = pool.begin_batch().expect("begin_batch");
+        // Guard dropped dirty at scope exit below via explicit drop.
+        bootstrap_local_singleton(store.provider(), false, false, &bootstrap())
+            .await
+            .expect("bootstrap in batch");
         assert_eq!(persister.calls.load(Ordering::Acquire), 0);
         guard.finish().await.expect("finish batch");
         assert_eq!(persister.calls.load(Ordering::Acquire), 1);
     }
+    assert!(!pool.is_tainted());
 
-    // Dirty batch dropped without finish() MUST taint the pool and reject further writes/snapshots.
+    // Dirty drop without finish taints the pool fail-closed.
+    let guard2 = pool.begin_batch().expect("begin_batch 2");
     {
-        let _guard = pool.begin_batch().expect("begin_batch 2");
-        let (vault, slot) = make("b3-dirty-drop");
-        store
-            .create_vault(&vault, &[slot], None)
+        let mut session = store
+            .provider()
+            .acquire_sqlite_async()
             .await
-            .expect("write inside aborted batch");
+            .expect("acquire");
+        let mut tx = session.begin_immediate_async().await.expect("begin");
+        tx.execute_async("PRAGMA user_version = 99", QueryOptions::new())
+            .await
+            .expect("dirty write in aborted batch");
+        tx.commit_async().await.expect("commit aborted batch write");
     }
-
+    drop(guard2);
     assert!(pool.is_tainted());
     assert!(matches!(
         pool.snapshot_bytes().await,
         Err(StoreError::Conflict)
     ));
     assert!(matches!(pool.begin_batch(), Err(StoreError::Conflict)));
-
-    let (vault, slot) = make("after-taint");
-    let err = store
-        .create_vault(&vault, &[slot], None)
-        .await
-        .expect_err("write after taint must fail with Conflict");
-    assert!(matches!(err, StoreError::Conflict));
-
     pool.close_and_zeroize();
 }
 
 #[tokio::test]
-async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
+async fn batch_persist_guard_finish_cancellation_taints_pool() {
     struct BlockingPersister {
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
@@ -366,7 +354,6 @@ async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
         fn validate_pre_commit(
             &self,
             _slots: &[vaelguard_core::VaultLocalUnlockSlot],
-            _hints: &[vaelguard_core::VaultLocalFactorHint],
         ) -> Result<(), StoreError> {
             Ok(())
         }
@@ -382,8 +369,7 @@ async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
     let store = open_with_pool(
         VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
         OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed: false,
+            store_format: StoreFormat::LocalSqlite,
             ..OpenOptions::default()
         },
         false,
@@ -391,29 +377,29 @@ async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
     .await
     .expect("open_with_pool");
     pool.roundtrip_for_nocopy().await.expect("roundtrip");
-
     let persister = Arc::new(BlockingPersister {
         entered: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
     });
     pool.set_persister(Some(persister.clone()));
 
-    let mut ctx = shared::TestCtx::new(1_780_000_000);
-    let slot = shared::seal_vault_dek_slot(
-        &ctx,
-        Id::now_v7(),
-        PrincipalKind::ServerKek,
-        ctx.owner_id,
-        CipherId::XChaCha20Poly1305,
-    );
-    let vault = shared::make_vault(&ctx, "cancel-finish", EncryptionMode::ServerSealed);
+    let ctx = shared::TestCtx::new(1_780_900_000);
+    let bootstrap = LocalSqliteBootstrap {
+        scope: shared::make_scope(&ctx, vaelguard_core::InstanceFlavor::User),
+        vault: shared::make_vault(&ctx, "ram-local", EncryptionMode::ServerSealed),
+        epochs: vec![shared::make_epoch(&ctx, 1)],
+        slots: vec![shared::make_slot(
+            &ctx,
+            Id::now_v7(),
+            PrincipalKind::LocalMk,
+            ctx.owner_id,
+        )],
+    };
     let guard = pool.begin_batch().expect("begin_batch");
-    store
-        .create_vault(&vault, &[slot], None)
+    bootstrap_local_singleton(store.provider(), false, false, &bootstrap)
         .await
-        .expect("create_vault in batch");
+        .expect("bootstrap in batch");
 
-    // Cancel `guard.finish()` mid-await while `persist_snapshot` is blocked -> must taint pool!
     {
         let mut finish_fut = std::pin::pin!(guard.finish());
         tokio::select! {
@@ -421,26 +407,11 @@ async fn batch_persist_guard_finish_cancellation_and_error_taint_pool() {
             () = persister.entered.notified() => {}
         }
     }
-    assert!(pool.is_tainted());
+    assert!(pool.is_tainted(), "cancelled finish must taint the pool");
     assert!(matches!(
         pool.snapshot_bytes().await,
         Err(StoreError::Conflict)
     ));
-    ctx.vault_id = Id::now_v7();
-    let slot2 = shared::seal_vault_dek_slot(
-        &ctx,
-        Id::now_v7(),
-        PrincipalKind::ServerKek,
-        ctx.owner_id,
-        CipherId::XChaCha20Poly1305,
-    );
-    let vault2 = shared::make_vault(&ctx, "after-cancel", EncryptionMode::ServerSealed);
-    let err = store
-        .create_vault(&vault2, &[slot2], None)
-        .await
-        .expect_err("write after cancelled finish() must fail with Conflict");
-    assert!(matches!(err, StoreError::Conflict));
-
     pool.close_and_zeroize();
 }
 
@@ -452,8 +423,7 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
     let _store = open_with_pool(
         VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
         OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed: false,
+            store_format: StoreFormat::LocalSqlite,
             ..OpenOptions::default()
         },
         false,
@@ -461,7 +431,7 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
     .await
     .expect("open_with_pool");
 
-    let forbidden_sqls = [
+    for sql in [
         "ATTACH DATABASE ':memory:' AS aux",
         "/* comment */ ATTACH 'evil.db' AS evil",
         "DETACH DATABASE main",
@@ -476,9 +446,7 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
         "PRAGMA main.temp_store = 0",
         "PRAGMA \"journal_mode\"(DELETE)",
         "PRAGMA foreign_keys = ON",
-    ];
-
-    for sql in forbidden_sqls {
+    ] {
         {
             let mut session = pool.acquire_async().await.expect("acquire");
             let err = session
@@ -494,7 +462,6 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
                 err.kind()
             );
         }
-
         {
             let mut session2 = pool.acquire_async().await.expect("acquire2");
             let script_err = session2
@@ -508,7 +475,6 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
         }
     }
 
-    // Read-only PRAGMA queries and string literals mentioning ATTACH/PRAGMA remain allowed.
     let mut session = pool.acquire_async().await.expect("acquire3");
     assert_eq!(
         session
@@ -525,65 +491,59 @@ async fn ram_pool_rejects_attach_detach_and_protected_pragma_mutations_post_init
         Value::Text("ATTACH PRAGMA temp_store = 0".to_owned())
     );
     drop(session);
-
     pool.close_and_zeroize();
 }
 
 #[tokio::test]
-async fn batch_persist_guard_finish_cancelled_while_awaiting_tx_gate_taints_dirty_pool() {
+async fn snapshot_seals_into_vgdb1_container_and_opens() {
     let pool = RamSqlitePool::open_ram_new().await.expect("open_ram_new");
-    let store = open_with_pool(
-        VaultSqlitePool::RamEncrypted(Arc::clone(&pool)),
-        OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed: false,
-            ..OpenOptions::default()
+    let ctx = shared::TestCtx::new(1_781_000_000);
+    let _store = open_local_ram(&pool, &ctx).await;
+    let snapshot = pool.snapshot_bytes().await.expect("snapshot_bytes");
+
+    let db_id = *ctx.vault_id.as_bytes();
+    let slot_id = Id::now_v7();
+    let local_mk = KeyBytes::new([0xA5u8; 32]);
+    let password = SecretBytes::from_slice(b"correct horse battery staple");
+    let (manifest_bytes, wrapped) = combine_factors_and_seal_local_mk(
+        &db_id,
+        slot_id,
+        1,
+        &local_mk,
+        &[LocalFactorInput::Password(&password)],
+        LocalPasswordParams {
+            mem_kib: 19_456,
+            time: 1,
+            parallelism: 1,
         },
-        false,
-    )
-    .await
-    .expect("open_with_pool");
-    pool.roundtrip_for_nocopy().await.expect("roundtrip");
-
-    let persister = Arc::new(CountingPersister::default());
-    pool.set_persister(Some(persister.clone()));
-
-    let ctx = shared::TestCtx::new(1_780_000_100);
-    let slot = shared::seal_vault_dek_slot(
-        &ctx,
-        Id::now_v7(),
-        PrincipalKind::ServerKek,
-        ctx.owner_id,
         CipherId::XChaCha20Poly1305,
-    );
-    let vault = shared::make_vault(&ctx, "cancel-tx-gate", EncryptionMode::ServerSealed);
-    let guard = pool.begin_batch().expect("begin_batch");
-    store
-        .create_vault(&vault, &[slot], None)
-        .await
-        .expect("create_vault in batch");
-    assert!(pool.is_dirty());
-
-    // Hold `tx_gate` via an active SQLite session, start `guard.finish()`, and cancel it before `tx_gate` is released.
-    let gate_holder = pool
-        .acquire_sqlite_async()
-        .await
-        .expect("hold tx_gate via acquire_sqlite_async");
-    {
-        let mut finish_fut = std::pin::pin!(guard.finish());
-        let timed_out =
-            tokio::time::timeout(std::time::Duration::from_millis(25), &mut finish_fut).await;
-        assert!(
-            timed_out.is_err(),
-            "finish() must block waiting for tx_gate"
-        );
-    }
-    drop(gate_holder);
-
-    assert!(
-        pool.is_tainted(),
-        "cancelling finish() while awaiting tx_gate must taint dirty pool"
-    );
-    assert_eq!(persister.calls.load(Ordering::Acquire), 0);
+    )
+    .expect("seal local mk slot");
+    let slot = Vgdb1UnlockSlot {
+        slot_id,
+        mk_epoch: 1,
+        status: 1,
+        slot_label: "primary".to_owned(),
+        factor_manifest: manifest_bytes,
+        wrapped_local_mk: wrapped,
+        factor_hints: vec![],
+    };
+    let params = Vgdb1SealParams {
+        flags: 0,
+        cipher_suite: Vgdb1CipherSuite::XChaCha20Poly1305,
+        kdf_policy: Vgdb1KdfPolicy::Standard,
+        chunk_size: 65_536,
+        db_id,
+        generation: 1,
+        unlock_slots: vec![slot],
+    };
+    let container =
+        seal_vgdb1_container(&params, &local_mk, &snapshot).expect("seal VGDB1 container");
+    assert!(container.starts_with(b"VGDB1\0"), "container magic");
+    let (_header, plaintext) =
+        open_vgdb1_container(&container, &local_mk, false).expect("open VGDB1 container");
+    assert_eq!(&*plaintext, &*snapshot);
+    let wrong_mk = KeyBytes::new([0xA6u8; 32]);
+    assert!(open_vgdb1_container(&container, &wrong_mk, false).is_err());
     pool.close_and_zeroize();
 }

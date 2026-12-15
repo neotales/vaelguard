@@ -11,7 +11,9 @@ use crate::rows::row_to_audit;
 use crate::{SCHEMA_FAMILY, SqlDialect, StoreFormat, migrations_store_format};
 use neotales_dbapi::query::prelude::{Query, Select};
 use neotales_dbapi::{
-    DbError, ErrorKind, QueryOptions, RowLimit, Session as DbSession, SqlitePool, Value,
+    Capabilities, DbError, DbFuture, Dialect, ErrorKind, ImmediateTransaction, Pool as DbPool,
+    PoolDefaults, QueryOptions, Reader, RowLimit, Session as DbSession, SqlitePool,
+    Transaction as DbTransaction, TxOptions, Value,
 };
 use neotales_dbapi_sqlite::{SqliteConfig, SqliteDurability, SqlitePoolProvider};
 use vaelguard_core::{Id, StoreError, Vault, VaultKeyEpoch, VaultKeySlot, VaultScope};
@@ -44,12 +46,21 @@ impl From<crate::sqlite::migrations::SqliteMigrationError> for OpenError {
 /// # Errors
 /// Returns [`OpenError::Migration`] on migration or ledger failure.
 pub async fn migrate(provider: &SqlitePoolProvider, format: StoreFormat) -> Result<(), OpenError> {
-    vaelguard_migrations::drivers::sqlite::migrate(provider, migrations_store_format(format))
-        .await
-        .map_err(Into::into)
+    migrate_with_pool(provider, format).await
 }
 
 /// Apply or verify the Mark 2 vault schema on an existing SQLite pool.
+///
+/// The pool is wrapped in a statement-splitting adapter so schema DDL executes as
+/// single statements on the same connection/transaction. This is required on
+/// `SqliteDurability::Durable` pools: the upstream durable trusted-script
+/// screener (`neotales-dbapi-sqlite` 0.1.2 `check_durable_script`) rejects any
+/// script containing the substring `attach`, which false-positives on the
+/// Mark 2 `vault_attachment` / `vault_attachment_blob` tables and surfaces as
+/// `OpenError::Migration(Database)`. Decomposition keeps `PRAGMA
+/// foreign_keys = ON`, WAL, and `synchronous = FULL` fully in force (the
+/// Durable pool still enforces them per connection); genuine leading-token
+/// `ATTACH`/`DETACH`/`PRAGMA` script statements remain rejected.
 ///
 /// # Errors
 /// Returns [`OpenError::Migration`] on migration or ledger failure.
@@ -57,12 +68,469 @@ pub async fn migrate_with_pool(
     provider: &dyn SqlitePool,
     format: StoreFormat,
 ) -> Result<(), OpenError> {
+    precheck_existing_vault_meta(provider, format).await?;
+    let wrapped = ScriptSplittingPool { inner: provider };
     vaelguard_migrations::drivers::sqlite::migrate_with_pool(
-        provider,
+        &wrapped,
         migrations_store_format(format),
     )
     .await
     .map_err(Into::into)
+}
+
+/// Probe an existing `vault_meta` row *before* migration so cross-format opens
+/// fail with [`OpenError::StoreModeMismatch`] and pre-Mark-2 databases fail
+/// with [`OpenError::CorruptSchema`], instead of surfacing as opaque migration
+/// ledger errors. Fresh databases (no `vault_meta` table or row) skip the
+/// probe and migrate normally; the post-migration
+/// [`verify_mark2_vault_meta`] check remains as defense in depth.
+async fn precheck_existing_vault_meta(
+    provider: &dyn SqlitePool,
+    requested: StoreFormat,
+) -> Result<(), OpenError> {
+    let mut session = provider
+        .acquire_sqlite_async()
+        .await
+        .map_err(OpenError::Database)?;
+    let table_count = session
+        .fetch_scalar_async(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'vault_meta'",
+            QueryOptions::new().limit(RowLimit::new(1, 256).map_err(OpenError::Database)?),
+        )
+        .await
+        .map_err(OpenError::Database)?;
+    if table_count != Value::I64(1) {
+        return Ok(());
+    }
+    let row = session
+        .fetch_first_async(
+            "SELECT schema_family, store_format FROM vault_meta WHERE singleton = 1",
+            QueryOptions::new().limit(RowLimit::new(1, 512).map_err(OpenError::Database)?),
+        )
+        .await
+        .map_err(OpenError::Database)?;
+    let Some(row) = row else {
+        return Ok(());
+    };
+    let family: String = row
+        .read("schema_family")
+        .map_err(|_| OpenError::CorruptSchema)?;
+    if family != SCHEMA_FAMILY {
+        return Err(OpenError::CorruptSchema);
+    }
+    let persisted: String = row
+        .read("store_format")
+        .map_err(|_| OpenError::CorruptSchema)?;
+    let persisted = StoreFormat::parse(&persisted).map_err(|_| OpenError::CorruptSchema)?;
+    if persisted != requested {
+        return Err(OpenError::StoreModeMismatch);
+    }
+    Ok(())
+}
+
+// --- Trusted-script decomposition for Durable pools ---------------------------
+//
+// `neotales-dbapi-sqlite` 0.1.2 rejects trusted scripts on Durable sessions
+// when the script bytes contain `pragma|attach|detach|load_extension`
+// (case-insensitive substring scan in `check_durable_script`). The Mark 2
+// schema legitimately contains `vault_attachment*` table names, so the
+// migration script always false-positives. The wrapper below decomposes a
+// trusted script into single statements and dispatches each through the
+// ordinary single-statement path on the *same* inner connection/transaction:
+// genuine leading-token `ATTACH`/`DETACH`/`PRAGMA` statements are still
+// rejected, and Durable per-connection enforcement (foreign keys, WAL,
+// `synchronous = FULL`, main-file identity) is untouched.
+
+struct ScriptSplittingPool<'a> {
+    inner: &'a dyn SqlitePool,
+}
+
+impl DbPool for ScriptSplittingPool<'_> {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn driver_name(&self) -> Option<&'static str> {
+        self.inner.driver_name()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn wait_for_cleanup_async(&self) -> DbFuture<'_, ()> {
+        self.inner.wait_for_cleanup_async()
+    }
+
+    fn defaults(&self) -> PoolDefaults {
+        self.inner.defaults()
+    }
+
+    fn acquire_async(&self) -> DbFuture<'_, Box<dyn DbSession>> {
+        Box::pin(async move {
+            let session = self.inner.acquire_sqlite_async().await?;
+            Ok(Box::new(ScriptSplittingSession { inner: session }) as Box<dyn DbSession>)
+        })
+    }
+}
+
+impl SqlitePool for ScriptSplittingPool<'_> {
+    fn busy_timeout(&self) -> Duration {
+        self.inner.busy_timeout()
+    }
+
+    fn acquire_sqlite_async(&self) -> DbFuture<'_, Box<dyn ImmediateTransaction>> {
+        Box::pin(async move {
+            let session = self.inner.acquire_sqlite_async().await?;
+            Ok(Box::new(ScriptSplittingSession { inner: session })
+                as Box<dyn ImmediateTransaction>)
+        })
+    }
+}
+
+struct ScriptSplittingSession {
+    inner: Box<dyn ImmediateTransaction>,
+}
+
+impl DbSession for ScriptSplittingSession {
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn driver_name(&self) -> Option<&'static str> {
+        self.inner.driver_name()
+    }
+
+    fn defaults(&self) -> PoolDefaults {
+        self.inner.defaults()
+    }
+
+    fn supports_schema_session_invalidation(&self) -> bool {
+        self.inner.supports_schema_session_invalidation()
+    }
+
+    fn invalidate_schema_session(&mut self) {
+        self.inner.invalidate_schema_session();
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        self.inner.execute_async(sql, options)
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        self.inner.fetch_async(sql, options)
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        preflight_migration_script(sql)
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        Box::pin(async move {
+            preflight_migration_script(sql)?;
+            for stmt in split_sqlite_script(sql) {
+                self.inner.execute_async(stmt, options.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn begin_async<'a>(
+        &'a mut self,
+        options: TxOptions,
+    ) -> DbFuture<'a, Box<dyn DbTransaction<'a> + 'a>> {
+        Box::pin(async move {
+            let tx = self.inner.begin_async(options).await?;
+            Ok(Box::new(ScriptSplittingTx { inner: tx }) as Box<dyn DbTransaction<'a> + 'a>)
+        })
+    }
+}
+
+impl ImmediateTransaction for ScriptSplittingSession {
+    fn begin_immediate_async<'a>(&'a mut self) -> DbFuture<'a, Box<dyn DbTransaction<'a> + 'a>> {
+        Box::pin(async move {
+            let tx = self.inner.begin_immediate_async().await?;
+            Ok(Box::new(ScriptSplittingTx { inner: tx }) as Box<dyn DbTransaction<'a> + 'a>)
+        })
+    }
+}
+
+struct ScriptSplittingTx<'session> {
+    inner: Box<dyn DbTransaction<'session> + 'session>,
+}
+
+impl<'session> DbTransaction<'session> for ScriptSplittingTx<'session> {
+    fn dialect(&self) -> Option<Dialect> {
+        self.inner.dialect()
+    }
+
+    fn driver_name(&self) -> Option<&'static str> {
+        self.inner.driver_name()
+    }
+
+    fn defaults(&self) -> PoolDefaults {
+        self.inner.defaults()
+    }
+
+    fn execute_async<'a>(&'a mut self, sql: &'a str, options: QueryOptions) -> DbFuture<'a, u64> {
+        self.inner.execute_async(sql, options)
+    }
+
+    fn fetch_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, Box<dyn Reader + 'a>> {
+        self.inner.fetch_async(sql, options)
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        preflight_migration_script(sql)
+    }
+
+    fn execute_trusted_script_async<'a>(
+        &'a mut self,
+        sql: &'a str,
+        options: QueryOptions,
+    ) -> DbFuture<'a, ()> {
+        Box::pin(async move {
+            preflight_migration_script(sql)?;
+            for stmt in split_sqlite_script(sql) {
+                self.inner.execute_async(stmt, options.clone()).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.inner.savepoint_async(name)
+    }
+
+    fn release_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.inner.release_savepoint_async(name)
+    }
+
+    fn rollback_to_savepoint_async<'a>(&'a mut self, name: &'a str) -> DbFuture<'a, ()> {
+        self.inner.rollback_to_savepoint_async(name)
+    }
+
+    fn poison(&mut self) {
+        self.inner.poison();
+    }
+
+    fn commit_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        self.inner.commit_async()
+    }
+
+    fn rollback_async(self: Box<Self>) -> DbFuture<'session, ()> {
+        self.inner.rollback_async()
+    }
+}
+
+/// Validate a trusted migration script without the Durable substring scan:
+/// upstream lexical preflight plus a leading-token rejection of genuine
+/// `ATTACH`/`DETACH`/`PRAGMA` statements (identifiers merely *containing*
+/// those substrings, e.g. `vault_attachment`, are unaffected).
+fn preflight_migration_script(sql: &str) -> Result<(), DbError> {
+    if sql.as_bytes().contains(&0) {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    neotales_dbapi::trusted_sql::preflight(sql, Dialect::Sqlite)?;
+    for stmt in split_sqlite_script(sql) {
+        if let Some(token) = leading_sql_token(stmt)
+            && (token.eq_ignore_ascii_case(b"ATTACH")
+                || token.eq_ignore_ascii_case(b"DETACH")
+                || token.eq_ignore_ascii_case(b"PRAGMA"))
+        {
+            return Err(DbError::new(ErrorKind::InvalidArgument));
+        }
+    }
+    Ok(())
+}
+
+/// Split a SQLite script into executable single statements (quote/comment
+/// aware; `CREATE TRIGGER ... BEGIN ...; END;` bodies stay intact). Empty
+/// fragments are dropped; each returned slice is a borrow of `sql`.
+#[allow(clippy::too_many_lines)]
+fn split_sqlite_script(sql: &str) -> Vec<&str> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Normal,
+        Single,
+        Double,
+        Backtick,
+        Bracket,
+        LineComment,
+        BlockComment,
+    }
+
+    fn is_word_byte(byte: u8) -> bool {
+        byte.is_ascii_alphanumeric() || byte == b'_'
+    }
+
+    let bytes = sql.as_bytes();
+    let mut state = State::Normal;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut out = Vec::new();
+    // Leading words of the current statement (for CREATE TRIGGER detection)
+    // and the last completed word (for the trigger-closing END).
+    let mut lead_words: Vec<String> = Vec::new();
+    let mut word_start: Option<usize> = None;
+    let mut last_word = String::new();
+    let mut in_trigger = false;
+
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match state {
+            State::Normal => match byte {
+                b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                    state = State::LineComment;
+                    index += 1;
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    state = State::BlockComment;
+                    index += 1;
+                }
+                b'\'' => state = State::Single,
+                b'"' => state = State::Double,
+                b'`' => state = State::Backtick,
+                b'[' => state = State::Bracket,
+                b';' => {
+                    if let Some(ws) = word_start.take() {
+                        last_word = sql[ws..index].to_ascii_uppercase();
+                    }
+                    let closes_trigger = in_trigger && last_word.eq_ignore_ascii_case("END");
+                    if !in_trigger || closes_trigger {
+                        let stmt = &sql[start..index];
+                        if stmt
+                            .bytes()
+                            .any(|b| b.is_ascii_alphanumeric() || b == b'\'')
+                        {
+                            out.push(stmt);
+                        }
+                        start = index + 1;
+                        lead_words.clear();
+                        last_word.clear();
+                        in_trigger = false;
+                    }
+                }
+                _ => {
+                    if is_word_byte(byte) {
+                        if word_start.is_none() {
+                            word_start = Some(index);
+                        }
+                    } else if let Some(ws) = word_start.take() {
+                        let word = &sql[ws..index];
+                        if lead_words.len() < 3 {
+                            lead_words.push(word.to_ascii_uppercase());
+                        }
+                        last_word = word.to_ascii_uppercase();
+                        if !in_trigger
+                            && lead_words.first().is_some_and(|w| w == "CREATE")
+                            && lead_words.iter().any(|w| w == "TRIGGER")
+                        {
+                            in_trigger = true;
+                        }
+                    }
+                }
+            },
+            State::Single if byte == b'\'' => {
+                if bytes.get(index + 1) == Some(&b'\'') {
+                    index += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::Double if byte == b'"' => {
+                if bytes.get(index + 1) == Some(&b'"') {
+                    index += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::Backtick if byte == b'`' => {
+                if bytes.get(index + 1) == Some(&b'`') {
+                    index += 1;
+                } else {
+                    state = State::Normal;
+                }
+            }
+            State::Bracket if byte == b']' => state = State::Normal,
+            State::LineComment if byte == b'\n' => state = State::Normal,
+            State::BlockComment if byte == b'*' && bytes.get(index + 1) == Some(&b'/') => {
+                state = State::Normal;
+                index += 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let tail = &sql[start..];
+    if tail
+        .bytes()
+        .any(|b| b.is_ascii_alphanumeric() || b == b'\'')
+    {
+        out.push(tail);
+    }
+    out
+}
+
+/// Return the first unquoted ASCII word token of a statement, skipping
+/// leading whitespace and comments.
+fn leading_sql_token(stmt: &str) -> Option<&[u8]> {
+    let bytes = stmt.as_bytes();
+    let mut index = 0usize;
+    loop {
+        while bytes
+            .get(index)
+            .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c'))
+        {
+            index += 1;
+        }
+        if bytes.get(index..index + 2) == Some(b"--") {
+            index += 2;
+            while bytes.get(index).is_some_and(|b| *b != b'\n') {
+                index += 1;
+            }
+            continue;
+        }
+        if bytes.get(index..index + 2) == Some(b"/*") {
+            index += 2;
+            while index + 1 < bytes.len() && bytes.get(index..index + 2) != Some(b"*/") {
+                index += 1;
+            }
+            if index + 1 >= bytes.len() {
+                return None;
+            }
+            index += 2;
+            continue;
+        }
+        break;
+    }
+    if !bytes.get(index).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let start = index;
+    while bytes
+        .get(index)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        index += 1;
+    }
+    Some(&bytes[start..index])
 }
 
 /// Options controlling how [`open_with_options`] opens and manages a SQLite vault database.

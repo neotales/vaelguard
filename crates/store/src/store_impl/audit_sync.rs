@@ -312,7 +312,6 @@ async fn count_old_epoch_refs_tx(
         let n = crate::tx_helpers::count_rows(
             tx,
             Select::from_table(table)
-                .select("vault_id")
                 .where_eq("vault_id", id(vault_id).value().clone())
                 .where_eq(col, id(old_key_id).value().clone()),
         )

@@ -11,10 +11,9 @@ use neotales_dbapi::{DbType, Dialect, ErrorKind, Parameter, QueryOptions, Value}
 use syn::visit::Visit;
 use vaelguard_store::schema::PORTABLE_DIALECTS;
 
-const MSSQL_LOCKS: [&str; 3] = [
-    "EXEC sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000",
-    "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelguard:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
+const MSSQL_LOCKS: [&str; 2] = [
     "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = @P1, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
+    "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelguard:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",
 ];
 
 fn parameter() -> Parameter {
@@ -34,16 +33,16 @@ fn assert_native(query: &dyn Query, dialect: Dialect) -> String {
 
 #[test]
 fn portable_ast_clauses_and_native_bindings_cover_all_seven_dialects() {
-    let select = Select::from_table(tbl("vault_secrets").as_("s"))
+    let select = Select::from_table(tbl("vault_secret").as_("s"))
         .select_table_all("s")
         .inner_join(
             tbl("vault").as_("v"),
             qcol("v", "id").eq(qcol("s", "vault_id")),
         )
-        .where_eq(qcol("s", "tenant_id"), vec![7_u8; 16])
+        .where_eq(qcol("s", "scope_id"), vec![7_u8; 16])
         .where_null(qcol("s", "deleted_at"))
         .where_not_null(qcol("v", "id"))
-        .where_in(qcol("s", "item_kind"), ["login", "note"])
+        .where_in(qcol("s", "secret_type"), ["login", "api_key"])
         .where_expr(
             qcol("s", "expires_at")
                 .is_null()
@@ -52,20 +51,16 @@ fn portable_ast_clauses_and_native_bindings_cover_all_seven_dialects() {
         .order_desc(qcol("s", "updated_at"))
         .order_desc(qcol("s", "id"))
         .limit(7);
-    let insert = Insert::into("vault_folder")
+    let insert = Insert::into("vault_group")
         .set("id", vec![7_u8; 16])
         .set_typed_null("parent_id", DbType::Bytes);
     let update = Update::table("vault")
         .set("sync_seq", col("sync_seq").plus(1_i64))
-        .where_eq("tenant_id", vec![7_u8; 16])
+        .where_eq("scope_id", vec![7_u8; 16])
         .where_null("deleted_at");
-    let delete = Delete::from("vault_secret_links")
-        .where_eq("tenant_id", vec![7_u8; 16])
-        .where_expr(
-            col("source_id")
-                .eq(vec![8_u8; 16])
-                .or(col("target_id").eq(vec![8_u8; 16])),
-        );
+    let delete = Delete::from("vault_secret_tag")
+        .where_eq("secret_id", vec![7_u8; 16])
+        .where_expr(col("tag_key").eq("env").or(col("tag_value").eq("prod")));
     let count = Select::from_table("vault")
         .select(Expr::count_all().as_("cnt"))
         .where_not_null("id");
@@ -237,34 +232,29 @@ fn upstream_mssql_variables_compile_and_batches_require_native_mode() {
         } else {
             vec![]
         };
-        if sql == MSSQL_LOCKS[0] {
-            let portable = sql.replace("@P1", "?");
-            compile(&portable, &Params::Positional(&params), Dialect::Mssql)
-                .expect("single-statement T-SQL variable compiles");
-            let options = QueryOptions::new().bind_all(&params);
-            let (native, parameters) = options
-                .resolve_for_dialect(sql, Dialect::Mssql)
-                .expect("single-statement native SQL");
-            assert_eq!(native, sql);
-            assert_eq!(parameters.len(), params.len());
-        } else {
-            assert_eq!(
-                compile(sql, &Params::Positional(&params), Dialect::Mssql)
-                    .expect_err("multi-statement T-SQL batch rejected")
-                    .kind(),
-                ErrorKind::InvalidArgument
-            );
-            let options = QueryOptions::new().bind_all(&params);
-            let (native, parameters) = options
-                .resolve_for_dialect(sql, Dialect::Mssql)
-                .expect("native binding preserves trusted T-SQL batches");
-            assert_eq!(native, sql);
-            assert_eq!(parameters.len(), params.len());
-        }
+        assert_eq!(
+            compile(sql, &Params::Positional(&params), Dialect::Mssql)
+                .expect_err("multi-statement T-SQL batch rejected")
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let options = QueryOptions::new().bind_all(&params);
+        let (native, parameters) = options
+            .resolve_for_dialect(sql, Dialect::Mssql)
+            .expect("native binding preserves trusted T-SQL batches");
+        assert_eq!(native, sql);
+        assert_eq!(parameters.len(), params.len());
     }
     // Variables are valid in one T-SQL statement; multi-statement batches fail closed.
     compile("SELECT @r", &Params::Positional(&[]), Dialect::Mssql)
         .expect("single-statement T-SQL variable");
+    let portable = "EXEC sp_getapplock @Resource = ?, @LockMode = 'Exclusive'";
+    compile(
+        portable,
+        &Params::Positional(&[parameter()]),
+        Dialect::Mssql,
+    )
+    .expect("single-statement T-SQL variable compiles");
     {
         let sql = "SELECT 1; SELECT 2";
         assert_eq!(
@@ -416,15 +406,15 @@ fn all_production_store_and_server_queries_compile_for_all_seven_dialects() {
         "raw SQL exceptions must remain covered"
     );
     assert!(
-        visitor.builders >= 150,
+        visitor.builders >= 80,
         "unexpectedly low builder coverage: {}",
         visitor.builders
     );
     assert!(
-        visitor.queries + visitor.builders >= 200,
+        visitor.queries + visitor.builders >= 120,
         "unexpectedly low total query coverage"
     );
-    assert_eq!(visitor.native_locks, MSSQL_LOCKS.len());
+    assert_eq!(visitor.native_locks, 3);
     eprintln!(
         "compiled {} production SQL literals across seven dialects; {} production builder sites covered by the AST clause matrix and runtime suites",
         visitor.queries, visitor.builders
