@@ -2,9 +2,9 @@
 //! SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
 //!
 //! Upstream schema 0.1.2 ships `IndexColumn::prefix` and
-//! `PartialIndexFallback::DropPredicateNonUnique`. This local renderer remains
-//! to preserve frozen v1 vault migration SQL and ledger checksums across existing
-//! databases. See `server/SCHEMA.md` and `tests/upstream_schema.rs`.
+//! `PartialIndexFallback::DropPredicateNonUnique`. This local renderer owns
+//! the clean-slate Mark 2 (`vaelguard-vault/mark2`) vault DDL. See
+//! `tests/upstream_schema.rs`.
 
 use std::fmt::Write as _;
 
@@ -30,6 +30,11 @@ pub enum ColumnType {
     FixedBinary(usize),
     /// Variable-length binary payload (`BLOB` / `BYTEA` / `LONGBLOB` / `VARBINARY(MAX)`).
     Binary,
+    /// Bounded variable-length binary (`BLOB` on SQLite/libSQL/D1, `BYTEA` on
+    /// PostgreSQL, `VARBINARY(n)` on MySQL/MariaDB/MSSQL). Used for canonical
+    /// NFC UTF-8 addresses and tags so equality is exact bytewise on every
+    /// dialect, with no collation, trailing-space, or truncation hazards.
+    VarBinary(usize),
     /// Bounded UTF-8 string (`TEXT` on SQLite/Postgres, `VARCHAR(n)` on MySQL/MariaDB,
     /// `NVARCHAR(n)` on MSSQL — safe for primary keys, unique constraints, and indexes).
     String(usize),
@@ -80,6 +85,20 @@ pub enum CheckExpr {
         /// Non-null chain scope column name.
         scope_col: String,
     },
+    /// Root-slot invariant generalizing [`CheckExpr::ZeroUuidScope`]:
+    /// `(nullable_col IS NULL AND slot_col = ROOT) OR (nullable_col IS NOT NULL
+    /// AND slot_col = nullable_col)`, where `ROOT` is the 16-byte all-zero
+    /// UUID. Stored non-null slot columns give identical root/group
+    /// uniqueness on every dialect (no `NULL`-distinct unique-index gaps).
+    ZeroUuidSlot {
+        /// Nullable parent column name.
+        nullable_col: String,
+        /// Non-null slot column name mirroring `nullable_col` (or `ROOT`).
+        slot_col: String,
+    },
+    /// Reserved-root exclusion: `col <> ROOT` (the 16-byte all-zero UUID is
+    /// never allocated to any entity id).
+    NonZeroUuid(String),
     /// Dialect-specific expression when a check uses non-portable operators (`GLOB`, `~`, `substring`).
     /// Omitted on dialects where `other` is `None` (enforced in Rust domain validation).
     DialectSpecific {
@@ -92,8 +111,30 @@ pub enum CheckExpr {
     },
 }
 
+/// Dialect-native 16-byte all-zero (`ROOT`) UUID literal.
+fn zero_uuid_literal(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Postgres => "decode('00000000000000000000000000000000', 'hex')",
+        Dialect::Mssql => "0x00000000000000000000000000000000",
+        _ => "X'00000000000000000000000000000000'",
+    }
+}
+
+fn render_zero_uuid_slot(nullable_col: &str, slot_col: &str, dialect: Dialect) -> String {
+    let zero_hex = zero_uuid_literal(dialect);
+    format!(
+        "({nullable_col} IS NULL AND {slot_col} = {zero_hex}) OR ({nullable_col} IS NOT NULL AND {slot_col} = {nullable_col})"
+    )
+}
+
 impl CheckExpr {
-    fn render(&self, dialect: Dialect, is_binary: bool) -> Option<String> {
+    /// `is_binary` selects byte-length (not character-length) semantics on
+    /// MSSQL. `blob_guard` additionally requires SQLite storage class
+    /// `blob` (`typeof(col) = 'blob'`) on SQLite-family dialects; it is set
+    /// for [`ColumnType::FixedBinary`] and [`ColumnType::VarBinary`] columns
+    /// so canonical bytes (UUIDs, digests, addresses) cannot smuggle in as
+    /// `TEXT`/`INTEGER` under SQLite's dynamic typing.
+    fn render(&self, dialect: Dialect, is_binary: bool, blob_guard: bool) -> Option<String> {
         let len_expr = |col: &str| -> Option<String> {
             match dialect {
                 Dialect::Sqlite | Dialect::LibSql | Dialect::D1 => Some(format!("length({col})")),
@@ -110,39 +151,45 @@ impl CheckExpr {
                 _ => None,
             }
         };
+        // `<len_expr> <op>` comparison, with the SQLite blob guard prepended
+        // where appropriate so `typeof` binds to the whole conjunction.
+        let cmp = |col: &str, op: &str| -> Option<String> {
+            let e = len_expr(col)?;
+            let base = format!("{e} {op}");
+            if blob_guard && matches!(dialect, Dialect::Sqlite | Dialect::LibSql | Dialect::D1) {
+                Some(format!("typeof({col}) = 'blob' AND {base}"))
+            } else {
+                Some(base)
+            }
+        };
         match self {
             Self::Portable(expr) => Some(expr.clone()),
-            Self::ByteLenEq(col, n) => len_expr(col).map(|e| format!("{e} = {n}")),
-            Self::ByteLenBetween(col, min, max) => {
-                len_expr(col).map(|e| format!("{e} BETWEEN {min} AND {max}"))
-            }
-            Self::ByteLenMin(col, min) => len_expr(col).map(|e| format!("{e} >= {min}")),
-            Self::ByteLenMax(col, max) => len_expr(col).map(|e| format!("{e} <= {max}")),
+            Self::ByteLenEq(col, n) => cmp(col, &format!("= {n}")),
+            Self::ByteLenBetween(col, min, max) => cmp(col, &format!("BETWEEN {min} AND {max}")),
+            Self::ByteLenMin(col, min) => cmp(col, &format!(">= {min}")),
+            Self::ByteLenMax(col, max) => cmp(col, &format!("<= {max}")),
             Self::NullableByteLenEq(col, n) => {
-                len_expr(col).map(|e| format!("{col} IS NULL OR {e} = {n}"))
+                cmp(col, &format!("= {n}")).map(|e| format!("{col} IS NULL OR ({e})"))
             }
             Self::NullableByteLenBetween(col, min, max) => {
-                len_expr(col).map(|e| format!("{col} IS NULL OR {e} BETWEEN {min} AND {max}"))
+                cmp(col, &format!("BETWEEN {min} AND {max}"))
+                    .map(|e| format!("{col} IS NULL OR ({e})"))
             }
             Self::NullableByteLenMin(col, min) => {
-                len_expr(col).map(|e| format!("{col} IS NULL OR {e} >= {min}"))
+                cmp(col, &format!(">= {min}")).map(|e| format!("{col} IS NULL OR ({e})"))
             }
             Self::NullableByteLenMax(col, max) => {
-                len_expr(col).map(|e| format!("{col} IS NULL OR {e} <= {max}"))
+                cmp(col, &format!("<= {max}")).map(|e| format!("{col} IS NULL OR ({e})"))
             }
             Self::ZeroUuidScope {
                 tenant_col,
                 scope_col,
-            } => {
-                let zero_hex = match dialect {
-                    Dialect::Postgres => "decode('00000000000000000000000000000000', 'hex')",
-                    Dialect::Mssql => "0x00000000000000000000000000000000",
-                    _ => "X'00000000000000000000000000000000'",
-                };
-                Some(format!(
-                    "({tenant_col} IS NULL AND {scope_col} = {zero_hex}) OR ({tenant_col} IS NOT NULL AND {scope_col} = {tenant_col})"
-                ))
-            }
+            } => Some(render_zero_uuid_slot(tenant_col, scope_col, dialect)),
+            Self::ZeroUuidSlot {
+                nullable_col,
+                slot_col,
+            } => Some(render_zero_uuid_slot(nullable_col, slot_col, dialect)),
+            Self::NonZeroUuid(col) => Some(format!("{col} <> {}", zero_uuid_literal(dialect))),
             Self::DialectSpecific {
                 sqlite,
                 postgres,
@@ -238,7 +285,9 @@ impl ColumnDef {
         let sql_type = render_type(self.kind, dialect);
         let _ = write!(&mut out, "{} {sql_type}", self.name);
         if self.primary_key {
-            out.push_str(" PRIMARY KEY");
+            // SQLite permits NULL in a non-INTEGER PRIMARY KEY column
+            // unless NOT NULL is explicit, so never suppress it here.
+            out.push_str(" NOT NULL PRIMARY KEY");
         } else if self.not_null {
             out.push_str(" NOT NULL");
         }
@@ -248,11 +297,18 @@ impl ColumnDef {
         if let Some(default) = &self.default_sql {
             let _ = write!(&mut out, " DEFAULT {default}");
         }
-        let is_binary = matches!(self.kind, ColumnType::FixedBinary(_) | ColumnType::Binary);
+        let is_binary = matches!(
+            self.kind,
+            ColumnType::FixedBinary(_) | ColumnType::Binary | ColumnType::VarBinary(_)
+        );
+        let blob_guard = matches!(
+            self.kind,
+            ColumnType::FixedBinary(_) | ColumnType::VarBinary(_)
+        );
         // MySQL column CHECKs may only mention their own column. Render all of
         // them as table constraints instead, including cross-column invariants.
         for check in self.checks.iter().filter(|_| dialect != Dialect::MySql) {
-            if let Some(rendered) = check.render(dialect, is_binary) {
+            if let Some(rendered) = check.render(dialect, is_binary, blob_guard) {
                 let _ = write!(&mut out, " CHECK ({rendered})");
             }
         }
@@ -465,6 +521,13 @@ impl TableBlueprint {
         Self::typed(name, ColumnType::Binary)
     }
 
+    /// Create a bounded variable-length binary column of at most `max_len`
+    /// bytes (canonical UTF-8 address/tag bytes; see [`ColumnType::VarBinary`]).
+    #[must_use]
+    pub fn var_binary(name: impl Into<String>, max_len: usize) -> ColumnDef {
+        Self::typed(name, ColumnType::VarBinary(max_len))
+    }
+
     /// Create a bounded UTF-8 string column (safe for indexes and unique constraints).
     #[must_use]
     pub fn string(name: impl Into<String>, max_len: usize) -> ColumnDef {
@@ -474,6 +537,12 @@ impl TableBlueprint {
     /// Create an unbounded UTF-8 text column.
     #[must_use]
     pub fn text(name: impl Into<String>) -> ColumnDef {
+        Self::typed(name, ColumnType::Text)
+    }
+
+    /// Create an explicitly nullable unbounded UTF-8 text column.
+    #[must_use]
+    pub fn nullable_text(name: impl Into<String>) -> ColumnDef {
         Self::typed(name, ColumnType::Text)
     }
 
@@ -512,11 +581,27 @@ impl TableBlueprint {
             return None;
         }
         let mut parts: Vec<String> = self.columns.iter().map(|c| c.render(dialect)).collect();
+        // PRIMARY KEY first, ahead of every UNIQUE/CHECK/FK constraint:
+        // inline single-column keys already lead the column list, and a
+        // composite key leads the table constraints. On MSSQL the PK is
+        // therefore the clustered index, keeping wide UNIQUE keys such as
+        // `UNIQUE (vault_id, full_prefix)` (16 + 1024 bytes) nonclustered
+        // and inside the 1,700-byte nonclustered key limit.
+        if !self.composite_pk.is_empty() {
+            parts.push(format!("PRIMARY KEY ({})", self.composite_pk.join(", ")));
+        }
         for col in &self.columns {
             if dialect == Dialect::MySql {
-                let is_binary = matches!(col.kind, ColumnType::FixedBinary(_) | ColumnType::Binary);
+                let is_binary = matches!(
+                    col.kind,
+                    ColumnType::FixedBinary(_) | ColumnType::Binary | ColumnType::VarBinary(_)
+                );
+                let blob_guard = matches!(
+                    col.kind,
+                    ColumnType::FixedBinary(_) | ColumnType::VarBinary(_)
+                );
                 for check in &col.checks {
-                    if let Some(rendered) = check.render(dialect, is_binary) {
+                    if let Some(rendered) = check.render(dialect, is_binary, blob_guard) {
                         parts.push(format!("CHECK ({rendered})"));
                     }
                 }
@@ -532,14 +617,11 @@ impl TableBlueprint {
                 ));
             }
         }
-        if !self.composite_pk.is_empty() {
-            parts.push(format!("PRIMARY KEY ({})", self.composite_pk.join(", ")));
-        }
         for uniq in &self.uniques {
             parts.push(format!("UNIQUE ({})", uniq.join(", ")));
         }
         for check in &self.table_checks {
-            if let Some(rendered) = check.render(dialect, true) {
+            if let Some(rendered) = check.render(dialect, true, false) {
                 parts.push(format!("CHECK ({rendered})"));
             }
         }
@@ -656,8 +738,14 @@ fn render_type(kind: ColumnType, dialect: Dialect) -> String {
             format!("BINARY({n})")
         }
         (ColumnType::FixedBinary(n), Dialect::Mssql) => format!("VARBINARY({n})"),
-        (ColumnType::FixedBinary(_) | ColumnType::Binary, Dialect::Postgres) => "BYTEA".to_owned(),
-        (ColumnType::FixedBinary(_), _)
+        (ColumnType::VarBinary(n), Dialect::MySql | Dialect::MariaDb | Dialect::Mssql) => {
+            format!("VARBINARY({n})")
+        }
+        (
+            ColumnType::VarBinary(_) | ColumnType::FixedBinary(_) | ColumnType::Binary,
+            Dialect::Postgres,
+        ) => "BYTEA".to_owned(),
+        (ColumnType::FixedBinary(_) | ColumnType::VarBinary(_), _)
         | (ColumnType::Binary, Dialect::Sqlite | Dialect::LibSql | Dialect::D1) => {
             "BLOB".to_owned()
         }
@@ -726,50 +814,6 @@ mod tests {
     }
 
     #[test]
-    fn mysql_vault_foreign_keys_have_matching_types_and_unique_parent_keys() {
-        let tables = crate::vault_schema::vault_blueprints();
-        for table in &tables {
-            for fk in &table.foreign_keys {
-                let parent = tables
-                    .iter()
-                    .find(|p| p.name == fk.ref_table)
-                    .expect("parent");
-                let primary: Vec<_> = parent
-                    .columns
-                    .iter()
-                    .filter(|c| c.primary_key)
-                    .map(|c| c.name.clone())
-                    .collect();
-                assert!(
-                    parent.uniques.contains(&fk.ref_columns)
-                        || parent.composite_pk == fk.ref_columns
-                        || primary == fk.ref_columns,
-                    "{} -> {} must reference a complete unique key (MySQL 8.4)",
-                    table.name,
-                    parent.name
-                );
-                for (child_col, parent_col) in fk.columns.iter().zip(&fk.ref_columns) {
-                    let child = table
-                        .columns
-                        .iter()
-                        .find(|c| &c.name == child_col)
-                        .expect("child column");
-                    let referenced = parent
-                        .columns
-                        .iter()
-                        .find(|c| &c.name == parent_col)
-                        .expect("parent column");
-                    assert_eq!(
-                        child.kind, referenced.kind,
-                        "{} -> {}",
-                        table.name, parent.name
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn rendering_fails_closed_for_unsupported_dialects() {
         let bp = TableBlueprint::new("example").column(TableBlueprint::bigint("id"));
         assert!(bp.render_create(Dialect::ClickHouse).is_none());
@@ -777,6 +821,205 @@ mod tests {
         for dialect in PORTABLE_DIALECTS {
             assert!(bp.render_create(dialect).is_some());
             assert!(bp.render_drop(dialect).is_some());
+        }
+    }
+
+    #[test]
+    fn var_binary_renders_per_dialect_with_sqlite_blob_guard() {
+        let bp = TableBlueprint::new("example").column(
+            TableBlueprint::var_binary("slug", 128)
+                .not_null()
+                .check_expr(CheckExpr::ByteLenBetween("slug".to_owned(), 1, 128)),
+        );
+        let sqlite = bp.render_create(Dialect::Sqlite).expect("portable");
+        assert!(sqlite.contains("slug BLOB NOT NULL CHECK (typeof(slug) = 'blob' AND length(slug) BETWEEN 1 AND 128)"), "{sqlite}");
+        for dialect in [Dialect::LibSql, Dialect::D1] {
+            let sql = bp.render_create(dialect).expect("portable");
+            assert!(sql.contains("slug BLOB"), "{dialect:?}: {sql}");
+            assert!(sql.contains("typeof(slug) = 'blob'"), "{dialect:?}: {sql}");
+        }
+        let pg = bp.render_create(Dialect::Postgres).expect("portable");
+        assert!(
+            pg.contains("slug BYTEA NOT NULL CHECK (octet_length(slug) BETWEEN 1 AND 128)"),
+            "{pg}"
+        );
+        for dialect in [Dialect::MySql, Dialect::MariaDb, Dialect::Mssql] {
+            let sql = bp.render_create(dialect).expect("portable");
+            assert!(sql.contains("slug VARBINARY(128)"), "{dialect:?}: {sql}");
+        }
+        let mssql = bp.render_create(Dialect::Mssql).expect("portable");
+        assert!(
+            mssql.contains("DATALENGTH(slug) BETWEEN 1 AND 128"),
+            "{mssql}"
+        );
+        // Nullable VarBinary keeps the guard inside the IS NULL disjunction.
+        let bp_null = TableBlueprint::new("example").column(
+            TableBlueprint::var_binary("origin", 320).check_expr(
+                CheckExpr::NullableByteLenBetween("origin".to_owned(), 1, 320),
+            ),
+        );
+        let sqlite = bp_null.render_create(Dialect::Sqlite).expect("portable");
+        assert!(
+            sqlite.contains(
+                "origin IS NULL OR (typeof(origin) = 'blob' AND length(origin) BETWEEN 1 AND 320)"
+            ),
+            "{sqlite}"
+        );
+    }
+
+    #[test]
+    fn fixed_binary_and_primary_key_render_blob_guard_and_not_null() {
+        let bp = TableBlueprint::new("example")
+            .column(TableBlueprint::uuid_bytes("id").primary_key())
+            .column(
+                TableBlueprint::fixed_binary("sha256", 32)
+                    .not_null()
+                    .check_expr(CheckExpr::ByteLenEq("sha256".to_owned(), 32)),
+            )
+            .column(
+                TableBlueprint::nullable_uuid_bytes("parent_id")
+                    .check_expr(CheckExpr::NullableByteLenEq("parent_id".to_owned(), 16)),
+            );
+        let sqlite = bp.render_create(Dialect::Sqlite).expect("portable");
+        // Single-column PKs carry explicit NOT NULL (SQLite otherwise
+        // allows NULL in a non-INTEGER PRIMARY KEY column).
+        assert!(sqlite.contains("id BLOB NOT NULL PRIMARY KEY"), "{sqlite}");
+        // FixedBinary checks are blob-guarded exactly like VarBinary.
+        assert!(
+            sqlite.contains("CHECK (typeof(id) = 'blob' AND length(id) = 16)"),
+            "{sqlite}"
+        );
+        assert!(
+            sqlite.contains("CHECK (typeof(sha256) = 'blob' AND length(sha256) = 32)"),
+            "{sqlite}"
+        );
+        assert!(
+            sqlite.contains(
+                "parent_id IS NULL OR (typeof(parent_id) = 'blob' AND length(parent_id) = 16)"
+            ),
+            "{sqlite}"
+        );
+        for dialect in PORTABLE_DIALECTS {
+            let sql = bp.render_create(dialect).expect("portable");
+            assert!(sql.contains("NOT NULL PRIMARY KEY"), "{dialect:?}: {sql}");
+        }
+        let pg = bp.render_create(Dialect::Postgres).expect("portable");
+        assert!(pg.contains("id BYTEA NOT NULL PRIMARY KEY"), "{pg}");
+        assert!(!pg.contains("typeof("), "{pg}");
+    }
+
+    #[test]
+    fn zero_uuid_slot_and_nonzero_uuid_render_per_dialect() {
+        let bp = TableBlueprint::new("example")
+            .column(TableBlueprint::uuid_bytes("id").not_null())
+            .column(TableBlueprint::nullable_uuid_bytes("parent_id"))
+            .column(TableBlueprint::uuid_bytes("parent_slot").not_null())
+            .table_check_expr(CheckExpr::ZeroUuidSlot {
+                nullable_col: "parent_id".to_owned(),
+                slot_col: "parent_slot".to_owned(),
+            })
+            .table_check_expr(CheckExpr::NonZeroUuid("id".to_owned()));
+        let sqlite = bp.render_create(Dialect::Sqlite).expect("portable");
+        assert!(sqlite.contains("(parent_id IS NULL AND parent_slot = X'00000000000000000000000000000000') OR (parent_id IS NOT NULL AND parent_slot = parent_id)"), "{sqlite}");
+        assert!(
+            sqlite.contains("id <> X'00000000000000000000000000000000'"),
+            "{sqlite}"
+        );
+        let pg = bp.render_create(Dialect::Postgres).expect("portable");
+        assert!(
+            pg.contains("parent_slot = decode('00000000000000000000000000000000', 'hex')"),
+            "{pg}"
+        );
+        assert!(
+            pg.contains("id <> decode('00000000000000000000000000000000', 'hex')"),
+            "{pg}"
+        );
+        for dialect in [Dialect::MySql, Dialect::MariaDb, Dialect::Mssql] {
+            let sql = bp.render_create(dialect).expect("portable");
+            assert!(
+                sql.contains("0x00000000000000000000000000000000") == (dialect == Dialect::Mssql),
+                "{dialect:?}: {sql}"
+            );
+            assert!(
+                sql.contains("parent_slot = parent_id"),
+                "{dialect:?}: {sql}"
+            );
+        }
+        // Legacy ZeroUuidScope renders identically through the shared helper.
+        let legacy = TableBlueprint::new("example")
+            .column(TableBlueprint::nullable_uuid_bytes("tenant_id"))
+            .column(TableBlueprint::uuid_bytes("chain_scope").not_null())
+            .table_check_expr(CheckExpr::ZeroUuidScope {
+                tenant_col: "tenant_id".to_owned(),
+                scope_col: "chain_scope".to_owned(),
+            })
+            .render_create(Dialect::Sqlite)
+            .expect("portable");
+        assert!(legacy.contains("(tenant_id IS NULL AND chain_scope = X'00000000000000000000000000000000') OR (tenant_id IS NOT NULL AND chain_scope = tenant_id)"), "{legacy}");
+    }
+
+    #[test]
+    fn primary_key_renders_before_unique_constraints() {
+        let bp = TableBlueprint::new("vault_group")
+            .column(TableBlueprint::uuid_bytes("vault_id").not_null())
+            .column(TableBlueprint::uuid_bytes("id").not_null())
+            .column(TableBlueprint::var_binary("full_prefix", 1024).not_null())
+            .composite_primary_key(["vault_id", "id"])
+            .unique_columns(["vault_id", "full_prefix"]);
+        for dialect in PORTABLE_DIALECTS {
+            let sql = bp.render_create(dialect).expect("portable");
+            let pk = sql.find("PRIMARY KEY (vault_id, id)").expect("pk");
+            let uniq = sql.find("UNIQUE (vault_id, full_prefix)").expect("unique");
+            assert!(pk < uniq, "{dialect:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_vault_foreign_keys_have_matching_types_and_unique_parent_keys() {
+        for format in [
+            crate::StoreFormat::LocalSqlite,
+            crate::StoreFormat::RemoteServer,
+        ] {
+            let tables = crate::vault_schema::vault_blueprints(format);
+            for table in &tables {
+                for fk in &table.foreign_keys {
+                    let parent = tables
+                        .iter()
+                        .find(|p| p.name == fk.ref_table)
+                        .expect("parent");
+                    let primary: Vec<_> = parent
+                        .columns
+                        .iter()
+                        .filter(|c| c.primary_key)
+                        .map(|c| c.name.clone())
+                        .collect();
+                    assert!(
+                        parent.uniques.contains(&fk.ref_columns)
+                            || parent.composite_pk == fk.ref_columns
+                            || primary == fk.ref_columns,
+                        "{} -> {} must reference a complete unique key (MySQL 8.4)",
+                        table.name,
+                        parent.name
+                    );
+                    for (child_col, parent_col) in fk.columns.iter().zip(&fk.ref_columns) {
+                        let child = table
+                            .columns
+                            .iter()
+                            .find(|c| &c.name == child_col)
+                            .expect("child column");
+                        let referenced = parent
+                            .columns
+                            .iter()
+                            .find(|c| &c.name == parent_col)
+                            .expect("parent column");
+                        assert_eq!(
+                            child.kind, referenced.kind,
+                            "{} -> {}",
+                            table.name, parent.name
+                        );
+                    }
+                }
+            }
         }
     }
 }

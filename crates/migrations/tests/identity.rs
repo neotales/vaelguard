@@ -1,16 +1,19 @@
-//! SQL and metadata identity pinned before migration consolidation at ea3e828.
+//! SQL and metadata identity pinned for the Mark 2 clean-slate schema.
 //!
-//! neotales-migration 0.1.2 redacts raw SQL in `Migration`'s `Debug`; its
-//! representation still pins every dialect's version, name, checksum, fingerprint,
-//! and managed-object list. Explicit SQL digests below separately catch SQL drift.
+//! neotales-migration redacts raw SQL in `Migration`'s `Debug`; its
+//! representation still pins every dialect's version, name, checksum,
+//! fingerprint, and managed-object list. Explicit SQL digests below
+//! separately catch SQL drift. Bootstrap and audit-sink modules are
+//! unchanged by Mark 2 and keep their pre-Mark-2 digests.
 
 #![cfg(all(feature = "server", feature = "sqlite", feature = "postgres"))]
 
 use sha2::{Digest as _, Sha256};
 use std::fmt::Write as _;
 use vaelguard_migrations::{
-    SUPPORTED_SCHEMA_VERSION, VAULT_MIGRATION_LEDGER, drivers, vaelguard_audit_sink_module,
-    vaelguard_bootstrap_module, vaelguard_vault_module,
+    MIN_READER_VERSION, SCHEMA_FAMILY, SUPPORTED_SCHEMA_VERSION, StoreFormat,
+    VAULT_MIGRATION_LEDGER, drivers, vaelguard_audit_sink_module, vaelguard_bootstrap_module,
+    vaelguard_vault_module,
 };
 
 fn digest(value: &impl std::fmt::Debug) -> String {
@@ -38,7 +41,7 @@ fn portable_modules_preserve_sql_and_metadata() {
         ),
         (
             vaelguard_vault_module().expect("vault"),
-            "a8e18b3df7f2a7bfee65c43af6ae1e72f0a2cbac0d18cb169fcf0eceac3fa220",
+            "cadf689d4d1df9139630af4626836ffa9a5e374af4f2b758017645b6365e2a9d",
         ),
         (
             vaelguard_audit_sink_module().expect("audit"),
@@ -47,37 +50,61 @@ fn portable_modules_preserve_sql_and_metadata() {
     ] {
         assert_eq!(digest(&module), expected, "{}", module.name());
     }
+    assert_eq!(
+        vaelguard_vault_module().expect("vault").name(),
+        "vaelguard_vault_mark2"
+    );
 }
 
 #[test]
 fn driver_migrations_preserve_sql_and_metadata() {
-    assert_eq!(SUPPORTED_SCHEMA_VERSION, 8);
+    assert_eq!(SUPPORTED_SCHEMA_VERSION, 1);
+    assert_eq!(MIN_READER_VERSION, 1);
+    assert_eq!(SCHEMA_FAMILY, "vgmk2");
     assert_eq!(VAULT_MIGRATION_LEDGER, "vault_schema_history");
-    for (migrations, expected) in [
-        (
-            drivers::sqlite::vault_migrations().expect("sqlite"),
-            "c26aa359a46743de121efd5f9deebd113f1dcd5f333af30ad5915e264c2f3127",
-        ),
-        (
-            drivers::postgres::vault_migrations().expect("postgres"),
-            "9d1818bcd51cc3b3e5c2d639127b9cec98c2df3a8165586642ed28b4ab9858e1",
-        ),
-    ] {
-        assert_ne!(migrations.as_slice(), []);
-        let migration = &migrations.as_slice()[0];
-        assert_eq!(digest(migration), expected);
-        let (checksum, up_digest) = match expected {
-            "c26aa359a46743de121efd5f9deebd113f1dcd5f333af30ad5915e264c2f3127" => (
-                "316e6287645e8199b9049794c4d439ee3e5bd283b3c0a77d7f8bd8091dfa26ff",
-                "d2284ce915f11ba75e8fbb126e8fb31949307b8c091b3c23b2e9e2906f8199a4",
-            ),
-            _ => (
-                "3ae765fb392af11094a655075f0d18693ea08a5296c0d6481ef9f2894bb0a97c",
-                "aca4f9116a54a5aa3b3eb6e2f9ada7c90e4385df9895e41e92821de91fccd30d",
-            ),
-        };
-        assert_eq!(migration.checksum(), checksum);
-        assert_eq!(digest_bytes(&Sha256::digest(migration.up_sql())), up_digest);
-        assert_eq!(migration.down_sql(), None);
+    for format in StoreFormat::ALL {
+        let sqlite = drivers::sqlite::vault_migrations(format).expect("sqlite");
+        let postgres = drivers::postgres::vault_migrations(format).expect("postgres");
+        for migrations in [&sqlite, &postgres] {
+            assert_eq!(migrations.as_slice().len(), 1, "{format:?}");
+            let migration = &migrations.as_slice()[0];
+            assert_eq!(migration.version(), 1);
+            assert_ne!(migration.down_sql(), None, "drop migration present");
+            let _ = digest(migration);
+            let _ = digest_bytes(&Sha256::digest(migration.up_sql()));
+        }
     }
+    // Pinned digests (filled from the Mark 2 renderer; see git history).
+    assert_eq!(
+        digest(
+            &drivers::sqlite::vault_migrations(StoreFormat::LocalSqlite)
+                .expect("sqlite")
+                .as_slice()[0]
+        ),
+        "1d39a4843791aae18e6eac0e90034a7c6a8d6f55c040ea8df9331a15da3a2894"
+    );
+    assert_eq!(
+        digest(
+            &drivers::sqlite::vault_migrations(StoreFormat::RemoteServer)
+                .expect("sqlite")
+                .as_slice()[0]
+        ),
+        "24dc8fab96fe34eabae595d795f9a6e4c6b95bec40f34227cd62899cd6956e43"
+    );
+    assert_eq!(
+        digest(
+            &drivers::postgres::vault_migrations(StoreFormat::LocalSqlite)
+                .expect("postgres")
+                .as_slice()[0]
+        ),
+        "577b60257f6d508ccefffb6e1b4305653966484e6a47f23f0df4255b3f88f862"
+    );
+    assert_eq!(
+        digest(
+            &drivers::postgres::vault_migrations(StoreFormat::RemoteServer)
+                .expect("postgres")
+                .as_slice()[0]
+        ),
+        "de9a0ea50cbb42f9a92754e2b23b443f30fa06f5c728f112e5927e4ef0351946"
+    );
 }

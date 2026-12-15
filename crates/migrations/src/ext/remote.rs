@@ -1,19 +1,23 @@
-//! Additive KDBX blob schema (vault migration 3).
-use crate::vault_schema::{render_vault_meta_version_update, row_version_col, ts_col};
-use crate::{CheckExpr, TableBlueprint};
+//! KDBX blob schema, consolidated into Mark 2 (`schema_version = 1`).
+use crate::vault_schema::{epoch_col, row_version_col};
+use crate::{CheckExpr, OnDelete, TableBlueprint};
 use neotales_dbapi::Dialect;
 use neotales_migration::Migration;
 
 /// Objects owned by the remote extension.
 pub const TABLES: [&str; 1] = ["vault_kdbx_blob"];
 
-/// Tenant-scoped ciphertext storage without identity foreign keys.
+/// Scope-scoped ciphertext storage without identity foreign keys.
 #[must_use]
 pub fn blueprints() -> Vec<TableBlueprint> {
     vec![
         TableBlueprint::new(TABLES[0])
-            .column(TableBlueprint::uuid_bytes("id").primary_key())
-            .column(TableBlueprint::uuid_bytes("tenant_id").not_null())
+            .column(TableBlueprint::uuid_bytes("scope_id").not_null())
+            .column(
+                TableBlueprint::uuid_bytes("id")
+                    .not_null()
+                    .check_expr(CheckExpr::NonZeroUuid("id".to_owned())),
+            )
             .column(
                 TableBlueprint::string("backend_name", 64)
                     .not_null()
@@ -36,44 +40,44 @@ pub fn blueprints() -> Vec<TableBlueprint> {
             )
             .column(TableBlueprint::binary("keyfile_cipher"))
             .column(
-                TableBlueprint::binary("sha256")
+                TableBlueprint::fixed_binary("sha256", 32)
                     .not_null()
-                    .check_expr(CheckExpr::ByteLenBetween("sha256".into(), 32, 32)),
+                    .check_expr(CheckExpr::ByteLenEq("sha256".into(), 32)),
             )
-            .column(ts_col("created_at", true))
-            .column(ts_col("updated_at", true))
-            .column(ts_col("deleted_at", false))
+            .column(epoch_col("created_at", true))
+            .column(epoch_col("updated_at", true))
+            .column(epoch_col("deleted_at", false))
             .column(row_version_col())
+            .composite_primary_key(["scope_id", "id"])
+            .foreign_key(["scope_id"], "vault_scope", ["id"], OnDelete::Restrict)
             .partial_index(
                 "vault_kdbx_blob_backend",
-                ["tenant_id", "backend_name"],
+                ["scope_id", "backend_name"],
                 true,
                 "deleted_at IS NULL",
             ),
     ]
 }
 
-/// Render migration 3, preserving all prior migration bytes.
+/// Render the consolidated Mark 2 KDBX migration (no version bump).
 ///
 /// # Panics
 /// Static metadata is invalid or `dialect` is not in [`crate::PORTABLE_DIALECTS`].
 #[must_use]
 pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let bp = blueprints();
-    let mut up = bp
+    let up = bp
         .iter()
         .map(|b| b.render_create(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n\n");
-    up.push('\n');
-    up.push_str(&render_vault_meta_version_update(dialect, 5));
     let down = bp
         .iter()
         .rev()
         .map(|b| b.render_drop(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n");
-    vec![Migration::new(3, "vault_remote_kdbx", up, Some(down)).expect("static migration")]
+    vec![Migration::new(1, "vault_remote_kdbx", up, Some(down)).expect("static migration")]
 }
 
 /// Portable remote module on the vault ledger.

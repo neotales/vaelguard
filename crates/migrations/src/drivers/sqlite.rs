@@ -1,12 +1,18 @@
-//! Vault schema definitions and migration execution.
+//! Vault schema definitions and migration execution (Mark 2).
+//!
+//! Supports both store formats on SQLite: [`StoreFormat::LocalSqlite`]
+//! (strictly one vault/scope via `singleton`) and
+//! [`StoreFormat::RemoteServer`] (multi-vault single instance). The two
+//! layouts share one migration engine; only the `singleton` columns and
+//! the server-only tables differ.
 
-use crate::{VAULT_TABLE_NAMES, render_vault_meta_seed, render_vault_schema, vault_index_names};
+use crate::vault_schema::StoreFormat;
+use crate::{render_vault_drop, render_vault_meta_seed, render_vault_schema, vault_table_names};
 use neotales_dbapi::{Dialect, SqlitePool};
 use neotales_dbapi_sqlite::SqlitePoolProvider;
 use neotales_migration::{Migration, Migrations};
 use neotales_migration_sqlite::SqliteBackend;
 
-pub use super::sqlite_triggers::{SQLITE_TRIGGER_NAMES, SQLITE_VAULT_TRIGGERS};
 pub use crate::vault::SUPPORTED_SCHEMA_VERSION;
 
 /// Sanitized SQLite migration failure.
@@ -27,63 +33,50 @@ impl std::fmt::Display for SqliteMigrationError {
 impl std::error::Error for SqliteMigrationError {}
 
 const MIGRATION_MODULE: &str = "vault";
-const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/rust-v1";
+const MIGRATION_FINGERPRINT: &str = "vaelguard-vault/sqlite/mark2";
 const MIGRATION_LEDGER: &str = crate::vault::VAULT_MIGRATION_LEDGER;
 const MIGRATION_BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// Render the full net-new SQLite vault schema (27 tables, 51 indexes, `vault_meta` seed, and
-/// defense-in-depth SQLite triggers) from the shared DB-agnostic Rust [`crate::TableBlueprint`]s.
+/// Render the full net-new SQLite Mark 2 vault schema for `format`
+/// (tables, indexes, and the `vault_meta` seed).
+///
+/// Returns `None` if the underlying fail-closed renderer returns `None`.
 #[must_use]
-pub fn render_sqlite_schema() -> String {
-    format!(
-        "{}\n\n{}\n\n{}",
-        render_vault_schema(Dialect::Sqlite),
-        render_vault_meta_seed(Dialect::Sqlite, 3),
-        SQLITE_VAULT_TRIGGERS
-    )
+pub fn render_sqlite_schema(format: StoreFormat) -> Option<String> {
+    Some(format!(
+        "{}\n\n{}",
+        render_vault_schema(Dialect::Sqlite, format)?,
+        render_vault_meta_seed(Dialect::Sqlite, format)?
+    ))
 }
 
-fn managed_objects() -> Vec<String> {
-    let mut out: Vec<String> = VAULT_TABLE_NAMES.iter().map(|s| (*s).to_owned()).collect();
-    out.extend(vault_index_names());
-    out.extend(SQLITE_TRIGGER_NAMES.iter().map(|s| (*s).to_owned()));
-    for blueprint in crate::ext::access::blueprints() {
-        out.push(blueprint.name().to_owned());
-        out.extend(blueprint.index_names().map(str::to_owned));
-    }
-    for blueprint in crate::ext::remote::blueprints() {
-        out.push(blueprint.name().to_owned());
-        out.extend(blueprint.index_names().map(str::to_owned));
-    }
-    for blueprint in crate::ext::pki::blueprints() {
-        out.push(blueprint.name().to_owned());
-        out.extend(blueprint.index_names().map(str::to_owned));
-    }
-    for blueprint in crate::ext::jit::blueprints() {
-        out.push(blueprint.name().to_owned());
-        out.extend(blueprint.index_names().map(str::to_owned));
-    }
-    for blueprint in crate::ext::wrap::blueprints() {
-        out.push(blueprint.name().to_owned());
-        out.extend(blueprint.index_names().map(str::to_owned));
-    }
+fn managed_objects(format: StoreFormat) -> Vec<String> {
+    let mut out: Vec<String> = vault_table_names(format)
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    out.extend(crate::vault_index_names_for(format));
     out
 }
 
-/// Build the checksum-stable vault migration collection.
+/// Build the single-migration Mark 2 vault collection for `format`.
 ///
 /// # Errors
 /// Returns a configuration error if the migration definitions are invalid.
-pub fn vault_migrations() -> Result<Migrations, neotales_migration_sqlite::Error> {
-    let v1 = Migration::new(1, "vault_schema", render_sqlite_schema(), None)
-        .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
-    let mut all = vec![v1];
-    all.extend(crate::ext::access::migrations(Dialect::Sqlite));
-    all.extend(crate::ext::remote::migrations(Dialect::Sqlite));
-    all.extend(crate::ext::pki::migrations(Dialect::Sqlite));
-    all.extend(crate::ext::jit::migrations(Dialect::Sqlite));
-    all.extend(crate::ext::wrap::migrations(Dialect::Sqlite));
-    Migrations::new(all).map_err(|_| neotales_migration_sqlite::Error::Configuration)
+pub fn vault_migrations(
+    format: StoreFormat,
+) -> Result<Migrations, neotales_migration_sqlite::Error> {
+    let schema = Migration::new(
+        1,
+        "vault_schema_mark2",
+        render_sqlite_schema(format).ok_or(neotales_migration_sqlite::Error::Configuration)?,
+        Some(
+            render_vault_drop(Dialect::Sqlite, format)
+                .ok_or(neotales_migration_sqlite::Error::Configuration)?,
+        ),
+    )
+    .map_err(|_| neotales_migration_sqlite::Error::Configuration)?;
+    Migrations::new(vec![schema]).map_err(|_| neotales_migration_sqlite::Error::Configuration)
 }
 
 /// Apply or verify the vault migration through an existing `neotales-dbapi` SQLite pool.
@@ -93,11 +86,14 @@ pub fn vault_migrations() -> Result<Migrations, neotales_migration_sqlite::Error
 ///
 /// # Errors
 /// Returns [`SqliteMigrationError::Migration`] if migration or ledger verification fails.
-pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), SqliteMigrationError> {
+pub async fn migrate_with_pool(
+    provider: &dyn SqlitePool,
+    format: StoreFormat,
+) -> Result<(), SqliteMigrationError> {
     let backend = SqliteBackend::new(MIGRATION_LEDGER, MIGRATION_BUSY_TIMEOUT_MS)
         .map_err(SqliteMigrationError::Migration)?;
-    let migrations = vault_migrations().map_err(SqliteMigrationError::Migration)?;
-    let owned = managed_objects();
+    let migrations = vault_migrations(format).map_err(SqliteMigrationError::Migration)?;
+    let owned = managed_objects(format);
     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
     backend
         .up_with_pool(
@@ -115,83 +111,71 @@ pub async fn migrate_with_pool(provider: &dyn SqlitePool) -> Result<(), SqliteMi
 ///
 /// # Errors
 /// Returns [`SqliteMigrationError::Migration`] on failure.
-pub async fn migrate(provider: &SqlitePoolProvider) -> Result<(), SqliteMigrationError> {
-    migrate_with_pool(provider).await
+pub async fn migrate(
+    provider: &SqlitePoolProvider,
+    format: StoreFormat,
+) -> Result<(), SqliteMigrationError> {
+    migrate_with_pool(provider, format).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault_table_names;
     use neotales_dbapi::{Pool as _, QueryOptions};
     use neotales_dbapi_sqlite::SqliteConfig;
 
     #[tokio::test]
-    async fn existing_frozen_v1_upgrades_to_extensions_and_reopens() {
-        let dir = tempfile::tempdir().expect("temporary database");
-        let provider =
-            SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("upgrade.sqlite")))
+    async fn both_formats_migrate_and_reopen() {
+        for format in StoreFormat::ALL {
+            let dir = tempfile::tempdir().expect("temporary database");
+            let provider =
+                SqlitePoolProvider::connect(SqliteConfig::new(dir.path().join("vault.sqlite")))
+                    .await
+                    .expect("pool");
+            migrate_with_pool(&provider, format)
                 .await
-                .expect("pool");
-        let all = vault_migrations().expect("definitions");
-        let v1 = Migrations::new(vec![all.as_slice()[0].clone()]).expect("frozen v1");
-        let mut objects = VAULT_TABLE_NAMES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect::<Vec<_>>();
-        objects.extend(vault_index_names());
-        objects.extend(SQLITE_TRIGGER_NAMES.iter().map(|s| (*s).to_owned()));
-        let refs = objects.iter().map(String::as_str).collect::<Vec<_>>();
-        SqliteBackend::new(MIGRATION_LEDGER, MIGRATION_BUSY_TIMEOUT_MS)
-            .expect("backend")
-            .up_with_pool(
-                &provider,
-                MIGRATION_MODULE,
-                &v1,
-                MIGRATION_FINGERPRINT,
-                &refs,
-            )
-            .await
-            .expect("apply only frozen v1");
-        {
+                .expect("apply mark2 schema");
+            migrate_with_pool(&provider, format)
+                .await
+                .expect("idempotent reopen");
             let mut session = provider.acquire_async().await.expect("session");
             let row = session
-                .fetch_first_async("SELECT schema_version FROM vault_meta", QueryOptions::new())
+                .fetch_first_async(
+                    "SELECT schema_version, min_reader_version, store_format FROM vault_meta",
+                    QueryOptions::new(),
+                )
                 .await
                 .expect("metadata")
                 .expect("singleton");
-            assert_eq!(row.read::<i64>("schema_version").expect("version"), 3);
+            assert_eq!(row.read::<i64>("schema_version").expect("version"), 1);
+            assert_eq!(row.read::<i64>("min_reader_version").expect("reader"), 1);
+            assert_eq!(
+                row.read::<String>("store_format").expect("format"),
+                format.as_str()
+            );
+            for table in vault_table_names(format) {
+                session
+                    .fetch_all_async(&format!("SELECT * FROM {table}"), QueryOptions::new())
+                    .await
+                    .unwrap_or_else(|_| panic!("table {table} for {format:?}"));
+            }
+            if format == StoreFormat::LocalSqlite {
+                let err = session
+                    .fetch_all_async("SELECT * FROM vault_member", QueryOptions::new())
+                    .await;
+                assert!(err.is_err(), "local schema must omit server tables");
+            }
         }
-        migrate_with_pool(&provider)
-            .await
-            .expect("upgrade extensions");
-        migrate_with_pool(&provider)
-            .await
-            .expect("idempotent reopen");
-        let mut session = provider.acquire_async().await.expect("session");
-        let row = session
-            .fetch_first_async(
-                "SELECT schema_version, min_reader_version FROM vault_meta",
-                QueryOptions::new(),
-            )
-            .await
-            .expect("metadata")
-            .expect("singleton");
-        assert_eq!(
-            row.read::<i64>("schema_version").expect("version"),
-            SUPPORTED_SCHEMA_VERSION
-        );
-        assert_eq!(row.read::<i64>("min_reader_version").expect("reader"), 3);
-        for table in crate::ext::access::TABLES
-            .into_iter()
-            .chain(crate::ext::remote::TABLES)
-            .chain(crate::ext::pki::TABLES)
-            .chain(crate::ext::jit::TABLES)
-            .chain(crate::ext::wrap::TABLES)
-        {
-            session
-                .fetch_all_async(&format!("SELECT id FROM {table}"), QueryOptions::new())
-                .await
-                .expect("extension table");
+    }
+
+    #[test]
+    fn migration_is_single_v1_for_both_formats() {
+        for format in StoreFormat::ALL {
+            let migrations = vault_migrations(format).expect("definitions");
+            assert_eq!(migrations.as_slice().len(), 1);
+            assert_eq!(migrations.as_slice()[0].version(), 1);
+            assert!(migrations.as_slice()[0].up_sql().contains("vault_secret"));
         }
     }
 }

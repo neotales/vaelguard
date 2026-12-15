@@ -1,4 +1,4 @@
-//! Single owner of vaelguard schema definitions, migrations, and dialect triggers.
+//! Single owner of vaelguard schema definitions, migrations, and dialect drivers.
 
 #![forbid(unsafe_code)]
 
@@ -19,8 +19,11 @@ pub use bootstrap::{vg_system_bootstrap_blueprint, vg_system_bootstrap_schema};
 pub use schema::{CheckExpr, ColumnDef, ColumnType, OnDelete, PORTABLE_DIALECTS, TableBlueprint};
 #[cfg(feature = "server")]
 pub use vault::vaelguard_vault_module;
-pub use vault::{SUPPORTED_SCHEMA_VERSION, VAULT_MIGRATION_LEDGER};
+pub use vault::{
+    MIN_READER_VERSION, SCHEMA_FAMILY, SUPPORTED_SCHEMA_VERSION, VAULT_MIGRATION_LEDGER,
+};
 pub use vault_schema::{
-    VAULT_TABLE_NAMES, render_vault_drop, render_vault_meta_seed, render_vault_schema,
-    vault_blueprints, vault_index_names,
+    LOCAL_VAULT_TABLE_NAMES, REMOTE_VAULT_TABLE_NAMES, StoreFormat, VAULT_TABLE_NAMES,
+    render_vault_drop, render_vault_meta_seed, render_vault_schema, vault_blueprints,
+    vault_index_names, vault_index_names_for, vault_table_names,
 };
