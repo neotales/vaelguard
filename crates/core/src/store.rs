@@ -363,7 +363,9 @@ pub struct RedeemMemberShareRequest {
     pub actor_kind: ActorKind,
     /// Evaluation timestamp (sampled after the write barrier by the implementation).
     pub now: Timestamp,
-    /// Optional audit entry committed in the same transaction.
+    /// Optional audit details; implementations ignore caller-supplied details
+    /// and synthesize a redacted `member_share.redeem` record from verified
+    /// transaction state, never embedding raw share tokens or plaintext secrets.
     pub audit: Option<VaultAuditInput>,
 }
 

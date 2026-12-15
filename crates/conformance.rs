@@ -3589,13 +3589,81 @@ async fn test_dek_reseal<S: ResealKekStore>(store: &S, ctx: &TestCtx) {
             outer_key_id: None,
         }
     };
+    // Resealing must not retire an epoch while the vault still points at it,
+    // even after its ciphertext reference count reaches zero.
     store
         .reseal_batch(
             iso.scope_id,
             iso.vault_id,
             iso.epoch_id,
-            &[iso_cell],
+            std::slice::from_ref(&iso_cell),
             iso.plus(1),
+            None,
+        )
+        .await
+        .expect("reseal while epoch remains current");
+    let iso_epoch1 = store
+        .get_key_epoch(iso.scope_id, iso.vault_id, iso.epoch_id)
+        .await
+        .expect("current isolated epoch 1");
+    assert_eq!(iso_epoch1.retired_at, None);
+
+    let (iso_secret2, iso_seal2) =
+        make_secret(&iso, None, "iso-leaf-2", "api_key", 1, b"iso-value-2");
+    let iso_sid2 = iso_secret2.id;
+    store
+        .create_secret(CreateSecretRequest {
+            scope_id: iso.scope_id,
+            secret: iso_secret2,
+            address: SecretAddressWrite::ByGroup {
+                group_id: None,
+                leaf_key: PathSegment::parse("iso-leaf-2").expect("leaf"),
+            },
+            fields: vec![],
+            tags: vec![],
+            audit: None,
+        })
+        .await
+        .expect("create isolated secret 2");
+    let iso_cell2 = {
+        let encoded = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(
+            b"iso-value-2",
+        )))
+        .expect("encode iso 2");
+        let aad = ContextAad::secret_value(
+            iso.scope_id,
+            iso.vault_id,
+            iso_sid2,
+            iso_seal2,
+            iso_epoch_b_id,
+            2,
+        )
+        .expect("iso value 2 aad e2");
+        DekEpochReseal {
+            seal_id: iso_seal2,
+            cipher: seal_symmetric(&iso.dek2, iso_epoch_b_id, 2, &aad, encoded.expose()),
+            key_id: iso_epoch_b_id,
+            outer_key_id: None,
+        }
+    };
+
+    let mut iso_vault = store
+        .get_vault(iso.scope_id, iso.vault_id)
+        .await
+        .expect("isolated vault");
+    let iso_vault_version = iso_vault.row_version;
+    iso_vault.current_inner_key_id = iso_epoch_b_id;
+    store
+        .update_vault(&iso_vault, iso_vault_version, None)
+        .await
+        .expect("advance isolated current inner epoch");
+    store
+        .reseal_batch(
+            iso.scope_id,
+            iso.vault_id,
+            iso.epoch_id,
+            std::slice::from_ref(&iso_cell2),
+            iso.plus(2),
             None,
         )
         .await

@@ -136,7 +136,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_vault_meta(&mut tx).await?;
         let vault = super::require_live_vault_tx(&mut tx, scope_id, vault_id).await?;
-        let _ = vault;
         // Old epoch must exist.
         let epoch_row = tx
             .fetch_first_query_async(
@@ -157,7 +156,10 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             resealed = resealed.saturating_add(updated);
         }
         // Retire the old epoch only when nothing references it any more.
-        if count_old_epoch_refs_tx(&mut tx, vault_id, old_key_id).await? == 0 {
+        if old_key_id != vault.current_inner_key_id
+            && vault.current_outer_key_id != Some(old_key_id)
+            && count_old_epoch_refs_tx(&mut tx, vault_id, old_key_id).await? == 0
+        {
             let affected = tx
                 .execute_query_async(
                     &Update::table("vault_key_epoch")
