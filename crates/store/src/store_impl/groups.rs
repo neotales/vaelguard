@@ -171,6 +171,13 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         lock_and_require_writable(&mut tx, scope_id, group.vault_id).await?;
         let existing = load_group_tx(&mut tx, group.vault_id, group.id).await?;
         cas_check(existing.row_version, expected_row_version)?;
+        // A parent change is a move: it must pass the same lineage check
+        // as `move_group` so no path can create a parent cycle.
+        if group.parent_id != existing.parent_id
+            && let Some(parent) = group.parent_id
+        {
+            verify_group_lineage(&mut tx, group.vault_id, parent, Some(group.id)).await?;
+        }
         // Recompute the canonical prefix from (new parent, slug); reject
         // inconsistent caller-supplied prefixes.
         let new_prefix =
@@ -530,8 +537,8 @@ pub(crate) async fn max_leaf_len_tx(
 
 /// Rewrite `full_prefix` for a group subtree in `O(subgroups)`.
 ///
-/// Verifies subtree size, depth, cycle-freedom (cycle check is the caller's
-/// lineage verification for moves), destination uniqueness, and the
+/// Verifies subtree size, depth, cycle-freedom (lineage verification here
+/// and at move call sites), destination uniqueness, and the
 /// `len(new_full_prefix) + 1 + max_leaf <= 1024` bound per affected subgroup.
 /// Only `vault_group` rows are written — zero `vault_secret` rows, zero
 /// payload reseals.
@@ -545,6 +552,11 @@ pub(crate) async fn rewrite_subtree_tx(
     new_prefix: &GroupPrefix,
     now: Timestamp,
 ) -> Result<u64, StoreError> {
+    // Defense in depth for every caller: the replacement parent must not
+    // be the moved group or one of its descendants.
+    if let Some(parent) = replacement.parent_id {
+        verify_group_lineage(tx, vault_id, parent, Some(existing.id)).await?;
+    }
     let old_prefix = existing.full_prefix.as_str().to_owned();
     let new_root = new_prefix.as_str().to_owned();
     let all = list_all_groups_tx(tx, vault_id).await?;

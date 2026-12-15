@@ -359,6 +359,8 @@ pub struct RedeemMemberShareRequest {
     pub token_digest: KeyBytes,
     /// Named recipient principal claiming the link.
     pub recipient_principal_id: Id,
+    /// Actor kind claiming the link; must be [`ActorKind::User`].
+    pub actor_kind: ActorKind,
     /// Evaluation timestamp (sampled after the write barrier by the implementation).
     pub now: Timestamp,
     /// Optional audit entry committed in the same transaction.

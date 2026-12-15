@@ -42,7 +42,7 @@ const CERT_COLS: [&str; 22] = [
     "row_version",
 ];
 
-const CERT_META_COLS: [&str; 19] = [
+const CERT_META_COLS: [&str; 18] = [
     "vault_id",
     "id",
     "name",
@@ -61,7 +61,27 @@ const CERT_META_COLS: [&str; 19] = [
     "created_at",
     "updated_at",
     "row_version",
-    "cert_cipher",
+];
+
+const KEY_META_COLS: [&str; 18] = [
+    "vault_id",
+    "id",
+    "name",
+    "description",
+    "key_usage",
+    "key_kind",
+    "visibility",
+    "algorithm",
+    "fingerprint",
+    "public_blob",
+    "comment",
+    "revoked_at",
+    "disabled",
+    "expires_at",
+    "deleted_at",
+    "created_at",
+    "updated_at",
+    "row_version",
 ];
 
 fn cert_params(cert: &VaultCert) -> Result<Vec<neotales_dbapi::Parameter>, StoreError> {
@@ -485,7 +505,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let row = session
             .fetch_first_query_async(
                 &Select::from_table("vault_key")
-                    .select_all()
+                    .select(KEY_META_COLS)
                     .where_eq("vault_id", id(vault_id).value().clone())
                     .where_eq("id", id(key_id).value().clone()),
                 row_limit(1),
@@ -506,7 +526,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         super::load_vault_tx(&mut session, scope_id, vault_id).await?;
         let mut query = Select::from_table("vault_key")
-            .select_all()
+            .select(KEY_META_COLS)
             .where_eq("vault_id", id(vault_id).value().clone())
             .order_asc("created_at")
             .order_asc("id");

@@ -139,7 +139,8 @@ impl RemoteBlobStore {
         let mut session = self.pool.acquire_async().await.map_err(map_db_error)?;
         let row = session.fetch_first_async(
             "SELECT v.value_cipher FROM vault_secret_version v INNER JOIN vault_secret s ON s.vault_id = v.vault_id AND s.id = v.id AND s.row_version = v.row_version INNER JOIN vault w ON w.id = s.vault_id AND w.deleted_at IS NULL WHERE s.vault_id = ?1 AND s.id = ?2 AND s.row_version = ?3 AND s.deleted_at IS NULL AND s.disabled = 0 AND (s.expires_at IS NULL OR s.expires_at > ?4)",
-            options(&[id(secret.vault_id),id(secret.id),u64_p(secret.row_version)?,ts_p(now)?]),
+            options(&[id(secret.vault_id),id(secret.id),u64_p(secret.row_version)?,ts_p(now)?])
+                .limit(neotales_dbapi::RowLimit::new(1, 8 * 1024 * 1024).map_err(map_db_error)?),
         ).await.map_err(map_db_error)?.ok_or(StoreError::Conflict)?;
         row.read("value_cipher").map_err(map_db_error)
     }

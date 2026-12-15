@@ -162,6 +162,40 @@ async fn pre_mark2_family_marker_fails_closed() {
 }
 
 #[tokio::test]
+async fn pre_mark2_store_kind_schema_fails_corrupt_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("legacy-store-kind.sqlite");
+    // A real pre-Mark-2 `vault_meta` carries `store_kind` instead of the
+    // Mark 2 `schema_family`/`store_format` columns.
+    let conn = RusqliteConn::open(&path).expect("rusqlite open");
+    conn.execute_batch(
+        "CREATE TABLE vault_meta (\
+           singleton INTEGER PRIMARY KEY, \
+           schema_version INTEGER NOT NULL, \
+           min_reader_version INTEGER NOT NULL, \
+           store_kind TEXT NOT NULL, \
+           created_at INTEGER NOT NULL, \
+           updated_at INTEGER NOT NULL);\
+         INSERT INTO vault_meta VALUES (1, 8, 8, 'vaelguard-vault/v1', 0, 0);",
+    )
+    .expect("craft pre-mark2 store_kind header");
+    drop(conn);
+    let err = open_with_options(
+        &path,
+        OpenOptions {
+            store_format: StoreFormat::RemoteServer,
+            ..OpenOptions::default()
+        },
+    )
+    .await
+    .expect_err("pre-mark2 store_kind schema must fail closed");
+    assert!(
+        matches!(err, OpenError::CorruptSchema),
+        "expected CorruptSchema, got {err:?}"
+    );
+}
+
+#[tokio::test]
 async fn local_singleton_bootstrap_and_restrictions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("local.sqlite");

@@ -230,7 +230,11 @@ pub(crate) fn merge_sealed_stub(
     if incoming.storage != FieldStorage::Sealed {
         return incoming.clone();
     }
-    if incoming.sealed_value.is_some() || incoming.seal_id.is_some() || incoming.key_id.is_some() {
+    if incoming.sealed_value.is_some()
+        || incoming.seal_id.is_some()
+        || incoming.key_id.is_some()
+        || incoming.outer_key_id.is_some()
+    {
         return incoming.clone();
     }
     if let Some(found) = existing.iter().find(|f| f.field_id == incoming.field_id) {

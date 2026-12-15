@@ -227,9 +227,6 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         req: CreateSecretRequest,
     ) -> Result<u64, StoreError> {
         let mut secret = req.secret.clone();
-        if secret.vault_id != req.secret.vault_id {
-            return Err(StoreError::Invalid);
-        }
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_and_require_writable(&mut tx, req.scope_id, secret.vault_id).await?;
@@ -495,6 +492,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         lock_and_require_writable(&mut tx, req.scope_id, req.vault_id).await?;
         let mut secret = super::load_secret_tx(&mut tx, req.vault_id, req.secret_id).await?;
         cas_check(secret.row_version, req.expected_row_version)?;
+        if secret.deleted_at.is_some() {
+            return Err(StoreError::Conflict);
+        }
         if let Some(address) = &req.address {
             let (group_id, leaf) =
                 resolve_address_tx(&mut tx, req.vault_id, address, req.now).await?;
@@ -779,6 +779,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         lock_and_require_writable(&mut tx, scope_id, vault_id).await?;
         let mut secret = super::load_secret_tx(&mut tx, vault_id, secret_id).await?;
         cas_check(secret.row_version, expected_row_version)?;
+        if secret.deleted_at.is_some() {
+            return Err(StoreError::Conflict);
+        }
         secret.icon_id = icon_id.map(ToOwned::to_owned);
         secret.updated_at = now;
         secret.row_version = expected_row_version

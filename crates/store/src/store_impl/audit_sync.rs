@@ -301,13 +301,22 @@ async fn count_old_epoch_refs_tx(
     for (table, col) in [
         ("vault_secret", "value_key_id"),
         ("vault_secret", "notes_key_id"),
+        ("vault_secret", "value_outer_key_id"),
+        ("vault_secret", "notes_outer_key_id"),
         ("vault_secret_version", "value_key_id"),
         ("vault_secret_version", "notes_key_id"),
+        ("vault_secret_version", "value_outer_key_id"),
+        ("vault_secret_version", "notes_outer_key_id"),
         ("vault_secret_field", "key_id"),
+        ("vault_secret_field", "outer_key_id"),
         ("vault_secret_version_field", "key_id"),
+        ("vault_secret_version_field", "outer_key_id"),
         ("vault_attachment_blob", "key_id"),
+        ("vault_attachment_blob", "outer_key_id"),
         ("vault_cert", "key_id_dek"),
+        ("vault_cert", "outer_key_id"),
         ("vault_key", "key_id_dek"),
+        ("vault_key", "outer_key_id"),
     ] {
         let n = crate::tx_helpers::count_rows(
             tx,

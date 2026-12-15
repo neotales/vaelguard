@@ -102,6 +102,30 @@ async fn precheck_existing_vault_meta(
     if table_count != Value::I64(1) {
         return Ok(());
     }
+    // A real pre-Mark-2 `vault_meta` (e.g. `vaelguard-vault/v1` with a
+    // `store_kind` column) lacks the Mark 2 columns; detect that from the
+    // table definition so the failure is `CorruptSchema`, not a driver
+    // `Database` error from the SELECT below.
+    let columns = session
+        .fetch_all_async(
+            "PRAGMA table_info(vault_meta)",
+            QueryOptions::new().limit(RowLimit::new(64, 4096).map_err(OpenError::Database)?),
+        )
+        .await
+        .map_err(OpenError::Database)?;
+    let mut has_schema_family = false;
+    let mut has_store_format = false;
+    for column in &columns {
+        let name: String = column.read("name").map_err(|_| OpenError::CorruptSchema)?;
+        match name.as_str() {
+            "schema_family" => has_schema_family = true,
+            "store_format" => has_store_format = true,
+            _ => {}
+        }
+    }
+    if !has_schema_family || !has_store_format {
+        return Err(OpenError::CorruptSchema);
+    }
     let row = session
         .fetch_first_async(
             "SELECT schema_family, store_format FROM vault_meta WHERE singleton = 1",
@@ -380,6 +404,33 @@ fn split_sqlite_script(sql: &str) -> Vec<&str> {
         byte.is_ascii_alphanumeric() || byte == b'_'
     }
 
+    /// Flush a pending word ending at `index` into the lead/last-word
+    /// trackers. Must run whenever a comment or quoted string begins so
+    /// the word slice never spans the quote/comment bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn flush_word(
+        word_start: &mut Option<usize>,
+        lead_words: &mut Vec<String>,
+        last_word: &mut String,
+        in_trigger: &mut bool,
+        sql: &str,
+        index: usize,
+    ) {
+        if let Some(ws) = word_start.take() {
+            let word = &sql[ws..index];
+            if lead_words.len() < 3 {
+                lead_words.push(word.to_ascii_uppercase());
+            }
+            *last_word = word.to_ascii_uppercase();
+            if !*in_trigger
+                && lead_words.first().is_some_and(|w| w == "CREATE")
+                && lead_words.iter().any(|w| w == "TRIGGER")
+            {
+                *in_trigger = true;
+            }
+        }
+    }
+
     let bytes = sql.as_bytes();
     let mut state = State::Normal;
     let mut start = 0usize;
@@ -397,17 +448,73 @@ fn split_sqlite_script(sql: &str) -> Vec<&str> {
         match state {
             State::Normal => match byte {
                 b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                    flush_word(
+                        &mut word_start,
+                        &mut lead_words,
+                        &mut last_word,
+                        &mut in_trigger,
+                        sql,
+                        index,
+                    );
                     state = State::LineComment;
                     index += 1;
                 }
                 b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    flush_word(
+                        &mut word_start,
+                        &mut lead_words,
+                        &mut last_word,
+                        &mut in_trigger,
+                        sql,
+                        index,
+                    );
                     state = State::BlockComment;
                     index += 1;
                 }
-                b'\'' => state = State::Single,
-                b'"' => state = State::Double,
-                b'`' => state = State::Backtick,
-                b'[' => state = State::Bracket,
+                b'\'' => {
+                    flush_word(
+                        &mut word_start,
+                        &mut lead_words,
+                        &mut last_word,
+                        &mut in_trigger,
+                        sql,
+                        index,
+                    );
+                    state = State::Single;
+                }
+                b'"' => {
+                    flush_word(
+                        &mut word_start,
+                        &mut lead_words,
+                        &mut last_word,
+                        &mut in_trigger,
+                        sql,
+                        index,
+                    );
+                    state = State::Double;
+                }
+                b'`' => {
+                    flush_word(
+                        &mut word_start,
+                        &mut lead_words,
+                        &mut last_word,
+                        &mut in_trigger,
+                        sql,
+                        index,
+                    );
+                    state = State::Backtick;
+                }
+                b'[' => {
+                    flush_word(
+                        &mut word_start,
+                        &mut lead_words,
+                        &mut last_word,
+                        &mut in_trigger,
+                        sql,
+                        index,
+                    );
+                    state = State::Bracket;
+                }
                 b';' => {
                     if let Some(ws) = word_start.take() {
                         last_word = sql[ws..index].to_ascii_uppercase();

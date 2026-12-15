@@ -21,7 +21,7 @@ API or executable is used. `unsafe` is forbidden in this crate.
   options. Issuance always parses and verifies its output before returning.
   `build_ssh_krl` creates CA-scoped serial revocations using OpenSSH's binary KRL
   v1 format. `SshCaSigner` exposes signing and user-only JIT signing hooks.
-- `seal_ca_key`, `open_ca_key`: VG envelopes binding tenant, CA, and purpose,
+- `seal_ca_key`, `open_ca_key`: VG envelopes binding scope, CA, and purpose,
   selecting AES-256-GCM when sealing in FIPS mode.
 
 Private keys are PKCS#8 DER in zeroizing, redacted containers. Public certificate

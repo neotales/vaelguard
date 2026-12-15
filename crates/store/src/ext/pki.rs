@@ -7,7 +7,7 @@ use crate::params::{
     map_db_error, read_bool, read_bytes32, read_id, read_opt_id, read_opt_ts, read_ts, read_u64,
 };
 use neotales_dbapi::query::prelude::{Expr, Insert, Query, Select, Update, col};
-use neotales_dbapi::{DbType, Dialect, Pool, QueryOptions, Row, TxOptions, Value};
+use neotales_dbapi::{DbType, Dialect, Pool, QueryOptions, Row, RowLimit, TxOptions, Value};
 use serde::{Serialize, Serializer};
 use std::sync::Arc;
 use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, validate_uuid_v7};
@@ -302,6 +302,10 @@ fn render(q: &dyn Query, dialect: Dialect) -> Result<(String, QueryOptions), Sto
         QueryOptions::new().bind_all(b.parameters()),
     ))
 }
+/// Attach an explicit domain-sized row limit to a rendered query.
+fn bounded(opts: QueryOptions, rows: usize, bytes: usize) -> Result<QueryOptions, StoreError> {
+    Ok(opts.limit(RowLimit::new(rows, bytes).map_err(map_db_error)?))
+}
 async fn insert<R: Record>(
     tx: &mut dyn neotales_dbapi::Transaction<'_>,
     row: &R,
@@ -588,6 +592,7 @@ impl PkiStore {
             .where_eq("status", "revoked")
             .order_asc("serial");
         let (sql, opts) = render(&q, self.dialect)?;
+        let opts = bounded(opts, 100_000, 8 * 1024 * 1024)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         s.fetch_all_async(&sql, opts)
             .await
@@ -627,6 +632,7 @@ impl PkiStore {
             q = q.where_eq("ca_id", id(ca));
         }
         let (sql, opts) = render(&q, self.dialect)?;
+        let opts = bounded(opts, 10_000, 32 * 1024 * 1024)?;
         let mut s = self.pool.acquire_async().await.map_err(map_db_error)?;
         s.fetch_all_async(&sql, opts)
             .await
@@ -767,6 +773,7 @@ impl PkiStore {
             .where_eq("ca_id", id(ca))
             .where_eq("status", "revoked");
         let (sql, opts) = render(&q, self.dialect)?;
+        let opts = bounded(opts, 10_000, 32 * 1024 * 1024)?;
         let revoked = tx
             .fetch_all_async(&sql, opts)
             .await
@@ -837,6 +844,7 @@ impl PkiStore {
             .where_eq("ca_id", id(ca))
             .where_eq("status", "revoked");
         let (sql, opts) = render(&q, self.dialect)?;
+        let opts = bounded(opts, 10_000, 32 * 1024 * 1024)?;
         let revoked = tx
             .fetch_all_async(&sql, opts)
             .await

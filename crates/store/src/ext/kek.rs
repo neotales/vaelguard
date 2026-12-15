@@ -1,6 +1,8 @@
 //! Coordinated, dialect-native KEK rewrap on the vault database.
 #![allow(clippy::missing_errors_doc)]
 
+use std::collections::HashSet;
+
 use neotales_dbapi::query::prelude::{Expr, Select, Update, col};
 use neotales_dbapi::{DbType, RowLimit};
 use vaelguard_core::{Id, StoreError, StoreFormat, Timestamp, VaultAuditInput};
@@ -212,6 +214,38 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         if audit.scope_id != Some(scope_id) {
             return Err(StoreError::Invalid.into());
         }
+        // Duplicate row identities in any plan table would double-apply a
+        // CAS (or mask a missing row) inside the coordinated transaction.
+        let mut seen_slots: HashSet<Id> = HashSet::new();
+        for (slot_id, _, _) in &plan.slots {
+            if !seen_slots.insert(*slot_id) {
+                return Err(StoreError::Invalid.into());
+            }
+        }
+        let mut seen_pki: HashSet<Id> = HashSet::new();
+        for row in &plan.pki {
+            if !seen_pki.insert(row.id) {
+                return Err(StoreError::Invalid.into());
+            }
+        }
+        let mut seen_ssh: HashSet<Id> = HashSet::new();
+        for row in &plan.ssh {
+            if !seen_ssh.insert(row.id) {
+                return Err(StoreError::Invalid.into());
+            }
+        }
+        let mut seen_kdbx: HashSet<Id> = HashSet::new();
+        for row in &plan.kdbx {
+            if !seen_kdbx.insert(row.id) {
+                return Err(StoreError::Invalid.into());
+            }
+        }
+        let mut seen_wrapped: HashSet<Id> = HashSet::new();
+        for row in wrapped {
+            if !seen_wrapped.insert(row.id) {
+                return Err(StoreError::Invalid.into());
+            }
+        }
         let slot_count = u64::try_from(plan.slots.len()).map_err(|_| StoreError::Invalid)?;
         let mut session = acquire_dialect_session(self.provider()).await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
@@ -301,7 +335,8 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             let q = versioned_replacement("vault_wrapped_response", scope_id, row.id, expected)?
                 .set("kek_id", text(kek_id).value().clone())
                 .set("payload_cipher", bytes(&row.payload_cipher).value().clone())
-                .where_null("consumed_at");
+                .where_null("consumed_at")
+                .where_gt("expires_at", ts_p(now)?.value().clone());
             apply(&mut tx, q).await?;
         }
         append_audit_row(&mut tx, audit).await?;

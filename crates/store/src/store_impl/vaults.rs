@@ -1,6 +1,8 @@
 //! Scope, vault, key-epoch/slot, icon, sync-cursor, and local unlock-slot
 //! lifecycle for [`DbapiVaultStore`] (Mark 2 `local_sqlite` vs `remote_server`).
 
+use std::collections::{HashMap, HashSet};
+
 use neotales_dbapi::query::prelude::{Delete, Select, Update, col};
 use vaelguard_core::{
     ChangeEntityKind, ChangeOp, Id, KeyStatus, ROOT_UUID, ScopeStatus, StoreError, Timestamp,
@@ -144,11 +146,8 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         scope: &VaultScope,
         audit: Option<VaultAuditInput>,
     ) -> Result<(), StoreError> {
-        if scope.id == ROOT_UUID || !validate_uuid_v7(scope.id) && scope.row_version != 0 {
-            // Non-zero id is the hard invariant; v7 shape is caller-checked.
-            if scope.id == ROOT_UUID {
-                return Err(StoreError::Invalid);
-            }
+        if scope.id == ROOT_UUID || !validate_uuid_v7(scope.id) || scope.row_version != 0 {
+            return Err(StoreError::Invalid);
         }
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
@@ -593,7 +592,64 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_vault_meta(&mut tx).await?;
-        super::require_live_vault_tx(&mut tx, scope_id, vault_id).await?;
+        let vault = super::require_live_vault_tx(&mut tx, scope_id, vault_id).await?;
+        // Load and validate the epoch row before retiring anything.
+        let epoch_row = tx
+            .fetch_first_query_async(
+                &Select::from_table("vault_key_epoch")
+                    .select_all()
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_eq("id", id(key_id).value().clone()),
+                row_limit(1),
+            )
+            .await
+            .map_err(map_db_error)?
+            .ok_or(StoreError::NotFound)?;
+        let epoch = row_to_key_epoch(&epoch_row)?;
+        // `layer` is parsed by `row_to_key_epoch` (unknown values are
+        // Corrupt); a current pointer can never be retired.
+        if epoch.id == ROOT_UUID {
+            return Err(StoreError::Invalid);
+        }
+        if key_id == vault.current_inner_key_id || vault.current_outer_key_id == Some(key_id) {
+            return Err(StoreError::Conflict);
+        }
+        if epoch.retired_at.is_some() {
+            return Err(StoreError::Conflict);
+        }
+        // Both inner and outer references must be gone from every sealed
+        // table before the epoch may retire.
+        for (table, column) in [
+            ("vault_secret", "value_key_id"),
+            ("vault_secret", "notes_key_id"),
+            ("vault_secret", "value_outer_key_id"),
+            ("vault_secret", "notes_outer_key_id"),
+            ("vault_secret_version", "value_key_id"),
+            ("vault_secret_version", "notes_key_id"),
+            ("vault_secret_version", "value_outer_key_id"),
+            ("vault_secret_version", "notes_outer_key_id"),
+            ("vault_secret_field", "key_id"),
+            ("vault_secret_field", "outer_key_id"),
+            ("vault_secret_version_field", "key_id"),
+            ("vault_secret_version_field", "outer_key_id"),
+            ("vault_attachment_blob", "key_id"),
+            ("vault_attachment_blob", "outer_key_id"),
+            ("vault_cert", "key_id_dek"),
+            ("vault_cert", "outer_key_id"),
+            ("vault_key", "key_id_dek"),
+            ("vault_key", "outer_key_id"),
+        ] {
+            let refs = crate::tx_helpers::count_rows(
+                &mut tx,
+                Select::from_table(table)
+                    .where_eq("vault_id", id(vault_id).value().clone())
+                    .where_eq(column, id(key_id).value().clone()),
+            )
+            .await?;
+            if refs > 0 {
+                return Err(StoreError::Conflict);
+            }
+        }
         let params = [ts_p(now)?, id(vault_id), id(key_id)];
         let affected = tx
             .execute_query_async(
@@ -607,21 +663,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            let exists = tx
-                .fetch_first_query_async(
-                    &Select::from_table("vault_key_epoch")
-                        .select("id")
-                        .where_eq("vault_id", id(vault_id).value().clone())
-                        .where_eq("id", id(key_id).value().clone()),
-                    row_limit(1),
-                )
-                .await
-                .map_err(map_db_error)?;
-            return Err(if exists.is_some() {
-                StoreError::Conflict
-            } else {
-                StoreError::NotFound
-            });
+            return Err(StoreError::Conflict);
         }
         let seq = bump_and_log(
             &mut tx,
@@ -877,18 +919,30 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         lock_vault_meta(&mut tx).await?;
         let live = self.list_server_kek_slots_in_tx(&mut tx, scope_id).await?;
-        if live.len() != updates.len() {
-            return Err(StoreError::Conflict);
+        // Map live slots by id: an update naming a duplicate or
+        // out-of-scope slot can never masquerade as a complete rewrap.
+        let mut live_by_id: HashMap<Id, &VaultKeySlot> = HashMap::new();
+        for slot in &live {
+            live_by_id.insert(slot.id, slot);
         }
+        let mut seen: HashSet<Id> = HashSet::new();
         let now_p = ts_p(now)?;
         let mut count = 0u64;
         for (slot_id, expected, cipher) in updates {
             if cipher.len() < 62 {
                 return Err(StoreError::Invalid);
             }
+            if !seen.insert(*slot_id) {
+                return Err(StoreError::Conflict);
+            }
+            let live_slot = live_by_id.get(slot_id).ok_or(StoreError::Conflict)?;
+            if live_slot.row_version != *expected {
+                return Err(StoreError::Conflict);
+            }
             let params = [
                 bytes(cipher),
                 now_p.clone(),
+                id(live_slot.vault_id),
                 id(*slot_id),
                 u64_p(*expected)?,
             ];
@@ -898,10 +952,11 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                         .set("wrapped_key", params[0].value().clone())
                         .set("updated_at", params[1].value().clone())
                         .set("row_version", col("row_version").plus(1_i64))
-                        .where_eq("id", params[2].value().clone())
+                        .where_eq("vault_id", params[2].value().clone())
+                        .where_eq("id", params[3].value().clone())
                         .where_eq("principal_kind", "server_kek")
                         .where_ne("status", "revoked")
-                        .where_eq("row_version", params[3].value().clone()),
+                        .where_eq("row_version", params[4].value().clone()),
                     None,
                 )
                 .await
@@ -910,6 +965,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                 return Err(StoreError::Conflict);
             }
             count += 1;
+        }
+        if live.len() != updates.len() {
+            return Err(StoreError::Conflict);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)?;

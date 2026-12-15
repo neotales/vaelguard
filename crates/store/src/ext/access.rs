@@ -8,7 +8,9 @@ use crate::params::{
     i64_p, id, map_db_error, opt_id, opt_text, read_id, read_opt_id, read_opt_ts, read_ts,
     read_u64, text, ts_p, u64_p,
 };
-use neotales_dbapi::{Dialect, IsolationLevel, Parameter, Pool, QueryOptions, Row, TxOptions};
+use neotales_dbapi::{
+    Dialect, IsolationLevel, Parameter, Pool, QueryOptions, Row, RowLimit, TxOptions,
+};
 use std::sync::Arc;
 use vaelguard_access::{
     AccessPolicyBindingRecord, AccessPolicyRecord, PolicyDocument, PrincipalKind,
@@ -25,6 +27,16 @@ pub struct AccessStore {
 
 fn options(params: &[Parameter]) -> QueryOptions {
     QueryOptions::new().bind_all(params).indexed([])
+}
+
+/// Options with an explicit domain-sized row limit for policy-set scans
+/// (documents are capped at 16 KiB each; bindings are small rows).
+fn policy_options(params: &[Parameter]) -> Result<QueryOptions, StoreError> {
+    Ok(options(params).limit(RowLimit::new(1024, 16 * 1024 * 1024).map_err(map_db_error)?))
+}
+
+fn binding_options(params: &[Parameter]) -> Result<QueryOptions, StoreError> {
+    Ok(options(params).limit(RowLimit::new(4096, 4 * 1024 * 1024).map_err(map_db_error)?))
 }
 
 fn snapshot_options(dialect: Dialect) -> TxOptions {
@@ -60,14 +72,14 @@ async fn check_admin(
     let ps = tx
         .fetch_all_async(
             "SELECT * FROM vault_access_policy WHERE scope_id = ?1",
-            options(&[id(scope_id)]),
+            policy_options(&[id(scope_id)])?,
         )
         .await
         .map_err(map_db_error)?;
     let bs = tx
         .fetch_all_async(
             "SELECT * FROM vault_access_policy_binding WHERE scope_id = ?1",
-            options(&[id(scope_id)]),
+            binding_options(&[id(scope_id)])?,
         )
         .await
         .map_err(map_db_error)?;
@@ -272,7 +284,7 @@ impl AccessStore {
         let rows = tx
             .fetch_all_async(
                 "SELECT * FROM vault_access_policy WHERE scope_id = ?1 AND revoked_at IS NULL",
-                options(&[id(p.scope_id)]),
+                policy_options(&[id(p.scope_id)])?,
             )
             .await
             .map_err(map_db_error)?;
@@ -292,7 +304,7 @@ impl AccessStore {
             let binding_rows = tx
                 .fetch_all_async(
                     "SELECT * FROM vault_access_policy_binding WHERE scope_id = ?1",
-                    options(&[id(p.scope_id)]),
+                    binding_options(&[id(p.scope_id)])?,
                 )
                 .await
                 .map_err(map_db_error)?;
@@ -374,14 +386,14 @@ impl AccessStore {
         let ps = tx
             .fetch_all_async(
                 "SELECT * FROM vault_access_policy WHERE scope_id = ?1 ORDER BY id",
-                options(&[id(scope_id)]),
+                policy_options(&[id(scope_id)])?,
             )
             .await
             .map_err(map_db_error)?;
         let bs = tx
             .fetch_all_async(
                 "SELECT * FROM vault_access_policy_binding WHERE scope_id = ?1 ORDER BY id",
-                options(&[id(scope_id)]),
+                binding_options(&[id(scope_id)])?,
             )
             .await
             .map_err(map_db_error)?;

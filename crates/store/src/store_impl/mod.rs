@@ -193,8 +193,12 @@ impl DialectExec for crate::provider::DialectSession {
 }
 
 /// Strictly-increasing bounded row limit helper.
+///
+/// Never panics: a zero row bound is clamped to one row, and any
+/// residual construction failure falls back to the bounded default.
 pub(crate) fn row_limit(rows: usize) -> RowLimit {
-    RowLimit::new(rows, rows.saturating_mul(8192).max(4096)).expect("row limit")
+    let rows = rows.max(1);
+    RowLimit::new(rows, rows.saturating_mul(8192).max(4096)).unwrap_or(RowLimit::DEFAULT)
 }
 
 /// Collect parameter values for an `Insert::values` call.

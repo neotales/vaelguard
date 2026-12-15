@@ -140,7 +140,7 @@ pub fn make_scope(ctx: &TestCtx, flavor: InstanceFlavor) -> VaultScope {
         status: ScopeStatus::Active,
         created_at: ctx.now,
         updated_at: ctx.now,
-        row_version: 1,
+        row_version: 0,
     }
 }
 
@@ -1087,6 +1087,24 @@ async fn test_groups_and_secrets<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
                 ctx.plus(111),
                 None,
             )
+            .await,
+        Err(StoreError::Conflict)
+    );
+
+    // Cycle rejection via update_group reparenting: moving Prod under its
+    // own descendant api through a plain group update must also fail.
+    let prod_caps_now = store
+        .get_group(ctx.scope_id, ctx.vault_id, prod_caps.id)
+        .await
+        .expect("Prod group for update cycle");
+    let mut reparented = prod_caps_now.clone();
+    reparented.parent_id = Some(api.id);
+    reparented.parent_slot = slot_for_optional(Some(api.id));
+    reparented.full_prefix = GroupPrefix::parse("Prod/api/Prod").expect("reparent prefix");
+    reparented.updated_at = ctx.plus(112);
+    assert_eq!(
+        store
+            .update_group(ctx.scope_id, &reparented, prod_caps_now.row_version, None)
             .await,
         Err(StoreError::Conflict)
     );
@@ -2466,6 +2484,14 @@ fn share(
     max_views: Option<u64>,
     expires_at: Timestamp,
 ) -> VaultMemberShare {
+    // Anchor the validity window to the wall clock: redemption samples
+    // authoritative wall time after the write barrier (effective now is
+    // the max of caller and wall time), so a window straddling
+    // `wall_now` preserves deterministic relative-expiry semantics — a
+    // 30-second window is already expired at redeem, a 3600-second
+    // window is live.
+    let window = expires_at - ctx.now;
+    let created_at = wall_now() - Duration::seconds(60);
     VaultMemberShare {
         scope_id: ctx.scope_id,
         id: Id::now_v7(),
@@ -2477,8 +2503,8 @@ fn share(
         item_id,
         pinned_row_version: pinned,
         projection_json: "{\"value\":true}".to_owned(),
-        created_at: ctx.now,
-        expires_at,
+        created_at,
+        expires_at: created_at + window,
         max_views,
         view_count: 0,
         revoked_at: None,
@@ -2767,12 +2793,28 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
             scope_id: ctx.scope_id,
             token_digest: KeyBytes::new(sha256(b"good-token-1")),
             recipient_principal_id: recipient_id,
+            actor_kind: ActorKind::User,
             now: ctx.plus(10),
             audit: None,
         })
         .await
         .expect("redeem share");
     assert_eq!(redeemed.share.view_count, 1);
+    // Non-User actors can never redeem, even with the right recipient.
+    assert_eq!(
+        store
+            .redeem_member_share(&RedeemMemberShareRequest {
+                scope_id: ctx.scope_id,
+                token_digest: KeyBytes::new(sha256(b"good-token-1")),
+                recipient_principal_id: recipient_id,
+                actor_kind: ActorKind::ServiceAccount,
+                now: ctx.plus(10),
+                audit: None,
+            })
+            .await
+            .map(|_| ()),
+        Err(StoreError::Denied)
+    );
     // Wrong recipient and unknown digest fail closed.
     assert_eq!(
         store
@@ -2780,6 +2822,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 scope_id: ctx.scope_id,
                 token_digest: KeyBytes::new(sha256(b"good-token-1")),
                 recipient_principal_id: member_id,
+                actor_kind: ActorKind::User,
                 now: ctx.plus(11),
                 audit: None,
             })
@@ -2793,6 +2836,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 scope_id: ctx.scope_id,
                 token_digest: KeyBytes::new(sha256(b"unknown-token")),
                 recipient_principal_id: recipient_id,
+                actor_kind: ActorKind::User,
                 now: ctx.plus(11),
                 audit: None,
             })
@@ -2828,6 +2872,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                     scope_id: race_scope,
                     token_digest: KeyBytes::new(sha256(b"race-token-1")),
                     recipient_principal_id: recipient_id,
+                    actor_kind: ActorKind::User,
                     now: race_now,
                     audit: None,
                 })
@@ -2892,6 +2937,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 scope_id: ctx.scope_id,
                 token_digest: KeyBytes::new(sha256(b"pinned-token-1")),
                 recipient_principal_id: recipient_id,
+                actor_kind: ActorKind::User,
                 now: ctx.plus(21),
                 audit: None,
             })
@@ -2926,6 +2972,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 scope_id: ctx.scope_id,
                 token_digest: KeyBytes::new(sha256(b"expiring-token-1")),
                 recipient_principal_id: recipient_id,
+                actor_kind: ActorKind::User,
                 now: ctx.plus(31),
                 audit: None,
             })
@@ -2958,6 +3005,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 scope_id: ctx.scope_id,
                 token_digest: KeyBytes::new(sha256(b"revocable-token-1")),
                 recipient_principal_id: recipient_id,
+                actor_kind: ActorKind::User,
                 now: ctx.plus(23),
                 audit: None,
             })

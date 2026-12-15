@@ -742,12 +742,22 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         req: &RedeemMemberShareRequest,
     ) -> Result<MemberShareRedemption, StoreError> {
         self.ensure_remote()?;
+        if req.actor_kind != ActorKind::User {
+            return Err(StoreError::Denied);
+        }
         let mut session = self.acquire_session().await?;
         let mut tx = session.begin_write_tx().await.map_err(map_db_error)?;
         // Write barrier first; the evaluation instant is then fixed for the
-        // whole serialized consume transaction.
+        // whole serialized consume transaction. Sample authoritative wall
+        // time after the lock so a stale backdated caller timestamp can
+        // never bypass expiry, while a future-dated caller instant (the
+        // deterministic-test case) still governs via the max.
         lock_vault_meta(&mut tx).await?;
-        let now = vaelguard_core::floor_micros(req.now).map_err(|_| StoreError::Invalid)?;
+        let wall_now = vaelguard_core::floor_micros(vaelguard_core::Timestamp::now_utc())
+            .map_err(|_| StoreError::Invalid)?;
+        let requested_now =
+            vaelguard_core::floor_micros(req.now).map_err(|_| StoreError::Invalid)?;
+        let now = requested_now.max(wall_now);
         let share =
             load_share_by_digest_tx(&mut tx, req.scope_id, req.token_digest.expose()).await?;
         if share.recipient_principal_id != req.recipient_principal_id {
@@ -787,24 +797,24 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         if affected != 1 {
             return Err(StoreError::Conflict);
         }
-        let audit_input = match req.audit.clone() {
-            Some(a) => a,
-            None => VaultAuditInput {
-                id: Id::now_v7(),
-                scope_id: Some(share.scope_id),
-                vault_id: Some(share.vault_id),
-                actor_kind: ActorKind::User,
-                actor_id: Some(req.recipient_principal_id),
-                token_id: None,
-                action: "member_share.redeem".to_owned(),
-                subject_kind: Some(share.domain.as_str().to_owned()),
-                subject_id: Some(share.item_id),
-                outcome: AuditOutcome::Ok,
-                ip: None,
-                user_agent: None,
-                detail_code: None,
-                created_at: now,
-            },
+        // Always build the redacted audit row from verified transaction
+        // data; caller-supplied audit input is never trusted verbatim.
+        let new_view_count = share.view_count.saturating_add(1);
+        let audit_input = VaultAuditInput {
+            id: Id::now_v7(),
+            scope_id: Some(share.scope_id),
+            vault_id: Some(share.vault_id),
+            actor_kind: ActorKind::User,
+            actor_id: Some(share.recipient_principal_id),
+            token_id: None,
+            action: "member_share.redeem".to_owned(),
+            subject_kind: Some("member_share".to_owned()),
+            subject_id: Some(share.id),
+            outcome: AuditOutcome::Ok,
+            ip: None,
+            user_agent: None,
+            detail_code: Some(format!("view_count={new_view_count}")),
+            created_at: now,
         };
         append_audit_row(&mut tx, audit_input).await?;
         tx.commit_async().await.map_err(map_db_error)?;
@@ -1458,6 +1468,8 @@ fn validate_share_shape(share: &VaultMemberShare) -> Result<(), StoreError> {
         || share.projection_json.len() > 16_384
         || share.max_views == Some(0)
         || share.max_views.is_some_and(|v| v > MAX_MEMBER_SHARE_VIEWS)
+        || share.view_count != 0
+        || share.revoked_at.is_some()
     {
         return Err(StoreError::Invalid);
     }
