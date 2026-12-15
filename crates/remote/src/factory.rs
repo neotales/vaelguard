@@ -1,10 +1,15 @@
 //! Provider construction using environment credentials at dispatch time.
 //!
-//! The server's `vg://<mount>/<kind>/<path>` is translated to the nv resource
-//! tuple `(vault, ResourceKind, name)` through the typed Client methods below.
+//! The server's Mark 2 `vg://~<mount>/<key>[#<selector>]` mount address is
+//! translated to the nv resource tuple `(vault, ResourceKind, name)` through
+//! the typed Client methods below. Selectors other than the primary value
+//! fail closed as unsupported for these flat external adapters.
 //! Do not reparse a nested path as a textual `nv://` URI: upstream interprets
 //! its fourth URI component as a version, not as another name segment.
-use crate::{ItemMeta, MAX_VALUE_BYTES, RemoteError, RemoteKind, RemoteStore, validate_path};
+use crate::{
+    Id, ItemMeta, MAX_VALUE_BYTES, MountSlug, ROOT_UUID, RemoteError, RemoteKind,
+    RemoteSelectorCapabilities, RemoteStore, validate_path,
+};
 use async_trait::async_trait;
 use neotales_vaults::{Client, GetOptions, RemoveOptions, SecretValue};
 use std::{sync::Arc, time::Duration};
@@ -33,6 +38,9 @@ pub struct ProviderSettings {
     pub secret_path: Option<String>,
     /// Explicit numeric-loopback HTTP test opt-in.
     pub allow_http_loopback: bool,
+    /// Owning Mark 2 `scope_id` for this mount. `None` is legacy unscoped
+    /// configuration; `Some(ROOT_UUID)` is rejected when a client is built.
+    pub scope_id: Option<Id>,
 }
 
 pub(crate) fn env_secret(name: &str) -> Result<Zeroizing<String>, RemoteError> {
@@ -54,7 +62,19 @@ fn provider_error(e: neotales_vaults::Error) -> RemoteError {
 }
 
 impl ProviderSettings {
+    /// This mount's Mark 2 slug (the `~<mount>` authority component).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::Invalid`] when `name` is not a valid mount slug.
+    pub fn mount_slug(&self) -> Result<MountSlug, RemoteError> {
+        MountSlug::parse(&self.name).map_err(|_| RemoteError::Invalid)
+    }
+
     fn client(&self) -> Result<Client, RemoteError> {
+        if self.scope_id == Some(ROOT_UUID) {
+            return Err(RemoteError::Invalid);
+        }
         let token = || -> Result<SecretValue, RemoteError> {
             Ok(SecretValue::new(
                 env_secret(
@@ -130,6 +150,7 @@ impl ProviderSettings {
 /// Blocking-client adapter. Construction itself performs no credential lookup.
 pub struct NeotalesVaultsRemote {
     name: String,
+    provider: String,
     factory: Arc<dyn Fn() -> Result<Client, RemoteError> + Send + Sync>,
     permits: Arc<tokio::sync::Semaphore>,
 }
@@ -140,18 +161,35 @@ impl NeotalesVaultsRemote {
     pub fn from_settings(settings: ProviderSettings) -> Self {
         Self {
             name: settings.name.clone(),
+            provider: settings.provider.clone(),
             factory: Arc::new(move || settings.client()),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
-    /// Wrap an injected client for deterministic adapters.
+    /// Wrap an injected client for deterministic adapters. The provider
+    /// name is empty because the injected driver is opaque.
     #[must_use]
     pub fn new(name: String, client: Client) -> Self {
         Self {
             name,
+            provider: String::new(),
             factory: Arc::new(move || Ok(client.clone())),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
         }
+    }
+    /// Configured provider id (`vault`, `aws`, `azure`, `gcp`, `infisical`),
+    /// or empty for an injected client.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+    /// This mount's Mark 2 slug (the `~<mount>` authority component).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::Invalid`] when the mount name is not a valid slug.
+    pub fn mount_slug(&self) -> Result<MountSlug, RemoteError> {
+        MountSlug::parse(&self.name).map_err(|_| RemoteError::Invalid)
     }
     async fn call<T: Send + 'static>(
         &self,
@@ -181,6 +219,15 @@ impl NeotalesVaultsRemote {
 
 #[async_trait]
 impl RemoteStore for NeotalesVaultsRemote {
+    // External flat-KV adapters (vault/aws/azure/gcp/infisical) store one
+    // value per name: only the primary value resolves. Every `#field`
+    // beyond `#value`/`#password` and every `#attachment:<key>` fails
+    // closed as `RemoteError::Unsupported` in the default `reveal_selector`
+    // before any provider call is made.
+    fn selector_capabilities(&self) -> RemoteSelectorCapabilities {
+        RemoteSelectorCapabilities::external_value_only()
+    }
+
     async fn list_items(
         &self,
         kind: RemoteKind,
@@ -205,11 +252,7 @@ impl RemoteStore for NeotalesVaultsRemote {
                 .into_iter()
                 .filter(|p| validate_path(p).is_ok() && p.starts_with(&prefix))
                 .take(limit.min(500))
-                .map(|path| ItemMeta {
-                    id: path.clone(),
-                    path,
-                    kind,
-                })
+                .map(|path| ItemMeta::new(path.clone(), path, kind))
                 .collect())
         })
         .await

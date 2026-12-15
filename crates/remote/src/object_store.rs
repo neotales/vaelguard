@@ -1,4 +1,9 @@
 //! Bounded opaque-object transports. URLs are configured by the operator only.
+//!
+//! Object keys here are operator-configured storage keys, validated with
+//! [`crate::validate_path`]; they are distinct from user-facing Mark 2
+//! [`crate::SecretKey`] addresses, which the stores above translate before
+//! dispatch.
 use crate::{MAX_OBJECT_BYTES, RemoteError, validate_path};
 use async_trait::async_trait;
 use std::{collections::BTreeMap, time::Duration};

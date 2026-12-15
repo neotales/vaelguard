@@ -1,8 +1,9 @@
 //! KDBX entry operations over disk, database adapters, and opaque object transports.
 use crate::{
-    ItemMeta, KdbxBundle, KdbxCredentialsInput, KdbxEntry, KdbxImportError, MAX_OBJECT_BYTES,
-    MAX_VALUE_BYTES, ObjectStore, RemoteError, RemoteKind, RemoteStore, SecretBytes, export_bytes,
-    import_bytes, server_limits, validate_path,
+    AttachmentKey, Id, ItemMeta, KdbxBundle, KdbxCredentialsInput, KdbxEntry, KdbxImportError,
+    KdbxOtpKind, KdbxSecretType, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, ObjectStore, RemoteError,
+    RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes, SecretKey, VgSelector,
+    export_bytes, import_bytes, server_limits, validate_mark2_key, validate_path,
 };
 use async_trait::async_trait;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -36,6 +37,7 @@ pub trait KdbxStorage: Send + Sync {
 fn error(e: KdbxImportError) -> RemoteError {
     match e {
         KdbxImportError::NotFound => RemoteError::NotFound,
+        KdbxImportError::Unsupported => RemoteError::Unsupported,
         _ => RemoteError::Invalid,
     }
 }
@@ -281,6 +283,7 @@ fn copy_entry(entry: &KdbxEntry) -> KdbxEntry {
             .iter()
             .map(|f| crate::KdbxCustomField {
                 key: f.key.clone(),
+                protected: f.protected,
                 value: match &f.value {
                     crate::KdbxFieldValue::Text(t) => {
                         crate::KdbxFieldValue::Text(crate::SecretText::new(t.as_str()))
@@ -303,8 +306,193 @@ fn copy_entry(entry: &KdbxEntry) -> KdbxEntry {
             .collect(),
     }
 }
+/// Resolve a Mark 2 selector against one KDBX entry, following the
+/// canonical precedence of Mark 2 spec section 5:
+///
+/// 1. No selector, `#value`: the primary password/value bytes.
+/// 2. Reserved targets `#username`, `#url`, `#notes`.
+/// 3. Template canonical fields and aliases for the entry's inferred
+///    [`KdbxSecretType`] (`#password` is the primary value except on `ssh`,
+///    where it aliases `passphrase`; `#private_key`, `#key`, `#number`,
+///    `#account`, `#csv` alias their template value/field).
+/// 4. User custom fields by exact key, then by normalized key
+///    (ASCII-lowercase, `-`/space mapped to `_`); `#totp`/`#hotp` read the
+///    parsed OTP URI of the matching kind.
+/// 5. `#attachment:<key>` by exact attachment name.
+///
+/// Missing or empty fields fail closed with [`RemoteError::NotFound`];
+/// there is never an empty-string or primary-value fallback.
+///
+/// # Errors
+///
+/// Returns [`RemoteError::NotFound`] when the requested field or
+/// attachment is absent or empty on the entry.
+pub fn resolve_kdbx_selector(
+    entry: &KdbxEntry,
+    selector: Option<&VgSelector>,
+) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    let Some(selector) = selector else {
+        return primary_value(entry);
+    };
+    match selector {
+        VgSelector::Attachment(attachment) => entry
+            .attachments
+            .iter()
+            .find(|item| item.name == attachment.as_str())
+            .filter(|item| !item.bytes.is_empty())
+            .map(|item| Zeroizing::new(item.bytes.expose().to_vec()))
+            .ok_or(RemoteError::NotFound),
+        VgSelector::Field(field) => resolve_kdbx_field(entry, field.as_str()),
+    }
+}
+
+fn primary_value(entry: &KdbxEntry) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    entry
+        .password
+        .as_ref()
+        .filter(|password| !password.is_empty())
+        .map(|password| Zeroizing::new(password.expose().to_vec()))
+        .ok_or(RemoteError::NotFound)
+}
+
+fn text_value(text: &str) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    if text.is_empty() {
+        Err(RemoteError::NotFound)
+    } else {
+        Ok(Zeroizing::new(text.as_bytes().to_vec()))
+    }
+}
+
+fn custom_value(entry: &KdbxEntry, field_key: &str) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    let found = entry
+        .custom_fields
+        .iter()
+        .find(|field| field.key == field_key)
+        .or_else(|| {
+            entry
+                .custom_fields
+                .iter()
+                .find(|field| normalized_custom_key(&field.key) == field_key)
+        });
+    match found {
+        Some(field) if !field.value.is_empty() => {
+            Ok(Zeroizing::new(field.value.as_bytes().to_vec()))
+        }
+        _ => Err(RemoteError::NotFound),
+    }
+}
+
+fn normalized_custom_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+fn otp_value(entry: &KdbxEntry, kind: KdbxOtpKind) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    entry
+        .otp
+        .as_ref()
+        .filter(|otp| otp.kind == kind)
+        .map(|otp| Zeroizing::new(otp.uri.as_str().as_bytes().to_vec()))
+        .ok_or(RemoteError::NotFound)
+}
+
+fn resolve_kdbx_field(entry: &KdbxEntry, field: &str) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    let secret_type = entry.secret_type();
+    match field {
+        "value" => primary_value(entry),
+        "username" => text_value(&entry.username),
+        "url" => text_value(&entry.url),
+        "notes" => entry
+            .notes
+            .as_ref()
+            .map_or(Err(RemoteError::NotFound), |notes| {
+                text_value(notes.as_str())
+            }),
+        "password" => {
+            if secret_type == KdbxSecretType::Ssh {
+                custom_value(entry, "passphrase")
+            } else {
+                primary_value(entry)
+            }
+        }
+        "private_key" if secret_type == KdbxSecretType::Ssh => primary_value(entry),
+        "key" if secret_type == KdbxSecretType::ApiKey => primary_value(entry),
+        "number"
+            if matches!(
+                secret_type,
+                KdbxSecretType::CreditCard | KdbxSecretType::BankAccount | KdbxSecretType::Ssn
+            ) =>
+        {
+            primary_value(entry).or_else(|_| custom_value(entry, "number"))
+        }
+        "account" if secret_type == KdbxSecretType::BankAccount => {
+            primary_value(entry).or_else(|_| custom_value(entry, "account"))
+        }
+        "csv" if secret_type == KdbxSecretType::CreditCard => custom_value(entry, "cvv"),
+        "totp" => otp_value(entry, KdbxOtpKind::Totp),
+        "hotp" => otp_value(entry, KdbxOtpKind::Hotp),
+        _ => custom_value(entry, field),
+    }
+}
+
+/// Build public metadata for one KDBX listing row, including its Mark 2
+/// secret type and strict `key=value` tags.
+fn kdbx_item_meta(meta: &crate::KdbxItemMeta) -> ItemMeta {
+    let mut item = ItemMeta::new(meta.path.clone(), meta.path.clone(), RemoteKind::Secret);
+    item.secret_type = Some(meta.secret_type.as_str().to_owned());
+    item.tags = meta
+        .mark2_tags
+        .iter()
+        .map(crate::KdbxMark2Tag::as_pair)
+        .collect();
+    item
+}
+
 #[async_trait]
 impl RemoteStore for KdbxRemoteStore {
+    fn selector_capabilities(&self) -> RemoteSelectorCapabilities {
+        RemoteSelectorCapabilities::kdbx_full()
+    }
+
+    async fn reveal_selector(
+        &self,
+        kind: RemoteKind,
+        scope_id: Id,
+        key: &SecretKey,
+        selector: Option<&VgSelector>,
+    ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+        secret_kind(kind)?;
+        validate_mark2_key(scope_id, key)?;
+        self.selector_capabilities().check(selector)?;
+        let key_path = key.as_str().to_owned();
+        let selector = selector.cloned();
+        self.operation(false, move |bundle| {
+            let entry = bundle.get(&key_path).map_err(error)?;
+            resolve_kdbx_selector(entry, selector.as_ref())
+        })
+        .await
+    }
+
+    async fn reveal_attachment(
+        &self,
+        scope_id: Id,
+        key: &SecretKey,
+        attachment: &AttachmentKey,
+    ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+        self.reveal_selector(
+            RemoteKind::Secret,
+            scope_id,
+            key,
+            Some(&VgSelector::Attachment(attachment.clone())),
+        )
+        .await
+    }
+
     async fn list_items(
         &self,
         kind: RemoteKind,
@@ -321,11 +509,7 @@ impl RemoteStore for KdbxRemoteStore {
                 .into_iter()
                 .filter(|m| m.path.starts_with(&prefix) && validate_path(&m.path).is_ok())
                 .take(limit.min(500))
-                .map(|m| ItemMeta {
-                    id: m.path.clone(),
-                    path: m.path,
-                    kind,
-                })
+                .map(|m| kdbx_item_meta(&m))
                 .collect())
         })
         .await
@@ -335,15 +519,12 @@ impl RemoteStore for KdbxRemoteStore {
         validate_path(path)?;
         let path = path.to_owned();
         self.operation(false, move |b| {
-            b.list()
+            let meta = b
+                .list()
                 .into_iter()
                 .find(|m| m.path == path)
                 .ok_or(RemoteError::NotFound)?;
-            Ok(ItemMeta {
-                id: path.clone(),
-                path,
-                kind,
-            })
+            Ok(kdbx_item_meta(&meta))
         })
         .await
     }
@@ -397,5 +578,169 @@ impl RemoteStore for KdbxRemoteStore {
         let path = path.to_owned();
         self.operation(true, move |b| b.remove(&path).map(|_| ()).map_err(error))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selector(raw: &str) -> VgSelector {
+        VgSelector::parse(raw).expect("selector")
+    }
+
+    fn custom(key: &str, value: &str) -> crate::KdbxCustomField {
+        crate::KdbxCustomField::new(
+            key.to_owned(),
+            crate::KdbxFieldValue::Text(crate::SecretText::new(value)),
+        )
+    }
+
+    fn login_entry() -> KdbxEntry {
+        let mut entry = KdbxEntry::new("db");
+        entry.username = "ada".to_owned();
+        entry.url = "https://db.example".to_owned();
+        entry.password = Some(SecretBytes::from_slice(b"fixture-password"));
+        entry.notes = Some(crate::SecretText::new("fixture-notes"));
+        entry.custom_fields.push(custom("token", "fixture-token"));
+        entry
+            .custom_fields
+            .push(custom("API Key", "fixture-api-key"));
+        entry.otp = Some(crate::KdbxOtp {
+            kind: KdbxOtpKind::Totp,
+            algorithm: crate::KdbxOtpAlgorithm::Sha1,
+            digits: 6,
+            period: Some(30),
+            counter: None,
+            account: "Example:ada".to_owned(),
+            issuer: Some("Example".to_owned()),
+            uri: crate::SecretText::new("otpauth://totp/Example:ada?secret=FIXTURE&digits=6"),
+        });
+        entry.attachments.push(crate::KdbxAttachment {
+            name: "note.txt".to_owned(),
+            bytes: SecretBytes::from_slice(b"fixture-attachment"),
+        });
+        entry
+    }
+
+    fn resolve(entry: &KdbxEntry, raw: Option<&str>) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+        resolve_kdbx_selector(entry, raw.map(selector).as_ref())
+    }
+
+    #[test]
+    fn kdbx_selector_resolution_covers_mark2_fields() {
+        let entry = login_entry();
+        assert_eq!(
+            resolve(&entry, None).expect("value").as_slice(),
+            b"fixture-password"
+        );
+        assert_eq!(
+            resolve(&entry, Some("value")).expect("value"),
+            resolve(&entry, Some("password")).expect("password")
+        );
+        assert_eq!(
+            resolve(&entry, Some("username"))
+                .expect("username")
+                .as_slice(),
+            b"ada"
+        );
+        assert_eq!(
+            resolve(&entry, Some("url")).expect("url").as_slice(),
+            b"https://db.example"
+        );
+        assert_eq!(
+            resolve(&entry, Some("notes")).expect("notes").as_slice(),
+            b"fixture-notes"
+        );
+        assert_eq!(
+            resolve(&entry, Some("token")).expect("custom").as_slice(),
+            b"fixture-token"
+        );
+        // Normalized custom-field lookup: "API Key" resolves as #api_key.
+        assert_eq!(
+            resolve(&entry, Some("api_key"))
+                .expect("normalized")
+                .as_slice(),
+            b"fixture-api-key"
+        );
+        assert!(
+            resolve(&entry, Some("totp"))
+                .expect("otp")
+                .as_slice()
+                .starts_with(b"otpauth://totp/")
+        );
+        assert_eq!(
+            resolve(&entry, Some("attachment:note.txt"))
+                .expect("attachment")
+                .as_slice(),
+            b"fixture-attachment"
+        );
+    }
+
+    #[test]
+    fn kdbx_selector_resolution_fails_closed_without_fallback() {
+        let entry = login_entry();
+        // Missing fields are NotFound, never "" or the primary value.
+        assert_eq!(resolve(&entry, Some("hotp")), Err(RemoteError::NotFound));
+        assert_eq!(resolve(&entry, Some("missing")), Err(RemoteError::NotFound));
+        assert_eq!(
+            resolve(&entry, Some("attachment:absent.bin")),
+            Err(RemoteError::NotFound)
+        );
+        let mut sparse = KdbxEntry::new("sparse");
+        sparse.notes = Some(crate::SecretText::new("only-notes"));
+        // No primary value: legacy reveal would fall back to notes, the
+        // Mark 2 resolution must not.
+        assert_eq!(resolve(&sparse, None), Err(RemoteError::NotFound));
+        assert_eq!(
+            resolve(&sparse, Some("password")),
+            Err(RemoteError::NotFound)
+        );
+        assert_eq!(
+            resolve(&sparse, Some("username")),
+            Err(RemoteError::NotFound)
+        );
+    }
+
+    #[test]
+    fn kdbx_selector_resolution_uses_template_aliases() {
+        // SSH: #password aliases the passphrase field, #private_key the value.
+        let mut ssh = KdbxEntry::new("deploy");
+        ssh.password = Some(SecretBytes::from_slice(
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n",
+        ));
+        ssh.custom_fields
+            .push(custom("passphrase", "fixture-passphrase"));
+        assert_eq!(ssh.secret_type(), KdbxSecretType::Ssh);
+        assert_eq!(
+            resolve(&ssh, Some("password"))
+                .expect("passphrase")
+                .as_slice(),
+            b"fixture-passphrase"
+        );
+        assert_eq!(
+            resolve(&ssh, Some("passphrase"))
+                .expect("passphrase")
+                .as_slice(),
+            b"fixture-passphrase"
+        );
+        assert!(
+            resolve(&ssh, Some("private_key"))
+                .expect("private key")
+                .as_slice()
+                .starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        );
+
+        // Credit card: #csv aliases #cvv, #number is the primary value.
+        let mut card = KdbxEntry::new("card");
+        card.tags = vec!["type=credit_card".to_owned()];
+        card.password = Some(SecretBytes::from_slice(b"4111111111111111"));
+        card.custom_fields.push(custom("cvv", "123"));
+        card.custom_fields.push(custom("exp", "2030-01"));
+        assert_eq!(resolve(&card, Some("csv")).expect("cvv").as_slice(), b"123");
+        assert_eq!(
+            resolve(&card, Some("number")).expect("number").as_slice(),
+            b"4111111111111111"
+        );
     }
 }

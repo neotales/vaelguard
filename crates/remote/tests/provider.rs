@@ -4,7 +4,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use vaelguard_remote::{NeotalesVaultsRemote, RemoteError, RemoteKind, RemoteStore};
+use vaelguard_remote::{
+    Id, NeotalesVaultsRemote, RemoteError, RemoteKind, RemoteStore, SecretKey, VgSelector,
+};
 
 struct MetadataDriver(Arc<AtomicUsize>);
 impl Driver for MetadataDriver {
@@ -61,4 +63,40 @@ async fn metadata_uses_list_only_and_provider_diagnostics_are_collapsed() {
         remote.reveal(RemoteKind::Secret, "broken").await,
         Err(RemoteError::Unavailable)
     );
+}
+
+#[tokio::test]
+async fn external_adapter_fails_closed_on_unsupported_selectors() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let remote =
+        NeotalesVaultsRemote::new("mount".into(), Client::new(MetadataDriver(reads.clone())));
+    assert_eq!(remote.mount_slug().expect("slug").as_str(), "mount");
+    let scope_id = Id::now_v7();
+    let key = SecretKey::parse("entry").expect("key");
+    // Field/attachment selectors are unsupported for flat external
+    // adapters and must not reach the provider at all.
+    for field in ["username", "url", "notes", "token", "attachment:note.txt"] {
+        let selector = VgSelector::parse(field).expect("selector");
+        assert!(!remote.supports_selector(&selector), "{field}");
+        assert_eq!(
+            remote
+                .reveal_selector(RemoteKind::Secret, scope_id, &key, Some(&selector))
+                .await,
+            Err(RemoteError::Unsupported),
+            "{field}"
+        );
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    // The primary value and its #password alias still resolve.
+    let password = VgSelector::parse("password").expect("selector");
+    assert!(remote.supports_selector(&password));
+    assert_eq!(
+        remote
+            .reveal_selector(RemoteKind::Secret, scope_id, &key, Some(&password))
+            .await
+            .expect("password alias")
+            .as_slice(),
+        b"public-test-fixture"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
