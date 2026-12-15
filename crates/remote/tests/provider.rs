@@ -65,6 +65,43 @@ async fn metadata_uses_list_only_and_provider_diagnostics_are_collapsed() {
     );
 }
 
+struct PrefixDriver;
+
+impl Driver for PrefixDriver {
+    fn supports(&self, capability: Capability) -> bool {
+        matches!(capability, Capability::ListSecrets)
+    }
+    fn list_secrets(&self, _vault: &str) -> neotales_vaults::Result<Vec<String>> {
+        Ok(vec![
+            "prod".into(),
+            "prod/db".into(),
+            "production/db".into(),
+        ])
+    }
+    fn get_secret(
+        &self,
+        _vault: &str,
+        _path: &str,
+        _options: &GetOptions,
+    ) -> neotales_vaults::Result<Response<SecretValue>> {
+        Ok(Response {
+            value: SecretValue::new(b"public-test-fixture".to_vec()),
+            metadata: Metadata::default(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn external_listing_prefix_is_delimited() {
+    let remote = NeotalesVaultsRemote::new("mount".into(), Client::new(PrefixDriver));
+    let listed = remote
+        .list_items(RemoteKind::Secret, "prod", 500)
+        .await
+        .expect("list prod prefix");
+    let paths: Vec<&str> = listed.iter().map(|item| item.path.as_str()).collect();
+    assert_eq!(paths, vec!["prod", "prod/db"]);
+}
+
 #[tokio::test]
 async fn external_adapter_fails_closed_on_unsupported_selectors() {
     let reads = Arc::new(AtomicUsize::new(0));

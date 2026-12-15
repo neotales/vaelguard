@@ -1,8 +1,10 @@
 //! Bounds and redaction checks; no network or real cloud credentials.
+use vaelguard_remote::kdbx_store::{KdbxRemoteStore, KdbxSnapshot, KdbxStorage};
 use vaelguard_remote::object_store::{MemoryObjectStore, ObjectStore, validate_url};
 use vaelguard_remote::{
-    Id, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, MemoryRemoteStore, MountSlug, ROOT_UUID, RemoteError,
-    RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretKey, StoreError, VgSelector, VgUri,
+    Id, KdbxBundle, KdbxCredentialsInput, KdbxEntry, MAX_OBJECT_BYTES, MAX_VALUE_BYTES,
+    MemoryRemoteStore, MountSlug, ROOT_UUID, RemoteError, RemoteKind, RemoteSelectorCapabilities,
+    RemoteStore, SecretBytes, SecretKey, StoreError, VgSelector, VgUri, export_bytes,
     validate_mark2_key, validate_path,
 };
 use zeroize::Zeroizing;
@@ -192,4 +194,192 @@ fn outbound_and_path_validation_fail_closed() {
     ] {
         assert!(validate_path(path).is_err());
     }
+}
+
+#[test]
+fn remote_error_is_std_error_with_static_display() {
+    fn assert_error<T: std::error::Error>(_: &T) {}
+    for error in [
+        RemoteError::NotFound,
+        RemoteError::Invalid,
+        RemoteError::Unavailable,
+        RemoteError::Conflict,
+        RemoteError::Locked,
+        RemoteError::Unsupported,
+    ] {
+        assert_error(&error);
+        let boxed: Box<dyn std::error::Error> = Box::new(error);
+        assert_ne!(boxed.to_string(), "");
+    }
+    // Display carries only the static category, never provider detail.
+    assert_eq!(
+        RemoteError::Unavailable.to_string(),
+        "remote provider unavailable"
+    );
+}
+
+#[test]
+fn secretkey_backed_paths_up_to_1024_bytes_validate() {
+    // 257-byte SecretKey (128-byte segments plus the separator).
+    let path_257 = format!("{}/{}", "a".repeat(128), "b".repeat(128));
+    assert_eq!(path_257.len(), 257);
+    assert!(SecretKey::parse(&path_257).is_ok());
+    assert!(validate_path(&path_257).is_ok(), "257-byte SecretKey path");
+    // Exactly 1024 bytes: eight 120-byte groups plus a 56-byte leaf.
+    let groups: Vec<String> = (0..8)
+        .map(|depth| {
+            char::from(b'a' + u8::try_from(depth).expect("depth"))
+                .to_string()
+                .repeat(120)
+        })
+        .collect();
+    let path_1024 = format!("{}/{}", groups.join("/"), "z".repeat(56));
+    assert_eq!(path_1024.len(), 1024);
+    assert!(SecretKey::parse(&path_1024).is_ok());
+    assert!(
+        validate_path(&path_1024).is_ok(),
+        "1024-byte SecretKey path"
+    );
+    // 1025 bytes exceeds both the SecretKey bound and the legacy bound.
+    let path_1025 = format!("{}/{}", groups.join("/"), "z".repeat(57));
+    assert_eq!(path_1025.len(), 1025);
+    assert!(SecretKey::parse(&path_1025).is_err());
+    assert!(validate_path(&path_1025).is_err(), "1025-byte path");
+    // Percent-encoded KDBX spellings of SecretKey paths validate too,
+    // while encoded traversal still fails closed.
+    assert!(validate_path("prod/my%20caf%C3%A9%20entry").is_ok());
+    assert!(validate_path("a%2Fb").is_err());
+    assert!(validate_path("%2E%2E/escape").is_err());
+}
+
+#[tokio::test]
+async fn memory_prefix_matching_is_delimited() {
+    let remote = MemoryRemoteStore::default();
+    for path in ["prod", "prod/db", "production/db"] {
+        remote
+            .write(
+                RemoteKind::Secret,
+                path,
+                Zeroizing::new("fixture-value".into()),
+            )
+            .await
+            .expect("write fixture");
+    }
+    let listed = remote
+        .list_items(RemoteKind::Secret, "prod", 500)
+        .await
+        .expect("list prod prefix");
+    let paths: Vec<&str> = listed.iter().map(|item| item.path.as_str()).collect();
+    assert_eq!(paths, vec!["prod", "prod/db"], "prefix must be delimited");
+    // A 257..=1024-byte SecretKey path round-trips through the memory store.
+    let long_groups: Vec<String> = (0..8)
+        .map(|depth| {
+            char::from(b'a' + u8::try_from(depth).expect("depth"))
+                .to_string()
+                .repeat(120)
+        })
+        .collect();
+    let long_path = format!("{}/{}", long_groups.join("/"), "z".repeat(56));
+    remote
+        .write(
+            RemoteKind::Secret,
+            &long_path,
+            Zeroizing::new("long-value".into()),
+        )
+        .await
+        .expect("write 1024-byte SecretKey path");
+    let meta = remote
+        .get_meta(RemoteKind::Secret, &long_path)
+        .await
+        .expect("meta for long path");
+    assert_eq!(meta.path.len(), 1024);
+}
+
+struct MemoryKdbxStorage {
+    bytes: std::sync::Mutex<Zeroizing<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl KdbxStorage for MemoryKdbxStorage {
+    async fn load(&self) -> Result<KdbxSnapshot, RemoteError> {
+        Ok(KdbxSnapshot {
+            bytes: self.bytes.lock().expect("lock").clone(),
+            credentials: KdbxCredentialsInput::password_only(b"kdbx-list-fixture-password"),
+            version: 0,
+            guard: None,
+        })
+    }
+
+    async fn save(
+        &self,
+        _snapshot: KdbxSnapshot,
+        bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<(), RemoteError> {
+        *self.bytes.lock().expect("lock") = bytes;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn kdbx_listing_keeps_spaced_and_non_ascii_entries() {
+    let mut bundle = KdbxBundle::new("list-fixture");
+    for (path, title) in [
+        ("prod/my db", "my db"),
+        ("prod/café entry", "café entry"),
+        ("production/db", "db"),
+    ] {
+        let mut entry = KdbxEntry::new(title);
+        entry.id = *Id::now_v7().as_bytes();
+        entry.password = Some(SecretBytes::from_slice(b"fixture-password"));
+        bundle
+            .upsert(path, entry)
+            .unwrap_or_else(|error| panic!("upsert {path:?}: {error:?}"));
+    }
+    let exported = export_bytes(
+        &bundle,
+        &KdbxCredentialsInput::password_only(b"kdbx-list-fixture-password"),
+    )
+    .expect("export fixture bundle");
+    let store = KdbxRemoteStore::new(std::sync::Arc::new(MemoryKdbxStorage {
+        bytes: std::sync::Mutex::new(Zeroizing::new(exported)),
+    }));
+
+    let all = store
+        .list_items(RemoteKind::Secret, "", 500)
+        .await
+        .expect("list all kdbx entries");
+    let all_paths: Vec<&str> = all.iter().map(|item| item.path.as_str()).collect();
+    assert!(
+        all_paths.contains(&"prod/my%20db"),
+        "spaced entry must list, got {all_paths:?}"
+    );
+    assert!(
+        all_paths.contains(&"prod/caf%C3%A9%20entry"),
+        "non-ASCII entry must list, got {all_paths:?}"
+    );
+    assert!(all_paths.contains(&"production/db"));
+
+    // Delimited prefix: "prod" must not match "production/db", in either
+    // the decoded or the percent-encoded spelling of the prefix.
+    for prefix in ["prod", "prod/my db", "prod/my%20db", "prod/café entry"] {
+        let listed = store
+            .list_items(RemoteKind::Secret, prefix, 500)
+            .await
+            .unwrap_or_else(|_| panic!("list prefix {prefix}"));
+        let paths: Vec<&str> = listed.iter().map(|item| item.path.as_str()).collect();
+        assert!(
+            !paths.contains(&"production/db"),
+            "prefix {prefix} leaked production/db: {paths:?}"
+        );
+        assert!(!paths.is_empty(), "prefix {prefix} matched nothing");
+    }
+    let prod_only = store
+        .list_items(RemoteKind::Secret, "prod", 500)
+        .await
+        .expect("list prod prefix");
+    assert_eq!(
+        prod_only.len(),
+        2,
+        "prod prefix must yield exactly its subtree"
+    );
 }

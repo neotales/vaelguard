@@ -89,6 +89,21 @@ impl RemoteError {
     }
 }
 
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("remote resource not found"),
+            Self::Invalid => f.write_str("invalid remote request"),
+            Self::Unavailable => f.write_str("remote provider unavailable"),
+            Self::Conflict => f.write_str("remote state conflict"),
+            Self::Locked => f.write_str("remote provider locked"),
+            Self::Unsupported => f.write_str("remote selector unsupported"),
+        }
+    }
+}
+
+impl std::error::Error for RemoteError {}
+
 impl From<RemoteError> for StoreError {
     fn from(error: RemoteError) -> Self {
         error.to_store_error()
@@ -279,20 +294,104 @@ impl ItemMeta {
     }
 }
 
+/// Percent-decode a `/`-separated path segment by segment.
+///
+/// Returns `None` for malformed percent escapes, invalid UTF-8, empty
+/// segments, decoded `/`, `%`, `?`, `#`, `\`, or control bytes inside a
+/// segment, and for paths far beyond any legitimate key length. Plain
+/// (already-decoded) paths decode to themselves.
+pub(crate) fn decoded_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.len() > 4096 {
+        return None;
+    }
+    let mut decoded_segments: Vec<String> = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            return None;
+        }
+        let bytes = segment.as_bytes();
+        let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut index = 0usize;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            let value = if byte == b'%' {
+                let high = *bytes.get(index + 1)?;
+                let low = *bytes.get(index + 2)?;
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        _ => None,
+                    }
+                };
+                (hex(high)? << 4) | hex(low)?
+            } else {
+                byte
+            };
+            if value < 0x20 || value == 0x7F || matches!(value, b'/' | b'%' | b'?' | b'#' | b'\\') {
+                return None;
+            }
+            out.push(value);
+            index += if byte == b'%' { 3 } else { 1 };
+        }
+        decoded_segments.push(String::from_utf8(out).ok()?);
+    }
+    Some(decoded_segments.join("/"))
+}
+
+/// Exact or `/`-delimited prefix matching for remote listings.
+///
+/// `prefix = "prod"` matches `"prod"` and `"prod/db"` but never
+/// `"production/db"`. An empty prefix matches every path. Percent-encoded
+/// (KDBX canonical) and decoded spellings of the same path match
+/// consistently.
+pub(crate) fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if path == prefix || path.starts_with(&format!("{prefix}/")) {
+        return true;
+    }
+    if let (Some(decoded_path), Some(decoded_prefix)) = (decoded_path(path), decoded_path(prefix)) {
+        return decoded_path == decoded_prefix
+            || decoded_path.starts_with(&format!("{decoded_prefix}/"));
+    }
+    false
+}
+
 /// Validate a remote path before dispatch.
+///
+/// Mark 2 [`SecretKey`]-backed paths are allowed up to
+/// [`vaelguard_core::MAX_SECRET_KEY_BYTES`] (1024) bytes, including their
+/// canonical percent-encoded KDBX spellings; legacy non-`SecretKey` paths
+/// keep the historical 256-byte bound.
 ///
 /// # Errors
 /// Returns a closed invalid category for unsafe or oversized paths.
 pub fn validate_path(path: &str) -> Result<(), RemoteError> {
     if path.is_empty()
-        || path.len() > 256
         || path.starts_with('/')
         || path.ends_with('/')
         || path.contains("..")
-        || path.contains(['?', '#', '\\', '%'])
+        || path.contains(['?', '#', '\\'])
         || path.chars().any(char::is_control)
         || path.split('/').any(str::is_empty)
     {
+        return Err(RemoteError::Invalid);
+    }
+    if SecretKey::parse(path).is_ok() {
+        return Ok(());
+    }
+    if path.contains('%') {
+        if let Some(decoded) = decoded_path(path)
+            && SecretKey::parse(&decoded).is_ok()
+        {
+            return Ok(());
+        }
+        return Err(RemoteError::Invalid);
+    }
+    if path.len() > 256 {
         return Err(RemoteError::Invalid);
     }
     Ok(())
@@ -429,7 +528,7 @@ impl RemoteStore for MemoryRemoteStore {
             .read()
             .await
             .keys()
-            .filter(|(k, p)| *k == kind && p.starts_with(prefix))
+            .filter(|(k, p)| *k == kind && path_matches_prefix(p, prefix))
             .take(limit.min(500))
             .map(|(_, p)| ItemMeta::new(p.clone(), p.clone(), kind))
             .collect())

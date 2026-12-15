@@ -8,7 +8,7 @@
 //! its fourth URI component as a version, not as another name segment.
 use crate::{
     Id, ItemMeta, MAX_VALUE_BYTES, MountSlug, ROOT_UUID, RemoteError, RemoteKind,
-    RemoteSelectorCapabilities, RemoteStore, validate_path,
+    RemoteSelectorCapabilities, RemoteStore, path_matches_prefix, validate_path,
 };
 use async_trait::async_trait;
 use neotales_vaults::{Client, GetOptions, RemoveOptions, SecretValue};
@@ -250,7 +250,7 @@ impl RemoteStore for NeotalesVaultsRemote {
             }
             Ok(names
                 .into_iter()
-                .filter(|p| validate_path(p).is_ok() && p.starts_with(&prefix))
+                .filter(|p| validate_path(p).is_ok() && path_matches_prefix(p, &prefix))
                 .take(limit.min(500))
                 .map(|path| ItemMeta::new(path.clone(), path, kind))
                 .collect())

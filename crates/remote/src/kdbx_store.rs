@@ -3,7 +3,8 @@ use crate::{
     AttachmentKey, Id, ItemMeta, KdbxBundle, KdbxCredentialsInput, KdbxEntry, KdbxImportError,
     KdbxOtpKind, KdbxSecretType, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, ObjectStore, RemoteError,
     RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes, SecretKey, VgSelector,
-    export_bytes, import_bytes, server_limits, validate_mark2_key, validate_path,
+    decoded_path, export_bytes, import_bytes, path_matches_prefix, server_limits,
+    validate_mark2_key, validate_path,
 };
 use async_trait::async_trait;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -440,6 +441,28 @@ fn resolve_kdbx_field(entry: &KdbxEntry, field: &str) -> Result<Zeroizing<Vec<u8
     }
 }
 
+/// Whether a canonical KDBX listing path may be shown.
+///
+/// Canonical paths percent-encode spaces and non-ASCII bytes, so the
+/// strict [`validate_path`] check is applied to the decoded spelling as
+/// well: entries whose decoded form is a structurally sound path (no
+/// empty, `.`, or `..` segments and no controls) are listed instead of
+/// being silently dropped. Truly malformed paths stay hidden.
+fn kdbx_list_path_ok(path: &str) -> bool {
+    if validate_path(path).is_ok() {
+        return true;
+    }
+    let Some(decoded) = decoded_path(path) else {
+        return false;
+    };
+    !decoded.is_empty()
+        && decoded.len() <= 4096
+        && decoded
+            .split('/')
+            .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+        && !decoded.chars().any(char::is_control)
+}
+
 /// Build public metadata for one KDBX listing row, including its Mark 2
 /// secret type and strict `key=value` tags.
 fn kdbx_item_meta(meta: &crate::KdbxItemMeta) -> ItemMeta {
@@ -507,7 +530,7 @@ impl RemoteStore for KdbxRemoteStore {
         self.operation(false, move |b| {
             Ok(b.list()
                 .into_iter()
-                .filter(|m| m.path.starts_with(&prefix) && validate_path(&m.path).is_ok())
+                .filter(|m| path_matches_prefix(&m.path, &prefix) && kdbx_list_path_ok(&m.path))
                 .take(limit.min(500))
                 .map(|m| kdbx_item_meta(&m))
                 .collect())
