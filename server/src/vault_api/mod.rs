@@ -1,9 +1,9 @@
 //! `/api/v1/**` Vault, Identity, API Key, Role, System Lock/Unlock, Sync, and Audit HTTP handlers.
 //!
 //! Phase 3A mounts the Wave-1 modules; Phase 3B-1 adds the Mark 2 secret,
-//! field/attachment/version, cert/key, and template modules. `links_grants`,
-//! `agent`, `search`, and `kdbx_transfer` remain on disk undeclared until
-//! Task 3B-2.
+//! field/attachment/version, cert/key, and template modules; Phase 3B-2 adds
+//! member shares/grants, `vg://` resolve/search/agent/backend routes, and the
+//! Mark 2 KDBX transfer endpoints.
 
 #![allow(unused_imports, clippy::result_large_err)]
 
@@ -36,9 +36,12 @@ mod fields_attachments;
 mod groups;
 mod identity;
 mod jit;
+mod kdbx_transfer;
+mod member_shares;
 mod pki;
 mod policies;
 mod remote_items;
+mod resolve_search;
 mod secrets;
 mod system;
 mod templates;
@@ -167,6 +170,9 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .merge(jit::router())
         .merge(wrap::router())
         .merge(remote_items::router())
+        .merge(member_shares::router())
+        .merge(resolve_search::router())
+        .merge(kdbx_transfer::router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_unlocked_middleware,
@@ -242,6 +248,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         .route("/audit/verify", get(verify_audit_chain))
         .merge(system_admin_router)
         .merge(vaults_router)
+        // `POST /vg/resolve` sits outside `require_unlocked_middleware` so
+        // non-KDBX remote mounts resolve while locked; native/DB-KDBX paths
+        // check `require_unlocked_kek` in-handler.
+        .merge(resolve_search::resolve_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             vault_auth_middleware,

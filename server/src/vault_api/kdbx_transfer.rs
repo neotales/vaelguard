@@ -1,559 +1,626 @@
-//! KDBX/native transfer through the existing native crypto and authorization paths.
-#![allow(clippy::result_large_err)]
-use super::remote_items::{KdbxUpload, audit, decode_upload};
-use super::{
-    authz,
-    common::{authorize_vault, fail, map_store_error, require_scope},
-    items,
-};
-use crate::{vault_auth::CallerContext, vault_state::VaultServerState};
-use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Extension, State},
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-    routing::post,
-};
+//! KDBX import/export interop through the Mark 2 native secret paths.
+//!
+//! Import maps each `KeePass` entry to a Mark 2 template secret (strict
+//! `key=value` tags, `ByKey` addressing with missing-group creation) by
+//! reusing the canonical create-secret handler, so sealing, template
+//! validation, and SSH public-key derivation match direct API writes exactly.
+//! Export decrypts only caller-authorized projection targets
+//! (`AccessCapability::RevealField` for sealed cells) into a KDBX bundle.
+#![allow(clippy::manual_let_else, clippy::result_large_err)]
+
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Extension, Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
 use serde::Deserialize;
-use vaelguard_access::{AccessCapability, EmptyPolicy};
+use vaelguard_access::AccessCapability;
 use vaelguard_core::api::{
-    CreateSecretRequestDto, CustomFieldDto, CustomFieldKindDto, LoginPayloadDto, NotePayloadDto,
-    SecretPayloadDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
+    CreateSecretDto, SecretFieldDto, SecretTagDto, WireSecretBytes, WireSecretText,
 };
-use vaelguard_core::{EncryptionMode, Id, PayloadCodec, SlotLayer, StoreError, VaultCapability};
-use vaelguard_remote::{KdbxBundle, KdbxCredentialsInput, KdbxEntry, MAX_OBJECT_BYTES};
-use vaelguard_seal::{ContextAad, KeyKind, KeyMaterial, OpenLimits, VgEnvelope};
+use vaelguard_core::{
+    CanonicalSelector, EncryptionMode, FieldKey, FieldStorage, FieldTypeHint, Id, SecretBytes,
+    SecretKey, VaultCapability, VaultStore, format_rfc3339_micros,
+};
+use vaelguard_remote::{
+    KdbxBundle, KdbxCredentialsInput, KdbxCustomField, KdbxEntry, KdbxFieldValue, MAX_OBJECT_BYTES,
+    SecretBytes as RemoteSecretBytes, SecretText as RemoteSecretText,
+};
 use zeroize::Zeroizing;
+
+use crate::vault_auth::CallerContext;
+use crate::vault_state::VaultServerState;
+
+use super::authz::load_snapshot;
+use super::common::{authorize_vault, fail, map_store_error, require_scope};
+use super::remote_items::{KdbxUpload, audit, decode_upload};
+use super::secrets::{
+    create_secret_handler, decrypt_field_cell, decrypt_notes_cell, decrypt_value_cell,
+    group_prefix_map, key_string_for, load_vault_live, secret_cap_allowed, secret_key_for,
+    template_for,
+};
 
 pub(super) fn router() -> Router<VaultServerState> {
     Router::new()
-        .route("/kdbx/import", post(import))
-        .route("/kdbx/export", post(export))
+        .route("/kdbx/import", post(import_handler))
+        .route("/kdbx/export", post(export_handler))
         .layer(DefaultBodyLimit::max(MAX_OBJECT_BYTES))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ImportRequest {
+pub(super) struct ImportRequest {
     vault_id: Id,
     #[serde(flatten)]
     upload: KdbxUpload,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExportRequest {
+pub(super) struct ExportRequest {
     vault_id: Id,
     password: WireSecretText,
 }
 
-fn bytes(b: &[u8]) -> WireSecretBytes {
-    WireSecretBytes::new(vaelguard_core::SecretBytes::from_slice(b))
+fn unsupported_entry() -> Response {
+    fail(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_kdbx_entry")
 }
-fn custom(entry: &KdbxEntry) -> Vec<CustomFieldDto> {
-    entry
-        .custom_fields
-        .iter()
-        .map(|f| CustomFieldDto {
-            name: f.key.clone(),
-            kind: CustomFieldKindDto::Hidden,
-            value: bytes(f.value.as_bytes()),
-        })
-        .collect()
-}
-fn payload(entry: &KdbxEntry) -> Result<VaultPayloadDto, Response> {
-    // Reject unsupported transfer shapes before writing anything rather than
-    // silently dropping attachments or changing an OTP's semantics.
-    if entry.attachments.len() > 1 || entry.otp.is_some() {
-        return Err(fail(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unsupported_kdbx_entry",
-        ));
-    }
-    let notes = WireSecretText::from_str_slice(entry.notes.as_ref().map_or("", |n| n.as_str()));
-    let urls = if entry.url.is_empty() {
-        vec![]
-    } else {
-        vec![WireSecretText::from_str_slice(&entry.url)]
-    };
-    if let Some(attachment) = entry.attachments.first() {
-        if !entry.username.is_empty() || entry.password.as_ref().is_some_and(|p| !p.is_empty()) {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unsupported_kdbx_entry",
-            ));
+
+/// Percent-decode each `/`-separated bundle path segment exactly once and
+/// parse the result as a Mark 2 [`SecretKey`].
+fn decoded_key(path: &str) -> Result<SecretKey, Response> {
+    fn hex_nibble(b: u8) -> Result<u8, Response> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            _ => Err(unsupported_entry()),
         }
-        let raw = attachment.bytes.expose();
-        let material = if raw.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
-            vaelguard_seal::decrypt_openssh_private_key(raw, None, false)
-                .map(|key| (key, vaelguard_core::KeyUsage::Ssh))
-        } else {
-            let der = vaelguard_seal::decode_plain_private_key_pem(raw, false)
-                .unwrap_or_else(|_| Zeroizing::new(raw.to_vec()));
-            vaelguard_seal::unified_key_from_pkcs8_der(
-                &der,
-                vaelguard_core::KeyUsage::Signing,
-                "",
-                false,
-            )
-            .map(|key| (key, vaelguard_core::KeyUsage::Signing))
-        };
-        if let Ok((material, usage)) = material {
-            if !urls.is_empty() || !notes.as_secret().is_empty() || !entry.custom_fields.is_empty()
-            {
-                return Err(fail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_kdbx_entry",
-                ));
+    }
+    let mut segments: Vec<String> = Vec::new();
+    for segment in path.split('/') {
+        let bytes = segment.as_bytes();
+        let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hi = bytes.get(i + 1).ok_or_else(unsupported_entry)?;
+                let lo = bytes.get(i + 2).ok_or_else(unsupported_entry)?;
+                decoded.push((hex_nibble(*hi)? << 4) | hex_nibble(*lo)?);
+                i += 3;
+            } else {
+                decoded.push(bytes[i]);
+                i += 1;
             }
-            let key = vaelguard_core::KeyBody {
-                key_usage: usage,
-                visibility: vaelguard_core::KeyVisibility::Private,
-                algorithm: material.key_kind.as_str().into(),
-                format: vaelguard_core::KeyBodyFormat::Unified(material),
+        }
+        let text = String::from_utf8(decoded).map_err(|_| unsupported_entry())?;
+        segments.push(text);
+    }
+    SecretKey::parse(&segments.join("/")).map_err(|_| unsupported_entry())
+}
+
+/// Normalize a `KeePass` custom-field name to a Mark 2 field key
+/// (ASCII-lowercase; `-`/space become `_`) and validate it.
+fn normalize_field_key(raw: &str) -> Option<String> {
+    let normalized: String = raw
+        .chars()
+        .map(|c| {
+            if c == '-' || c == ' ' {
+                '_'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    FieldKey::parse(&normalized)
+        .ok()
+        .map(|k| k.as_str().to_owned())
+}
+
+/// Build import DTOs for every bundle entry BEFORE writing anything, so a
+/// shape failure aborts the import instead of silently dropping data.
+#[allow(clippy::too_many_lines)]
+async fn prepare_import(
+    state: &VaultServerState,
+    bundle: &KdbxBundle,
+) -> Result<Vec<CreateSecretDto>, Response> {
+    let mut dtos = Vec::new();
+    for meta in bundle.list() {
+        let entry = bundle
+            .get(&meta.path)
+            .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_kdbx"))?;
+        if entry.attachments.len() > 1 || entry.otp.is_some() {
+            return Err(unsupported_entry());
+        }
+        let key = decoded_key(&meta.path)?;
+        let secret_type = entry.secret_type().as_str().to_owned();
+        let template = template_for(state, &secret_type, 1).await?;
+        // Strict Mark 2 tags: invalid/overflow conversions abort the import.
+        let conversion = entry.mark2_tags();
+        if !conversion.is_clean() {
+            return Err(unsupported_entry());
+        }
+        let tags: Vec<SecretTagDto> = conversion
+            .tags
+            .iter()
+            .map(|t| SecretTagDto {
+                key: t.key.clone(),
+                value: t.value.clone(),
+            })
+            .collect();
+        // Primary value bytes: a single attachment is opaque secret material;
+        // anything richer would silently drop fields, so it fails closed.
+        let value_bytes: Vec<u8> = if let Some(attachment) = entry.attachments.first() {
+            let notes_empty = entry.notes.as_ref().is_none_or(|n| n.as_str().is_empty());
+            let password_empty = entry
+                .password
+                .as_ref()
+                .is_none_or(RemoteSecretBytes::is_empty);
+            if !entry.username.is_empty()
+                || !entry.url.is_empty()
+                || !notes_empty
+                || !password_empty
+                || !entry.custom_fields.is_empty()
+            {
+                return Err(unsupported_entry());
+            }
+            attachment.bytes.expose().to_vec()
+        } else {
+            entry
+                .password
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.expose().to_vec())
+        };
+        let mut fields: Vec<SecretFieldDto> = Vec::with_capacity(entry.custom_fields.len());
+        for (index, custom) in entry.custom_fields.iter().enumerate() {
+            let Some(norm) = normalize_field_key(&custom.key) else {
+                return Err(unsupported_entry());
             };
-            return VaultPayloadDto::from_payload(vaelguard_core::Payload::Key(key))
-                .map_err(|_| fail(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_kdbx_entry"));
+            if matches!(norm.as_str(), "value" | "username" | "url" | "notes") {
+                return Err(unsupported_entry());
+            }
+            if fields.iter().any(|f| f.name == norm) {
+                return Err(unsupported_entry());
+            }
+            let Some(text) = custom.value.as_text() else {
+                return Err(unsupported_entry());
+            };
+            let (hint, encrypted) = match template.field(&norm) {
+                Some(def) => {
+                    if def.target != vaelguard_core::TemplateFieldTarget::Custom {
+                        return Err(unsupported_entry());
+                    }
+                    (def.type_hint, def.storage == FieldStorage::Sealed)
+                }
+                None if custom.protected => (FieldTypeHint::Secret, true),
+                None => (FieldTypeHint::Text, false),
+            };
+            fields.push(SecretFieldDto {
+                field_id: None,
+                name: norm,
+                label: None,
+                type_hint: hint,
+                encrypted,
+                sort_order: i64::try_from(index).unwrap_or(0),
+                value: Some(WireSecretText::from_str_slice(text)),
+                sealed_value: None,
+                seal_id: None,
+                key_id: None,
+                outer_key_id: None,
+            });
         }
-        // Recognition failure is an opaque secret, never a guessed key.
-        return Ok(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-            value: bytes(raw),
-            urls,
-            notes,
-            custom_fields: custom(entry),
-        }));
-    }
-    if !entry.username.trim().is_empty() {
-        if entry
-            .password
+        let expires_at = match entry.expires_unix {
+            None => None,
+            Some(secs) => {
+                let ts = time::OffsetDateTime::from_unix_timestamp(secs)
+                    .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_kdbx"))?;
+                Some(format_rfc3339_micros(ts).map_err(map_store_error)?)
+            }
+        };
+        let notes = entry
+            .notes
             .as_ref()
-            .is_some_and(|_| entry.password_text().is_none())
-        {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unsupported_kdbx_entry",
-            ));
-        }
-        Ok(VaultPayloadDto::Login(LoginPayloadDto {
-            username: WireSecretText::from_str_slice(&entry.username),
-            password: WireSecretText::from_str_slice(entry.password_text().unwrap_or_default()),
-            totp: None,
-            hotp: None,
-            urls,
-            recovery_codes: vec![],
-            custom_fields: custom(entry),
+            .filter(|n| !n.as_str().is_empty())
+            .map(|n| WireSecretText::from_str_slice(n.as_str()));
+        dtos.push(CreateSecretDto {
+            id: Some(Id::now_v7()),
+            leaf_key: None,
+            group_id: None,
+            key: Some(key.as_str().to_owned()),
+            create_missing_groups: true,
+            secret_type,
+            template_revision: 1,
+            url: if entry.url.is_empty() {
+                None
+            } else {
+                Some(entry.url.clone())
+            },
+            username: if entry.username.is_empty() {
+                None
+            } else {
+                Some(entry.username.clone())
+            },
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(&value_bytes))),
             notes,
-        }))
-    } else if entry.password.is_none() && entry.notes.is_some() && entry.url.is_empty() {
-        Ok(VaultPayloadDto::Note(NotePayloadDto {
-            body: notes,
-            tags: vec![],
-            custom_fields: custom(entry),
-        }))
-    } else {
-        Ok(VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-            value: bytes(entry.password.as_ref().map_or(&[], |p| p.expose())),
-            urls,
-            notes,
-            custom_fields: custom(entry),
-        }))
+            fields,
+            tags,
+            expires_at,
+            ..Default::default()
+        });
     }
+    Ok(dtos)
 }
 
 #[allow(clippy::too_many_lines)]
-async fn import(
+pub(super) async fn import_handler(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<ImportRequest>,
 ) -> Response {
-    let result = async {
-        require_scope(&caller, "vault:write")?;
-        let (_, kek) = state.require_unlocked_kek().await?;
-        let vault =
-            items::resolve_vault(&state, caller.tenant_id, &body.vault_id.to_string()).await?;
-        if vault.encryption_mode != EncryptionMode::ServerSealed {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "server_sealed_required",
-            ));
-        }
-        authz::require_access(
-            &state,
-            &caller,
-            &authz::native_request(&vault, None, AccessCapability::Write),
-            EmptyPolicy::DeferToLegacyGrant,
-        )
-        .await?;
-        authorize_vault(
-            &state,
-            &caller,
-            &vault,
-            None,
-            None,
-            VaultCapability::Write,
-            "kdbx.import",
-        )
-        .await?;
-        let (data, credentials) = decode_upload(body.upload)?;
-        let bundle = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || {
-                vaelguard_remote::import_bytes(
-                    &data,
-                    &credentials,
-                    &vaelguard_remote::server_limits(),
-                )
-            }),
-        )
-        .await
-        .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "kdbx_unavailable"))?
-        .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "kdbx_unavailable"))?
-        .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_kdbx"))?;
-        let mut requests = Vec::new();
-        for meta in bundle.list() {
-            let entry = bundle
-                .get(&meta.path)
-                .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_kdbx"))?;
-            let payload = payload(entry)?;
-            let id = Id::now_v7();
-            let req = CreateSecretRequestDto {
-                id: Some(id),
-                version_id: None,
-                secret_kind: payload.secret_kind(),
-                path: meta.path.clone(),
-                folder_id: None,
-                title: Some(entry.title.clone()),
-                tags: entry.tags.clone(),
-                summary: None,
-                disabled: false,
-                expires_at: entry
-                    .expires_unix
-                    .map(time::OffsetDateTime::from_unix_timestamp)
-                    .transpose()
-                    .map_err(|_| fail(StatusCode::BAD_REQUEST, "invalid_kdbx"))?
-                    .map(vaelguard_core::format_rfc3339_micros)
-                    .transpose()
-                    .map_err(map_store_error)?,
-                payload: Some(payload),
-                inner_ciphertext: None,
-                inner_metadata_cipher: None,
-                dek_id: None,
-                dek_epoch: None,
-                key_meta: None,
-                cert_meta: None,
-                login_index: vec![],
-            };
-            authz::require_entry_destination(
-                &state,
-                &caller,
-                &vault,
-                (id, &req.path, req.secret_kind),
-                None,
-                "kdbx.import",
-            )
-            .await?;
-            requests.push(req);
-        }
-        let count = requests.len();
-        for req in requests {
-            let response =
-                items::create_secret_with_vault(&state, &caller, &vault, &kek, req).await;
-            if !response.status().is_success() {
-                return Err(response);
-            }
-        }
-        audit(&state, &caller, "kdbx.import").await?;
-        Ok((
-            StatusCode::CREATED,
-            Json(serde_json::json!({ "imported": count })),
-        )
-            .into_response())
+    if let Err(resp) = require_scope(&caller, "vault:write") {
+        return resp;
     }
-    .await;
-    result.unwrap_or_else(|r| r)
-}
-
-fn map_custom(fields: Vec<CustomFieldDto>) -> Vec<vaelguard_remote::KdbxCustomField> {
-    fields
-        .into_iter()
-        .map(|f| vaelguard_remote::KdbxCustomField {
-            key: f.name,
-            value: vaelguard_remote::KdbxFieldValue::Bytes(
-                vaelguard_remote::SecretBytes::from_slice(f.value.as_secret().expose()),
-            ),
-        })
-        .collect()
+    if let Err(resp) = state.require_unlocked_kek().await {
+        return resp;
+    }
+    let vault = match load_vault_live(&state, &caller, body.vault_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if vault.encryption_mode != EncryptionMode::ServerSealed {
+        return fail(StatusCode::UNPROCESSABLE_ENTITY, "server_sealed_required");
+    }
+    if let Err(resp) = authorize_vault(
+        &state,
+        &caller,
+        &vault,
+        None,
+        None,
+        VaultCapability::Write,
+        "kdbx.import",
+    )
+    .await
+    {
+        return resp;
+    }
+    let (data, credentials) = match decode_upload(body.upload) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let bundle = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            vaelguard_remote::import_bytes(&data, &credentials, &vaelguard_remote::server_limits())
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(bundle))) => bundle,
+        Ok(Ok(Err(_))) => return fail(StatusCode::BAD_REQUEST, "invalid_kdbx"),
+        _ => return fail(StatusCode::SERVICE_UNAVAILABLE, "kdbx_unavailable"),
+    };
+    let dtos = match prepare_import(&state, &bundle).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let count = dtos.len();
+    // Reuse the canonical create handler per entry: identical template,
+    // sealing, authorization, and SSH parity behavior to direct API writes.
+    for dto in &dtos {
+        let bytes = match serde_json::to_vec(dto) {
+            Ok(b) => b,
+            Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+        let response = create_secret_handler(
+            State(state.clone()),
+            Extension(caller.clone()),
+            Path(body.vault_id),
+            Bytes::from(bytes),
+        )
+        .await;
+        if !response.status().is_success() {
+            return response;
+        }
+    }
+    if let Err(resp) = audit(&state, &caller, "kdbx.import").await {
+        return resp;
+    }
+    (
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "imported": count })),
+    )
+        .into_response()
 }
 
 #[allow(clippy::too_many_lines)]
-fn into_entry(title: String, id: Id, payload: VaultPayloadDto) -> Result<KdbxEntry, Response> {
-    let mut entry = KdbxEntry::new(title);
-    entry.id = *id.as_bytes();
-    match payload {
-        VaultPayloadDto::Login(l) => {
-            if l.totp.is_some() || l.hotp.is_some() || !l.recovery_codes.is_empty() {
-                return Err(fail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_native_entry",
-                ));
-            }
-            l.username
-                .as_secret()
-                .as_str()
-                .clone_into(&mut entry.username);
-            entry.password = Some(vaelguard_remote::SecretBytes::from_slice(
-                l.password.as_secret().as_str().as_bytes(),
-            ));
-            entry.notes = Some(vaelguard_remote::SecretText::new(
-                l.notes.as_secret().as_str(),
-            ));
-            entry.url = l
-                .urls
-                .first()
-                .map_or(String::new(), |s| s.as_secret().as_str().into());
-            entry.custom_fields = map_custom(l.custom_fields);
-        }
-        VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-            value,
-            urls,
-            notes,
-            custom_fields,
-        }) => {
-            entry.password = Some(vaelguard_remote::SecretBytes::from_slice(
-                value.as_secret().expose(),
-            ));
-            entry.notes = Some(vaelguard_remote::SecretText::new(
-                notes.as_secret().as_str(),
-            ));
-            entry.url = urls
-                .first()
-                .map_or(String::new(), |s| s.as_secret().as_str().into());
-            entry.custom_fields = map_custom(custom_fields);
-        }
-        VaultPayloadDto::Note(n) => {
-            entry.notes = Some(vaelguard_remote::SecretText::new(
-                n.body.as_secret().as_str(),
-            ));
-            entry.custom_fields = map_custom(n.custom_fields);
-        }
-        VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
-            fields,
-            urls,
-            notes,
-            custom_fields,
-        }) => {
-            entry.notes = Some(vaelguard_remote::SecretText::new(
-                notes.as_secret().as_str(),
-            ));
-            entry.url = urls
-                .first()
-                .map_or(String::new(), |s| s.as_secret().as_str().into());
-            entry.custom_fields = map_custom(custom_fields);
-            entry.custom_fields.extend(fields.into_iter().map(|f| {
-                vaelguard_remote::KdbxCustomField {
-                    key: f.name,
-                    value: vaelguard_remote::KdbxFieldValue::Bytes(
-                        vaelguard_remote::SecretBytes::from_slice(f.value.as_secret().expose()),
-                    ),
-                }
-            }));
-        }
-        VaultPayloadDto::Key(k) => {
-            if k.key_usage != vaelguard_core::KeyUsage::Signing {
-                return Err(fail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_native_entry",
-                ));
-            }
-            let vaelguard_core::api::KeyFormatDto::Unified {
-                key_kind,
-                private_key: Some(raw),
-                ..
-            } = k.body
-            else {
-                return Err(fail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_native_entry",
-                ));
-            };
-            let verified = vaelguard_seal::unified_key_from_pkcs8_der(
-                raw.as_secret().expose(),
-                k.key_usage,
-                "",
-                false,
-            )
-            .map_err(|_| fail(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_native_entry"))?;
-            if verified.key_kind != key_kind {
-                return Err(fail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_native_entry",
-                ));
-            }
-            entry.attachments.push(vaelguard_remote::KdbxAttachment {
-                name: "private-key.pkcs8".into(),
-                bytes: vaelguard_remote::SecretBytes::from_slice(raw.as_secret().expose()),
-            });
-        }
-        VaultPayloadDto::Certificate(c) => {
-            if !c.chain.is_empty() {
-                return Err(fail(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "unsupported_native_entry",
-                ));
-            }
-            entry.attachments.push(vaelguard_remote::KdbxAttachment {
-                name: "certificate.der".into(),
-                bytes: vaelguard_remote::SecretBytes::from_slice(&c.leaf.0),
-            });
-        }
-    }
-    Ok(entry)
-}
-
-#[allow(clippy::too_many_lines)]
-async fn export(
+pub(super) async fn export_handler(
     State(state): State<VaultServerState>,
     Extension(caller): Extension<CallerContext>,
     Json(body): Json<ExportRequest>,
 ) -> Response {
-    let result = async {
-        require_scope(&caller, "vault:reveal")?;
-        let (_, kek) = state.require_unlocked_kek().await?;
-        let vault =
-            items::resolve_vault(&state, caller.tenant_id, &body.vault_id.to_string()).await?;
-        if vault.encryption_mode != EncryptionMode::ServerSealed {
-            return Err(fail(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "server_sealed_required",
-            ));
+    if let Err(resp) = require_scope(&caller, "vault:reveal") {
+        return resp;
+    }
+    let (_kek_id, kek) = match state.require_unlocked_kek().await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let vault = match load_vault_live(&state, &caller, body.vault_id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if vault.encryption_mode != EncryptionMode::ServerSealed {
+        return fail(StatusCode::UNPROCESSABLE_ENTITY, "server_sealed_required");
+    }
+    let now = match super::common::now_micros() {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let snapshot = match load_snapshot(&state, &caller).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let prefixes = match group_prefix_map(&state, caller.scope_id, vault.id).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let secrets = match state
+        .vault_store
+        .list_secrets(caller.scope_id, vault.id, false)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => return map_store_error(err),
+    };
+    let mut bundle = KdbxBundle::new("Vaelguard export");
+    let mut cache: super::secrets::DekCache = std::collections::HashMap::new();
+    let mut total: usize = 0;
+    for secret in &secrets {
+        if secret.disabled
+            || secret.deleted_at.is_some()
+            || secret.expires_at.is_some_and(|exp| exp <= now)
+        {
+            continue;
         }
-        let secrets = state
+        let secret_key = secret_key_for(secret, &prefixes);
+        let tags = match state
             .vault_store
-            .list_secrets(caller.tenant_id, vault.id, false)
+            .list_secret_tags(caller.scope_id, vault.id, secret.id)
             .await
-            .map_err(map_store_error)?;
-        let mut bundle = KdbxBundle::new("Vaelguard export");
-        let now = super::common::now_micros()?;
-        let mut total = 0;
-        for secret in secrets {
-            if secret.disabled
-                || secret.deleted_at.is_some()
-                || secret.expires_at.is_some_and(|e| e <= now)
-            {
-                continue;
-            }
-            let allowed = authz::entry_allowed(
+        {
+            Ok(t) => t,
+            Err(err) => return map_store_error(err),
+        };
+        let value_ok = match secret_cap_allowed(
+            &state,
+            &caller,
+            &vault,
+            Some(secret),
+            secret_key.clone(),
+            &tags,
+            AccessCapability::RevealField,
+            VaultCapability::RevealField,
+            Some(CanonicalSelector::Value),
+            None,
+            &snapshot,
+            now,
+        )
+        .await
+        {
+            Ok(ok) => ok,
+            Err(resp) => return resp,
+        };
+        if !value_ok {
+            continue;
+        }
+        let value_bytes = match decrypt_value_cell(
+            &state,
+            caller.scope_id,
+            &vault,
+            &kek,
+            &mut cache,
+            secret.id,
+            &secret.value_cipher,
+            secret.value_seal_id,
+            secret.value_key_id,
+            secret.value_outer_key_id,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+        total += value_bytes.len();
+        // Notes export only with per-target RevealField authorization.
+        let mut notes_text: Option<String> = None;
+        if secret.notes_cipher.is_some() {
+            let notes_ok = match secret_cap_allowed(
                 &state,
                 &caller,
                 &vault,
-                (secret.id, secret.path.as_str(), secret.secret_kind),
-                secret.folder_id,
-                VaultCapability::ReadSecret,
+                Some(secret),
+                secret_key.clone(),
+                &tags,
+                AccessCapability::RevealField,
+                VaultCapability::RevealField,
+                Some(CanonicalSelector::Notes),
+                None,
+                &snapshot,
+                now,
             )
-            .await?
-            .0;
+            .await
+            {
+                Ok(ok) => ok,
+                Err(resp) => return resp,
+            };
+            if notes_ok {
+                let (Some(cipher), Some(nseal), Some(nkey)) = (
+                    &secret.notes_cipher,
+                    secret.notes_seal_id,
+                    secret.notes_key_id,
+                ) else {
+                    return fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+                };
+                let bytes = match decrypt_notes_cell(
+                    &state,
+                    caller.scope_id,
+                    &vault,
+                    &kek,
+                    &mut cache,
+                    secret.id,
+                    cipher,
+                    nseal,
+                    nkey,
+                    secret.notes_outer_key_id,
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(resp) => return resp,
+                };
+                total += bytes.len();
+                notes_text = match String::from_utf8(bytes.expose().to_vec()) {
+                    Ok(s) => Some(s),
+                    Err(_) => return unsupported_entry(),
+                };
+            }
+        }
+        let field_rows = match state
+            .vault_store
+            .list_secret_fields(caller.scope_id, vault.id, secret.id)
+            .await
+        {
+            Ok(f) => f,
+            Err(err) => return map_store_error(err),
+        };
+        let mut custom_fields: Vec<KdbxCustomField> = Vec::new();
+        for field in &field_rows {
+            let selector = CanonicalSelector::CustomField(field.field_key.clone());
+            let (cap, vault_cap) = if field.storage == FieldStorage::Plain {
+                (
+                    AccessCapability::ReadMetadata,
+                    VaultCapability::ReadMetadata,
+                )
+            } else {
+                (AccessCapability::RevealField, VaultCapability::RevealField)
+            };
+            let allowed = match secret_cap_allowed(
+                &state,
+                &caller,
+                &vault,
+                Some(secret),
+                secret_key.clone(),
+                &tags,
+                cap,
+                vault_cap,
+                Some(selector),
+                Some(field.field_id),
+                &snapshot,
+                now,
+            )
+            .await
+            {
+                Ok(ok) => ok,
+                Err(resp) => return resp,
+            };
             if !allowed {
                 continue;
             }
-            let version = match state
-                .vault_store
-                .get_secret_version(
-                    caller.tenant_id,
-                    vault.id,
+            let text = if field.storage == FieldStorage::Plain {
+                match &field.plain_value {
+                    Some(p) => p.clone(),
+                    None => continue,
+                }
+            } else {
+                let (Some(cipher), Some(fseal), Some(fkey)) =
+                    (&field.sealed_value, field.seal_id, field.key_id)
+                else {
+                    continue;
+                };
+                let bytes = match decrypt_field_cell(
+                    &state,
+                    caller.scope_id,
+                    &vault,
+                    &kek,
+                    &mut cache,
                     secret.id,
-                    Some(secret.current_version_num),
+                    field.field_id,
+                    cipher,
+                    fseal,
+                    fkey,
+                    field.outer_key_id,
                 )
                 .await
-            {
-                Ok(v) => v,
-                Err(StoreError::Revoked) => continue,
-                Err(e) => return Err(map_store_error(e)),
+                {
+                    Ok(b) => b,
+                    Err(resp) => return resp,
+                };
+                match String::from_utf8(bytes.expose().to_vec()) {
+                    Ok(s) => s,
+                    Err(_) => return unsupported_entry(),
+                }
             };
-            let ciphertext = match state
-                .ext
-                .remote_blobs()
-                .current_native_ciphertext(&secret, &version, super::common::now_micros()?)
-                .await
-            {
-                Ok(bytes) => bytes,
-                Err(StoreError::Conflict | StoreError::NotFound) => continue,
-                Err(e) => return Err(map_store_error(e)),
-            };
-            let dek = super::unwrap_vault_server_key(
-                &state,
-                &vault,
-                &kek,
-                SlotLayer::VaultDek,
-                version.dek_epoch,
-            )
-            .await?;
-            let aad = ContextAad::secret_version(
-                version.tenant_id,
-                version.vault_id,
-                version.secret_kind,
-                version.secret_id,
-                version.id,
-                version.version_num,
-                version.dek_id,
-                version.dek_epoch,
-            )
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"))?;
-            let (_, plaintext) = VgEnvelope::open(
-                KeyMaterial::Symmetric(&dek),
-                KeyKind::SymmetricKey,
-                &OpenLimits::standard(),
-                &aad,
-                &ciphertext,
-            )
-            .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_ciphertext"))?;
-            total += plaintext.expose().len();
+            total += text.len();
             if total > MAX_OBJECT_BYTES {
-                return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "export_too_large"));
+                return fail(StatusCode::PAYLOAD_TOO_LARGE, "export_too_large");
             }
-            let payload =
-                PayloadCodec::decode_for_secret_kind(plaintext.expose(), version.secret_kind)
-                    .and_then(VaultPayloadDto::from_payload)
-                    .map_err(|_| fail(StatusCode::INTERNAL_SERVER_ERROR, "corrupt_payload"))?;
-            let mut entry = into_entry(
-                secret
-                    .path
-                    .as_str()
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("entry")
-                    .into(),
-                secret.id,
-                payload,
-            )?;
-            entry.expires_unix = secret.expires_at.map(time::OffsetDateTime::unix_timestamp);
-            bundle
-                .upsert(secret.path.as_str(), entry)
-                .map_err(|_| fail(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_native_entry"))?;
+            custom_fields.push(KdbxCustomField {
+                key: field.field_key.as_str().to_owned(),
+                value: KdbxFieldValue::Text(RemoteSecretText::new(text)),
+                protected: field.storage == FieldStorage::Sealed,
+            });
         }
-        let credentials =
-            KdbxCredentialsInput::password_only(body.password.as_secret().as_str().as_bytes());
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || {
-                vaelguard_remote::export_bytes(&bundle, &credentials).map(Zeroizing::new)
-            }),
-        )
-        .await
-        .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "kdbx_unavailable"))?
-        .map_err(|_| fail(StatusCode::SERVICE_UNAVAILABLE, "kdbx_unavailable"))?
-        .map_err(|_| fail(StatusCode::UNPROCESSABLE_ENTITY, "export_failed"))?;
-        if output.len() > MAX_OBJECT_BYTES {
-            return Err(fail(StatusCode::PAYLOAD_TOO_LARGE, "export_too_large"));
+        if total > MAX_OBJECT_BYTES {
+            return fail(StatusCode::PAYLOAD_TOO_LARGE, "export_too_large");
         }
-        audit(&state, &caller, "kdbx.export").await?;
-        Ok((
-            [
-                (header::CONTENT_TYPE, "application/x-keepass2"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            output.to_vec(),
-        )
-            .into_response())
+        let mut entry = KdbxEntry::new(secret.leaf_key.as_str());
+        entry.id = *secret.id.as_bytes();
+        entry.username = secret.username.clone().unwrap_or_default();
+        entry.password = Some(RemoteSecretBytes::from_slice(value_bytes.expose()));
+        entry.url = secret.url.clone().unwrap_or_default();
+        entry.notes = notes_text.map(RemoteSecretText::new);
+        entry.custom_fields = custom_fields;
+        entry.tags = tags
+            .iter()
+            .map(vaelguard_core::VaultSecretTag::as_pair)
+            .collect();
+        entry.expires_unix = secret.expires_at.map(time::OffsetDateTime::unix_timestamp);
+        let path = key_string_for(secret, &prefixes);
+        if bundle.upsert(&path, entry).is_err() {
+            return fail(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_native_entry");
+        }
     }
-    .await;
-    result.unwrap_or_else(|r| r)
+    let credentials =
+        KdbxCredentialsInput::password_only(body.password.as_secret().as_str().as_bytes());
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            vaelguard_remote::export_bytes(&bundle, &credentials).map(Zeroizing::new)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(out))) => out,
+        Ok(Ok(Err(_))) => {
+            return fail(StatusCode::UNPROCESSABLE_ENTITY, "export_failed");
+        }
+        _ => return fail(StatusCode::SERVICE_UNAVAILABLE, "kdbx_unavailable"),
+    };
+    if output.len() > MAX_OBJECT_BYTES {
+        return fail(StatusCode::PAYLOAD_TOO_LARGE, "export_too_large");
+    }
+    if let Err(resp) = audit(&state, &caller, "kdbx.export").await {
+        return resp;
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "application/x-keepass2"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        output.to_vec(),
+    )
+        .into_response()
 }
