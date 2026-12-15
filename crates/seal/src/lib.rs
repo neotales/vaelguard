@@ -3,23 +3,28 @@
 //!
 //! # Example
 //! ```
-//! use vaelguard_core::{Id, KeyBytes, VaultSecretKind};
+//! use vaelguard_core::{Id, KeyBytes};
 //! use vaelguard_seal::{
-//!     ContextAad, HeaderExt, KeyKind, KeyMaterial, OpenLimits, SealConfig, VgEnvelope,
+//!     ContextAad, CoreCustodyPolicy, CustodyPolicy, HeaderExt, KeyKind, KeyMaterial,
+//!     OpenLimits, SealConfig, SlotIntent, VgEnvelope,
 //! };
 //!
 //! let dek = KeyBytes::new([0x42; 32]);
-//! let aad = ContextAad::secret_version(
+//! let (scope_id, vault_id, item_id, seal_id, key_id) = (
 //!     Id::now_v7(),
 //!     Id::now_v7(),
-//!     VaultSecretKind::Secret,
 //!     Id::now_v7(),
 //!     Id::now_v7(),
-//!     1,
 //!     Id::now_v7(),
-//!     1,
-//! )
-//! .unwrap();
+//! );
+//! // Core custody refuses org escrow quorum slots (Locked Decision 4).
+//! assert!(CoreCustodyPolicy
+//!     .validate_slot_intent(scope_id, vault_id, SlotIntent::ServerKek)
+//!     .is_ok());
+//! assert!(CoreCustodyPolicy
+//!     .validate_slot_intent(scope_id, vault_id, SlotIntent::OrgEscrowQuorum)
+//!     .is_err());
+//! let aad = ContextAad::secret_value(scope_id, vault_id, item_id, seal_id, key_id, 1).unwrap();
 //! let sealed = VgEnvelope::seal(
 //!     &SealConfig::symmetric_default(),
 //!     KeyMaterial::Symmetric(&dek),
@@ -42,6 +47,7 @@
 pub mod aad;
 pub mod breach;
 pub mod cert;
+pub mod custody;
 pub mod envelope;
 pub mod error;
 pub mod header;
@@ -65,6 +71,10 @@ pub use cert::{
     ParsedCertMetadata, decode_cert_pem_to_der, detect_cert_encoding, encode_cert_pem_bundle,
     extract_leaf_spki_der, extract_pem_cert_chain, parse_cert_metadata,
     spki_matches_private_key_der,
+};
+pub use custody::{
+    CoreCustodyPolicy, CustodyDecision, CustodyError, CustodyPolicy, KeySlotMetadata,
+    KeySlotProvider, SlotIntent,
 };
 pub use envelope::{KeyMaterial, SealConfig, VgEnvelope, WriteKdfConfig};
 pub use error::SealError;

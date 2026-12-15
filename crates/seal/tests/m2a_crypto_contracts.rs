@@ -10,8 +10,8 @@ use der::{
 };
 use sha2::{Digest, Sha256};
 use vaelguard_core::{
-    CertEncoding, KeyBody, KeyBodyFormat, KeyKind, KeyUsage, Payload, PayloadCodec, SecretBytes,
-    UnifiedKeyMaterial,
+    CertEncoding, KeyBody, KeyBodyFormat, KeyKind, KeyUsage, SecretBytes, UnifiedKeyMaterial,
+    Vgpm2Codec, Vgpm2Payload,
 };
 use vaelguard_seal::{
     SealError, create_pfx_with_iterations, decrypt_openssh_private_key,
@@ -264,9 +264,17 @@ fn generate_key_all_kinds_and_fips_enforcement() {
         if fips_allowed {
             let kb_fips = generate_key(kind, usage, "fips-ok", true)
                 .unwrap_or_else(|e| panic!("fips keygen {kind:?}/{usage:?} failed: {e}"));
-            let enc = PayloadCodec::encode(&Payload::Key(kb_fips)).expect("encode fips key");
-            let dec = PayloadCodec::decode(enc.expose()).expect("decode fips key");
-            assert_eq!(PayloadCodec::encode(&dec).unwrap().expose(), enc.expose());
+            let enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(kb_fips)).expect("encode fips key");
+            let dec = Vgpm2Codec::decode(enc.expose()).expect("decode fips key");
+            let Vgpm2Payload::Key(decoded_key) = dec else {
+                panic!("expected key payload");
+            };
+            assert_eq!(
+                Vgpm2Codec::encode(&Vgpm2Payload::Key(decoded_key))
+                    .unwrap()
+                    .expose(),
+                enc.expose()
+            );
         } else {
             assert!(matches!(
                 generate_key(kind, usage, "fips-blocked", true),
@@ -276,10 +284,18 @@ fn generate_key_all_kinds_and_fips_enforcement() {
 
         let kb = generate_key(kind, usage, "dev@vaelguard", false)
             .unwrap_or_else(|e| panic!("keygen {kind:?}/{usage:?} failed: {e}"));
-        let enc = PayloadCodec::encode(&Payload::Key(kb))
+        let enc = Vgpm2Codec::encode(&Vgpm2Payload::Key(kb))
             .unwrap_or_else(|e| panic!("encode key {kind:?}/{usage:?} failed: {e}"));
-        let dec = PayloadCodec::decode(enc.expose()).expect("decode key");
-        assert_eq!(PayloadCodec::encode(&dec).unwrap().expose(), enc.expose());
+        let dec = Vgpm2Codec::decode(enc.expose()).expect("decode key");
+        let Vgpm2Payload::Key(decoded_key) = dec else {
+            panic!("expected key payload");
+        };
+        assert_eq!(
+            Vgpm2Codec::encode(&Vgpm2Payload::Key(decoded_key))
+                .unwrap()
+                .expose(),
+            enc.expose()
+        );
     }
 }
 
@@ -520,14 +536,14 @@ fn openssh_interop_ciphers_with_ssh_keygen_if_available() {
         assert_eq!(mat.key_kind, KeyKind::Ed25519);
         assert_eq!(mat.comment, "interop@test");
 
-        // Validate through PayloadCodec!
+        // Validate through Vgpm2Codec!
         let kb = KeyBody {
             key_usage: KeyUsage::Ssh,
             visibility: vaelguard_core::KeyVisibility::Private,
             algorithm: mat.key_kind.as_str().to_owned(),
             format: KeyBodyFormat::Unified(mat),
         };
-        assert!(PayloadCodec::encode(&Payload::Key(kb)).is_ok());
+        assert!(Vgpm2Codec::encode(&Vgpm2Payload::Key(kb)).is_ok());
     }
 }
 
@@ -1137,7 +1153,7 @@ fn oversized_rsa_modulus_pre_rejected_without_dos() {
     use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 
     // 1. Oversized RSA PKCS#8 (16,384-bit modulus = 2048 bytes) rejected in spki_matches_private_key_der,
-    //    PayloadCodec::encode, and encrypt_openssh_private_key_with_rounds before RsaPrivateKey construction.
+    //    Vgpm2Codec::encode, and encrypt_openssh_private_key_with_rounds before RsaPrivateKey construction.
     let big_priv_der = make_synthetic_rsa_pkcs8_der(2048);
     let big_spki_der = make_synthetic_rsa_spki_der(2048);
 
@@ -1157,7 +1173,7 @@ fn oversized_rsa_modulus_pre_rejected_without_dos() {
             comment: String::new(),
         }),
     };
-    assert!(PayloadCodec::encode(&Payload::Key(bad_unified)).is_err());
+    assert!(Vgpm2Codec::encode(&Vgpm2Payload::Key(bad_unified)).is_err());
 
     let bad_ssh_mat = UnifiedKeyMaterial {
         key_kind: KeyKind::Rsa4096,

@@ -258,7 +258,7 @@ pub struct HeaderExt {
     pub slot_id: Option<Id>,
     /// Critical `0x8004`: DEK `UUIDv7`.
     pub dek_id: Option<Id>,
-    /// Critical `0x8005`: recipient `vault_principal_key.id` (`UUIDv7`).
+    /// Critical `0x8005`: recipient principal key identifier (`UUIDv7`).
     pub recipient_key_id: Option<Id>,
     /// Unknown non-critical TLVs preserved in ascending tag order for canonical re-serialization.
     pub unknown_non_critical: Vec<(u16, Vec<u8>)>,
@@ -416,7 +416,7 @@ impl HeaderExt {
         Ok(ext)
     }
 
-    /// Cross-check TLVs for a `vault_secret_versions.ciphertext` envelope (inner/single or outer).
+    /// Cross-check TLVs for a `vault_secret_version.value_cipher` envelope (inner/single or outer).
     ///
     /// # Errors
     /// Returns [`SealError::Corrupt`] if `dek_epoch`/`dek_id` mismatch or slot-only TLVs appear.
@@ -434,21 +434,7 @@ impl HeaderExt {
         Ok(())
     }
 
-    /// Cross-check TLVs for `vault_item.metadata_cipher` or `vault_folder.label_cipher`.
-    ///
-    /// # Errors
-    /// Returns [`SealError::Corrupt`] if `dek_epoch` mismatches or slot-only TLVs appear.
-    pub fn validate_metadata_or_folder(&self, expected_epoch: u32) -> Result<(), SealError> {
-        if self.kek_id.is_some() || self.slot_id.is_some() || self.recipient_key_id.is_some() {
-            return Err(SealError::Corrupt);
-        }
-        if self.dek_epoch != Some(expected_epoch) {
-            return Err(SealError::Corrupt);
-        }
-        Ok(())
-    }
-
-    /// Cross-check TLVs for a `vault_key_slot.wrapped_dek` row.
+    /// Cross-check TLVs for a `vault_key_slot.wrapped_key` row.
     ///
     /// # Errors
     /// Returns [`SealError::Corrupt`] on any TLV vs SQL column mismatch.
@@ -474,6 +460,7 @@ impl HeaderExt {
             }
             PrincipalKind::User
             | PrincipalKind::ServiceAccount
+            | PrincipalKind::System
             | PrincipalKind::OrgEscrow
             | PrincipalKind::Recovery => {
                 if self.kek_id.is_some() {

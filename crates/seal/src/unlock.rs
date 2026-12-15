@@ -3,8 +3,9 @@
 //! Combines `Password` (Argon2id), `KeyFile` (streaming BLAKE3 + HKDF-SHA256 using a
 //! `Zeroizing` 4 KiB chunk buffer), `Fido2HmacSecret` (32B PRF), `OsKeyring` (32B), and
 //! `Recovery` (32B) with canonical binary factor descriptors and `HKDF-SHA256` into a
-//! 32-byte `slot_kek`, then seals/opens `WrappedLocalMkBody` (`0x14`) in a `VG01` (`kdf_id = 0`)
-//! envelope under `"vaelguard-local-mk-v1"` AAD.
+//! 32-byte `slot_kek`, then seals/opens the Mark 2 `WrappedLocalMkBody` (exact 32-byte
+//! `local_mk` plaintext via `WrappedLocalMkBody::encode_key`/`decode`) in a `VG01` (`kdf_id = 0`)
+//! envelope under `"vaelguard-local-unlock-v1"` AAD.
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -16,9 +17,7 @@ use hkdf::Hkdf;
 use pbkdf2::pbkdf2_hmac;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use vaelguard_core::{
-    Id, KeyBytes, LocalFactorKind, Payload, PayloadCodec, SecretBytes, WrappedLocalMkBody,
-};
+use vaelguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, WrappedLocalMkBody};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::aad::ContextAad;
@@ -42,8 +41,8 @@ const MAX_PASSWORD_BYTES: usize = 4096;
 const MIN_KEYFILE_BYTES: usize = 32;
 /// Maximum keyfile byte length (`16 MiB`).
 const MAX_KEYFILE_BYTES: usize = 16 * 1024 * 1024;
-/// Expected plaintext length of `WrappedLocalMkBody` (`ver(1) + tag(1) + local_mk(32)`).
-const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 34;
+/// Expected plaintext length of Mark 2 `WrappedLocalMkBody` (exact `local_mk(32)`).
+const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 32;
 /// Default PBKDF2-HMAC-SHA256 iteration count under `FIPS_MODE` (NIST SP 800-132).
 pub const DEFAULT_FIPS_PBKDF2_ITERATIONS: u32 = 600_000;
 /// `hash_alg` byte for `PasswordPbkdf2` (`1` = PBKDF2-HMAC-SHA256).
@@ -809,17 +808,14 @@ fn seal_local_mk_with_manifest_config(
         factors,
     )?;
 
-    let body = PayloadCodec::encode(&Payload::WrappedLocalMk(WrappedLocalMkBody {
-        local_mk: KeyBytes::new(*local_mk.expose()),
-    }))
-    .map_err(|_| SealError::Corrupt)?;
+    let body = WrappedLocalMkBody::encode_key(local_mk).map_err(|_| SealError::Corrupt)?;
 
     let ext = HeaderExt {
         dek_epoch: Some(epoch),
         slot_id: Some(slot_id),
         ..HeaderExt::default()
     };
-    let aad = ContextAad::local_mk(db_id, slot_id, &manifest_sha256, epoch)?;
+    let aad = ContextAad::local_unlock_slot(db_id, slot_id, &manifest_sha256, epoch)?;
     let wrapped = VgEnvelope::seal(
         seal_cfg,
         KeyMaterial::Symmetric(&slot_kek),
@@ -884,7 +880,7 @@ pub fn unlock_local_mk(
         factors,
     )?;
 
-    let aad = ContextAad::local_mk(db_id, slot_id, &manifest_sha256, epoch)?;
+    let aad = ContextAad::local_unlock_slot(db_id, slot_id, &manifest_sha256, epoch)?;
     let (_header, plaintext) = VgEnvelope::open(
         KeyMaterial::Symmetric(&slot_kek),
         KeyKind::SymmetricKey,
@@ -892,10 +888,9 @@ pub fn unlock_local_mk(
         &aad,
         wrapped_local_mk,
     )?;
-    match PayloadCodec::decode(plaintext.expose()).map_err(|_| SealError::Corrupt)? {
-        Payload::WrappedLocalMk(body) => Ok(body.local_mk),
-        _ => Err(SealError::Corrupt),
-    }
+    Ok(WrappedLocalMkBody::decode(plaintext.expose())
+        .map_err(|_| SealError::Corrupt)?
+        .local_mk)
 }
 
 fn validate_factor_inputs(

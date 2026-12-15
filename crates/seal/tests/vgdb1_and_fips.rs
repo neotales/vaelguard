@@ -1,7 +1,7 @@
 //! Comprehensive integration tests for `VGDB1` container framing, tamper rejection, and
 //! strict `FIPS_MODE` algorithm/KDF gating in `vaelguard-seal`.
 
-use vaelguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, TotpAlg, VaultSecretKind};
+use vaelguard_core::{Id, KeyBytes, LocalFactorKind, SecretBytes, TotpAlg};
 use vaelguard_seal::{
     CipherId, ContextAad, DEFAULT_FIPS_PBKDF2_ITERATIONS, DEFAULT_VGDB1_CHUNK_SIZE, FactorManifest,
     HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
@@ -766,13 +766,11 @@ fn fips_mode_vg01_roundtrips() {
     let local_mk = KeyBytes::new([0x77; 32]);
     let dek = KeyBytes::new([0x51; 32]);
 
-    let aad = ContextAad::secret_version(
+    let aad = ContextAad::secret_value(
         Id::now_v7(),
         Id::now_v7(),
-        VaultSecretKind::Secret,
         Id::now_v7(),
         Id::now_v7(),
-        1,
         Id::now_v7(),
         1,
     )
@@ -858,13 +856,11 @@ fn fips_mode_vg01_otp_and_breach_rejections() {
     let pwd = SecretBytes::from_slice(b"correct-horse-battery-staple-fips");
     let local_mk = KeyBytes::new([0x77; 32]);
     let dek = KeyBytes::new([0x51; 32]);
-    let aad = ContextAad::secret_version(
+    let aad = ContextAad::secret_value(
         Id::now_v7(),
         Id::now_v7(),
-        VaultSecretKind::Secret,
         Id::now_v7(),
         Id::now_v7(),
-        1,
         Id::now_v7(),
         1,
     )
@@ -1126,7 +1122,7 @@ fn vgdb1_suite2_deterministic_kat() {
     det_wrapped.extend_from_slice(&16u16.to_le_bytes());
     det_wrapped.extend_from_slice(slot_id.as_bytes());
     det_wrapped.extend_from_slice(&[0x44u8; 12]);
-    det_wrapped.extend_from_slice(&[0x55u8; 34]);
+    det_wrapped.extend_from_slice(&[0x55u8; 32]);
     det_wrapped.extend_from_slice(&[0x66u8; 16]);
 
     let params = Vgdb1SealParams {
@@ -1153,9 +1149,9 @@ fn vgdb1_suite2_deterministic_kat() {
     let hlen = usize::try_from(hdr.header_len).expect("hlen");
 
     let expected_header_mac: [u8; 32] = [
-        0x91, 0x5f, 0x58, 0x90, 0x93, 0xd0, 0x92, 0xda, 0x36, 0x70, 0x06, 0x92, 0x6e, 0x26, 0x48,
-        0xfd, 0x44, 0x40, 0xf1, 0x40, 0x7c, 0x6a, 0x21, 0xb9, 0x86, 0x4b, 0x6a, 0x38, 0x17, 0xeb,
-        0x6e, 0x60,
+        0xc2, 0x71, 0x0c, 0xda, 0x6e, 0x18, 0x65, 0xdc, 0xdc, 0x86, 0x63, 0xf3, 0x8b, 0x73, 0xac,
+        0xac, 0xd6, 0x91, 0xb1, 0x33, 0x93, 0x9c, 0x27, 0x5d, 0x61, 0x76, 0xe1, 0x6c, 0x7b, 0x9c,
+        0xa0, 0x96,
     ];
     let expected_iv: [u8; 16] = [
         0x90, 0x3d, 0x34, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1167,9 +1163,9 @@ fn vgdb1_suite2_deterministic_kat() {
         0xa4, 0xd7,
     ];
     let expected_tag: [u8; 32] = [
-        0x68, 0x10, 0xc7, 0xcb, 0x2e, 0x4f, 0x72, 0xe8, 0xa5, 0x81, 0x73, 0x4e, 0xc1, 0x79, 0x44,
-        0x39, 0xb3, 0xe7, 0x1f, 0xc5, 0x3b, 0xfc, 0xcf, 0xac, 0x1e, 0xe0, 0xb6, 0x02, 0xde, 0x21,
-        0x0a, 0xe5,
+        0xa1, 0x48, 0x66, 0xbe, 0xcd, 0x5f, 0x7c, 0x15, 0x94, 0xbf, 0xc8, 0x73, 0x8b, 0xd0, 0x40,
+        0x05, 0x2f, 0x88, 0x6d, 0x44, 0xb4, 0xe1, 0x0d, 0xff, 0x08, 0xce, 0x82, 0x49, 0x88, 0x1f,
+        0x1c, 0xbb,
     ];
 
     assert_eq!(hdr.header_mac, expected_header_mac);

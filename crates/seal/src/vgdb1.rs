@@ -65,8 +65,8 @@ const MAX_SLOT_MANIFEST_BYTES: usize = 4096;
 const MIN_SLOT_WRAPPED_BYTES: usize = 62;
 /// Maximum wrapped `local_mk` `VG01` envelope bytes (`4096`).
 const MAX_SLOT_WRAPPED_BYTES: usize = 4096;
-/// Expected plaintext length of `WrappedLocalMkBody` (`34` bytes).
-const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 34;
+/// Expected plaintext length of Mark 2 `WrappedLocalMkBody` (`32` bytes).
+const WRAPPED_LOCAL_MK_PLAINTEXT_LEN: usize = 32;
 /// Maximum factor hints per slot (`8`).
 const MAX_SLOT_HINTS: usize = 8;
 /// Minimum factor hint JSON bytes (`2`).

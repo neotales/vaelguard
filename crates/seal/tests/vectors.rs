@@ -3,8 +3,7 @@
 use std::fmt::Write as _;
 
 use vaelguard_core::{
-    Id, KeyBytes, Payload, PayloadCodec, PrincipalKind, SecretBody, SecretBytes, SlotLayer,
-    VaultSecretKind,
+    Id, KeyBytes, PrincipalKind, SecretBytes, SlotLayer, Vgpm2Codec, Vgpm2Payload,
 };
 use vaelguard_seal::{
     CipherId, ContextAad, FactorManifest, HeaderExt, KeyKind, KeyMaterial, LocalFactorDescriptor,
@@ -27,9 +26,7 @@ fn symmetric_config_switch_still_opens_historical_blobs() {
     let ver_id = Id::now_v7();
     let dek_id = Id::now_v7();
     let dek = KeyBytes::new([0x42; 32]);
-    let aad =
-        ContextAad::secret_version(tid, vid, VaultSecretKind::Secret, iid, ver_id, 1, dek_id, 1)
-            .expect("aad");
+    let aad = ContextAad::secret_value(tid, vid, iid, ver_id, dek_id, 1).expect("aad");
     let ext = HeaderExt {
         dek_epoch: Some(1),
         dek_id: Some(dek_id),
@@ -175,22 +172,13 @@ fn double_layer_client_e2ee_and_aad_binding() {
     let inner_dek = KeyBytes::new([0x11; 32]);
     let outer_dek = KeyBytes::new([0x22; 32]);
 
-    let payload = PayloadCodec::encode(&Payload::Secret(SecretBody::Opaque(
-        SecretBytes::from_slice(SENTINEL.as_bytes()),
+    let payload = Vgpm2Codec::encode(&Vgpm2Payload::Value(SecretBytes::from_slice(
+        SENTINEL.as_bytes(),
     )))
     .expect("encode payload");
 
-    let inner_aad = ContextAad::secret_version(
-        tid,
-        vid,
-        VaultSecretKind::Secret,
-        iid,
-        ver_id,
-        1,
-        inner_dek_id,
-        1,
-    )
-    .expect("inner aad");
+    let inner_aad =
+        ContextAad::secret_value(tid, vid, iid, ver_id, inner_dek_id, 1).expect("inner aad");
     let inner_ext = HeaderExt {
         dek_epoch: Some(1),
         dek_id: Some(inner_dek_id),
@@ -205,19 +193,9 @@ fn double_layer_client_e2ee_and_aad_binding() {
     )
     .expect("seal inner");
 
-    let outer_aad = ContextAad::outer_secret_version(
-        tid,
-        vid,
-        VaultSecretKind::Secret,
-        iid,
-        ver_id,
-        1,
-        outer_dek_id,
-        1,
-        inner_dek_id,
-        1,
-    )
-    .expect("outer aad");
+    let outer_aad =
+        ContextAad::outer_secret_value(tid, vid, iid, ver_id, inner_dek_id, 1, outer_dek_id, 1)
+            .expect("outer aad");
     let outer_ext = HeaderExt {
         dek_epoch: Some(1),
         dek_id: Some(outer_dek_id),
@@ -252,19 +230,9 @@ fn double_layer_client_e2ee_and_aad_binding() {
     .expect("open inner");
     assert_eq!(plaintext.expose(), payload.expose());
 
-    let swapped_outer_aad = ContextAad::outer_secret_version(
-        tid,
-        vid,
-        VaultSecretKind::Secret,
-        iid,
-        ver_id,
-        2,
-        outer_dek_id,
-        1,
-        inner_dek_id,
-        1,
-    )
-    .expect("swapped aad");
+    let swapped_outer_aad =
+        ContextAad::outer_secret_value(tid, vid, iid, ver_id, inner_dek_id, 2, outer_dek_id, 1)
+            .expect("swapped aad");
     assert_eq!(
         VgEnvelope::open(
             KeyMaterial::Symmetric(&outer_dek),
@@ -596,13 +564,11 @@ fn security_hardening_limits_outer_validation_and_local_unlock_guards() {
 
     // seal_outer_envelope rejects non-VG01 bytes.
     let outer_key = KeyBytes::new([0x22; 32]);
-    let aad = ContextAad::secret_version(
+    let aad = ContextAad::secret_value(
         Id::now_v7(),
         Id::now_v7(),
-        VaultSecretKind::Secret,
         Id::now_v7(),
         Id::now_v7(),
-        1,
         dek_id,
         1,
     )
@@ -1052,6 +1018,7 @@ fn yubikey_composite_unlock_and_large_attachment_roundtrip() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn large_attachment_envelope_roundtrip() {
     // >128 KiB attachment seal + open round-trip (256 KiB payload)
     let dek_id = Id::now_v7();
@@ -1060,7 +1027,9 @@ fn large_attachment_envelope_roundtrip() {
     let tid = Id::now_v7();
     let vid = Id::now_v7();
     let dek = KeyBytes::new([0x55u8; 32]);
-    let att_aad = ContextAad::attachment(tid, vid, item_id, att_id, dek_id, 1).expect("att aad");
+    let seal_id = Id::now_v7();
+    let att_aad = ContextAad::secret_attachment(tid, vid, item_id, att_id, seal_id, dek_id, 1)
+        .expect("att aad");
     let big_payload = vec![0x7Eu8; 256 * 1024];
     let sealed_att = VgEnvelope::seal(
         &SealConfig::attachment_default(),
@@ -1101,8 +1070,18 @@ fn large_attachment_envelope_roundtrip() {
     // Double-layer >128 KiB attachment seal/open round-trip (256 KiB and full 16 MiB).
     let outer_dek_id = Id::now_v7();
     let outer_dek = KeyBytes::new([0x66u8; 32]);
-    let outer_att_aad =
-        ContextAad::attachment(tid, vid, item_id, att_id, outer_dek_id, 1).expect("outer aad");
+    let outer_att_aad = ContextAad::outer_secret_attachment(
+        tid,
+        vid,
+        item_id,
+        att_id,
+        seal_id,
+        dek_id,
+        1,
+        outer_dek_id,
+        1,
+    )
+    .expect("outer aad");
     let outer_256k = VgEnvelope::seal_outer_envelope(
         &SealConfig::outer_attachment_default(),
         &outer_dek,
