@@ -1,27 +1,35 @@
-//! Shared JSON wire DTOs for the `vaelguard` HTTP API and client SDK.
+//! Shared JSON wire DTOs for the Mark 2 `vaelguard` HTTP API (`/api/v1/**`) and client SDK.
 //!
 //! Secret, key, and token payloads use redacted zeroizing wrappers ([`WireSecretText`],
-//! [`WireSecretBytes`], [`WireKeyBytes`]) so no bare `String` ever holds secret material.
+//! [`WireSecretBytes`], [`WireKeyBytes`]) so no bare `String` ever holds secret material,
+//! and every secret-bearing DTO implements a redacted `Debug`.
+//!
+//! Timestamps on the wire are RFC3339 strings (UTC, microsecond-floored); identifiers are
+//! hyphenated `UUIDv7` strings via [`crate::types::Id`].
 
 use std::fmt;
+use std::str::FromStr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::codec::{
-    CertificateBody, CodecError, CustomField, CustomFieldKind, HotpConfig, KeyBody, KeyBodyFormat,
-    LoginBody, NoteBody, Payload, SecretBody, SecretField, SshKeyAlg, SshPrivateKey, TotpAlg,
-    TotpConfig, UnifiedKeyMaterial,
-};
 use crate::secret::{KeyBytes, SecretBytes, SecretText};
+use crate::store::StoreError;
+pub use crate::store::{PatchField, SecretFieldPatch};
+use crate::templates::{
+    FieldStorage, FieldTypeHint, FieldValueRule, SecretTemplateManifest, TemplateAlias,
+    TemplateFieldDef, TemplateFieldTarget, TemplateState,
+};
 use crate::types::{
     ActorKind, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp, EncryptionMode, GrantEffect,
-    GrantPrincipalKind, GrantScopeKind, Id, KeyKind, KeyUsage, KeyVisibility, LoginMatchKind,
-    SecretLinkKind, VaultCapability, VaultKind, VaultOwnerKind, VaultSecretKind,
+    GrantPrincipalKind, GrantScopeKind, Id, InstanceFlavor, KeyKind, KeyUsage, KeyVisibility,
+    MemberRole, MemberState, SecretAddressWrite, ShareDomain, StoreFormat, VaultCapability,
+    VaultKind,
 };
+use crate::uri::{FieldKey, PathSegment, SecretKey};
 
 /// Maximum decoded byte length accepted by [`WireSecretBytes`] and [`Base64Bytes`] (`256 KiB`).
 pub const MAX_WIRE_BYTES: usize = 256 * 1024;
@@ -50,16 +58,27 @@ impl WireSecretText {
         &self.0
     }
 
-    /// Consume into the inner [`SecretText`].
+    /// Consume into the inner [`SecretText`] without duplicating the heap buffer.
     #[must_use]
-    pub fn into_inner(self) -> SecretText {
-        self.0.clone()
+    pub fn into_inner(mut self) -> SecretText {
+        std::mem::take(&mut self.0)
     }
 
     /// Explicit clone helper (avoids accidental implicit copies of secrets).
     #[must_use]
     pub fn duplicate(&self) -> Self {
         Self(self.0.clone())
+    }
+
+    /// Wipe the secret text in place immediately (zeroizes and clears the buffer).
+    pub fn wipe(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl Zeroize for WireSecretText {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -124,6 +143,17 @@ impl WireSecretBytes {
     #[must_use]
     pub fn duplicate(&self) -> Self {
         Self(SecretBytes::from_slice(self.0.expose()))
+    }
+
+    /// Wipe the secret bytes in place immediately (zeroizes and clears the buffer).
+    pub fn wipe(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl Zeroize for WireSecretBytes {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -199,6 +229,17 @@ impl WireKeyBytes {
     #[must_use]
     pub fn duplicate(&self) -> Self {
         Self(KeyBytes::new(*self.0.expose()))
+    }
+
+    /// Wipe the key bytes in place immediately (all 32 bytes become zero).
+    pub fn wipe(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl Zeroize for WireKeyBytes {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -282,7 +323,7 @@ impl<'de> Deserialize<'de> for Base64Bytes {
 }
 
 // ---------------------------------------------------------------------------
-// Health & System Lock / Unlock DTOs
+// Health, capabilities, identity & system DTOs
 // ---------------------------------------------------------------------------
 
 /// `GET /health` response when vault routes are mounted.
@@ -301,9 +342,9 @@ pub struct VaultHealthDto {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DbModeDto {
-    /// Auth and vault tables share a single SQLite file.
+    /// Auth and vault tables share a single database.
     Shared,
-    /// Vault tables live in a dedicated SQLite file (`VAELGUARD_VAULT_DB`).
+    /// Vault tables live in a dedicated database.
     Separate,
 }
 
@@ -344,48 +385,91 @@ impl fmt::Debug for UnlockRequestDto {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Identity, API Keys, Roles, Members DTOs
-// ---------------------------------------------------------------------------
+/// `GET /api/v1/capabilities` response: single-instance flavor and supported domains.
+#[allow(clippy::struct_excessive_bools)] // Independent capability flags map 1:1 to the wire surface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitiesDto {
+    /// Physical store topology (`local_sqlite` or `remote_server`).
+    pub store_format: StoreFormat,
+    /// Single-instance scope identifier, when known to the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<Id>,
+    /// Instance flavor (`user`, `family`, or `business`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flavor: Option<InstanceFlavor>,
+    /// Whether the Certs domain is enabled/visible by default.
+    #[serde(default)]
+    pub certs_enabled: bool,
+    /// Whether the Keys domain is enabled/visible by default.
+    #[serde(default)]
+    pub keys_enabled: bool,
+    /// Whether multiple vaults are addressable (`false` on `local/sqlite`).
+    #[serde(default)]
+    pub multi_vault: bool,
+    /// Whether this deployment is multi-tenant (always `false` in Core).
+    #[serde(default)]
+    pub multi_tenant: bool,
+    /// Whether expiring member-share links are supported (`remote_server` only).
+    #[serde(default)]
+    pub sharing_enabled: bool,
+    /// Supported vault encryption modes.
+    #[serde(default)]
+    pub encryption_modes: Vec<EncryptionMode>,
+    /// Authentication sources this deployment actually supports.
+    #[serde(default)]
+    pub auth_sources: Vec<String>,
+}
 
 /// Authentication channel used for `/api/v1/**` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthChannelKind {
-    /// Browser session cookie (`neotales.session` / `__Host-neotales.session`).
+    /// Browser session cookie.
     Session,
     /// Bearer / `x-api-key` API key.
     ApiKey,
 }
 
-/// `GET /api/v1/me` response.
+/// `GET /api/v1/me` response (single-instance scope; no tenant switching in Core).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeResponseDto {
-    /// Tenant UUID.
-    pub tenant_id: Id,
-    /// User or service account UUID.
-    pub user_id: Id,
+pub struct MeDto {
+    /// Single-instance `vault_scope.id`.
+    pub scope_id: Id,
+    /// Authenticated principal `UUIDv7`.
+    pub principal_id: Id,
     /// Principal kind (`user` or `service_account`).
     pub principal_kind: ActorKind,
-    /// Assigned tenant role names.
-    pub roles: Vec<String>,
-    /// Active group UUIDs.
+    /// Scope member role, when the principal is a vault member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<MemberRole>,
+    /// Scope member state, when the principal is a vault member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<MemberState>,
+    /// Active member-group `UUIDv7`s.
+    #[serde(default)]
     pub group_ids: Vec<Id>,
     /// API key ID when authenticated via API key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_id: Option<Id>,
-    /// Whether caller has `owner` or `admin` role.
+    /// Whether caller holds the `owner` or `admin` role.
     pub is_admin: bool,
     /// Auth channel used on this request.
     pub channel: AuthChannelKind,
 }
+
+/// Alias retained for pre-Mark-2 callers of `GET /api/v1/me`.
+pub type MeResponseDto = MeDto;
 
 /// Non-secret metadata for an API key (`GET /api/v1/api-keys`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiKeyMetaDto {
     /// API key UUID.
     pub id: Id,
-    /// Tenant UUID.
+    /// Auth tenant UUID.
     pub tenant_id: Id,
+    /// Single-instance vault scope, when bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<Id>,
     /// Owning user UUID (if user-owned).
     pub user_id: Option<Id>,
     /// Owning service account UUID (if service-account-owned).
@@ -429,7 +513,7 @@ pub struct CreateApiKeyRequestDto {
     pub expires_at: Option<String>,
 }
 
-/// `POST /api/v1/api-keys` response (returns raw secret key once).
+/// `POST /api/v1/api-keys` response (returns the raw secret key once).
 #[derive(Serialize, Deserialize)]
 pub struct CreateApiKeyResponseDto {
     /// API key metadata.
@@ -463,37 +547,8 @@ pub struct ListRolesResponseDto {
     pub roles: Vec<RoleDto>,
 }
 
-/// Member summary entry (`GET /api/v1/members`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MemberDto {
-    /// Membership UUID.
-    pub membership_id: Id,
-    /// User UUID.
-    pub user_id: Id,
-    /// User email.
-    pub email: String,
-    /// Membership status (`invited`, `active`, `suspended`).
-    pub status: String,
-    /// Assigned role names.
-    pub roles: Vec<String>,
-}
-
-/// `GET /api/v1/members` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListMembersResponseDto {
-    /// Tenant members.
-    pub members: Vec<MemberDto>,
-}
-
-/// `POST /api/v1/members/{user_id}/roles` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AssignMemberRoleRequestDto {
-    /// Role name (`owner`, `admin`, `member`, or custom role).
-    pub role: String,
-}
-
 // ---------------------------------------------------------------------------
-// Vault, Folder, Secret, Payload, Link, Grant, Sync, Audit DTOs
+// Vault & group DTOs
 // ---------------------------------------------------------------------------
 
 /// Summary of a vault returned by vault endpoints.
@@ -501,40 +556,32 @@ pub struct AssignMemberRoleRequestDto {
 pub struct VaultDto {
     /// Vault UUID.
     pub id: Id,
-    /// Owning tenant UUID.
-    pub tenant_id: Id,
-    /// Classification (`personal`, `shared`, `service`).
-    pub vault_kind: VaultKind,
-    /// Owner kind (`tenant`, `user`, `service_account`).
-    pub owner_kind: VaultOwnerKind,
-    /// Owner UUID.
-    pub owner_id: Id,
+    /// Owning `vault_scope.id`.
+    pub scope_id: Id,
     /// Unique live slug.
     pub slug: String,
     /// Display name.
     pub name: String,
     /// Optional description.
     pub description: Option<String>,
+    /// Classification (`personal`, `shared`, `service`).
+    pub vault_kind: VaultKind,
     /// Encryption mode (`server_sealed` or `client_e2ee_double`).
     pub encryption_mode: EncryptionMode,
-    /// Active inner DEK UUID.
-    pub current_dek_id: Id,
-    /// Active inner DEK epoch.
-    pub current_dek_epoch: u32,
-    /// Outer server DEK UUID (only on `server` + `client_e2ee_double`).
-    pub outer_dek_id: Option<Id>,
-    /// Outer server DEK epoch.
-    pub outer_dek_epoch: Option<u32>,
+    /// Active inner DEK epoch key UUID.
+    pub current_inner_key_id: Id,
+    /// Active outer DEK epoch key UUID (only on `remote_server` + `client_e2ee_double`).
+    pub current_outer_key_id: Option<Id>,
     /// Whether DEK rotation is pending.
     pub rekey_required: bool,
     /// Current monotonic sync sequence.
     pub sync_seq: u64,
-    /// Minimum retained sync sequence.
-    pub min_sync_seq: u64,
     /// Creation timestamp (RFC3339).
     pub created_at: String,
     /// Last update timestamp (RFC3339).
     pub updated_at: String,
+    /// Soft-delete timestamp (RFC3339), when trashed.
+    pub deleted_at: Option<String>,
     /// Optimistic concurrency version.
     pub row_version: u64,
 }
@@ -546,123 +593,127 @@ pub struct ListVaultsResponseDto {
     pub vaults: Vec<VaultDto>,
 }
 
-/// Client-supplied initial `VaultDek` slot for `client_e2ee_double` vault creation.
+/// `POST /api/v1/vaults` request (server only; rejected on `local/sqlite`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InitialKeySlotInputDto {
-    /// Slot UUID (optional; generated if omitted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<Id>,
-    /// Authorized principal kind (`user`, `service_account`, `org_escrow`, `recovery`).
-    pub principal_kind: crate::types::PrincipalKind,
-    /// Authorized principal UUID.
-    pub principal_id: Id,
-    /// Recipient principal key ID (required for `user`/`service_account`/`org_escrow`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipient_key_id: Option<Id>,
-    /// `VG01` envelope wrapping `WrappedDekBody` (`0x12`).
-    pub wrapped_dek: Base64Bytes,
-}
-
-/// `POST /api/v1/vaults` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateVaultRequestDto {
-    /// Optional vault UUID (generated if omitted; useful when pre-sealing `ClientE2eeDouble` slots).
+pub struct CreateVaultDto {
+    /// Optional vault UUID (generated if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Id>,
     /// Vault slug (`1..=64` lowercase `[a-z0-9-]`).
     pub slug: String,
-    /// Display name (`1..=128` chars).
+    /// Display name.
     pub name: String,
-    /// Optional description (`<= 512` chars).
+    /// Optional description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// Vault kind (defaults to `shared` for tenant/admin or `personal` for user).
+    /// Vault kind (defaults to `personal`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_kind: Option<VaultKind>,
-    /// Owner kind (defaults to `user` for non-admins or `tenant` for admins if shared).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_kind: Option<VaultOwnerKind>,
-    /// Requested encryption mode (defaults to `server_sealed` when allowed by policy).
+    /// Requested encryption mode (defaults to `server_sealed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encryption_mode: Option<EncryptionMode>,
-    /// Client DEK ID (required when `encryption_mode == client_e2ee_double`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dek_id: Option<Id>,
-    /// Initial `VaultDek` slots (required when `encryption_mode == client_e2ee_double`).
-    #[serde(default)]
-    pub initial_slots: Vec<InitialKeySlotInputDto>,
 }
 
-/// Folder metadata returned by folder endpoints.
+/// Alias retained for pre-Mark-2 callers.
+pub type CreateVaultRequestDto = CreateVaultDto;
+
+/// `PATCH /api/v1/vaults/{vault_id}` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FolderDto {
-    /// Folder UUID.
+pub struct UpdateVaultDto {
+    /// Expected `vault.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+    /// Updated slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// Updated display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Updated description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Updated vault kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_kind: Option<VaultKind>,
+    /// Updated encryption mode (explicit migration writes only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<EncryptionMode>,
+    /// Updated rekey-required flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rekey_required: Option<bool>,
+}
+
+/// Group metadata returned by group endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupDto {
+    /// Group UUID.
     pub id: Id,
     /// Vault UUID.
     pub vault_id: Id,
-    /// Parent folder UUID.
+    /// Parent group UUID (`None` = root; the stored `parent_slot` is `ROOT_UUID`).
     pub parent_id: Option<Id>,
-    /// Decrypted name (`server_sealed` or local unlocked). `None` on server `client_e2ee_double`.
-    pub name: Option<String>,
-    /// Decrypted icon.
-    pub icon: Option<String>,
-    /// Decrypted notes.
-    pub notes: Option<String>,
-    /// Raw `VG01` inner `label_cipher` (returned for `client_e2ee_double`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label_cipher: Option<Base64Bytes>,
-    /// Inner DEK epoch.
-    pub dek_epoch: u32,
+    /// Human display label.
+    pub name: String,
+    /// Validated path segment.
+    pub slug: String,
+    /// Optional icon identifier.
+    pub icon_id: Option<String>,
+    /// Sibling ordering position.
+    pub sort_order: i64,
+    /// Canonical joined group prefix.
+    pub full_prefix: String,
     /// Creation timestamp (RFC3339).
     pub created_at: String,
     /// Update timestamp (RFC3339).
     pub updated_at: String,
-    /// Trash timestamp (RFC3339).
-    pub deleted_at: Option<String>,
     /// Optimistic concurrency version.
     pub row_version: u64,
 }
 
-/// `GET /api/v1/vaults/{vault_id}/folders` response.
+/// Alias retained for pre-Mark-2 callers.
+pub type FolderDto = GroupDto;
+
+/// `GET /api/v1/vaults/{vault_id}/groups` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListFoldersResponseDto {
-    /// Vault folders.
-    pub folders: Vec<FolderDto>,
+pub struct ListGroupsResponseDto {
+    /// Vault groups.
+    pub groups: Vec<GroupDto>,
 }
 
-/// `POST /api/v1/vaults/{vault_id}/folders` request.
+/// Alias retained for pre-Mark-2 callers.
+pub type ListFoldersResponseDto = ListGroupsResponseDto;
+
+/// `POST /api/v1/vaults/{vault_id}/groups` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateFolderRequestDto {
-    /// Optional folder ID (generated if omitted).
+pub struct CreateGroupDto {
+    /// Optional group ID (generated if omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<Id>,
-    /// Optional parent folder UUID.
+    /// Optional parent group UUID (`None` / omitted = root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<Id>,
-    /// Plaintext folder name (required for `server_sealed`).
+    /// Human display label (`1..=128` NFC bytes).
+    pub name: String,
+    /// Optional explicit slug segment (defaults to `name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
+    pub slug: Option<String>,
     /// Optional icon identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    /// Optional folder notes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
-    /// Pre-sealed inner `VG01` `FolderLabelBody` envelope (required for `client_e2ee_double`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inner_label_cipher: Option<Base64Bytes>,
-    /// Inner DEK epoch (defaults to vault `current_dek_epoch`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dek_epoch: Option<u32>,
+    pub icon_id: Option<String>,
+    /// Sibling ordering position.
+    #[serde(default)]
+    pub sort_order: i64,
 }
 
-/// Tri-state patch for a folder's `parent_id` in `PUT /api/v1/vaults/{vault_id}/folders/{folder_id}`.
+/// Alias retained for pre-Mark-2 callers.
+pub type CreateFolderRequestDto = CreateGroupDto;
+
+/// Tri-state patch for a group's `parent_id` (omitted = keep, `null` = move to root).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ParentIdPatch {
     /// Leave `parent_id` unchanged (omitted in JSON).
     #[default]
     Keep,
-    /// Set `parent_id` to `Some(id)` (move under folder) or `None` (`null`, move to vault root).
+    /// Set `parent_id` to `Some(id)` (move under parent) or `None` (`null`, move to root).
     Set(Option<Id>),
 }
 
@@ -695,79 +746,854 @@ impl Serialize for ParentIdPatch {
     }
 }
 
-/// Per-descendant item path/metadata update inside [`UpdateFolderRequestDto`]
-/// (`client_e2ee_double` mode).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateFolderCascadeItemDto {
-    /// Target secret UUID.
-    pub secret_id: Id,
-    /// Updated canonical path after folder move/rename.
-    pub new_path: String,
-    /// Pre-sealed inner `VG01` `SecretMetadataBody` envelope.
-    pub inner_metadata_cipher: Base64Bytes,
-    /// Expected `vault_secrets.row_version` for optimistic concurrency.
-    pub expected_row_version: u64,
-}
-
-/// `PUT /api/v1/vaults/{vault_id}/folders/{folder_id}` request.
+/// `PATCH /api/v1/vaults/{vault_id}/groups/{group_id}` request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateFolderRequestDto {
-    /// Expected `vault_folder.row_version` for optimistic concurrency.
+pub struct UpdateGroupDto {
+    /// Expected `vault_group.row_version` for optimistic concurrency.
     pub expected_row_version: u64,
-    /// Optional parent folder patch (omitted = keep, `null` = move to root, UUID = move under parent).
+    /// Optional parent patch (omitted = keep, `null` = move to root, UUID = move).
     #[serde(default, skip_serializing_if = "ParentIdPatch::is_keep")]
     pub parent_id: ParentIdPatch,
-    /// Updated folder name (`server_sealed` mode).
+    /// Updated display label (editing `name` alone preserves `slug` / `full_prefix`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Updated non-secret folder icon ID (`server_sealed` or `client_e2ee_double` mode; empty string clears icon).
+    /// Updated explicit slug segment (rewrites descendant prefixes; never reseals secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
-    /// Updated folder notes (`server_sealed` mode).
+    pub slug: Option<String>,
+    /// Updated icon identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
-    /// Pre-sealed inner `VG01` `FolderLabelBody` envelope (`client_e2ee_double` mode).
+    pub icon_id: Option<String>,
+    /// Updated sibling ordering position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inner_label_cipher: Option<Base64Bytes>,
-    /// Pre-sealed descendant item path/metadata updates (`client_e2ee_double` mode).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub descendant_items: Vec<UpdateFolderCascadeItemDto>,
+    pub sort_order: Option<i64>,
 }
 
-/// Non-secret key metadata (`vault_key_meta`).
+/// Alias retained for pre-Mark-2 callers.
+pub type UpdateFolderRequestDto = UpdateGroupDto;
+
+/// `POST /api/v1/vaults/{vault_id}/groups/reorder` and `.../secrets/reorder` request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyMetaDto {
-    /// Key usage classification.
-    pub key_usage: KeyUsage,
-    /// Specific unified key kind (`rsa-2048`, `ed25519`, `symmetric-256`, ...), if known.
+pub struct ReorderRequest {
+    /// Sibling identifiers in desired order (all must share the addressed parent/group).
+    pub ordered_ids: Vec<Id>,
+}
+
+/// Alias for group reorder bodies.
+pub type GroupReorderRequest = ReorderRequest;
+/// Alias for secret reorder bodies.
+pub type SecretReorderRequest = ReorderRequest;
+
+// ---------------------------------------------------------------------------
+// Secret field & tag DTOs
+// ---------------------------------------------------------------------------
+
+fn default_field_type_hint() -> FieldTypeHint {
+    FieldTypeHint::Text
+}
+
+/// Unified custom-field DTO (template fields and user extras share one engine).
+///
+/// `name` is the immutable `field_key`. `encrypted = true` maps to `storage = 'sealed'`:
+/// on `server_sealed` the server seals the plaintext `value`; on `client_e2ee_double`
+/// the client supplies `sealed_value` plus envelope identifiers instead.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretFieldDto {
+    /// Immutable field identifier, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_kind: Option<KeyKind>,
-    /// Visibility (`public` or `private`).
-    pub visibility: KeyVisibility,
-    /// Algorithm label.
-    pub algorithm: String,
-    /// Lowercase 64-hex SHA-256 fingerprint.
-    pub fingerprint: String,
-    /// Optional public key blob.
+    pub field_id: Option<Id>,
+    /// Field key (`[a-z][a-z0-9_]{0,63}`).
+    pub name: String,
+    /// Human display label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public_blob: Option<Base64Bytes>,
-    /// Optional non-secret comment.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub comment: Option<String>,
-    /// Revocation timestamp (RFC3339), if revoked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<String>,
-    /// Key metadata row version (required for `POST .../revoke`).
+    pub label: Option<String>,
+    /// Value type hint.
+    #[serde(default = "default_field_type_hint")]
+    pub type_hint: FieldTypeHint,
+    /// Whether this field is stored sealed.
     #[serde(default)]
+    pub encrypted: bool,
+    /// Ordering position.
+    #[serde(default)]
+    pub sort_order: i64,
+    /// Plaintext value (plain storage, or a revealed sealed value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<WireSecretText>,
+    /// Pre-sealed `VG01` field bytes (`client_e2ee_double` inputs only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_value: Option<Base64Bytes>,
+    /// Seal identifier for `sealed_value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `sealed_value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<Id>,
+    /// Outer DEK epoch key for `sealed_value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_key_id: Option<Id>,
+}
+
+impl SecretFieldDto {
+    /// Field key as a string slice.
+    #[must_use]
+    pub fn field_key(&self) -> &str {
+        &self.name
+    }
+}
+
+impl fmt::Debug for SecretFieldDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretFieldDto")
+            .field("field_id", &self.field_id)
+            .field("name", &self.name)
+            .field("label", &self.label)
+            .field("type_hint", &self.type_hint)
+            .field("encrypted", &self.encrypted)
+            .field("sort_order", &self.sort_order)
+            .field("has_value", &self.value.is_some())
+            .field("has_sealed_value", &self.sealed_value.is_some())
+            .field("seal_id", &self.seal_id)
+            .field("key_id", &self.key_id)
+            .field("outer_key_id", &self.outer_key_id)
+            .finish()
+    }
+}
+
+impl Default for SecretFieldDto {
+    fn default() -> Self {
+        Self {
+            field_id: None,
+            name: String::new(),
+            label: None,
+            type_hint: FieldTypeHint::Text,
+            encrypted: false,
+            sort_order: 0,
+            value: None,
+            sealed_value: None,
+            seal_id: None,
+            key_id: None,
+            outer_key_id: None,
+        }
+    }
+}
+
+/// Patch entry for one custom field in a partial secret update.
+///
+/// [`SecretFieldUpdateDto::Keep`] leaves an existing (possibly unrevealed sealed)
+/// field untouched, so a partial update never forces the caller to send — or
+/// clobbers with an empty value — a sealed field it did not reveal.
+/// [`SecretFieldUpdateDto::Set`] replaces the field; [`SecretFieldUpdateDto::Clear`]
+/// removes it. Wire form is adjacently tagged (`{"action":"keep","field":{...}}`).
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", content = "field", rename_all = "snake_case")]
+pub enum SecretFieldUpdateDto {
+    /// Leave the named existing field untouched (identified by `field_key` only;
+    /// no value is sent or required).
+    Keep {
+        /// Canonical `field_key` of the field to keep.
+        field_key: String,
+    },
+    /// Replace the named field with the carried DTO.
+    Set(Box<SecretFieldDto>),
+    /// Remove the named existing field (identified by `field_key` only).
+    Clear {
+        /// Canonical `field_key` of the field to remove.
+        field_key: String,
+    },
+}
+
+impl SecretFieldUpdateDto {
+    /// Build a [`SecretFieldUpdateDto::Keep`] entry for `field_key`.
+    #[must_use]
+    pub fn keep(field_key: impl Into<String>) -> Self {
+        Self::Keep {
+            field_key: field_key.into(),
+        }
+    }
+
+    /// Build a [`SecretFieldUpdateDto::Clear`] entry for `field_key`.
+    #[must_use]
+    pub fn clear(field_key: impl Into<String>) -> Self {
+        Self::Clear {
+            field_key: field_key.into(),
+        }
+    }
+
+    /// Build a [`SecretFieldUpdateDto::Set`] entry carrying `field`.
+    #[must_use]
+    pub fn set(field: SecretFieldDto) -> Self {
+        Self::Set(Box::new(field))
+    }
+
+    /// The `field_key` this entry applies to.
+    #[must_use]
+    pub fn field_key(&self) -> &str {
+        match self {
+            Self::Keep { field_key } | Self::Clear { field_key } => field_key.as_str(),
+            Self::Set(field) => field.name.as_str(),
+        }
+    }
+
+    /// Returns `true` when `self` is [`SecretFieldUpdateDto::Keep`].
+    #[must_use]
+    pub const fn is_keep(&self) -> bool {
+        matches!(self, Self::Keep { .. })
+    }
+
+    /// Returns `true` when `self` is [`SecretFieldUpdateDto::Clear`].
+    #[must_use]
+    pub const fn is_clear(&self) -> bool {
+        matches!(self, Self::Clear { .. })
+    }
+}
+
+impl From<SecretFieldDto> for SecretFieldUpdateDto {
+    fn from(field: SecretFieldDto) -> Self {
+        Self::Set(Box::new(field))
+    }
+}
+
+/// Strict `key=value` tag DTO.
+///
+/// Deserializes from either a `"env=prod"` string or a structured
+/// `{"key": "env", "value": "prod"}` object (or `tag_key` / `tag_value` spellings),
+/// validating through [`crate::types::parse_tag_pair`] in both cases.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecretTagDto {
+    /// Tag key (`[a-z0-9][a-z0-9._-]{0,63}`).
+    pub key: String,
+    /// Tag value (`1..=128` NFC bytes, no controls).
+    pub value: String,
+}
+
+impl SecretTagDto {
+    /// Parse a strict `key=value` pair (first `=`, trimmed sides, bare tags rejected).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] on any violation.
+    pub fn parse_pair(raw: &str) -> Result<Self, StoreError> {
+        let (key, value) = crate::types::parse_tag_pair(raw)?;
+        Ok(Self { key, value })
+    }
+
+    /// Tag key.
+    #[must_use]
+    pub fn tag_key(&self) -> &str {
+        &self.key
+    }
+
+    /// Tag value.
+    #[must_use]
+    pub fn tag_value(&self) -> &str {
+        &self.value
+    }
+
+    /// Canonical `key=value` pair string.
+    #[must_use]
+    pub fn as_pair(&self) -> String {
+        format!("{}={}", self.key, self.value)
+    }
+}
+
+impl fmt::Display for SecretTagDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}={}", self.key, self.value)
+    }
+}
+
+impl FromStr for SecretTagDto {
+    type Err = StoreError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        Self::parse_pair(raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretTagDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct TagVisitor;
+        impl<'de> Visitor<'de> for TagVisitor {
+            type Value = SecretTagDto;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a strict key=value tag string or object")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                SecretTagDto::parse_pair(v).map_err(|_| E::custom("invalid tag pair"))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                self.visit_str(&v)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut key: Option<String> = None;
+                let mut value: Option<String> = None;
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        "key" | "tag_key" => {
+                            if key.is_some() {
+                                return Err(de::Error::duplicate_field("key"));
+                            }
+                            key = Some(map.next_value()?);
+                        }
+                        "value" | "tag_value" => {
+                            if value.is_some() {
+                                return Err(de::Error::duplicate_field("value"));
+                            }
+                            value = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _ignored = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                let (Some(key), Some(value)) = (key, value) else {
+                    return Err(de::Error::missing_field("key/value"));
+                };
+                SecretTagDto::parse_pair(&format!("{key}={value}"))
+                    .map_err(|_| <A::Error as de::Error>::custom("invalid tag pair"))
+            }
+        }
+        deserializer.deserialize_any(TagVisitor)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secret DTOs
+// ---------------------------------------------------------------------------
+
+fn default_secret_type() -> String {
+    "login".to_owned()
+}
+
+fn default_template_revision() -> i64 {
+    1
+}
+
+/// Validate flattened `{group_id, leaf_key}` XOR `{key, create_missing_groups}` addressing.
+fn flattened_address(
+    group_id: Option<Id>,
+    leaf_key: Option<&str>,
+    key: Option<&str>,
+    create_missing_groups: bool,
+) -> Result<SecretAddressWrite, StoreError> {
+    if key.is_some() && (leaf_key.is_some() || group_id.is_some()) {
+        return Err(StoreError::Invalid);
+    }
+    match (key, leaf_key) {
+        (Some(raw), None) => Ok(SecretAddressWrite::ByKey {
+            key: SecretKey::parse(raw).map_err(|_| StoreError::Invalid)?,
+            create_missing_groups,
+        }),
+        (None, Some(leaf)) => Ok(SecretAddressWrite::ByGroup {
+            group_id,
+            leaf_key: PathSegment::parse(leaf).map_err(|_| StoreError::Invalid)?,
+        }),
+        _ => Err(StoreError::Invalid),
+    }
+}
+
+/// Metadata projection for a secret (NEVER carries secret payload plaintext or ciphertext).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretSummaryDto {
+    /// Secret UUID.
+    pub id: Id,
+    /// Vault UUID.
+    pub vault_id: Id,
+    /// Parent group UUID (`None` = root).
+    pub group_id: Option<Id>,
+    /// Leaf path segment.
+    pub leaf_key: String,
+    /// Full canonical secret key (`full_prefix + "/" + leaf_key`, or the leaf at root).
+    pub key: String,
+    /// Template identifier.
+    pub secret_type: String,
+    /// Pinned template revision.
+    pub template_revision: i64,
+    /// Plaintext URL, when set.
+    pub url: Option<String>,
+    /// Derived canonical URL origin, when applicable.
+    pub url_origin: Option<String>,
+    /// Plaintext username, when set.
+    pub username: Option<String>,
+    /// Optional icon identifier.
+    pub icon_id: Option<String>,
+    /// Sibling ordering position.
+    pub sort_order: i64,
+    /// Strict `key=value` tags.
+    #[serde(default)]
+    pub tags: Vec<SecretTagDto>,
+    /// Whether the secret is disabled.
+    pub disabled: bool,
+    /// Optional expiry timestamp (RFC3339).
+    pub expires_at: Option<String>,
+    /// Soft-delete timestamp (RFC3339), when trashed.
+    pub deleted_at: Option<String>,
+    /// Creation timestamp (RFC3339).
+    pub created_at: String,
+    /// Update timestamp (RFC3339).
+    pub updated_at: String,
+    /// Optimistic concurrency version.
     pub row_version: u64,
 }
 
-/// Non-secret certificate metadata (`vault_cert_meta`).
+/// Detailed secret response (metadata only; field values are never included here).
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretDetailDto {
+    /// Secret header metadata.
+    pub secret: SecretSummaryDto,
+    /// Custom-field descriptors (values only on reveal, never on detail).
+    #[serde(default)]
+    pub fields: Vec<SecretFieldDto>,
+    /// Attachment manifest entries.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentMetaDto>,
+}
+
+/// `POST /api/v1/vaults/{vault_id}/secrets` request.
+///
+/// Addressing is mutually exclusive: either `{group_id, leaf_key}` (Tree view) or
+/// `{key, create_missing_groups}` (Flat Key/Value view). On `server_sealed`, supply
+/// plaintext `value` / `notes`; on `client_e2ee_double`, supply the sealed
+/// `value_cipher` / `notes_cipher` envelopes plus their identifiers instead.
+#[derive(Serialize, Deserialize)]
+pub struct CreateSecretDto {
+    /// Optional secret UUID (generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    /// Tree addressing: parent group UUID (`None` / omitted = root). Mutually exclusive with `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Id>,
+    /// Tree addressing: leaf segment. Mutually exclusive with `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_key: Option<String>,
+    /// Flat addressing: full canonical secret key. Mutually exclusive with `group_id` / `leaf_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Flat addressing: create missing ancestor groups atomically in this write.
+    #[serde(default)]
+    pub create_missing_groups: bool,
+    /// Template identifier (defaults to `login`).
+    #[serde(default = "default_secret_type")]
+    pub secret_type: String,
+    /// Template revision (defaults to `1`).
+    #[serde(default = "default_template_revision")]
+    pub template_revision: i64,
+    /// Plaintext URL (`<= 2048` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Plaintext username (`<= 1024` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional icon identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_id: Option<String>,
+    /// Sibling ordering position.
+    #[serde(default)]
+    pub sort_order: i64,
+    /// Whether the secret starts disabled.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Optional expiry timestamp (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+    /// Primary plaintext value (`server_sealed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<WireSecretBytes>,
+    /// Primary plaintext notes (`server_sealed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<WireSecretText>,
+    /// Custom fields.
+    #[serde(default)]
+    pub fields: Vec<SecretFieldDto>,
+    /// Strict `key=value` tags.
+    #[serde(default)]
+    pub tags: Vec<SecretTagDto>,
+    /// Pre-sealed primary value envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `value_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_seal_id: Option<Id>,
+    /// Inner DEK epoch key for `value_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_key_id: Option<Id>,
+    /// Outer DEK epoch key for `value_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_outer_key_id: Option<Id>,
+    /// Pre-sealed notes envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `notes_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_seal_id: Option<Id>,
+    /// Inner DEK epoch key for `notes_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_key_id: Option<Id>,
+    /// Outer DEK epoch key for `notes_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_outer_key_id: Option<Id>,
+}
+
+impl Default for CreateSecretDto {
+    fn default() -> Self {
+        Self {
+            id: None,
+            group_id: None,
+            leaf_key: None,
+            key: None,
+            create_missing_groups: false,
+            secret_type: default_secret_type(),
+            template_revision: default_template_revision(),
+            url: None,
+            username: None,
+            icon_id: None,
+            sort_order: 0,
+            disabled: false,
+            expires_at: None,
+            value: None,
+            notes: None,
+            fields: Vec::new(),
+            tags: Vec::new(),
+            value_cipher: None,
+            value_seal_id: None,
+            value_key_id: None,
+            value_outer_key_id: None,
+            notes_cipher: None,
+            notes_seal_id: None,
+            notes_key_id: None,
+            notes_outer_key_id: None,
+        }
+    }
+}
+
+impl CreateSecretDto {
+    /// Resolve the mutually exclusive write addressing.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] when both addressing forms are present,
+    /// neither is present, or the key/leaf fails validation.
+    pub fn address(&self) -> Result<SecretAddressWrite, StoreError> {
+        flattened_address(
+            self.group_id,
+            self.leaf_key.as_deref(),
+            self.key.as_deref(),
+            self.create_missing_groups,
+        )
+    }
+}
+
+impl fmt::Debug for CreateSecretDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateSecretDto")
+            .field("id", &self.id)
+            .field("group_id", &self.group_id)
+            .field("leaf_key", &self.leaf_key)
+            .field("key", &self.key)
+            .field("create_missing_groups", &self.create_missing_groups)
+            .field("secret_type", &self.secret_type)
+            .field("template_revision", &self.template_revision)
+            .field("has_value", &self.value.is_some())
+            .field("has_notes", &self.notes.is_some())
+            .field("field_count", &self.fields.len())
+            .field("tag_count", &self.tags.len())
+            .field("has_value_cipher", &self.value_cipher.is_some())
+            .field("has_notes_cipher", &self.notes_cipher.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Alias retained for pre-Mark-2 callers.
+pub type CreateSecretRequestDto = CreateSecretDto;
+
+/// `PUT /api/v1/vaults/{vault_id}/secrets/{secret_id}` request (CAS on `expected_row_version`).
+#[derive(Default, Serialize, Deserialize)]
+pub struct UpdateSecretDto {
+    /// Expected `vault_secret.row_version` for optimistic concurrency (`If-Match`).
+    pub expected_row_version: u64,
+    /// Tree addressing: parent group UUID. Mutually exclusive with `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Id>,
+    /// Tree addressing: leaf segment. Mutually exclusive with `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_key: Option<String>,
+    /// Flat addressing: full canonical secret key. Mutually exclusive with `group_id` / `leaf_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Flat addressing: create missing ancestor groups atomically in this write.
+    #[serde(default)]
+    pub create_missing_groups: bool,
+    /// Updated template identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_type: Option<String>,
+    /// Updated template revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_revision: Option<i64>,
+    /// Updated plaintext URL: omitted = unchanged, `null` = clear, value = set.
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub url: PatchField<String>,
+    /// Updated plaintext username: omitted = unchanged, `null` = clear, value = set.
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub username: PatchField<String>,
+    /// Updated icon identifier: omitted = unchanged, `null` = clear, value = set.
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub icon_id: PatchField<String>,
+    /// Updated sibling ordering position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<i64>,
+    /// Updated disabled flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// Updated expiry timestamp (RFC3339): omitted = unchanged, `null` = clear, value = set.
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub expires_at: PatchField<String>,
+    /// Replacement primary plaintext value (`server_sealed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<WireSecretBytes>,
+    /// Replacement primary plaintext notes (`server_sealed`):
+    /// omitted = unchanged, `null` = clear, value = set.
+    #[serde(default, skip_serializing_if = "PatchField::is_unchanged")]
+    pub notes: PatchField<WireSecretText>,
+    /// Replacement custom fields (`None` = unchanged). Individual entries may be
+    /// [`SecretFieldUpdateDto::Keep`] so unrevealed sealed fields are preserved
+    /// instead of being clobbered by a partial update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<SecretFieldUpdateDto>>,
+    /// Replacement tags (`None` = unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<SecretTagDto>>,
+    /// Replacement pre-sealed primary value envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `value_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_seal_id: Option<Id>,
+    /// Inner DEK epoch key for `value_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_key_id: Option<Id>,
+    /// Outer DEK epoch key for `value_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_outer_key_id: Option<Id>,
+    /// Replacement pre-sealed notes envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `notes_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_seal_id: Option<Id>,
+    /// Inner DEK epoch key for `notes_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_key_id: Option<Id>,
+    /// Outer DEK epoch key for `notes_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_outer_key_id: Option<Id>,
+}
+
+impl UpdateSecretDto {
+    /// Resolve the optional mutually exclusive write addressing.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] when both addressing forms are present
+    /// or the key/leaf fails validation.
+    pub fn address(&self) -> Result<Option<SecretAddressWrite>, StoreError> {
+        if self.key.is_none() && self.leaf_key.is_none() && self.group_id.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(flattened_address(
+            self.group_id,
+            self.leaf_key.as_deref(),
+            self.key.as_deref(),
+            self.create_missing_groups,
+        )?))
+    }
+}
+
+impl fmt::Debug for UpdateSecretDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateSecretDto")
+            .field("expected_row_version", &self.expected_row_version)
+            .field("group_id", &self.group_id)
+            .field("leaf_key", &self.leaf_key)
+            .field("key", &self.key)
+            .field("create_missing_groups", &self.create_missing_groups)
+            .field("has_value", &self.value.is_some())
+            .field("has_notes", &self.notes.is_set())
+            .field("has_fields", &self.fields.is_some())
+            .field("has_tags", &self.tags.is_some())
+            .field("has_value_cipher", &self.value_cipher.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Alias retained for pre-Mark-2 callers.
+pub type UpdateSecretRequestDto = UpdateSecretDto;
+
+/// Attachment manifest DTO (metadata only; ciphertext is fetched via the download route).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CertMetaDto {
+pub struct AttachmentMetaDto {
+    /// Owning secret UUID.
+    pub secret_id: Id,
+    /// Attachment UUID.
+    pub attachment_id: Id,
+    /// Stable selector name (`#attachment:<name>`).
+    pub name: String,
+    /// Optional sanitized download basename.
+    pub filename: Option<String>,
+    /// Advisory media type.
+    pub media_type: Option<String>,
+    /// Ordering position.
+    pub sort_order: i64,
+    /// Plaintext byte length.
+    pub byte_len: u64,
+    /// Seal identifier referencing the deduplicated blob.
+    pub seal_id: Id,
+}
+
+impl AttachmentMetaDto {
+    /// Attachment identifier (alias accessor for `attachment_id`).
+    #[must_use]
+    pub const fn id(&self) -> Id {
+        self.attachment_id
+    }
+}
+
+/// Non-ciphertext version history entry (summary projection).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretVersionSummaryDto {
+    /// Secret UUID.
+    pub secret_id: Id,
+    /// Snapshot version (`row_version`).
+    pub row_version: u64,
+    /// Template identifier at snapshot time.
+    pub secret_type: String,
+    /// Pinned template revision at snapshot time.
+    pub template_revision: i64,
+    /// Group UUID at snapshot time (`None` = root).
+    pub group_id: Option<Id>,
+    /// Leaf segment at snapshot time.
+    pub leaf_key: String,
+    /// Disabled flag at snapshot time.
+    pub disabled: bool,
+    /// Trash timestamp at snapshot time (RFC3339), when trashed.
+    pub deleted_at: Option<String>,
+    /// Snapshot recording timestamp (RFC3339).
+    pub recorded_at: String,
+}
+
+/// Alias retained for pre-Mark-2 callers.
+pub type SecretVersionMetaDto = SecretVersionSummaryDto;
+
+/// `GET /api/v1/vaults/{vault_id}/secrets` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSecretsResponseDto {
+    /// Matching secret summaries (metadata only).
+    pub secrets: Vec<SecretSummaryDto>,
+}
+
+/// Alias retained for pre-Mark-2 callers.
+pub type ListItemsResponseDto = ListSecretsResponseDto;
+
+/// `GET /api/v1/vaults/{vault_id}/secrets/{secret_id}/versions` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSecretVersionsResponseDto {
+    /// Version history entries, newest first.
+    pub versions: Vec<SecretVersionSummaryDto>,
+}
+
+/// Optional request body for `POST .../secrets/{secret_id}/reveal`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealSecretRequestDto {
+    /// Optional specific snapshot `row_version` (defaults to the current version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_version: Option<u64>,
+}
+
+/// Revealed secret response (plaintext value/notes/fields; redacted in `Debug`).
+#[derive(Serialize, Deserialize)]
+pub struct RevealedSecretDto {
+    /// Secret UUID.
+    pub secret_id: Id,
+    /// Revealed snapshot `row_version`.
+    pub row_version: u64,
+    /// Primary plaintext value bytes.
+    pub value: WireSecretBytes,
+    /// Primary plaintext notes, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<WireSecretText>,
+    /// Revealed custom fields.
+    #[serde(default)]
+    pub fields: Vec<SecretFieldDto>,
+}
+
+impl fmt::Debug for RevealedSecretDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RevealedSecretDto")
+            .field("secret_id", &self.secret_id)
+            .field("row_version", &self.row_version)
+            .field("value", &"[redacted]")
+            .field("has_notes", &self.notes.is_some())
+            .field("field_count", &self.fields.len())
+            .finish()
+    }
+}
+
+/// Alias retained for pre-Mark-2 callers.
+pub type RevealSecretResponseDto = RevealedSecretDto;
+
+/// Request carrying expected `row_version` for trash/restore/purge/revoke actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowVersionRequestDto {
+    /// Expected `row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+}
+
+/// Sync-sequence response returned by mutating vault endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncSeqResponseDto {
+    /// New per-vault `sync_seq`.
+    pub sync_seq: u64,
+}
+
+/// SSH signing request (`POST .../secrets/{secret_id}/ssh-sign`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSignRequestDto {
+    /// Data to sign (base64).
+    pub data: Base64Bytes,
+}
+
+/// SSH signing response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSignResponseDto {
+    /// OpenSSH wire-format signature (base64).
+    pub signature: Base64Bytes,
+    /// Wire-format SSH public key blob (base64).
+    pub public_key: Base64Bytes,
+}
+
+// ---------------------------------------------------------------------------
+// Standalone cert & key DTOs
+// ---------------------------------------------------------------------------
+
+/// Certificate metadata summary (no sealed cells).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertSummaryDto {
+    /// Cert UUID.
+    pub id: Id,
+    /// Vault UUID.
+    pub vault_id: Id,
+    /// Per-vault cert label.
+    pub name: String,
+    /// Optional description.
+    pub description: Option<String>,
     /// Certificate encoding.
     pub encoding: CertEncoding,
-    /// Lowercase 64-hex SHA-256 fingerprint.
+    /// SHA-256 hex fingerprint.
     pub fingerprint: String,
     /// Certificate subject.
     pub subject: String,
@@ -779,1249 +1605,611 @@ pub struct CertMetaDto {
     pub not_before: String,
     /// Validity end (RFC3339).
     pub not_after: String,
-}
-
-/// Caller input for certificate metadata on item creation/update.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CertMetaInputDto {
-    /// Certificate encoding (optional when `CertificatePayloadDto` is supplied).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub encoding: Option<CertEncoding>,
-    /// Optional fingerprint override (64 lowercase hex; computed from leaf if omitted).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
-    /// Certificate subject (`<= 512` bytes).
-    pub subject: String,
-    /// Certificate issuer (`<= 512` bytes).
-    pub issuer: String,
-    /// Certificate serial (`1..=128` bytes).
-    pub serial: String,
-    /// Validity start (RFC3339).
-    pub not_before: String,
-    /// Validity end (RFC3339).
-    pub not_after: String,
-}
-
-/// Blind login origin HMAC entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoginIndexInputDto {
-    /// DEK epoch under which `origin_hmac` was derived.
-    pub dek_epoch: u32,
-    /// Match kind (`origin` or `etld1`).
-    pub match_kind: LoginMatchKind,
-    /// 32-byte HMAC digest (base64).
-    pub origin_hmac: Base64Bytes,
-}
-
-/// Directional link DTO (`vault_secret_links`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretLinkDto {
-    /// Relationship kind.
-    pub link_kind: SecretLinkKind,
-    /// Source secret UUID.
-    pub source_id: Id,
-    /// Source secret kind.
-    pub source_kind: VaultSecretKind,
-    /// Target secret UUID.
-    pub target_id: Id,
-    /// Target secret kind.
-    pub target_kind: VaultSecretKind,
-    /// Creation timestamp (RFC3339).
-    pub created_at: String,
-}
-
-impl SecretLinkDto {
-    /// Canonical composite identifier `<link_kind>:<source_id>:<target_id>` for `DELETE .../links/{link_id}`.
-    #[must_use]
-    pub fn composite_id(&self) -> String {
-        format!(
-            "{}:{}:{}",
-            self.link_kind.as_str(),
-            self.source_id,
-            self.target_id
-        )
-    }
-}
-
-/// Secret metadata projection (NEVER carries secret payload plaintext).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretSummaryDto {
-    /// Secret UUID.
-    pub id: Id,
-    /// Vault UUID.
-    pub vault_id: Id,
-    /// Optional parent folder UUID.
-    pub folder_id: Option<Id>,
-    /// Secret kind.
-    pub secret_kind: VaultSecretKind,
-    /// Key usage classification (populated for `secret_kind == key`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_usage: Option<KeyUsage>,
-    /// Concrete key algorithm kind (populated for `secret_kind == key` when known).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_kind: Option<KeyKind>,
-    /// Validated hierarchical path.
-    pub path: String,
-    /// Title (`None` in `client_e2ee_double`).
-    pub title: Option<String>,
-    /// Tags decrypted from `metadata_cipher` (`server_sealed` / local only).
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Summary decrypted from `metadata_cipher` (`server_sealed` / local only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Raw inner `VG01` `metadata_cipher` (returned for `client_e2ee_double`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata_cipher: Option<Base64Bytes>,
-    /// Active version UUID.
-    pub current_version_id: Option<Id>,
-    /// Active version number.
-    pub current_version_num: u64,
-    /// Inner DEK epoch.
-    pub dek_epoch: u32,
-    /// Whether secret is disabled.
+    /// Optional paired standalone key UUID.
+    pub key_id: Option<Id>,
+    /// Whether the cert is disabled.
     pub disabled: bool,
     /// Optional expiry timestamp (RFC3339).
     pub expires_at: Option<String>,
-    /// Soft-delete timestamp (RFC3339).
+    /// Soft-delete timestamp (RFC3339), when trashed.
     pub deleted_at: Option<String>,
     /// Creation timestamp (RFC3339).
     pub created_at: String,
-    /// Update timestamp (RFC3339).
+    /// Last update timestamp (RFC3339).
     pub updated_at: String,
     /// Optimistic concurrency version.
     pub row_version: u64,
 }
 
-/// Detailed metadata response for typed `GET /api/v1/vaults/{vault_id}/{kind}/{name_or_id}` (NEVER plaintext).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretDetailDto {
-    /// Secret header metadata.
-    pub secret: SecretSummaryDto,
-    /// Optional field names manifest (`server_sealed` KV secrets only).
+/// Alias spelling out the certificate domain.
+pub type CertificateSummaryDto = CertSummaryDto;
+
+/// Certificate detail: metadata plus public leaf/chain (`server_sealed`) or the
+/// sealed `cert_cipher` envelope (`client_e2ee_double`). Never carries private keys.
+#[derive(Serialize, Deserialize)]
+pub struct CertDetailDto {
+    /// Certificate header metadata.
+    pub cert: CertSummaryDto,
+    /// Public leaf certificate bytes (`server_sealed` reveal).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub field_manifest: Option<Vec<String>>,
-    /// Key metadata when `secret_kind == key`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_meta: Option<KeyMetaDto>,
-    /// Certificate metadata when `secret_kind == certificate`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_meta: Option<CertMetaDto>,
-    /// Links involving this secret.
-    #[serde(default)]
-    pub links: Vec<SecretLinkDto>,
-}
-
-/// `GET /api/v1/vaults/{vault_id}/items` (generic cross-kind list) and typed list response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListItemsResponseDto {
-    /// Matching entries (metadata only).
-    pub items: Vec<SecretSummaryDto>,
-}
-
-/// Non-ciphertext version history entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretVersionMetaDto {
-    /// Version UUID.
-    pub id: Id,
-    /// Secret UUID.
-    pub secret_id: Id,
-    /// Version number (`>= 1`).
-    pub version_num: u64,
-    /// Inner DEK UUID.
-    pub dek_id: Id,
-    /// Inner DEK epoch.
-    pub dek_epoch: u32,
-    /// Optional KV field manifest (`server_sealed` secrets only).
-    pub field_manifest: Option<Vec<String>>,
-    /// Creation timestamp (RFC3339).
-    pub created_at: String,
-}
-
-/// `GET /api/v1/vaults/{vault_id}/{kind}/{name_or_id}/versions` response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListSecretVersionsResponseDto {
-    /// Version history entries, newest first.
-    pub versions: Vec<SecretVersionMetaDto>,
-}
-
-/// Named KV secret field DTO.
-#[derive(Serialize, Deserialize)]
-pub struct SecretFieldDto {
-    /// Field name (`1..=128` bytes).
-    pub name: String,
-    /// Secret field value.
-    pub value: WireSecretBytes,
-}
-
-impl fmt::Debug for SecretFieldDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SecretFieldDto")
-            .field("name", &"[redacted]")
-            .field("value", &"[redacted]")
-            .finish()
-    }
-}
-
-/// Secret body DTO (`0x01`, or `v2`/`v3` extended with `urls`/`notes`/`custom_fields`).
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum SecretPayloadDto {
-    /// Opaque secret bytes.
-    Opaque {
-        /// Secret bytes.
-        value: WireSecretBytes,
-        /// Optional associated URLs (`0..=32`).
-        #[serde(default)]
-        urls: Vec<WireSecretText>,
-        /// Optional UTF-8 notes.
-        #[serde(default)]
-        notes: WireSecretText,
-        /// Optional custom fields (`0..=32`).
-        #[serde(default)]
-        custom_fields: Vec<CustomFieldDto>,
-    },
-    /// Named KV fields.
-    KvFields {
-        /// Named fields.
-        fields: Vec<SecretFieldDto>,
-        /// Optional associated URLs (`0..=32`).
-        #[serde(default)]
-        urls: Vec<WireSecretText>,
-        /// Optional UTF-8 notes.
-        #[serde(default)]
-        notes: WireSecretText,
-        /// Optional custom fields (`0..=32`).
-        #[serde(default)]
-        custom_fields: Vec<CustomFieldDto>,
-    },
-}
-
-impl fmt::Debug for SecretPayloadDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Opaque {
-                urls,
-                custom_fields,
-                ..
-            } => f
-                .debug_struct("SecretPayloadDto::Opaque")
-                .field("value", &"[redacted]")
-                .field("url_count", &urls.len())
-                .field("notes", &"[redacted]")
-                .field("custom_count", &custom_fields.len())
-                .finish(),
-            Self::KvFields {
-                fields,
-                urls,
-                custom_fields,
-                ..
-            } => f
-                .debug_struct("SecretPayloadDto::KvFields")
-                .field("count", &fields.len())
-                .field("url_count", &urls.len())
-                .field("notes", &"[redacted]")
-                .field("custom_count", &custom_fields.len())
-                .finish(),
-        }
-    }
-}
-
-/// TOTP hash algorithm DTO.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TotpAlgDto {
-    /// HMAC-SHA1.
-    Sha1,
-    /// HMAC-SHA256.
-    Sha256,
-    /// HMAC-SHA512.
-    Sha512,
-}
-
-/// TOTP config DTO.
-#[derive(Serialize, Deserialize)]
-pub struct TotpConfigDto {
-    /// Hash algorithm.
-    pub alg: TotpAlgDto,
-    /// Code digits (`6` or `8`).
-    pub digits: u8,
-    /// Step period in seconds (`15..=300`).
-    pub period_secs: u16,
-    /// Raw TOTP secret bytes.
-    pub secret: WireSecretBytes,
-}
-
-impl fmt::Debug for TotpConfigDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TotpConfigDto")
-            .field("alg", &self.alg)
-            .field("digits", &self.digits)
-            .field("period_secs", &self.period_secs)
-            .field("secret", &"[redacted]")
-            .finish()
-    }
-}
-
-/// HOTP config DTO.
-#[derive(Serialize, Deserialize)]
-pub struct HotpConfigDto {
-    /// Hash algorithm.
-    pub alg: TotpAlgDto,
-    /// Code digits (`6` or `8`).
-    pub digits: u8,
-    /// Counter value.
-    pub counter: u64,
-    /// Raw HOTP secret bytes.
-    pub secret: WireSecretBytes,
-}
-
-impl fmt::Debug for HotpConfigDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HotpConfigDto")
-            .field("alg", &self.alg)
-            .field("digits", &self.digits)
-            .field("counter", &self.counter)
-            .field("secret", &"[redacted]")
-            .finish()
-    }
-}
-
-/// Custom field display hint DTO.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomFieldKindDto {
-    /// Plaintext display hint.
-    Text,
-    /// Hidden/masked display hint.
-    Hidden,
-}
-
-/// Custom field DTO.
-#[derive(Serialize, Deserialize)]
-pub struct CustomFieldDto {
-    /// Field name.
-    pub name: String,
-    /// Display hint.
-    pub kind: CustomFieldKindDto,
-    /// Field value.
-    pub value: WireSecretBytes,
-}
-
-impl fmt::Debug for CustomFieldDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CustomFieldDto")
-            .field("name", &"[redacted]")
-            .field("kind", &self.kind)
-            .field("value", &"[redacted]")
-            .finish()
-    }
-}
-
-/// Login payload DTO (`0x02`).
-#[derive(Serialize, Deserialize)]
-pub struct LoginPayloadDto {
-    /// Non-empty username.
-    pub username: WireSecretText,
-    /// Password.
-    pub password: WireSecretText,
-    /// Optional TOTP config.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub totp: Option<TotpConfigDto>,
-    /// Optional HOTP config.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hotp: Option<HotpConfigDto>,
-    /// Associated URLs.
-    #[serde(default)]
-    pub urls: Vec<WireSecretText>,
-    /// Recovery codes.
-    #[serde(default)]
-    pub recovery_codes: Vec<WireSecretBytes>,
-    /// Custom fields.
-    #[serde(default)]
-    pub custom_fields: Vec<CustomFieldDto>,
-    /// Notes.
-    #[serde(default)]
-    pub notes: WireSecretText,
-}
-
-impl fmt::Debug for LoginPayloadDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoginPayloadDto")
-            .field("username", &"[redacted]")
-            .field("password", &"[redacted]")
-            .field("has_totp", &self.totp.is_some())
-            .field("has_hotp", &self.hotp.is_some())
-            .field("url_count", &self.urls.len())
-            .finish_non_exhaustive()
-    }
-}
-
-/// Certificate payload DTO (`0x03`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CertificatePayloadDto {
-    /// Wire/text encoding.
-    pub encoding: CertEncoding,
-    /// Leaf certificate bytes.
-    pub leaf: Base64Bytes,
-    /// Intermediate/root chain entries.
+    pub leaf: Option<Base64Bytes>,
+    /// Public intermediate/root chain entries.
     #[serde(default)]
     pub chain: Vec<Base64Bytes>,
+    /// Sealed cert envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_dek: Option<Id>,
+    /// Outer DEK epoch key for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_key_id: Option<Id>,
 }
 
-/// SSH key algorithm DTO.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SshKeyAlgDto {
-    /// `ssh-ed25519`.
-    Ed25519,
-    /// `ecdsa-sha2-nistp256`.
-    EcdsaNistP256,
-    /// `ssh-rsa`.
-    Rsa,
-}
-
-/// Parsed SSH private key components DTO.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "alg", rename_all = "snake_case")]
-pub enum SshPrivateKeyDto {
-    /// 32-byte Ed25519 seed.
-    Ed25519 {
-        /// 32-byte seed.
-        seed: WireKeyBytes,
-    },
-    /// 32-byte NIST P-256 scalar.
-    EcdsaNistP256 {
-        /// 32-byte scalar.
-        scalar: WireKeyBytes,
-    },
-    /// RSA private parameters (`e`, `p`, `q` big-endian).
-    Rsa {
-        /// Public exponent.
-        e_be: WireSecretBytes,
-        /// Prime `p`.
-        p_be: WireSecretBytes,
-        /// Prime `q`.
-        q_be: WireSecretBytes,
-    },
-}
-
-impl fmt::Debug for SshPrivateKeyDto {
+impl fmt::Debug for CertDetailDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ed25519 { .. } => f.write_str("SshPrivateKeyDto::Ed25519([redacted])"),
-            Self::EcdsaNistP256 { .. } => {
-                f.write_str("SshPrivateKeyDto::EcdsaNistP256([redacted])")
-            }
-            Self::Rsa { .. } => f.write_str("SshPrivateKeyDto::Rsa([redacted])"),
-        }
-    }
-}
-
-/// Key material format DTO.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "format", rename_all = "snake_case")]
-pub enum KeyFormatDto {
-    /// Generic raw key bytes (forbidden for `KeyUsage::Ssh`).
-    GenericRaw {
-        /// Raw key bytes.
-        bytes: WireSecretBytes,
-    },
-    /// Parsed SSH key components (mandatory for `KeyUsage::Ssh` in legacy v1/v2).
-    SshParsed {
-        /// SSH algorithm.
-        alg: SshKeyAlgDto,
-        /// Wire-format SSH public key blob.
-        pub_blob: Base64Bytes,
-        /// Key comment.
-        #[serde(default)]
-        comment: String,
-        /// Private components (present when `visibility == private`).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        private: Option<SshPrivateKeyDto>,
-    },
-    /// Unified explicit public + private key material (`body_format = 0x03`).
-    Unified {
-        /// Concrete key algorithm and bit-width.
-        key_kind: KeyKind,
-        /// Optional canonical public key bytes.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        public_key: Option<Base64Bytes>,
-        /// Optional canonical private/symmetric key bytes.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        private_key: Option<WireSecretBytes>,
-        /// Key comment.
-        #[serde(default)]
-        comment: String,
-    },
-}
-
-impl fmt::Debug for KeyFormatDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::GenericRaw { .. } => f.write_str("KeyFormatDto::GenericRaw([redacted])"),
-            Self::SshParsed {
-                alg,
-                pub_blob,
-                private,
-                ..
-            } => f
-                .debug_struct("KeyFormatDto::SshParsed")
-                .field("alg", alg)
-                .field("pub_blob_len", &pub_blob.0.len())
-                .field("has_private", &private.is_some())
-                .finish(),
-            Self::Unified {
-                key_kind,
-                public_key,
-                private_key,
-                ..
-            } => f
-                .debug_struct("KeyFormatDto::Unified")
-                .field("key_kind", key_kind)
-                .field("public_key_len", &public_key.as_ref().map(|b| b.0.len()))
-                .field("private_key", &"[redacted]")
-                .field("has_private", &private_key.is_some())
-                .finish(),
-        }
-    }
-}
-
-/// Key payload DTO (`0x04`).
-#[derive(Serialize, Deserialize)]
-pub struct KeyPayloadDto {
-    /// Key usage classification.
-    pub key_usage: KeyUsage,
-    /// Public or private visibility.
-    pub visibility: KeyVisibility,
-    /// Algorithm label (`1..=64` chars).
-    pub algorithm: String,
-    /// Key format and material.
-    pub body: KeyFormatDto,
-}
-
-impl fmt::Debug for KeyPayloadDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyPayloadDto")
-            .field("key_usage", &self.key_usage)
-            .field("visibility", &self.visibility)
-            .field("algorithm", &self.algorithm)
-            .field("body", &"[redacted]")
+        f.debug_struct("CertDetailDto")
+            .field("cert", &self.cert)
+            .field("leaf_len", &self.leaf.as_ref().map(|b| b.0.len()))
+            .field("chain_len", &self.chain.len())
+            .field(
+                "cert_cipher_len",
+                &self.cert_cipher.as_ref().map(|b| b.0.len()),
+            )
+            .field("seal_id", &self.seal_id)
+            .field("key_id_dek", &self.key_id_dek)
+            .field("outer_key_id", &self.outer_key_id)
             .finish()
     }
 }
 
-/// Note payload DTO (`0x05`).
-#[derive(Serialize, Deserialize)]
-pub struct NotePayloadDto {
-    /// Note UTF-8 body.
-    pub body: WireSecretText,
-    /// Tags.
-    #[serde(default)]
-    pub tags: Vec<WireSecretText>,
-    /// Custom fields.
-    #[serde(default)]
-    pub custom_fields: Vec<CustomFieldDto>,
-}
+/// Alias spelling out the certificate domain.
+pub type CertificateDetailDto = CertDetailDto;
 
-impl fmt::Debug for NotePayloadDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NotePayloadDto")
-            .field("body", &"[redacted]")
-            .field("tag_count", &self.tags.len())
-            .field("custom_count", &self.custom_fields.len())
-            .finish()
-    }
-}
-
-/// Tagged union of all 5 domain vault payload DTOs.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum VaultPayloadDto {
-    /// Secret (`0x01`).
-    Secret(SecretPayloadDto),
-    /// Login (`0x02`).
-    Login(LoginPayloadDto),
-    /// Certificate (`0x03`).
-    Certificate(CertificatePayloadDto),
-    /// Key (`0x04`).
-    Key(KeyPayloadDto),
-    /// Note (`0x05`).
-    Note(NotePayloadDto),
-}
-
-impl fmt::Debug for VaultPayloadDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Secret(b) => f.debug_tuple("VaultPayloadDto::Secret").field(b).finish(),
-            Self::Login(b) => f.debug_tuple("VaultPayloadDto::Login").field(b).finish(),
-            Self::Certificate(b) => f
-                .debug_tuple("VaultPayloadDto::Certificate")
-                .field(b)
-                .finish(),
-            Self::Key(b) => f.debug_tuple("VaultPayloadDto::Key").field(b).finish(),
-            Self::Note(b) => f.debug_tuple("VaultPayloadDto::Note").field(b).finish(),
-        }
-    }
-}
-
-impl VaultPayloadDto {
-    /// Corresponding [`VaultSecretKind`].
-    #[must_use]
-    pub const fn secret_kind(&self) -> VaultSecretKind {
-        match self {
-            Self::Secret(_) => VaultSecretKind::Secret,
-            Self::Login(_) => VaultSecretKind::Login,
-            Self::Certificate(_) => VaultSecretKind::Certificate,
-            Self::Key(_) => VaultSecretKind::Key,
-            Self::Note(_) => VaultSecretKind::Note,
-        }
-    }
-
-    /// Convert to domain [`Payload`] for binary `PayloadCodec` encoding.
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Refused`] if UTF-8 or structural invariants fail.
-    #[allow(clippy::too_many_lines)]
-    pub fn into_payload(self) -> Result<Payload, CodecError> {
-        match self {
-            Self::Secret(s) => {
-                let (secret_body, urls, notes, custom_fields) = match s {
-                    SecretPayloadDto::Opaque {
-                        value,
-                        urls,
-                        notes,
-                        custom_fields,
-                    } => (
-                        SecretBody::Opaque(value.into_inner()),
-                        urls,
-                        notes,
-                        custom_fields,
-                    ),
-                    SecretPayloadDto::KvFields {
-                        fields,
-                        urls,
-                        notes,
-                        custom_fields,
-                    } => (
-                        SecretBody::KvFields(
-                            fields
-                                .into_iter()
-                                .map(|f| SecretField {
-                                    name: f.name,
-                                    value: f.value.into_inner(),
-                                })
-                                .collect(),
-                        ),
-                        urls,
-                        notes,
-                        custom_fields,
-                    ),
-                };
-                if urls.is_empty() && notes.as_secret().is_empty() && custom_fields.is_empty() {
-                    Ok(Payload::Secret(secret_body))
-                } else {
-                    Ok(Payload::Extended {
-                        inner: Box::new(Payload::Secret(secret_body)),
-                        custom_fields: convert_custom_fields_in(custom_fields),
-                        hotp: None,
-                        urls: urls.into_iter().map(WireSecretText::into_inner).collect(),
-                        notes: SecretBytes::from_slice(notes.as_secret().as_bytes()),
-                    })
-                }
-            }
-            Self::Login(l) => {
-                if l.username.as_secret().as_str().trim().is_empty()
-                    || l.username.as_secret().len() > 1024
-                {
-                    return Err(CodecError::Refused);
-                }
-                let hotp_cfg = l.hotp.map(|h| HotpConfig {
-                    alg: match h.alg {
-                        TotpAlgDto::Sha1 => TotpAlg::Sha1,
-                        TotpAlgDto::Sha256 => TotpAlg::Sha256,
-                        TotpAlgDto::Sha512 => TotpAlg::Sha512,
-                    },
-                    digits: h.digits,
-                    counter: h.counter,
-                    secret: h.secret.into_inner(),
-                });
-                let login_body = LoginBody {
-                    username: SecretBytes::from_slice(l.username.as_secret().as_bytes()),
-                    password: SecretBytes::from_slice(l.password.as_secret().as_bytes()),
-                    totp: l.totp.map(|t| TotpConfig {
-                        alg: match t.alg {
-                            TotpAlgDto::Sha1 => TotpAlg::Sha1,
-                            TotpAlgDto::Sha256 => TotpAlg::Sha256,
-                            TotpAlgDto::Sha512 => TotpAlg::Sha512,
-                        },
-                        digits: t.digits,
-                        period_secs: t.period_secs,
-                        secret: t.secret.into_inner(),
-                    }),
-                    urls: l.urls.into_iter().map(WireSecretText::into_inner).collect(),
-                    recovery_codes: l
-                        .recovery_codes
-                        .into_iter()
-                        .map(WireSecretBytes::into_inner)
-                        .collect(),
-                    custom_fields: convert_custom_fields_in(l.custom_fields),
-                    notes: SecretBytes::from_slice(l.notes.as_secret().as_bytes()),
-                };
-                if let Some(hotp) = hotp_cfg {
-                    Ok(Payload::Extended {
-                        inner: Box::new(Payload::Login(login_body)),
-                        custom_fields: Vec::new(),
-                        hotp: Some(hotp),
-                        urls: Vec::new(),
-                        notes: SecretBytes::new(Vec::new()),
-                    })
-                } else {
-                    Ok(Payload::Login(login_body))
-                }
-            }
-            Self::Certificate(c) => Ok(Payload::Certificate(CertificateBody {
-                encoding: c.encoding,
-                leaf: c.leaf.0,
-                chain: c.chain.into_iter().map(|b| b.0).collect(),
-            })),
-            Self::Key(k) => Ok(Payload::Key(KeyBody {
-                key_usage: k.key_usage,
-                visibility: k.visibility,
-                algorithm: k.algorithm,
-                format: match k.body {
-                    KeyFormatDto::GenericRaw { bytes } => {
-                        KeyBodyFormat::GenericRaw(bytes.into_inner())
-                    }
-                    KeyFormatDto::SshParsed {
-                        alg,
-                        pub_blob,
-                        comment,
-                        private,
-                    } => KeyBodyFormat::SshParsed {
-                        alg: match alg {
-                            SshKeyAlgDto::Ed25519 => SshKeyAlg::Ed25519,
-                            SshKeyAlgDto::EcdsaNistP256 => SshKeyAlg::EcdsaNistP256,
-                            SshKeyAlgDto::Rsa => SshKeyAlg::Rsa,
-                        },
-                        pub_blob: pub_blob.0,
-                        comment,
-                        private: private.map(|p| match p {
-                            SshPrivateKeyDto::Ed25519 { seed } => SshPrivateKey::Ed25519 {
-                                seed: seed.into_inner(),
-                            },
-                            SshPrivateKeyDto::EcdsaNistP256 { scalar } => {
-                                SshPrivateKey::EcdsaNistP256 {
-                                    scalar: scalar.into_inner(),
-                                }
-                            }
-                            SshPrivateKeyDto::Rsa { e_be, p_be, q_be } => SshPrivateKey::Rsa {
-                                e_be: e_be.into_inner(),
-                                p_be: p_be.into_inner(),
-                                q_be: q_be.into_inner(),
-                            },
-                        }),
-                    },
-                    KeyFormatDto::Unified {
-                        key_kind,
-                        public_key,
-                        private_key,
-                        comment,
-                    } => KeyBodyFormat::Unified(UnifiedKeyMaterial {
-                        key_kind,
-                        public_key: public_key.map(|b| b.0),
-                        private_key: private_key.map(WireSecretBytes::into_inner),
-                        comment,
-                    }),
-                },
-            })),
-            Self::Note(n) => Ok(Payload::Note(NoteBody {
-                body: SecretBytes::from_slice(n.body.as_secret().as_bytes()),
-                tags: n.tags.into_iter().map(WireSecretText::into_inner).collect(),
-                custom_fields: convert_custom_fields_in(n.custom_fields),
-            })),
-        }
-    }
-
-    /// Convert a decoded domain [`Payload`] into a [`VaultPayloadDto`].
-    ///
-    /// # Errors
-    /// Returns [`CodecError::Refused`] if text fields are invalid UTF-8 or payload is an internal
-    /// metadata/wrapping profile.
-    #[allow(clippy::too_many_lines)]
-    pub fn from_payload(payload: Payload) -> Result<Self, CodecError> {
-        match payload {
-            Payload::Secret(s) => Ok(Self::Secret(secret_body_to_dto(
-                s,
-                Vec::new(),
-                WireSecretText::default(),
-                Vec::new(),
-            ))),
-            Payload::Login(l) => Ok(Self::Login(login_body_to_dto(l, None)?)),
-            Payload::Certificate(c) => Ok(Self::Certificate(CertificatePayloadDto {
-                encoding: c.encoding,
-                leaf: Base64Bytes(c.leaf),
-                chain: c.chain.into_iter().map(Base64Bytes).collect(),
-            })),
-            Payload::Key(k) => Ok(Self::Key(KeyPayloadDto {
-                key_usage: k.key_usage,
-                visibility: k.visibility,
-                algorithm: k.algorithm,
-                body: match k.format {
-                    KeyBodyFormat::GenericRaw(bytes) => KeyFormatDto::GenericRaw {
-                        bytes: WireSecretBytes::new(bytes),
-                    },
-                    KeyBodyFormat::SshParsed {
-                        alg,
-                        pub_blob,
-                        comment,
-                        private,
-                    } => KeyFormatDto::SshParsed {
-                        alg: match alg {
-                            SshKeyAlg::Ed25519 => SshKeyAlgDto::Ed25519,
-                            SshKeyAlg::EcdsaNistP256 => SshKeyAlgDto::EcdsaNistP256,
-                            SshKeyAlg::Rsa => SshKeyAlgDto::Rsa,
-                        },
-                        pub_blob: Base64Bytes(pub_blob),
-                        comment,
-                        private: private.map(|p| match p {
-                            SshPrivateKey::Ed25519 { seed } => SshPrivateKeyDto::Ed25519 {
-                                seed: WireKeyBytes::new(seed),
-                            },
-                            SshPrivateKey::EcdsaNistP256 { scalar } => {
-                                SshPrivateKeyDto::EcdsaNistP256 {
-                                    scalar: WireKeyBytes::new(scalar),
-                                }
-                            }
-                            SshPrivateKey::Rsa { e_be, p_be, q_be } => SshPrivateKeyDto::Rsa {
-                                e_be: WireSecretBytes::new(e_be),
-                                p_be: WireSecretBytes::new(p_be),
-                                q_be: WireSecretBytes::new(q_be),
-                            },
-                        }),
-                    },
-                    KeyBodyFormat::Unified(u) => KeyFormatDto::Unified {
-                        key_kind: u.key_kind,
-                        public_key: u.public_key.map(Base64Bytes),
-                        private_key: u.private_key.map(WireSecretBytes::new),
-                        comment: u.comment,
-                    },
-                },
-            })),
-            Payload::Note(n) => Ok(Self::Note(NotePayloadDto {
-                body: WireSecretText::new(
-                    SecretText::from_utf8(n.body.expose()).map_err(|_| CodecError::Refused)?,
-                ),
-                tags: n.tags.into_iter().map(WireSecretText::new).collect(),
-                custom_fields: convert_custom_fields_out(n.custom_fields),
-            })),
-            Payload::Extended {
-                inner,
-                custom_fields,
-                hotp,
-                urls,
-                notes,
-            } => match *inner {
-                Payload::Secret(s) => {
-                    if hotp.is_some() {
-                        return Err(CodecError::Refused);
-                    }
-                    let notes_dto = WireSecretText::new(
-                        SecretText::from_utf8(notes.expose()).map_err(|_| CodecError::Refused)?,
-                    );
-                    Ok(Self::Secret(secret_body_to_dto(
-                        s,
-                        urls.into_iter().map(WireSecretText::new).collect(),
-                        notes_dto,
-                        convert_custom_fields_out(custom_fields),
-                    )))
-                }
-                Payload::Login(l) => {
-                    if !custom_fields.is_empty() || !urls.is_empty() || !notes.is_empty() {
-                        return Err(CodecError::Refused);
-                    }
-                    Ok(Self::Login(login_body_to_dto(l, hotp)?))
-                }
-                other @ (Payload::Certificate(_) | Payload::Key(_)) => {
-                    if !custom_fields.is_empty()
-                        || hotp.is_some()
-                        || !urls.is_empty()
-                        || !notes.is_empty()
-                    {
-                        return Err(CodecError::Refused);
-                    }
-                    Self::from_payload(other)
-                }
-                _ => Err(CodecError::UnsupportedVersionOrTag),
-            },
-            Payload::SecretMetadata(_)
-            | Payload::FolderLabel(_)
-            | Payload::WrappedDek(_)
-            | Payload::PrincipalKeyBackup(_)
-            | Payload::WrappedLocalMk(_)
-            | Payload::Passkey(_)
-            | Payload::AttachmentMeta(_) => Err(CodecError::UnsupportedVersionOrTag),
-        }
-    }
-}
-
-fn secret_body_to_dto(
-    s: SecretBody,
-    urls: Vec<WireSecretText>,
-    notes: WireSecretText,
-    custom_fields: Vec<CustomFieldDto>,
-) -> SecretPayloadDto {
-    match s {
-        SecretBody::Opaque(bytes) => SecretPayloadDto::Opaque {
-            value: WireSecretBytes::new(bytes),
-            urls,
-            notes,
-            custom_fields,
-        },
-        SecretBody::KvFields(fields) => SecretPayloadDto::KvFields {
-            fields: fields
-                .into_iter()
-                .map(|f| SecretFieldDto {
-                    name: f.name,
-                    value: WireSecretBytes::new(f.value),
-                })
-                .collect(),
-            urls,
-            notes,
-            custom_fields,
-        },
-    }
-}
-
-fn login_body_to_dto(
-    l: LoginBody,
-    hotp: Option<HotpConfig>,
-) -> Result<LoginPayloadDto, CodecError> {
-    Ok(LoginPayloadDto {
-        username: WireSecretText::new(
-            SecretText::from_utf8(l.username.expose()).map_err(|_| CodecError::Refused)?,
-        ),
-        password: WireSecretText::new(
-            SecretText::from_utf8(l.password.expose()).map_err(|_| CodecError::Refused)?,
-        ),
-        totp: l.totp.map(|t| TotpConfigDto {
-            alg: match t.alg {
-                TotpAlg::Sha1 => TotpAlgDto::Sha1,
-                TotpAlg::Sha256 => TotpAlgDto::Sha256,
-                TotpAlg::Sha512 => TotpAlgDto::Sha512,
-            },
-            digits: t.digits,
-            period_secs: t.period_secs,
-            secret: WireSecretBytes::new(t.secret),
-        }),
-        hotp: hotp.map(|h| HotpConfigDto {
-            alg: match h.alg {
-                TotpAlg::Sha1 => TotpAlgDto::Sha1,
-                TotpAlg::Sha256 => TotpAlgDto::Sha256,
-                TotpAlg::Sha512 => TotpAlgDto::Sha512,
-            },
-            digits: h.digits,
-            counter: h.counter,
-            secret: WireSecretBytes::new(h.secret),
-        }),
-        urls: l.urls.into_iter().map(WireSecretText::new).collect(),
-        recovery_codes: l
-            .recovery_codes
-            .into_iter()
-            .map(WireSecretBytes::new)
-            .collect(),
-        custom_fields: convert_custom_fields_out(l.custom_fields),
-        notes: WireSecretText::new(
-            SecretText::from_utf8(l.notes.expose()).map_err(|_| CodecError::Refused)?,
-        ),
-    })
-}
-
-fn convert_custom_fields_in(fields: Vec<CustomFieldDto>) -> Vec<CustomField> {
-    fields
-        .into_iter()
-        .map(|f| CustomField {
-            name: f.name,
-            kind: match f.kind {
-                CustomFieldKindDto::Text => CustomFieldKind::Text,
-                CustomFieldKindDto::Hidden => CustomFieldKind::Hidden,
-            },
-            value: f.value.into_inner(),
-        })
-        .collect()
-}
-
-fn convert_custom_fields_out(fields: Vec<CustomField>) -> Vec<CustomFieldDto> {
-    fields
-        .into_iter()
-        .map(|f| CustomFieldDto {
-            name: f.name,
-            kind: match f.kind {
-                CustomFieldKind::Text => CustomFieldKindDto::Text,
-                CustomFieldKind::Hidden => CustomFieldKindDto::Hidden,
-            },
-            value: WireSecretBytes::new(f.value),
-        })
-        .collect()
-}
-
-/// Optional key metadata supplied when creating/updating a `Key` item in `client_e2ee_double`
-/// (or overriding generic key metadata).
+/// `POST /api/v1/vaults/{vault_id}/certs` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeyMetaInputDto {
+pub struct CreateCertDto {
+    /// Optional cert UUID (generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    /// Per-vault cert label (`1..=128` NFC bytes).
+    pub name: String,
+    /// Optional description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Certificate encoding.
+    pub encoding: CertEncoding,
+    /// Optional fingerprint override (computed from the leaf if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Certificate subject.
+    pub subject: String,
+    /// Certificate issuer.
+    pub issuer: String,
+    /// Certificate serial.
+    pub serial: String,
+    /// Validity start (RFC3339).
+    pub not_before: String,
+    /// Validity end (RFC3339).
+    pub not_after: String,
+    /// Optional paired standalone key UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<Id>,
+    /// Public leaf bytes (`server_sealed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<Base64Bytes>,
+    /// Public chain entries (`server_sealed`).
+    #[serde(default)]
+    pub chain: Vec<Base64Bytes>,
+    /// Pre-sealed cert envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_dek: Option<Id>,
+    /// Outer DEK epoch key for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_key_id: Option<Id>,
+    /// Whether the cert starts disabled.
+    #[serde(default)]
+    pub disabled: bool,
+    /// Optional expiry timestamp (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// `PATCH /api/v1/vaults/{vault_id}/certs/{cert_id}` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCertDto {
+    /// Expected `vault_cert.row_version` for optimistic concurrency.
+    pub expected_row_version: u64,
+    /// Updated label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Updated description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Updated encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<CertEncoding>,
+    /// Updated fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Updated subject.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Updated issuer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// Updated serial.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// Updated validity start (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_before: Option<String>,
+    /// Updated validity end (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    /// Updated paired key UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<Id>,
+    /// Replacement public leaf bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<Base64Bytes>,
+    /// Replacement public chain entries (`None` / omitted = unchanged, so a partial
+    /// `PATCH` that omits `chain` never silently wipes the stored chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Vec<Base64Bytes>>,
+    /// Replacement sealed envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_dek: Option<Id>,
+    /// Outer DEK epoch key for `cert_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_key_id: Option<Id>,
+    /// Updated disabled flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// Updated expiry timestamp (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// `GET /api/v1/vaults/{vault_id}/certs` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListCertsResponseDto {
+    /// Certificate summaries.
+    pub certs: Vec<CertSummaryDto>,
+}
+
+/// Key metadata summary (no sealed private cells).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySummaryDto {
+    /// Key UUID.
+    pub id: Id,
+    /// Vault UUID.
+    pub vault_id: Id,
+    /// Per-vault key label.
+    pub name: String,
+    /// Optional description.
+    pub description: Option<String>,
     /// Key usage classification.
     pub key_usage: KeyUsage,
-    /// Optional specific unified key kind (`rsa-2048`, `ed25519`, `symmetric-256`, ...).
+    /// Optional concrete key algorithm kind.
+    pub key_kind: Option<KeyKind>,
+    /// Visibility (`public` or `private`).
+    pub visibility: KeyVisibility,
+    /// Algorithm label.
+    pub algorithm: String,
+    /// SHA-256 hex fingerprint.
+    pub fingerprint: String,
+    /// Optional public key blob.
+    pub public_blob: Option<Base64Bytes>,
+    /// Optional non-secret comment.
+    pub comment: Option<String>,
+    /// Whether the key is disabled.
+    pub disabled: bool,
+    /// Revocation timestamp (RFC3339), if revoked.
+    pub revoked_at: Option<String>,
+    /// Optional expiry timestamp (RFC3339).
+    pub expires_at: Option<String>,
+    /// Soft-delete timestamp (RFC3339), when trashed.
+    pub deleted_at: Option<String>,
+    /// Creation timestamp (RFC3339).
+    pub created_at: String,
+    /// Last update timestamp (RFC3339).
+    pub updated_at: String,
+    /// Optimistic concurrency version.
+    pub row_version: u64,
+}
+
+/// Key detail: metadata plus plaintext private material (`server_sealed` reveal) or
+/// the sealed `private_cipher` envelope (`client_e2ee_double`). Redacted in `Debug`.
+#[derive(Serialize, Deserialize)]
+pub struct KeyDetailDto {
+    /// Key header metadata.
+    pub key: KeySummaryDto,
+    /// Plaintext private/symmetric key bytes (`server_sealed` reveal only; redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<WireSecretBytes>,
+    /// Sealed private envelope (`client_e2ee_double`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `private_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `private_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_dek: Option<Id>,
+    /// Outer DEK epoch key for `private_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_key_id: Option<Id>,
+}
+
+impl fmt::Debug for KeyDetailDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyDetailDto")
+            .field("key", &self.key)
+            .field("has_private_key", &self.private_key.is_some())
+            .field(
+                "private_cipher_len",
+                &self.private_cipher.as_ref().map(|b| b.0.len()),
+            )
+            .field("seal_id", &self.seal_id)
+            .field("key_id_dek", &self.key_id_dek)
+            .field("outer_key_id", &self.outer_key_id)
+            .finish()
+    }
+}
+
+/// `POST /api/v1/vaults/{vault_id}/keys` request.
+#[derive(Serialize, Deserialize)]
+pub struct CreateKeyDto {
+    /// Optional key UUID (generated if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Id>,
+    /// Per-vault key label (`1..=128` NFC bytes).
+    pub name: String,
+    /// Optional description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Key usage classification.
+    pub key_usage: KeyUsage,
+    /// Optional concrete key algorithm kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_kind: Option<KeyKind>,
     /// Visibility (`public` or `private`).
     pub visibility: KeyVisibility,
     /// Algorithm label.
     pub algorithm: String,
-    /// Lowercase 64-hex SHA-256 fingerprint.
-    pub fingerprint: String,
-    /// Optional public blob.
+    /// Optional fingerprint override (computed if omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Optional public key blob.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_blob: Option<Base64Bytes>,
-    /// Optional comment.
+    /// Optional non-secret comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
-}
-
-/// `POST /api/v1/vaults/{vault_id}/{kind}` request.
-#[derive(Serialize, Deserialize)]
-pub struct CreateSecretRequestDto {
-    /// Optional secret UUID (generated if omitted).
+    /// Plaintext private/symmetric key bytes (`server_sealed`; redacted in `Debug`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<Id>,
-    /// Optional version UUID (generated if omitted).
+    pub private_key: Option<WireSecretBytes>,
+    /// Pre-sealed private envelope (`client_e2ee_double`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_id: Option<Id>,
-    /// Secret kind.
-    pub secret_kind: VaultSecretKind,
-    /// Validated hierarchical secret path.
-    pub path: String,
-    /// Optional parent folder UUID.
+    pub private_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `private_cipher`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder_id: Option<Id>,
-    /// Optional plaintext title (`server_sealed` / local only; forbidden in `client_e2ee_double`).
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `private_cipher`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// Optional metadata tags (`server_sealed` / local only).
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Optional metadata summary (`server_sealed` / local only).
+    pub key_id_dek: Option<Id>,
+    /// Outer DEK epoch key for `private_cipher`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Whether secret starts disabled.
+    pub outer_key_id: Option<Id>,
+    /// Whether the key starts disabled.
     #[serde(default)]
     pub disabled: bool,
     /// Optional expiry timestamp (RFC3339).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
-    /// Plaintext payload DTO (`server_sealed` mode).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<VaultPayloadDto>,
-    /// Pre-sealed inner `VG01` secret payload envelope (`client_e2ee_double` mode).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inner_ciphertext: Option<Base64Bytes>,
-    /// Pre-sealed inner `VG01` `SecretMetadataBody` envelope (`client_e2ee_double` mode).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inner_metadata_cipher: Option<Base64Bytes>,
-    /// Inner DEK UUID (`client_e2ee_double` mode; defaults to vault `current_dek_id`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dek_id: Option<Id>,
-    /// Inner DEK epoch (`client_e2ee_double` mode; defaults to vault `current_dek_epoch`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dek_epoch: Option<u32>,
-    /// Key metadata (required for `Key` in `client_e2ee_double`, optional override otherwise).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_meta: Option<KeyMetaInputDto>,
-    /// Certificate metadata (required for `Certificate` entries).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_meta: Option<CertMetaInputDto>,
-    /// Optional blind origin HMAC rows for `Login` entries.
-    #[serde(default)]
-    pub login_index: Vec<LoginIndexInputDto>,
 }
 
-impl fmt::Debug for CreateSecretRequestDto {
+impl fmt::Debug for CreateKeyDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CreateSecretRequestDto")
-            .field("secret_kind", &self.secret_kind)
-            .field("path", &self.path)
-            .field("folder_id", &self.folder_id)
-            .field("has_payload", &self.payload.is_some())
-            .field("has_inner_ciphertext", &self.inner_ciphertext.is_some())
+        f.debug_struct("CreateKeyDto")
+            .field("name", &self.name)
+            .field("key_usage", &self.key_usage)
+            .field("key_kind", &self.key_kind)
+            .field("visibility", &self.visibility)
+            .field("has_private_key", &self.private_key.is_some())
+            .field("has_private_cipher", &self.private_cipher.is_some())
             .finish_non_exhaustive()
     }
 }
 
-/// `PUT /api/v1/vaults/{vault_id}/{kind}/{name_or_id}` request.
+/// `PATCH /api/v1/vaults/{vault_id}/keys/{key_id}` request.
 #[derive(Serialize, Deserialize)]
-pub struct UpdateSecretRequestDto {
-    /// Expected `vault_secrets.row_version` for optimistic concurrency.
+pub struct UpdateKeyDto {
+    /// Expected `vault_key.row_version` for optimistic concurrency.
     pub expected_row_version: u64,
-    /// Optional new version UUID (generated if omitted).
+    /// Updated label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_id: Option<Id>,
-    /// Updated path.
-    pub path: String,
-    /// Updated parent folder UUID.
+    pub name: Option<String>,
+    /// Updated description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder_id: Option<Id>,
-    /// Updated plaintext title (`server_sealed` / local only).
+    pub description: Option<String>,
+    /// Updated key usage classification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    /// Updated metadata tags (`server_sealed` / local only).
-    #[serde(default)]
-    pub tags: Vec<String>,
-    /// Updated metadata summary (`server_sealed` / local only).
+    pub key_usage: Option<KeyUsage>,
+    /// Updated concrete key algorithm kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    /// Plaintext payload DTO (`server_sealed` mode).
+    pub key_kind: Option<KeyKind>,
+    /// Updated visibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<VaultPayloadDto>,
-    /// Pre-sealed inner `VG01` payload envelope (`client_e2ee_double` mode).
+    pub visibility: Option<KeyVisibility>,
+    /// Updated algorithm label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inner_ciphertext: Option<Base64Bytes>,
-    /// Pre-sealed inner `VG01` metadata envelope (`client_e2ee_double` mode).
+    pub algorithm: Option<String>,
+    /// Updated fingerprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inner_metadata_cipher: Option<Base64Bytes>,
-    /// Inner DEK UUID (`client_e2ee_double` mode).
+    pub fingerprint: Option<String>,
+    /// Updated public key blob.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dek_id: Option<Id>,
-    /// Inner DEK epoch (`client_e2ee_double` mode).
+    pub public_blob: Option<Base64Bytes>,
+    /// Updated comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dek_epoch: Option<u32>,
-    /// Optional key metadata update.
+    pub comment: Option<String>,
+    /// Replacement plaintext private/symmetric key bytes (redacted in `Debug`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_meta: Option<KeyMetaInputDto>,
-    /// Optional certificate metadata update.
+    pub private_key: Option<WireSecretBytes>,
+    /// Replacement sealed private envelope (`client_e2ee_double`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cert_meta: Option<CertMetaInputDto>,
-    /// Replacement blind origin HMAC rows (`Login`).
-    #[serde(default)]
-    pub login_index: Vec<LoginIndexInputDto>,
+    pub private_cipher: Option<Base64Bytes>,
+    /// Seal identifier for `private_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_id: Option<Id>,
+    /// Inner DEK epoch key for `private_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_dek: Option<Id>,
+    /// Outer DEK epoch key for `private_cipher`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_key_id: Option<Id>,
+    /// Updated disabled flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    /// Updated expiry timestamp (RFC3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
-impl fmt::Debug for UpdateSecretRequestDto {
+impl fmt::Debug for UpdateKeyDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UpdateSecretRequestDto")
+        f.debug_struct("UpdateKeyDto")
             .field("expected_row_version", &self.expected_row_version)
-            .field("path", &self.path)
-            .field("has_payload", &self.payload.is_some())
-            .field("has_inner_ciphertext", &self.inner_ciphertext.is_some())
+            .field("name", &self.name)
+            .field("has_private_key", &self.private_key.is_some())
+            .field("has_private_cipher", &self.private_cipher.is_some())
             .finish_non_exhaustive()
     }
 }
 
-/// Optional request body for `POST /api/v1/vaults/{vault_id}/{kind}/{name_or_id}/reveal`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevealSecretRequestDto {
-    /// Optional specific version number (defaults to current version).
+/// `GET /api/v1/vaults/{vault_id}/keys` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListKeysResponseDto {
+    /// Key summaries.
+    pub keys: Vec<KeySummaryDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Template DTOs
+// ---------------------------------------------------------------------------
+
+/// One template field definition on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateFieldDto {
+    /// Immutable field key (`[a-z][a-z0-9_]{0,63}`).
+    pub field_key: String,
+    /// Where the field reads from and writes to.
+    pub target: TemplateFieldTarget,
+    /// Human display label.
+    pub label: String,
+    /// Value type hint.
+    pub type_hint: FieldTypeHint,
+    /// Storage mode (must be `sealed` for mandatory-sealed hints).
+    pub storage: FieldStorage,
+    /// Whether the field must be present on write.
+    #[serde(default)]
+    pub required: bool,
+    /// Whether the field is featured on the primary template form.
+    #[serde(default)]
+    pub featured: bool,
+    /// Display/ordering position.
+    #[serde(default)]
+    pub sort_order: i64,
+    /// Optional extra value-validation rule (`None` = type hint alone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_num: Option<u64>,
+    pub value_rule: Option<FieldValueRule>,
 }
 
-/// Response from `POST /api/v1/vaults/{vault_id}/{kind}/{name_or_id}/reveal`.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "encryption_mode", rename_all = "snake_case")]
-pub enum RevealSecretResponseDto {
-    /// Server-sealed secret decrypted to domain payload DTO.
-    ServerSealed {
-        /// Secret UUID.
-        secret_id: Id,
-        /// Revealed version UUID.
-        version_id: Id,
-        /// Revealed version number.
-        version_num: u64,
-        /// Decrypted domain payload.
-        payload: VaultPayloadDto,
-    },
-    /// Client E2EE secret with outer layer unwrapped, returning inner `VG01` envelope.
-    ClientE2eeDouble {
-        /// Secret UUID.
-        secret_id: Id,
-        /// Revealed version UUID.
-        version_id: Id,
-        /// Revealed version number.
-        version_num: u64,
-        /// Secret kind.
-        secret_kind: VaultSecretKind,
-        /// Inner DEK UUID.
-        dek_id: Id,
-        /// Inner DEK epoch.
-        dek_epoch: u32,
-        /// Outer-unwrapped inner `VG01` envelope bytes.
-        inner_ciphertext: Base64Bytes,
-    },
+/// One template alias on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateAliasDto {
+    /// Alternate selector name.
+    pub alias: String,
+    /// Canonical `field_key` it resolves to.
+    pub field_key: String,
 }
 
-impl fmt::Debug for RevealSecretResponseDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::ServerSealed {
-                secret_id,
-                version_num,
-                ..
-            } => f
-                .debug_struct("RevealSecretResponseDto::ServerSealed")
-                .field("secret_id", secret_id)
-                .field("version_num", version_num)
-                .field("payload", &"[redacted]")
-                .finish(),
-            Self::ClientE2eeDouble {
-                secret_id,
-                version_num,
-                dek_id,
-                dek_epoch,
-                ..
-            } => f
-                .debug_struct("RevealSecretResponseDto::ClientE2eeDouble")
-                .field("secret_id", secret_id)
-                .field("version_num", version_num)
-                .field("dek_id", dek_id)
-                .field("dek_epoch", dek_epoch)
-                .finish(),
+/// Template revision DTO (`vault_secret_template` + fields + aliases).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateDto {
+    /// `secret_type` (`login`, `ssh`, ..., or `custom_<32 lowercase hex>`).
+    pub secret_type: String,
+    /// Revision (`>= 1`); published revisions are immutable.
+    pub revision: i64,
+    /// Owning `vault_scope.id` (`None` reserved for the 9 seeded built-ins).
+    pub owner_scope_id: Option<Id>,
+    /// Human display name.
+    pub display_name: String,
+    /// Label for the item's `leaf_key`.
+    pub leaf_label: String,
+    /// Label for the primary `value` slot.
+    pub value_label: String,
+    /// Lifecycle state (`published` or `retired`).
+    pub state: TemplateState,
+    /// Field definitions.
+    pub fields: Vec<TemplateFieldDto>,
+    /// Selector aliases.
+    #[serde(default)]
+    pub aliases: Vec<TemplateAliasDto>,
+}
+
+impl TemplateDto {
+    /// Project a validated domain manifest onto the wire DTO.
+    #[must_use]
+    pub fn from_manifest(manifest: &SecretTemplateManifest) -> Self {
+        Self {
+            secret_type: manifest.secret_type.clone(),
+            revision: manifest.revision,
+            owner_scope_id: manifest.owner_scope_id,
+            display_name: manifest.display_name.clone(),
+            leaf_label: manifest.leaf_label.clone(),
+            value_label: manifest.value_label.clone(),
+            state: manifest.state,
+            fields: manifest
+                .fields
+                .iter()
+                .map(|f| TemplateFieldDto {
+                    field_key: f.field_key.as_str().to_owned(),
+                    target: f.target,
+                    label: f.label.clone(),
+                    type_hint: f.type_hint,
+                    storage: f.storage,
+                    required: f.required,
+                    featured: f.featured,
+                    sort_order: f.sort_order,
+                    value_rule: f.value_rule,
+                })
+                .collect(),
+            aliases: manifest
+                .aliases
+                .iter()
+                .map(|a| TemplateAliasDto {
+                    alias: a.alias.as_str().to_owned(),
+                    field_key: a.field_key.as_str().to_owned(),
+                })
+                .collect(),
         }
     }
+
+    /// Convert back to a domain manifest, parsing every field key/alias.
+    ///
+    /// # Errors
+    /// Returns [`crate::templates::TemplateError::InvalidValue`] when any wire
+    /// field key or alias is not a valid `[a-z][a-z0-9_]{0,63}` key.
+    pub fn to_manifest(&self) -> Result<SecretTemplateManifest, crate::templates::TemplateError> {
+        let parse_key = |raw: &str| {
+            FieldKey::parse(raw).map_err(|_| crate::templates::TemplateError::InvalidValue)
+        };
+        let mut fields = Vec::with_capacity(self.fields.len());
+        for f in &self.fields {
+            fields.push(TemplateFieldDef {
+                field_key: parse_key(&f.field_key)?,
+                target: f.target,
+                label: f.label.clone(),
+                type_hint: f.type_hint,
+                storage: f.storage,
+                required: f.required,
+                featured: f.featured,
+                sort_order: f.sort_order,
+                value_rule: f.value_rule,
+            });
+        }
+        let mut aliases = Vec::with_capacity(self.aliases.len());
+        for a in &self.aliases {
+            aliases.push(TemplateAlias {
+                alias: parse_key(&a.alias)?,
+                field_key: parse_key(&a.field_key)?,
+            });
+        }
+        Ok(SecretTemplateManifest {
+            secret_type: self.secret_type.clone(),
+            revision: self.revision,
+            owner_scope_id: self.owner_scope_id,
+            display_name: self.display_name.clone(),
+            leaf_label: self.leaf_label.clone(),
+            value_label: self.value_label.clone(),
+            state: self.state,
+            fields,
+            aliases,
+        })
+    }
 }
 
-/// Request carrying expected `row_version` for trash/restore/purge/revoke actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RowVersionRequestDto {
-    /// Expected `row_version` for optimistic concurrency.
-    pub expected_row_version: u64,
-}
-
-/// Sync sequence response returned by mutating vault endpoints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncSeqResponseDto {
-    /// New per-vault `sync_seq`.
-    pub sync_seq: u64,
-}
-
-/// `POST /api/v1/vaults/{vault_id}/links` request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateSecretLinkRequestDto {
-    /// Link kind (`cert_key`, `login_ssh_key`, `rotates_with`).
-    pub link_kind: SecretLinkKind,
-    /// Source secret UUID.
-    pub source_id: Id,
-    /// Source secret kind.
-    pub source_kind: VaultSecretKind,
-    /// Target secret UUID.
-    pub target_id: Id,
-    /// Target secret kind.
-    pub target_kind: VaultSecretKind,
-}
-
-/// `GET /api/v1/vaults/{vault_id}/links` response.
+/// `GET /api/v1/templates` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListLinksResponseDto {
-    /// Secret links.
-    pub links: Vec<SecretLinkDto>,
+pub struct ListTemplatesResponseDto {
+    /// Template revisions.
+    pub templates: Vec<TemplateDto>,
+}
+
+// ---------------------------------------------------------------------------
+// Member, grant, share, audit & change DTOs
+// ---------------------------------------------------------------------------
+
+/// Scope member DTO (`vault_member`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberDto {
+    /// Owning `vault_scope.id`.
+    pub scope_id: Id,
+    /// Member principal UUID.
+    pub principal_id: Id,
+    /// Member role.
+    pub role: MemberRole,
+    /// Member lifecycle state.
+    pub state: MemberState,
+    /// Creation timestamp (RFC3339).
+    pub created_at: String,
+    /// Last update timestamp (RFC3339).
+    pub updated_at: String,
+    /// Optimistic concurrency version.
+    pub row_version: u64,
+}
+
+/// `GET /api/v1/members` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListMembersResponseDto {
+    /// Scope members.
+    pub members: Vec<MemberDto>,
+}
+
+/// Member-group DTO (`vault_member_group`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberGroupDto {
+    /// Owning `vault_scope.id`.
+    pub scope_id: Id,
+    /// Member group UUID.
+    pub id: Id,
+    /// Group name.
+    pub name: String,
+    /// Creation timestamp (RFC3339).
+    pub created_at: String,
+    /// Last update timestamp (RFC3339).
+    pub updated_at: String,
+    /// Optimistic concurrency version.
+    pub row_version: u64,
 }
 
 /// Grant DTO (`vault_grant`).
@@ -2029,13 +2217,15 @@ pub struct ListLinksResponseDto {
 pub struct GrantDto {
     /// Grant UUID.
     pub id: Id,
+    /// Owning `vault_scope.id`.
+    pub scope_id: Id,
     /// Vault UUID.
     pub vault_id: Id,
-    /// Scope kind (`vault`, `folder`, `item`).
-    pub scope_kind: GrantScopeKind,
-    /// Folder UUID when `scope_kind == folder`.
-    pub folder_id: Option<Id>,
-    /// Secret UUID when `scope_kind == item`.
+    /// Scope kind (`vault`, `group`, or `secret`).
+    pub grant_scope: GrantScopeKind,
+    /// Group UUID when `grant_scope == group`.
+    pub group_id: Option<Id>,
+    /// Secret UUID when `grant_scope == secret`.
     pub secret_id: Option<Id>,
     /// Principal kind (`user`, `group`, `service_account`).
     pub principal_kind: GrantPrincipalKind,
@@ -2051,6 +2241,8 @@ pub struct GrantDto {
     pub created_at: String,
     /// Revocation timestamp (RFC3339).
     pub revoked_at: Option<String>,
+    /// Optimistic concurrency version.
+    pub row_version: u64,
 }
 
 /// `GET /api/v1/vaults/{vault_id}/grants` response.
@@ -2062,13 +2254,13 @@ pub struct ListGrantsResponseDto {
 
 /// `POST /api/v1/vaults/{vault_id}/grants` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateGrantRequestDto {
-    /// Scope kind (`vault`, `folder`, `item`).
-    pub scope_kind: GrantScopeKind,
-    /// Folder UUID when `scope_kind == folder`.
+pub struct CreateGrantDto {
+    /// Scope kind (`vault`, `group`, or `secret`).
+    pub grant_scope: GrantScopeKind,
+    /// Group UUID when `grant_scope == group`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder_id: Option<Id>,
-    /// Secret UUID when `scope_kind == item`.
+    pub group_id: Option<Id>,
+    /// Secret UUID when `grant_scope == secret`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Id>,
     /// Principal kind (`user`, `group`, `service_account`).
@@ -2084,19 +2276,135 @@ pub struct CreateGrantRequestDto {
     pub expires_at: Option<String>,
 }
 
-/// Change log entry DTO (`vault_change_log`).
+/// Alias retained for pre-Mark-2 callers.
+pub type CreateGrantRequestDto = CreateGrantDto;
+
+/// `POST /api/v1/member-shares` request (`server_sealed` targets only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberShareCreateDto {
+    /// Named recipient member principal UUID.
+    pub recipient_principal_id: Id,
+    /// Target vault UUID.
+    pub vault_id: Id,
+    /// Target domain (`secret`, `cert`, or `key`).
+    pub domain: ShareDomain,
+    /// Target item UUID.
+    pub item_id: Id,
+    /// Pinned item `row_version` (any later mutation invalidates the link).
+    pub pinned_row_version: u64,
+    /// Fixed projection: canonical targets (`value`, `notes`) and/or named field keys.
+    #[serde(default)]
+    pub projection: Vec<String>,
+    /// Lifetime in seconds (`<= MAX_MEMBER_SHARE_TTL_SECS`); alternative to `expires_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// Optional maximum view count (`1..=1000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_views: Option<u64>,
+    /// Optional RFC3339 expiry timestamp; alternative to `ttl_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// `POST /api/v1/member-shares/redeem` request (opaque bearer token in the JSON body, never on `GET`).
+pub struct MemberShareRedeemDto {
+    /// Opaque high-entropy share token (delivered once via URL `#fragment`; redacted in `Debug`).
+    pub token: WireSecretText,
+}
+
+impl Serialize for MemberShareRedeemDto {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Inner<'a> {
+            token: &'a WireSecretText,
+        }
+        Inner { token: &self.token }.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for MemberShareRedeemDto {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Inner {
+            token: WireSecretText,
+        }
+        Ok(Self {
+            token: Inner::deserialize(deserializer)?.token,
+        })
+    }
+}
+
+impl fmt::Debug for MemberShareRedeemDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemberShareRedeemDto")
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+/// `POST /api/v1/member-shares/redeem` response (redacted in `Debug`).
+#[derive(Serialize, Deserialize)]
+pub struct MemberShareRedeemResponseDto {
+    /// Share UUID.
+    pub share_id: Id,
+    /// Target vault UUID.
+    pub vault_id: Id,
+    /// Target domain.
+    pub domain: ShareDomain,
+    /// Target item UUID.
+    pub item_id: Id,
+    /// Pinned item `row_version`.
+    pub pinned_row_version: u64,
+    /// Granted projection targets.
+    #[serde(default)]
+    pub projection: Vec<String>,
+    /// Revealed primary value bytes (secret projection only; redacted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<WireSecretBytes>,
+    /// Revealed named fields (secret projection only).
+    #[serde(default)]
+    pub fields: Vec<SecretFieldDto>,
+    /// Revealed public cert leaf bytes (cert projection only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf: Option<Base64Bytes>,
+    /// Revealed public key material (key projection only; never private raw/CA keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_blob: Option<Base64Bytes>,
+}
+
+impl fmt::Debug for MemberShareRedeemResponseDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemberShareRedeemResponseDto")
+            .field("share_id", &self.share_id)
+            .field("vault_id", &self.vault_id)
+            .field("domain", &self.domain)
+            .field("item_id", &self.item_id)
+            .field("pinned_row_version", &self.pinned_row_version)
+            .field("projection", &self.projection)
+            .field("has_value", &self.value.is_some())
+            .field("field_count", &self.fields.len())
+            .field("has_leaf", &self.leaf.is_some())
+            .field("has_public_blob", &self.public_blob.is_some())
+            .finish()
+    }
+}
+
+/// Change-log entry DTO (`vault_change_log`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeLogEntryDto {
     /// Monotonic per-vault sync sequence.
     pub sync_seq: u64,
-    /// Optional folder UUID.
-    pub folder_id: Option<Id>,
+    /// Owning `vault_scope.id`.
+    pub scope_id: Id,
+    /// Optional group UUID for group-scoped changes.
+    pub group_id: Option<Id>,
     /// Mutated entity kind.
     pub entity_kind: ChangeEntityKind,
     /// Mutated entity UUID.
     pub entity_id: Id,
-    /// Optional secret kind.
-    pub secret_kind: Option<VaultSecretKind>,
     /// Operation (`upsert`, `trash`, `restore`, `delete`).
     pub op: ChangeOp,
     /// Timestamp (RFC3339).
@@ -2110,21 +2418,19 @@ pub struct ListChangesResponseDto {
     pub vault_id: Id,
     /// Current vault `sync_seq`.
     pub sync_seq: u64,
-    /// Minimum retained `sync_seq`.
-    pub min_sync_seq: u64,
-    /// Ordered change log entries.
+    /// Ordered change-log entries.
     pub changes: Vec<ChangeLogEntryDto>,
 }
 
-/// Audit log entry DTO (`vault_audit`).
+/// Audit-log entry DTO (`vault_audit`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntryDto {
     /// Audit row UUID.
     pub id: Id,
     /// Hash-chain sequence (`>= 1`).
     pub chain_seq: u64,
-    /// Optional tenant UUID.
-    pub tenant_id: Option<Id>,
+    /// Optional scope UUID.
+    pub scope_id: Option<Id>,
     /// Optional vault UUID.
     pub vault_id: Option<Id>,
     /// Actor kind.
@@ -2152,4 +2458,266 @@ pub struct AuditEntryDto {
 pub struct ListAuditResponseDto {
     /// Ordered audit entries.
     pub audit: Vec<AuditEntryDto>,
+}
+
+// ---------------------------------------------------------------------------
+// vg:// resolution & search DTOs
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/vg/resolve` request (carries the full `vg://` URI in a redacted body,
+/// because HTTP URLs strip `#fragments`).
+#[derive(Serialize, Deserialize)]
+pub struct VgResolveRequest {
+    /// Full canonical `vg://` URI (redacted in `Debug`).
+    pub uri: String,
+}
+
+impl fmt::Debug for VgResolveRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VgResolveRequest")
+            .field("uri", &"[redacted]")
+            .finish()
+    }
+}
+
+/// `POST /api/v1/vg/resolve` response.
+///
+/// Exactly one value arm is populated for native secrets: `value_bytes` for the
+/// primary value, `value_text` for `username` / `url` / `notes` / custom fields,
+/// or `attachment` metadata for `#attachment:<name>` selectors (blob download
+/// remains a separate capability-gated route). Redacted in `Debug`.
+#[derive(Default, Serialize, Deserialize)]
+pub struct VgResolveResponse {
+    /// Canonical wire URI that was resolved.
+    pub uri: String,
+    /// Canonical policy target (`value`, `username`, `url`, `notes`, a field key,
+    /// or `attachment:<name>`).
+    pub canonical_target: String,
+    /// Resolved secret UUID, when native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Id>,
+    /// Resolved vault UUID, when native.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_id: Option<Id>,
+    /// Full canonical secret key.
+    #[serde(default)]
+    pub key: String,
+    /// Primary value bytes (no-selector and `#value` resolutions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_bytes: Option<WireSecretBytes>,
+    /// Text value (`username` / `url` / `notes` / custom field resolutions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_text: Option<WireSecretText>,
+    /// Attachment manifest for `#attachment:<name>` resolutions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentMetaDto>,
+}
+
+impl fmt::Debug for VgResolveResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VgResolveResponse")
+            .field("canonical_target", &self.canonical_target)
+            .field("secret_id", &self.secret_id)
+            .field("vault_id", &self.vault_id)
+            .field("key", &self.key)
+            .field("has_value_bytes", &self.value_bytes.is_some())
+            .field("has_value_text", &self.value_text.is_some())
+            .field("attachment", &self.attachment)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One authorized search hit (metadata only; never sealed values or plain fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHitDto {
+    /// Secret UUID.
+    pub secret_id: Id,
+    /// Vault UUID.
+    pub vault_id: Id,
+    /// Full canonical secret key.
+    pub key: String,
+    /// Leaf segment.
+    pub leaf_key: String,
+    /// Parent group UUID (`None` = root).
+    pub group_id: Option<Id>,
+    /// Template identifier.
+    pub secret_type: String,
+    /// Strict `key=value` tags.
+    #[serde(default)]
+    pub tags: Vec<SecretTagDto>,
+    /// Plaintext username, when set.
+    pub username: Option<String>,
+    /// Derived canonical URL origin, when applicable.
+    pub url_origin: Option<String>,
+    /// Field keys / metadata surfaces that matched.
+    #[serde(default)]
+    pub matched_fields: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_dto_debug_redacts_values() {
+        let dto = RevealedSecretDto {
+            secret_id: Id::from_u128(1),
+            row_version: 1,
+            value: WireSecretBytes::new(SecretBytes::from_slice(b"top-secret-value")),
+            notes: Some(WireSecretText::from_str_slice("note-secret")),
+            fields: Vec::new(),
+        };
+        let debug = format!("{dto:?}");
+        assert!(!debug.contains("top-secret-value"));
+        assert!(!debug.contains("note-secret"));
+        assert!(debug.contains("[redacted]") || debug.contains("has_notes"));
+
+        let create = CreateSecretDto {
+            id: None,
+            group_id: None,
+            leaf_key: Some("api-key".to_owned()),
+            key: None,
+            create_missing_groups: false,
+            secret_type: "api_key".to_owned(),
+            template_revision: 1,
+            url: None,
+            username: None,
+            icon_id: None,
+            sort_order: 0,
+            disabled: false,
+            expires_at: None,
+            value: Some(WireSecretBytes::new(SecretBytes::from_slice(
+                b"sk-live-secret",
+            ))),
+            notes: None,
+            fields: Vec::new(),
+            tags: Vec::new(),
+            value_cipher: None,
+            value_seal_id: None,
+            value_key_id: None,
+            value_outer_key_id: None,
+            notes_cipher: None,
+            notes_seal_id: None,
+            notes_key_id: None,
+            notes_outer_key_id: None,
+        };
+        let debug = format!("{create:?}");
+        assert!(!debug.contains("sk-live-secret"));
+    }
+
+    #[test]
+    fn wire_secret_wrappers_wipe_in_place() {
+        let mut text = WireSecretText::from_str_slice("wipe-me-text");
+        text.wipe();
+        assert_eq!(text.as_secret().as_str(), "");
+
+        let mut bytes = WireSecretBytes::new(SecretBytes::from_slice(b"wipe-me-bytes"));
+        bytes.wipe();
+        assert!(bytes.as_secret().is_empty());
+        assert_eq!(bytes.as_secret().expose(), b"");
+
+        let mut key = WireKeyBytes::new(KeyBytes::new([0xC3; 32]));
+        key.wipe();
+        assert_eq!(key.as_key().expose(), &[0u8; 32]);
+
+        let mut text2 = WireSecretText::from_str_slice("wipe-me-text");
+        text2.zeroize();
+        assert_eq!(text2.as_secret().as_str(), "");
+    }
+
+    #[test]
+    fn secret_tag_dto_accepts_string_and_object_forms() {
+        let from_str: SecretTagDto = serde_json::from_str("\"env=prod\"").expect("string tag");
+        assert_eq!(from_str.key, "env");
+        assert_eq!(from_str.value, "prod");
+        let from_obj: SecretTagDto =
+            serde_json::from_str("{\"key\":\"env\",\"value\":\"prod\"}").expect("object tag");
+        assert_eq!(from_obj, from_str);
+        let from_schema: SecretTagDto =
+            serde_json::from_str("{\"tag_key\":\"team\",\"tag_value\":\"infra\"}")
+                .expect("schema tag");
+        assert_eq!(from_schema.as_pair(), "team=infra");
+        assert!(serde_json::from_str::<SecretTagDto>("\"prod\"").is_err());
+        assert_eq!(
+            SecretTagDto::parse_pair(" env = prod=eu ")
+                .expect("pair")
+                .as_pair(),
+            "env=prod=eu"
+        );
+    }
+
+    #[test]
+    fn create_secret_address_is_mutually_exclusive() {
+        let mut dto = CreateSecretDto {
+            id: None,
+            group_id: None,
+            leaf_key: Some("stripe-key".to_owned()),
+            key: None,
+            create_missing_groups: false,
+            secret_type: "api_key".to_owned(),
+            template_revision: 1,
+            url: None,
+            username: None,
+            icon_id: None,
+            sort_order: 0,
+            disabled: false,
+            expires_at: None,
+            value: None,
+            notes: None,
+            fields: Vec::new(),
+            tags: Vec::new(),
+            value_cipher: None,
+            value_seal_id: None,
+            value_key_id: None,
+            value_outer_key_id: None,
+            notes_cipher: None,
+            notes_seal_id: None,
+            notes_key_id: None,
+            notes_outer_key_id: None,
+        };
+        let by_group = dto.address().expect("by-group");
+        assert!(!by_group.is_by_key());
+        assert_eq!(by_group.explicit_group_id(), None);
+
+        dto.leaf_key = None;
+        dto.key = Some("prod/api/stripe-key".to_owned());
+        dto.create_missing_groups = true;
+        let by_key = dto.address().expect("by-key");
+        assert!(by_key.is_by_key());
+        assert!(by_key.create_missing_groups());
+        assert_eq!(by_key.leaf_key().as_str(), "stripe-key");
+
+        dto.group_id = Some(Id::from_u128(5));
+        assert_eq!(dto.address(), Err(StoreError::Invalid));
+    }
+
+    #[test]
+    fn template_dto_round_trips_manifest() {
+        let manifest = crate::templates::builtin_templates()
+            .into_iter()
+            .find(|m| m.secret_type == "ssh")
+            .expect("ssh template");
+        let dto = TemplateDto::from_manifest(&manifest);
+        assert_eq!(dto.to_manifest().expect("manifest"), manifest);
+        let json = serde_json::to_string(&dto).expect("json");
+        let back: TemplateDto = serde_json::from_str(&json).expect("parse json");
+        assert_eq!(back, dto);
+    }
+
+    #[test]
+    fn vg_resolve_debug_redacts_uri_and_values() {
+        let response = VgResolveResponse {
+            uri: "vg://prod/db/postgres#password".to_owned(),
+            canonical_target: "value".to_owned(),
+            secret_id: Some(Id::from_u128(1)),
+            vault_id: Some(Id::from_u128(2)),
+            key: "db/postgres".to_owned(),
+            value_bytes: Some(WireSecretBytes::new(SecretBytes::from_slice(b"s3cr3t"))),
+            value_text: None,
+            attachment: None,
+        };
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("s3cr3t"));
+        assert!(debug.contains("db/postgres"));
+    }
 }

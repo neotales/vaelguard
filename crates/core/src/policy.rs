@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use crate::store::StoreError;
 use crate::types::{GrantEffect, Id, VaultAgentPolicy, VaultAgentToken};
-use crate::uri::VaultPath;
+use crate::uri::SecretKey;
 
 /// Maximum number of bound policy IDs per [`VaultAgentToken`] (`32`).
 pub const MAX_AGENT_POLICIES_PER_TOKEN: usize = 32;
@@ -94,7 +94,7 @@ fn is_versioned_interpreter(stem: &str, base: &str) -> bool {
 pub enum AgentCapability {
     /// Inject secret into an allowlisted child command without revealing plaintext (`can_use`).
     UseSecret,
-    /// Read non-secret item/folder metadata (`can_read_meta`).
+    /// Read non-secret item/group metadata (`can_read_meta`).
     ReadMeta,
     /// Decrypt and return secret plaintext to caller (`can_reveal`).
     ReadSecret,
@@ -127,18 +127,18 @@ impl AgentCapability {
 /// Target secret context supplied to [`evaluate_agent_policies`].
 #[derive(Debug, Clone)]
 pub struct AgentPolicyEvalContext<'a> {
-    /// Target tenant ID.
-    pub tenant_id: Id,
+    /// Target scope ID.
+    pub scope_id: Id,
     /// Target vault ID.
     pub vault_id: Id,
-    /// Target secret ID (`None` only for vault/folder-level `ReadMeta` or `Write` checks).
+    /// Target secret ID (`None` only for vault/group-level `ReadMeta` or `Write` checks).
     pub secret_id: Option<Id>,
-    /// Target secret path (`None` only when `secret_id` is `None`).
-    pub secret_path: Option<&'a VaultPath>,
-    /// Target secret's direct `folder_id` followed by all upward ancestor folder IDs (`depth <= 8`,
+    /// Target canonical secret key (`None` only when `secret_id` is `None`).
+    pub secret_key: Option<&'a SecretKey>,
+    /// Target secret's direct `group_id` followed by all upward ancestor group IDs (`depth <= 8`,
     /// including trashed ancestors so trashing cannot detach a parent `deny`).
-    pub folder_ancestors: &'a [Id],
-    /// Indexed `(tag_key, tag_value)` pairs for the target secret (`""` for plain tags).
+    pub group_ancestors: &'a [Id],
+    /// Indexed strict `(tag_key, tag_value)` pairs for the target secret.
     pub tags: &'a [(String, String)],
     /// Requested capability.
     pub capability: AgentCapability,
@@ -232,14 +232,14 @@ impl AgentPolicyMatcher {
             return Ok(());
         }
         if let Some(prefix) = pattern.strip_suffix("/**") {
-            VaultPath::parse(prefix).map_err(|_| StoreError::Invalid)?;
+            SecretKey::parse(prefix).map_err(|_| StoreError::Invalid)?;
             if prefix.contains('*') {
                 return Err(StoreError::Invalid);
             }
             return Ok(());
         }
         if let Some(prefix) = pattern.strip_suffix("/*") {
-            VaultPath::parse(prefix).map_err(|_| StoreError::Invalid)?;
+            SecretKey::parse(prefix).map_err(|_| StoreError::Invalid)?;
             if prefix.contains('*') {
                 return Err(StoreError::Invalid);
             }
@@ -248,13 +248,13 @@ impl AgentPolicyMatcher {
         if pattern.contains('*') {
             return Err(StoreError::Invalid);
         }
-        VaultPath::parse(pattern).map_err(|_| StoreError::Invalid)?;
+        SecretKey::parse(pattern).map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
 
     /// Match a validated `path_pattern` against `path` in strict linear time (zero backtracking).
     #[must_use]
-    pub fn matches_path(pattern: &str, path: &VaultPath) -> bool {
+    pub fn matches_path(pattern: &str, path: &SecretKey) -> bool {
         if Self::validate_path_pattern(pattern).is_err() {
             return false;
         }
@@ -337,11 +337,11 @@ impl AgentPolicyMatcher {
         }
     }
 
-    /// Check whether `policy`'s scope predicates (`vault_id`, `folder_id`, `secret_id`,
+    /// Check whether `policy`'s scope predicates (`vault_id`, `group_id`, `secret_id`,
     /// `path_pattern`, `tag_key`/`tag_value`) match `ctx`.
     #[must_use]
     pub fn matches_scope(policy: &VaultAgentPolicy, ctx: &AgentPolicyEvalContext<'_>) -> bool {
-        if policy.tenant_id != ctx.tenant_id || policy.vault_id != ctx.vault_id {
+        if policy.scope_id != ctx.scope_id || policy.vault_id != ctx.vault_id {
             return false;
         }
         if let Some(target_secret) = policy.secret_id
@@ -349,21 +349,21 @@ impl AgentPolicyMatcher {
         {
             return false;
         }
-        if let Some(target_folder) = policy.folder_id {
-            let folder_match = if policy.include_subfolders {
-                ctx.folder_ancestors.contains(&target_folder)
+        if let Some(target_group) = policy.group_id {
+            let group_match = if policy.include_subgroups {
+                ctx.group_ancestors.contains(&target_group)
             } else {
-                ctx.folder_ancestors.first().copied() == Some(target_folder)
+                ctx.group_ancestors.first().copied() == Some(target_group)
             };
-            if !folder_match {
+            if !group_match {
                 return false;
             }
         }
         if let Some(pattern) = &policy.path_pattern {
-            let Some(secret_path) = ctx.secret_path else {
+            let Some(secret_key) = ctx.secret_key else {
                 return false;
             };
-            if !Self::matches_path(pattern, secret_path) {
+            if !Self::matches_path(pattern, secret_key) {
                 return false;
             }
         }
@@ -503,7 +503,7 @@ pub fn parse_agent_allowed_commands(json: &str) -> Result<Vec<String>, StoreErro
 }
 
 /// Evaluate `token.policy_ids` against `policies` and `ctx`, enforcing:
-/// - Fail-closed if `token.policy_ids` is empty or any referenced policy is missing, wrong vault/tenant, or revoked.
+/// - Fail-closed if `token.policy_ids` is empty or any referenced policy is missing, wrong vault/scope, or revoked.
 /// - `UseSecret` NEVER implies `ReadSecret`.
 /// - `allowed_commands` requires canonical absolute non-shell paths; banned shells/wildcards always fail.
 /// - `"private_key"` is excluded from `"*"` in `allowed_fields`.
@@ -515,7 +515,7 @@ pub fn evaluate_agent_policies(
     policies: &[VaultAgentPolicy],
     ctx: &AgentPolicyEvalContext<'_>,
 ) -> AgentPolicyDecision {
-    if token.tenant_id != ctx.tenant_id
+    if token.scope_id != ctx.scope_id
         || token.vault_id != ctx.vault_id
         || token.policy_ids.is_empty()
         || token.policy_ids.len() > MAX_AGENT_POLICIES_PER_TOKEN
@@ -529,7 +529,7 @@ pub fn evaluate_agent_policies(
     if matches!(
         ctx.capability,
         AgentCapability::UseSecret | AgentCapability::ReadSecret
-    ) && (ctx.secret_id.is_none() || ctx.secret_path.is_none())
+    ) && (ctx.secret_id.is_none() || ctx.secret_key.is_none())
     {
         return AgentPolicyDecision {
             effect: GrantEffect::Deny,
@@ -597,7 +597,7 @@ fn resolve_bound_policies<'a>(
         }
         let Some(pol) = policies
             .iter()
-            .find(|p| p.id == *pid && p.tenant_id == ctx.tenant_id && p.vault_id == ctx.vault_id)
+            .find(|p| p.id == *pid && p.scope_id == ctx.scope_id && p.vault_id == ctx.vault_id)
         else {
             return Err(AgentPolicyDecision {
                 effect: GrantEffect::Deny,
@@ -633,7 +633,7 @@ fn find_matching_deny(
     ctx: &AgentPolicyEvalContext<'_>,
 ) -> Option<AgentPolicyDecision> {
     for pol in policies {
-        if pol.tenant_id == ctx.tenant_id
+        if pol.scope_id == ctx.scope_id
             && pol.vault_id == ctx.vault_id
             && pol.effect == GrantEffect::Deny
             && pol.revoked_at.is_none()
@@ -645,11 +645,11 @@ fn find_matching_deny(
                 });
             }
             if !pol.disabled
-                && ((ctx.secret_path.is_none() && pol.path_pattern.is_some())
+                && ((ctx.secret_key.is_none() && pol.path_pattern.is_some())
                     || (AgentPolicyMatcher::matches_scope(pol, ctx)
                         && ctx.capability.granted_by(pol)))
             {
-                if ctx.secret_path.is_none() && pol.path_pattern.is_some() {
+                if ctx.secret_key.is_none() && pol.path_pattern.is_some() {
                     return Some(AgentPolicyDecision {
                         effect: GrantEffect::Deny,
                         matched_policy_id: Some(pol.id),
@@ -812,21 +812,21 @@ mod tests {
         assert!(!command_paths_match("/usr/bin/tool", "/usr/bin/Tool"));
 
         let now = crate::Timestamp::from_unix_timestamp(1_700_000_000).unwrap();
-        let tenant_id = Id::from_u128(1);
+        let scope_id = Id::from_u128(1);
         let vault_id = Id::from_u128(2);
         let secret_id = Id::from_u128(3);
-        let path = VaultPath::parse("app/db").unwrap();
+        let path = SecretKey::parse("app/db").unwrap();
         let allow = VaultAgentPolicy {
             id: Id::from_u128(10),
-            tenant_id,
+            scope_id,
             vault_id,
             name: "allow-win".to_owned(),
             description: None,
             effect: GrantEffect::Allow,
             priority: 1,
             secret_id: None,
-            folder_id: None,
-            include_subfolders: false,
+            group_id: None,
+            include_subgroups: false,
             path_pattern: Some("**".to_owned()),
             tag_key: None,
             tag_value: None,
@@ -843,11 +843,11 @@ mod tests {
             row_version: 0,
         };
         let ctx = AgentPolicyEvalContext {
-            tenant_id,
+            scope_id,
             vault_id,
             secret_id: Some(secret_id),
-            secret_path: Some(&path),
-            folder_ancestors: &[],
+            secret_key: Some(&path),
+            group_ancestors: &[],
             tags: &[],
             capability: AgentCapability::UseSecret,
             field_name: Some("password"),
@@ -863,23 +863,23 @@ mod tests {
     #[test]
     fn evaluate_agent_policies_matches_windows_verbatim_and_case() {
         let now = crate::Timestamp::from_unix_timestamp(1_700_000_000).unwrap();
-        let tenant_id = Id::from_u128(1);
+        let scope_id = Id::from_u128(1);
         let vault_id = Id::from_u128(2);
         let secret_id = Id::from_u128(3);
         let policy_id = Id::from_u128(10);
         let deny_id = Id::from_u128(11);
-        let path = VaultPath::parse("app/db").unwrap();
+        let path = SecretKey::parse("app/db").unwrap();
         let allow = VaultAgentPolicy {
             id: policy_id,
-            tenant_id,
+            scope_id,
             vault_id,
             name: "allow-win".to_owned(),
             description: None,
             effect: GrantEffect::Allow,
             priority: 1,
             secret_id: None,
-            folder_id: None,
-            include_subfolders: false,
+            group_id: None,
+            include_subgroups: false,
             path_pattern: Some("**".to_owned()),
             tag_key: None,
             tag_value: None,
@@ -904,7 +904,7 @@ mod tests {
         };
         let token = VaultAgentToken {
             id: Id::from_u128(20),
-            tenant_id,
+            scope_id,
             vault_id,
             label: "tok".to_owned(),
             token_prefix: "vgc_test".to_owned(),
@@ -919,11 +919,11 @@ mod tests {
             row_version: 0,
         };
         let ctx = AgentPolicyEvalContext {
-            tenant_id,
+            scope_id,
             vault_id,
             secret_id: Some(secret_id),
-            secret_path: Some(&path),
-            folder_ancestors: &[],
+            secret_key: Some(&path),
+            group_ancestors: &[],
             tags: &[],
             capability: AgentCapability::UseSecret,
             field_name: Some("password"),
