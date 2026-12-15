@@ -20,6 +20,7 @@ use neotales_notification_sinks::{
     SinkRule,
 };
 use serde::Serialize;
+use sha2::Digest as _;
 use subtle::ConstantTimeEq as _;
 use vaelguard_core::{Id, StoreError, VaultAudit, VaultAuditInput, VaultStore};
 use vaelx_audit::{AuditPipeline, GENESIS_CHAIN_HASH, HashChainSink, is_valid_chain_hash};
@@ -96,10 +97,11 @@ impl AuditHook for VaelxAuditHook {
 /// Build the default `vaelguard` [`AuditPipeline`] backed by [`DbapiAuditSink`] on `pool`
 /// with SHA-256 hash-chaining.
 ///
+/// Verify all legacy `vaelx-audit 0.0.0-alpha.2` epochs and resume from the latest tip.
+/// Any subsequent v1 records must form a single linear chain anchored at that tip.
 ///
 /// # Errors
-/// Returns an audit error if querying persisted state fails, or if a populated table has no
-/// valid hash-chain head.
+/// Fails closed on query errors, invalid or ambiguous chains, or more than 100,000 rows.
 #[allow(clippy::too_many_lines)]
 pub async fn build_audit_pipeline(
     pool: Arc<dyn Pool>,
@@ -206,7 +208,8 @@ pub async fn build_audit_pipeline(
         }
         GENESIS_CHAIN_HASH.to_owned()
     } else {
-        let mut by_previous = HashMap::with_capacity(rows.len());
+        let mut v1_records = Vec::new();
+        let mut legacy_records = Vec::new();
         let mut seen_hashes = HashSet::with_capacity(rows.len());
         for record in rows {
             let previous = record
@@ -221,29 +224,105 @@ pub async fn build_audit_pipeline(
                 .and_then(serde_json::Value::as_str)
                 .filter(|hash| is_valid_chain_hash(hash))
                 .ok_or_else(invalid_chain)?;
-            if !seen_hashes.insert(hash.to_owned())
-                || by_previous.insert(previous.to_owned(), record).is_some()
+            if !seen_hashes.insert(hash.to_owned()) {
+                return Err(invalid_chain());
+            }
+            let is_v1 =
+                vaelx_audit::verify_hash_chain_head(std::slice::from_ref(&record), previous)
+                    .is_ok();
+            let is_legacy = compute_legacy_alpha_chain_hash(previous, &record)
+                .is_ok_and(|digest| bool::from(digest.as_bytes().ct_eq(hash.as_bytes())));
+            if is_v1 == is_legacy {
+                return Err(invalid_chain());
+            }
+            if is_v1 {
+                v1_records.push(record);
+            } else {
+                legacy_records.push(record);
+            }
+        }
+        if legacy_records.is_empty() {
+            verify_linear_v1_chain(v1_records, GENESIS_CHAIN_HASH).map_err(|()| invalid_chain())?
+        } else {
+            let mut legacy_genesis = Vec::new();
+            let mut legacy_next = HashMap::with_capacity(legacy_records.len());
+            for record in legacy_records {
+                let previous = record
+                    .metadata
+                    .get("chain_prev_hash")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(invalid_chain)?;
+                if previous == GENESIS_CHAIN_HASH {
+                    legacy_genesis.push(record);
+                } else if legacy_next.insert(previous.to_owned(), record).is_some() {
+                    return Err(invalid_chain());
+                }
+            }
+            if legacy_genesis.is_empty() {
+                return Err(invalid_chain());
+            }
+            let mut legacy_tips = HashMap::with_capacity(legacy_genesis.len());
+            for root in legacy_genesis {
+                let mut record = root;
+                let mut max_timestamp = record.timestamp;
+                loop {
+                    let hash = record
+                        .metadata
+                        .get("chain_hash")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(invalid_chain)?
+                        .to_owned();
+                    let id = record.id;
+                    let next = legacy_next.remove(&hash);
+                    if let Some(next) = next {
+                        max_timestamp = max_timestamp.max(next.timestamp);
+                        record = next;
+                    } else {
+                        legacy_tips.insert(hash, (max_timestamp, id));
+                        break;
+                    }
+                }
+            }
+            if !legacy_next.is_empty() {
+                return Err(invalid_chain());
+            }
+            let (latest_tip, latest_order) = legacy_tips
+                .iter()
+                .max_by_key(|(_, (max_ts, tip_id))| (*max_ts, *tip_id))
+                .ok_or_else(invalid_chain)?;
+            if legacy_tips
+                .values()
+                .filter(|order| *order == latest_order)
+                .count()
+                != 1
             {
                 return Err(invalid_chain());
             }
+            let latest_tip = latest_tip.clone();
+            if v1_records.is_empty() {
+                tracing::warn!(
+                    legacy_epochs = legacy_tips.len(),
+                    legacy_rows = count,
+                    "resuming v1 audit chain from verified legacy alpha audit epoch"
+                );
+                latest_tip
+            } else {
+                let anchors: HashSet<_> = v1_records
+                    .iter()
+                    .filter_map(|record| {
+                        record
+                            .metadata
+                            .get("chain_prev_hash")
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .filter(|previous| legacy_tips.contains_key(*previous))
+                    .collect();
+                if anchors.len() != 1 || !anchors.contains(latest_tip.as_str()) {
+                    return Err(invalid_chain());
+                }
+                verify_linear_v1_chain(v1_records, &latest_tip).map_err(|()| invalid_chain())?
+            }
         }
-        let mut ordered = Vec::with_capacity(by_previous.len());
-        let mut current = GENESIS_CHAIN_HASH.to_owned();
-        for _ in 0..count {
-            let record = by_previous.remove(&current).ok_or_else(invalid_chain)?;
-            record
-                .metadata
-                .get("chain_hash")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(invalid_chain)?
-                .clone_into(&mut current);
-            ordered.push(record);
-        }
-        if !by_previous.is_empty() {
-            return Err(invalid_chain());
-        }
-        vaelx_audit::verify_hash_chain_head(&ordered, GENESIS_CHAIN_HASH)
-            .map_err(|_| invalid_chain())?
     };
     let sink = DbapiAuditSink::new(Arc::clone(&pool))
         .with_table(VAELX_AUDIT_TABLE)
@@ -262,6 +341,84 @@ pub async fn build_audit_pipeline(
             .build()
             .map_err(|_| query_failure())?,
     ))
+}
+
+fn verify_linear_v1_chain(records: Vec<AuditRecord>, anchor: &str) -> Result<String, ()> {
+    let mut by_previous = HashMap::with_capacity(records.len());
+    for record in records {
+        let previous = record
+            .metadata
+            .get("chain_prev_hash")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(())?;
+        if by_previous.insert(previous.to_owned(), record).is_some() {
+            return Err(());
+        }
+    }
+    let mut ordered = Vec::with_capacity(by_previous.len());
+    let mut current = anchor.to_owned();
+    for _ in 0..by_previous.len() {
+        let record = by_previous.remove(&current).ok_or(())?;
+        record
+            .metadata
+            .get("chain_hash")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(())?
+            .clone_into(&mut current);
+        ordered.push(record);
+    }
+    if !by_previous.is_empty() {
+        return Err(());
+    }
+    vaelx_audit::verify_hash_chain_head(&ordered, anchor).map_err(|_| ())
+}
+
+#[derive(Serialize)]
+// Fixes declaration-order serialization for the 14 outer fields and OtelContext.
+// Multi-key nested metadata and dimensions maps rely on serde_json/preserve_order,
+// as enabled in pre-0.1.0 vaelguard builds.
+struct LegacyAuditCanonical<'a> {
+    prev_hash: &'a str,
+    id: String,
+    name: &'a str,
+    outcome: &'a str,
+    timestamp: String,
+    tenant_id: &'a Option<String>,
+    user_id: &'a Option<String>,
+    user_name: &'a Option<String>,
+    ip: &'a Option<String>,
+    user_agent: &'a Option<String>,
+    node: &'a Option<String>,
+    otel: &'a OtelContext,
+    metadata: &'a serde_json::Value,
+    dimensions: &'a serde_json::Value,
+}
+
+fn compute_legacy_alpha_chain_hash(prev_hash: &str, record: &AuditRecord) -> Result<String, ()> {
+    let mut metadata = record.metadata.clone();
+    if let Some(object) = metadata.as_object_mut() {
+        object.remove("chain_prev_hash");
+        object.remove("chain_hash");
+    }
+    let canonical = LegacyAuditCanonical {
+        prev_hash,
+        id: record.id.to_string(),
+        name: &record.name,
+        outcome: record.outcome.as_str(),
+        timestamp: record.timestamp.unix_timestamp_nanos().to_string(),
+        tenant_id: &record.tenant_id,
+        user_id: &record.user_id,
+        user_name: &record.user_name,
+        ip: &record.ip,
+        user_agent: &record.user_agent,
+        node: &record.node,
+        otel: &record.otel,
+        metadata: &metadata,
+        dimensions: &record.dimensions,
+    };
+    Ok(hex::encode(sha2::Sha256::digest(
+        &serde_json::to_vec(&canonical).map_err(|_| ())?,
+    )))
 }
 
 fn decode_audit_row(row: &Row) -> Result<AuditRecord, ()> {

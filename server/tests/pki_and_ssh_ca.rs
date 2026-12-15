@@ -226,6 +226,333 @@ async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() 
         Err(vaelguard_server::StartupError::Query)
     ));
 }
+
+use sha2::{Digest as _, Sha256};
+use vaelx_audit_core::{AuditOutcome, OtelContext};
+
+#[derive(serde::Serialize)]
+struct LegacyCanonical<'a> {
+    prev_hash: &'a str,
+    id: String,
+    name: &'a str,
+    outcome: &'a str,
+    timestamp: String,
+    tenant_id: &'a Option<String>,
+    user_id: &'a Option<String>,
+    user_name: &'a Option<String>,
+    ip: &'a Option<String>,
+    user_agent: &'a Option<String>,
+    node: &'a Option<String>,
+    otel: &'a OtelContext,
+    metadata: &'a Value,
+    dimensions: &'a Value,
+}
+fn legacy_hash(prev: &str, record: &AuditRecord) -> String {
+    let canonical = LegacyCanonical {
+        prev_hash: prev,
+        id: record.id.to_string(),
+        name: &record.name,
+        outcome: record.outcome.as_str(),
+        timestamp: record.timestamp.unix_timestamp_nanos().to_string(),
+        tenant_id: &record.tenant_id,
+        user_id: &record.user_id,
+        user_name: &record.user_name,
+        ip: &record.ip,
+        user_agent: &record.user_agent,
+        node: &record.node,
+        otel: &record.otel,
+        metadata: &record.metadata,
+        dimensions: &record.dimensions,
+    };
+    hex::encode(Sha256::digest(serde_json::to_vec(&canonical).unwrap()))
+}
+fn record(name: &str, id: u128, timestamp: i64) -> AuditRecord {
+    AuditRecord::new(name)
+        .with_id(Id::from_u128(id))
+        .with_outcome(AuditOutcome::Ok)
+        .with_timestamp(time::OffsetDateTime::from_unix_timestamp(timestamp).unwrap())
+}
+async fn insert_legacy(
+    pool: &std::sync::Arc<dyn neotales_dbapi::Pool>,
+    record: &AuditRecord,
+    prev: &str,
+    hash: &str,
+) {
+    let id = record.id.to_string();
+    let timestamp = record.timestamp.unix_timestamp_nanos();
+    pool.execute_async(
+            &format!(
+                "INSERT INTO vaelx_audit_events (id,name,outcome,timestamp,metadata_json,dimensions_json) VALUES ('{id}','{}','{}',{timestamp},'{{\"chain_prev_hash\":\"{prev}\",\"chain_hash\":\"{hash}\"}}','{{}}')",
+                record.name,
+                record.outcome.as_str(),
+            ),
+            neotales_dbapi::QueryOptions::new(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn legacy_alpha2_epochs_upgrade_and_resume_across_restarts() {
+    use vaelx_audit::{GENESIS_CHAIN_HASH, verify_hash_chain_head};
+
+    let dir = canonical_tempdir().unwrap();
+    let db_path = dir.path().join("legacy-epochs.sqlite");
+    let settings = || {
+        Settings::new(&db_path)
+            .with_key([31; 32])
+            .with_admin("legacy@store.test", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([23; 32]))
+    };
+    let fresh = app_with_handles(settings()).await.unwrap();
+    let pool = std::sync::Arc::clone(&fresh.vault_state.auth_pool);
+    let legacy_a = record("legacy.epoch1.one", 1, 1);
+    let legacy_b = record("legacy.epoch1.two", 2, 2);
+    let legacy_c = record("legacy.epoch2.one", 3, 10);
+    let a_hash = legacy_hash(GENESIS_CHAIN_HASH, &legacy_a);
+    let b_hash = legacy_hash(&a_hash, &legacy_b);
+    let c_hash = legacy_hash(GENESIS_CHAIN_HASH, &legacy_c);
+    for (r, prev, hash) in [
+        (&legacy_a, GENESIS_CHAIN_HASH, a_hash.as_str()),
+        (&legacy_b, a_hash.as_str(), b_hash.as_str()),
+        (&legacy_c, GENESIS_CHAIN_HASH, c_hash.as_str()),
+    ] {
+        insert_legacy(&pool, r, prev, hash).await;
+    }
+    drop(fresh);
+
+    let upgraded = app_with_handles(settings()).await.unwrap();
+    upgraded
+        .audit_pipeline
+        .emit(AuditRecord::new("legacy.upgrade.one"))
+        .await
+        .unwrap();
+    upgraded.audit_pipeline.flush().await.unwrap();
+    let sink = vaelx_audit_sink_dbapi::DbapiAuditSink::new(std::sync::Arc::clone(
+        &upgraded.vault_state.auth_pool,
+    ))
+    .with_table("vaelx_audit_events")
+    .unwrap();
+    let rows = sink
+        .query(&AuditQuery {
+            limit: 1000,
+            ..AuditQuery::new()
+        })
+        .await
+        .unwrap()
+        .items;
+    let first = rows
+        .iter()
+        .find(|r| r.name == "legacy.upgrade.one")
+        .unwrap();
+    assert_eq!(
+        first.metadata["chain_prev_hash"].as_str(),
+        Some(c_hash.as_str())
+    );
+    assert!(
+        verify_hash_chain_head(
+            &[AuditRecord {
+                id: first.id,
+                name: first.name.clone(),
+                outcome: first.outcome,
+                timestamp: first.timestamp,
+                tenant_id: first.tenant_id.clone(),
+                user_id: first.user_id.clone(),
+                user_name: first.user_name.clone(),
+                ip: first.ip.clone(),
+                user_agent: first.user_agent.clone(),
+                node: first.node.clone(),
+                otel: OtelContext {
+                    service_name: Some("vaelguard".to_owned()),
+                    ..OtelContext::default()
+                },
+                metadata: first.metadata.clone(),
+                dimensions: first.dimensions.clone(),
+            }],
+            &c_hash,
+        )
+        .is_ok()
+    );
+    drop(sink);
+    drop(upgraded);
+    let resumed = app_with_handles(settings()).await.unwrap();
+    resumed
+        .audit_pipeline
+        .emit(AuditRecord::new("legacy.upgrade.two"))
+        .await
+        .unwrap();
+    resumed.audit_pipeline.flush().await.unwrap();
+    drop(resumed);
+    assert!(app_with_handles(settings()).await.is_ok());
+}
+
+#[tokio::test]
+async fn legacy_alpha2_audit_tamper_and_fork_cases_fail_closed() {
+    use vaelguard_server::build_audit_pipeline;
+    use vaelx_audit::GENESIS_CHAIN_HASH;
+    use vaelx_audit_core::AuditError;
+
+    let dir = canonical_tempdir().unwrap();
+    let fresh = app_with_handles(
+        Settings::new(dir.path().join("legacy-fail-closed.sqlite"))
+            .with_key([31; 32])
+            .with_admin("legacy-cases@store.test", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([23; 32])),
+    )
+    .await
+    .unwrap();
+    let pool = std::sync::Arc::clone(&fresh.vault_state.auth_pool);
+    drop(fresh);
+
+    let a = record("legacy.first", 101, 1);
+    let b = record("legacy.first.child", 102, 2);
+    let c = record("legacy.second", 103, 10);
+    let a_hash = legacy_hash(GENESIS_CHAIN_HASH, &a);
+    let b_hash = legacy_hash(&a_hash, &b);
+    let c_hash = legacy_hash(GENESIS_CHAIN_HASH, &c);
+
+    // A damaged older epoch must not be ignored in favor of the newer tip.
+    for (row, prev, hash) in [
+        (&a, GENESIS_CHAIN_HASH, a_hash.as_str()),
+        (&b, a_hash.as_str(), b_hash.as_str()),
+        (&c, GENESIS_CHAIN_HASH, c_hash.as_str()),
+    ] {
+        insert_legacy(&pool, row, prev, hash).await;
+    }
+    assert!(
+        build_audit_pipeline(std::sync::Arc::clone(&pool))
+            .await
+            .is_ok()
+    );
+    let tampered_name = "sensitive-tampered-name";
+    pool.execute_async(
+        &format!(
+            "UPDATE vaelx_audit_events SET name = '{tampered_name}' WHERE name = 'legacy.first'"
+        ),
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    match build_audit_pipeline(std::sync::Arc::clone(&pool)).await {
+        Err(AuditError::Query(msg)) => {
+            assert_eq!(msg, "ambiguous persisted audit chain");
+            assert!(!msg.contains(tampered_name));
+        }
+        _ => panic!("tampered legacy row did not produce the redacted query error"),
+    }
+
+    pool.execute_async(
+        "DELETE FROM vaelx_audit_events",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    // Both children are individually valid and share a non-genesis predecessor.
+    let fork = record("legacy.fork", 104, 3);
+    let fork_hash = legacy_hash(&a_hash, &fork);
+    for (row, prev, hash) in [
+        (&a, GENESIS_CHAIN_HASH, a_hash.as_str()),
+        (&b, a_hash.as_str(), b_hash.as_str()),
+        (&fork, a_hash.as_str(), fork_hash.as_str()),
+    ] {
+        insert_legacy(&pool, row, prev, hash).await;
+    }
+    assert!(
+        build_audit_pipeline(std::sync::Arc::clone(&pool))
+            .await
+            .is_err()
+    );
+
+    pool.execute_async(
+        "DELETE FROM vaelx_audit_events",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    // A fresh v1 genesis cannot coexist with an injected legacy genesis.
+    let v1 = build_audit_pipeline(std::sync::Arc::clone(&pool))
+        .await
+        .unwrap();
+    v1.emit(AuditRecord::new("v1.genesis")).await.unwrap();
+    v1.flush().await.unwrap();
+    drop(v1);
+    assert!(
+        build_audit_pipeline(std::sync::Arc::clone(&pool))
+            .await
+            .is_ok()
+    );
+    insert_legacy(&pool, &a, GENESIS_CHAIN_HASH, &a_hash).await;
+    assert!(
+        build_audit_pipeline(std::sync::Arc::clone(&pool))
+            .await
+            .is_err()
+    );
+
+    pool.execute_async(
+        "DELETE FROM vaelx_audit_events",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    // Seed two independent v1 writers from different valid legacy epoch tips.
+    insert_legacy(&pool, &a, GENESIS_CHAIN_HASH, &a_hash).await;
+    let first = build_audit_pipeline(std::sync::Arc::clone(&pool))
+        .await
+        .unwrap();
+    insert_legacy(&pool, &c, GENESIS_CHAIN_HASH, &c_hash).await;
+    let second = build_audit_pipeline(std::sync::Arc::clone(&pool))
+        .await
+        .unwrap();
+    first.emit(AuditRecord::new("v1.first.tip")).await.unwrap();
+    first.flush().await.unwrap();
+    second
+        .emit(AuditRecord::new("v1.second.tip"))
+        .await
+        .unwrap();
+    second.flush().await.unwrap();
+    drop(first);
+    drop(second);
+    let sink = vaelx_audit_sink_dbapi::DbapiAuditSink::new(std::sync::Arc::clone(&pool))
+        .with_table("vaelx_audit_events")
+        .unwrap();
+    let rows = sink.query(&AuditQuery::new()).await.unwrap().items;
+    for (name, expected) in [("v1.first.tip", &a_hash), ("v1.second.tip", &c_hash)] {
+        let row = rows.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(
+            row.metadata["chain_prev_hash"].as_str(),
+            Some(expected.as_str())
+        );
+    }
+    assert!(
+        build_audit_pipeline(std::sync::Arc::clone(&pool))
+            .await
+            .is_err()
+    );
+
+    pool.execute_async(
+        "DELETE FROM vaelx_audit_events",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    // A valid v1 chain anchored at the older tip cannot coexist with a newer epoch.
+    insert_legacy(&pool, &a, GENESIS_CHAIN_HASH, &a_hash).await;
+    insert_legacy(&pool, &b, &a_hash, &b_hash).await;
+    let old_tip = build_audit_pipeline(std::sync::Arc::clone(&pool))
+        .await
+        .unwrap();
+    old_tip.emit(AuditRecord::new("v1.old.tip")).await.unwrap();
+    old_tip.flush().await.unwrap();
+    drop(old_tip);
+    assert!(
+        build_audit_pipeline(std::sync::Arc::clone(&pool))
+            .await
+            .is_ok()
+    );
+    insert_legacy(&pool, &c, GENESIS_CHAIN_HASH, &c_hash).await;
+    assert!(build_audit_pipeline(pool).await.is_err());
+}
+
 struct Client {
     app: Router,
     session: String,
