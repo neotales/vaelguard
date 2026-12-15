@@ -22,6 +22,26 @@ recognized PEM or OpenSSH private-key header; `certificate` for a PEM
 certificate that is not a login; otherwise `secret`. A failed recognition is
 not guessed into `key`.
 
+## Mark 2 mapping
+
+- `KdbxEntry::secret_type()` maps an entry to a Mark 2 template type
+  (`login`, `api_key`, `ssh`, `wifi`, `database`, `credit_card`,
+  `bank_account`, `ssn`; default `login`). Precedence: explicit
+  `type=`/`secret_type=`/`kind=` tag hint, private-key payload or SSH fields,
+  credit-card fields (`cvv`/`exp`), bank fields (`routing`/`iban`/...), SSN
+  fields or SSN-shaped password, Wi-Fi fields, database URL/host+port, then
+  API-key fields with no login material. Certificates (`kind() ==
+  Certificate`) belong to the Mark 2 Certs domain, not a secret template.
+- Tags stay raw on `KdbxEntry::tags` for lossless KDBX round-trip.
+  `mark2_tags()` / `convert_tags_to_mark2()` produce strict Mark 2
+  `key=value` tags: valid pairs convert cleanly, legacy bare tags map
+  explicitly to `kdbx=<tag>` and are listed in `legacy_bare_tags`, and
+  invalid or over-cap (64) tags are reported in `invalid_tags` /
+  `overflow_tags` — a bare tag never silently becomes a `vault_secret_tag`.
+- `KdbxCustomField::protected` preserves the KeePass inner-stream flag
+  (`encrypted()` is the Mark 2 alias: `true` = sealed storage). Export
+  honors the flag; unprotected non-UTF-8 byte fields are rejected.
+
 ## Secrets
 
 Passwords and attachments are `SecretBytes`. Notes and OTP URIs are

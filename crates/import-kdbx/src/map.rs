@@ -188,6 +188,293 @@ impl fmt::Display for KdbxItemKind {
     }
 }
 
+/// Maximum UTF-8 byte length of a Mark 2 tag key (`64`).
+pub const MAX_MARK2_TAG_KEY_BYTES: usize = 64;
+/// Maximum UTF-8 byte length of a Mark 2 tag value (`128`).
+pub const MAX_MARK2_TAG_VALUE_BYTES: usize = 128;
+/// Maximum number of strict `key=value` Mark 2 tags per secret (`64`).
+pub const MAX_MARK2_TAGS_PER_SECRET: usize = 64;
+/// Tag key under which legacy bare `KeePass` tags are preserved by
+/// [`convert_tags_to_mark2`] (`bare` becomes `kdbx=bare`).
+pub const MARK2_LEGACY_TAG_KEY: &str = "kdbx";
+
+/// Mark 2 secret template type inferred for a `KeePass` entry.
+///
+/// This is the Mark 2 `vault_secret.secret_type` vocabulary (the seeded
+/// built-in templates other than `device`, which has no distinct `KeePass`
+/// shape and therefore maps to the default `login`). [`KdbxEntry::secret_type`]
+/// documents the deterministic inference precedence; [`Self::Login`] is the
+/// default for every entry that matches no more specific shape.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum KdbxSecretType {
+    /// Username/password/url login credentials (the default).
+    #[default]
+    Login,
+    /// A bare API key or access token with no login material.
+    ApiKey,
+    /// An SSH private key, optionally with passphrase/public-key fields.
+    Ssh,
+    /// A Wi-Fi network password (SSID is the leaf key).
+    Wifi,
+    /// Database credentials with host/port/type fields or a database URL.
+    Database,
+    /// A payment card (`cvv`/`exp`-shaped fields present).
+    CreditCard,
+    /// A bank account (`routing`/`iban`/`swift`/`account_type` present).
+    BankAccount,
+    /// A social security number (`dob` present or SSN-shaped value).
+    Ssn,
+}
+
+impl KdbxSecretType {
+    /// Every Mark 2 secret type this crate can infer, in template order.
+    pub const ALL: [Self; 8] = [
+        Self::Login,
+        Self::ApiKey,
+        Self::Ssh,
+        Self::Wifi,
+        Self::Database,
+        Self::CreditCard,
+        Self::BankAccount,
+        Self::Ssn,
+    ];
+
+    /// Stable Mark 2 `secret_type` string (`login`, `api_key`, ...).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Login => "login",
+            Self::ApiKey => "api_key",
+            Self::Ssh => "ssh",
+            Self::Wifi => "wifi",
+            Self::Database => "database",
+            Self::CreditCard => "credit_card",
+            Self::BankAccount => "bank_account",
+            Self::Ssn => "ssn",
+        }
+    }
+
+    /// Parse a Mark 2 `secret_type` string.
+    ///
+    /// Returns `None` for `device`, custom template identifiers, and every
+    /// other value this crate cannot represent; callers must fall back to
+    /// [`Self::Login`] instead of guessing.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "login" => Some(Self::Login),
+            "api_key" => Some(Self::ApiKey),
+            "ssh" => Some(Self::Ssh),
+            "wifi" => Some(Self::Wifi),
+            "database" => Some(Self::Database),
+            "credit_card" => Some(Self::CreditCard),
+            "bank_account" => Some(Self::BankAccount),
+            "ssn" => Some(Self::Ssn),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for KdbxSecretType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// One strict Mark 2 `key=value` tag (`vault_secret_tag` row).
+///
+/// The key is lowercase ASCII `[a-z0-9][a-z0-9._-]{0,63}` and the value is
+/// `1..=128` UTF-8 bytes with no controls. Bare tags without `=` are never
+/// represented by this type; see [`convert_tags_to_mark2`].
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct KdbxMark2Tag {
+    /// Tag key.
+    pub key: String,
+    /// Tag value (internal `=` characters are preserved).
+    pub value: String,
+}
+
+impl KdbxMark2Tag {
+    /// Validate and build a tag from already-split parts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KdbxImportError::Invalid`] on any key/value violation.
+    pub fn new(key: impl Into<String>, value: impl Into<String>) -> Result<Self, KdbxImportError> {
+        let tag = Self {
+            key: key.into(),
+            value: value.into(),
+        };
+        tag.validate()?;
+        Ok(tag)
+    }
+
+    /// Parse a strict `key=value` pair: split on the first `=`, trim both
+    /// sides, and validate. Bare tags without `=` are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KdbxImportError::Invalid`] for a bare tag or any key/value
+    /// violation. NFC validation of the value is performed by
+    /// `vaelguard-core::parse_tag_pair` at vault insert time.
+    pub fn parse_pair(raw: &str) -> Result<Self, KdbxImportError> {
+        let (key, value) = raw.split_once('=').ok_or(KdbxImportError::Invalid)?;
+        Self::new(key.trim(), value.trim())
+    }
+
+    /// Validate the tag key and value bounds and characters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KdbxImportError::Invalid`] on any violation.
+    pub fn validate(&self) -> Result<(), KdbxImportError> {
+        validate_mark2_tag_key(&self.key)?;
+        validate_mark2_tag_value(&self.value)
+    }
+
+    /// Canonical `key=value` rendering.
+    #[must_use]
+    pub fn as_pair(&self) -> String {
+        format!("{}={}", self.key, self.value)
+    }
+}
+
+impl fmt::Display for KdbxMark2Tag {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}={}", self.key, self.value)
+    }
+}
+
+/// Validate a Mark 2 tag key (`[a-z0-9][a-z0-9._-]{0,63}`, `1..=64` bytes).
+///
+/// # Errors
+///
+/// Returns [`KdbxImportError::Invalid`] on any violation.
+pub fn validate_mark2_tag_key(key: &str) -> Result<(), KdbxImportError> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_MARK2_TAG_KEY_BYTES
+        || !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        || !bytes[1..]
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+    {
+        return Err(KdbxImportError::Invalid);
+    }
+    Ok(())
+}
+
+/// Validate a Mark 2 tag value (`1..=128` UTF-8 bytes, no controls).
+///
+/// # Errors
+///
+/// Returns [`KdbxImportError::Invalid`] on any violation.
+pub fn validate_mark2_tag_value(value: &str) -> Result<(), KdbxImportError> {
+    if value.is_empty()
+        || value.len() > MAX_MARK2_TAG_VALUE_BYTES
+        || value.chars().any(char::is_control)
+    {
+        return Err(KdbxImportError::Invalid);
+    }
+    Ok(())
+}
+
+/// Result of converting raw `KeePass` tags to strict Mark 2 `key=value` tags.
+///
+/// Nothing is dropped silently: every input tag is accounted for in exactly
+/// one of `tags` (converted, deduplicated), `legacy_bare_tags` (bare tags
+/// additionally mapped to `kdbx=<tag>` and listed here with their original
+/// spelling), `invalid_tags` (tags that cannot become Mark 2 pairs), or
+/// `overflow_tags` (valid pairs beyond [`MAX_MARK2_TAGS_PER_SECRET`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KdbxTagConversion {
+    /// Strict Mark 2 pairs ready for `vault_secret_tag` (after the caller's
+    /// Mark 2 NFC re-validation at insert time).
+    pub tags: Vec<KdbxMark2Tag>,
+    /// Original bare `KeePass` tags (no `=`) that were mapped to
+    /// `kdbx=<tag>` pairs in `tags`.
+    pub legacy_bare_tags: Vec<String>,
+    /// Tags that are neither valid `key=value` pairs nor mappable bare tags.
+    pub invalid_tags: Vec<String>,
+    /// Valid pairs dropped only because `tags` reached the Mark 2 cap.
+    pub overflow_tags: Vec<String>,
+}
+
+impl KdbxTagConversion {
+    /// Whether every input tag converted cleanly (nothing invalid/overflow).
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.invalid_tags.is_empty() && self.overflow_tags.is_empty()
+    }
+}
+
+/// Convert raw `KeePass` tags to strict Mark 2 `key=value` tags.
+///
+/// - `key=value` pairs are split on the first `=`, trimmed, and validated
+///   against the Mark 2 tag grammar; internal `=` in the value is preserved.
+/// - Legacy bare tags (no `=`) are mapped explicitly to `kdbx=<tag>` so the
+///   `vault_secret_tag` table never receives a bare tag, and their original
+///   spelling is listed in [`KdbxTagConversion::legacy_bare_tags`].
+/// - Tags with an invalid key, an empty/oversized/control-bearing value, or
+///   a NUL byte are listed in `invalid_tags`; valid pairs past the
+///   [`MAX_MARK2_TAGS_PER_SECRET`] cap are listed in `overflow_tags`.
+///   Exact duplicate pairs are deduplicated (Mark 2 semantics).
+#[must_use]
+pub fn convert_tags_to_mark2(raw_tags: &[String]) -> KdbxTagConversion {
+    let mut conversion = KdbxTagConversion::default();
+    for raw in raw_tags {
+        if raw.contains('\0') {
+            conversion.invalid_tags.push(raw.clone());
+            continue;
+        }
+        let trimmed = raw.trim();
+        let (pair, is_bare) = if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim();
+            let value = value.trim();
+            if validate_mark2_tag_key(key).is_err() || validate_mark2_tag_value(value).is_err() {
+                conversion.invalid_tags.push(raw.clone());
+                continue;
+            }
+            (
+                KdbxMark2Tag {
+                    key: key.to_owned(),
+                    value: value.to_owned(),
+                },
+                false,
+            )
+        } else if validate_mark2_tag_value(trimmed).is_ok() {
+            (
+                KdbxMark2Tag {
+                    key: MARK2_LEGACY_TAG_KEY.to_owned(),
+                    value: trimmed.to_owned(),
+                },
+                true,
+            )
+        } else {
+            conversion.invalid_tags.push(raw.clone());
+            continue;
+        };
+        if conversion.tags.contains(&pair) {
+            continue;
+        }
+        if conversion.tags.len() >= MAX_MARK2_TAGS_PER_SECRET {
+            conversion.overflow_tags.push(raw.clone());
+            continue;
+        }
+        if is_bare {
+            conversion.legacy_bare_tags.push(raw.clone());
+        }
+        conversion.tags.push(pair);
+    }
+    conversion
+}
+
+/// Render Mark 2 tags back to raw `KeePass` tag strings (`key=value` each).
+#[must_use]
+pub fn kdbx_tags_from_mark2(tags: &[KdbxMark2Tag]) -> Vec<String> {
+    tags.iter().map(KdbxMark2Tag::as_pair).collect()
+}
+
 /// TOTP or HOTP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KdbxOtpKind {
@@ -250,6 +537,30 @@ pub struct KdbxCustomField {
     pub key: String,
     /// Field value.
     pub value: KdbxFieldValue,
+    /// `KeePass` inner-stream `Protected` flag from the source file.
+    ///
+    /// `true` maps to Mark 2 `storage = 'sealed'` (`encrypted`); `false`
+    /// maps to Mark 2 `storage = 'plain'`. Export preserves the flag.
+    pub protected: bool,
+}
+
+impl KdbxCustomField {
+    /// A custom field protected by the KDBX inner stream (secure default).
+    #[must_use]
+    pub fn new(key: impl Into<String>, value: KdbxFieldValue) -> Self {
+        Self {
+            key: key.into(),
+            value,
+            protected: true,
+        }
+    }
+
+    /// Mark 2 terminology for [`Self::protected`]: this field must be stored
+    /// sealed (`storage = 'sealed'`) rather than as a plaintext field row.
+    #[must_use]
+    pub const fn encrypted(&self) -> bool {
+        self.protected
+    }
 }
 
 impl fmt::Debug for KdbxCustomField {
@@ -258,6 +569,7 @@ impl fmt::Debug for KdbxCustomField {
             .debug_struct("KdbxCustomField")
             .field("key", &self.key)
             .field("value", &REDACTED)
+            .field("protected", &self.protected)
             .finish()
     }
 }
@@ -298,7 +610,10 @@ pub struct KdbxEntry {
     pub otp: Option<KdbxOtp>,
     /// Non-standard string fields.
     pub custom_fields: Vec<KdbxCustomField>,
-    /// Entry tags. A tag cannot contain `;`.
+    /// Raw `KeePass` tags, preserved verbatim for lossless KDBX round-trip.
+    /// A tag cannot contain `;`. Use [`Self::mark2_tags`] for the strict
+    /// Mark 2 `key=value` projection; bare tags are never silently treated
+    /// as Mark 2 pairs.
     pub tags: Vec<String>,
     /// Unix expiry, set only when `KeePass` expiry is enabled.
     pub expires_unix: Option<i64>,
@@ -350,6 +665,132 @@ impl KdbxEntry {
             return KdbxItemKind::Note;
         }
         KdbxItemKind::Secret
+    }
+
+    /// Mark 2 secret template type for this entry.
+    ///
+    /// Deterministic precedence (first match wins):
+    ///
+    /// 1. An explicit Mark 2 tag hint: a converted tag with key `type`,
+    ///    `secret_type`, or `kind` whose value parses as a
+    ///    [`KdbxSecretType`].
+    /// 2. [`KdbxSecretType::Ssh`]: any payload (password, notes, custom
+    ///    field, or attachment) starts with a recognized private-key
+    ///    header, or a `private_key`/`public_key`/`passphrase` custom
+    ///    field is present.
+    /// 3. [`KdbxSecretType::CreditCard`]: a `cvv`/`csv`/`exp` (or
+    ///    `card_number`) custom field is present.
+    /// 4. [`KdbxSecretType::BankAccount`]: a `routing`/`iban`/`swift`/
+    ///    `account_type`/`account_number` custom field is present.
+    /// 5. [`KdbxSecretType::Ssn`]: an `ssn`/`dob` custom field is present,
+    ///    or the password is SSN-shaped (`NNN-NN-NNNN`).
+    /// 6. [`KdbxSecretType::Wifi`]: an `ssid` custom field is present, or a
+    ///    security-type field names `WPA`/`WEP`/`Enterprise`.
+    /// 7. [`KdbxSecretType::Database`]: the URL scheme is a database
+    ///    scheme, both `host` and `port` custom fields are present, or a
+    ///    database-type field is present.
+    /// 8. [`KdbxSecretType::ApiKey`]: no username/URL login material, plus
+    ///    an `api_key`/`token`-shaped custom field.
+    /// 9. [`KdbxSecretType::Login`] (default).
+    ///
+    /// Custom-field keys are matched after ASCII-lowercasing and mapping
+    /// `-`/space to `_`. Certificates have no secret template: entries
+    /// whose [`Self::kind`] is [`KdbxItemKind::Certificate`] belong to the
+    /// Mark 2 Certs domain and must be routed there by the caller before
+    /// consulting this mapping.
+    #[must_use]
+    pub fn secret_type(&self) -> KdbxSecretType {
+        for tag in self.mark2_tags().tags {
+            if matches!(tag.key.as_str(), "type" | "secret_type" | "kind")
+                && let Some(secret_type) = KdbxSecretType::parse(&tag.value)
+            {
+                return secret_type;
+            }
+        }
+        if self.payloads().any(is_private_key)
+            || self.has_custom_field(&["private_key", "public_key", "passphrase"])
+        {
+            return KdbxSecretType::Ssh;
+        }
+        if self.has_custom_field(&["cvv", "csv", "exp", "card_number", "cardnumber"]) {
+            return KdbxSecretType::CreditCard;
+        }
+        if self.has_custom_field(&[
+            "routing",
+            "iban",
+            "swift",
+            "bic",
+            "account_type",
+            "account_number",
+            "bank_account",
+        ]) {
+            return KdbxSecretType::BankAccount;
+        }
+        if self.has_custom_field(&["ssn", "social_security", "social_security_number", "dob"])
+            || self
+                .password
+                .as_ref()
+                .is_some_and(|password| is_ssn_shaped(password.expose()))
+        {
+            return KdbxSecretType::Ssn;
+        }
+        if self.has_custom_field(&["ssid"]) || self.has_wifi_security_field() {
+            return KdbxSecretType::Wifi;
+        }
+        if is_database_url(&self.url)
+            || (self.has_custom_field(&["host"]) && self.has_custom_field(&["port"]))
+            || self.has_custom_field(&["database_type", "db_type", "dbtype", "db_engine"])
+        {
+            return KdbxSecretType::Database;
+        }
+        if self.username.is_empty()
+            && self.url.is_empty()
+            && self.has_custom_field(&[
+                "api_key",
+                "apikey",
+                "access_token",
+                "auth_token",
+                "secret_key",
+                "token",
+            ])
+        {
+            return KdbxSecretType::ApiKey;
+        }
+        KdbxSecretType::Login
+    }
+
+    /// Strict Mark 2 tag projection of [`Self::tags`]; see
+    /// [`convert_tags_to_mark2`] for how bare/invalid tags are reported.
+    #[must_use]
+    pub fn mark2_tags(&self) -> KdbxTagConversion {
+        convert_tags_to_mark2(&self.tags)
+    }
+
+    /// Replace the raw tags with the renderings of strict Mark 2 tags.
+    pub fn set_tags_from_mark2(&mut self, tags: &[KdbxMark2Tag]) {
+        self.tags = kdbx_tags_from_mark2(tags);
+    }
+
+    fn has_custom_field(&self, normalized_keys: &[&str]) -> bool {
+        self.custom_fields
+            .iter()
+            .any(|field| normalized_keys.contains(&normalized_field_key(&field.key).as_str()))
+    }
+
+    fn has_wifi_security_field(&self) -> bool {
+        self.custom_fields
+            .iter()
+            .filter(|field| {
+                matches!(
+                    normalized_field_key(&field.key).as_str(),
+                    "type" | "security_type" | "wifi_type" | "security"
+                )
+            })
+            .filter_map(|field| field.value.as_text())
+            .any(|text| {
+                let upper = text.trim().to_ascii_uppercase();
+                upper.starts_with("WPA") || upper.starts_with("WEP") || upper.contains("ENTERPRISE")
+            })
     }
 
     fn has_login_material(&self) -> bool {
@@ -455,8 +896,14 @@ pub struct KdbxItemMeta {
     pub url: String,
     /// Inferred kind.
     pub kind: KdbxItemKind,
-    /// Tags.
+    /// Inferred Mark 2 secret template type.
+    pub secret_type: KdbxSecretType,
+    /// Raw `KeePass` tags (verbatim).
     pub tags: Vec<String>,
+    /// Strict Mark 2 `key=value` tags converted from `tags` (bare tags are
+    /// present as `kdbx=<tag>` pairs; use [`KdbxEntry::mark2_tags`] for the
+    /// full conversion report including invalid/overflow tags).
+    pub mark2_tags: Vec<KdbxMark2Tag>,
     /// Unix expiry, if enabled.
     pub expires_unix: Option<i64>,
     /// Whether a password payload is present.
@@ -747,7 +1194,9 @@ fn meta_for(path: &str, entry: &KdbxEntry) -> KdbxItemMeta {
         username: entry.username.clone(),
         url: entry.url.clone(),
         kind: entry.kind(),
+        secret_type: entry.secret_type(),
         tags: entry.tags.clone(),
+        mark2_tags: entry.mark2_tags().tags,
         expires_unix: entry.expires_unix,
         has_password: entry
             .password
@@ -1113,6 +1562,14 @@ fn validate_entry(entry: &KdbxEntry) -> Result<(), KdbxImportError> {
         if field.value.len() > MAX_TEXT_BYTES {
             return Err(KdbxImportError::Limits);
         }
+        // An unprotected KDBX field is XML text; non-UTF-8 plaintext bytes
+        // cannot be represented without inner-stream protection.
+        if !field.protected
+            && matches!(field.value, KdbxFieldValue::Bytes(_))
+            && field.value.as_text().is_none()
+        {
+            return Err(KdbxImportError::Invalid);
+        }
     }
     for attachment in &entry.attachments {
         if attachment.name.is_empty()
@@ -1127,6 +1584,51 @@ fn validate_entry(entry: &KdbxEntry) -> Result<(), KdbxImportError> {
 
 fn is_reserved_key(key: &str) -> bool {
     RESERVED_KEYS.contains(&key)
+}
+
+/// Normalize a `KeePass` custom-field key for Mark 2 template matching:
+/// trim, ASCII-lowercase, and map `-`/space to `_`.
+fn normalized_field_key(key: &str) -> String {
+    key.trim()
+        .chars()
+        .map(|c| match c {
+            '-' | ' ' => '_',
+            _ => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// Whether `bytes` are exactly SSN-shaped (`NNN-NN-NNNN`, ASCII digits).
+fn is_ssn_shaped(bytes: &[u8]) -> bool {
+    bytes.len() == 11
+        && bytes[3] == b'-'
+        && bytes[6] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 3 || index == 6 || byte.is_ascii_digit())
+}
+
+/// Whether `url` carries a recognized database scheme.
+fn is_database_url(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    matches!(
+        scheme.trim().to_ascii_lowercase().as_str(),
+        "postgres"
+            | "postgresql"
+            | "mysql"
+            | "mariadb"
+            | "mssql"
+            | "sqlserver"
+            | "sqlite"
+            | "sqlite3"
+            | "mongodb"
+            | "mongodb+srv"
+            | "redis"
+            | "rediss"
+    )
 }
 
 fn is_private_key(bytes: &[u8]) -> bool {
@@ -1222,12 +1724,18 @@ fn map_entry(
     mapped.password = map_password(entry)?;
     mapped.notes = map_notes(entry)?;
     mapped.otp = otp;
-    mapped.tags = entry
-        .tags
-        .iter()
-        .filter(|tag| !tag.is_empty() && !tag.contains('\0') && !tag.contains(';'))
-        .cloned()
-        .collect();
+    // Fail closed rather than silently dropping a corrupt tag: the parser
+    // splits on ';' and normalizes, so an empty/NUL/';'-bearing tag here
+    // means malformed interchange data. Legacy *bare* tags are kept
+    // verbatim; Mark 2 conversion reports them explicitly.
+    let mut tags = Vec::with_capacity(entry.tags.len());
+    for tag in &entry.tags {
+        if tag.is_empty() || tag.contains('\0') || tag.contains(';') {
+            return Err(KdbxImportError::Malformed);
+        }
+        tags.push(tag.clone());
+    }
+    mapped.tags = tags;
     mapped.expires_unix = expiry_of(&entry.times)?;
     mapped.custom_fields = map_custom_fields(entry, mapped.otp.is_some())?;
     mapped.attachments = map_attachments(entry, pool, limits, used_binaries)?;
@@ -1328,6 +1836,7 @@ fn map_custom_fields(
         fields.push(KdbxCustomField {
             key: field.key().to_owned(),
             value: field_value(field)?,
+            protected: field.protected,
         });
     }
     Ok(fields)
@@ -1485,10 +1994,7 @@ fn write_entry(
         write_otp(&mut written, otp)?;
     }
     for field in &entry.custom_fields {
-        written.set_field(match &field.value {
-            KdbxFieldValue::Text(text) => protected_text(&field.key, text.as_str()),
-            KdbxFieldValue::Bytes(bytes) => protected_bytes(&field.key, bytes.expose()),
-        });
+        written.set_field(write_custom_field(field));
     }
     if entry.attachments.len() > MAX_ATTACHMENTS_PER_ENTRY {
         return Err(KdbxImportError::Limits);
@@ -1517,6 +2023,21 @@ fn write_otp(entry: &mut Entry, otp: &KdbxOtp) -> Result<(), KdbxImportError> {
     }
     entry.set_field(protected_text("otp", otp.uri.as_str()));
     Ok(())
+}
+
+/// Write one custom field honoring its `KeePass` `protected` flag: protected
+/// fields use the inner stream, plain fields are stored unprotected.
+fn write_custom_field(field: &KdbxCustomField) -> Field {
+    match (&field.value, field.protected) {
+        (KdbxFieldValue::Text(text), true) => protected_text(&field.key, text.as_str()),
+        (KdbxFieldValue::Bytes(bytes), true) => protected_bytes(&field.key, bytes.expose()),
+        (KdbxFieldValue::Text(text), false) => Field::new(field.key.clone(), text.as_str()),
+        (KdbxFieldValue::Bytes(bytes), false) => {
+            let mut written = Field::new(field.key.clone(), "");
+            written.value = ProtectedValue::from_bytes_unprotected(bytes.expose().to_vec());
+            written
+        }
+    }
 }
 
 fn protected_text(key: &str, value: &str) -> Field {

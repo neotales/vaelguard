@@ -4,6 +4,19 @@
 //! mounted `kdbx_disk` / `kdbx_db` / `kdbx_object` backends. It does not open a
 //! database, speak HTTP, or choose a vault cipher. Callers persist the bundle.
 //!
+//! # Mark 2 mapping
+//!
+//! `KeePass` entries map to Mark 2 secret template types via
+//! [`KdbxEntry::secret_type`] (`login`, `api_key`, `ssh`, `wifi`, `database`,
+//! `credit_card`, `bank_account`, `ssn`; default `login`). Raw `KeePass` tags
+//! stay verbatim on [`KdbxEntry::tags`] for lossless KDBX round-trip, while
+//! [`KdbxEntry::mark2_tags`] / [`convert_tags_to_mark2`] produce strict Mark 2
+//! `key=value` tags: valid pairs convert cleanly, legacy bare tags map
+//! explicitly to `kdbx=<tag>` and are listed separately, and invalid or
+//! over-cap tags are reported instead of silently corrupting
+//! `vault_secret_tag`. Custom fields preserve their `KeePass` `protected`
+//! flag (Mark 2 `encrypted`/`sealed` when `true`).
+//!
 //! Secret fields are `Zeroizing` buffers. Their `Debug` output is
 //! [`REDACTED`]. [`KdbxImportError`] is a closed category enum and never
 //! forwards `KeePass` diagnostic text.
@@ -33,7 +46,10 @@ pub use limits::{
 };
 pub use map::{
     KdbxAttachment, KdbxBundle, KdbxCustomField, KdbxEntry, KdbxFieldValue, KdbxGroup,
-    KdbxItemKind, KdbxItemMeta, KdbxOtp, KdbxOtpAlgorithm, KdbxOtpKind, SecretBytes, SecretText,
+    KdbxItemKind, KdbxItemMeta, KdbxMark2Tag, KdbxOtp, KdbxOtpAlgorithm, KdbxOtpKind,
+    KdbxSecretType, KdbxTagConversion, MARK2_LEGACY_TAG_KEY, MAX_MARK2_TAG_KEY_BYTES,
+    MAX_MARK2_TAG_VALUE_BYTES, MAX_MARK2_TAGS_PER_SECRET, SecretBytes, SecretText,
+    convert_tags_to_mark2, kdbx_tags_from_mark2, validate_mark2_tag_key, validate_mark2_tag_value,
 };
 pub use neotales_keepass::KdbxReadLimits;
 

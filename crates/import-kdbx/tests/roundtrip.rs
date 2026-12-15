@@ -8,8 +8,9 @@ use std::sync::{Mutex, MutexGuard};
 
 use vaelguard_import_kdbx::{
     KdbxAttachment, KdbxBundle, KdbxCredentialsInput, KdbxCustomField, KdbxEntry, KdbxFieldValue,
-    KdbxImportError, KdbxItemKind, KdbxOtp, KdbxOtpAlgorithm, KdbxOtpKind, REDACTED, SecretBytes,
-    SecretText, export_bytes, import_bytes, server_limits,
+    KdbxImportError, KdbxItemKind, KdbxMark2Tag, KdbxOtp, KdbxOtpAlgorithm, KdbxOtpKind,
+    KdbxSecretType, REDACTED, SecretBytes, SecretText, convert_tags_to_mark2, export_bytes,
+    import_bytes, kdbx_tags_from_mark2, server_limits,
 };
 
 const MASTER: &[u8] = b"test-master-password";
@@ -83,6 +84,7 @@ fn sample_bundle() -> KdbxBundle {
     login.custom_fields.push(KdbxCustomField {
         key: "token".to_owned(),
         value: KdbxFieldValue::Text(SecretText::new(CUSTOM)),
+        protected: true,
     });
     login.attachments.push(KdbxAttachment {
         name: "note.txt".to_owned(),
@@ -100,6 +102,7 @@ fn sample_bundle() -> KdbxBundle {
     secret.custom_fields.push(KdbxCustomField {
         key: "blob".to_owned(),
         value: KdbxFieldValue::Text(SecretText::new(CUSTOM)),
+        protected: false,
     });
     bundle.upsert("Personal/scratch", secret).expect("secret");
 
@@ -378,6 +381,18 @@ fn assert_loaded(bundle: &KdbxBundle) {
             .map(|field| field.value.as_text()),
         Some(Some(CUSTOM))
     );
+    let token = login
+        .custom_fields
+        .iter()
+        .find(|field| field.key == "token")
+        .expect("token field");
+    assert!(token.protected && token.encrypted());
+    let blob = entry(bundle, "Personal/scratch")
+        .custom_fields
+        .first()
+        .expect("blob field");
+    assert!(!blob.protected && !blob.encrypted());
+    assert_eq!(login.secret_type(), KdbxSecretType::Login);
     assert_eq!(login.attachments[0].name, "note.txt");
     assert_eq!(login.attachments[0].bytes.expose(), ATTACHMENT);
     assert_redacted(&format!("{login:?}"));
@@ -413,10 +428,192 @@ fn assert_loaded(bundle: &KdbxBundle) {
         .expect("meta");
     assert!(login_meta.has_password);
     assert!(login_meta.has_otp);
+    assert_eq!(login_meta.secret_type, KdbxSecretType::Login);
+    assert_eq!(
+        login_meta.mark2_tags,
+        [
+            KdbxMark2Tag {
+                key: "kdbx".to_owned(),
+                value: "prod".to_owned(),
+            },
+            KdbxMark2Tag {
+                key: "kdbx".to_owned(),
+                value: "db".to_owned(),
+            },
+        ]
+    );
     assert_eq!(login_meta.custom_field_keys, ["token"]);
     assert_eq!(login_meta.attachment_names, ["note.txt"]);
     assert_no_secrets(&format!("{login_meta:?}"));
     assert!(!format!("{meta:?}").contains("roundtrip-password-secret"));
+}
+
+fn entry_with_fields(title: &str, fields: &[(&str, &str)]) -> KdbxEntry {
+    let mut entry = KdbxEntry::new(title);
+    entry.id = id(20);
+    for (key, value) in fields {
+        entry.custom_fields.push(KdbxCustomField::new(
+            (*key).to_owned(),
+            KdbxFieldValue::Text(SecretText::new(*value)),
+        ));
+    }
+    entry
+}
+
+#[test]
+fn mark2_secret_type_inference_matches_templates() {
+    // Default login and explicit tag hint (bare tag is not a hint).
+    let mut plain = KdbxEntry::new("plain");
+    plain.password = Some(SecretBytes::from_slice(b"pw"));
+    assert_eq!(plain.secret_type(), KdbxSecretType::Login);
+    plain.tags = vec!["credit_card".to_owned()];
+    assert_eq!(plain.secret_type(), KdbxSecretType::Login);
+    plain.tags = vec!["type=credit_card".to_owned()];
+    assert_eq!(plain.secret_type(), KdbxSecretType::CreditCard);
+    assert_eq!(KdbxSecretType::CreditCard.as_str(), "credit_card");
+    assert_eq!(KdbxSecretType::parse("device"), None);
+    assert_eq!(KdbxSecretType::default(), KdbxSecretType::Login);
+
+    // API key: token-shaped field, no username/url login material.
+    let mut api = entry_with_fields("svc", &[("token", "fixture-token")]);
+    api.password = Some(SecretBytes::from_slice(b"fixture-key"));
+    assert_eq!(api.secret_type(), KdbxSecretType::ApiKey);
+    api.username = "ada".to_owned();
+    assert_eq!(api.secret_type(), KdbxSecretType::Login);
+
+    // SSH: private-key payload wins over the login shape.
+    let mut ssh = KdbxEntry::new("deploy");
+    ssh.password = Some(SecretBytes::from_slice(PEM_KEY.as_bytes()));
+    assert_eq!(ssh.secret_type(), KdbxSecretType::Ssh);
+    let ssh_fields = entry_with_fields("deploy2", &[("passphrase", "fixture")]);
+    assert_eq!(ssh_fields.secret_type(), KdbxSecretType::Ssh);
+
+    // Wi-Fi / database / card / bank / SSN template shapes.
+    assert_eq!(
+        entry_with_fields("home", &[("type", "WPA3")]).secret_type(),
+        KdbxSecretType::Wifi
+    );
+    let mut db = entry_with_fields("orders", &[("host", "db.internal"), ("port", "5432")]);
+    db.username = "ada".to_owned();
+    assert_eq!(db.secret_type(), KdbxSecretType::Database);
+    let mut db_url = KdbxEntry::new("orders2");
+    db_url.url = "postgres://db.internal/app".to_owned();
+    assert_eq!(db_url.secret_type(), KdbxSecretType::Database);
+    assert_eq!(
+        entry_with_fields("card", &[("cvv", "123"), ("exp", "2030-01")]).secret_type(),
+        KdbxSecretType::CreditCard
+    );
+    assert_eq!(
+        entry_with_fields("acct", &[("routing", "021000021"), ("iban", "fixture")]).secret_type(),
+        KdbxSecretType::BankAccount
+    );
+    assert_eq!(
+        entry_with_fields("person", &[("dob", "1990-01-01")]).secret_type(),
+        KdbxSecretType::Ssn
+    );
+    let mut ssn = KdbxEntry::new("person2");
+    ssn.password = Some(SecretBytes::from_slice(b"123-45-6789"));
+    assert_eq!(ssn.secret_type(), KdbxSecretType::Ssn);
+}
+
+#[test]
+fn mark2_tag_conversion_is_explicit_and_lossless_reported() {
+    let conversion = convert_tags_to_mark2(&[
+        "env=prod".to_owned(),
+        "region = eu=west".to_owned(),
+        "legacy".to_owned(),
+        " legacy ".to_owned(),
+        "env=prod".to_owned(),
+        "Env=Prod".to_owned(),
+        "empty=".to_owned(),
+        "bare ".to_owned(),
+    ]);
+    assert_eq!(
+        conversion.tags,
+        [
+            KdbxMark2Tag {
+                key: "env".to_owned(),
+                value: "prod".to_owned(),
+            },
+            KdbxMark2Tag {
+                key: "region".to_owned(),
+                value: "eu=west".to_owned(),
+            },
+            KdbxMark2Tag {
+                key: "kdbx".to_owned(),
+                value: "legacy".to_owned(),
+            },
+            KdbxMark2Tag {
+                key: "kdbx".to_owned(),
+                value: "bare".to_owned(),
+            },
+        ]
+    );
+    assert_eq!(conversion.legacy_bare_tags, ["legacy", "bare "]);
+    assert_eq!(conversion.invalid_tags, ["Env=Prod", "empty="]);
+    assert_eq!(conversion.overflow_tags, [] as [String; 0]);
+    assert!(!conversion.is_clean());
+    assert_eq!(
+        kdbx_tags_from_mark2(&conversion.tags),
+        ["env=prod", "region=eu=west", "kdbx=legacy", "kdbx=bare"]
+    );
+    assert_eq!(
+        KdbxMark2Tag::parse_pair("bare"),
+        Err(KdbxImportError::Invalid)
+    );
+
+    // Oversized values and the 64-pair Mark 2 cap are reported, not dropped.
+    let bad = convert_tags_to_mark2(&[format!("env={}", "x".repeat(129))]);
+    assert_eq!(bad.tags, [] as [KdbxMark2Tag; 0]);
+    assert_eq!(bad.invalid_tags.len(), 1);
+    let many: Vec<String> = (0..70).map(|i| format!("k{i}=v")).collect();
+    let capped = convert_tags_to_mark2(&many);
+    assert_eq!(capped.tags.len(), 64);
+    assert_eq!(capped.overflow_tags.len(), 6);
+    assert!(!capped.is_clean());
+
+    // Clean pairs convert cleanly.
+    let clean = convert_tags_to_mark2(&["env=prod".to_owned()]);
+    assert!(clean.is_clean());
+}
+
+#[test]
+fn custom_field_protected_flag_round_trips() {
+    let _guard = kdf_lock();
+    let creds = KdbxCredentialsInput::password_only(MASTER);
+    let mut bundle = KdbxBundle::new("Flags");
+    let mut flags_entry = KdbxEntry::new("flags");
+    flags_entry.id = id(30);
+    flags_entry.password = Some(SecretBytes::from_slice(PASSWORD));
+    flags_entry.custom_fields.push(KdbxCustomField {
+        key: "sealed-note".to_owned(),
+        value: KdbxFieldValue::Text(SecretText::new(CUSTOM)),
+        protected: true,
+    });
+    flags_entry.custom_fields.push(KdbxCustomField {
+        key: "plain-note".to_owned(),
+        value: KdbxFieldValue::Text(SecretText::new("plain-fixture")),
+        protected: false,
+    });
+    bundle.upsert("flags", flags_entry).expect("upsert");
+    let bytes = export_bytes(&bundle, &creds).expect("export");
+    let loaded = import_bytes(&bytes, &creds, &server_limits()).expect("import");
+    let loaded = entry(&loaded, "flags");
+    let sealed = loaded
+        .custom_fields
+        .iter()
+        .find(|field| field.key == "sealed-note")
+        .expect("sealed field");
+    assert!(sealed.protected && sealed.encrypted());
+    assert_eq!(sealed.value.as_text(), Some(CUSTOM));
+    let plain = loaded
+        .custom_fields
+        .iter()
+        .find(|field| field.key == "plain-note")
+        .expect("plain field");
+    assert!(!plain.protected && !plain.encrypted());
+    assert_eq!(plain.value.as_text(), Some("plain-fixture"));
+    assert_redacted(&format!("{loaded:?}"));
 }
 
 fn entry_by_title<'a>(bundle: &'a KdbxBundle, title: &str) -> &'a KdbxEntry {
