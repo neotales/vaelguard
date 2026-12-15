@@ -68,7 +68,7 @@ pub trait VaultSessionProvider: Send + Sync {
 /// Dialect-aware wrapper over [`VaultWriteSession`].
 ///
 /// Query ASTs render directly to native bindings. Raw SQL exceptions use portable
-/// indexed `?1`, `?2`, … bindings because alpha.4 rejects bare `?` on PostgreSQL.
+/// indexed `?1`, `?2`, … bindings because 0.1.1 rejects bare `?` on PostgreSQL.
 pub struct DialectSession {
     dialect: SqlDialect,
     inner: Box<dyn VaultWriteSession>,

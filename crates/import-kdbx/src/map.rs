@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use neotales_keepass::{
-    Attachment, AutoType, BinaryPool, CustomData, Entry, Field, Group, KdbxColor, KdbxReadLimits,
-    KdbxTimestamp, KdbxUuid, KeePassDatabase, KeePassTimes, KeePassXcOtp, OtpAlgorithm, OtpDigits,
-    OtpKind, OtpUri, ProtectedValue,
+    Attachment, BinaryPool, CustomData, Entry, Field, Group, KdbxReadLimits, KdbxTimestamp,
+    KdbxUuid, KeePassDatabase, KeePassTimes, KeePassXcOtp, OtpAlgorithm, OtpDigits, OtpKind,
+    OtpUri, ProtectedValue,
 };
 
 use crate::limits::{
@@ -1211,10 +1211,14 @@ fn map_entry(
     used_binaries: &mut u64,
 ) -> Result<KdbxEntry, KdbxImportError> {
     let otp = map_otp(entry);
-    let mut mapped = KdbxEntry::new(projected_text(entry, "Title", &entry.title)?);
+    let mut mapped = KdbxEntry::new(projected_text(
+        entry,
+        "Title",
+        entry.title().unwrap_or_default(),
+    )?);
     mapped.id = *entry.id.as_bytes();
-    mapped.username = projected_text(entry, "UserName", &entry.username)?;
-    mapped.url = projected_text(entry, "URL", &entry.url)?;
+    mapped.username = projected_text(entry, "UserName", entry.username().unwrap_or_default())?;
+    mapped.url = projected_text(entry, "URL", entry.url().unwrap_or_default())?;
     mapped.password = map_password(entry)?;
     mapped.notes = map_notes(entry)?;
     mapped.otp = otp;
@@ -1224,7 +1228,7 @@ fn map_entry(
         .filter(|tag| !tag.is_empty() && !tag.contains('\0') && !tag.contains(';'))
         .cloned()
         .collect();
-    mapped.expires_unix = expiry_of(&entry.times);
+    mapped.expires_unix = expiry_of(&entry.times)?;
     mapped.custom_fields = map_custom_fields(entry, mapped.otp.is_some())?;
     mapped.attachments = map_attachments(entry, pool, limits, used_binaries)?;
     Ok(mapped)
@@ -1244,10 +1248,13 @@ fn projected_text(entry: &Entry, key: &str, fallback: &str) -> Result<String, Kd
 }
 
 fn map_password(entry: &Entry) -> Result<Option<SecretBytes>, KdbxImportError> {
-    if entry.password.is_empty() {
+    let Some(password) = entry.password() else {
+        return Ok(None);
+    };
+    if password.is_empty() {
         return Ok(None);
     }
-    let revealed = entry.password.reveal_bytes().map_err(map_kdbx_error)?;
+    let revealed = password.reveal_bytes().map_err(map_kdbx_error)?;
     if revealed.is_empty() {
         return Ok(None);
     }
@@ -1264,10 +1271,13 @@ fn map_notes(entry: &Entry) -> Result<Option<SecretText>, KdbxImportError> {
             std::str::from_utf8(revealed.as_slice()).map_err(|_| KdbxImportError::Malformed)?;
         return Ok(Some(SecretText::new(text)));
     }
-    if entry.notes.is_empty() {
+    let Some(notes) = entry.notes() else {
+        return Ok(None);
+    };
+    if notes.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(SecretText::new(&entry.notes)))
+        Ok(Some(SecretText::new(notes)))
     }
 }
 
@@ -1279,26 +1289,26 @@ fn map_otp(entry: &Entry) -> Option<KdbxOtp> {
     let Ok(uri) = KeePassXcOtp::read_entry_fallback(entry) else {
         return None;
     };
-    let rendered = zeroize::Zeroizing::new(uri.to_string());
+    let rendered = uri.to_uri_string();
     Some(KdbxOtp {
-        kind: match uri.kind {
+        kind: match uri.kind() {
             OtpKind::Totp => KdbxOtpKind::Totp,
             OtpKind::Hotp => KdbxOtpKind::Hotp,
         },
-        algorithm: match uri.algorithm {
+        algorithm: match uri.algorithm() {
             OtpAlgorithm::Sha1 => KdbxOtpAlgorithm::Sha1,
             OtpAlgorithm::Sha256 => KdbxOtpAlgorithm::Sha256,
             OtpAlgorithm::Sha512 => KdbxOtpAlgorithm::Sha512,
         },
-        digits: match uri.digits {
+        digits: match uri.digits() {
             OtpDigits::Five => 5,
             OtpDigits::Six => 6,
             OtpDigits::Eight => 8,
         },
-        period: uri.period,
-        counter: uri.counter,
-        account: uri.account.clone(),
-        issuer: uri.issuer.clone(),
+        period: uri.period(),
+        counter: uri.counter(),
+        account: uri.account().to_owned(),
+        issuer: uri.issuer().map(str::to_owned),
         uri: SecretText::new(rendered.as_str()),
     })
 }
@@ -1308,15 +1318,15 @@ fn map_custom_fields(
     otp_parsed: bool,
 ) -> Result<Vec<KdbxCustomField>, KdbxImportError> {
     let mut fields = Vec::new();
-    for field in &entry.fields {
-        if is_standard_projection(&field.key) || (otp_parsed && is_otp_key(&field.key)) {
+    for field in entry.fields() {
+        if is_standard_projection(field.key()) || (otp_parsed && is_otp_key(field.key())) {
             continue;
         }
         if fields.len() >= MAX_CUSTOM_FIELDS {
             return Err(KdbxImportError::Limits);
         }
         fields.push(KdbxCustomField {
-            key: field.key.clone(),
+            key: field.key().to_owned(),
             value: field_value(field)?,
         });
     }
@@ -1348,14 +1358,15 @@ fn map_attachments(
         let Some(record) = pool.get(attachment.reference) else {
             return Err(KdbxImportError::Malformed);
         };
-        let len = u64::try_from(record.data.len()).unwrap_or(u64::MAX);
+        let revealed = record.reveal_bytes().map_err(|_| KdbxImportError::Crypto)?;
+        let len = u64::try_from(revealed.len()).unwrap_or(u64::MAX);
         *used_binaries = used_binaries.saturating_add(len);
         if *used_binaries > limits.max_binary_bytes {
             return Err(KdbxImportError::Limits);
         }
         attachments.push(KdbxAttachment {
             name: attachment.name.clone(),
-            bytes: SecretBytes::from_slice(&record.data),
+            bytes: SecretBytes::from_slice(revealed.as_slice()),
         });
     }
     Ok(attachments)
@@ -1369,11 +1380,15 @@ fn is_otp_key(key: &str) -> bool {
     OTP_FIELD_KEYS.contains(&key)
 }
 
-fn expiry_of(times: &KeePassTimes) -> Option<i64> {
+fn expiry_of(times: &KeePassTimes) -> Result<Option<i64>, KdbxImportError> {
     if times.expires_enabled {
-        Some(times.expires.unix_seconds())
+        times
+            .expires
+            .unix_seconds()
+            .map(Some)
+            .ok_or(KdbxImportError::Malformed)
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -1401,7 +1416,6 @@ fn empty_database(name: &str) -> KeePassDatabase {
     name.clone_into(&mut database.meta.name);
     database.meta.protect_password = true;
     database.meta.memory_protection = true;
-    database.can_save_losslessly = true;
     database
 }
 
@@ -1446,28 +1460,29 @@ fn write_entry(
 ) -> Result<Entry, KdbxImportError> {
     validate_entry(entry)?;
     let mut written = plain_entry(entry.id, entry.title.clone());
-    written.username.clone_from(&entry.username);
-    written.url.clone_from(&entry.url);
+    written.set_username_plaintext(entry.username.clone());
+    written.set_url_plaintext(entry.url.clone());
     written.tags.clone_from(&entry.tags);
     if let Some(expires) = entry.expires_unix {
-        written.times.expires = KdbxTimestamp::from_unix_seconds(expires);
+        let timestamp =
+            KdbxTimestamp::from_unix_seconds(expires).ok_or(KdbxImportError::Malformed)?;
+        written.times.expires = timestamp;
         written.times.expires_enabled = true;
     }
     if let Some(password) = &entry.password
         && !password.is_empty()
     {
-        let field = protected_bytes("Password", password.expose());
-        written.password = ProtectedValue::from_bytes_unprotected(password.expose().to_vec());
-        written.set_field(field);
+        written.set_password(ProtectedValue::from_bytes_unprotected(
+            password.expose().to_vec(),
+        ));
     }
     if let Some(notes) = &entry.notes
         && !notes.is_empty()
     {
-        notes.as_str().clone_into(&mut written.notes);
         written.set_field(protected_text("Notes", notes.as_str()));
     }
     if let Some(otp) = &entry.otp {
-        write_otp(&mut written, otp);
+        write_otp(&mut written, otp)?;
     }
     for field in &entry.custom_fields {
         written.set_field(match &field.value {
@@ -1484,7 +1499,9 @@ fn write_entry(
         if *used_binaries > limits.max_binary_bytes {
             return Err(KdbxImportError::Limits);
         }
-        let reference = pool.add(attachment.bytes.expose().to_vec(), true);
+        let reference = pool
+            .add_protected(attachment.bytes.expose().to_vec())
+            .map_err(|_| KdbxImportError::Crypto)?;
         written.attachments.push(Attachment {
             name: attachment.name.clone(),
             reference,
@@ -1493,30 +1510,21 @@ fn write_entry(
     Ok(written)
 }
 
-fn write_otp(entry: &mut Entry, otp: &KdbxOtp) {
+fn write_otp(entry: &mut Entry, otp: &KdbxOtp) -> Result<(), KdbxImportError> {
     if let Ok(uri) = OtpUri::parse(otp.uri.as_str()) {
-        KeePassXcOtp::write(entry, &uri);
-        return;
+        KeePassXcOtp::write(entry, &uri).map_err(|_| KdbxImportError::Crypto)?;
+        return Ok(());
     }
     entry.set_field(protected_text("otp", otp.uri.as_str()));
+    Ok(())
 }
 
 fn protected_text(key: &str, value: &str) -> Field {
-    Field {
-        key: key.to_owned(),
-        value: ProtectedValue::from_text(value),
-        protected: true,
-        protect_in_memory: false,
-    }
+    Field::from_protected(key, ProtectedValue::from_text(value))
 }
 
 fn protected_bytes(key: &str, value: &[u8]) -> Field {
-    Field {
-        key: key.to_owned(),
-        value: ProtectedValue::from_bytes_unprotected(value.to_vec()),
-        protected: true,
-        protect_in_memory: false,
-    }
+    Field::from_protected(key, ProtectedValue::from_bytes_unprotected(value.to_vec()))
 }
 
 fn next_synthetic_id(counter: &mut u128) -> [u8; 16] {
@@ -1547,26 +1555,7 @@ fn plain_group(name: impl Into<String>, id: [u8; 16]) -> Group {
 }
 
 fn plain_entry(id: [u8; 16], title: String) -> Entry {
-    Entry {
-        id: KdbxUuid::from_bytes(id),
-        title,
-        username: String::new(),
-        password: ProtectedValue::from_text(String::new()),
-        url: String::new(),
-        override_url: String::new(),
-        notes: String::new(),
-        icon_id: 0,
-        custom_icon_id: KdbxUuid::ZERO,
-        foreground_color: KdbxColor::empty(),
-        background_color: KdbxColor::empty(),
-        quality_check: None,
-        previous_parent_group_id: KdbxUuid::ZERO,
-        tags: Vec::new(),
-        times: KeePassTimes::default(),
-        fields: Vec::new(),
-        attachments: Vec::new(),
-        auto_type: AutoType::default(),
-        custom_data: CustomData::default(),
-        history: Vec::new(),
-    }
+    let mut entry = Entry::new(title);
+    entry.id = KdbxUuid::from_bytes(id);
+    entry
 }

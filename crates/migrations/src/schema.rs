@@ -1,9 +1,10 @@
 //! DB-agnostic Rust schema & table blueprint builder rendering dialect-native DDL across
 //! SQLite, PostgreSQL, MySQL, MariaDB, MSSQL, libSQL/Turso, and Cloudflare D1.
 //!
-//! Retained for vault migration compatibility: upstream schema alpha.4 lacks
-//! MySQL index prefixes and our partial-index fallback policy. See
-//! `server/SCHEMA.md` and `tests/upstream_schema.rs` before replacing this module.
+//! Upstream schema 0.1.1 ships `IndexColumn::prefix` and
+//! `PartialIndexFallback::DropPredicateNonUnique`. This local renderer remains
+//! to preserve frozen v1 vault migration SQL and ledger checksums across existing
+//! databases. See `server/SCHEMA.md` and `tests/upstream_schema.rs`.
 
 use std::fmt::Write as _;
 
@@ -106,7 +107,7 @@ impl CheckExpr {
                         Some(format!("(DATALENGTH({col}) / 2)"))
                     }
                 }
-                Dialect::ClickHouse => None,
+                _ => None,
             }
         };
         match self {

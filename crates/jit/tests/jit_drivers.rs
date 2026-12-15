@@ -1054,7 +1054,9 @@ fn role() -> SshRolePolicy {
 #[test]
 #[allow(clippy::too_many_lines)] // Keep each algorithm's full issuance contract together.
 fn real_ed25519_and_p256_vm_certificates_verify_and_narrow() {
-    use neotales_x509::ssh_cert::{CertificateType, verify_certificate};
+    use neotales_x509::ssh_cert::{
+        CertificateType, VerificationPolicy, verify_certificate_with_policy,
+    };
     for alg in [CaAlgorithm::Ed25519, CaAlgorithm::EcP256] {
         let ca = create_ssh_ca(alg, false).unwrap();
         let ca_public = ca.public_key.clone();
@@ -1075,34 +1077,30 @@ fn real_ed25519_and_p256_vm_certificates_verify_and_narrow() {
         assert_eq!(credential.expires_at, NOW + 600);
         assert_eq!(credential.serial, Some(42));
         let wire = credential.certificate.as_ref().unwrap();
-        verify_certificate(
-            wire,
-            CertificateType::User,
-            "alice",
-            NOW,
-            &["force-command", "source-address"],
-            &ca_public,
-        )
-        .unwrap();
+        let policy = VerificationPolicy::new(&ca_public, CertificateType::User, "alice", NOW)
+            .allow_force_command_for_caller_enforcement(true)
+            .client_ip("10.2.0.1".parse().unwrap());
+        verify_certificate_with_policy(wire, &policy).unwrap();
+        let disallowed_ip =
+            VerificationPolicy::new(&ca_public, CertificateType::User, "alice", NOW)
+                .allow_force_command_for_caller_enforcement(true)
+                .client_ip("192.0.2.1".parse().unwrap());
+        assert!(verify_certificate_with_policy(wire, &disallowed_ip).is_err());
         assert!(
-            verify_certificate(
+            verify_certificate_with_policy(
                 wire,
-                CertificateType::User,
-                "bob",
-                NOW,
-                &["force-command", "source-address"],
-                &ca_public
+                &VerificationPolicy::new(&ca_public, CertificateType::User, "bob", NOW)
+                    .allow_force_command_for_caller_enforcement(true)
+                    .client_ip("10.2.0.1".parse().unwrap())
             )
             .is_err()
         );
         assert!(
-            verify_certificate(
+            verify_certificate_with_policy(
                 wire,
-                CertificateType::User,
-                "alice",
-                NOW + 600,
-                &["force-command", "source-address"],
-                &ca_public
+                &VerificationPolicy::new(&ca_public, CertificateType::User, "alice", NOW + 600)
+                    .allow_force_command_for_caller_enforcement(true)
+                    .client_ip("10.2.0.1".parse().unwrap())
             )
             .is_err()
         );

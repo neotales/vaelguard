@@ -29,8 +29,7 @@ use vaelguard_store::SqlDialect;
 use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
 use vaelguard_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
-    FinishedSignIn, IntoFinishedSignIn, Policy, SignInOutcome, hash_password, token_digest,
-    verify_password,
+    FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };
 use vaelx_auth_core::{
     AuditEvent, AuthError, AuthStore, Id, MembershipStatus, SEEDED_ROLES, Timestamp,

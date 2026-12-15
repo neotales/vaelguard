@@ -160,8 +160,8 @@ mod tests {
             .expect("pool");
         let mut session = pool.acquire_async().await.expect("session");
         session
-            .execute_trusted_script_async(
-                "PRAGMA foreign_keys = ON; CREATE TABLE auth_user (id BLOB PRIMARY KEY);",
+            .execute_async(
+                "CREATE TABLE auth_user (id BLOB PRIMARY KEY)",
                 QueryOptions::new(),
             )
             .await

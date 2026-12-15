@@ -42,7 +42,7 @@ contain only dialect-specific opening, pool management, and wrapper code.
 - Public errors remain sanitized; `unsafe` code is forbidden.
 - Indexed parameter binding remains upstream-owned. The portable SQL canary
   scans shared engine and server sources, excluding dialect-native drivers.
-  See [binding compatibility](../../server/SCHEMA.md#portable-binding-compatibility-dbapi-alpha4).
+  See [binding compatibility](../../server/SCHEMA.md#portable-binding-compatibility-dbapi-011).
 
 ## Verification
 

@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 subtle = "2.6.1"
-tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 vaelguard-client = { path = "../client" }
 vaelguard-core = { path = "../core" }
@@ -31,7 +31,7 @@ zeroize.workspace = true
 libc = "0.2.191"
 
 [dev-dependencies]
-tempfile = "3.24"
+tempfile = "3.27"
 
 [lints]
 workspace = true

@@ -1404,6 +1404,29 @@ async fn api_key_scopes_dual_channel_origin_and_query_hardening() {
         .await;
     assert_eq!(st, StatusCode::CREATED, "{wildcard_key_body}");
     let wildcard_key: CreateApiKeyResponseDto = serde_json::from_str(&wildcard_key_body).unwrap();
+    let (st, manager_key_body) = owner
+        .req(
+            Method::POST,
+            "/api/v1/api-keys",
+            &json!({ "name": "manager", "scopes": ["keys:manage"] }).to_string(),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{manager_key_body}");
+    let manager_key: CreateApiKeyResponseDto = serde_json::from_str(&manager_key_body).unwrap();
+    let mut manager_client = TestClient::with_api_key(
+        router.clone(),
+        manager_key.key.as_secret().as_str().to_owned(),
+    );
+    for scope in ["*", "vault:admin"] {
+        let (st, body) = manager_client
+            .req(
+                Method::POST,
+                "/api/v1/api-keys",
+                &json!({ "name": "escalation", "scopes": [scope] }).to_string(),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    }
     let mut wildcard_client = TestClient::with_api_key(
         router.clone(),
         wildcard_key.key.as_secret().as_str().to_owned(),

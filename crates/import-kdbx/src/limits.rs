@@ -41,6 +41,8 @@ pub fn server_limits() -> KdbxReadLimits {
         max_decompressed_bytes: MAX_KDBX_INPUT_BYTES,
         max_xml_chars: MAX_KDBX_INPUT_BYTES,
         max_binary_bytes: MAX_KDBX_INPUT_BYTES,
+        max_binary_record_bytes: usize::try_from(MAX_KDBX_INPUT_BYTES)
+            .expect("input ceiling fits usize"),
         max_argon2_memory_kib: MAX_ARGON2_MEMORY_KIB,
         max_argon2_time: MAX_ARGON2_TIME,
         max_argon2_work_kib_passes: MAX_ARGON2_WORK_KIB_PASSES,

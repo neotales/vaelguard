@@ -74,7 +74,7 @@ impl DbExecutor for PoolExecutor {
             return Err(JitError::UnsupportedProvider);
         }
         for s in statements {
-            // DBAPI 0.0.0-alpha.4 owns/clones Value::Text at the transport boundary.
+            // DBAPI 0.1.1 owns/clones Value::Text at the transport boundary.
             // Domain owners remain zeroizing; see README for the upstream limitation.
             let parameters: Vec<_> = s
                 .parameters

@@ -1,15 +1,15 @@
-//! Executable compatibility boundaries for neotales-dbapi schema alpha.4.
+//! Executable compatibility boundaries for neotales-dbapi schema 0.1.1.
 //!
 //! Keep these canaries alongside the local vault renderer so a later upstream
 //! upgrade can make its removal an explicit, tested decision.
 
 use neotales_dbapi::query::Expr;
-use neotales_dbapi::schema::{ReferentialAction, SchemaBuilder};
+use neotales_dbapi::schema::{IndexColumn, PartialIndexFallback, ReferentialAction, SchemaBuilder};
 use neotales_dbapi::{Dialect, ErrorKind};
 use vaelguard_migrations::schema::PORTABLE_DIALECTS;
 
 #[test]
-fn upstream_partial_indexes_need_an_explicit_mysql_fallback() {
+fn upstream_partial_indexes_default_to_error_but_allow_explicit_mysql_fallback() {
     let plan = SchemaBuilder::new()
         .create("example", |table| {
             table.binary("tenant_id").length(16);
@@ -21,6 +21,17 @@ fn upstream_partial_indexes_need_an_explicit_mysql_fallback() {
                 .where_expr(Expr::raw("deleted_at IS NULL", vec![]));
         })
         .build();
+    let fallback_plan = SchemaBuilder::new()
+        .create("example", |table| {
+            table.string("slug").length(64);
+            table.string("deleted_at").nullable();
+            table
+                .unique(["slug"])
+                .name("example_live")
+                .where_expr(Expr::raw("deleted_at IS NULL", vec![]))
+                .partial_index_fallback(PartialIndexFallback::DropPredicateNonUnique);
+        })
+        .build();
     for dialect in PORTABLE_DIALECTS {
         let result = plan.to_script(dialect);
         if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
@@ -28,6 +39,15 @@ fn upstream_partial_indexes_need_an_explicit_mysql_fallback() {
                 result.expect_err("no fallback").kind(),
                 ErrorKind::Unsupported
             );
+            let fallback = fallback_plan
+                .to_script(dialect)
+                .expect("explicit non-unique fallback");
+            assert!(
+                fallback.contains("add index"),
+                "expected non-unique fallback SQL: {fallback}"
+            );
+            assert!(!fallback.contains("add unique"), "{fallback}");
+            assert!(!fallback.contains("where"), "{fallback}");
         } else {
             let sql = result.expect("filtered unique index");
             assert!(sql.contains("create unique index"));
@@ -37,19 +57,27 @@ fn upstream_partial_indexes_need_an_explicit_mysql_fallback() {
 }
 
 #[test]
-fn upstream_index_columns_cannot_encode_mysql_prefixes_as_names() {
-    let plan = SchemaBuilder::new()
+fn upstream_index_columns_support_prefixes_and_quote_raw_parenthesized_names() {
+    let prefix_plan = SchemaBuilder::new()
         .create("example", |table| {
             table.string("path").length(1024);
+            table
+                .index("path")
+                .columns([IndexColumn::new("path").prefix(255)]);
+        })
+        .build();
+    let raw_name_plan = SchemaBuilder::new()
+        .create("example", |table| {
+            table.string("path(255)").length(1024);
             table.index("path(255)");
         })
         .build();
-    // IndexColumn has only name and direction: parentheses are not a prefix API.
-    // They are safely quoted as part of the column name, not emitted as a prefix.
     for dialect in [Dialect::MySql, Dialect::MariaDb] {
-        let sql = plan.to_script(dialect).expect("quoted identifier");
-        assert!(sql.contains("`path(255)`"));
-        assert!(!sql.contains("`path`(255)"));
+        let sql = prefix_plan.to_script(dialect).expect("prefix syntax");
+        assert!(sql.contains("`path`(255)"));
+        let raw_sql = raw_name_plan.to_script(dialect).expect("quoted identifier");
+        assert!(raw_sql.contains("`path(255)`"));
+        assert!(!raw_sql.contains("`path`(255)"));
     }
 }
 

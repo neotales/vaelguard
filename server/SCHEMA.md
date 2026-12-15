@@ -1,7 +1,7 @@
 # Upstream schema compatibility
 
-Dependency baseline: DBAPI and migration **0.0.0-alpha.4**, auth **0.0.0-alpha.3**,
-audit and Laravel-DBAPI **0.0.0-alpha.2**.
+Dependency baseline: DBAPI and migration **0.1.1**, auth **0.1.0**,
+audit and Laravel-DBAPI **0.1.0**.
 
 ## Adoption and migration identity
 
@@ -43,10 +43,10 @@ SQLite/PostgreSQL defense-in-depth triggers are unchanged too.
 Bootstrap's SQLite-family user-ID check also requires blob storage explicitly:
 SQLite `BLOB` affinity alone permits text, whose `length()` counts characters.
 
-## Exact alpha.4 gaps and required application policy
+## Historical alpha.4 gaps and current schema policy
 
-These findings refer to the published `neotales-dbapi-0.0.0-alpha.4/src/schema/`
-sources, not an unreleased checkout. Compatibility canaries live in
+The findings below describe the published alpha.4 baseline only, not 0.1.1.
+Compatibility canaries live in
 `crates/migrations/tests/upstream_schema.rs`.
 
 1. **MySQL/MariaDB index column prefixes are missing.**
@@ -82,6 +82,13 @@ sources, not an unreleased checkout. Compatibility canaries live in
    adding prefix/fallback support, replacing the vault renderer requires frozen
    historical scripts and a forward-only migration strategy.
 
+DBAPI schema 0.1.1 supplies `IndexColumn::prefix(length)` for MySQL/MariaDB
+index prefixes and `PartialIndexFallback::DropPredicateNonUnique` for explicit
+partial-index fallback. The local vault renderer is retained to preserve frozen
+v1 vault migration SQL and ledger checksums across existing databases, not
+because these APIs are missing; the other alpha.4 findings are historical
+context, not claims about 0.1.1.
+
 The following are **supported**, not upstream gaps:
 
 - Composite primary keys (`primary`) and composite foreign keys
@@ -100,7 +107,7 @@ The following are **supported**, not upstream gaps:
   rather than upstream native `uuid()` and `timestamp()` representations.
 - Dialect-specific/custom SQL types and descending index columns.
 
-## Portable binding compatibility (DBAPI alpha.4)
+## Portable binding compatibility (DBAPI 0.1.1)
 
 Runtime store queries and bootstrap CRUD use upstream query ASTs/fluent builders.
 `Query::render(dialect)` emits native placeholders; the store wrappers pass its
@@ -109,18 +116,16 @@ Remaining raw store and auth SQL use static indexed `?1`, `?2`, … placeholders
 upstream `QueryOptions::indexed`, not an application SQL rewriter. The originally
 intended `QueryOptions::positional` path is blocked on PostgreSQL:
 
-- `neotales-dbapi-0.0.0-alpha.4/src/bind.rs::Compiler::handle_question`
-  rejects **every bare `?`** on PostgreSQL in full statements, including
+- PostgreSQL 0.1.1 still rejects **bare `?`** in full statements, including
   `SELECT ?` and
   `SELECT 1::bigint AS ok FROM (SELECT pg_advisory_xact_lock(?)) AS _l`.
   `bind::compile(sql, &Params::Positional(&[i64_parameter]), Dialect::Postgres)`
   returns `DbError { kind: InvalidArgument }`. The `::` cast is not the cause.
   Indexed mode compiles the corresponding `?1` statements to `$1` correctly.
-- `Compiler::handle_at` treats MSSQL local variables and procedure argument
-  names as named binds. `SELECT @r` and
-  `EXEC sp_getapplock @Resource = ?, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 5000`
-  fail with `InvalidArgument` in positional mode.
-  `Compiler::run` also intentionally rejects multi-statement input such as
+- MSSQL 0.1.1 supports single-statement T-SQL `@` variables and procedure
+  arguments. It also renders `UPDATE ... OUTPUT INSERTED` and targeted conflict
+  clauses where supported. The compiler intentionally rejects multi-statement
+  input such as
   `SELECT 1; SELECT 2`. Thus the two fixed
   `DECLARE @r INT; EXEC @r = sp_getapplock ...; SELECT CAST(@r AS BIGINT) AS ok`
    batches in bootstrap and role removal must remain native. Alongside rendered
@@ -133,7 +138,7 @@ PostgreSQL casts and binary `X'...'` literals. This is lexical compatibility
 coverage, not a substitute for live SQL execution. Multi-statement rejection is
 documented upstream policy, not a newly introduced migration bug.
 
-## Query builder adoption and alpha.4 gaps
+## Query builder adoption and 0.1.1 capabilities
 
 The published `src/query/{ast,fluent,render,dialect}.rs` APIs are the baseline.
 This adoption replaces 228 handwritten CRUD SQL templates across the store,
@@ -166,71 +171,53 @@ Standalone `Select::from_table` does **not** implicitly project `*`: use
 `InvalidArgument` (`EmptyProjection`). A production-source canary checks
 referenced/local select chains for explicit projections.
 
-Concrete expressiveness/capability gaps:
+DBAPI 0.1.1 ships `ConflictAction::DoUpdate { predicate, .. }` and
+`ConflictBuilder::{do_update_where, do_update_excluded_where}` for guarded
+upserts; `BinOp::IsNotDistinctFrom` / `Expr::is_not_distinct_from`; `CastType` /
+`Expr::cast`; and MSSQL `UPDATE ... OUTPUT INSERTED` plus targeted conflict
+rendering where supported. These capabilities do not mean all corresponding
+vaelguard call sites have migrated: existing raw SQL queries remain for
+historical alpha.4 stability and zero behavior drift. Advisory-lock statement
+builders remain unavailable, as do MySQL/MariaDB `UPDATE RETURNING` and
+targeted-conflict rendering.
 
-1. **MSSQL UPDATE output is missing.** `Update::returning("sync_seq").render(Dialect::Mssql)`
-   returns `DbError { kind: Unsupported }` in `render.rs::render_update`.
-   Unlike `INSERT`, `UPDATE` has no `OUTPUT INSERTED` translation. Sync sequence
-   bump and DEK rotation retain indexed raw MSSQL `UPDATE ... OUTPUT INSERTED`.
-   `Insert::returning` does support simple MSSQL columns via `OUTPUT INSERTED`;
-   do not report that as missing.
-2. **Conflict-update predicates are missing.** `ConflictBuilder::do_update`,
-   `Insert::on_conflict_do_update`, `OnConflict`, and
-   `ConflictAction::DoUpdate` carry assignments but no action `WHERE` predicate;
-   `render_insert_conflict` cannot emit one. This is an absent API, not a
-   render-time error. Guarded upserts for key slots, sync remotes, icons, passkey
-   indexes, key metadata, certificate metadata, and agent policies remain raw.
-   Removing their tenant/vault, immutable-field, or revocation predicates is
-   not an acceptable workaround.
-3. **No structured null-safe equality operator.** `Expr`/`BinOp` have no
-   `IS NOT DISTINCT FROM` operation. The guarded icon/agent-policy upserts
-   therefore also need raw null-safe equality. `Expr::raw` could represent the
-   fragment, but does not supply the missing conflict-action predicate API.
-4. **Targeted upserts are not portable automatically.**
-   `Insert::on_conflict(["id"]).do_update_excluded(["id"]).render(dialect)`
-   returns `Unsupported` for MySQL, MariaDB, and MSSQL. Explicit
-   `on_duplicate_key_update[_excluded]` exists for MySQL/MariaDB, but is
-   untargeted and does not preserve a chosen conflict key or guarded update
-   semantics. Existing checked select/update/insert fallbacks remain, now as
-   AST queries. This fail-closed behavior is intentional, not a renderer bug.
-5. **No index-hint AST.** `TableRef`/`Select` cannot express SQLite `INDEXED BY`.
+Other remaining gaps:
+
+1. **Targeted upserts are not portable automatically.** MySQL and MariaDB lack
+   targeted conflict rendering. Explicit `on_duplicate_key_update[_excluded]`
+   exists there, but is untargeted and does not preserve a chosen conflict key.
+   Existing checked select/update/insert fallbacks remain. This fail-closed
+   behavior is intentional, not a renderer bug.
+2. **No index-hint AST.** `TableRef`/`Select` cannot express SQLite `INDEXED BY`.
    Tag lookup now uses a shared portable join/filter AST and leaves index choice
    to the optimizer; it no longer sends SQLite-only hints to network databases.
-6. **No structured cast/advisory-lock statement API.** `Expr` has function calls
-   and trusted raw fragments but no cast node or dedicated lock statement.
-   PostgreSQL catalog probing (`to_regclass(...)::text`), PostgreSQL/MySQL audit
-   locks, and server bootstrap lock statements remain fixed dialect-native SQL.
+3. **No advisory-lock statement builder.** PostgreSQL catalog probing
+   (`to_regclass(...)::text`), PostgreSQL/MySQL audit locks, and server bootstrap
+   lock statements remain fixed dialect-native SQL. (Casts are supported by
+   `CastType` / `Expr::cast`.)
    SQLite PRAGMAs, transaction-control/maintenance statements, and raw test
    fixtures are not portable CRUD and remain native.
 
-`Update::returning` also returns `Unsupported` on MySQL/MariaDB (the engines do
-not support that UPDATE clause); those backends use AST update-then-select in the
-same transaction. No new silent-rendering bug was observed in the tested matrix.
+MSSQL `Update::returning` renders `OUTPUT INSERTED`. MySQL/MariaDB lack UPDATE
+RETURNING and targeted conflict rendering; those backends use AST
+update-then-select in the same transaction. Multi-statement T-SQL batches remain
+rejected fail-closed.
 
 ## Other API changes
 
-Comparing the previously locked sources with these published releases found no
-source changes in `vaelx-auth*`, `vaelx-laravel-auth`, `vaelx-audit*`, or
-`vaelx-laravel-dbapi`. `MigrationModule`, `MigrationRegistry`, and
-`DbapiConnectionConfig` already existed; alpha.2 does not add new helpers.
-No application API repair was required.
-
-DBAPI alpha.4 adds schema APIs and structured error metadata (driver, numeric
-code, SQLSTATE), plus `Authentication`, `Unavailable`, and `Server` error
-classification. Driver updates preserve this metadata and improve classification;
-MSSQL no longer classifies every unknown server error as a connection failure.
-Migration alpha.4 adds schema compilation APIs and schema error variants; the
-existing ledger hash and provider backends are unchanged.
+The 0.1.0/0.1.1 baseline includes `vaelx-audit::with_chained_sync_sink`;
+`vaelx-auth` adds `ApiKeys::allowed_scopes` and `AuthError::AuditDelivery`;
+`vaelx-laravel-resilience` adds `RateLimitDecision`; DBAPI adds
+`preflight_trusted_script`; `neotales-x509` adds `VerificationPolicy`; and
+`neotales-keepass` is at 0.1.0.
 
 ## Transitive dependency advisories
 
-- `rustls-pemfile 2.2.0` remains through `neotales-dbapi-tls alpha.4`:
-  **RUSTSEC-2025-0134 is not resolved** (unmaintained, no patched version).
-- `chrono 0.4.45` is absent from the native Linux graph but remains active for
-  the D1 Workers target: `chrono <- worker 0.9.0 <- neotales-dbapi-d1 alpha.4`.
-  `cargo tree --all-features --target all -i chrono` exposes that path.
-  **RUSTSEC-2026-0543 is not resolved**; it marks all chrono versions
-  unmaintained. Do not attribute its continued activation to libSQL or MSSQL.
+- `rustls-pemfile 2.2.0` and **RUSTSEC-2025-0134 are resolved/absent** from
+  root, desktop, and fuzz lockfiles.
+- `cargo-audit 0.22.2` reports **RUSTSEC-2026-0543** (chrono) as unmaintained
+  on root/fuzz; desktop reports chrono plus `zbus_names`, `zvariant`, and
+  `zvariant_derive` (**RUSTSEC-2026-0370..0372**).
 - `aws-lc-rs 1.19.0` / `aws-lc-sys 0.47.0` remain active through rustls feature
   unification, including `neotales-libsql` / hyper-rustls and the MSSQL driver.
   These releases do **not** remove aws-lc from the graph.
@@ -238,17 +225,14 @@ existing ledger hash and provider backends are unchanged.
   our policy uses `unmaintained = "workspace"`, not `"all"`. No ignore entries or
   security-policy relaxations were added.
 
-Cargo-audit 0.22.2 reports these two unmaintained warnings, with no known
-vulnerability errors for this lockfile. In particular, aws-lc's continued
+Cargo-audit 0.22.2 reports one unmaintained warning on root/fuzz and four on
+desktop, with no known vulnerability errors. In particular, aws-lc's continued
 presence is not itself a vulnerability finding.
 
 The separate desktop lockfile additionally reports existing unmaintained
-`zbus_names 4.3.5`, `zvariant 5.15.1`, and `zvariant_derive 5.15.1`
-(`RUSTSEC-2026-0371`, `RUSTSEC-2026-0370`, `RUSTSEC-2026-0372`). Those desktop
-dependencies were not changed by this update; its audit exits successfully
-with five allowed warnings, versus two for root/fuzz.
+`zbus_names`, `zvariant`, and `zvariant_derive` warnings in addition to chrono.
 
-## Cleanup verification (2026-12-09, Rust 1.100.0)
+## Historical cleanup verification (2026-12-09, Rust 1.100.0)
 
 - `cargo fmt --all`, formatting check, and `git diff --check`: passed.
 - Workspace clippy, all targets/all features, locked, `-D warnings`: passed.
@@ -266,14 +250,14 @@ with five allowed warnings, versus two for root/fuzz.
 - Astra reviewed parameter order, lock/transaction semantics, and bootstrap
   constraints; all named invariants hold after the SQLite blob-check fix.
 - Cargo-deny **0.22.3** and cargo-audit **0.22.2** passed using installed pinned
-  binaries because the Cargo shims were unconfigured. Audit retains the two
-  existing unmaintained warnings described above.
+  binaries because the Cargo shims were unconfigured. The audit warning count
+  here is historical; see the current advisory summary above.
 
 No `Migration::from_schema_plan` issue was observed. MariaDB, MSSQL, libSQL,
 and D1 received compilation coverage, not live-server validation.
 The DBAPI binding limitations and exact upstream functions are recorded above.
 
-## Dependency-update verification (2026-12-08, Rust 1.100.0)
+## Historical dependency-update verification (2026-12-08, Rust 1.100.0)
 
 | Gate | Result |
 | --- | --- |

@@ -462,15 +462,14 @@ async fn concurrent_sqlite_auth_and_audit(split: bool) {
                     .emit(AuditRecord::new("sqlite.concurrency.regression"))
                     .await
                     .unwrap();
-                // Force real background DbapiAuditSink writes during requests;
-                // do not depend on the default buffer's periodic flush timer.
-                pipeline.flush().await;
+                // Force synchronous chained-sink writes during requests.
+                pipeline.flush().await.unwrap();
             }
         });
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
-        built.audit_pipeline.flush().await;
+        built.audit_pipeline.flush().await.unwrap();
         let row = built
             .vault_state
             .auth_fetch_first(
@@ -751,22 +750,33 @@ async fn rotation_lifecycle(postgres_url: Option<String>) {
         ("user", CertificateType::User, CaAlgorithm::Ed25519),
         ("host", CertificateType::Host, CaAlgorithm::EcP256),
     ] {
-        let role = admin.req(Method::POST, &format!("/api/v1/ssh-ca/cas/{ssh_id}/roles"),
-            json!({"name":cert_type,"cert_type":cert_type,"ttl_secs":300,"max_ttl_secs":600,
-                "allowed_principals":["fixture"],"force_command":"true","source_address":"127.0.0.1/32"}), StatusCode::CREATED).await;
+        let role = admin
+            .req(
+                Method::POST,
+                &format!("/api/v1/ssh-ca/cas/{ssh_id}/roles"),
+                json!({"name":cert_type,"cert_type":cert_type,"ttl_secs":300,"max_ttl_secs":600,
+                "allowed_principals":["fixture"],
+                "force_command":(cert_type == "user").then_some("true"),
+                "source_address":(cert_type == "user").then_some("127.0.0.1/32")}),
+                StatusCode::CREATED,
+            )
+            .await;
         let public = create_ssh_ca(alg, false).unwrap();
         let signed = admin.req(Method::POST, &format!("/api/v1/ssh-ca/cas/{ssh_id}/sign"),
             json!({"role_id":role["id"],"public_key":public.public_key_line,"principals":["fixture"],"ttl_secs":120}), StatusCode::CREATED).await;
         let blob = STANDARD
             .decode(signed["cert_blob"].as_str().unwrap())
             .unwrap();
-        ssh_cert::verify_certificate(
+        ssh_cert::verify_certificate_with_policy(
             &blob,
-            verify_type,
-            "fixture",
-            signed["valid_after"].as_u64().unwrap(),
-            &["force-command", "source-address"],
-            &ca_wire,
+            &ssh_cert::VerificationPolicy::new(
+                &ca_wire,
+                verify_type,
+                "fixture",
+                signed["valid_after"].as_u64().unwrap(),
+            )
+            .allow_force_command_for_caller_enforcement(true)
+            .client_ip("127.0.0.1".parse().unwrap()),
         )
         .unwrap();
         ssh_serials.push(signed["serial"].as_u64().unwrap());

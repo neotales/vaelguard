@@ -142,11 +142,9 @@ async fn native_hits(
     // No nested pool acquisitions while this read transaction is held.
     let mut session = state.ext.pool.acquire_async().await.map_err(db)?;
     let transaction = session
-        .begin_async(TxOptions {
-            isolation: (state.ext.dialect == Dialect::Postgres)
-                .then_some(IsolationLevel::RepeatableRead),
-            read_only: None,
-        })
+        .begin_async(TxOptions::new().with_isolation(
+            (state.ext.dialect == Dialect::Postgres).then_some(IsolationLevel::RepeatableRead),
+        ))
         .await
         .map_err(db)?;
     let dialect = vaelguard_store::SqlDialect::from_dbapi(state.ext.dialect)

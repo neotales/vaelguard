@@ -58,12 +58,12 @@ ring = "0.17"
 webpki-roots = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11"
 subtle = "2.6"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54.2", features = ["macros", "net", "rt-multi-thread", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1"
@@ -92,7 +92,7 @@ zeroize.workspace = true
 neotales-x509.workspace = true
 rcgen = "0.14"
 rsa = "0.10.0"
-tempfile = "3.24"
+tempfile = "3.27"
 tower = { version = "0.5.3", features = ["util"] }
 
 [lints]

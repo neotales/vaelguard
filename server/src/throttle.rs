@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use neotales_notification_sinks::{AlertHandle, Severity};
 use serde_json::json;
 use vaelx_laravel_resilience::{
-    GcraRateLimiter, InMemoryRateLimitStore, RateLimit, TokioRateLimitSleeper,
+    GcraRateLimiter, InMemoryRateLimitStore, RateLimit, RateLimitDecision, TokioRateLimitSleeper,
 };
 
 use crate::audit::notify_security_event;
@@ -125,7 +125,7 @@ pub async fn gcra_rate_limit_middleware(
     let key = format!("vg:{bucket}:{client_ip}");
 
     match rl.limiter.attempt(&key, limit).await {
-        Ok(Ok(quota)) => {
+        Ok(RateLimitDecision::Allowed(quota)) => {
             let mut resp = next.run(request).await;
             let headers = resp.headers_mut();
             if let Ok(v) = HeaderValue::from_str(&quota.limit().to_string()) {
@@ -136,7 +136,7 @@ pub async fn gcra_rate_limit_middleware(
             }
             resp
         }
-        Ok(Err(too_many)) => {
+        Ok(RateLimitDecision::Denied(too_many)) => {
             let retry_secs = too_many.retry_after().as_secs().max(1);
             notify_security_event(
                 &rl.alert_handle,
@@ -162,6 +162,17 @@ pub async fn gcra_rate_limit_middleware(
         }
         Err(_) => {
             // Fail closed on rate-limit store error.
+            let mut resp = (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "rate_limiter_unavailable" })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Ok(_) => {
+            // Unknown decisions fail closed rather than bypassing throttling.
             let mut resp = (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "rate_limiter_unavailable" })),

@@ -121,6 +121,20 @@ fn sample_bundle() -> KdbxBundle {
     bundle
 }
 
+#[test]
+fn export_rejects_expiry_outside_kdbx_timestamp_range() {
+    let _guard = kdf_lock();
+    let mut bundle = KdbxBundle::new("expiry");
+    let mut entry = KdbxEntry::new("invalid-expiry");
+    entry.expires_unix = Some(i64::MAX);
+    bundle.upsert("invalid-expiry", entry).expect("entry");
+
+    assert_eq!(
+        export_bytes(&bundle, &KdbxCredentialsInput::password_only(MASTER)),
+        Err(KdbxImportError::Malformed)
+    );
+}
+
 fn assert_kdbx4(bytes: &[u8]) {
     assert!(bytes.len() > 12);
     assert_eq!(&bytes[..4], &0x9aa2_d903_u32.to_le_bytes());

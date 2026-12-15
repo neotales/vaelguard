@@ -544,12 +544,14 @@ fn ssh_role(cert_type: SshCertType) -> SshRolePolicy {
             "permit-user-rc".into(),
             "permit-port-forwarding".into(),
         ],
-        force_command: Some("/usr/bin/true".into()),
-        source_address: Some("192.0.2.0/24,2001:db8::/32".into()),
+        force_command: (cert_type == SshCertType::User).then(|| "/usr/bin/true".into()),
+        source_address: (cert_type == SshCertType::User)
+            .then(|| "192.0.2.0/24,2001:db8::/32".into()),
     }
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn ssh_user_host_both_subject_and_ca_algorithms_self_verify() {
     for ca_alg in ALGORITHMS {
         let ca = create_ssh_ca(ca_alg, false).unwrap();
@@ -582,19 +584,22 @@ fn ssh_user_host_both_subject_and_ca_algorithms_self_verify() {
                 assert_eq!(parsed.subject_public_key_blob(), subject.public_key);
                 assert_eq!(parsed.valid_after(), 1000);
                 assert_eq!(parsed.valid_before(), 1600);
-                assert_eq!(parsed.force_command(), Some(b"/usr/bin/true".as_slice()));
-                assert_eq!(
-                    parsed.source_address(),
-                    Some(b"192.0.2.0/24,2001:db8::/32".as_slice())
-                );
+                if cert_type == SshCertType::User {
+                    assert_eq!(parsed.force_command(), Some(b"/usr/bin/true".as_slice()));
+                    assert_eq!(
+                        parsed.source_address(),
+                        Some(b"192.0.2.0/24,2001:db8::/32".as_slice())
+                    );
+                } else {
+                    assert_eq!(parsed.force_command(), None);
+                    assert_eq!(parsed.source_address(), None);
+                }
                 assert_eq!(parsed.extensions().len(), 3);
-                ssh_cert::verify_certificate(
+                ssh_cert::verify_certificate_with_policy(
                     &signed.blob,
-                    expected,
-                    "alice",
-                    1001,
-                    &["force-command", "source-address"],
-                    &ca.public_key,
+                    &ssh_cert::VerificationPolicy::new(&ca.public_key, expected, "alice", 1001)
+                        .allow_force_command_for_caller_enforcement(true)
+                        .client_ip("192.0.2.1".parse().unwrap()),
                 )
                 .unwrap();
                 assert!(
@@ -619,17 +624,19 @@ fn ssh_user_host_both_subject_and_ca_algorithms_self_verify() {
                     )
                     .is_err()
                 );
-                assert!(
-                    ssh_cert::verify_certificate(
-                        &signed.blob,
-                        expected,
-                        "alice",
-                        1001,
-                        &[],
-                        &ca.public_key
-                    )
-                    .is_err()
+                let without_critical_options = ssh_cert::verify_certificate(
+                    &signed.blob,
+                    expected,
+                    "alice",
+                    1001,
+                    &[],
+                    &ca.public_key,
                 );
+                if cert_type == SshCertType::User {
+                    assert!(without_critical_options.is_err());
+                } else {
+                    without_critical_options.unwrap();
+                }
                 let mut narrowed = req.clone();
                 narrowed.ttl_secs = 1;
                 let signed = sign_ssh_certificate(
@@ -689,6 +696,8 @@ fn ssh_policy_and_parser_fail_closed() {
     role.max_ttl_secs = 86_401;
     assert!(role.validate().is_err());
     role.cert_type = SshCertType::Host;
+    role.force_command = None;
+    role.source_address = None;
     assert!(role.validate().is_ok());
     role.max_ttl_secs = 604_801;
     assert!(role.validate().is_err());
@@ -698,6 +707,10 @@ fn ssh_policy_and_parser_fail_closed() {
     role = ssh_role(SshCertType::User);
     role.source_address = Some("192.0.2.0/33".into());
     assert!(sign(&role, &req, false).is_err());
+    for source in ["192.0.2.1/24", "192.0.2.0/+24"] {
+        role.source_address = Some(source.into());
+        assert!(role.validate().is_err(), "accepted invalid CIDR {source}");
+    }
     let ed = create_ssh_ca(CaAlgorithm::Ed25519, false).unwrap();
     r = req.clone();
     r.public_key = ed.public_key;

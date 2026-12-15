@@ -8,12 +8,69 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use neotales_dbapi::{QueryOptions, SqlitePool as _, Value};
+use neotales_dbapi::{Pool as _, QueryOptions, SqlitePool as _, Value};
 use vaelguard_core::{EncryptionMode, Id, PrincipalKind, StoreError, StoreKind, VaultStore};
 use vaelguard_seal::CipherId;
 use vaelguard_store::sqlite::{
     OpenOptions, RamSnapshot, RamSqlitePool, VaultSqlitePool, Vgdb1Persister, open_with_pool,
 };
+
+#[tokio::test]
+async fn ram_pool_trusted_script_preflight_enforces_sqlite_policy() {
+    let pool = RamSqlitePool::open_ram_new().await.expect("open_ram_new");
+    {
+        let session = pool.acquire_async().await.expect("acquire");
+        for forbidden in [
+            "BEGIN",
+            "ATTACH DATABASE 'other.db' AS other",
+            "DETACH DATABASE other",
+            "PRAGMA foreign_keys = OFF",
+            "PRAGMA journal_mode = WAL",
+        ] {
+            assert!(
+                session.preflight_trusted_script(forbidden).is_err(),
+                "accepted forbidden script: {forbidden}"
+            );
+        }
+        for valid in [
+            "CREATE TABLE preflight_test (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE first_table (id INTEGER); CREATE TABLE second_table (id INTEGER)",
+            "CREATE TABLE trigger_source (id INTEGER); \
+             CREATE TABLE trigger_log (id INTEGER); \
+             CREATE TRIGGER trigger_source_after_insert AFTER INSERT ON trigger_source \
+             BEGIN INSERT INTO trigger_log VALUES (NEW.id); END;",
+        ] {
+            session
+                .preflight_trusted_script(valid)
+                .expect("valid trusted script");
+        }
+    }
+    {
+        let mut session = pool.acquire_async().await.expect("acquire");
+        session
+            .execute_trusted_script_async(
+                "CREATE TABLE trigger_source (id INTEGER); \
+                 CREATE TABLE trigger_log (id INTEGER); \
+                 CREATE TRIGGER trigger_source_after_insert AFTER INSERT ON trigger_source \
+                 BEGIN INSERT INTO trigger_log VALUES (NEW.id); END;",
+                QueryOptions::new(),
+            )
+            .await
+            .expect("multi-statement trigger script");
+        session
+            .execute_async("INSERT INTO trigger_source VALUES (1)", QueryOptions::new())
+            .await
+            .expect("fire trigger");
+        assert_eq!(
+            session
+                .fetch_scalar_async("SELECT id FROM trigger_log", QueryOptions::new())
+                .await
+                .expect("trigger inserted log row"),
+            Value::I64(1)
+        );
+    }
+    pool.close_and_zeroize();
+}
 
 #[derive(Default)]
 struct CountingPersister {

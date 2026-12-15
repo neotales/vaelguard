@@ -47,7 +47,7 @@ impl SqlDialect {
             Dialect::Mssql => Some(Self::Mssql),
             Dialect::LibSql => Some(Self::LibSql),
             Dialect::D1 => Some(Self::D1),
-            Dialect::ClickHouse => None,
+            _ => None,
         }
     }
 

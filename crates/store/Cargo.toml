@@ -32,13 +32,13 @@ neotales-migration-sqlite = { workspace = true, optional = true }
 neotales-dbapi-postgres = { workspace = true, optional = true }
 neotales-migration-postgres = { workspace = true, optional = true }
 rusqlite = { version = "0.43.0", features = ["bundled", "serialize", "column_decltype"], optional = true }
-tokio = { version = "1.54.1", features = ["sync"], optional = true }
+tokio = { version = "1.54.2", features = ["sync"], optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
 syn = { version = "2.0.119", features = ["full", "visit"] }
-tempfile = "3.24"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tempfile = "3.27"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
 vaelx-auth = { workspace = true, features = ["apikeys", "email-signin"] }
 vaelx-auth-core.workspace = true
 vaelx-auth-store-sqlite.workspace = true

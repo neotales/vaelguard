@@ -9,10 +9,9 @@ does not require a database driver or a store.
 - `server`: portable vault, bootstrap, and secondary audit `MigrationModule`s.
   The upstream server/audit dependencies have default features disabled.
 
-Upstream `vaelx-laravel-dbapi` alpha.2 currently fails to compile with no driver
-features (type inference in `MigrationRegistry::inspect_module`). Server
-applications must explicitly enable their chosen upstream drivers, as the
-vaelguard server already does. No driver is enabled implicitly here.
+Upstream `vaelx-laravel-dbapi` 0.1.0 compiles without implicitly enabling
+drivers. Server applications must explicitly enable their chosen upstream
+drivers, as the vaelguard server already does.
 
 [`vaelguard-store`](../store/README.md) and the server re-export these definitions
 for compatibility. The store's `sqlite` and `postgres` features enable the matching

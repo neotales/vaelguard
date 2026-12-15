@@ -409,7 +409,7 @@ fn policy() -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_server_policy_search_backend_transfer_pki_and_jit() {
-    let s = Server::start().await;
+    let s = Box::pin(Server::start()).await;
     assert_eq!(s.json(&["server", "auth-mode"])["mode"], "standalone");
     let bearer = command(
         s.home.path(),

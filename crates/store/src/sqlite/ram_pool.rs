@@ -579,12 +579,11 @@ impl RamSqlitePool {
 
 impl Pool for RamSqlitePool {
     fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactions: true,
-            isolation_level: false,
-            read_only_transactions: false,
-            trusted_scripts: true,
-        }
+        Capabilities::new()
+            .with_transactions(true)
+            .with_isolation_level(false)
+            .with_read_only_transactions(false)
+            .with_trusted_scripts(true)
     }
 
     fn dialect(&self) -> Option<Dialect> {
@@ -861,6 +860,18 @@ impl RamSession {
 }
 
 impl Session for RamSession {
+    fn supports_schema_session_invalidation(&self) -> bool {
+        true
+    }
+
+    fn invalidate_schema_session(&mut self) {
+        self.invalidated = true;
+    }
+
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        preflight_ram_script(sql)
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Sqlite)
     }
@@ -909,8 +920,7 @@ impl Session for RamSession {
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
             prepare_script(&mut options)?;
-            check_sql(sql)?;
-            check_post_init_ram_sql(sql)?;
+            preflight_ram_script(sql)?;
             let res = self.dispatch_script(sql.to_owned(), false).await;
             if res.is_err() {
                 self.invalidated = true;
@@ -968,6 +978,10 @@ impl Drop for RamTransaction<'_> {
 }
 
 impl<'session> Transaction<'session> for RamTransaction<'session> {
+    fn preflight_trusted_script(&self, sql: &str) -> Result<(), DbError> {
+        preflight_ram_script(sql)
+    }
+
     fn dialect(&self) -> Option<Dialect> {
         Some(Dialect::Sqlite)
     }
@@ -1021,8 +1035,7 @@ impl<'session> Transaction<'session> for RamTransaction<'session> {
     ) -> DbFuture<'a, ()> {
         Box::pin(async move {
             prepare_script(&mut options)?;
-            check_sql(sql)?;
-            check_post_init_ram_sql(sql)?;
+            preflight_ram_script(sql)?;
             let res = self.session.dispatch_script(sql.to_owned(), true).await;
             if res.is_err() {
                 self.session.invalidated = true;
@@ -1597,6 +1610,15 @@ fn check_sql(sql: &str) -> Result<(), DbError> {
     }
 }
 
+fn preflight_ram_script(sql: &str) -> Result<(), DbError> {
+    check_sql(sql)?;
+    if sql.trim().is_empty() || sql.len() > MAX_RAM_SQLITE_BYTES {
+        return Err(DbError::new(ErrorKind::InvalidArgument));
+    }
+    neotales_dbapi::trusted_sql::preflight(sql, Dialect::Sqlite)?;
+    check_post_init_ram_sql(sql)
+}
+
 fn prepare_execute(options: &mut QueryOptions) -> Result<(), DbError> {
     options.prepare_execute_provider(PoolDefaults::default())?;
     check_timeout(options.provider_execute_options())
@@ -2144,6 +2166,7 @@ fn bind_parameters(statement: &mut Statement<'_>, parameters: &[Value]) -> Resul
                     .ok_or_else(|| DbError::new(ErrorKind::InvalidArgument))?;
                 statement.raw_bind_parameter(index, text)
             }
+            _ => return Err(DbError::new(ErrorKind::InvalidArgument)),
         };
         result.map_err(|e| map_sqlite_error(&e))?;
     }

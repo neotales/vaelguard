@@ -77,7 +77,7 @@ role. Do not grant roles that allow creating durable alternate credentials.
 Dropping principals does not necessarily terminate already-established sessions.
 No live-database compatibility claim is made by the offline recording tests.
 
-Domain secret allocations are zeroizing. DBAPI alpha.4's `Value::Text` owns and
+Domain secret allocations are zeroizing. DBAPI 0.1.1's `Value::Text` owns and
 clones ordinary text allocations; reqwest and serde also allocate internal
 transport/parser buffers. Those upstream allocations cannot be guaranteed
 zeroized by this crate. No password is interpolated into client-side SQL and

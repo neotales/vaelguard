@@ -98,7 +98,9 @@ pub(super) fn map_auth_error(err: AuthError) -> Response {
         AuthError::NotFound => fail(StatusCode::NOT_FOUND, "not_found"),
         AuthError::Invalid => fail(StatusCode::BAD_REQUEST, "invalid_input"),
         AuthError::Conflict => fail(StatusCode::CONFLICT, "conflict"),
-        AuthError::Store => fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        AuthError::Store | AuthError::AuditDelivery => {
+            fail(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
+        }
         AuthError::Unsupported => fail(StatusCode::NOT_IMPLEMENTED, "unsupported"),
     }
 }

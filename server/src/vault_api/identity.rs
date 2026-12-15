@@ -223,6 +223,9 @@ pub(super) async fn create_api_key(
     {
         return fail(StatusCode::BAD_REQUEST, "invalid_scope");
     }
+    if req.scopes.iter().any(|scope| !caller.has_scope(scope)) {
+        return fail(StatusCode::FORBIDDEN, "forbidden");
+    }
     let target_user_id = req.user_id.unwrap_or(caller.user_id);
     if target_user_id != caller.user_id && !caller.is_admin {
         return fail(StatusCode::FORBIDDEN, "forbidden");
@@ -270,6 +273,12 @@ pub(super) async fn create_api_key(
         email: String::new(),
     };
     let secret = match keys
+        .allowed_scopes(
+            ALLOWED_API_KEY_SCOPES
+                .iter()
+                .map(|&s| s.to_owned())
+                .collect(),
+        )
         .auditing(true)
         .audit_hook(Arc::new(VaelxAuditHook::new(Arc::clone(
             &state.audit_pipeline,
@@ -656,8 +665,8 @@ pub(super) async fn remove_member_role_tx(
                 }
             }
             SqlDialect::Mssql => {
-                // DBAPI alpha.4 rejects T-SQL variables, procedure argument names,
-                // and batches in portable modes. Bind this fixed batch natively.
+                // DBAPI accepts variables in single statements, but rejects batches.
+                // Bind this fixed batch natively.
                 let res = format!("vaelguard:role:{tenant_id}");
                 let Ok(Some(row)) = tx
                     .fetch_first_async(

@@ -10,7 +10,7 @@ publish = false
 vaelguard-core = { path = "../core" }
 vaelguard-seal = { path = "../seal" }
 rcgen = { version = "=0.14.12", features = ["zeroize", "x509-parser"] }
-neotales-x509 = "=0.0.0-alpha.6"
+neotales-x509.workspace = true
 zeroize.workspace = true
 getrandom = "0.4"
 base64.workspace = true

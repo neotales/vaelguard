@@ -27,8 +27,8 @@ vaelx-audit-sink-dbapi = { workspace = true, default-features = false, optional 
 [dev-dependencies]
 sha2 = "0.11"
 neotales-dbapi-sqlite.workspace = true
-tempfile = "3.24"
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tempfile = "3.27"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
 vaelx-laravel-dbapi = { workspace = true, default-features = false, features = ["sqlite"] }
 
 [lints]

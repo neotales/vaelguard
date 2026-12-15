@@ -44,7 +44,7 @@ pub(crate) fn env_secret(name: &str) -> Result<Zeroizing<String>, RemoteError> {
 }
 
 fn provider_error(e: neotales_vaults::Error) -> RemoteError {
-    let kind = e.kind;
+    let kind = e.kind();
     drop(e);
     match kind {
         neotales_vaults::ErrorKind::NotFound => RemoteError::NotFound,
@@ -97,16 +97,16 @@ impl ProviderSettings {
                 cfg.allow_http_loopback = self.allow_http_loopback;
                 Arc::new(neotales_vaults::azure::AzureDriver::new(cfg).map_err(provider_error)?)
             }
-            "gcp" => Arc::new(
-                neotales_vaults::gcp::GcpDriver::new(neotales_vaults::gcp::Config {
-                    vault: self.name.clone(),
-                    project: self.project.clone().ok_or(RemoteError::Invalid)?,
-                    endpoint: self.endpoint.clone(),
-                    token: token()?,
-                    allow_http_loopback: self.allow_http_loopback,
-                })
-                .map_err(provider_error)?,
-            ),
+            "gcp" => {
+                let config = neotales_vaults::gcp::Config::new(
+                    self.name.clone(),
+                    self.project.clone().ok_or(RemoteError::Invalid)?,
+                    token()?,
+                )
+                .with_endpoint(self.endpoint.clone())
+                .with_allow_http_loopback(self.allow_http_loopback);
+                Arc::new(neotales_vaults::gcp::GcpDriver::new(config).map_err(provider_error)?)
+            }
             "infisical" => Arc::new(
                 neotales_vaults::infisical::InfisicalDriver::new(
                     neotales_vaults::infisical::Config {
@@ -316,5 +316,23 @@ impl RemoteStore for NeotalesVaultsRemote {
             .map_err(provider_error)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_gcp_endpoint_is_rejected() {
+        let settings = ProviderSettings {
+            name: "test".into(),
+            provider: "gcp".into(),
+            endpoint: String::new(),
+            project: Some("test-project".into()),
+            credential_env: Some("HOME".into()),
+            ..ProviderSettings::default()
+        };
+        assert!(matches!(settings.client(), Err(RemoteError::Invalid)));
     }
 }

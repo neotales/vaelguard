@@ -47,10 +47,11 @@ expiry, nondefault sort, nondefault limit). Query/filter values are not audited.
 - **Envelope Encryption & KEK Lifecycle**: Wraps vault payloads in `VG01` envelopes via [`vaelguard-seal`](../crates/seal/README.md), supporting server KEK unlock (`VAELGUARD_VAULT_KEK` or `/api/v1/system/unlock`), atomic `rotate-kek`, idle `auto_lock_secs`, and M-of-N GF(256) Shamir quorum unlock.
 - **Host, Proxy & Header Hardening**: `host_allowlist`, GCRA `gcra_rate_limit_middleware`, `trusted_proxies`, and `security_headers` middleware wrap the full `app()` router.
 
-DBAPI/migration alpha.4 adds upstream schema plans. Bootstrap compiles and
+DBAPI/migration 0.1.1 provides upstream schema plans. Bootstrap compiles and
 executes a single pre-alpha v1 migration directly from its upstream schema plan
-across all seven dialects. Vault retains its renderer pending upstream index-prefix and
-fallback support. See [schema compatibility and exact upstream gaps](SCHEMA.md)
+across all seven dialects. Vault retains its renderer to preserve frozen v1 vault
+migration SQL and ledger checksums across existing databases. See
+[schema compatibility and exact upstream gaps](SCHEMA.md)
 for the dependency baseline, supported constraints, and transitive advisories.
 All migration definitions and dialect triggers are owned by
 [`vaelguard-migrations`](../crates/migrations/README.md), enabled here with its

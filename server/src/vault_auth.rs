@@ -27,6 +27,7 @@ use crate::audit::VaelxAuditHook;
 use crate::auth::{
     constant_time_eq, extend_session_if_sliding, origin_matches, resolve_session_readonly,
 };
+use crate::vault_api::ALLOWED_API_KEY_SCOPES;
 use crate::vault_state::VaultServerState;
 
 /// API key prefix used by `vaelguard-server`.
@@ -734,6 +735,14 @@ pub async fn vault_auth_middleware(
                         return fail_json(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
                     }
                 };
+                // vaelx-auth 0.1.0::ApiKeys::lookup does not consult allowed_scopes.
+                if api_key
+                    .scopes
+                    .iter()
+                    .any(|scope| !ALLOWED_API_KEY_SCOPES.contains(&scope.as_str()))
+                {
+                    return fail_json(StatusCode::UNAUTHORIZED, "unauthorized");
+                }
                 let user_id = api_key.user_id;
                 match auth.membership(state.tenant_id, user_id).await {
                     Ok(m) if m.status == MembershipStatus::Active => {}

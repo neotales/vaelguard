@@ -1,6 +1,6 @@
 use crate::{CaAlgorithm, KeyBytes, PkiError, crypto::Key};
 use base64::Engine;
-use neotales_x509::ssh_cert::{self, CertificateType};
+use neotales_x509::ssh_cert::{self, CertificateType, VerificationPolicy};
 use rcgen::PublicKeyData;
 
 const MAX_SSH: usize = 16_384;
@@ -71,6 +71,8 @@ impl SshRolePolicy {
                 .source_address
                 .as_ref()
                 .is_some_and(|s| !source_valid(s))
+            || (self.cert_type == SshCertType::Host
+                && (self.force_command.is_some() || self.source_address.is_some()))
         {
             return Err(PkiError::PolicyDenied);
         }
@@ -256,6 +258,7 @@ fn parse_public(input: &[u8]) -> Result<Public, PkiError> {
 /// # Errors
 /// Rejects invalid keys, widening principals, malformed policy, forbidden algorithms,
 /// oversized outputs, timestamp overflow, and any failed self-verification.
+#[allow(clippy::too_many_lines)]
 pub fn sign_ssh_certificate(
     ca_key_pkcs8: &[u8],
     ca_alg: CaAlgorithm,
@@ -341,17 +344,29 @@ pub fn sign_ssh_certificate(
     if out.len() > MAX_SSH {
         return Err(PkiError::Oversized);
     }
-    ssh_cert::parse_certificate(&out).map_err(|_| PkiError::InvalidCertificate)?;
+    let parsed = ssh_cert::parse_certificate(&out).map_err(|_| PkiError::InvalidCertificate)?;
+    if parsed.force_command() != role.force_command.as_deref().map(str::as_bytes)
+        || parsed.source_address() != role.source_address.as_deref().map(str::as_bytes)
+    {
+        return Err(PkiError::InvalidCertificate);
+    }
     for principal in &req.principals {
-        ssh_cert::verify_certificate(
-            &out,
-            role.cert_type.verified_type(),
-            principal,
-            now,
-            &["force-command", "source-address"],
-            &ca_wire,
-        )
-        .map_err(|_| PkiError::InvalidSignature)?;
+        let policy =
+            VerificationPolicy::new(&ca_wire, role.cert_type.verified_type(), principal, now)
+                .allow_force_command_for_caller_enforcement(role.force_command.is_some());
+        let policy = if let Some(source_address) = &role.source_address {
+            let address = source_address
+                .split(',')
+                .next()
+                .and_then(|cidr| cidr.split('/').next())
+                .and_then(|ip| ip.parse().ok())
+                .ok_or(PkiError::PolicyDenied)?;
+            policy.client_ip(address)
+        } else {
+            policy
+        };
+        ssh_cert::verify_certificate_with_policy(&out, &policy)
+            .map_err(|_| PkiError::InvalidSignature)?;
     }
     Ok(SignedSshCert { blob: out })
 }
@@ -453,8 +468,34 @@ fn source_valid(s: &str) -> bool {
             return false;
         };
         prefix.is_none_or(|p| {
-            p.parse::<u8>()
-                .is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 })
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            let Ok(n) = p.parse::<u8>() else {
+                return false;
+            };
+            n <= if ip.is_ipv4() { 32 } else { 128 } && cidr_has_zero_host_bits(ip, n)
         })
     })
+}
+
+fn cidr_has_zero_host_bits(ip: std::net::IpAddr, prefix: u8) -> bool {
+    match ip {
+        std::net::IpAddr::V4(addr) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            u32::from(addr) & !mask == 0
+        }
+        std::net::IpAddr::V6(addr) => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            u128::from(addr) & !mask == 0
+        }
+    }
 }

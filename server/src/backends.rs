@@ -405,7 +405,7 @@ impl ExternalSecretBackend for NeotalesVaultsBackend {
         .await
         .map_err(|_| BackendError::Unavailable)?
         .map_err(|_| BackendError::Unavailable)?
-        .map_err(|err| match err.kind {
+        .map_err(|err| match err.kind() {
             neotales_vaults::ErrorKind::NotFound => BackendError::NotFound,
             neotales_vaults::ErrorKind::InvalidInput => BackendError::Invalid,
             _ => BackendError::Unavailable,

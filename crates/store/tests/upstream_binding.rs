@@ -1,4 +1,4 @@
-//! Binding compatibility canaries for the published DBAPI alpha.4 compiler.
+//! Binding compatibility canaries for the published DBAPI 0.1.1 compiler.
 //!
 //! Read SQL literals from production sources so new queries join this coverage
 //! automatically. These check lexical compilation, not server SQL semantics.
@@ -116,19 +116,23 @@ fn upstream_returning_and_conflict_capability_gates_are_explicit() {
             Dialect::Sqlite | Dialect::Postgres | Dialect::LibSql | Dialect::D1
         );
         let returning = update.clone().returning("sync_seq").render(dialect);
-        if sqlite_or_pg {
-            assert!(
-                returning
-                    .expect("UPDATE RETURNING")
-                    .sql()
-                    .contains("RETURNING")
-            );
-            assert_native(&conflict, dialect);
+        if sqlite_or_pg || dialect == Dialect::Mssql {
+            assert!(returning.expect("UPDATE RETURNING").sql().contains(
+                if dialect == Dialect::Mssql {
+                    "OUTPUT INSERTED."
+                } else {
+                    "RETURNING"
+                }
+            ));
         } else {
             assert_eq!(
-                returning.expect_err("no UPDATE OUTPUT/RETURNING").kind(),
+                returning.expect_err("no UPDATE RETURNING").kind(),
                 ErrorKind::Unsupported
             );
+        }
+        if sqlite_or_pg || dialect == Dialect::Mssql {
+            assert_native(&conflict, dialect);
+        } else {
             assert_eq!(
                 conflict
                     .render(dialect)
@@ -213,7 +217,7 @@ fn upstream_postgres_positional_rejects_anonymous_markers_but_indexed_works() {
     ] {
         let params = [parameter()];
         let error = compile(sql, &Params::Positional(&params), Dialect::Postgres)
-            .expect_err("alpha.4 handle_question rejects bare ? on PostgreSQL");
+            .expect_err("DBAPI 0.1.1 rejects bare ? on PostgreSQL");
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         let options = QueryOptions::new().indexed(params);
         let indexed = sql.replace('?', "?1");
@@ -226,29 +230,46 @@ fn upstream_postgres_positional_rejects_anonymous_markers_but_indexed_works() {
 }
 
 #[test]
-fn upstream_mssql_variables_argument_names_and_batches_require_native_mode() {
+fn upstream_mssql_variables_compile_and_batches_require_native_mode() {
     for sql in MSSQL_LOCKS {
         let params = if sql.contains("@P1") {
             vec![parameter()]
         } else {
             vec![]
         };
-        let portable = sql.replace("@P1", "?");
-        let error = compile(&portable, &Params::Positional(&params), Dialect::Mssql)
-            .expect_err("alpha.4 rejects T-SQL tokens/batches");
-        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-        let options = QueryOptions::new().bind_all(&params);
-        let (native, parameters) = options
-            .resolve_for_dialect(sql, Dialect::Mssql)
-            .expect("native workaround");
-        assert_eq!(native, sql);
-        assert_eq!(parameters.len(), params.len());
+        if sql == MSSQL_LOCKS[0] {
+            let portable = sql.replace("@P1", "?");
+            compile(&portable, &Params::Positional(&params), Dialect::Mssql)
+                .expect("single-statement T-SQL variable compiles");
+            let options = QueryOptions::new().bind_all(&params);
+            let (native, parameters) = options
+                .resolve_for_dialect(sql, Dialect::Mssql)
+                .expect("single-statement native SQL");
+            assert_eq!(native, sql);
+            assert_eq!(parameters.len(), params.len());
+        } else {
+            assert_eq!(
+                compile(sql, &Params::Positional(&params), Dialect::Mssql)
+                    .expect_err("multi-statement T-SQL batch rejected")
+                    .kind(),
+                ErrorKind::InvalidArgument
+            );
+            let options = QueryOptions::new().bind_all(&params);
+            let (native, parameters) = options
+                .resolve_for_dialect(sql, Dialect::Mssql)
+                .expect("native binding preserves trusted T-SQL batches");
+            assert_eq!(native, sql);
+            assert_eq!(parameters.len(), params.len());
+        }
     }
-    // Isolate both causes rather than only observing the first batch failure.
-    for sql in ["SELECT @r", "SELECT 1; SELECT 2"] {
+    // Variables are valid in one T-SQL statement; multi-statement batches fail closed.
+    compile("SELECT @r", &Params::Positional(&[]), Dialect::Mssql)
+        .expect("single-statement T-SQL variable");
+    {
+        let sql = "SELECT 1; SELECT 2";
         assert_eq!(
             compile(sql, &Params::Positional(&[]), Dialect::Mssql)
-                .expect_err("variable or batch")
+                .expect_err("multi-statement batch")
                 .kind(),
             ErrorKind::InvalidArgument
         );

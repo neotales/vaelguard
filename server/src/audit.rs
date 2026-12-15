@@ -19,7 +19,7 @@ use neotales_notification_sinks::{
 use serde::Serialize;
 use subtle::ConstantTimeEq as _;
 use vaelguard_core::{Id, StoreError, VaultAudit, VaultAuditInput, VaultStore};
-use vaelx_audit::{AuditPipeline, BufferedSinkConfig, HashChainEnricher};
+use vaelx_audit::{AuditPipeline, GENESIS_CHAIN_HASH};
 use vaelx_audit_core::{AuditOutcome, AuditRecord, OtelContext};
 use vaelx_audit_sink_dbapi::DbapiAuditSink;
 use vaelx_auth_core::{AuditHook, AuditHookEvent, AuthError};
@@ -102,10 +102,10 @@ pub fn build_audit_pipeline(pool: Arc<dyn Pool>) -> Arc<AuditPipeline> {
         .expect("static VAELX_AUDIT_TABLE is a valid SQL identifier");
     Arc::new(
         AuditPipeline::builder()
-            .with_buffered_sink(Arc::new(sink), BufferedSinkConfig::default())
-            .with_enricher(Arc::new(HashChainEnricher::new()))
+            .with_chained_sync_sink(Arc::new(sink), GENESIS_CHAIN_HASH)
             .with_service_name("vaelguard")
-            .build(),
+            .build()
+            .expect("audit pipeline configuration is valid"),
     )
 }
 

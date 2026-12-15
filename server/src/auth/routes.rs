@@ -31,8 +31,7 @@ use vaelguard_store::SqlDialect;
 use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
 use vaelguard_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
-    FinishedSignIn, IntoFinishedSignIn, Policy, SignInOutcome, hash_password, token_digest,
-    verify_password,
+    FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };
 use vaelx_auth_core::{
     AuditEvent, AuthError, AuthStore, Id, MembershipStatus, SEEDED_ROLES, Timestamp,
@@ -124,7 +123,9 @@ pub(super) fn auth_error(error: AuthError) -> Response {
         AuthError::NotFound => (StatusCode::NOT_FOUND, "not found"),
         AuthError::Invalid => (StatusCode::BAD_REQUEST, "invalid input"),
         AuthError::Conflict => (StatusCode::CONFLICT, "conflict"),
-        AuthError::Store => (StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+        AuthError::Store | AuthError::AuditDelivery => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
         AuthError::Unsupported => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
     };
     fail(status, message)
@@ -927,7 +928,6 @@ pub(super) async fn sign_in(
     match call
         .finish_sign_in(attempt, outcome, Timestamp::now_utc())
         .await
-        .map(IntoFinishedSignIn::into_finished_sign_in)
     {
         Ok(FinishedSignIn::Session(issued)) => {
             let token = issued.token().expose();

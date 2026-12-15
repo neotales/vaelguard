@@ -5,7 +5,7 @@ not authorize callers: HTTP integrations must apply named policies before
 calling `RemoteStore`, and filter list results per item.
 
 * `NeotalesVaultsRemote`: Vault/OpenBao, AWS, Azure, GCP, Infisical through
-  `neotales-vaults` alpha.3. Environment credentials are loaded at call time.
+  `neotales-vaults` 0.1.0. Environment credentials are loaded at call time.
 * `MemoryRemoteStore`: in-process metadata/value adapter.
 * `KdbxRemoteStore`: bounded import/edit/export over `KdbxStorage`.
 * `DiskKdbxStorage`, `ObjectKdbxStorage`: file and object persistence.

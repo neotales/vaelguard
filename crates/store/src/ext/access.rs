@@ -24,10 +24,8 @@ fn options(params: &[Parameter]) -> QueryOptions {
 }
 
 fn snapshot_options(dialect: Dialect) -> TxOptions {
-    TxOptions {
-        isolation: (dialect == Dialect::Postgres).then_some(IsolationLevel::RepeatableRead),
-        read_only: None,
-    }
+    TxOptions::new()
+        .with_isolation((dialect == Dialect::Postgres).then_some(IsolationLevel::RepeatableRead))
 }
 
 async fn lock_policy_set(tx: &mut dyn neotales_dbapi::Transaction<'_>) -> Result<(), StoreError> {

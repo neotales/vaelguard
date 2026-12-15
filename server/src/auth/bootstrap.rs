@@ -30,8 +30,7 @@ use vaelguard_store::SqlDialect;
 use vaelguard_store::postgres::OpenError as PostgresVaultOpenError;
 use vaelguard_store::sqlite::OpenError as VaultOpenError;
 use vaelx_auth::{
-    FinishedSignIn, IntoFinishedSignIn, Policy, SignInOutcome, hash_password, token_digest,
-    verify_password,
+    FinishedSignIn, Policy, SignInOutcome, hash_password, token_digest, verify_password,
 };
 use vaelx_auth_core::{
     AuditEvent, AuthError, AuthStore, Id, MembershipStatus, SEEDED_ROLES, Timestamp,
@@ -145,8 +144,7 @@ pub(crate) async fn bootstrap_network_db(
                     .map_err(|_| StartupError::Query)?;
             }
             SqlDialect::Mssql => {
-                // DBAPI alpha.4 rejects T-SQL local variables and multi-statement
-                // batches in portable modes. This fixed lock batch stays native.
+                // DBAPI rejects multi-statement batches; this fixed lock batch stays native.
                 let row = tx
                     .fetch_first_async(
                         "DECLARE @r INT; EXEC @r = sp_getapplock @Resource = 'vaelguard:bootstrap', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 10000; SELECT CAST(@r AS BIGINT) AS ok",

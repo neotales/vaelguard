@@ -30,7 +30,7 @@ hkdf = "0.13.0"
 hmac = { version = "0.13.0", features = ["zeroize"] }
 p256.workspace = true
 p384 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
-p521 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
+p521 = { version = "0.14.1", default-features = false, features = ["arithmetic", "std"] }
 pbkdf2 = { version = "0.13.0", features = ["hmac", "sha2"] }
 pem-rfc7468 = { version = "1.0.0", features = ["alloc"] }
 pkcs1 = { version = "0.8.0", features = ["alloc"] }
@@ -53,7 +53,7 @@ libc = "0.2.191"
 fuzzing = []
 
 [dev-dependencies]
-tempfile = "3.24"
+tempfile = "3.27"
 
 [lints]
 workspace = true

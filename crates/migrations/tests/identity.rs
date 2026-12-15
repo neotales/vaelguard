@@ -1,8 +1,8 @@
 //! SQL and metadata identity pinned before migration consolidation at ea3e828.
 //!
-//! Upstream module debug representations include every dialect's SQL, rollback,
-//! version, name, checksum, fingerprint, and managed-object list. Hashing those
-//! representations catches accidental changes without duplicating frozen DDL.
+//! neotales-migration 0.1.1 redacts raw SQL in `Migration`'s `Debug`; its
+//! representation still pins every dialect's version, name, checksum, fingerprint,
+//! and managed-object list. Explicit SQL digests below separately catch SQL drift.
 
 #![cfg(all(feature = "server", feature = "sqlite", feature = "postgres"))]
 
@@ -21,20 +21,28 @@ fn digest(value: &impl std::fmt::Debug) -> String {
     hex
 }
 
+fn digest_bytes(value: &[u8]) -> String {
+    let mut hex = String::with_capacity(value.len() * 2);
+    for byte in value {
+        write!(hex, "{byte:02x}").expect("write to string");
+    }
+    hex
+}
+
 #[test]
 fn portable_modules_preserve_sql_and_metadata() {
     for (module, expected) in [
         (
             vaelguard_bootstrap_module().expect("bootstrap"),
-            "2970b15156095dffeb1a646a4a54c3e8e5effb1a7e3aa88b184be09dca244bc2",
+            "0ddde60f487e67d72bbe90db0e55ca585489ad152d2fe0ba26ab7c5818807fa3",
         ),
         (
             vaelguard_vault_module().expect("vault"),
-            "be8a8d1892ff585b66fb9b91f571622be2c34142a52860a423d1814f969cb33f",
+            "a8e18b3df7f2a7bfee65c43af6ae1e72f0a2cbac0d18cb169fcf0eceac3fa220",
         ),
         (
             vaelguard_audit_sink_module().expect("audit"),
-            "fc8c8cc99117e0d601b8fbc8c8b1fcaa5439c9daf144b231ebe48d7968d10707",
+            "b54b7739274ad16165e456e571f97f13ce7eb646466341dad54a2555942d867d",
         ),
     ] {
         assert_eq!(digest(&module), expected, "{}", module.name());
@@ -48,14 +56,28 @@ fn driver_migrations_preserve_sql_and_metadata() {
     for (migrations, expected) in [
         (
             drivers::sqlite::vault_migrations().expect("sqlite"),
-            "83629485133cdd96ef71047f19b379b26ddc042e5b23caa428383431bb590b94",
+            "c26aa359a46743de121efd5f9deebd113f1dcd5f333af30ad5915e264c2f3127",
         ),
         (
             drivers::postgres::vault_migrations().expect("postgres"),
-            "6ebdf30d567b24e54c502b8bdf4df4da7f07b2871c9e864eeb68c1f350ce8b96",
+            "9d1818bcd51cc3b3e5c2d639127b9cec98c2df3a8165586642ed28b4ab9858e1",
         ),
     ] {
         assert_ne!(migrations.as_slice(), []);
-        assert_eq!(digest(&migrations.as_slice()[0]), expected);
+        let migration = &migrations.as_slice()[0];
+        assert_eq!(digest(migration), expected);
+        let (checksum, up_digest) = match expected {
+            "c26aa359a46743de121efd5f9deebd113f1dcd5f333af30ad5915e264c2f3127" => (
+                "316e6287645e8199b9049794c4d439ee3e5bd283b3c0a77d7f8bd8091dfa26ff",
+                "d2284ce915f11ba75e8fbb126e8fb31949307b8c091b3c23b2e9e2906f8199a4",
+            ),
+            _ => (
+                "3ae765fb392af11094a655075f0d18693ea08a5296c0d6481ef9f2894bb0a97c",
+                "aca4f9116a54a5aa3b3eb6e2f9ada7c90e4385df9895e41e92821de91fccd30d",
+            ),
+        };
+        assert_eq!(migration.checksum(), checksum);
+        assert_eq!(digest_bytes(&Sha256::digest(migration.up_sql())), up_digest);
+        assert_eq!(migration.down_sql(), None);
     }
 }
