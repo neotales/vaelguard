@@ -60,13 +60,13 @@ pub fn blueprints() -> Vec<TableBlueprint> {
 /// Render migration 6 while preserving all earlier migration bytes.
 ///
 /// # Panics
-/// Invalid static metadata.
+/// Static metadata is invalid or `dialect` is not in [`crate::PORTABLE_DIALECTS`].
 #[must_use]
 pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let bp = blueprints();
     let mut up = bp
         .iter()
-        .map(|b| b.render_create(dialect))
+        .map(|b| b.render_create(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n\n");
     up.push('\n');
@@ -74,7 +74,7 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let down = bp
         .iter()
         .rev()
-        .map(|b| b.render_drop(dialect))
+        .map(|b| b.render_drop(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n");
     vec![
@@ -111,7 +111,7 @@ mod tests {
     fn seven_dialects_without_identity_references() {
         for dialect in crate::PORTABLE_DIALECTS {
             for bp in super::blueprints() {
-                let sql = bp.render_create(dialect);
+                let sql = bp.render_create(dialect).expect("dialect is portable");
                 assert!(sql.contains("vault_wrapped_response"));
                 assert!(sql.contains("token_digest"));
                 assert!(sql.contains("vault_wrapped_response_active"));

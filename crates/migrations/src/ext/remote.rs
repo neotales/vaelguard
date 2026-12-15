@@ -56,13 +56,13 @@ pub fn blueprints() -> Vec<TableBlueprint> {
 /// Render migration 3, preserving all prior migration bytes.
 ///
 /// # Panics
-/// Only if static metadata is invalid.
+/// Static metadata is invalid or `dialect` is not in [`crate::PORTABLE_DIALECTS`].
 #[must_use]
 pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let bp = blueprints();
     let mut up = bp
         .iter()
-        .map(|b| b.render_create(dialect))
+        .map(|b| b.render_create(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n\n");
     up.push('\n');
@@ -70,7 +70,7 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let down = bp
         .iter()
         .rev()
-        .map(|b| b.render_drop(dialect))
+        .map(|b| b.render_drop(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n");
     vec![Migration::new(3, "vault_remote_kdbx", up, Some(down)).expect("static migration")]
@@ -105,7 +105,7 @@ mod tests {
     fn seven_dialects_without_identity_references() {
         for dialect in crate::PORTABLE_DIALECTS {
             for bp in super::blueprints() {
-                let sql = bp.render_create(dialect);
+                let sql = bp.render_create(dialect).expect("dialect is portable");
                 assert!(sql.contains("vault_kdbx_blob"));
                 assert!(!sql.contains("REFERENCES auth_"));
                 assert!(!sql.contains("REFERENCES public.auth_"));

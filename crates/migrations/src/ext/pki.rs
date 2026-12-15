@@ -248,13 +248,13 @@ pub fn blueprints() -> Vec<TableBlueprint> {
 /// Render v4 without changing earlier migration bytes.
 ///
 /// # Panics
-/// Only for invalid static metadata.
+/// Static metadata is invalid or `dialect` is not in [`crate::PORTABLE_DIALECTS`].
 #[must_use]
 pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let bp = blueprints();
     let mut up = bp
         .iter()
-        .map(|b| b.render_create(dialect))
+        .map(|b| b.render_create(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n\n");
     up.push('\n');
@@ -262,7 +262,7 @@ pub fn migrations(dialect: Dialect) -> Vec<Migration> {
     let down = bp
         .iter()
         .rev()
-        .map(|b| b.render_drop(dialect))
+        .map(|b| b.render_drop(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n");
     vec![Migration::new(4, "vault_pki_ssh_ca", up, Some(down)).expect("static migration")]
@@ -297,7 +297,7 @@ mod tests {
             let bps = super::blueprints();
             assert_eq!(bps.len(), 7);
             for (bp, name) in bps.iter().zip(super::TABLES) {
-                let sql = bp.render_create(dialect);
+                let sql = bp.render_create(dialect).expect("dialect is portable");
                 assert!(sql.contains(name));
                 assert!(!sql.contains("REFERENCES auth_"));
                 assert!(!sql.contains("REFERENCES public.auth_"));

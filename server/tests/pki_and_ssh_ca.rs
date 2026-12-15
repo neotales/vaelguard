@@ -18,8 +18,214 @@ use vaelguard_core::{Id, KeyBytes, StoreError};
 use vaelguard_pki::{CaAlgorithm, create_ssh_ca, parse_and_verify_crl};
 use vaelguard_server::{ExternalBackendSettings, ServerConfig, Settings, app_with_handles};
 use vaelguard_store::ext::pki::{PkiCa, PkiCrl, PkiRole, Record, SshRole};
+use vaelx_audit::{AuditQuery, AuditQueryStore};
+use vaelx_audit_core::AuditRecord;
 
 const PASSWORD: &str = "pki-fixture-passphrase-123";
+
+#[tokio::test]
+async fn secondary_audit_chain_resumes_after_restart_and_rejects_corrupt_head() {
+    let dir = canonical_tempdir().unwrap();
+    let db_path = dir.path().join("audit-restart.sqlite");
+    let settings = || {
+        Settings::new(&db_path)
+            .with_key([31; 32])
+            .with_admin("owner@store.test", PASSWORD)
+            .with_initial_vault_kek(KeyBytes::new([23; 32]))
+    };
+
+    let first = app_with_handles(settings()).await.unwrap();
+    for (name, timestamp) in [("restart.before.one", 2), ("restart.before.two", 1)] {
+        first
+            .audit_pipeline
+            .emit(
+                AuditRecord::new(name)
+                    .with_timestamp(time::OffsetDateTime::from_unix_timestamp(timestamp).unwrap()),
+            )
+            .await
+            .unwrap();
+    }
+    first.audit_pipeline.flush().await.unwrap();
+    let first_sink = vaelx_audit_sink_dbapi::DbapiAuditSink::new(std::sync::Arc::clone(
+        &first.vault_state.auth_pool,
+    ))
+    .with_table("vaelx_audit_events")
+    .unwrap();
+    let before_restart = first_sink
+        .query(&AuditQuery {
+            limit: 1000,
+            ..AuditQuery::new()
+        })
+        .await
+        .unwrap()
+        .items;
+    let terminal_hash = before_restart
+        .iter()
+        .find(|record| record.name == "restart.before.two")
+        .and_then(|record| record.metadata["chain_hash"].as_str())
+        .unwrap()
+        .to_owned();
+    let first_record = before_restart
+        .iter()
+        .find(|record| record.name == "restart.before.one")
+        .unwrap();
+    let first_prev = first_record.metadata["chain_prev_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let first_hash = first_record.metadata["chain_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    drop(first_sink);
+    // Deliberately append an event whose timestamp sorts before its predecessor;
+    // startup must resolve the tip from hash links, not row order.
+    assert!(
+        before_restart
+            .iter()
+            .position(|record| record.name == "restart.before.one")
+            < before_restart
+                .iter()
+                .position(|record| record.name == "restart.before.two")
+    );
+    drop(first);
+
+    let second = app_with_handles(settings()).await.unwrap();
+    second
+        .audit_pipeline
+        .emit(AuditRecord::new("restart.after"))
+        .await
+        .unwrap();
+    second.audit_pipeline.flush().await.unwrap();
+    let sink = vaelx_audit_sink_dbapi::DbapiAuditSink::new(std::sync::Arc::clone(
+        &second.vault_state.auth_pool,
+    ))
+    .with_table("vaelx_audit_events")
+    .unwrap();
+    let records = sink
+        .query(&AuditQuery {
+            limit: 1000,
+            ..AuditQuery::new()
+        })
+        .await
+        .unwrap()
+        .items;
+    let resumed = records
+        .iter()
+        .find(|record| record.name == "restart.after")
+        .unwrap();
+    assert_eq!(
+        resumed.metadata["chain_prev_hash"].as_str(),
+        Some(terminal_hash.as_str())
+    );
+    let after_prev = resumed.metadata["chain_prev_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let after_hash = resumed.metadata["chain_hash"].as_str().unwrap().to_owned();
+    let pool = std::sync::Arc::clone(&second.vault_state.auth_pool);
+    drop(second);
+
+    // A second unreferenced valid hash is a fork and is ambiguous even if all
+    // individual metadata fields are syntactically valid.
+    pool.execute_async(
+        "UPDATE vaelx_audit_events SET metadata_json = json_set(metadata_json, '$.chain_hash', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa') WHERE name = 'restart.before.one'",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        app_with_handles(settings()).await,
+        Err(vaelguard_server::StartupError::Query)
+    ));
+
+    // A populated table with a missing chain_hash must also fail closed.
+    pool.execute_async(
+        "UPDATE vaelx_audit_events SET metadata_json = '{}' WHERE name = 'restart.after'",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        app_with_handles(settings()).await,
+        Err(vaelguard_server::StartupError::Query)
+    ));
+    pool.execute_async(
+        &format!(
+            "UPDATE vaelx_audit_events SET metadata_json = json_set(metadata_json, '$.chain_prev_hash', '{after_prev}', '$.chain_hash', '{after_hash}') WHERE name = 'restart.after'"
+        ),
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+
+    // Restore the first link, then add a disconnected two-row cycle beside the
+    // original, valid chain. The entire table must still fail closed.
+    pool.execute_async(
+        &format!(
+            "UPDATE vaelx_audit_events SET metadata_json = json_set(metadata_json, '$.chain_prev_hash', '{first_prev}', '$.chain_hash', '{first_hash}') WHERE name = 'restart.before.one'"
+        ),
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    pool.execute_async(
+        "INSERT INTO vaelx_audit_events SELECT '00000000-0000-7000-8000-000000000001', name, outcome, timestamp, tenant_id, user_id, user_name, ip, user_agent, node, trace_id, span_id, parent_span_id, trace_flags, trace_state, service_name, '{\"chain_prev_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"chain_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}', dimensions_json FROM vaelx_audit_events WHERE name = 'restart.before.one' LIMIT 1",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    pool.execute_async(
+        "INSERT INTO vaelx_audit_events SELECT '00000000-0000-7000-8000-000000000002', name, outcome, timestamp, tenant_id, user_id, user_name, ip, user_agent, node, trace_id, span_id, parent_span_id, trace_flags, trace_state, service_name, '{\"chain_prev_hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"chain_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}', dimensions_json FROM vaelx_audit_events WHERE name = 'restart.before.one' LIMIT 1",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        app_with_handles(settings()).await,
+        Err(vaelguard_server::StartupError::Query)
+    ));
+    pool.execute_async(
+        "DELETE FROM vaelx_audit_events WHERE id IN ('00000000-0000-7000-8000-000000000001', '00000000-0000-7000-8000-000000000002')",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+
+    // A syntactically valid but non-genesis predecessor leaves a single-row
+    // chain unanchored and must not be accepted as a resumable tip.
+    pool.execute_async(
+        "UPDATE vaelx_audit_events SET metadata_json = json_set(metadata_json, '$.chain_prev_hash', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc') WHERE name = 'restart.before.one'",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        app_with_handles(settings()).await,
+        Err(vaelguard_server::StartupError::Query)
+    ));
+    pool.execute_async(
+        &format!(
+            "UPDATE vaelx_audit_events SET metadata_json = json_set(metadata_json, '$.chain_prev_hash', '{first_prev}', '$.chain_hash', '{first_hash}') WHERE name = 'restart.before.one'"
+        ),
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+
+    // A validly formatted hash is not sufficient: startup recomputes each
+    // record's SHA-256 link rather than trusting metadata syntax.
+    pool.execute_async(
+        "UPDATE vaelx_audit_events SET metadata_json = json_set(metadata_json, '$.chain_hash', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd') WHERE name = 'restart.before.one'",
+        neotales_dbapi::QueryOptions::new(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        app_with_handles(settings()).await,
+        Err(vaelguard_server::StartupError::Query)
+    ));
+}
 struct Client {
     app: Router,
     session: String,

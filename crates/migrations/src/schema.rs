@@ -504,8 +504,13 @@ impl TableBlueprint {
 
     /// Render the `CREATE TABLE` statement and all declared `CREATE [UNIQUE] INDEX` statements
     /// for `dialect`.
+    ///
+    /// Returns `None` when `dialect` is not in [`PORTABLE_DIALECTS`].
     #[must_use]
-    pub fn render_create(&self, dialect: Dialect) -> String {
+    pub fn render_create(&self, dialect: Dialect) -> Option<String> {
+        if !PORTABLE_DIALECTS.contains(&dialect) {
+            return None;
+        }
         let mut parts: Vec<String> = self.columns.iter().map(|c| c.render(dialect)).collect();
         for col in &self.columns {
             if dialect == Dialect::MySql {
@@ -558,20 +563,25 @@ impl TableBlueprint {
             sql.push('\n');
             sql.push_str(&render_index(idx, &table_ident, dialect));
         }
-        sql
+        Some(sql)
     }
 
     /// Render the corresponding `DROP TABLE` statement for `dialect`.
+    ///
+    /// Returns `None` when `dialect` is not in [`PORTABLE_DIALECTS`].
     #[must_use]
-    pub fn render_drop(&self, dialect: Dialect) -> String {
-        match dialect {
+    pub fn render_drop(&self, dialect: Dialect) -> Option<String> {
+        if !PORTABLE_DIALECTS.contains(&dialect) {
+            return None;
+        }
+        Some(match dialect {
             Dialect::Mssql => format!(
                 "IF OBJECT_ID('{}', 'U') IS NOT NULL DROP TABLE {};",
                 self.name, self.name
             ),
             Dialect::Postgres => format!("DROP TABLE IF EXISTS public.{};", self.name),
             _ => format!("DROP TABLE IF EXISTS {};", self.name),
-        }
+        })
     }
 }
 
@@ -686,12 +696,13 @@ mod tests {
                     .default_raw("0")
                     .check("used >= 0 AND used <= ceiling"),
             );
-        let mysql = bp.render_create(Dialect::MySql);
+        let mysql = bp.render_create(Dialect::MySql).expect("MySQL is portable");
         assert!(mysql.contains("used BIGINT NOT NULL DEFAULT 0,\n"));
         assert!(mysql.contains("    CHECK (used >= 0 AND used <= ceiling)"));
         // Do not change existing SQLite/PostgreSQL migration checksums.
         assert!(
             bp.render_create(Dialect::Postgres)
+                .expect("PostgreSQL is portable")
                 .contains("used BIGINT NOT NULL DEFAULT 0 CHECK (used >= 0 AND used <= ceiling)")
         );
     }
@@ -703,12 +714,13 @@ mod tests {
                 .not_null()
                 .references("parent", "id"),
         );
-        let sql = bp.render_create(Dialect::MySql);
+        let sql = bp.render_create(Dialect::MySql).expect("MySQL is portable");
         assert!(sql.contains("FOREIGN KEY (parent_id) REFERENCES parent(id) ON DELETE RESTRICT"));
         assert!(!sql.contains("CHECK (octet_length(parent_id) = 16) REFERENCES"));
         // MariaDB 10.5+ enforces inline REFERENCES; preserve its migration SQL.
         assert!(
             bp.render_create(Dialect::MariaDb)
+                .expect("MariaDB is portable")
                 .contains("CHECK (octet_length(parent_id) = 16) REFERENCES")
         );
     }
@@ -754,6 +766,17 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rendering_fails_closed_for_unsupported_dialects() {
+        let bp = TableBlueprint::new("example").column(TableBlueprint::bigint("id"));
+        assert!(bp.render_create(Dialect::ClickHouse).is_none());
+        assert!(bp.render_drop(Dialect::ClickHouse).is_none());
+        for dialect in PORTABLE_DIALECTS {
+            assert!(bp.render_create(dialect).is_some());
+            assert!(bp.render_drop(dialect).is_some());
         }
     }
 }

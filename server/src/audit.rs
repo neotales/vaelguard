@@ -6,12 +6,14 @@
 //! record for vault mutations. This module layers `vaelx-audit` for auth `AuditHook` events and
 //! secondary multi-sink / OpenTelemetry correlation.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use neotales_dbapi::Pool;
+use neotales_dbapi::query::{Expr, Query as _, Select};
+use neotales_dbapi::{Dialect, IsolationLevel, Pool, Row, RowLimit, TxOptions};
 use neotales_notification_sinks::sinks::webhook::{WebhookConfig, WebhookSink};
 use neotales_notification_sinks::{
     AlertDispatcher, AlertEvent, AlertHandle, AlertRouter, DispatcherConfig, LogSink, Severity,
@@ -20,7 +22,7 @@ use neotales_notification_sinks::{
 use serde::Serialize;
 use subtle::ConstantTimeEq as _;
 use vaelguard_core::{Id, StoreError, VaultAudit, VaultAuditInput, VaultStore};
-use vaelx_audit::{AuditPipeline, GENESIS_CHAIN_HASH};
+use vaelx_audit::{AuditPipeline, GENESIS_CHAIN_HASH, HashChainSink, is_valid_chain_hash};
 use vaelx_audit_core::{AuditOutcome, AuditRecord, OtelContext};
 use vaelx_audit_sink_dbapi::DbapiAuditSink;
 use vaelx_auth_core::{AuditHook, AuditHookEvent, AuthError};
@@ -94,20 +96,221 @@ impl AuditHook for VaelxAuditHook {
 /// Build the default `vaelguard` [`AuditPipeline`] backed by [`DbapiAuditSink`] on `pool`
 /// with SHA-256 hash-chaining.
 ///
-/// # Panics
-/// Never panics because [`VAELX_AUDIT_TABLE`] is a validated static SQL identifier.
-#[must_use]
-pub fn build_audit_pipeline(pool: Arc<dyn Pool>) -> Arc<AuditPipeline> {
-    let sink = DbapiAuditSink::new(pool)
+///
+/// # Errors
+/// Returns an audit error if querying persisted state fails, or if a populated table has no
+/// valid hash-chain head.
+#[allow(clippy::too_many_lines)]
+pub async fn build_audit_pipeline(
+    pool: Arc<dyn Pool>,
+) -> Result<Arc<AuditPipeline>, vaelx_audit_core::AuditError> {
+    const PAGE_SIZE: usize = 256;
+    const MAX_VERIFIED_ROWS: u64 = 100_000;
+    let query_failure = || {
+        vaelx_audit_core::AuditError::Query("failed to inspect persisted audit chain".to_owned())
+    };
+    let invalid_chain =
+        || vaelx_audit_core::AuditError::Query("ambiguous persisted audit chain".to_owned());
+    let inspect = async {
+        let dialect = pool.dialect().ok_or(())?;
+        let mut session = pool.acquire_async().await.map_err(|_| ())?;
+        let isolation = if pool.capabilities().isolation_level {
+            match dialect {
+                Dialect::Mssql => Some(IsolationLevel::Serializable),
+                Dialect::Postgres | Dialect::MySql | Dialect::MariaDb => {
+                    Some(IsolationLevel::RepeatableRead)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let options = TxOptions::new().with_isolation(isolation);
+        let mut tx = session.begin_async(options).await.map_err(|_| ())?;
+        let count_query = Select::new()
+            .from(VAELX_AUDIT_TABLE)
+            .select_expr(Expr::count_all())
+            .render(dialect)
+            .map_err(|_| ())?;
+        let count_options = count_query
+            .to_query_options()
+            .limit(RowLimit::new(1, 256).map_err(|_| ())?);
+        let count_row = tx
+            .fetch_one_async(count_query.sql(), count_options)
+            .await
+            .map_err(|_| ())?;
+        let count = u64::try_from(count_row.read_at::<i64>(0).map_err(|_| ())?).map_err(|_| ())?;
+        if count > MAX_VERIFIED_ROWS {
+            return Err(());
+        }
+        let mut decoded = Vec::with_capacity(usize::try_from(count).map_err(|_| ())?);
+        let mut offset = 0_u64;
+        while offset < count || (count == 0 && offset == 0) {
+            let page_query = Select::new()
+                .from(VAELX_AUDIT_TABLE)
+                .select([
+                    "id",
+                    "name",
+                    "outcome",
+                    "timestamp",
+                    "tenant_id",
+                    "user_id",
+                    "user_name",
+                    "ip",
+                    "user_agent",
+                    "node",
+                    "trace_id",
+                    "span_id",
+                    "parent_span_id",
+                    "trace_flags",
+                    "trace_state",
+                    "service_name",
+                    "metadata_json",
+                    "dimensions_json",
+                ])
+                .order_asc("timestamp")
+                .order_asc("id")
+                .page(PAGE_SIZE as u64, offset)
+                .render(dialect)
+                .map_err(|_| ())?;
+            let page_options = page_query
+                .to_query_options()
+                .limit(RowLimit::new(PAGE_SIZE, PAGE_SIZE * 72 * 1024).map_err(|_| ())?);
+            let rows = tx
+                .fetch_all_async(page_query.sql(), page_options)
+                .await
+                .map_err(|_| ())?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                decoded.push(decode_audit_row(&row)?);
+            }
+            offset = u64::try_from(decoded.len()).map_err(|_| ())?;
+            if count == 0 {
+                break;
+            }
+        }
+        if u64::try_from(decoded.len()).map_err(|_| ())? != count {
+            return Err(());
+        }
+        tx.commit_async().await.map_err(|_| ())?;
+        Ok::<_, ()>((count, decoded))
+    }
+    .await
+    .map_err(|()| query_failure())?;
+    let (count, rows) = inspect;
+    let head = if count == 0 {
+        if !rows.is_empty() {
+            return Err(invalid_chain());
+        }
+        GENESIS_CHAIN_HASH.to_owned()
+    } else {
+        let mut by_previous = HashMap::with_capacity(rows.len());
+        let mut seen_hashes = HashSet::with_capacity(rows.len());
+        for record in rows {
+            let previous = record
+                .metadata
+                .get("chain_prev_hash")
+                .and_then(serde_json::Value::as_str)
+                .filter(|hash| is_valid_chain_hash(hash))
+                .ok_or_else(invalid_chain)?;
+            let hash = record
+                .metadata
+                .get("chain_hash")
+                .and_then(serde_json::Value::as_str)
+                .filter(|hash| is_valid_chain_hash(hash))
+                .ok_or_else(invalid_chain)?;
+            if !seen_hashes.insert(hash.to_owned())
+                || by_previous.insert(previous.to_owned(), record).is_some()
+            {
+                return Err(invalid_chain());
+            }
+        }
+        let mut ordered = Vec::with_capacity(by_previous.len());
+        let mut current = GENESIS_CHAIN_HASH.to_owned();
+        for _ in 0..count {
+            let record = by_previous.remove(&current).ok_or_else(invalid_chain)?;
+            record
+                .metadata
+                .get("chain_hash")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(invalid_chain)?
+                .clone_into(&mut current);
+            ordered.push(record);
+        }
+        if !by_previous.is_empty() {
+            return Err(invalid_chain());
+        }
+        vaelx_audit::verify_hash_chain_head(&ordered, GENESIS_CHAIN_HASH)
+            .map_err(|_| invalid_chain())?
+    };
+    let sink = DbapiAuditSink::new(Arc::clone(&pool))
         .with_table(VAELX_AUDIT_TABLE)
-        .expect("static VAELX_AUDIT_TABLE is a valid SQL identifier");
-    Arc::new(
+        .map_err(|_| {
+            vaelx_audit_core::AuditError::Query(
+                "failed to inspect persisted audit chain".to_owned(),
+            )
+        })?;
+    let chain = HashChainSink::with_seed_and_count(Arc::new(sink), head, count).map_err(|_| {
+        vaelx_audit_core::AuditError::Query("ambiguous persisted audit chain".to_owned())
+    })?;
+    Ok(Arc::new(
         AuditPipeline::builder()
-            .with_chained_sync_sink(Arc::new(sink), GENESIS_CHAIN_HASH)
+            .with_chained_sink(Arc::new(chain))
             .with_service_name("vaelguard")
             .build()
-            .expect("audit pipeline configuration is valid"),
-    )
+            .map_err(|_| query_failure())?,
+    ))
+}
+
+fn decode_audit_row(row: &Row) -> Result<AuditRecord, ()> {
+    let id = row
+        .read::<String>("id")
+        .map_err(|_| ())?
+        .parse()
+        .map_err(|_| ())?;
+    let outcome = AuditOutcome::parse(&row.read::<String>("outcome").map_err(|_| ())?).ok_or(())?;
+    let timestamp = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
+        row.read::<i64>("timestamp").map_err(|_| ())?,
+    ))
+    .map_err(|_| ())?;
+    let metadata: serde_json::Value =
+        serde_json::from_str(&row.read::<String>("metadata_json").map_err(|_| ())?)
+            .map_err(|_| ())?;
+    let dimensions: serde_json::Value =
+        serde_json::from_str(&row.read::<String>("dimensions_json").map_err(|_| ())?)
+            .map_err(|_| ())?;
+    let trace_flags = row
+        .read::<Option<i64>>("trace_flags")
+        .map_err(|_| ())?
+        .map(u8::try_from)
+        .transpose()
+        .map_err(|_| ())?;
+    let record = AuditRecord {
+        id,
+        name: row.read("name").map_err(|_| ())?,
+        outcome,
+        timestamp,
+        tenant_id: row.read("tenant_id").map_err(|_| ())?,
+        user_id: row.read("user_id").map_err(|_| ())?,
+        user_name: row.read("user_name").map_err(|_| ())?,
+        ip: row.read("ip").map_err(|_| ())?,
+        user_agent: row.read("user_agent").map_err(|_| ())?,
+        node: row.read("node").map_err(|_| ())?,
+        otel: OtelContext {
+            trace_id: row.read("trace_id").map_err(|_| ())?,
+            span_id: row.read("span_id").map_err(|_| ())?,
+            parent_span_id: row.read("parent_span_id").map_err(|_| ())?,
+            trace_flags,
+            trace_state: row.read("trace_state").map_err(|_| ())?,
+            service_name: row.read("service_name").map_err(|_| ())?,
+        },
+        metadata,
+        dimensions,
+    };
+    record.validate().map_err(|_| ())?;
+    Ok(record)
 }
 
 fn parse_severity(raw: &str) -> Severity {

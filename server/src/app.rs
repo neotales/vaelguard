@@ -702,7 +702,9 @@ async fn open_postgres_stores(
 
     // Run native PostgreSQL auth migrations first so ledger fingerprints match
     // `vaelx-auth-store-postgres` (`neotales-auth/postgres/*`), then run vaelguard's own
-    // DB-agnostic modules (`vg_system_bootstrap`, `vaelx_audit_events`).
+    // DB-agnostic modules (`vg_system_bootstrap`, `vaelx_audit_events`). Passkey persistence is
+    // SQLite-only upstream; enabling that module on PostgreSQL is rejected as a configuration
+    // error, so keep the module set aligned with the provider's supported capabilities.
     vaelx_auth_store_postgres::migrate_with_modules_and_ledger(
         &auth_pg_pool,
         AuthModules::all().with_passkeys(false),
@@ -836,7 +838,7 @@ async fn open_network_stores(
     };
     // Upstream MySQL migrations do not specify an engine. Never accept a
     // nontransactional auth table: passkey deletion and its audit must commit together.
-    if dialect == SqlDialect::MySql {
+    if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
         let row = auth_pool
             .fetch_first_async(
                 "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name IN ('auth_passkey', 'auth_audit') AND UPPER(engine) = 'INNODB'",
@@ -864,6 +866,23 @@ async fn open_network_stores(
             .migrate_up(&manager, None)
             .await
             .map_err(|error| startup_migration_failure(step, &error))?;
+    }
+    // InnoDB is required for consistent REPEATABLE READ snapshot resumption in build_audit_pipeline.
+    if matches!(dialect, SqlDialect::MySql | SqlDialect::MariaDb) {
+        let row = auth_pool
+            .fetch_first_async(
+                "SELECT COUNT(*) AS n FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'vaelx_audit_events' AND UPPER(engine) = 'INNODB'",
+                neotales_dbapi::QueryOptions::new(),
+            )
+            .await
+            .map_err(|_| startup_query_failure("mysql.audit_engine", "Query"))?
+            .ok_or_else(|| startup_query_failure("mysql.audit_engine", "MissingResult"))?;
+        if row.read::<i64>("n").unwrap_or(0) != 1 {
+            return Err(startup_query_failure(
+                "mysql.audit_engine",
+                "NonTransactional",
+            ));
+        }
     }
     let tenant = bootstrap_network_db(auth_pool.as_ref(), dialect, settings)
         .await
@@ -1009,7 +1028,9 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
         open_sqlite_stores(&settings).await?
     };
 
-    let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool));
+    let audit_pipeline = build_audit_pipeline(Arc::clone(&opened.auth_pool))
+        .await
+        .map_err(|_| startup_query_failure("audit.chain_resume", "Query"))?;
     let (alert_handle, alert_dispatcher) = build_alert_handle_from_config(settings.alerts())
         .map_err(|_| StartupError::Key("invalid alert sink configuration"))?;
     let alert_dispatcher = Arc::new(alert_dispatcher);
@@ -1104,6 +1125,8 @@ pub async fn build_laravel_app(settings: Settings) -> Result<Application, Startu
 
     let config_bridge = build_config_bridge(&settings, opened.db_mode, opened.auth_dialect);
 
+    // Match the migration configuration above: passkey persistence is supported only on
+    // SQLite, and the Laravel auth provider must not re-enable it for network databases.
     let auth_modules = if opened.auth_dialect == SqlDialect::Sqlite {
         AuthModules::all()
     } else {

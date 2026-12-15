@@ -123,11 +123,15 @@ pub fn vault_blueprints() -> Vec<TableBlueprint> {
 }
 
 /// Render all 27 `vault_*` `CREATE TABLE` and 51 `CREATE [UNIQUE] INDEX` statements for `dialect`.
+///
+/// # Panics
+///
+/// Panics if `dialect` is not in [`crate::PORTABLE_DIALECTS`].
 #[must_use]
 pub fn render_vault_schema(dialect: Dialect) -> String {
     vault_blueprints()
         .iter()
-        .map(|bp| bp.render_create(dialect))
+        .map(|bp| bp.render_create(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -160,12 +164,16 @@ pub fn render_vault_meta_version_update(dialect: Dialect, schema_version: i64) -
 }
 
 /// Render `DROP TABLE` statements for all 27 `vault_*` tables in reverse dependency order.
+///
+/// # Panics
+///
+/// Panics if `dialect` is not in [`crate::PORTABLE_DIALECTS`].
 #[must_use]
 pub fn render_vault_drop(dialect: Dialect) -> String {
     vault_blueprints()
         .iter()
         .rev()
-        .map(|bp| bp.render_drop(dialect))
+        .map(|bp| bp.render_drop(dialect).expect("dialect is portable"))
         .collect::<Vec<_>>()
         .join("\n")
 }
