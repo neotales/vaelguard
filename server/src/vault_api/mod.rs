@@ -1,7 +1,9 @@
 //! `/api/v1/**` Vault, Identity, API Key, Role, System Lock/Unlock, Sync, and Audit HTTP handlers.
 //!
-//! Phase 3A mounts the Wave-1 modules only. `items`, `links_grants`, `agent`,
-//! `search`, and `kdbx_transfer` remain on disk undeclared until Task 3B.
+//! Phase 3A mounts the Wave-1 modules; Phase 3B-1 adds the Mark 2 secret,
+//! field/attachment/version, cert/key, and template modules. `links_grants`,
+//! `agent`, `search`, and `kdbx_transfer` remain on disk undeclared until
+//! Task 3B-2.
 
 #![allow(unused_imports, clippy::result_large_err)]
 
@@ -28,14 +30,18 @@ use common::{
 
 mod audit_sync;
 pub mod authz;
+mod certs_keys;
 mod common;
+mod fields_attachments;
 mod groups;
 mod identity;
 mod jit;
 mod pki;
 mod policies;
 mod remote_items;
+mod secrets;
 mod system;
+mod templates;
 mod vaults;
 mod wrap;
 
@@ -62,12 +68,13 @@ use vaults::{create_vault, delete_vault, get_vault, list_vaults, update_vault};
 pub(super) const MAX_API_BODY_BYTES: usize = 256 * 1024;
 
 /// Allowed API key scopes accepted by `POST /api/v1/api-keys`.
-pub(super) const ALLOWED_API_KEY_SCOPES: [&str; 8] = [
+pub(super) const ALLOWED_API_KEY_SCOPES: [&str; 9] = [
     "vault:read",
     "vault:reveal",
     "vault:write",
     "vault:delete",
     "vault:admin",
+    "vault:ssh-sign",
     "audit:read",
     "keys:manage",
     "*",
@@ -151,6 +158,10 @@ pub fn vault_api_router(state: VaultServerState) -> Router {
         )
         .route("/vaults/{vault_id}/changes", get(list_changes))
         .merge(groups::router())
+        .merge(secrets::router())
+        .merge(fields_attachments::router())
+        .merge(certs_keys::router())
+        .merge(templates::router())
         .merge(policies::router())
         .merge(pki::router())
         .merge(jit::router())
