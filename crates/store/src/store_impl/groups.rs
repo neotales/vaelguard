@@ -294,7 +294,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,

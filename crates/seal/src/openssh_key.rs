@@ -45,6 +45,42 @@ pub const DEFAULT_OPENSSH_BCRYPT_ROUNDS: u32 = 16;
 ///
 /// This bounds untrusted sign input before any key decryption or signing work runs.
 pub const MAX_SSH_SIGN_DATA_BYTES: usize = 64 * 1024;
+/// Maximum byte length of a caller-supplied OpenSSH comment (`1024`).
+///
+/// Validated before any key processing in [`derive_openssh_public_key_line`].
+pub const MAX_OPENSSH_COMMENT_BYTES: usize = 1024;
+/// Maximum byte length of an OpenSSH key passphrase (`4096`).
+///
+/// Validated before any `bcrypt_pbkdf` / key decryption work.
+pub const MAX_OPENSSH_PASSPHRASE_BYTES: usize = 4096;
+
+/// Reject an over-long OpenSSH passphrase before any KDF or decryption work.
+///
+/// # Errors
+/// Returns [`SealError::Oversized`] when `passphrase` exceeds
+/// [`MAX_OPENSSH_PASSPHRASE_BYTES`].
+fn validate_openssh_passphrase(passphrase: Option<&[u8]>) -> Result<(), SealError> {
+    if passphrase.is_some_and(|pw| pw.len() > MAX_OPENSSH_PASSPHRASE_BYTES) {
+        return Err(SealError::Oversized);
+    }
+    Ok(())
+}
+
+/// Reject an over-long or control-bearing OpenSSH comment before any key work.
+///
+/// # Errors
+/// Returns [`SealError::Oversized`] when `comment` exceeds
+/// [`MAX_OPENSSH_COMMENT_BYTES`], or [`SealError::InvalidInput`] when it
+/// contains ASCII or Unicode control characters (including `\r` and `\n`).
+fn validate_openssh_comment(comment: &str) -> Result<(), SealError> {
+    if comment.len() > MAX_OPENSSH_COMMENT_BYTES {
+        return Err(SealError::Oversized);
+    }
+    if comment.bytes().any(|b| b < 0x20 || b == 0x7F) || comment.chars().any(char::is_control) {
+        return Err(SealError::InvalidInput);
+    }
+    Ok(())
+}
 
 /// Maximum byte length of an OpenSSH public key line accepted by
 /// [`openssh_public_key_matches`] (`8192`).
@@ -110,6 +146,7 @@ pub fn decrypt_openssh_private_key(
     passphrase: Option<&[u8]>,
     fips_mode: bool,
 ) -> Result<UnifiedKeyMaterial, SealError> {
+    validate_openssh_passphrase(passphrase)?;
     if pem_bytes.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -353,6 +390,10 @@ pub fn derive_openssh_public_key_line(
     comment: Option<&str>,
     fips: bool,
 ) -> Result<String, SealError> {
+    validate_openssh_passphrase(passphrase)?;
+    if let Some(comment) = comment {
+        validate_openssh_comment(comment)?;
+    }
     let mut material = load_private_key_material(private_key_pem, passphrase, fips)?;
     if let Some(comment) = comment {
         comment.clone_into(&mut material.comment);
@@ -412,9 +453,10 @@ pub fn openssh_public_key_matches(
 /// Rejects empty `data` and `data` longer than [`MAX_SSH_SIGN_DATA_BYTES`] before any key
 /// work. Decrypts/parses the private key strictly inside zeroizing buffers, enforcing
 /// `fips` (disallowing Ed25519 and other non-FIPS algorithms when `fips == true`, matching
-/// existing `vaelguard-seal` FIPS policy). When `expected_public_key` is `Some`, the
+/// existing `vaelguard-seal` FIPS policy). `expected_public_key` is required: the
 /// derived OpenSSH public key is verified against it with
-/// [`openssh_public_key_matches`] *before* signing; a mismatch fails closed.
+/// [`openssh_public_key_matches`] *before* signing; an empty or mismatched
+/// value fails closed.
 ///
 /// Ed25519 (`"ssh-ed25519"`) and ECDSA P-256 (`"ecdsa-sha2-nistp256"`) signing are
 /// supported. Other key kinds (including RSA, because the `rsa` crate's `pkcs1v15`
@@ -431,10 +473,14 @@ pub fn openssh_public_key_matches(
 pub fn sign_ssh_message(
     private_key_pem: &[u8],
     passphrase: Option<&[u8]>,
-    expected_public_key: Option<&str>,
+    expected_public_key: &str,
     data: &[u8],
     fips: bool,
 ) -> Result<SshSignatureOutput, SealError> {
+    validate_openssh_passphrase(passphrase)?;
+    if expected_public_key.is_empty() {
+        return Err(SealError::InvalidInput);
+    }
     if data.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -449,9 +495,7 @@ pub fn sign_ssh_message(
         .ok_or(SealError::InvalidInput)?;
     let (_key_type, ssh_public_blob) = ensure_openssh_pub_blob(material.key_kind, raw_pub)?;
 
-    if let Some(expected) = expected_public_key
-        && !openssh_public_key_matches(expected, &ssh_public_blob)?
-    {
+    if !openssh_public_key_matches(expected_public_key, &ssh_public_blob)? {
         return Err(SealError::InvalidInput);
     }
 
@@ -487,6 +531,7 @@ fn load_private_key_material(
     passphrase: Option<&[u8]>,
     fips: bool,
 ) -> Result<UnifiedKeyMaterial, SealError> {
+    validate_openssh_passphrase(passphrase)?;
     if private_key_pem.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -1199,7 +1244,7 @@ pub(crate) fn ensure_openssh_pub_blob(
     key_kind: KeyKind,
     raw_pub: &[u8],
 ) -> Result<(&'static str, Vec<u8>), SealError> {
-    if let Ok(mut cur) = SshCursor::new(raw_pub).read_utf8_peek() {
+    if let Ok(mut cur) = SshCursor::new(raw_pub).read_utf8_advance() {
         let expected = match key_kind {
             KeyKind::Ed25519 => "ssh-ed25519",
             KeyKind::EcP256 => "ecdsa-sha2-nistp256",
@@ -1549,7 +1594,7 @@ impl<'a> SshCursor<'a> {
         std::str::from_utf8(self.read_bytes()?).map_err(|_| SealError::Corrupt)
     }
 
-    fn read_utf8_peek(&mut self) -> Result<&'a str, SealError> {
+    fn read_utf8_advance(&mut self) -> Result<&'a str, SealError> {
         self.read_utf8()
     }
 }
@@ -1662,7 +1707,7 @@ mod tests {
         let wire = material.public_key.as_deref().expect("wire blob");
         assert!(openssh_public_key_matches(&line, wire).expect("matches"));
 
-        let out = sign_ssh_message(&pem, None, Some(&line), MESSAGE, false).expect("sign");
+        let out = sign_ssh_message(&pem, None, &line, MESSAGE, false).expect("sign");
         assert_eq!(out.public_key, wire);
         assert_ed25519_signature_verifies(&out, MESSAGE);
     }
@@ -1679,8 +1724,7 @@ mod tests {
         let wire = material.public_key.as_deref().expect("wire blob");
         assert!(openssh_public_key_matches(&line, wire).expect("matches"));
 
-        let out =
-            sign_ssh_message(&pem, Some(TEST_PASS), Some(&line), MESSAGE, false).expect("sign");
+        let out = sign_ssh_message(&pem, Some(TEST_PASS), &line, MESSAGE, false).expect("sign");
         assert_eq!(out.public_key, wire);
         assert_ed25519_signature_verifies(&out, MESSAGE);
     }
@@ -1697,7 +1741,7 @@ mod tests {
         let wire = material.public_key.as_deref().expect("wire blob");
         assert!(openssh_public_key_matches(&line, wire).expect("matches"));
 
-        let out = sign_ssh_message(&pem, None, Some(&line), MESSAGE, false).expect("sign");
+        let out = sign_ssh_message(&pem, None, &line, MESSAGE, false).expect("sign");
         assert_eq!(out.public_key, wire);
         assert_eq!(out.algorithm, "ecdsa-sha2-nistp256");
         assert_p256_signature_verifies(&out, MESSAGE);
@@ -1715,8 +1759,7 @@ mod tests {
         let wire = material.public_key.as_deref().expect("wire blob");
         assert!(openssh_public_key_matches(&line, wire).expect("matches"));
 
-        let out =
-            sign_ssh_message(&pem, Some(TEST_PASS), Some(&line), MESSAGE, false).expect("sign");
+        let out = sign_ssh_message(&pem, Some(TEST_PASS), &line, MESSAGE, false).expect("sign");
         assert_eq!(out.public_key, wire);
         assert_p256_signature_verifies(&out, MESSAGE);
     }
@@ -1737,7 +1780,7 @@ mod tests {
             let wire = material.public_key.as_deref().expect("wire blob");
             assert!(openssh_public_key_matches(&line, wire).expect("matches"));
 
-            let out = sign_ssh_message(&pem, None, Some(&line), MESSAGE, false).expect("sign");
+            let out = sign_ssh_message(&pem, None, &line, MESSAGE, false).expect("sign");
             assert_eq!(out.public_key, wire);
             if kind == KeyKind::Ed25519 {
                 assert_ed25519_signature_verifies(&out, MESSAGE);
@@ -1756,7 +1799,13 @@ mod tests {
         let wire = material.public_key.as_deref().expect("wire blob");
         assert!(!openssh_public_key_matches(&other_line, wire).expect("matches"));
         assert_eq!(
-            sign_ssh_message(&pem, None, Some(&other_line), MESSAGE, false).unwrap_err(),
+            sign_ssh_message(&pem, None, &other_line, MESSAGE, false).unwrap_err(),
+            SealError::InvalidInput
+        );
+        // Mandatory expected-key parity: an empty expected key also fails
+        // closed before signing.
+        assert_eq!(
+            sign_ssh_message(&pem, None, "", MESSAGE, false).unwrap_err(),
             SealError::InvalidInput
         );
     }
@@ -1765,17 +1814,18 @@ mod tests {
     fn empty_and_oversized_sign_data_fail_closed() {
         let material = unified_ssh_key(KeyKind::Ed25519);
         let pem = openssh_pem(&material, None);
+        let line = derive_openssh_public_key_line(&pem, None, None, false).expect("derive");
         assert_eq!(
-            sign_ssh_message(&pem, None, None, b"", false).unwrap_err(),
+            sign_ssh_message(&pem, None, &line, b"", false).unwrap_err(),
             SealError::InvalidInput
         );
         let oversized = vec![0xABu8; MAX_SSH_SIGN_DATA_BYTES + 1];
         assert_eq!(
-            sign_ssh_message(&pem, None, None, &oversized, false).unwrap_err(),
+            sign_ssh_message(&pem, None, &line, &oversized, false).unwrap_err(),
             SealError::Oversized
         );
         let boundary = vec![0xCDu8; MAX_SSH_SIGN_DATA_BYTES];
-        let out = sign_ssh_message(&pem, None, None, &boundary, false).expect("sign");
+        let out = sign_ssh_message(&pem, None, &line, &boundary, false).expect("sign");
         assert_ed25519_signature_verifies(&out, &boundary);
     }
 
@@ -1787,8 +1837,10 @@ mod tests {
             derive_openssh_public_key_line(&ed_pem, None, None, true),
             Err(SealError::FipsDisallowed(_))
         ));
+        let ed_line =
+            derive_openssh_public_key_line(&ed_pem, None, None, false).expect("non-fips derive");
         assert!(matches!(
-            sign_ssh_message(&ed_pem, None, None, MESSAGE, true),
+            sign_ssh_message(&ed_pem, None, &ed_line, MESSAGE, true),
             Err(SealError::FipsDisallowed(_))
         ));
 
@@ -1797,7 +1849,7 @@ mod tests {
         let line =
             derive_openssh_public_key_line(&p256_pem, None, None, true).expect("fips derive");
         assert!(line.starts_with("ecdsa-sha2-nistp256 "));
-        let out = sign_ssh_message(&p256_pem, None, Some(&line), MESSAGE, true).expect("fips sign");
+        let out = sign_ssh_message(&p256_pem, None, &line, MESSAGE, true).expect("fips sign");
         assert_p256_signature_verifies(&out, MESSAGE);
     }
 
@@ -1806,16 +1858,17 @@ mod tests {
         for kind in [KeyKind::Ed25519, KeyKind::EcP256] {
             let material = unified_ssh_key(kind);
             let pem = openssh_pem(&material, Some(TEST_PASS));
+            let line = format_openssh_public_key(&material).expect("line");
             assert_eq!(
                 derive_openssh_public_key_line(&pem, Some(b"wrong-pass"), None, false).unwrap_err(),
                 SealError::AuthenticationFailed
             );
             assert_eq!(
-                sign_ssh_message(&pem, Some(b"wrong-pass"), None, MESSAGE, false).unwrap_err(),
+                sign_ssh_message(&pem, Some(b"wrong-pass"), &line, MESSAGE, false).unwrap_err(),
                 SealError::AuthenticationFailed
             );
             assert_eq!(
-                sign_ssh_message(&pem, None, None, MESSAGE, false).unwrap_err(),
+                sign_ssh_message(&pem, None, &line, MESSAGE, false).unwrap_err(),
                 SealError::AuthenticationFailed
             );
         }
@@ -1856,13 +1909,71 @@ mod tests {
     }
 
     #[test]
+    fn derive_rejects_oversized_and_control_comment_before_key_processing() {
+        // Garbage key bytes would fail parsing; the comment errors must win,
+        // proving validation runs before any key processing or allocation.
+        let garbage = b"not a pem";
+        let oversized = "x".repeat(MAX_OPENSSH_COMMENT_BYTES + 1);
+        assert_eq!(
+            derive_openssh_public_key_line(garbage, None, Some(&oversized), false).unwrap_err(),
+            SealError::Oversized
+        );
+        for bad in [
+            "bad\ncomment",
+            "bad\rcomment",
+            "bad\r\ncomment",
+            "bad\tcomment",
+            "bad\u{85}comment",
+            "bad\u{7f}comment",
+        ] {
+            assert_eq!(
+                derive_openssh_public_key_line(garbage, None, Some(bad), false).unwrap_err(),
+                SealError::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        // Boundary: exactly MAX bytes passes comment validation, so the
+        // garbage key (not the comment) is what fails.
+        let boundary = "x".repeat(MAX_OPENSSH_COMMENT_BYTES);
+        assert_ne!(
+            derive_openssh_public_key_line(garbage, None, Some(&boundary), false).unwrap_err(),
+            SealError::Oversized
+        );
+    }
+
+    #[test]
+    fn oversized_passphrase_rejected_before_kdf_in_all_entry_points() {
+        let material = unified_ssh_key(KeyKind::Ed25519);
+        let pem = openssh_pem(&material, Some(TEST_PASS));
+        let line = format_openssh_public_key(&material).expect("line");
+        let oversized = vec![b'x'; MAX_OPENSSH_PASSPHRASE_BYTES + 1];
+        assert_eq!(
+            decrypt_openssh_private_key(&pem, Some(&oversized), false).unwrap_err(),
+            SealError::Oversized
+        );
+        assert_eq!(
+            derive_openssh_public_key_line(&pem, Some(&oversized), None, false).unwrap_err(),
+            SealError::Oversized
+        );
+        assert_eq!(
+            sign_ssh_message(&pem, Some(&oversized), &line, MESSAGE, false).unwrap_err(),
+            SealError::Oversized
+        );
+        // Pre-KDF: even garbage key bytes report the passphrase bound first.
+        assert_eq!(
+            decrypt_openssh_private_key(b"garbage", Some(&oversized), false).unwrap_err(),
+            SealError::Oversized
+        );
+    }
+
+    #[test]
     fn unsupported_key_kind_signing_fails_closed() {
         let material = unified_ssh_key(KeyKind::EcP384);
         let pem = openssh_pem(&material, None);
         let line = derive_openssh_public_key_line(&pem, None, None, false).expect("derive");
         assert!(line.starts_with("ecdsa-sha2-nistp384 "));
         assert_eq!(
-            sign_ssh_message(&pem, None, Some(&line), MESSAGE, false).unwrap_err(),
+            sign_ssh_message(&pem, None, &line, MESSAGE, false).unwrap_err(),
             SealError::UnsupportedAlgorithm
         );
     }

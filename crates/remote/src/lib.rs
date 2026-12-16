@@ -6,8 +6,9 @@
 //! [`RemoteSelectorCapabilities`] / [`RemoteStore::supports_selector`] and
 //! fail closed with [`RemoteError::Unsupported`] (Mark 2
 //! `StoreError::Unsupported`) for any `#field` or `#attachment:<key>`
-//! selector they do not support. `KdbxRemoteStore` resolves the full Mark 2
-//! selector set against KDBX entries; flat external adapters (`vault`,
+//! selector they do not support. `KdbxRemoteStore` resolves the canonical
+//! Mark 2 selector set against KDBX entries (ambiguous entry-type-dependent
+//! aliases fail closed before decryption); flat external adapters (`vault`,
 //! `aws`, `azure`, `gcp`, `infisical`) resolve only the primary value.
 #![forbid(unsafe_code)]
 
@@ -23,8 +24,8 @@ pub use kdbx_store::KdbxRemoteStore;
 pub use object_store::{HttpBearerObjectStore, MemoryObjectStore, ObjectStore, S3SigV4ObjectStore};
 
 pub use vaelguard_core::{
-    AttachmentKey, FieldKey, Id, MountSlug, ROOT_UUID, SecretKey, StoreError, VaultSlug,
-    VgAuthority, VgSelector, VgUri,
+    AttachmentKey, CanonicalSelector, FieldKey, Id, MountSlug, ROOT_UUID, SecretKey, StoreError,
+    VaultSlug, VgAuthority, VgSelector, VgUri,
 };
 pub use vaelguard_import_kdbx::*;
 
@@ -70,7 +71,7 @@ impl RemoteError {
     pub fn from_store_error(error: StoreError) -> Self {
         match error {
             StoreError::NotFound => Self::NotFound,
-            StoreError::Conflict => Self::Conflict,
+            StoreError::Conflict | StoreError::PreconditionFailed => Self::Conflict,
             StoreError::Invalid => Self::Invalid,
             StoreError::Unsupported | StoreError::UnsupportedSchemaVersion { .. } => {
                 Self::Unsupported
@@ -434,6 +435,53 @@ pub trait RemoteStore: Send + Sync {
         self.selector_capabilities().supports(Some(selector))
     }
 
+    /// Canonicalize `selector` (`None` = primary value) before any provider
+    /// call or decryption, failing closed with
+    /// [`RemoteError::Unsupported`] for selectors this adapter cannot
+    /// resolve deterministically.
+    ///
+    /// The default implementation derives the canonical target from
+    /// [`Self::selector_capabilities`]: for primary-value-only stores
+    /// (`MemoryRemoteStore`, `NeotalesVaultsRemote`) only `None`,
+    /// `#value`, and `#password` canonicalize (to
+    /// [`CanonicalSelector::Value`]); every other field or attachment is
+    /// unsupported. Adapters with entry-type-dependent aliases (KDBX)
+    /// override this to reject ambiguous aliases before decryption.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteError::Unsupported`] for an unsupported selector.
+    fn canonicalize_selector(
+        &self,
+        selector: Option<&VgSelector>,
+    ) -> Result<CanonicalSelector, RemoteError> {
+        let caps = self.selector_capabilities();
+        match selector {
+            None => {
+                if caps.value {
+                    Ok(CanonicalSelector::Value)
+                } else {
+                    Err(RemoteError::Unsupported)
+                }
+            }
+            Some(VgSelector::Attachment(key)) => {
+                if caps.attachments {
+                    Ok(CanonicalSelector::Attachment(key.clone()))
+                } else {
+                    Err(RemoteError::Unsupported)
+                }
+            }
+            Some(VgSelector::Field(field)) => match field.as_str() {
+                "value" | "password" if caps.value => Ok(CanonicalSelector::Value),
+                "username" if caps.username => Ok(CanonicalSelector::Username),
+                "url" if caps.url => Ok(CanonicalSelector::Url),
+                "notes" if caps.notes => Ok(CanonicalSelector::Notes),
+                _ if caps.custom_fields => Ok(CanonicalSelector::CustomField(field.clone())),
+                _ => Err(RemoteError::Unsupported),
+            },
+        }
+    }
+
     /// Mark 2 reveal: resolve `selector` (`None` = primary value) for the
     /// validated [`SecretKey`] under `scope_id`, into a zeroizing buffer.
     ///
@@ -456,10 +504,11 @@ pub trait RemoteStore: Send + Sync {
         selector: Option<&VgSelector>,
     ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
         validate_mark2_key(scope_id, key)?;
-        self.selector_capabilities().check(selector)?;
-        if matches!(selector, Some(VgSelector::Attachment(_))) {
-            // Flat adapters cannot fetch attachment blobs even when they
-            // advertise the capability; overriding stores handle this.
+        let canonical = self.canonicalize_selector(selector)?;
+        if canonical != CanonicalSelector::Value {
+            // The default (flat) path resolves only the primary value;
+            // adapters that genuinely resolve fields/attachments override
+            // `reveal_selector` and dispatch on the canonical selector.
             return Err(RemoteError::Unsupported);
         }
         let value = self.reveal(kind, key.as_str()).await?;

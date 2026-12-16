@@ -93,11 +93,12 @@ pub use keygen::{
     encode_spki_public_pem, generate_key, parse_age_secret_key, unified_key_from_pkcs8_der,
 };
 pub use openssh_key::{
-    DEFAULT_OPENSSH_BCRYPT_ROUNDS, MAX_OPENSSH_BCRYPT_ROUNDS, MAX_SSH_SIGN_DATA_BYTES,
-    SshSignatureOutput, decrypt_openssh_private_key, derive_openssh_public_key_line,
-    encrypt_openssh_private_key, encrypt_openssh_private_key_with_rounds,
-    format_openssh_public_key, is_openssh_private_key_encrypted, openssh_pub_to_spki,
-    openssh_public_key_matches, sign_ssh_message,
+    DEFAULT_OPENSSH_BCRYPT_ROUNDS, MAX_OPENSSH_BCRYPT_ROUNDS, MAX_OPENSSH_COMMENT_BYTES,
+    MAX_OPENSSH_PASSPHRASE_BYTES, MAX_SSH_SIGN_DATA_BYTES, SshSignatureOutput,
+    decrypt_openssh_private_key, derive_openssh_public_key_line, encrypt_openssh_private_key,
+    encrypt_openssh_private_key_with_rounds, format_openssh_public_key,
+    is_openssh_private_key_encrypted, openssh_pub_to_spki, openssh_public_key_matches,
+    sign_ssh_message,
 };
 pub use otp::{
     MAX_OTP_SECRET_BYTES, MAX_OTPAUTH_URI_BYTES, MIN_OTP_SECRET_BYTES, OtpAlgorithm, OtpAuthUri,

@@ -743,30 +743,63 @@ impl KeyVisibility {
 }
 
 /// Concrete cryptographic key algorithm and bit-width (`vault_key.key_kind`).
+///
+/// Wire JSON is the canonical kebab-case [`KeyKind::as_str`] spelling
+/// (`rsa-2048`, `ec-p256`, `symmetric-256`, ...), matching the persisted
+/// `algorithm` string. Legacy `snake_case` spellings (`rsa2048`, `ec_p256`,
+/// `symmetric256`, `age_x25519`, ...) are accepted on deserialize via
+/// `alias` but never emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum KeyKind {
     /// 2048-bit RSA key (`rsa-2048`).
+    #[serde(rename = "rsa-2048", alias = "rsa2048", alias = "rsa_2048")]
     Rsa2048,
     /// 3072-bit RSA key (`rsa-3072`).
+    #[serde(rename = "rsa-3072", alias = "rsa3072", alias = "rsa_3072")]
     Rsa3072,
     /// 4096-bit RSA key (`rsa-4096`).
+    #[serde(rename = "rsa-4096", alias = "rsa4096", alias = "rsa_4096")]
     Rsa4096,
     /// NIST P-256 EC key (`ec-p256`).
+    #[serde(rename = "ec-p256", alias = "ec_p256", alias = "ecp256")]
     EcP256,
     /// NIST P-384 EC key (`ec-p384`).
+    #[serde(rename = "ec-p384", alias = "ec_p384", alias = "ecp384")]
     EcP384,
     /// NIST P-521 EC key (`ec-p521`).
+    #[serde(rename = "ec-p521", alias = "ec_p521", alias = "ecp521")]
     EcP521,
     /// Ed25519 signing / SSH / PGP key (`ed25519`).
+    #[serde(rename = "ed25519")]
     Ed25519,
     /// X25519 key-agreement / age / PGP key (`x25519`).
+    #[serde(
+        rename = "x25519",
+        alias = "age-x25519",
+        alias = "age_x25519",
+        alias = "agex25519"
+    )]
     X25519,
     /// 128-bit symmetric key (`symmetric-128`).
+    #[serde(
+        rename = "symmetric-128",
+        alias = "symmetric128",
+        alias = "symmetric_128"
+    )]
     Symmetric128,
     /// 192-bit symmetric key (`symmetric-192`).
+    #[serde(
+        rename = "symmetric-192",
+        alias = "symmetric192",
+        alias = "symmetric_192"
+    )]
     Symmetric192,
     /// 256-bit symmetric key (`symmetric-256`).
+    #[serde(
+        rename = "symmetric-256",
+        alias = "symmetric256",
+        alias = "symmetric_256"
+    )]
     Symmetric256,
 }
 
@@ -3732,6 +3765,59 @@ mod tests {
         let mut mandatory_plain = field.clone();
         mandatory_plain.type_hint = FieldTypeHint::Password;
         assert_eq!(mandatory_plain.validate(), Err(StoreError::Invalid));
+    }
+
+    #[test]
+    fn key_kind_serde_canonical_kebab_with_legacy_aliases() {
+        for kind in [
+            KeyKind::Rsa2048,
+            KeyKind::Rsa3072,
+            KeyKind::Rsa4096,
+            KeyKind::EcP256,
+            KeyKind::EcP384,
+            KeyKind::EcP521,
+            KeyKind::Ed25519,
+            KeyKind::X25519,
+            KeyKind::Symmetric128,
+            KeyKind::Symmetric192,
+            KeyKind::Symmetric256,
+        ] {
+            // Canonical wire JSON matches as_str() / algorithm exactly.
+            assert_eq!(
+                serde_json::to_string(&kind).expect("serialize"),
+                format!("\"{}\"", kind.as_str()),
+                "{kind:?}"
+            );
+            assert_eq!(
+                serde_json::from_str::<KeyKind>(&format!("\"{}\"", kind.as_str()))
+                    .expect("canonical deserialize"),
+                kind
+            );
+        }
+        // Legacy snake_case spellings deserialize to the same variants.
+        for (legacy, expected) in [
+            ("rsa2048", KeyKind::Rsa2048),
+            ("rsa_2048", KeyKind::Rsa2048),
+            ("rsa3072", KeyKind::Rsa3072),
+            ("rsa4096", KeyKind::Rsa4096),
+            ("ec_p256", KeyKind::EcP256),
+            ("ec_p384", KeyKind::EcP384),
+            ("ec_p521", KeyKind::EcP521),
+            ("symmetric128", KeyKind::Symmetric128),
+            ("symmetric_128", KeyKind::Symmetric128),
+            ("symmetric192", KeyKind::Symmetric192),
+            ("symmetric256", KeyKind::Symmetric256),
+            ("symmetric_256", KeyKind::Symmetric256),
+            ("age_x25519", KeyKind::X25519),
+            ("age-x25519", KeyKind::X25519),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<KeyKind>(&format!("\"{legacy}\""))
+                    .unwrap_or_else(|e| panic!("legacy {legacy}: {e}")),
+                expected,
+                "{legacy}"
+            );
+        }
     }
 
     #[test]

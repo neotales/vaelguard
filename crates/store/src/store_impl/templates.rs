@@ -8,7 +8,7 @@ use vaelguard_core::{
 };
 
 use super::{DbapiVaultStore, DialectExec, append_audit_opt, row_limit};
-use crate::params::{bool_p, i64_p, id, map_db_error, opt_id, text, ts_p};
+use crate::params::{bool_p, i64_p, id, map_db_error, opt_id, opt_text, text, ts_p};
 use crate::provider::VaultSessionProvider;
 use crate::rows::{row_to_template, row_to_template_alias, row_to_template_field};
 use crate::tx_helpers::lock_vault_meta;
@@ -146,6 +146,10 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         .await
         .map_err(map_db_error)?;
         for field in &manifest.fields {
+            let value_rule_json = match field.value_rule {
+                Some(rule) => Some(serde_json::to_string(&rule).map_err(|_| StoreError::Invalid)?),
+                None => None,
+            };
             let params = [
                 text(&manifest.secret_type),
                 i64_p(manifest.revision),
@@ -157,6 +161,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                 bool_p(field.required),
                 bool_p(field.featured),
                 i64_p(field.sort_order),
+                opt_text(value_rule_json.as_deref()),
             ];
             tx.execute_query_async(
                 &Insert::into("vault_secret_template_field")
@@ -171,6 +176,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                         "required",
                         "featured",
                         "sort_order",
+                        "value_rule",
                     ])
                     .values(super::values(&params)),
                 None,

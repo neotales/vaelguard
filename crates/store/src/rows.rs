@@ -9,20 +9,20 @@
 use neotales_dbapi::Row;
 use vaelguard_core::{
     ActorKind, AttachmentKey, AuditOutcome, CertEncoding, ChangeEntityKind, ChangeOp,
-    EncryptionMode, FieldKey, FieldStorage, FieldTypeHint, GrantEffect, GrantPrincipalKind,
-    GrantScopeKind, GroupPrefix, InstanceFlavor, KeyBytes, KeyEpochLayer, KeyKind, KeyStatus,
-    KeyUsage, KeyVisibility, MemberRole, MemberState, PathSegment, PrincipalKind, ScopeStatus,
-    SecretTemplateManifest, ShareDomain, StoreError, TemplateAlias, TemplateFieldDef,
-    TemplateFieldTarget, TemplateState, UrlOrigin, Vault, VaultAgentPolicy, VaultAgentToken,
-    VaultAttachment, VaultAttachmentBlob, VaultAttachmentMeta, VaultAudit, VaultCert,
-    VaultCertMeta, VaultChangeLog, VaultGrant, VaultGroup, VaultIcon, VaultIconKind, VaultKey,
-    VaultKeyEpoch, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot, VaultMember,
-    VaultMemberGroup, VaultMemberGroupMember, VaultMemberShare, VaultScope, VaultSecret,
-    VaultSecretField, VaultSecretTag, VaultSecretVersion, VaultSecretVersionAttachment,
-    VaultSecretVersionField, VaultSecretVersionMeta, VaultSecretVersionTag, VaultSlug,
-    VaultSyncCursor, parse_agent_allowed_commands, parse_agent_allowed_fields,
-    parse_agent_policy_ids, parse_canonical_permissions, validate_agent_policy,
-    validate_plaintext_url,
+    EncryptionMode, FieldKey, FieldStorage, FieldTypeHint, FieldValueRule, GrantEffect,
+    GrantPrincipalKind, GrantScopeKind, GroupPrefix, InstanceFlavor, KeyBytes, KeyEpochLayer,
+    KeyKind, KeyStatus, KeyUsage, KeyVisibility, MemberRole, MemberState, PathSegment,
+    PrincipalKind, ScopeStatus, SecretTemplateManifest, ShareDomain, StoreError, TemplateAlias,
+    TemplateFieldDef, TemplateFieldTarget, TemplateState, UrlOrigin, Vault, VaultAgentPolicy,
+    VaultAgentToken, VaultAttachment, VaultAttachmentBlob, VaultAttachmentMeta, VaultAudit,
+    VaultCert, VaultCertMeta, VaultChangeLog, VaultGrant, VaultGroup, VaultIcon, VaultIconKind,
+    VaultKey, VaultKeyEpoch, VaultKeyMeta, VaultKeySlot, VaultKind, VaultLocalUnlockSlot,
+    VaultMember, VaultMemberGroup, VaultMemberGroupMember, VaultMemberShare, VaultScope,
+    VaultSecret, VaultSecretField, VaultSecretTag, VaultSecretVersion,
+    VaultSecretVersionAttachment, VaultSecretVersionField, VaultSecretVersionMeta,
+    VaultSecretVersionTag, VaultSlug, VaultSyncCursor, parse_agent_allowed_commands,
+    parse_agent_allowed_fields, parse_agent_policy_ids, parse_canonical_permissions,
+    validate_agent_policy, validate_plaintext_url,
 };
 
 use crate::params::{
@@ -241,6 +241,13 @@ pub fn row_to_template_field(row: &Row) -> Result<TemplateFieldDef, StoreError> 
     let target: String = row.read("target").map_err(map_db_error)?;
     let hint: String = row.read("type_hint").map_err(map_db_error)?;
     let storage: String = row.read("storage").map_err(map_db_error)?;
+    let value_rule_raw: Option<String> = row.read("value_rule").map_err(map_db_error)?;
+    let value_rule = match value_rule_raw {
+        None => None,
+        Some(raw) => {
+            Some(serde_json::from_str::<FieldValueRule>(&raw).map_err(|_| StoreError::Corrupt)?)
+        }
+    };
     Ok(TemplateFieldDef {
         field_key: field_key(&row.read::<String>("field_key").map_err(map_db_error)?)?,
         target: TemplateFieldTarget::parse(&target).map_err(|_| StoreError::Corrupt)?,
@@ -250,7 +257,7 @@ pub fn row_to_template_field(row: &Row) -> Result<TemplateFieldDef, StoreError> 
         required: read_bool(row, "required")?,
         featured: read_bool(row, "featured")?,
         sort_order: read_i64(row, "sort_order")?,
-        value_rule: None,
+        value_rule,
     })
 }
 

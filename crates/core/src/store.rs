@@ -37,6 +37,10 @@ pub enum StoreError {
     NotFound,
     /// Duplicate slug/key/name, optimistic concurrency mismatch, or delete-while-linked conflict.
     Conflict,
+    /// Optimistic-concurrency precondition failed: the supplied
+    /// `expected_row_version` (or pinned row version) does not match the
+    /// stored row, so the CAS-guarded mutation was not applied.
+    PreconditionFailed,
     /// Caller-supplied input violates schema bounds or structural invariants.
     Invalid,
     /// Operation refused by domain rules (e.g., downgrade attempt, member-share on an
@@ -76,6 +80,7 @@ impl fmt::Display for StoreError {
         match self {
             Self::NotFound => f.write_str("vault record not found"),
             Self::Conflict => f.write_str("vault state conflict"),
+            Self::PreconditionFailed => f.write_str("precondition failed"),
             Self::Invalid => f.write_str("invalid vault input"),
             Self::Refused => f.write_str("vault operation refused"),
             Self::Revoked => f.write_str("vault key has been revoked"),
@@ -729,7 +734,7 @@ pub trait VaultStore: Send + Sync {
 
     /// Atomically replace `wrapped_key` on every non-revoked `server_kek` slot during a
     /// server KEK rotation. Each entry is `(slot_id, expected_row_version, new_wrapped_key)`;
-    /// implementations MUST reject with [`StoreError::Conflict`] on any concurrent change.
+    /// implementations MUST reject with [`StoreError::PreconditionFailed`] on any concurrent change.
     #[allow(clippy::too_many_arguments)]
     async fn rewrap_server_kek_slots(
         &self,
@@ -1836,6 +1841,20 @@ pub trait VaultStore: Send + Sync {
         Err(StoreError::Unsupported)
     }
 
+    /// Fetch a member-share row by bearer-token digest without consuming it.
+    ///
+    /// Read-only: implementations must not increment `view_count` and must
+    /// not append an audit row. The default fails closed with
+    /// [`StoreError::Unsupported`].
+    async fn peek_member_share_by_digest(
+        &self,
+        scope_id: Id,
+        token_digest: &KeyBytes,
+    ) -> Result<VaultMemberShare, StoreError> {
+        let _ = (scope_id, token_digest);
+        Err(StoreError::Unsupported)
+    }
+
     /// Revoke a member-share link.
     async fn revoke_member_share(
         &self,
@@ -2072,6 +2091,7 @@ mod tests {
         for err in [
             StoreError::NotFound,
             StoreError::Conflict,
+            StoreError::PreconditionFailed,
             StoreError::Invalid,
             StoreError::Revoked,
             StoreError::CorruptSchema,
@@ -2081,6 +2101,10 @@ mod tests {
             assert_ne!(text, "");
             assert!(!format!("{err:?}").contains("SELECT"));
         }
+        assert_eq!(
+            StoreError::PreconditionFailed.to_string(),
+            "precondition failed"
+        );
         assert_eq!(KeyStatus::Expired.as_str(), "expired");
         assert_eq!(InstanceFlavor::Business.as_str(), "business");
     }

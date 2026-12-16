@@ -299,7 +299,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,
@@ -346,7 +346,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                 .await
                 .map_err(map_db_error)?;
             if affected != 1 {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
         } else {
             if existing.deleted_at.is_some() {
@@ -372,7 +372,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                 .await
                 .map_err(map_db_error)?;
             if affected != 1 {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
         }
         let seq = bump_and_log(
@@ -584,7 +584,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,
@@ -685,7 +685,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             }
         };
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,

@@ -7,9 +7,9 @@ use neotales_dbapi::query::prelude::{Delete, Insert, Select, Update, col};
 use vaelguard_core::{
     ActorKind, AgentPolicyDecision, AgentPolicyEvalContext, AgentTokenConsumeRequest,
     AgentTokenConsumeResult, AuditOutcome, ChangeEntityKind, ChangeOp, EncryptionMode,
-    EvalGrantRequest, GrantEffect, GrantScopeKind, Id, KeyVisibility, MAX_MEMBER_SHARE_TTL_SECS,
-    MAX_MEMBER_SHARE_VIEWS, MemberRole, MemberShareRedemption, MemberState,
-    RedeemMemberShareRequest, ShareDomain, StoreError, Timestamp, VaultAgentPolicy,
+    EvalGrantRequest, GrantEffect, GrantScopeKind, Id, KeyBytes, KeyVisibility,
+    MAX_MEMBER_SHARE_TTL_SECS, MAX_MEMBER_SHARE_VIEWS, MemberRole, MemberShareRedemption,
+    MemberState, RedeemMemberShareRequest, ShareDomain, StoreError, Timestamp, VaultAgentPolicy,
     VaultAgentToken, VaultAuditInput, VaultCapability, VaultGrant, VaultMember, VaultMemberGroup,
     VaultMemberShare, encode_agent_allowed_commands, encode_agent_allowed_fields,
     encode_agent_policy_ids, encode_canonical_permissions, evaluate_agent_policies,
@@ -175,7 +175,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)
@@ -316,7 +316,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)
@@ -578,7 +578,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,
@@ -696,6 +696,19 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         self.ensure_remote()?;
         let mut session = self.acquire_session().await?;
         let share = load_share_by_id_tx(&mut session, scope_id, share_id).await?;
+        Ok(share)
+    }
+
+    /// Read-only share lookup by token digest: no `view_count` mutation and
+    /// no audit row (unlike the serialized `redeem_member_share` consume).
+    pub(crate) async fn peek_member_share_by_digest_impl(
+        &self,
+        scope_id: Id,
+        token_digest: &KeyBytes,
+    ) -> Result<VaultMemberShare, StoreError> {
+        self.ensure_remote()?;
+        let mut session = self.acquire_session().await?;
+        let share = load_share_by_digest_tx(&mut session, scope_id, token_digest.expose()).await?;
         Ok(share)
     }
 
@@ -1041,7 +1054,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,
@@ -1199,7 +1212,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)
@@ -1487,7 +1500,7 @@ fn validate_share_shape(share: &VaultMemberShare) -> Result<(), StoreError> {
 /// Rejects `client_e2ee_double` vaults / outer-sealed secrets with
 /// [`StoreError::Unsupported`], private/revoked keys, and
 /// disabled/trashed/expired items with [`StoreError::Refused`]; a pinned
-/// `row_version` mismatch is [`StoreError::Conflict`].
+/// `row_version` mismatch is [`StoreError::PreconditionFailed`].
 pub(crate) async fn check_share_target_tx(
     tx: &mut dyn DialectExec,
     share: &VaultMemberShare,
@@ -1510,7 +1523,7 @@ pub(crate) async fn check_share_target_tx(
                 return Err(StoreError::Refused);
             }
             if secret.row_version != share.pinned_row_version {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
             Ok(())
         }
@@ -1523,7 +1536,7 @@ pub(crate) async fn check_share_target_tx(
                 return Err(StoreError::Refused);
             }
             if cert.row_version != share.pinned_row_version {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
             Ok(())
         }
@@ -1542,7 +1555,7 @@ pub(crate) async fn check_share_target_tx(
                 return Err(StoreError::Refused);
             }
             if key.row_version != share.pinned_row_version {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
             Ok(())
         }

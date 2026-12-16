@@ -2,10 +2,10 @@
 use vaelguard_remote::kdbx_store::{KdbxRemoteStore, KdbxSnapshot, KdbxStorage};
 use vaelguard_remote::object_store::{MemoryObjectStore, ObjectStore, validate_url};
 use vaelguard_remote::{
-    Id, KdbxBundle, KdbxCredentialsInput, KdbxEntry, MAX_OBJECT_BYTES, MAX_VALUE_BYTES,
-    MemoryRemoteStore, MountSlug, ROOT_UUID, RemoteError, RemoteKind, RemoteSelectorCapabilities,
-    RemoteStore, SecretBytes, SecretKey, StoreError, VgSelector, VgUri, export_bytes,
-    validate_mark2_key, validate_path,
+    CanonicalSelector, Id, KdbxAttachment, KdbxBundle, KdbxCredentialsInput, KdbxCustomField,
+    KdbxEntry, KdbxFieldValue, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, MemoryRemoteStore, MountSlug,
+    ROOT_UUID, RemoteError, RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes,
+    SecretKey, StoreError, VgSelector, VgUri, export_bytes, validate_mark2_key, validate_path,
 };
 use zeroize::Zeroizing;
 
@@ -60,6 +60,7 @@ async fn metadata_never_contains_values_and_storage_bounds_hold() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
     let remote = MemoryRemoteStore::default();
     remote
@@ -76,6 +77,28 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
     assert_eq!(caps, RemoteSelectorCapabilities::external_value_only());
     assert!(remote.supports_selector(&VgSelector::parse("value").expect("selector")));
     assert!(remote.supports_selector(&VgSelector::parse("password").expect("selector")));
+    // Canonicalization for a primary-value-only store: None/#value/#password
+    // -> Value; everything else -> Unsupported (before any provider call).
+    assert_eq!(
+        remote.canonicalize_selector(None).expect("none"),
+        CanonicalSelector::Value
+    );
+    for field in ["value", "password"] {
+        let selector = VgSelector::parse(field).expect("selector");
+        assert_eq!(
+            remote.canonicalize_selector(Some(&selector)).expect(field),
+            CanonicalSelector::Value,
+            "{field}"
+        );
+    }
+    for field in ["username", "url", "notes", "token"] {
+        let selector = VgSelector::parse(field).expect("selector");
+        assert_eq!(
+            remote.canonicalize_selector(Some(&selector)),
+            Err(RemoteError::Unsupported),
+            "{field}"
+        );
+    }
     for field in ["username", "url", "notes", "token"] {
         let selector = VgSelector::parse(field).expect("selector");
         assert!(!remote.supports_selector(&selector), "{field}");
@@ -88,6 +111,10 @@ async fn mark2_selector_capabilities_fail_closed_for_flat_stores() {
         );
     }
     let attachment = VgSelector::parse("attachment:note.txt").expect("selector");
+    assert_eq!(
+        remote.canonicalize_selector(Some(&attachment)),
+        Err(RemoteError::Unsupported)
+    );
     assert!(!remote.supports_selector(&attachment));
     assert_eq!(
         remote
@@ -320,6 +347,30 @@ impl KdbxStorage for MemoryKdbxStorage {
     }
 }
 
+struct CanonStorage {
+    bytes: std::sync::Mutex<Zeroizing<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl KdbxStorage for CanonStorage {
+    async fn load(&self) -> Result<KdbxSnapshot, RemoteError> {
+        Ok(KdbxSnapshot {
+            bytes: self.bytes.lock().expect("lock").clone(),
+            credentials: KdbxCredentialsInput::password_only(b"kdbx-canon-fixture-password"),
+            version: 0,
+            guard: None,
+        })
+    }
+    async fn save(
+        &self,
+        _snapshot: KdbxSnapshot,
+        bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<(), RemoteError> {
+        *self.bytes.lock().expect("lock") = bytes;
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn kdbx_listing_keeps_spaced_and_non_ascii_entries() {
     let mut bundle = KdbxBundle::new("list-fixture");
@@ -381,5 +432,108 @@ async fn kdbx_listing_keeps_spaced_and_non_ascii_entries() {
         prod_only.len(),
         2,
         "prod prefix must yield exactly its subtree"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn kdbx_canonical_selectors_fail_closed_on_ambiguous_aliases() {
+    let mut entry = KdbxEntry::new("db");
+    entry.id = *Id::now_v7().as_bytes();
+    entry.username = "ada".to_owned();
+    entry.url = "https://db.example".to_owned();
+    entry.password = Some(SecretBytes::from_slice(b"fixture-password"));
+    entry.notes = Some(vaelguard_remote::SecretText::new("fixture-notes"));
+    entry.custom_fields.push(KdbxCustomField::new(
+        "token",
+        KdbxFieldValue::Text(vaelguard_remote::SecretText::new("fixture-token")),
+    ));
+    entry.attachments.push(KdbxAttachment {
+        name: "note.txt".to_owned(),
+        bytes: SecretBytes::from_slice(b"fixture-attachment"),
+    });
+    let mut bundle = KdbxBundle::new("canon-fixture");
+    bundle.upsert("prod/db", entry).expect("upsert entry");
+    let exported = export_bytes(
+        &bundle,
+        &KdbxCredentialsInput::password_only(b"kdbx-canon-fixture-password"),
+    )
+    .expect("export fixture bundle");
+    let store = KdbxRemoteStore::new(std::sync::Arc::new(CanonStorage {
+        bytes: std::sync::Mutex::new(Zeroizing::new(exported)),
+    }));
+    let scope_id = Id::now_v7();
+    let key = SecretKey::parse("prod/db").expect("key");
+
+    // Canonical mapping is deterministic and fail-closed.
+    assert_eq!(
+        store.canonicalize_selector(None).expect("none"),
+        CanonicalSelector::Value
+    );
+    for (raw, expected) in [
+        ("value", CanonicalSelector::Value),
+        ("username", CanonicalSelector::Username),
+        ("url", CanonicalSelector::Url),
+        ("notes", CanonicalSelector::Notes),
+    ] {
+        let selector = VgSelector::parse(raw).expect("selector");
+        assert_eq!(
+            store.canonicalize_selector(Some(&selector)).expect(raw),
+            expected,
+            "{raw}"
+        );
+    }
+    for alias in [
+        "password",
+        "private_key",
+        "key",
+        "number",
+        "account",
+        "csv",
+        "pass",
+        "user",
+    ] {
+        let selector = VgSelector::parse(alias).expect("selector");
+        assert_eq!(
+            store.canonicalize_selector(Some(&selector)),
+            Err(RemoteError::Unsupported),
+            "{alias}"
+        );
+        assert_eq!(
+            store
+                .reveal_selector(RemoteKind::Secret, scope_id, &key, Some(&selector))
+                .await,
+            Err(RemoteError::Unsupported),
+            "{alias} must fail closed before decryption"
+        );
+    }
+
+    // Canonical targets resolve strictly, with no alias fallback.
+    for (raw, expected) in [
+        ("value", &b"fixture-password"[..]),
+        ("username", b"ada".as_slice()),
+        ("url", b"https://db.example".as_slice()),
+        ("notes", b"fixture-notes".as_slice()),
+        ("token", b"fixture-token".as_slice()),
+        ("attachment:note.txt", b"fixture-attachment".as_slice()),
+    ] {
+        let selector = VgSelector::parse(raw).expect("selector");
+        assert_eq!(
+            store
+                .reveal_selector(RemoteKind::Secret, scope_id, &key, Some(&selector))
+                .await
+                .expect(raw)
+                .as_slice(),
+            expected,
+            "{raw}"
+        );
+    }
+    assert_eq!(
+        store
+            .reveal_selector(RemoteKind::Secret, scope_id, &key, None)
+            .await
+            .expect("none")
+            .as_slice(),
+        b"fixture-password"
     );
 }

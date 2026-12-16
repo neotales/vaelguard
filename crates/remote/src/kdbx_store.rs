@@ -1,7 +1,7 @@
 //! KDBX entry operations over disk, database adapters, and opaque object transports.
 use crate::{
-    AttachmentKey, Id, ItemMeta, KdbxBundle, KdbxCredentialsInput, KdbxEntry, KdbxImportError,
-    KdbxOtpKind, KdbxSecretType, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, ObjectStore, RemoteError,
+    AttachmentKey, CanonicalSelector, Id, ItemMeta, KdbxBundle, KdbxCredentialsInput, KdbxEntry,
+    KdbxImportError, KdbxOtpKind, MAX_OBJECT_BYTES, MAX_VALUE_BYTES, ObjectStore, RemoteError,
     RemoteKind, RemoteSelectorCapabilities, RemoteStore, SecretBytes, SecretKey, VgSelector,
     decoded_path, export_bytes, import_bytes, path_matches_prefix, server_limits,
     validate_mark2_key, validate_path,
@@ -307,44 +307,102 @@ fn copy_entry(entry: &KdbxEntry) -> KdbxEntry {
             .collect(),
     }
 }
-/// Resolve a Mark 2 selector against one KDBX entry, following the
-/// canonical precedence of Mark 2 spec section 5:
+/// Canonicalize a Mark 2 selector for a KDBX mount, before any entry is
+/// decrypted.
 ///
-/// 1. No selector, `#value`: the primary password/value bytes.
-/// 2. Reserved targets `#username`, `#url`, `#notes`.
-/// 3. Template canonical fields and aliases for the entry's inferred
-///    [`KdbxSecretType`] (`#password` is the primary value except on `ssh`,
-///    where it aliases `passphrase`; `#private_key`, `#key`, `#number`,
-///    `#account`, `#csv` alias their template value/field).
-/// 4. User custom fields by exact key, then by normalized key
-///    (ASCII-lowercase, `-`/space mapped to `_`); `#totp`/`#hotp` read the
-///    parsed OTP URI of the matching kind.
-/// 5. `#attachment:<key>` by exact attachment name.
+/// `None` and `#value` canonicalize to [`CanonicalSelector::Value`];
+/// `#username`, `#url`, and `#notes` to their reserved targets;
+/// `#attachment:<key>` to [`CanonicalSelector::Attachment`]; and any other
+/// field to [`CanonicalSelector::CustomField`]. Ambiguous
+/// entry-type-dependent template aliases (`password`, `private_key`, `key`,
+/// `number`, `account`, `csv`, `pass`, `user`) fail closed with
+/// [`RemoteError::Unsupported`]: the entry type cannot be authorized
+/// before decrypting the KDBX entry, so no alias remapping may happen
+/// after decryption either.
 ///
-/// Missing or empty fields fail closed with [`RemoteError::NotFound`];
-/// there is never an empty-string or primary-value fallback.
+/// # Errors
+///
+/// Returns [`RemoteError::Unsupported`] for an ambiguous alias.
+fn canonicalize_kdbx_selector(
+    selector: Option<&VgSelector>,
+) -> Result<CanonicalSelector, RemoteError> {
+    match selector {
+        None => Ok(CanonicalSelector::Value),
+        Some(VgSelector::Attachment(key)) => Ok(CanonicalSelector::Attachment(key.clone())),
+        Some(VgSelector::Field(field)) => match field.as_str() {
+            "value" => Ok(CanonicalSelector::Value),
+            "username" => Ok(CanonicalSelector::Username),
+            "url" => Ok(CanonicalSelector::Url),
+            "notes" => Ok(CanonicalSelector::Notes),
+            "password" | "private_key" | "key" | "number" | "account" | "csv" | "pass" | "user" => {
+                Err(RemoteError::Unsupported)
+            }
+            _ => Ok(CanonicalSelector::CustomField(field.clone())),
+        },
+    }
+}
+
+/// Resolve a canonical selector against one already-decrypted KDBX entry.
+///
+/// Dispatch is strict on the canonical target with zero hidden post-auth
+/// alias remapping: `Value` reads the primary value, `Username`/`Url`/
+/// `Notes` read their entry columns, `CustomField("totp" | "hotp")` reads
+/// the parsed OTP URI of the matching kind, `CustomField(k)` reads the
+/// custom field by exact (then normalized) key, and `Attachment(k)` reads
+/// the attachment by exact name. Missing or empty fields fail closed with
+/// [`RemoteError::NotFound`]; there is never an empty-string or
+/// primary-value fallback.
 ///
 /// # Errors
 ///
 /// Returns [`RemoteError::NotFound`] when the requested field or
 /// attachment is absent or empty on the entry.
-pub fn resolve_kdbx_selector(
+pub fn resolve_kdbx_canonical(
     entry: &KdbxEntry,
-    selector: Option<&VgSelector>,
+    canonical: &CanonicalSelector,
 ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
-    let Some(selector) = selector else {
-        return primary_value(entry);
-    };
-    match selector {
-        VgSelector::Attachment(attachment) => entry
+    match canonical {
+        CanonicalSelector::Value => primary_value(entry),
+        CanonicalSelector::Username => text_value(&entry.username),
+        CanonicalSelector::Url => text_value(&entry.url),
+        CanonicalSelector::Notes => entry
+            .notes
+            .as_ref()
+            .map_or(Err(RemoteError::NotFound), |notes| {
+                text_value(notes.as_str())
+            }),
+        CanonicalSelector::CustomField(field) => match field.as_str() {
+            "totp" => otp_value(entry, KdbxOtpKind::Totp),
+            "hotp" => otp_value(entry, KdbxOtpKind::Hotp),
+            _ => custom_value(entry, field.as_str()),
+        },
+        CanonicalSelector::Attachment(attachment) => entry
             .attachments
             .iter()
             .find(|item| item.name == attachment.as_str())
             .filter(|item| !item.bytes.is_empty())
             .map(|item| Zeroizing::new(item.bytes.expose().to_vec()))
             .ok_or(RemoteError::NotFound),
-        VgSelector::Field(field) => resolve_kdbx_field(entry, field.as_str()),
     }
+}
+
+/// Resolve a Mark 2 selector against one KDBX entry.
+///
+/// Canonicalizes `selector` first (see `canonicalize_kdbx_selector`), so
+/// ambiguous entry-type-dependent aliases fail closed with
+/// [`RemoteError::Unsupported`] and no post-auth alias remapping occurs.
+///
+/// # Errors
+///
+/// Returns [`RemoteError::Unsupported`] for an ambiguous alias and
+/// [`RemoteError::NotFound`] when the requested field or attachment is
+/// absent or empty on the entry.
+pub fn resolve_kdbx_selector(
+    entry: &KdbxEntry,
+    selector: Option<&VgSelector>,
+) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+    let canonical = canonicalize_kdbx_selector(selector)?;
+    resolve_kdbx_canonical(entry, &canonical)
 }
 
 fn primary_value(entry: &KdbxEntry) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
@@ -402,45 +460,6 @@ fn otp_value(entry: &KdbxEntry, kind: KdbxOtpKind) -> Result<Zeroizing<Vec<u8>>,
         .ok_or(RemoteError::NotFound)
 }
 
-fn resolve_kdbx_field(entry: &KdbxEntry, field: &str) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
-    let secret_type = entry.secret_type();
-    match field {
-        "value" => primary_value(entry),
-        "username" => text_value(&entry.username),
-        "url" => text_value(&entry.url),
-        "notes" => entry
-            .notes
-            .as_ref()
-            .map_or(Err(RemoteError::NotFound), |notes| {
-                text_value(notes.as_str())
-            }),
-        "password" => {
-            if secret_type == KdbxSecretType::Ssh {
-                custom_value(entry, "passphrase")
-            } else {
-                primary_value(entry)
-            }
-        }
-        "private_key" if secret_type == KdbxSecretType::Ssh => primary_value(entry),
-        "key" if secret_type == KdbxSecretType::ApiKey => primary_value(entry),
-        "number"
-            if matches!(
-                secret_type,
-                KdbxSecretType::CreditCard | KdbxSecretType::BankAccount | KdbxSecretType::Ssn
-            ) =>
-        {
-            primary_value(entry).or_else(|_| custom_value(entry, "number"))
-        }
-        "account" if secret_type == KdbxSecretType::BankAccount => {
-            primary_value(entry).or_else(|_| custom_value(entry, "account"))
-        }
-        "csv" if secret_type == KdbxSecretType::CreditCard => custom_value(entry, "cvv"),
-        "totp" => otp_value(entry, KdbxOtpKind::Totp),
-        "hotp" => otp_value(entry, KdbxOtpKind::Hotp),
-        _ => custom_value(entry, field),
-    }
-}
-
 /// Whether a canonical KDBX listing path may be shown.
 ///
 /// Canonical paths percent-encode spaces and non-ASCII bytes, so the
@@ -482,6 +501,13 @@ impl RemoteStore for KdbxRemoteStore {
         RemoteSelectorCapabilities::kdbx_full()
     }
 
+    fn canonicalize_selector(
+        &self,
+        selector: Option<&VgSelector>,
+    ) -> Result<CanonicalSelector, RemoteError> {
+        canonicalize_kdbx_selector(selector)
+    }
+
     async fn reveal_selector(
         &self,
         kind: RemoteKind,
@@ -489,14 +515,13 @@ impl RemoteStore for KdbxRemoteStore {
         key: &SecretKey,
         selector: Option<&VgSelector>,
     ) -> Result<Zeroizing<Vec<u8>>, RemoteError> {
+        let canonical = self.canonicalize_selector(selector)?;
         secret_kind(kind)?;
         validate_mark2_key(scope_id, key)?;
-        self.selector_capabilities().check(selector)?;
         let key_path = key.as_str().to_owned();
-        let selector = selector.cloned();
         self.operation(false, move |bundle| {
             let entry = bundle.get(&key_path).map_err(error)?;
-            resolve_kdbx_selector(entry, selector.as_ref())
+            resolve_kdbx_canonical(entry, &canonical)
         })
         .await
     }
@@ -658,8 +683,14 @@ mod tests {
             b"fixture-password"
         );
         assert_eq!(
-            resolve(&entry, Some("value")).expect("value"),
-            resolve(&entry, Some("password")).expect("password")
+            resolve(&entry, Some("value")).expect("value").as_slice(),
+            b"fixture-password"
+        );
+        // #password is an ambiguous KDBX alias: it fails closed before
+        // any entry-type-dependent remapping.
+        assert_eq!(
+            resolve(&entry, Some("password")),
+            Err(RemoteError::Unsupported)
         );
         assert_eq!(
             resolve(&entry, Some("username"))
@@ -717,7 +748,7 @@ mod tests {
         assert_eq!(resolve(&sparse, None), Err(RemoteError::NotFound));
         assert_eq!(
             resolve(&sparse, Some("password")),
-            Err(RemoteError::NotFound)
+            Err(RemoteError::Unsupported)
         );
         assert_eq!(
             resolve(&sparse, Some("username")),
@@ -726,21 +757,24 @@ mod tests {
     }
 
     #[test]
-    fn kdbx_selector_resolution_uses_template_aliases() {
-        // SSH: #password aliases the passphrase field, #private_key the value.
+    fn kdbx_selector_resolution_rejects_ambiguous_template_aliases() {
+        // Ambiguous entry-type-dependent aliases fail closed with
+        // Unsupported, regardless of the (already decrypted) entry type:
+        // the entry type cannot be authorized before decryption.
         let mut ssh = KdbxEntry::new("deploy");
         ssh.password = Some(SecretBytes::from_slice(
             b"-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n",
         ));
         ssh.custom_fields
             .push(custom("passphrase", "fixture-passphrase"));
-        assert_eq!(ssh.secret_type(), KdbxSecretType::Ssh);
-        assert_eq!(
-            resolve(&ssh, Some("password"))
-                .expect("passphrase")
-                .as_slice(),
-            b"fixture-passphrase"
-        );
+        for alias in ["password", "private_key", "key", "pass", "user"] {
+            assert_eq!(
+                resolve(&ssh, Some(alias)),
+                Err(RemoteError::Unsupported),
+                "{alias}"
+            );
+        }
+        // The unambiguous custom field itself still resolves.
         assert_eq!(
             resolve(&ssh, Some("passphrase"))
                 .expect("passphrase")
@@ -748,22 +782,75 @@ mod tests {
             b"fixture-passphrase"
         );
         assert!(
-            resolve(&ssh, Some("private_key"))
-                .expect("private key")
+            resolve(&ssh, Some("value"))
+                .expect("value")
                 .as_slice()
                 .starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----")
         );
 
-        // Credit card: #csv aliases #cvv, #number is the primary value.
         let mut card = KdbxEntry::new("card");
         card.tags = vec!["type=credit_card".to_owned()];
         card.password = Some(SecretBytes::from_slice(b"4111111111111111"));
         card.custom_fields.push(custom("cvv", "123"));
         card.custom_fields.push(custom("exp", "2030-01"));
-        assert_eq!(resolve(&card, Some("csv")).expect("cvv").as_slice(), b"123");
+        for alias in ["csv", "number", "account"] {
+            assert_eq!(
+                resolve(&card, Some(alias)),
+                Err(RemoteError::Unsupported),
+                "{alias}"
+            );
+        }
+        // Canonical custom fields resolve directly, with no alias step.
+        assert_eq!(resolve(&card, Some("cvv")).expect("cvv").as_slice(), b"123");
         assert_eq!(
-            resolve(&card, Some("number")).expect("number").as_slice(),
+            resolve(&card, Some("value")).expect("value").as_slice(),
             b"4111111111111111"
         );
+    }
+
+    #[test]
+    fn kdbx_canonicalize_selector_is_deterministic_fail_closed() {
+        assert_eq!(
+            canonicalize_kdbx_selector(None).expect("none"),
+            CanonicalSelector::Value
+        );
+        for (raw, expected) in [
+            ("value", CanonicalSelector::Value),
+            ("username", CanonicalSelector::Username),
+            ("url", CanonicalSelector::Url),
+            ("notes", CanonicalSelector::Notes),
+        ] {
+            assert_eq!(
+                canonicalize_kdbx_selector(Some(&selector(raw))).expect(raw),
+                expected,
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            canonicalize_kdbx_selector(Some(&selector("attachment:note.txt")))
+                .expect("attachment")
+                .to_string(),
+            "attachment:note.txt"
+        );
+        assert_eq!(
+            canonicalize_kdbx_selector(Some(&selector("token"))).expect("custom"),
+            CanonicalSelector::CustomField(crate::FieldKey::parse("token").expect("field key"))
+        );
+        for alias in [
+            "password",
+            "private_key",
+            "key",
+            "number",
+            "account",
+            "csv",
+            "pass",
+            "user",
+        ] {
+            assert_eq!(
+                canonicalize_kdbx_selector(Some(&selector(alias))),
+                Err(RemoteError::Unsupported),
+                "{alias}"
+            );
+        }
     }
 }

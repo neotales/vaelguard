@@ -41,7 +41,7 @@ fn portable_modules_preserve_sql_and_metadata() {
         ),
         (
             vaelguard_vault_module().expect("vault"),
-            "cadf689d4d1df9139630af4626836ffa9a5e374af4f2b758017645b6365e2a9d",
+            "db2397e30a63e6685dc3950d31e17d88648c1197b7918bbd9035e3b82fbe1761",
         ),
         (
             vaelguard_audit_sink_module().expect("audit"),
@@ -81,7 +81,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("sqlite")
                 .as_slice()[0]
         ),
-        "1d39a4843791aae18e6eac0e90034a7c6a8d6f55c040ea8df9331a15da3a2894"
+        "4d0142ec19ba884eeb178ae0db151d4f510fc213bacb9b5abad9888520bedb94"
     );
     assert_eq!(
         digest(
@@ -89,7 +89,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("sqlite")
                 .as_slice()[0]
         ),
-        "24dc8fab96fe34eabae595d795f9a6e4c6b95bec40f34227cd62899cd6956e43"
+        "bba35a0a3526014971ab5c43b4c553236116063702205e2c894c1030b9078a41"
     );
     assert_eq!(
         digest(
@@ -97,7 +97,7 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("postgres")
                 .as_slice()[0]
         ),
-        "577b60257f6d508ccefffb6e1b4305653966484e6a47f23f0df4255b3f88f862"
+        "1725f1f6c6a44b3d43e83cdc35a83bcafd84a2ae03c6760c2bd534be9187f3ca"
     );
     assert_eq!(
         digest(
@@ -105,6 +105,6 @@ fn driver_migrations_preserve_sql_and_metadata() {
                 .expect("postgres")
                 .as_slice()[0]
         ),
-        "de9a0ea50cbb42f9a92754e2b23b443f30fa06f5c728f112e5927e4ef0351946"
+        "c2d692ab0a323da3fc173e96fdacc0879b81c7d88a4081553fefa9306600bee1"
     );
 }

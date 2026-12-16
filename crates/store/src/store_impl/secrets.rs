@@ -79,7 +79,7 @@ pub(crate) async fn update_secret_row_tx(
         .await
         .map_err(map_db_error)?;
     if affected != 1 {
-        return Err(StoreError::Conflict);
+        return Err(StoreError::PreconditionFailed);
     }
     Ok(())
 }

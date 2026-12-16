@@ -332,7 +332,7 @@ pub(crate) fn cas_check(actual: u64, expected: u64) -> Result<(), StoreError> {
     if actual == expected {
         Ok(())
     } else {
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     }
 }
 
@@ -1634,6 +1634,14 @@ impl<P: VaultSessionProvider> VaultStore for DbapiVaultStore<P> {
         share_id: ::vaelguard_core::Id,
     ) -> Result<::vaelguard_core::VaultMemberShare, ::vaelguard_core::StoreError> {
         self.get_member_share_impl(scope_id, share_id).await
+    }
+    async fn peek_member_share_by_digest(
+        &self,
+        scope_id: ::vaelguard_core::Id,
+        token_digest: &::vaelguard_core::KeyBytes,
+    ) -> Result<::vaelguard_core::VaultMemberShare, ::vaelguard_core::StoreError> {
+        self.peek_member_share_by_digest_impl(scope_id, token_digest)
+            .await
     }
     async fn revoke_member_share(
         &self,

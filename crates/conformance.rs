@@ -1029,7 +1029,7 @@ async fn test_groups_and_secrets<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         .expect("lookup after rename");
     assert_eq!(moved_lookup.id, grouped.id);
 
-    // Stale CAS on update_group conflicts.
+    // Stale CAS on update_group fails the precondition.
     let stale = store
         .get_group(ctx.scope_id, ctx.vault_id, prod.id)
         .await
@@ -1038,7 +1038,7 @@ async fn test_groups_and_secrets<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
         store
             .update_group(ctx.scope_id, &stale, prod.row_version, None)
             .await,
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     );
 
     // Move api group under Prod (case-distinct root group).
@@ -1299,7 +1299,7 @@ async fn test_groups_and_secrets<S: VaultStore + Sync>(store: &S, ctx: &TestCtx)
     };
     assert_eq!(
         store.update_secret_metadata(meta_req.clone()).await,
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     );
     let s1_now = store
         .get_secret(ctx.scope_id, ctx.vault_id, s1.id)
@@ -1463,6 +1463,37 @@ async fn test_templates<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
             .iter()
             .any(|f| f.field_key.as_str() == "password"
                 && f.target == vaelguard_core::TemplateFieldTarget::Value)
+    );
+    // Persisted value_rule round-trips through the DB: credit_card.exp
+    // keeps DateMonthOnly and database.port keeps its integer range.
+    let credit_card = store
+        .get_template("credit_card", 1)
+        .await
+        .expect("credit_card template");
+    let exp = credit_card
+        .fields
+        .iter()
+        .find(|f| f.field_key.as_str() == "exp")
+        .expect("credit_card exp field");
+    assert_eq!(
+        exp.value_rule,
+        Some(vaelguard_core::FieldValueRule::DateMonthOnly)
+    );
+    let database = store
+        .get_template("database", 1)
+        .await
+        .expect("database template");
+    let port = database
+        .fields
+        .iter()
+        .find(|f| f.field_key.as_str() == "port")
+        .expect("database port field");
+    assert_eq!(
+        port.value_rule,
+        Some(vaelguard_core::FieldValueRule::IntegerRange {
+            min: 1,
+            max: 65_535
+        })
     );
 
     // Custom template publish under a custom_<32hex> type owned by the scope.
@@ -1794,10 +1825,10 @@ async fn test_fields_tags<S: VaultStore + Sync>(store: &S, ctx: &TestCtx) {
             .map(|_| ()),
         Ok(())
     );
-    // Stale CAS conflicts on replay.
+    // Stale CAS fails the precondition on replay.
     assert_eq!(
         store.cas_update_stateful_field(advance).await,
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     );
     let hotp_row = store
         .get_secret_field(
@@ -2151,7 +2182,7 @@ async fn test_attachments_history<S: VaultStore + Sync>(store: &S, ctx: &TestCtx
                 audit: None,
             })
             .await,
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     );
     store
         .trash_secret(ctx.scope_id, ctx.vault_id, hid, 2, ctx.plus(412), None)
@@ -2725,7 +2756,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 None,
             )
             .await,
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     );
     store
         .set_member_role_state(
@@ -2943,7 +2974,7 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
             })
             .await
             .map(|_| ()),
-        Err(StoreError::Conflict)
+        Err(StoreError::PreconditionFailed)
     );
 
     // Expiry and revocation refusal.

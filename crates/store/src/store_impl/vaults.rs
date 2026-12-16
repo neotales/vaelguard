@@ -215,7 +215,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)
@@ -254,7 +254,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)
@@ -384,7 +384,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         append_audit_opt(&mut tx, audit).await?;
         tx.commit_async().await.map_err(map_db_error)
@@ -451,7 +451,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                     .await
                     .map_err(map_db_error)?;
                 if affected != 1 {
-                    return Err(StoreError::Conflict);
+                    return Err(StoreError::PreconditionFailed);
                 }
                 let row = tx
                     .fetch_first_query_async(
@@ -844,7 +844,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         let seq = bump_and_log(
             &mut tx,
@@ -937,7 +937,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             }
             let live_slot = live_by_id.get(slot_id).ok_or(StoreError::Conflict)?;
             if live_slot.row_version != *expected {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
             let params = [
                 bytes(cipher),
@@ -962,7 +962,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
                 .await
                 .map_err(map_db_error)?;
             if affected != 1 {
-                return Err(StoreError::Conflict);
+                return Err(StoreError::PreconditionFailed);
             }
             count += 1;
         }
@@ -1387,7 +1387,7 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
             .await
             .map_err(map_db_error)?;
         if affected != 1 {
-            return Err(StoreError::Conflict);
+            return Err(StoreError::PreconditionFailed);
         }
         tx.commit_async().await.map_err(map_db_error)
     }

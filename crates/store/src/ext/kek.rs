@@ -155,7 +155,9 @@ async fn apply(tx: &mut DialectTx<'_>, q: Update) -> Result<(), StoreError> {
         .map_err(map_db_error)?
         != 1
     {
-        return Err(StoreError::Conflict);
+        // The update is CAS-guarded on the expected `row_version`; zero
+        // affected rows means that precondition no longer holds.
+        return Err(StoreError::PreconditionFailed);
     }
     Ok(())
 }

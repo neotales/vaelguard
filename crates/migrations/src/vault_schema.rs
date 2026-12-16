@@ -729,6 +729,7 @@ fn vault_secret_template_field_bp() -> TableBlueprint {
                 .not_null()
                 .default_raw("0"),
         )
+        .column(TableBlueprint::text("value_rule"))
         .composite_primary_key(["secret_type", "revision", "field_key"])
         .table_check(
             "storage = 'sealed' OR type_hint NOT IN ('secret', 'password', 'totp', 'hotp', 'passkey', 'recovery_codes')",

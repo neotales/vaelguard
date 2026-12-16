@@ -332,6 +332,9 @@ macro_rules! delegate_vault_store {
             async fn get_member_share(&self, scope_id: ::vaelguard_core::Id, share_id: ::vaelguard_core::Id) -> Result<::vaelguard_core::VaultMemberShare, ::vaelguard_core::StoreError> {
                 self.$field.get_member_share(scope_id, share_id).await
             }
+            async fn peek_member_share_by_digest(&self, scope_id: ::vaelguard_core::Id, token_digest: &::vaelguard_core::KeyBytes) -> Result<::vaelguard_core::VaultMemberShare, ::vaelguard_core::StoreError> {
+                self.$field.peek_member_share_by_digest(scope_id, token_digest).await
+            }
             async fn revoke_member_share(&self, scope_id: ::vaelguard_core::Id, share_id: ::vaelguard_core::Id, now: ::vaelguard_core::Timestamp, audit: Option<::vaelguard_core::VaultAuditInput>) -> Result<(), ::vaelguard_core::StoreError> {
                 self.$field.revoke_member_share(scope_id, share_id, now, audit).await
             }

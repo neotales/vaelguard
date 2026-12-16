@@ -378,6 +378,10 @@ pub async fn seed_builtin_templates(tx: &mut DialectTx<'_>) -> Result<(), StoreE
         }
 
         for field in &manifest.fields {
+            let value_rule_json = match field.value_rule {
+                Some(rule) => Some(serde_json::to_string(&rule).map_err(|_| StoreError::Invalid)?),
+                None => None,
+            };
             let field_params = [
                 text(&manifest.secret_type),
                 i64_p(manifest.revision),
@@ -389,6 +393,7 @@ pub async fn seed_builtin_templates(tx: &mut DialectTx<'_>) -> Result<(), StoreE
                 bool_p(field.required),
                 bool_p(field.featured),
                 i64_p(field.sort_order),
+                opt_text(value_rule_json.as_deref()),
             ];
             tx.execute_query_async(
                 &Insert::into("vault_secret_template_field")
@@ -403,6 +408,7 @@ pub async fn seed_builtin_templates(tx: &mut DialectTx<'_>) -> Result<(), StoreE
                         "required",
                         "featured",
                         "sort_order",
+                        "value_rule",
                     ])
                     .values(
                         field_params

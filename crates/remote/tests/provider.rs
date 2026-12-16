@@ -5,7 +5,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use vaelguard_remote::{
-    Id, NeotalesVaultsRemote, RemoteError, RemoteKind, RemoteStore, SecretKey, VgSelector,
+    CanonicalSelector, Id, NeotalesVaultsRemote, RemoteError, RemoteKind, RemoteStore, SecretKey,
+    VgSelector,
 };
 
 struct MetadataDriver(Arc<AtomicUsize>);
@@ -114,6 +115,11 @@ async fn external_adapter_fails_closed_on_unsupported_selectors() {
     // adapters and must not reach the provider at all.
     for field in ["username", "url", "notes", "token", "attachment:note.txt"] {
         let selector = VgSelector::parse(field).expect("selector");
+        assert_eq!(
+            remote.canonicalize_selector(Some(&selector)),
+            Err(RemoteError::Unsupported),
+            "{field}"
+        );
         assert!(!remote.supports_selector(&selector), "{field}");
         assert_eq!(
             remote
@@ -125,7 +131,17 @@ async fn external_adapter_fails_closed_on_unsupported_selectors() {
     }
     assert_eq!(reads.load(Ordering::SeqCst), 0);
     // The primary value and its #password alias still resolve.
+    assert_eq!(
+        remote.canonicalize_selector(None).expect("none"),
+        CanonicalSelector::Value
+    );
     let password = VgSelector::parse("password").expect("selector");
+    assert_eq!(
+        remote
+            .canonicalize_selector(Some(&password))
+            .expect("password"),
+        CanonicalSelector::Value
+    );
     assert!(remote.supports_selector(&password));
     assert_eq!(
         remote
