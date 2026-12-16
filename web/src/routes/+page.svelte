@@ -1,48 +1,58 @@
 <script lang="ts">
 	/**
-	 * Vaelguard Web UI MVP:
-	 * - Top header bar (brand, lock status, identity/role badges, theme toggle, sign out)
-	 * - Prominent Locked Banner / Unlock Card when server KEK is locked
-	 * - Workspace tabs: Vaults & Entries, API Keys, Access & Roles, Audit Log
+	 * Vaelguard web app shell (Mark 2): session bootstrap, single-instance
+	 * capabilities and flavor, Certs/Keys visibility preference, workspace
+	 * navigation, lock/sign-out handling, and one-time member-link redemption
+	 * from the URL fragment.
 	 */
 	import { describe, session, signOut, type Session } from '#lib/api';
 	import AccessRolesPanel from '#lib/components/AccessRolesPanel.svelte';
 	import ApiKeysPanel from '#lib/components/ApiKeysPanel.svelte';
 	import AuditLogPanel from '#lib/components/AuditLogPanel.svelte';
+	import CustomTemplatesPanel from '#lib/components/CustomTemplatesPanel.svelte';
 	import GlobalSearchPanel from '#lib/components/GlobalSearchPanel.svelte';
+	import JitPanel from '#lib/components/JitPanel.svelte';
+	import PkiPanel from '#lib/components/PkiPanel.svelte';
 	import PoliciesPanel from '#lib/components/PoliciesPanel.svelte';
 	import RemoteStoresPanel from '#lib/components/RemoteStoresPanel.svelte';
-	import PkiPanel from '#lib/components/PkiPanel.svelte';
-	import JitPanel from '#lib/components/JitPanel.svelte';
 	import SecuritySettingsPanel from '#lib/components/SecuritySettingsPanel.svelte';
 	import HeaderBar from '#lib/components/HeaderBar.svelte';
 	import SealBanner from '#lib/components/SealBanner.svelte';
 	import SignedOut from '#lib/components/signed-out.svelte';
 	import {
-		Vault,
-		Search,
+		Award,
 		Database,
 		FileKey,
-		Award,
-		Timer,
 		KeyRound,
-		Users,
+		LayoutTemplate,
+		ScrollText,
+		Search,
 		Shield,
-		ScrollText
+		Timer,
+		Users,
+		Vault
 	} from '@lucide/svelte';
+	import { Button } from '#lib/components/ui/button/index.js';
 	import { applyTheme, getStoredTheme, VAEL_THEMES, type ThemeId } from '#lib/theme';
 	import VaultWorkspace from '#lib/components/VaultWorkspace.svelte';
 	import { parseHealth, type Health } from '#lib/health';
+	import { parseShareFragment } from '#lib/hierarchy';
+	import { copySecretToClipboard, SecretBuffer } from '#lib/secret-buffer';
 	import {
+		certKeyUiEnabled,
 		describeVaultError,
+		getCapabilities,
 		getMe,
 		getSystemStatus,
 		isLockedError,
 		isUnauthorizedError,
-		listMembers,
 		listVaults,
 		lockSystem,
+		redeemMemberShare,
+		wipeRevealedMemberShare,
+		type CapabilitiesDto,
 		type MeResponseDto,
+		type RevealedMemberShare,
 		type SearchHitDto,
 		type SystemStatusDto,
 		type VaultDto
@@ -54,6 +64,7 @@
 		| 'vaults'
 		| 'search'
 		| 'remote'
+		| 'templates'
 		| 'policies'
 		| 'pki'
 		| 'jit'
@@ -62,33 +73,7 @@
 		| 'security'
 		| 'audit';
 
-	const GROUPS = [
-		{
-			label: 'Vault',
-			tabs: [
-				{ id: 'vaults', label: 'Vaults & Entries', icon: Vault },
-				{ id: 'search', label: 'Search', icon: Search },
-				{ id: 'remote', label: 'Remote Stores', icon: Database }
-			]
-		},
-		{
-			label: 'Access & Issuing',
-			tabs: [
-				{ id: 'policies', label: 'Policies', icon: FileKey },
-				{ id: 'pki', label: 'PKI', icon: Award },
-				{ id: 'jit', label: 'JIT Access', icon: Timer }
-			]
-		},
-		{
-			label: 'Administration',
-			tabs: [
-				{ id: 'api-keys', label: 'API Keys', icon: KeyRound },
-				{ id: 'access', label: 'Access/Roles', icon: Users },
-				{ id: 'security', label: 'Security', icon: Shield },
-				{ id: 'audit', label: 'Audit', icon: ScrollText }
-			]
-		}
-	];
+	const CERT_KEY_UI_PREF = 'vaelguard.ui.cert_key_ui_enabled';
 
 	let health = $state<Health>({ kind: 'down' });
 	let phase = $state<'checking' | Session>('checking');
@@ -96,11 +81,14 @@
 
 	let me = $state<MeResponseDto | null>(null);
 	let userEmail = $state<string | null>(null);
+	let capabilities = $state<CapabilitiesDto | null>(null);
+	let certKeyEnabled = $state(false);
+	let certKeyPrefLoaded = false;
 	let systemStatus = $state<SystemStatusDto | null>(null);
 	let vaults = $state<VaultDto[]>([]);
 	let selectedVaultId = $state<string | null>(null);
 	let searchEntry = $state<SearchHitDto | null>(null);
-	let remoteHit = $state<SearchHitDto | null>(null);
+	let remoteEntry = $state<SearchHitDto | null>(null);
 	let loadingVaults = $state(false);
 
 	let activeTab = $state<WorkspaceTab>('vaults');
@@ -110,7 +98,86 @@
 	let announcement = $state('');
 	let workspaceError = $state<string | null>(null);
 
+	// Member-link redemption state. The token lives only in a SecretBuffer
+	// after the fragment is cleared from the URL; nothing redeems on its own.
+	let shareToken = $state<SecretBuffer | null>(null);
+	let revealedShare = $state<RevealedMemberShare | null>(null);
+	let shareBusy = $state(false);
+	let shareError = $state<string | null>(null);
+
 	const isLocked = $derived(systemStatus?.locked ?? false);
+	const flavor = $derived(capabilities?.flavor ?? me?.flavor ?? null);
+	const mePrincipalId = $derived(me?.principal_id ?? me?.user_id ?? null);
+
+	const groups = $derived([
+		{
+			label: 'Vault',
+			tabs: [
+				{ id: 'vaults' as WorkspaceTab, label: 'Vaults & entries', icon: Vault },
+				{ id: 'search' as WorkspaceTab, label: 'Search', icon: Search },
+				{ id: 'remote' as WorkspaceTab, label: 'Remote stores', icon: Database },
+				{ id: 'templates' as WorkspaceTab, label: 'Templates', icon: LayoutTemplate }
+			]
+		},
+		{
+			label: 'Access & issuing',
+			tabs: [
+				{ id: 'policies' as WorkspaceTab, label: 'Policies', icon: FileKey },
+				{ id: 'pki' as WorkspaceTab, label: 'PKI', icon: Award },
+				{ id: 'jit' as WorkspaceTab, label: 'JIT access', icon: Timer }
+			]
+		},
+		{
+			label: 'Administration',
+			tabs: [
+				{ id: 'api-keys' as WorkspaceTab, label: 'API keys', icon: KeyRound },
+				...(flavor === 'user'
+					? []
+					: [{ id: 'access' as WorkspaceTab, label: 'Access & roles', icon: Users }]),
+				{ id: 'security' as WorkspaceTab, label: 'Security', icon: Shield },
+				{ id: 'audit' as WorkspaceTab, label: 'Audit log', icon: ScrollText }
+			]
+		}
+	]);
+
+	$effect(() => {
+		if (flavor === 'user' && activeTab === 'access') activeTab = 'vaults';
+	});
+
+	/** Server default for Certs/Keys visibility (`cert_key_ui_enabled`). */
+	function serverCertKeyDefault(cap: CapabilitiesDto): boolean {
+		const raw = cap as unknown as Record<string, unknown>;
+		if (typeof raw.cert_key_ui_enabled === 'boolean') return raw.cert_key_ui_enabled;
+		return certKeyUiEnabled(cap);
+	}
+
+	function applyCapabilities(cap: CapabilitiesDto | null) {
+		capabilities = cap;
+		if (certKeyPrefLoaded) return;
+		certKeyPrefLoaded = true;
+		let stored: string | null;
+		try {
+			stored = localStorage.getItem(CERT_KEY_UI_PREF);
+		} catch {
+			stored = null;
+		}
+		if (stored === 'true' || stored === 'false') {
+			certKeyEnabled = stored === 'true';
+		} else if (cap) {
+			certKeyEnabled = serverCertKeyDefault(cap);
+		} else {
+			certKeyEnabled = flavor === 'business';
+		}
+	}
+
+	function setCertKeyEnabled(enabled: boolean) {
+		certKeyEnabled = enabled;
+		try {
+			localStorage.setItem(CERT_KEY_UI_PREF, enabled ? 'true' : 'false');
+		} catch {
+			// The preference applies for this session only.
+		}
+	}
 
 	function setTheme(next: ThemeId) {
 		theme = next;
@@ -133,12 +200,59 @@
 		});
 	}
 
+	function wipeShare() {
+		shareToken?.wipe();
+		shareToken = null;
+		if (revealedShare) wipeRevealedMemberShare(revealedShare);
+		revealedShare = null;
+		shareError = null;
+		shareBusy = false;
+	}
+
+	function claimShareFragment() {
+		const token = parseShareFragment(window.location.hash);
+		if (token === null) return;
+		wipeShare();
+		shareToken = SecretBuffer.fromUtf8(token);
+		window.history.replaceState(null, '', window.location.pathname + window.location.search);
+		announce('A member link is ready. Open it when you are signed in as the recipient.');
+	}
+
+	async function redeemShare() {
+		if (!shareToken || shareBusy) return;
+		shareBusy = true;
+		shareError = null;
+		try {
+			revealedShare = await redeemMemberShare(shareToken);
+			shareToken.wipe();
+			shareToken = null;
+			announce('Shared item opened.');
+		} catch (error) {
+			if (isUnauthorizedError(error)) {
+				wipeShare();
+				handleUnauthorized();
+				return;
+			}
+			shareError = describeVaultError(error);
+		} finally {
+			shareBusy = false;
+		}
+	}
+
+	async function copyShareValue(label: string, value: SecretBuffer | string) {
+		const ok = await copySecretToClipboard(value);
+		announce(ok ? `Copied ${label}.` : 'Clipboard write was blocked or unavailable.');
+	}
+
 	function resetSignedInState() {
+		wipeShare();
 		me = null;
 		userEmail = null;
 		systemStatus = null;
 		vaults = [];
 		selectedVaultId = null;
+		searchEntry = null;
+		remoteEntry = null;
 		workspaceError = null;
 		activeTab = 'vaults';
 	}
@@ -195,6 +309,7 @@
 		try {
 			systemStatus = await getSystemStatus();
 			if (systemStatus.locked) {
+				wipeShare();
 				wipeWorkflowSecrets();
 				vaults = [];
 				selectedVaultId = null;
@@ -216,20 +331,15 @@
 			userEmail = signedInEmail;
 		}
 		try {
-			const [profile, status] = await Promise.all([getMe(), getSystemStatus()]);
+			const [profile, status, caps] = await Promise.all([
+				getMe(),
+				getSystemStatus(),
+				getCapabilities().catch(() => null)
+			]);
 			me = profile;
 			if (profile.email) userEmail = profile.email;
 			systemStatus = status;
-
-			if (profile.is_admin && profile.auth_source !== 'vaelspire') {
-				try {
-					const members = await listMembers();
-					const found = members.find((m) => m.user_id === profile.user_id);
-					if (found) userEmail = found.email;
-				} catch {
-					// Non-fatal: header gracefully falls back to short user_id.
-				}
-			}
+			applyCapabilities(caps);
 
 			if (!status.locked) {
 				await loadVaultList();
@@ -262,15 +372,17 @@
 
 	async function handleLock() {
 		if (locking) return;
+		wipeShare();
 		wipeWorkflowSecrets();
 		locking = true;
 		workspaceError = null;
 		try {
 			systemStatus = await lockSystem();
+			wipeShare();
 			wipeWorkflowSecrets();
 			vaults = [];
 			selectedVaultId = null;
-			announce('Vault locked. Server KEK wiped from memory.');
+			announce('Vault locked.');
 			void checkHealth();
 		} catch (error) {
 			if (isUnauthorizedError(error)) {
@@ -285,6 +397,7 @@
 
 	async function handleSignOut() {
 		if (signingOut) return;
+		wipeShare();
 		wipeWorkflowSecrets();
 		signingOut = true;
 		try {
@@ -307,6 +420,8 @@
 			}
 		};
 		window.addEventListener('keydown', shortcut);
+		window.addEventListener('hashchange', claimShareFragment);
+		claimShareFragment();
 		setTheme(getStoredTheme());
 		const observer = new MutationObserver(() => {
 			const current = VAEL_THEMES.find(
@@ -322,7 +437,10 @@
 		void checkSession();
 		return () => {
 			window.removeEventListener('keydown', shortcut);
+			window.removeEventListener('hashchange', claimShareFragment);
 			observer.disconnect();
+			wipeShare();
+			wipeWorkflowSecrets();
 		};
 	});
 </script>
@@ -340,6 +458,7 @@
 		{theme}
 		{locking}
 		{signingOut}
+		{flavor}
 		ontheme={setTheme}
 		onsearch={openSearch}
 		onlock={() => void handleLock()}
@@ -348,6 +467,104 @@
 
 	<main inert={locking || signingOut} class="flex w-full min-w-0 flex-col">
 		<div class="sr-only" aria-live="polite" role="status">{announcement}</div>
+
+		{#if shareToken || revealedShare}
+			<section class="border-b border-border bg-card px-4 py-4 sm:px-6" aria-label="Member link">
+				{#if revealedShare}
+					<div class="flex flex-col gap-3">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<h2 class="text-sm font-semibold">Shared item</h2>
+							<Button
+								type="button"
+								size="sm"
+								variant="outline"
+								onclick={() => {
+									wipeShare();
+									announce('Shared item closed.');
+								}}
+							>
+								Close and wipe
+							</Button>
+						</div>
+						{#if revealedShare.value}
+							<div class="flex flex-col gap-1.5">
+								<span class="text-xs font-medium">Value</span>
+								<pre
+									class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.value.toUtf8()}</pre>
+								<div>
+									<Button
+										type="button"
+										size="xs"
+										variant="outline"
+										onclick={() => void copyShareValue('value', revealedShare!.value!)}
+									>
+										Copy value
+									</Button>
+								</div>
+							</div>
+						{/if}
+						{#each revealedShare.fields as field (field.name)}
+							<div class="flex flex-col gap-1.5">
+								<span class="text-xs font-medium">{field.label ?? field.name}</span>
+								{#if field.value}
+									<pre
+										class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 text-xs break-words whitespace-pre-wrap">{field.value.toUtf8()}</pre>
+									<div>
+										<Button
+											type="button"
+											size="xs"
+											variant="outline"
+											onclick={() => void copyShareValue(field.name, field.value!)}
+										>
+											Copy {field.name}
+										</Button>
+									</div>
+								{/if}
+							</div>
+						{/each}
+						{#if revealedShare.leaf}
+							<div class="flex flex-col gap-1.5">
+								<span class="text-xs font-medium">Certificate</span>
+								<pre
+									class="max-h-48 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.leaf}</pre>
+							</div>
+						{/if}
+						{#if revealedShare.public_blob}
+							<div class="flex flex-col gap-1.5">
+								<span class="text-xs font-medium">Public key</span>
+								<pre
+									class="max-h-40 overflow-auto rounded-md border border-border bg-background p-2.5 font-mono text-xs break-all whitespace-pre-wrap">{revealedShare.public_blob}</pre>
+							</div>
+						{/if}
+					</div>
+				{:else}
+					<div class="flex flex-col gap-2">
+						<h2 class="text-sm font-semibold">Someone shared an item with you</h2>
+						{#if phase !== 'in'}
+							<p class="text-sm text-muted-foreground">
+								Sign in with the recipient account, then open the link.
+							</p>
+						{/if}
+						{#if shareError}
+							<p class="text-sm text-destructive" role="alert">{shareError}</p>
+						{/if}
+						<div class="flex flex-wrap gap-2">
+							<Button
+								type="button"
+								size="sm"
+								disabled={shareBusy || phase !== 'in'}
+								onclick={() => void redeemShare()}
+							>
+								{shareBusy ? 'Opening…' : 'Open link'}
+							</Button>
+							<Button type="button" size="sm" variant="outline" onclick={() => wipeShare()}>
+								Discard link
+							</Button>
+						</div>
+					</div>
+				{/if}
+			</section>
+		{/if}
 
 		{#if phase === 'checking'}
 			<p class="p-6 text-sm text-muted-foreground">Checking session…</p>
@@ -366,7 +583,7 @@
 		{:else}
 			{#if workspaceError}
 				<p
-					class="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+					class="border-b border-destructive/40 px-4 py-2 text-sm text-destructive sm:px-6"
 					role="alert"
 				>
 					{workspaceError}
@@ -376,6 +593,7 @@
 			{#if systemStatus?.locked && me}
 				<SealBanner
 					isAdmin={me.is_admin}
+					{flavor}
 					onunlocked={(status: SystemStatusDto) => {
 						systemStatus = status;
 						announce('Vault unlocked.');
@@ -394,7 +612,7 @@
 						bind:value={activeTab}
 						class="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1"
 					>
-						{#each GROUPS as group (group.label)}
+						{#each groups as group (group.label)}
 							{#each group.tabs as tab (tab.id)}<option value={tab.id}>{tab.label}</option>{/each}
 						{/each}
 					</select>
@@ -403,7 +621,7 @@
 					class="workspace-nav flex min-w-0 flex-nowrap overflow-x-auto border-b border-border bg-card lg:w-56 lg:shrink-0 lg:flex-col lg:overflow-x-visible lg:border-r lg:border-b-0 lg:py-4"
 					aria-label="Workspace sections"
 				>
-					{#each GROUPS as group (group.label)}
+					{#each groups as group (group.label)}
 						<div class="flex shrink-0 lg:flex-col lg:pb-4">
 							<p class="hidden px-4 py-2 text-xs font-semibold text-muted-foreground lg:block">
 								{group.label}
@@ -417,7 +635,7 @@
 									class:font-medium={activeTab === tab.id}
 									class:border-primary={activeTab === tab.id}
 									aria-current={activeTab === tab.id ? 'page' : undefined}
-									onclick={() => (activeTab = tab.id as WorkspaceTab)}
+									onclick={() => (activeTab = tab.id)}
 								>
 									<tab.icon class="size-4" aria-hidden="true" />{tab.label}
 								</button>
@@ -428,13 +646,17 @@
 				<div class="min-w-0 flex-1 p-4 sm:p-6">
 					{#if activeTab === 'vaults'}
 						<VaultWorkspace
-							initialSecretId={searchEntry?.source_id === selectedVaultId ? searchEntry.id : null}
-							initialTrashed={searchEntry?.status === 'trashed'}
+							initialSecretId={searchEntry?.secret_id ?? null}
+							initialTrashed={false}
 							{vaults}
 							{selectedVaultId}
 							{loadingVaults}
 							locked={isLocked}
 							isAdmin={me?.is_admin ?? false}
+							{flavor}
+							{certKeyEnabled}
+							{mePrincipalId}
+							oncertkeytoggle={setCertKeyEnabled}
 							onselectvault={(id: string | null) => {
 								searchEntry = null;
 								selectedVaultId = id;
@@ -449,25 +671,30 @@
 					{:else if activeTab === 'search'}
 						<GlobalSearchPanel
 							onvault={(hit: SearchHitDto) => {
-								const vault = vaults.find(
-									(item) => item.id === hit.source_id || item.slug === hit.source_name
-								);
-								if (vault) {
-									selectedVaultId = vault.id;
+								if (hit.vault_id) {
+									selectedVaultId = hit.vault_id;
 									searchEntry = hit;
 									activeTab = 'vaults';
 								}
 							}}
 							onremote={(hit: SearchHitDto) => {
-								remoteHit = hit;
+								remoteEntry = hit;
 								activeTab = 'remote';
 							}}
 						/>
 					{:else if activeTab === 'remote'}
-						<RemoteStoresPanel
-							initialBackend={remoteHit?.source_name ?? ''}
-							initialPath={remoteHit?.path ?? ''}
-							initialKind={remoteHit?.kind ?? 'secret'}
+						{#key remoteEntry?.key ?? 'remote-none'}
+							<RemoteStoresPanel
+								initialBackend=""
+								initialPath={remoteEntry?.key ?? ''}
+								initialKind={remoteEntry?.secret_type ?? 'secret'}
+							/>
+						{/key}
+					{:else if activeTab === 'templates'}
+						<CustomTemplatesPanel
+							onannounce={announce}
+							onlocked={() => void refreshSystemStatus()}
+							onunauthorized={handleUnauthorized}
 						/>
 					{:else if activeTab === 'policies'}
 						<PoliciesPanel />
@@ -476,13 +703,20 @@
 					{:else if activeTab === 'jit'}
 						<JitPanel />
 					{:else if activeTab === 'security'}
-						<SecuritySettingsPanel {systemStatus} />
-					{:else if activeTab === 'access' && me}
+						<SecuritySettingsPanel
+							{systemStatus}
+							{capabilities}
+							{flavor}
+							{certKeyEnabled}
+							oncertkeytoggle={setCertKeyEnabled}
+						/>
+					{:else if activeTab === 'access' && me && flavor !== 'user'}
 						<AccessRolesPanel
 							{me}
 							{vaults}
 							{selectedVaultId}
 							locked={isLocked}
+							{flavor}
 							onannounce={announce}
 							onlocked={() => void refreshSystemStatus()}
 							onunauthorized={handleUnauthorized}

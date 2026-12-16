@@ -1,34 +1,43 @@
 <script lang="ts">
 	/**
-	 * Access & Roles panel:
-	 * - Tenant members table with role badges + assign/revoke controls (admin/owner)
-	 * - Admin user creation (`POST /sign-up`)
-	 * - Per-vault `vault_grant` ACL list, add, and revoke controls
+	 * Members, member groups, and vault grants for the single instance.
+	 *
+	 * Family and business instances share one member engine. On a user
+	 * instance this panel is a short note: there is only one person.
 	 */
-	import { ApiError, createMembership, describe, signUp } from '#lib/api';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
-	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { humanize } from '#lib/hierarchy';
 	import {
-		assignMemberRole,
+		addVaultMemberGroupMember,
 		createGrant,
-		deleteGrant,
+		createVaultMember,
+		createVaultMemberGroup,
+		deleteVaultMember,
+		deleteVaultMemberGroup,
 		describeVaultError,
 		isLockedError,
 		isUnauthorizedError,
 		listGrants,
 		listMembers,
-		listRoles,
-		removeMemberRole,
+		listVaultMemberGroups,
+		listVaultMembers,
+		removeVaultMemberGroupMember,
+		revokeGrant,
+		updateVaultMember,
+		updateVaultMemberGroup,
 		VAULT_CAPABILITIES,
 		type GrantEffect,
 		type GrantPrincipalKind,
 		type GrantScopeKind,
 		type GrantDto,
+		type InstanceFlavor,
 		type MemberDto,
+		type MemberGroupDto,
+		type MemberRole,
+		type MemberState,
 		type MeResponseDto,
-		type RoleDto,
 		type VaultCapability,
 		type VaultDto
 	} from '#lib/vault-api';
@@ -38,23 +47,47 @@
 		vaults: VaultDto[];
 		selectedVaultId: string | null;
 		locked: boolean;
+		flavor?: InstanceFlavor | null;
 		onannounce: (message: string) => void;
 		onlocked: () => void;
 		onunauthorized: () => void;
 	};
 
-	let { me, vaults, selectedVaultId, locked, onannounce, onlocked, onunauthorized }: Props =
-		$props();
+	let {
+		me,
+		vaults,
+		selectedVaultId,
+		locked,
+		flavor = null,
+		onannounce,
+		onlocked,
+		onunauthorized
+	}: Props = $props();
+
+	const selectClass =
+		'h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+	const MEMBER_ROLES: MemberRole[] = ['owner', 'admin', 'member'];
+	const MEMBER_STATES: MemberState[] = ['active', 'suspended', 'revoked'];
 
 	let members = $state<MemberDto[]>([]);
-	let roles = $state<RoleDto[]>([]);
+	let memberGroups = $state<MemberGroupDto[]>([]);
+	let emailByUserId = $state<Record<string, string>>({});
 	let loadingMembers = $state(false);
-	let memberError = $state<string | null>(null);
 	let busy = $state(false);
+	let memberError = $state<string | null>(null);
+	let includeRevoked = $state(false);
+	let confirmDeleteMemberId = $state<string | null>(null);
+	let confirmDeleteGroupId = $state<string | null>(null);
 
-	// Create user form (admin)
-	let newEmail = $state('');
-	let newPassword = $state('');
+	// Add-member form
+	let newPrincipalId = $state('');
+	let newRole = $state<MemberRole>('member');
+
+	// Group forms
+	let newGroupName = $state('');
+	let renameGroupId = $state<string | null>(null);
+	let renameGroupName = $state('');
+	let groupMemberPrincipal = $state<Record<string, string>>({});
 
 	// Grants state
 	let grantVaultId = $state<string>('');
@@ -62,52 +95,64 @@
 	let loadingGrants = $state(false);
 	let grantError = $state<string | null>(null);
 	let confirmRevokeGrantId = $state<string | null>(null);
-	let confirmRemoveRole = $state<{ userId: string; role: string } | null>(null);
-
-	// New grant form
 	let scopeKind = $state<GrantScopeKind>('vault');
 	let scopeTargetId = $state('');
 	let principalKind = $state<GrantPrincipalKind>('user');
 	let principalId = $state('');
 	let grantEffect = $state<GrantEffect>('allow');
-	let permissions = $state<VaultCapability[]>(['vault:read_meta']);
+	let permissions = $state<VaultCapability[]>(['read_metadata']);
+	let grantExpiresAt = $state('');
 
-	const isOwner = $derived(me.roles.includes('owner'));
-	const roleChoices = $derived(
-		roles.length > 0 ? roles.map((r) => r.name) : ['owner', 'admin', 'member']
-	);
+	const isUserFlavor = $derived(flavor === 'user');
 
-	$effect(() => {
-		if (grantVaultId === '' && selectedVaultId) {
-			grantVaultId = selectedVaultId;
-		} else if (grantVaultId === '' && vaults.length > 0) {
-			grantVaultId = vaults[0].id;
+	function fail(error: unknown, setError: (message: string) => void): boolean {
+		if (isUnauthorizedError(error)) {
+			onunauthorized();
+			return true;
 		}
-	});
+		if (isLockedError(error)) {
+			onlocked();
+			return true;
+		}
+		setError(describeVaultError(error));
+		return false;
+	}
 
-	async function loadRbac() {
-		if (!me.is_admin) return;
+	function memberLabel(principalIdValue: string): string {
+		const email = emailByUserId[principalIdValue];
+		return email ? `${email} (${principalIdValue.slice(0, 8)})` : principalIdValue;
+	}
+
+	async function loadMembers() {
+		if (isUserFlavor) return;
 		loadingMembers = true;
 		memberError = null;
 		try {
-			const [m, r] = await Promise.all([listMembers(), listRoles()]);
-			members = m;
-			roles = r;
-			if (principalId === '' && m.length > 0) {
-				principalId = m[0].user_id;
+			const [memberRows, groupRows] = await Promise.all([
+				listVaultMembers(includeRevoked),
+				listVaultMemberGroups()
+			]);
+			members = memberRows;
+			memberGroups = groupRows;
+			try {
+				const authMembers = await listMembers();
+				const map: Record<string, string> = {};
+				for (const row of authMembers) map[row.user_id] = row.email;
+				emailByUserId = map;
+			} catch {
+				// Labels fall back to principal ids.
+			}
+			if (principalId === '' && memberRows.length > 0) {
+				principalId = memberRows[0].principal_id;
 			}
 		} catch (error) {
-			if (isUnauthorizedError(error)) {
-				onunauthorized();
-				return;
-			}
-			memberError = describeVaultError(error);
+			fail(error, (message) => (memberError = message));
 		} finally {
 			loadingMembers = false;
 		}
 	}
 
-	async function loadVaultGrants() {
+	async function loadGrants() {
 		if (locked || grantVaultId === '') {
 			grants = [];
 			return;
@@ -117,106 +162,179 @@
 		try {
 			grants = await listGrants(grantVaultId);
 		} catch (error) {
-			if (isUnauthorizedError(error)) {
-				onunauthorized();
-				return;
-			}
-			if (isLockedError(error)) {
-				onlocked();
-				return;
-			}
-			grantError = describeVaultError(error);
+			fail(error, (message) => (grantError = message));
 		} finally {
 			loadingGrants = false;
 		}
 	}
 
 	$effect(() => {
-		void loadRbac();
+		if (grantVaultId === '' && selectedVaultId) {
+			grantVaultId = selectedVaultId;
+		} else if (grantVaultId === '' && vaults.length > 0) {
+			grantVaultId = vaults[0].id;
+		}
 	});
 
 	$effect(() => {
-		const _vid = grantVaultId;
-		const _locked = locked;
-		void _vid;
-		void _locked;
-		void loadVaultGrants();
+		void isUserFlavor;
+		void includeRevoked;
+		void loadMembers();
 	});
 
-	async function handleAssignRole(userId: string, roleName: string) {
-		if (busy) return;
-		busy = true;
-		memberError = null;
-		try {
-			await assignMemberRole(userId, roleName);
-			onannounce(`Assigned role "${roleName}".`);
-			await loadRbac();
-		} catch (error) {
-			if (isUnauthorizedError(error)) {
-				onunauthorized();
-				return;
-			}
-			memberError = describeVaultError(error);
-		} finally {
-			busy = false;
-		}
-	}
+	$effect(() => {
+		void grantVaultId;
+		void locked;
+		void loadGrants();
+	});
 
-	async function handleRemoveRole(userId: string, roleName: string) {
-		if (busy) return;
-		busy = true;
-		memberError = null;
-		try {
-			await removeMemberRole(userId, roleName);
-			confirmRemoveRole = null;
-			onannounce(`Removed role "${roleName}".`);
-			await loadRbac();
-		} catch (error) {
-			if (isUnauthorizedError(error)) {
-				onunauthorized();
-				return;
-			}
-			memberError = describeVaultError(error);
-		} finally {
-			busy = false;
-		}
-	}
-
-	async function handleCreateUser(event: SubmitEvent) {
+	async function handleAddMember(event: SubmitEvent) {
 		event.preventDefault();
 		if (busy) return;
-		const email = newEmail.trim();
-		const password = newPassword;
-		if (email === '' || password === '') {
-			memberError = 'Email and password are required to create a user.';
+		const id = newPrincipalId.trim();
+		if (id === '') {
+			memberError = 'Principal ID is required.';
 			return;
 		}
 		busy = true;
 		memberError = null;
 		try {
-			const created = await signUp(email, password);
-			await createMembership(created.id, 'active');
-			newEmail = '';
-			onannounce(`Created active member ${created.email}.`);
-			await loadRbac();
+			await createVaultMember({ principal_id: id, role: newRole, state: 'active' });
+			newPrincipalId = '';
+			onannounce(`Added member ${memberLabel(id)}.`);
+			await loadMembers();
 		} catch (error) {
-			if (error instanceof ApiError && error.status === 401) {
-				onunauthorized();
-				return;
-			}
-			memberError = describe(error);
+			fail(error, (message) => (memberError = message));
 		} finally {
-			newPassword = '';
+			busy = false;
+		}
+	}
+
+	async function handleUpdateMember(member: MemberDto, role: MemberRole, state: MemberState) {
+		if (busy) return;
+		busy = true;
+		memberError = null;
+		try {
+			await updateVaultMember(member.principal_id, {
+				role,
+				state,
+				expected_row_version: member.row_version
+			});
+			onannounce(`Updated ${memberLabel(member.principal_id)}.`);
+			await loadMembers();
+		} catch (error) {
+			fail(error, (message) => (memberError = message));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleDeleteMember(member: MemberDto) {
+		if (busy) return;
+		busy = true;
+		memberError = null;
+		try {
+			await deleteVaultMember(member.principal_id, member.row_version);
+			confirmDeleteMemberId = null;
+			onannounce(`Removed ${memberLabel(member.principal_id)}.`);
+			await loadMembers();
+		} catch (error) {
+			fail(error, (message) => (memberError = message));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleCreateGroup(event: SubmitEvent) {
+		event.preventDefault();
+		if (busy) return;
+		const groupName = newGroupName.trim();
+		if (groupName === '') {
+			memberError = 'Group name is required.';
+			return;
+		}
+		busy = true;
+		memberError = null;
+		try {
+			await createVaultMemberGroup(groupName);
+			newGroupName = '';
+			onannounce(`Created group ${groupName}.`);
+			await loadMembers();
+		} catch (error) {
+			fail(error, (message) => (memberError = message));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleRenameGroup(group: MemberGroupDto) {
+		if (busy) return;
+		if (renameGroupName.trim() === '') {
+			memberError = 'Group name is required.';
+			return;
+		}
+		busy = true;
+		memberError = null;
+		try {
+			await updateVaultMemberGroup(group.id, {
+				name: renameGroupName.trim(),
+				expected_row_version: group.row_version
+			});
+			renameGroupId = null;
+			onannounce(`Renamed group to ${renameGroupName.trim()}.`);
+			await loadMembers();
+		} catch (error) {
+			fail(error, (message) => (memberError = message));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleDeleteGroup(group: MemberGroupDto) {
+		if (busy) return;
+		busy = true;
+		memberError = null;
+		try {
+			await deleteVaultMemberGroup(group.id, group.row_version);
+			confirmDeleteGroupId = null;
+			onannounce(`Deleted group ${group.name}.`);
+			await loadMembers();
+		} catch (error) {
+			fail(error, (message) => (memberError = message));
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function handleGroupMembership(group: MemberGroupDto, add: boolean) {
+		if (busy) return;
+		const id = (groupMemberPrincipal[group.id] ?? '').trim();
+		if (id === '') {
+			memberError = 'Enter a principal ID to change group membership.';
+			return;
+		}
+		busy = true;
+		memberError = null;
+		try {
+			if (add) await addVaultMemberGroupMember(group.id, id);
+			else await removeVaultMemberGroupMember(group.id, id);
+			groupMemberPrincipal = { ...groupMemberPrincipal, [group.id]: '' };
+			onannounce(
+				add
+					? `Added ${memberLabel(id)} to ${group.name}.`
+					: `Removed ${memberLabel(id)} from ${group.name}.`
+			);
+		} catch (error) {
+			fail(error, (message) => (memberError = message));
+		} finally {
 			busy = false;
 		}
 	}
 
 	function togglePermission(cap: VaultCapability) {
-		if (permissions.includes(cap)) {
-			permissions = permissions.filter((p) => p !== cap);
-		} else {
-			permissions = [...permissions, cap];
-		}
+		permissions = permissions.includes(cap)
+			? permissions.filter((p) => p !== cap)
+			: [...permissions, cap];
 	}
 
 	async function handleCreateGrant(event: SubmitEvent) {
@@ -228,38 +346,30 @@
 			return;
 		}
 		if (scopeKind !== 'vault' && scopeTargetId.trim() === '') {
-			grantError = `Provide a ${scopeKind} UUID.`;
+			grantError = `Provide a ${scopeKind === 'group' ? 'group' : 'secret'} UUID.`;
 			return;
 		}
 		if (permissions.length === 0) {
 			grantError = 'Select at least one capability.';
 			return;
 		}
-
 		busy = true;
 		try {
 			await createGrant(grantVaultId, {
-				scope_kind: scopeKind,
-				folder_id: scopeKind === 'folder' ? scopeTargetId.trim() : undefined,
-				secret_id: scopeKind === 'item' ? scopeTargetId.trim() : undefined,
+				grant_scope: scopeKind,
+				group_id: scopeKind === 'group' ? scopeTargetId.trim() : undefined,
+				secret_id: scopeKind === 'secret' ? scopeTargetId.trim() : undefined,
 				principal_kind: principalKind,
 				principal_id: principalId.trim(),
 				effect: grantEffect,
-				permissions
+				permissions,
+				expires_at: grantExpiresAt.trim() === '' ? undefined : grantExpiresAt.trim()
 			});
 			scopeTargetId = '';
 			onannounce(`Added ${grantEffect} grant.`);
-			await loadVaultGrants();
+			await loadGrants();
 		} catch (error) {
-			if (isUnauthorizedError(error)) {
-				onunauthorized();
-				return;
-			}
-			if (isLockedError(error)) {
-				onlocked();
-				return;
-			}
-			grantError = describeVaultError(error);
+			fail(error, (message) => (grantError = message));
 		} finally {
 			busy = false;
 		}
@@ -270,219 +380,340 @@
 		busy = true;
 		grantError = null;
 		try {
-			await deleteGrant(grantVaultId, grantId);
+			await revokeGrant(grantVaultId, grantId);
 			confirmRevokeGrantId = null;
 			onannounce('Revoked vault grant.');
-			await loadVaultGrants();
+			await loadGrants();
 		} catch (error) {
-			if (isUnauthorizedError(error)) {
-				onunauthorized();
-				return;
-			}
-			if (isLockedError(error)) {
-				onlocked();
-				return;
-			}
-			grantError = describeVaultError(error);
+			fail(error, (message) => (grantError = message));
 		} finally {
 			busy = false;
 		}
 	}
-
-	function resolveMemberLabel(id: string): string {
-		const m = members.find((entry) => entry.user_id === id);
-		return m ? `${m.email} (${id.slice(0, 8)})` : id;
-	}
 </script>
 
-<div class="flex flex-col gap-6">
-	<Card.Root>
-		<Card.Header>
+{#if isUserFlavor}
+	<section class="flex flex-col gap-2" aria-label="Members">
+		<h2 class="text-base font-semibold">Members</h2>
+		<p class="text-sm text-muted-foreground">
+			This instance has one user. Member sharing is available on family and business instances.
+		</p>
+	</section>
+{:else}
+	<div class="flex flex-col gap-6">
+		<section class="flex flex-col gap-3" aria-label="Members">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<div>
-					<Card.Title class="text-base">Tenant Members &amp; Roles</Card.Title>
-					<Card.Description>
-						{#if me.is_admin}
-							Assign or revoke tenant roles (<code>owner</code>, <code>admin</code>,
-							<code>member</code>). Only owners can manage the <code>owner</code> role.
-						{:else}
-							Tenant member listing requires the <code>admin</code> or <code>owner</code> role.
-						{/if}
-					</Card.Description>
+					<h2 class="text-base font-semibold">Members</h2>
+					<p class="text-xs text-muted-foreground">
+						Signed in as {me.email ?? me.principal_id ?? me.user_id ?? 'member'}
+						{#if me.role}· {humanize(me.role)}{/if}
+					</p>
 				</div>
-				{#if me.is_admin}
+				<div class="flex items-center gap-3">
+					<label class="flex items-center gap-1.5 text-xs text-muted-foreground">
+						<input type="checkbox" bind:checked={includeRevoked} disabled={busy} />
+						Include revoked
+					</label>
 					<Button
+						type="button"
 						size="sm"
 						variant="outline"
 						disabled={loadingMembers || busy}
-						onclick={() => void loadRbac()}
+						onclick={() => void loadMembers()}
 					>
 						Refresh
 					</Button>
-				{/if}
-			</div>
-		</Card.Header>
-
-		<Card.Content class="flex flex-col gap-4">
-			{#if !me.is_admin}
-				<p class="text-sm text-muted-foreground">
-					Your roles:
-					{#each me.roles as role (role)}
-						<Badge variant="outline" class="ml-1">{role}</Badge>
-					{/each}
-				</p>
-			{:else}
-				{#if memberError}
-					<p class="text-sm text-destructive" role="alert">{memberError}</p>
-				{/if}
-
-				{#if loadingMembers}
-					<p class="text-sm text-muted-foreground">Loading members…</p>
-				{:else if members.length === 0}
-					<p class="text-sm text-muted-foreground">No active members found.</p>
-				{:else}
-					<div class="overflow-x-auto">
-						<table class="w-full border-collapse text-left text-xs">
-							<thead>
-								<tr class="border-b border-border text-muted-foreground">
-									<th class="py-2 pr-3 font-medium">Member</th>
-									<th class="py-2 pr-3 font-medium">Status</th>
-									<th class="py-2 pr-3 font-medium">Roles</th>
-									<th class="py-2 text-right font-medium">Manage Roles</th>
-								</tr>
-							</thead>
-							<tbody class="divide-y divide-border">
-								{#each members as member (member.user_id)}
-									<tr>
-										<td class="py-2.5 pr-3">
-											<div class="font-medium">{member.email}</div>
-											<code class="text-[11px] text-muted-foreground">{member.user_id}</code>
-										</td>
-										<td class="py-2.5 pr-3">
-											<Badge variant="outline">{member.status}</Badge>
-										</td>
-										<td class="py-2.5 pr-3">
-											<div class="flex flex-wrap items-center gap-1.5">
-												{#each member.roles as r (r)}
-													{@const confirmingRole =
-														confirmRemoveRole?.userId === member.user_id &&
-														confirmRemoveRole?.role === r}
-													<div
-														class="inline-flex items-center gap-0.5 rounded-full border border-border px-1 py-0.5"
-													>
-														<Badge variant={r === 'owner' ? 'default' : 'secondary'}>
-															{r}
-														</Badge>
-														{#if r !== 'owner' || isOwner}
-															{#if confirmingRole}
-																<Button
-																	size="xs"
-																	variant="destructive"
-																	disabled={busy}
-																	onclick={() => void handleRemoveRole(member.user_id, r)}
-																>
-																	Confirm
-																</Button>
-																<Button
-																	size="xs"
-																	variant="ghost"
-																	disabled={busy}
-																	onclick={() => {
-																		confirmRemoveRole = null;
-																	}}
-																>
-																	Cancel
-																</Button>
-															{:else}
-																<button
-																	type="button"
-																	class="inline-flex min-h-6 min-w-6 items-center justify-center rounded-full text-xs opacity-75 hover:bg-muted hover:opacity-100 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-																	aria-label={`Remove ${r} from ${member.email}`}
-																	disabled={busy}
-																	onclick={() => {
-																		confirmRemoveRole = { userId: member.user_id, role: r };
-																	}}
-																>
-																	×
-																</button>
-															{/if}
-														{/if}
-													</div>
-												{/each}
-											</div>
-										</td>
-										<td class="py-2.5 text-right">
-											<div class="flex flex-wrap justify-end gap-1">
-												{#each roleChoices as choice (choice)}
-													{#if !member.roles.includes(choice)}
-														<Button
-															size="xs"
-															variant="outline"
-															disabled={busy || (choice === 'owner' && !isOwner)}
-															onclick={() => void handleAssignRole(member.user_id, choice)}
-														>
-															+{choice}
-														</Button>
-													{/if}
-												{/each}
-											</div>
-										</td>
-									</tr>
-								{/each}
-							</tbody>
-						</table>
-					</div>
-				{/if}
-
-				<form
-					class="flex flex-col gap-2 rounded-lg border border-border bg-muted/20 p-3 sm:flex-row sm:items-end"
-					onsubmit={handleCreateUser}
-				>
-					<div class="flex flex-1 flex-col gap-1">
-						<label for="new-member-email" class="text-xs font-medium">New user email</label>
-						<Input
-							id="new-member-email"
-							bind:value={newEmail}
-							type="email"
-							placeholder="member@example.com"
-							disabled={busy}
-						/>
-					</div>
-					<div class="flex flex-1 flex-col gap-1">
-						<label for="new-member-pass" class="text-xs font-medium">Temporary password</label>
-						<Input
-							id="new-member-pass"
-							bind:value={newPassword}
-							type="password"
-							autocomplete="new-password"
-							placeholder="Password"
-							disabled={busy}
-						/>
-					</div>
-					<Button type="submit" size="sm" disabled={busy}>Create User</Button>
-				</form>
-			{/if}
-		</Card.Content>
-	</Card.Root>
-
-	<Card.Root>
-		<Card.Header>
-			<div class="flex flex-wrap items-center justify-between gap-2">
-				<div class="min-w-0">
-					<Card.Title class="text-base">Vault Grants (ACL)</Card.Title>
-					<Card.Description>
-						Per-vault <code>allow</code> and <code>deny</code> capability grants (<code>deny</code>
-						always overrides <code>allow</code>).
-					</Card.Description>
 				</div>
+			</div>
 
+			{#if memberError}
+				<p class="text-sm text-destructive" role="alert">{memberError}</p>
+			{/if}
+
+			{#if loadingMembers}
+				<p class="text-sm text-muted-foreground">Loading members…</p>
+			{:else if members.length === 0}
+				<p class="text-sm text-muted-foreground">No members yet.</p>
+			{:else}
+				<div class="overflow-x-auto">
+					<table class="w-full border-collapse text-left text-xs">
+						<thead>
+							<tr class="border-b border-border text-muted-foreground">
+								<th class="py-2 pr-3 font-medium">Member</th>
+								<th class="py-2 pr-3 font-medium">Role</th>
+								<th class="py-2 pr-3 font-medium">State</th>
+								<th class="py-2 text-right font-medium">Actions</th>
+							</tr>
+						</thead>
+						<tbody class="divide-y divide-border">
+							{#each members as member (member.principal_id)}
+								<tr>
+									<td class="py-2.5 pr-3">
+										<div class="font-medium">{memberLabel(member.principal_id)}</div>
+										{#if member.state !== 'active'}
+											<span class="text-muted-foreground">{humanize(member.state)}</span>
+										{/if}
+									</td>
+									<td class="py-2.5 pr-3">
+										<label class="sr-only" for="role-{member.principal_id}">
+											Role for {member.principal_id}
+										</label>
+										<select
+											id="role-{member.principal_id}"
+											class={selectClass}
+											value={member.role}
+											disabled={busy}
+											onchange={(event) =>
+												void handleUpdateMember(
+													member,
+													event.currentTarget.value as MemberRole,
+													member.state
+												)}
+										>
+											{#each MEMBER_ROLES as role (role)}
+												<option value={role}>{humanize(role)}</option>
+											{/each}
+										</select>
+									</td>
+									<td class="py-2.5 pr-3">
+										<label class="sr-only" for="state-{member.principal_id}">
+											State for {member.principal_id}
+										</label>
+										<select
+											id="state-{member.principal_id}"
+											class={selectClass}
+											value={member.state}
+											disabled={busy}
+											onchange={(event) =>
+												void handleUpdateMember(
+													member,
+													member.role,
+													event.currentTarget.value as MemberState
+												)}
+										>
+											{#each MEMBER_STATES as state (state)}
+												<option value={state}>{humanize(state)}</option>
+											{/each}
+										</select>
+									</td>
+									<td class="py-2.5 text-right">
+										{#if confirmDeleteMemberId === member.principal_id}
+											<div class="flex flex-wrap justify-end gap-1">
+												<Button
+													type="button"
+													size="xs"
+													variant="destructive"
+													disabled={busy}
+													onclick={() => void handleDeleteMember(member)}
+												>
+													Confirm remove
+												</Button>
+												<Button
+													type="button"
+													size="xs"
+													variant="ghost"
+													disabled={busy}
+													onclick={() => (confirmDeleteMemberId = null)}
+												>
+													Cancel
+												</Button>
+											</div>
+										{:else}
+											<Button
+												type="button"
+												size="xs"
+												variant="ghost"
+												class="text-destructive"
+												disabled={busy}
+												onclick={() => (confirmDeleteMemberId = member.principal_id)}
+											>
+												Remove
+											</Button>
+										{/if}
+									</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+			{/if}
+
+			<form
+				class="flex flex-col gap-2 border-t border-border pt-3 sm:flex-row sm:items-end"
+				onsubmit={handleAddMember}
+			>
+				<div class="flex flex-1 flex-col gap-1">
+					<label for="new-member-id" class="text-xs font-medium">Principal ID</label>
+					<Input
+						id="new-member-id"
+						bind:value={newPrincipalId}
+						class="font-mono text-xs"
+						placeholder="User UUID"
+						disabled={busy}
+					/>
+				</div>
+				<div class="flex flex-col gap-1">
+					<label for="new-member-role" class="text-xs font-medium">Role</label>
+					<select id="new-member-role" class={selectClass} bind:value={newRole} disabled={busy}>
+						{#each MEMBER_ROLES as role (role)}
+							<option value={role}>{humanize(role)}</option>
+						{/each}
+					</select>
+				</div>
+				<Button type="submit" size="sm" disabled={busy}>Add member</Button>
+			</form>
+		</section>
+
+		<section class="flex flex-col gap-3 border-t border-border pt-4" aria-label="Member groups">
+			<h2 class="text-base font-semibold">Member groups</h2>
+			{#if memberGroups.length === 0}
+				<p class="text-sm text-muted-foreground">No member groups yet.</p>
+			{:else}
+				<ul class="flex flex-col divide-y divide-border">
+					{#each memberGroups as group (group.id)}
+						<li class="flex flex-col gap-2 py-2.5">
+							<div class="flex flex-wrap items-center gap-2">
+								{#if renameGroupId === group.id}
+									<form
+										class="flex flex-wrap items-center gap-2"
+										onsubmit={(event) => {
+											event.preventDefault();
+											void handleRenameGroup(group);
+										}}
+									>
+										<label class="sr-only" for="rename-group-{group.id}">Group name</label>
+										<Input
+											id="rename-group-{group.id}"
+											bind:value={renameGroupName}
+											disabled={busy}
+										/>
+										<Button type="submit" size="xs" disabled={busy}>Save name</Button>
+										<Button
+											type="button"
+											size="xs"
+											variant="ghost"
+											disabled={busy}
+											onclick={() => (renameGroupId = null)}
+										>
+											Cancel
+										</Button>
+									</form>
+								{:else}
+									<span class="text-sm font-medium">{group.name}</span>
+									<Button
+										type="button"
+										size="xs"
+										variant="ghost"
+										disabled={busy}
+										onclick={() => {
+											renameGroupId = group.id;
+											renameGroupName = group.name;
+										}}
+									>
+										Rename
+									</Button>
+									{#if confirmDeleteGroupId === group.id}
+										<Button
+											type="button"
+											size="xs"
+											variant="destructive"
+											disabled={busy}
+											onclick={() => void handleDeleteGroup(group)}
+										>
+											Confirm delete
+										</Button>
+										<Button
+											type="button"
+											size="xs"
+											variant="ghost"
+											disabled={busy}
+											onclick={() => (confirmDeleteGroupId = null)}
+										>
+											Cancel
+										</Button>
+									{:else}
+										<Button
+											type="button"
+											size="xs"
+											variant="ghost"
+											class="text-destructive"
+											disabled={busy}
+											onclick={() => (confirmDeleteGroupId = group.id)}
+										>
+											Delete
+										</Button>
+									{/if}
+								{/if}
+							</div>
+							<div class="flex flex-wrap items-end gap-2">
+								<div class="flex min-w-52 flex-1 flex-col gap-1">
+									<label for="group-member-{group.id}" class="text-xs text-muted-foreground">
+										Member principal ID
+									</label>
+									<Input
+										id="group-member-{group.id}"
+										class="font-mono text-xs"
+										value={groupMemberPrincipal[group.id] ?? ''}
+										disabled={busy}
+										oninput={(event: Event & { currentTarget: HTMLInputElement }) =>
+											(groupMemberPrincipal = {
+												...groupMemberPrincipal,
+												[group.id]: event.currentTarget.value
+											})}
+									/>
+								</div>
+								<Button
+									type="button"
+									size="sm"
+									variant="outline"
+									disabled={busy}
+									onclick={() => void handleGroupMembership(group, true)}
+								>
+									Add to group
+								</Button>
+								<Button
+									type="button"
+									size="sm"
+									variant="ghost"
+									disabled={busy}
+									onclick={() => void handleGroupMembership(group, false)}
+								>
+									Remove from group
+								</Button>
+							</div>
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			<form
+				class="flex flex-wrap items-end gap-2 border-t border-border pt-3"
+				onsubmit={handleCreateGroup}
+			>
+				<div class="flex min-w-52 flex-1 flex-col gap-1">
+					<label for="new-group-name-access" class="text-xs font-medium">New group name</label>
+					<Input
+						id="new-group-name-access"
+						bind:value={newGroupName}
+						placeholder="Family archive"
+						disabled={busy}
+					/>
+				</div>
+				<Button type="submit" size="sm" disabled={busy}>Create group</Button>
+			</form>
+		</section>
+
+		<section class="flex flex-col gap-3 border-t border-border pt-4" aria-label="Vault grants">
+			<div class="flex flex-wrap items-center justify-between gap-2">
+				<h2 class="text-base font-semibold">Vault grants</h2>
 				{#if vaults.length > 0}
-					<div class="flex min-w-0 flex-wrap items-center gap-2">
+					<div class="flex items-center gap-2">
 						<label for="grant-vault-select" class="text-xs font-medium">Vault</label>
 						<select
 							id="grant-vault-select"
 							bind:value={grantVaultId}
-							class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2.5 text-xs focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none sm:w-auto"
+							class={selectClass}
+							disabled={busy}
 						>
 							{#each vaults as v (v.id)}
 								<option value={v.id}>{v.name} ({v.slug})</option>
@@ -491,66 +722,57 @@
 					</div>
 				{/if}
 			</div>
-		</Card.Header>
+			<p class="text-sm text-muted-foreground">
+				Allow and deny rules per vault. A deny always overrides an allow.
+			</p>
 
-		<Card.Content class="flex flex-col gap-4">
 			{#if locked}
 				<p class="text-sm text-muted-foreground">
 					Unlock the server to view or manage vault grants.
 				</p>
 			{:else if vaults.length === 0}
-				<p class="text-sm text-muted-foreground">Create a vault first to manage its ACL grants.</p>
+				<p class="text-sm text-muted-foreground">Create a vault first to manage its grants.</p>
 			{:else}
 				{#if grantError}
 					<p class="text-sm text-destructive" role="alert">{grantError}</p>
 				{/if}
 
-				<form
-					class="flex flex-col gap-3 rounded-lg border border-border bg-muted/20 p-3"
-					onsubmit={handleCreateGrant}
-				>
+				<form class="flex flex-col gap-3 border-t border-border pt-3" onsubmit={handleCreateGrant}>
 					<div class="grid gap-3 sm:grid-cols-3">
 						<div class="flex min-w-0 flex-col gap-1">
 							<label for="grant-scope" class="text-xs font-medium">Scope</label>
-							<select
-								id="grant-scope"
-								bind:value={scopeKind}
-								disabled={busy}
-								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
-							>
-								<option value="vault">vault</option>
-								<option value="folder">folder</option>
-								<option value="item">item</option>
+							<select id="grant-scope" class={selectClass} bind:value={scopeKind} disabled={busy}>
+								<option value="vault">Vault</option>
+								<option value="group">Group</option>
+								<option value="secret">Secret</option>
 							</select>
 						</div>
-
 						<div class="flex min-w-0 flex-col gap-1">
-							<label for="grant-principal-kind" class="text-xs font-medium">Principal Kind</label>
+							<label for="grant-principal-kind" class="text-xs font-medium">Principal kind</label>
 							<select
 								id="grant-principal-kind"
+								class={selectClass}
 								bind:value={principalKind}
 								disabled={busy}
 								onchange={() => {
-									principalId = principalKind === 'user' ? (members[0]?.user_id ?? '') : '';
+									principalId = principalKind === 'user' ? (members[0]?.principal_id ?? '') : '';
 								}}
-								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 							>
-								<option value="user">user</option>
-								<option value="group">group</option>
-								<option value="service_account">service_account</option>
+								<option value="user">User</option>
+								<option value="group">Group</option>
+								<option value="service_account">Service account</option>
 							</select>
 						</div>
-
 						<div class="flex min-w-0 flex-col gap-1">
 							<label for="grant-effect" class="text-xs font-medium">Effect</label>
 							<select
 								id="grant-effect"
+								class={selectClass}
 								bind:value={grantEffect}
 								disabled={busy}
-								class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 							>
-								<option value="allow">allow</option>
-								<option value="deny">deny</option>
+								<option value="allow">Allow</option>
+								<option value="deny">Deny</option>
 							</select>
 						</div>
 					</div>
@@ -561,12 +783,12 @@
 							{#if principalKind === 'user' && members.length > 0}
 								<select
 									id="grant-principal-id"
+									class={selectClass}
 									bind:value={principalId}
 									disabled={busy}
-									class="h-8 w-full max-w-full min-w-0 rounded-lg border border-input bg-background px-2 text-xs"
 								>
-									{#each members as m (m.user_id)}
-										<option value={m.user_id}>{m.email} ({m.user_id.slice(0, 8)})</option>
+									{#each members as member (member.principal_id)}
+										<option value={member.principal_id}>{memberLabel(member.principal_id)}</option>
 									{/each}
 								</select>
 							{:else}
@@ -579,11 +801,10 @@
 								/>
 							{/if}
 						</div>
-
 						{#if scopeKind !== 'vault'}
 							<div class="flex flex-col gap-1">
 								<label for="grant-scope-id" class="text-xs font-medium">
-									{scopeKind === 'folder' ? 'Folder UUID' : 'Secret UUID'}
+									{scopeKind === 'group' ? 'Group UUID' : 'Secret UUID'}
 								</label>
 								<Input
 									id="grant-scope-id"
@@ -594,6 +815,17 @@
 								/>
 							</div>
 						{/if}
+					</div>
+
+					<div class="flex max-w-sm flex-col gap-1">
+						<label for="grant-expires" class="text-xs font-medium">Expires at (optional)</label>
+						<Input
+							id="grant-expires"
+							bind:value={grantExpiresAt}
+							class="font-mono text-xs"
+							placeholder="RFC3339 timestamp"
+							disabled={busy}
+						/>
 					</div>
 
 					<fieldset class="flex flex-col gap-1.5">
@@ -609,14 +841,14 @@
 										disabled={busy}
 										onchange={() => togglePermission(cap)}
 									/>
-									<code>{cap}</code>
+									<code class="font-mono">{cap}</code>
 								</label>
 							{/each}
 						</div>
 					</fieldset>
 
 					<div>
-						<Button type="submit" size="sm" disabled={busy}>Add Grant</Button>
+						<Button type="submit" size="sm" disabled={busy}>Add grant</Button>
 					</div>
 				</form>
 
@@ -633,7 +865,7 @@
 									<th class="py-2 pr-3 font-medium">Scope</th>
 									<th class="py-2 pr-3 font-medium">Effect</th>
 									<th class="py-2 pr-3 font-medium">Capabilities</th>
-									<th class="py-2 pr-3 font-medium">Status</th>
+									<th class="py-2 pr-3 font-medium">Expires</th>
 									<th class="py-2 text-right font-medium">Action</th>
 								</tr>
 							</thead>
@@ -641,38 +873,41 @@
 								{#each grants as g (g.id)}
 									<tr>
 										<td class="py-2 pr-3">
-											<Badge variant="outline">{g.principal_kind}</Badge>
+											<span class="text-muted-foreground">{humanize(g.principal_kind)}</span>
 											<div class="mt-0.5 font-mono text-[11px]">
-												{g.principal_kind === 'user'
-													? resolveMemberLabel(g.principal_id)
-													: g.principal_id}
+												{g.principal_kind === 'user' ? memberLabel(g.principal_id) : g.principal_id}
 											</div>
 										</td>
 										<td class="py-2 pr-3 font-mono text-[11px]">
-											{g.scope_kind}
-											{#if g.folder_id}
-												({g.folder_id.slice(0, 8)})
+											{humanize(g.grant_scope)}
+											{#if g.group_id}
+												({g.group_id.slice(0, 8)})
 											{:else if g.secret_id}
 												({g.secret_id.slice(0, 8)})
 											{/if}
 										</td>
 										<td class="py-2 pr-3">
-											<Badge variant={g.effect === 'deny' ? 'destructive' : 'default'}>
-												{g.effect}
-											</Badge>
+											{#if g.effect === 'deny'}
+												<Badge variant="destructive">Deny</Badge>
+											{:else}
+												<span>Allow</span>
+											{/if}
 										</td>
 										<td class="py-2 pr-3">
 											<div class="flex flex-wrap gap-1">
 												{#each g.permissions as p (p)}
-													<Badge variant="secondary" class="font-mono text-[10px]">{p}</Badge>
+													<span
+														class="rounded border border-border px-1.5 py-0.5 font-mono text-[10px]"
+													>
+														{p}
+													</span>
 												{/each}
 											</div>
 										</td>
-										<td class="py-2 pr-3">
+										<td class="py-2 pr-3 font-mono text-[11px] text-muted-foreground">
+											{g.expires_at ?? '—'}
 											{#if g.revoked_at}
-												<Badge variant="outline">Revoked</Badge>
-											{:else}
-												<Badge variant="outline">Active</Badge>
+												<span class="text-destructive">revoked</span>
 											{/if}
 										</td>
 										<td class="py-2 text-right">
@@ -680,32 +915,31 @@
 												{#if confirmRevokeGrantId === g.id}
 													<div class="flex flex-wrap justify-end gap-1">
 														<Button
+															type="button"
 															size="xs"
 															variant="destructive"
 															disabled={busy}
 															onclick={() => void handleRevokeGrant(g.id)}
 														>
-															Confirm
+															Confirm revoke
 														</Button>
 														<Button
+															type="button"
 															size="xs"
 															variant="ghost"
 															disabled={busy}
-															onclick={() => {
-																confirmRevokeGrantId = null;
-															}}
+															onclick={() => (confirmRevokeGrantId = null)}
 														>
 															Cancel
 														</Button>
 													</div>
 												{:else}
 													<Button
+														type="button"
 														size="xs"
 														variant="destructive"
 														disabled={busy}
-														onclick={() => {
-															confirmRevokeGrantId = g.id;
-														}}
+														onclick={() => (confirmRevokeGrantId = g.id)}
 													>
 														Revoke
 													</Button>
@@ -719,6 +953,6 @@
 					</div>
 				{/if}
 			{/if}
-		</Card.Content>
-	</Card.Root>
-</div>
+		</section>
+	</div>
+{/if}

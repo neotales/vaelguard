@@ -3,10 +3,13 @@
 	import { onMount } from 'svelte';
 	import { deletePasskey } from '#lib/api';
 	import {
+		certKeyUiEnabled,
 		workflowRequest,
 		listPasskeys,
 		listVaults,
 		describeVaultError,
+		type CapabilitiesDto,
+		type InstanceFlavor,
 		type WorkflowRecord,
 		type VaultDto,
 		type SystemStatusDto
@@ -14,7 +17,20 @@
 	import WorkflowForm from './WorkflowForm.svelte';
 	import { text } from '#lib/workflow';
 	import { wipeWorkflowSecrets } from '#lib/workflow-secrets';
-	let { systemStatus = null }: { systemStatus?: SystemStatusDto | null } = $props();
+	let {
+		systemStatus = null,
+		capabilities = null,
+		flavor = null,
+		certKeyEnabled = false,
+		oncertkeytoggle
+	}: {
+		systemStatus?: SystemStatusDto | null;
+		capabilities?: CapabilitiesDto | null;
+		flavor?: InstanceFlavor | null;
+		certKeyEnabled?: boolean;
+		oncertkeytoggle?: (enabled: boolean) => void;
+	} = $props();
+	const serverCertKeyDefault = $derived(capabilities ? certKeyUiEnabled(capabilities) : null);
 	let vaults = $state<VaultDto[]>([]);
 	let vault = $state('');
 	let policies = $state<WorkflowRecord[]>([]);
@@ -91,6 +107,43 @@
 
 <section class="workflow" aria-label="Security settings">
 	<h2>Security</h2>
+	<section class="rounded-lg border border-border bg-card p-4" aria-label="Instance">
+		<h3>Instance</h3>
+		<dl class="mt-3 flex flex-wrap gap-x-10 gap-y-3 text-sm">
+			{#if flavor}
+				<div>
+					<dt class="text-muted-foreground">Flavor</dt>
+					<dd>{humanize(flavor)}</dd>
+				</div>
+			{/if}
+			{#if capabilities?.store_format}
+				<div>
+					<dt class="text-muted-foreground">Store</dt>
+					<dd>{humanize(capabilities.store_format)}</dd>
+				</div>
+			{/if}
+			{#if serverCertKeyDefault !== null}
+				<div>
+					<dt class="text-muted-foreground">Certs and Keys by default</dt>
+					<dd>{serverCertKeyDefault ? 'Shown' : 'Hidden'}</dd>
+				</div>
+			{/if}
+		</dl>
+		{#if oncertkeytoggle}
+			<label class="mt-4 flex items-center gap-2 text-sm">
+				<input
+					type="checkbox"
+					checked={certKeyEnabled}
+					onchange={(event) => oncertkeytoggle?.(event.currentTarget.checked)}
+				/>
+				Show Certs and Keys in navigation
+			</label>
+			<p class="mt-1 text-xs text-muted-foreground">
+				This changes navigation visibility only. Access to certificates and keys still depends on
+				your permissions.
+			</p>
+		{/if}
+	</section>
 	{#if systemStatus}
 		<section class="rounded-lg border border-border bg-card p-4" aria-label="System status">
 			<h3>System status</h3>
@@ -242,8 +295,8 @@
 					{ name: 'name', label: 'Name' },
 					{ name: 'effect', label: 'Effect', options: ['allow', 'deny'] },
 					{ name: 'description', label: 'Description', optional: true },
-					{ name: 'folder_id', label: 'Folder UUID', optional: true },
-					{ name: 'include_subfolders', label: 'Include subfolders', type: 'checkbox' },
+					{ name: 'group_id', label: 'Group UUID', optional: true },
+					{ name: 'include_subgroups', label: 'Include subgroups', type: 'checkbox' },
 					{ name: 'secret_id', label: 'Entry UUID', optional: true },
 					{ name: 'path_pattern', label: 'Path pattern', optional: true },
 					{ name: 'tag_key', label: 'Tag key', optional: true },
@@ -264,9 +317,8 @@
 			<h3>Agent tokens</h3>
 			<ul>
 				{#each tokens as token (text(token.id))}<li>
-						{String(token.label)} · {String(token.token_prefix)} · {token.revoked_at
-							? 'revoked'
-							: 'Active'} · expires {text(token.expires_at ?? 'never')}
+						{String(token.label)} · {String(token.token_prefix)}{#if token.revoked_at}
+							· revoked{/if} · expires {text(token.expires_at ?? 'never')}
 						{#if !token.revoked_at}<WorkflowForm
 								title="Revoke agent token"
 								confirm="Revoke this agent token?"

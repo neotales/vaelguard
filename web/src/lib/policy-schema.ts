@@ -1,6 +1,9 @@
 /** Access policy editor support. Offsets and columns are UTF-16 code units. */
+import { parseTagPair } from './hierarchy.ts';
+
 export const POLICY_MAX_DOCUMENT_BYTES = 16384;
 
+/** Canonical Mark 2 resource kinds plus the `certificate` alias accepted on input. */
 const kinds = [
 	'secret',
 	'cert',
@@ -10,13 +13,22 @@ const kinds = [
 	'note',
 	'passkey',
 	'pki',
+	'ssh_ca',
 	'jit',
+	'backend',
 	'*'
 ];
+const canonicalKinds = kinds.filter((kind) => kind !== 'certificate');
+/** Canonical Mark 2 capabilities (legacy `read` / `reveal` aliases are not canonical). */
 const capabilities = [
-	'read',
-	'reveal',
+	'read_metadata',
+	'reveal_field',
+	'download_attachment',
 	'write',
+	'read_history',
+	'ssh_sign',
+	'manage_access_tags',
+	'share',
 	'delete',
 	'use',
 	'sign',
@@ -27,16 +39,39 @@ const capabilities = [
 	'jit_revoke',
 	'admin'
 ];
+const secretTypes = [
+	'login',
+	'api_key',
+	'ssh',
+	'device',
+	'wifi',
+	'database',
+	'credit_card',
+	'bank_account',
+	'ssn'
+];
+const canonicalFieldKeys = ['value', 'username', 'url', 'notes'];
 const docs: Record<string, string> = {
 	version: 'Policy document format version; currently 1.',
 	rules: 'Rules in evaluation order.',
 	effect: 'Whether matching requests are allowed or denied.',
-	targets: 'Vault, backend, or URI targets. An empty array matches nothing.',
+	targets:
+		'Vault, backend, PKI, JIT, SSH CA, slug, or vg URI targets. An empty array matches nothing.',
 	entry_ids: 'Exact entry identifiers. An empty array imposes no constraint.',
 	path_patterns:
 		'Exact paths or suffix wildcards /* and /**. An empty array imposes no constraint.',
 	kinds: 'Resource kinds. An empty array matches nothing; certificate is an alias for cert.',
-	capabilities: 'Capabilities granted or denied by this rule.'
+	capabilities: 'Capabilities granted or denied by this rule.',
+	secret_ids:
+		'Immutable secret UUIDv7 identifiers. An empty array imposes no constraint; the all-zero root UUID is rejected.',
+	secret_types:
+		'Exact secret_type tokens such as login or ssh. An empty array imposes no constraint.',
+	all_tags:
+		'Strict canonical key=value tag pairs; every listed pair must be present. An empty array imposes no constraint.',
+	field_keys:
+		'Canonical field selectors (value, username, url, notes, a field key, or attachment:name). An empty array imposes no constraint.',
+	field_ids:
+		'Immutable custom field UUIDv7 identifiers. An empty array imposes no constraint; the all-zero root UUID is rejected.'
 };
 const arraySchema = (description: string, maxItems: number, items: object) => ({
 	type: 'array',
@@ -49,7 +84,8 @@ const properties = {
 	effect: { type: 'string', description: docs.effect, enum: ['allow', 'deny'] },
 	targets: arraySchema(docs.targets, 32, {
 		type: 'string',
-		description: 'A wildcard, slug, backend, vault UUIDv7, or vg URI.'
+		description:
+			'A wildcard, slug, backend, pki, jit or ssh-ca slug, vault UUIDv7, or canonical vg URI.'
 	}),
 	entry_ids: arraySchema(docs.entry_ids, 64, {
 		type: 'string',
@@ -62,7 +98,30 @@ const properties = {
 		description: 'Exact path, *, **, or a path ending in /* or /**.'
 	}),
 	kinds: arraySchema(docs.kinds, 32, { type: 'string', enum: kinds }),
-	capabilities: arraySchema(docs.capabilities, 32, { type: 'string', enum: capabilities })
+	capabilities: arraySchema(docs.capabilities, 32, { type: 'string', enum: capabilities }),
+	secret_ids: arraySchema(docs.secret_ids, 64, {
+		type: 'string',
+		pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+		description: 'Canonical UUIDv7 secret identifier (never the all-zero root UUID).'
+	}),
+	secret_types: arraySchema(docs.secret_types, 16, {
+		type: 'string',
+		pattern: '^[a-z][a-z0-9_]{0,63}$',
+		description: 'Lowercase secret_type token.'
+	}),
+	all_tags: arraySchema(docs.all_tags, 32, {
+		type: 'string',
+		description: 'Canonical strict key=value tag pair (no spaces, no bare tags).'
+	}),
+	field_keys: arraySchema(docs.field_keys, 32, {
+		type: 'string',
+		description: 'Canonical field selector or attachment:<name> selector.'
+	}),
+	field_ids: arraySchema(docs.field_ids, 64, {
+		type: 'string',
+		pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+		description: 'Canonical UUIDv7 field identifier (never the all-zero root UUID).'
+	})
 };
 const ruleKeys = Object.keys(properties);
 export const POLICY_JSON_SCHEMA = {
@@ -123,6 +182,16 @@ export interface PolicyValidationResult {
 export interface PolicyEditorContext {
 	vaults?: Array<{ id: string; slug: string; name?: string }>;
 	backends?: Array<{ name: string; kind?: string }>;
+	/** Additional live target strings offered verbatim (for example `pki:ca-1`). */
+	targets?: string[];
+	/** Live secrets whose ids can be offered for `secret_ids`. */
+	secrets?: Array<{ id: string; secret_type?: string }>;
+	/** Live canonical tag pairs offered for `all_tags`. */
+	tags?: string[];
+	/** Live canonical field selectors offered for `field_keys`. */
+	fieldKeys?: string[];
+	/** Live field UUIDs offered for `field_ids`. */
+	fieldIds?: string[];
 }
 export interface PolicyCompletionItem {
 	label: string;
@@ -259,39 +328,102 @@ const byteLength = (value: string) => new TextEncoder().encode(value).length;
 // eslint-disable-next-line no-control-regex
 const control = /[\u0000-\u001f\u007f-\u009f]/u;
 const slug = (value: string) =>
-	value.length <= 64 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(value);
+	value.length >= 1 && value.length <= 64 && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(value);
 const vaultPath = (value: string) =>
 	value.length > 0 &&
 	byteLength(value) <= 1024 &&
 	!control.test(value) &&
 	!/[?#]/.test(value) &&
 	value.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+const uuidV7Pattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const fieldKeyPattern = /^[a-z][a-z0-9_]{0,63}$/;
+const attachmentKeyPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+function attachmentKeyValid(value: string): boolean {
+	return (
+		attachmentKeyPattern.test(value) && value !== '.' && value !== '..' && !value.endsWith('.')
+	);
+}
+function fieldSelectorValid(value: string): boolean {
+	if (value.startsWith('attachment:')) return attachmentKeyValid(value.slice('attachment:'.length));
+	return fieldKeyPattern.test(value);
+}
+function selectorValid(value: string | undefined): boolean {
+	return value === undefined || (value.length > 0 && fieldSelectorValid(value));
+}
+function isUnreservedByte(byte: number): boolean {
+	return (
+		(byte >= 0x41 && byte <= 0x5a) ||
+		(byte >= 0x61 && byte <= 0x7a) ||
+		(byte >= 0x30 && byte <= 0x39) ||
+		byte === 0x2d ||
+		byte === 0x2e ||
+		byte === 0x5f ||
+		byte === 0x7e
+	);
+}
+/** Canonical wire segment check: literal unreserved bytes or uppercase `%XX` only. */
+function vgSegmentValid(raw: string): boolean {
+	if (raw.length === 0) return false;
+	const bytes = new TextEncoder().encode(raw);
+	for (let i = 0; i < bytes.length; i++) {
+		const byte = bytes[i];
+		if (byte === 0x25) {
+			// `%`
+			const hex = raw.slice(i + 1, i + 3);
+			if (!/^[0-9A-F]{2}$/.test(hex)) return false;
+			const decoded = Number.parseInt(hex, 16);
+			if (isUnreservedByte(decoded)) return false;
+			if ([0x2f, 0x25, 0x3f, 0x23, 0x5c].includes(decoded)) return false;
+			i += 2;
+		} else if (!isUnreservedByte(byte)) return false;
+	}
+	return true;
+}
+function vgUriValid(value: string): boolean {
+	if (value.includes('?') || byteLength(value) > 3220 || control.test(value)) return false;
+	const match = /^vg:\/\/([^/#]+)\/([^#]*)(?:#(.*))?$/su.exec(value);
+	if (!match) return false;
+	const authority = match[1].startsWith('~') ? match[1].slice(1) : match[1];
+	if (!slug(authority)) return false;
+	const keyPart = match[2];
+	if (keyPart.length === 0) return false;
+	const segments = keyPart.split('/');
+	// At most 8 parent groups plus the leaf segment.
+	if (segments.length > 9 || !segments.every((segment) => vgSegmentValid(segment))) return false;
+	if (!selectorValid(match[3])) return false;
+	// Decoded segments must not be traversal markers (percent forms decode to `.` / `..`).
+	const decoded = segments.map((segment) => {
+		try {
+			return decodeURIComponent(segment);
+		} catch {
+			return '';
+		}
+	});
+	return decoded.every(
+		(segment) =>
+			segment !== '' &&
+			segment !== '.' &&
+			segment !== '..' &&
+			byteLength(segment) >= 1 &&
+			byteLength(segment) <= 128 &&
+			segment === segment.normalize('NFC') &&
+			!control.test(segment) &&
+			!/[?#\\%]/.test(segment) &&
+			segment.trim() === segment
+	);
+}
 function targetValid(value: string): boolean {
 	if (value === '*') return true;
-	if (value.startsWith('slug:')) return slug(value.slice(5));
-	if (value.startsWith('backend:')) return slug(value.slice(8));
-	if (value.startsWith('vault:'))
-		return /^vault:[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
-			value
-		);
-	if (!value.startsWith('vg://') || value.includes('?')) return false;
-	const match = /^vg:\/\/([^/]+)\/([^/]+)\/([^#]*)(?:#(.*))?$/su.exec(value);
-	if (
-		!match ||
-		!slug(match[1]) ||
-		!['secrets', 'logins', 'keys', 'certificates', 'notes', 'passkeys'].includes(match[2]) ||
-		!vaultPath(match[3])
-	)
-		return false;
-	const field = match[4];
-	return (
-		field === undefined ||
-		(!['keys', 'certificates'].includes(match[2]) &&
-			field.length > 0 &&
-			byteLength(field) <= 128 &&
-			!control.test(field) &&
-			!/[?#]/.test(field))
-	);
+	if (value.startsWith('vault:')) return uuidV7Pattern.test(value.slice('vault:'.length));
+	for (const prefix of ['slug:', 'backend:', 'pki:', 'jit:', 'ssh-ca:', 'ssh_ca:']) {
+		if (value.startsWith(prefix)) return slug(value.slice(prefix.length));
+	}
+	return vgUriValid(value);
+}
+function allTagValid(value: string): boolean {
+	const parsed = parseTagPair(value);
+	return parsed !== null && parsed.pair === value;
 }
 function patternValid(value: string): boolean {
 	if (!value || byteLength(value) > 1024 || control.test(value) || /[?[\]\\#]/.test(value))
@@ -369,7 +501,31 @@ export function validatePolicyJson(source: string): PolicyValidationResult {
 					const effect = rule.members?.get('effect')?.value;
 					if (effect && !['allow', 'deny'].includes(effect.value as string))
 						add('error', 'Expected allow or deny', `${path}.effect`, effect);
-					for (const key of ['targets', 'entry_ids', 'path_patterns', 'kinds', 'capabilities']) {
+					const ruleListKeys = [
+						'targets',
+						'entry_ids',
+						'path_patterns',
+						'kinds',
+						'capabilities',
+						'secret_ids',
+						'secret_types',
+						'all_tags',
+						'field_keys',
+						'field_ids'
+					] as const;
+					const maxItems: Record<string, number> = {
+						targets: 32,
+						entry_ids: 64,
+						path_patterns: 16,
+						kinds: 32,
+						capabilities: 32,
+						secret_ids: 64,
+						secret_types: 16,
+						all_tags: 32,
+						field_keys: 32,
+						field_ids: 64
+					};
+					for (const key of ruleListKeys) {
 						const node = rule.members?.get(key)?.value;
 						const fieldPath = `${path}.${key}`;
 						if (!node) continue;
@@ -377,7 +533,7 @@ export function validatePolicyJson(source: string): PolicyValidationResult {
 							add('error', 'Expected array', fieldPath, node);
 							continue;
 						}
-						const max = key === 'entry_ids' ? 64 : key === 'path_patterns' ? 16 : 32;
+						const max = maxItems[key] ?? 32;
 						if (node.elements.length > max)
 							add('error', `At most ${max} items are allowed`, fieldPath, node);
 						if (!node.elements.length && (key === 'targets' || key === 'kinds'))
@@ -402,7 +558,15 @@ export function validatePolicyJson(source: string): PolicyValidationResult {
 											? patternValid(value)
 											: key === 'kinds'
 												? kinds.includes(value)
-												: capabilities.includes(value);
+												: key === 'capabilities'
+													? capabilities.includes(value)
+													: key === 'secret_ids' || key === 'field_ids'
+														? uuidV7Pattern.test(value)
+														: key === 'secret_types'
+															? fieldKeyPattern.test(value)
+															: key === 'all_tags'
+																? allTagValid(value)
+																: fieldSelectorValid(value);
 							if (!valid) add('error', `Invalid ${key} value`, itemPath, item);
 						});
 					}
@@ -501,7 +665,12 @@ export function createRuleSnippet(targets: string[] = []): Record<string, unknow
 		entry_ids: [],
 		path_patterns: [],
 		kinds: ['*'],
-		capabilities: []
+		capabilities: [],
+		secret_ids: [],
+		secret_types: [],
+		all_tags: [],
+		field_keys: [],
+		field_ids: []
 	};
 }
 
@@ -677,20 +846,39 @@ export function getPolicyCompletions(
 			key === 'effect'
 				? ['allow', 'deny']
 				: key === 'kinds'
-					? kinds.filter((kind) => kind !== 'certificate')
+					? canonicalKinds
 					: key === 'capabilities'
 						? capabilities
-						: key === 'targets'
+						: key === 'secret_types'
 							? [
-									'*',
-									...(context.vaults ?? []).flatMap((vault) => [
-										`slug:${vault.slug}`,
-										`vault:${vault.id}`
-									]),
-									...(context.backends ?? []).map((backend) => `backend:${backend.name}`)
+									...secretTypes,
+									...(context.secrets ?? []).flatMap((secret) =>
+										secret.secret_type ? [secret.secret_type] : []
+									)
 								]
-							: [];
+							: key === 'all_tags'
+								? (context.tags ?? [])
+								: key === 'field_keys'
+									? [...canonicalFieldKeys, ...(context.fieldKeys ?? [])]
+									: key === 'secret_ids'
+										? (context.secrets ?? []).map((secret) => secret.id)
+										: key === 'field_ids'
+											? (context.fieldIds ?? [])
+											: key === 'targets'
+												? [
+														'*',
+														...(context.vaults ?? []).flatMap((vault) => [
+															`slug:${vault.slug}`,
+															`vault:${vault.id}`
+														]),
+														...(context.backends ?? []).map((backend) => `backend:${backend.name}`),
+														...(context.targets ?? [])
+													]
+												: [];
+		const offered = new Set<string>();
 		for (const choice of choices) {
+			if (offered.has(choice)) continue;
+			offered.add(choice);
 			if (
 				frame.kind === 'array' &&
 				(frame.used.has(choice) || (choice === 'cert' && frame.used.has('certificate')))

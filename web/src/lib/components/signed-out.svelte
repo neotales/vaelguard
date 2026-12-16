@@ -1,15 +1,14 @@
 <script lang="ts">
 	/**
-	 * The signed-out view: sign in.
-	 *
-	 * The password lives in component state only. It is never written
-	 * to storage, never logged, and is cleared once the request settles.
+	 * The signed-out view: sign in. The password lives in a SecretBuffer only
+	 * and is wiped once the request settles or the component is destroyed.
 	 */
 	import { ApiError, authMode, describe, signIn, type AuthMode } from '#lib/api';
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
+	import { SecretBuffer, wipeBuffers } from '#lib/secret-buffer';
 	import DragonsGateMark from './DragonsGateMark.svelte';
 
 	type Props = { onauthenticated: (email: string) => void };
@@ -17,10 +16,24 @@
 	let { onauthenticated }: Props = $props();
 
 	let email = $state('');
-	let password = $state('');
+	let passwordBuffer = $state<SecretBuffer | null>(null);
 	let busy = $state(false);
 	let failure = $state<string | null>(null);
 	let mode = $state<AuthMode>('standalone');
+
+	function setPassword(value: string) {
+		passwordBuffer?.wipe();
+		passwordBuffer = SecretBuffer.fromUtf8(value);
+	}
+
+	function wipePassword() {
+		wipeBuffers([passwordBuffer]);
+		passwordBuffer = null;
+	}
+
+	onDestroy(() => {
+		wipePassword();
+	});
 
 	$effect(() => {
 		void authMode().then((discovered) => (mode = discovered));
@@ -28,39 +41,36 @@
 
 	onMount(() => {
 		const code = new URLSearchParams(location.search).get('auth_error');
-		if (code === 'vaelspire_denied') failure = 'Vaelspire sign-in was cancelled.';
+		if (code === 'vaelspire_denied') failure = 'External sign-in was cancelled.';
 		if (code === 'vaelspire_failed')
-			failure = 'Vaelspire sign-in could not be completed. Please try again.';
+			failure = 'External sign-in could not be completed. Please try again.';
 		if (code !== null) history.replaceState(null, '', location.pathname);
 	});
-
-	function fail(message: string) {
-		failure = message;
-	}
 
 	async function submit() {
 		if (busy) return;
 		const address = email.trim();
-		const candidate = password;
-		if (address === '' || candidate === '') {
-			fail('Email and password are required.');
+		if (address === '' || !passwordBuffer || passwordBuffer.length === 0) {
+			failure = 'Email and password are required.';
 			return;
 		}
 
 		busy = true;
+		const candidate = passwordBuffer;
 		try {
-			await signIn(address, candidate);
+			await signIn(address, candidate.toUtf8());
 			email = '';
 			failure = null;
 			onauthenticated(address);
 		} catch (error) {
 			if (error instanceof ApiError && error.status === 401) {
-				fail('Those credentials were not accepted.');
+				failure = 'Those credentials were not accepted.';
 			} else {
-				fail(describe(error));
+				failure = describe(error);
 			}
 		} finally {
-			password = '';
+			candidate.wipe();
+			if (passwordBuffer === candidate) passwordBuffer = null;
 			busy = false;
 		}
 	}
@@ -76,7 +86,6 @@
 		<Card.Header>
 			<DragonsGateMark class="size-8 text-primary" />
 			<Card.Title class="text-lg">Sign in to Vaelguard</Card.Title>
-			<Card.Description>Access vaults, certificates, and ephemeral credentials.</Card.Description>
 		</Card.Header>
 		<Card.Content>
 			{#if mode === 'vaelspire' || mode === 'hybrid'}
@@ -114,11 +123,12 @@
 						<label for="signin-password" class="text-xs font-medium">Password</label>
 						<Input
 							id="signin-password"
-							bind:value={password}
 							type="password"
 							placeholder="Password"
 							autocomplete="current-password"
 							disabled={busy}
+							oninput={(event: Event & { currentTarget: HTMLInputElement }) =>
+								setPassword(event.currentTarget.value)}
 						/>
 					</div>
 

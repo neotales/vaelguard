@@ -1,30 +1,50 @@
 <script lang="ts">
 	/**
-	 * Prominent locked-vault banner and Unlock card.
-	 *
-	 * Admins/owners may unlock via passphrase (Argon2id-derived) or raw 64-hex KEK.
-	 * Input values live in component state only and are cleared in `finally`.
+	 * Locked-server banner and unlock form. The passphrase or KEK is held in a
+	 * SecretBuffer and wiped after the attempt settles or on destroy.
 	 */
+	import { onDestroy } from 'svelte';
 	import { Badge } from '#lib/components/ui/badge/index.js';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
-	import { describeVaultError, unlockSystem, type SystemStatusDto } from '#lib/vault-api';
+	import { SecretBuffer, wipeBuffers } from '#lib/secret-buffer';
+	import {
+		describeVaultError,
+		isUnauthorizedError,
+		unlockSystem,
+		type InstanceFlavor,
+		type SystemStatusDto
+	} from '#lib/vault-api';
 
 	type Props = {
 		isAdmin: boolean;
+		flavor?: InstanceFlavor | null;
 		onunlocked: (status: SystemStatusDto) => void;
 		onunauthorized: () => void;
 	};
 
-	let { isAdmin, onunlocked, onunauthorized }: Props = $props();
+	let { isAdmin, flavor = null, onunlocked, onunauthorized }: Props = $props();
 
 	let mode = $state<'passphrase' | 'kek_hex'>('passphrase');
-	let passphrase = $state('');
-	let kekHex = $state('');
+	let secretBuffer = $state<SecretBuffer | null>(null);
 	let kekId = $state('kek-v1');
 	let busy = $state(false);
 	let errorMsg = $state<string | null>(null);
+
+	function setSecret(value: string) {
+		secretBuffer?.wipe();
+		secretBuffer = SecretBuffer.fromUtf8(value);
+	}
+
+	function wipeSecret() {
+		wipeBuffers([secretBuffer]);
+		secretBuffer = null;
+	}
+
+	onDestroy(() => {
+		wipeSecret();
+	});
 
 	async function handleUnlock(event: SubmitEvent) {
 		event.preventDefault();
@@ -34,41 +54,34 @@
 		const trimmedId = kekId.trim();
 		const optionalId = trimmedId === '' ? undefined : trimmedId;
 
-		if (mode === 'passphrase') {
-			if (passphrase === '') {
-				errorMsg = 'Enter the unlock passphrase.';
-				return;
-			}
-		} else {
-			const cleanHex = kekHex.trim();
-			if (!/^[0-9a-fA-F]{64}$/.test(cleanHex)) {
-				errorMsg = 'KEK must be exactly 64 hexadecimal characters (32 bytes).';
-				return;
-			}
+		if (!secretBuffer || secretBuffer.length === 0) {
+			errorMsg =
+				mode === 'passphrase' ? 'Enter the unlock passphrase.' : 'Enter the 64-character hex KEK.';
+			return;
+		}
+		if (mode === 'kek_hex' && !/^[0-9a-fA-F]{64}$/.test(secretBuffer.toUtf8().trim())) {
+			errorMsg = 'KEK must be exactly 64 hexadecimal characters (32 bytes).';
+			return;
 		}
 
 		busy = true;
+		const secret = secretBuffer;
 		try {
 			const status = await unlockSystem(
 				mode === 'passphrase'
-					? { passphrase, kek_id: optionalId }
-					: { kek_hex: kekHex.trim(), kek_id: optionalId }
+					? { passphrase: secret, kek_id: optionalId }
+					: { kek_hex: secret, kek_id: optionalId }
 			);
 			onunlocked(status);
 		} catch (error) {
-			if (
-				typeof error === 'object' &&
-				error !== null &&
-				'status' in error &&
-				error.status === 401
-			) {
+			if (isUnauthorizedError(error)) {
 				onunauthorized();
 				return;
 			}
 			errorMsg = describeVaultError(error);
 		} finally {
-			passphrase = '';
-			kekHex = '';
+			secret.wipe();
+			if (secretBuffer === secret) secretBuffer = null;
 			busy = false;
 		}
 	}
@@ -83,6 +96,9 @@
 		<Card.Description>
 			{#if isAdmin}
 				Unlock the vault to browse and manage entries.
+				{#if flavor}
+					An administrator or owner can unlock this {flavor} instance.
+				{/if}
 			{:else}
 				The vault server is currently locked. An administrator or owner must unlock it before vault
 				items can be accessed.
@@ -101,6 +117,7 @@
 						aria-pressed={mode === 'passphrase'}
 						disabled={busy}
 						onclick={() => {
+							wipeSecret();
 							mode = 'passphrase';
 							errorMsg = null;
 						}}
@@ -114,11 +131,12 @@
 						aria-pressed={mode === 'kek_hex'}
 						disabled={busy}
 						onclick={() => {
+							wipeSecret();
 							mode = 'kek_hex';
 							errorMsg = null;
 						}}
 					>
-						64-Hex KEK
+						64-hex KEK
 					</Button>
 				</div>
 
@@ -127,26 +145,18 @@
 						<label for="unlock-secret" class="text-xs font-medium">
 							{mode === 'passphrase' ? 'Server unlock passphrase' : '64-character hex server KEK'}
 						</label>
-						{#if mode === 'passphrase'}
-							<Input
-								id="unlock-secret"
-								bind:value={passphrase}
-								type="password"
-								autocomplete="off"
-								placeholder="Enter unlock passphrase"
-								disabled={busy}
-							/>
-						{:else}
-							<Input
-								id="unlock-secret"
-								bind:value={kekHex}
-								type="password"
-								autocomplete="off"
-								class="font-mono"
-								placeholder="64 hex characters (32 bytes)"
-								disabled={busy}
-							/>
-						{/if}
+						<Input
+							id="unlock-secret"
+							type="password"
+							autocomplete="off"
+							placeholder={mode === 'passphrase'
+								? 'Enter unlock passphrase'
+								: '64 hex characters (32 bytes)'}
+							class={mode === 'kek_hex' ? 'font-mono' : undefined}
+							disabled={busy}
+							oninput={(event: Event & { currentTarget: HTMLInputElement }) =>
+								setSecret(event.currentTarget.value)}
+						/>
 					</div>
 
 					<div class="flex flex-col gap-1.5">

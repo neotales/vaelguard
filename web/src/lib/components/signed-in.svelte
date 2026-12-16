@@ -1,86 +1,65 @@
 <script lang="ts">
 	/**
-	 * The signed-in view: users, groups, and permissions.
-	 *
-	 * Each section lists rows and creates one. A 401 from any call means the
-	 * session is gone, so the page returns to the sign-in form. Rows are the
-	 * projected `{ id, email }` or `{ id, name }` fields only.
+	 * Signed-in account view: the current principal, vault members, and
+	 * member groups for this instance. On a user instance there is only the
+	 * account section.
 	 */
-	import {
-		ApiError,
-		describe,
-		createGroup,
-		createPermission,
-		listGroups,
-		listPermissions,
-		listUsers,
-		signUp,
-		type User
-	} from '#lib/api';
-	import { Badge } from '#lib/components/ui/badge/index.js';
+	import { onMount, untrack } from 'svelte';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
-	import { Input } from '#lib/components/ui/input/index.js';
+	import { humanize } from '#lib/hierarchy';
+	import {
+		createVaultMemberGroup,
+		describeVaultError,
+		getMe,
+		isUnauthorizedError,
+		listVaultMemberGroups,
+		listVaultMembers,
+		type InstanceFlavor,
+		type MeResponseDto
+	} from '#lib/vault-api';
 	import NameCard from './name-card.svelte';
-	import { onMount } from 'svelte';
 
-	type Props = { onunauthorized: () => void };
+	type Props = {
+		me?: MeResponseDto | null;
+		flavor?: InstanceFlavor | null;
+		onunauthorized: () => void;
+	};
 
-	let { onunauthorized }: Props = $props();
+	let { me = null, flavor = null, onunauthorized }: Props = $props();
 
-	let users = $state<User[]>([]);
+	let profile = $state<MeResponseDto | null>(untrack(() => me));
+	let memberLines = $state<Array<{ id: string; label: string }>>([]);
 	let loading = $state(true);
-	let busy = $state(false);
 	let failure = $state<string | null>(null);
-	let created = $state<User | null>(null);
-	let email = $state('');
-	let password = $state('');
+
+	const isUserFlavor = $derived(flavor === 'user' || profile?.flavor === 'user');
 
 	function fail(error: unknown) {
-		if (error instanceof ApiError && error.status === 401) {
+		if (isUnauthorizedError(error)) {
 			onunauthorized();
 			return;
 		}
-		failure = describe(error);
+		failure = describeVaultError(error);
 	}
 
 	async function refresh() {
+		loading = true;
+		failure = null;
 		try {
-			users = await listUsers();
-			failure = null;
+			if (!profile) profile = await getMe();
+			if (!isUserFlavor) {
+				const members = await listVaultMembers();
+				memberLines = members.map((member) => ({
+					id: member.principal_id,
+					label: `${member.principal_id.slice(0, 8)} · ${humanize(member.role)} · ${humanize(member.state)}`
+				}));
+			}
 		} catch (error) {
 			fail(error);
 		} finally {
 			loading = false;
 		}
-	}
-
-	async function create() {
-		if (busy) return;
-		const address = email.trim();
-		const candidate = password;
-		if (address === '' || candidate === '') {
-			failure = 'Email and password are required.';
-			return;
-		}
-
-		busy = true;
-		try {
-			created = await signUp(address, candidate);
-			email = '';
-			failure = null;
-			await refresh();
-		} catch (error) {
-			fail(error);
-		} finally {
-			password = '';
-			busy = false;
-		}
-	}
-
-	function submit(event: SubmitEvent) {
-		event.preventDefault();
-		void create();
 	}
 
 	onMount(() => {
@@ -91,86 +70,81 @@
 <div class="flex flex-col gap-6">
 	<Card.Root>
 		<Card.Header>
-			<Card.Title>Users</Card.Title>
-			<Card.Description>Id and email only. No hash or digest is read or shown.</Card.Description>
+			<Card.Title>Account</Card.Title>
+			<Card.Description>Your principal for this instance.</Card.Description>
 			<Card.Action>
-				<Button
-					variant="outline"
-					size="sm"
-					disabled={loading || busy}
-					onclick={() => void refresh()}
-				>
+				<Button variant="outline" size="sm" disabled={loading} onclick={() => void refresh()}>
 					Refresh
 				</Button>
 			</Card.Action>
 		</Card.Header>
-		<Card.Content class="flex flex-col gap-4">
+		<Card.Content class="flex flex-col gap-2">
 			{#if loading}
 				<p class="text-sm text-muted-foreground">Loading…</p>
-			{:else if users.length === 0}
-				<p class="text-sm text-muted-foreground">No users yet.</p>
-			{:else}
-				<ul class="flex flex-col divide-y">
-					{#each users as user (user.id)}
-						<li
-							class="flex flex-col gap-1 py-2 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4"
-						>
-							<span class="text-sm font-medium">{user.email}</span>
-							<code class="text-xs break-all text-muted-foreground">{user.id}</code>
-						</li>
-					{/each}
-				</ul>
+			{:else if profile}
+				<dl class="grid gap-2 text-sm sm:grid-cols-2">
+					<div>
+						<dt class="text-xs text-muted-foreground">Principal</dt>
+						<dd class="font-mono text-xs break-all">
+							{profile.principal_id ?? profile.user_id ?? '—'}
+						</dd>
+					</div>
+					<div>
+						<dt class="text-xs text-muted-foreground">Role</dt>
+						<dd>{profile.role ? humanize(profile.role) : profile.is_admin ? 'Admin' : 'Member'}</dd>
+					</div>
+					{#if profile.email}
+						<div>
+							<dt class="text-xs text-muted-foreground">Email</dt>
+							<dd>{profile.email}</dd>
+						</div>
+					{/if}
+				</dl>
 			{/if}
-
-			<form class="flex flex-col gap-2 sm:flex-row" onsubmit={submit}>
-				<Input
-					bind:value={email}
-					type="email"
-					aria-label="New user email"
-					placeholder="you@example.com"
-					autocomplete="off"
-					disabled={busy}
-				/>
-				<Input
-					bind:value={password}
-					type="password"
-					aria-label="New user password"
-					placeholder="Password"
-					autocomplete="new-password"
-					disabled={busy}
-				/>
-				<Button type="submit" disabled={busy}>{busy ? 'Creating…' : 'Create user'}</Button>
-			</form>
-
 			{#if failure !== null}
 				<p class="text-sm text-destructive" role="alert">{failure}</p>
-			{/if}
-
-			{#if created !== null}
-				<div class="flex flex-wrap items-center gap-2 rounded-lg border border-border p-3 text-sm">
-					<Badge variant="secondary">User created</Badge>
-					<span class="font-medium">{created.email}</span>
-					<code class="text-xs break-all text-muted-foreground">{created.id}</code>
-				</div>
 			{/if}
 		</Card.Content>
 	</Card.Root>
 
-	<NameCard
-		title="Groups"
-		noun="group"
-		description="Id and name only. Permissions are not attached here."
-		list={listGroups}
-		create={createGroup}
-		{onunauthorized}
-	/>
+	{#if isUserFlavor}
+		<p class="text-sm text-muted-foreground">
+			This instance has one user. Member sharing is available on family and business instances.
+		</p>
+	{:else}
+		<Card.Root>
+			<Card.Header>
+				<Card.Title>Vault members</Card.Title>
+				<Card.Description>Members of this instance and their roles.</Card.Description>
+			</Card.Header>
+			<Card.Content>
+				{#if loading}
+					<p class="text-sm text-muted-foreground">Loading…</p>
+				{:else if memberLines.length === 0}
+					<p class="text-sm text-muted-foreground">No members yet.</p>
+				{:else}
+					<ul class="flex flex-col divide-y">
+						{#each memberLines as member (member.id)}
+							<li
+								class="flex flex-col gap-1 py-2 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4"
+							>
+								<span class="text-sm font-medium">{member.label}</span>
+								<code class="text-xs break-all text-muted-foreground">{member.id}</code>
+							</li>
+						{/each}
+					</ul>
+				{/if}
+			</Card.Content>
+		</Card.Root>
 
-	<NameCard
-		title="Permissions"
-		noun="permission"
-		description="Id and name only. Grants are not made here."
-		list={listPermissions}
-		create={createPermission}
-		{onunauthorized}
-	/>
+		<NameCard
+			title="Member groups"
+			noun="member group"
+			description="Groups used to share vaults with several members at once."
+			list={async () =>
+				(await listVaultMemberGroups()).map((group) => ({ id: group.id, name: group.name }))}
+			create={async (groupName: string) => (await createVaultMemberGroup(groupName)).id}
+			{onunauthorized}
+		/>
+	{/if}
 </div>

@@ -8,9 +8,11 @@ void test('global search serializes every supported filter and omits blanks', ()
 	const query = buildSearchQuery({
 		q: ' api key ',
 		kind: 'key',
-		vault: 'vault 1',
+		vault: 'vault-1',
 		backend: 'aws',
-		folder: 'root',
+		group: 'prod/api',
+		secret_type: 'ssh',
+		url_origin: 'https://example.com:8443',
 		tag: 'team=ops',
 		status: 'live',
 		expiring_within_days: 14,
@@ -20,9 +22,11 @@ void test('global search serializes every supported filter and omits blanks', ()
 	const params = new URLSearchParams(query);
 	assert.equal(params.get('q'), 'api key');
 	assert.equal(params.get('kind'), 'key');
-	assert.equal(params.get('vault'), 'vault 1');
+	assert.equal(params.get('vault'), 'vault-1');
 	assert.equal(params.get('backend'), 'aws');
-	assert.equal(params.get('folder'), 'root');
+	assert.equal(params.get('group'), 'prod/api');
+	assert.equal(params.get('secret_type'), 'ssh');
+	assert.equal(params.get('url_origin'), 'https://example.com:8443');
 	assert.equal(params.get('tag'), 'team=ops');
 	assert.equal(params.get('status'), 'live');
 	assert.equal(params.get('expiring_within_days'), '14');
@@ -31,11 +35,32 @@ void test('global search serializes every supported filter and omits blanks', ()
 	assert.equal(buildSearchQuery({ q: '  ' }), '');
 });
 
+void test('global search maps Mark 2 aliases onto canonical wire names', () => {
+	const aliased = new URLSearchParams(
+		buildSearchQuery({
+			vault_id: 'vault-1',
+			group_id: 'prod',
+			domain: 'cert',
+			include_deleted: true
+		})
+	);
+	assert.equal(aliased.get('vault'), 'vault-1');
+	assert.equal(aliased.get('vault_id'), null);
+	assert.equal(aliased.get('group'), 'prod');
+	assert.equal(aliased.get('group_id'), null);
+	assert.equal(aliased.get('kind'), 'cert');
+	assert.equal(aliased.get('status'), 'trashed');
+	const folder = new URLSearchParams(buildSearchQuery({ folder: 'root' }));
+	assert.equal(folder.get('group'), 'root');
+});
+
 void test('policy document helper returns an independent document', () => {
 	const source = {
 		targets: ['vault:ops'],
-		capabilities: ['vault:read_meta'],
-		path_patterns: ['prod/*']
+		capabilities: ['read_metadata'],
+		path_patterns: ['prod/*'],
+		all_tags: ['env=prod'],
+		field_keys: ['value']
 	};
 	const copy = policyDocument(source);
 	copy.targets.push('backend:aws');

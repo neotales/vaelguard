@@ -1,175 +1,271 @@
 <script lang="ts">
-	import { searchItems, type SearchHitDto } from '#lib/vault-api';
+	/**
+	 * Global search over Mark 2 custody: authorized hits only, with facets
+	 * counted after authorization. Filters map onto the server query through
+	 * `buildSearchQuery` (via `searchItems`).
+	 */
 	import { onMount } from 'svelte';
-	import { Search } from '@lucide/svelte';
 	import { humanize } from '#lib/hierarchy';
-	let query = $state('');
-	let kind = $state('');
-	let source = $state('');
-	let vault = $state('');
-	let backend = $state('');
-	let folder = $state('');
-	let days = $state<number | undefined>(undefined);
-	let limit = $state(50);
-	let status = $state('');
-	let tag = $state('');
-	let sort = $state('path');
-	let hits = $state<SearchHitDto[]>([]);
-	let visibleHits = $derived(
-		hits.filter(
-			(hit) => !source || (source === 'vaults' ? hit.source === 'vault' : hit.source !== 'vault')
-		)
-	);
-	let incomplete = $state(false);
-	let error = $state('');
-	let busy = $state(false);
+	import {
+		describeVaultError,
+		searchItems,
+		type SearchHitDto,
+		type SearchResponseDto
+	} from '#lib/vault-api';
+
 	let {
 		onremote = () => {},
 		onvault = () => {}
-	}: { onremote?: (hit: SearchHitDto) => void; onvault?: (hit: SearchHitDto) => void } = $props();
+	}: {
+		onremote?: (hit: SearchHitDto) => void;
+		onvault?: (hit: SearchHitDto) => void;
+	} = $props();
+
+	const selectClass =
+		'h-9 rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+	const inputClass =
+		'h-9 rounded-md border border-input bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
+
+	let query = $state('');
+	let kind = $state('');
+	let vault = $state('');
+	let backend = $state('');
+	let group = $state('');
+	let secretType = $state('');
+	let urlOrigin = $state('');
+	let tag = $state('');
+	let status = $state('');
+	let days = $state<string>('');
+	let limit = $state('50');
+	let sort = $state('path');
+
+	let result = $state<SearchResponseDto | null>(null);
+	let error = $state('');
+	let busy = $state(false);
+	let runSeq = 0;
+
+	const hits = $derived(result?.hits ?? []);
+	const facets = $derived(result?.facets ?? null);
+	const facetEntries = $derived.by(() => {
+		if (!facets) return [];
+		const entries: Array<{ label: string; items: Array<[string, number]> }> = [];
+		if (Object.keys(facets.secret_types).length > 0)
+			entries.push({ label: 'Types', items: Object.entries(facets.secret_types) });
+		if (Object.keys(facets.kinds).length > 0)
+			entries.push({ label: 'Kinds', items: Object.entries(facets.kinds) });
+		if (Object.keys(facets.vaults).length > 0)
+			entries.push({ label: 'Vaults', items: Object.entries(facets.vaults) });
+		if (Object.keys(facets.tags).length > 0)
+			entries.push({ label: 'Tags', items: Object.entries(facets.tags) });
+		return entries;
+	});
+
 	async function run() {
+		const seq = ++runSeq;
 		busy = true;
 		error = '';
 		try {
-			const filters = {
-				q: query,
-				kind: kind || undefined,
-				status: status || undefined,
-				tag: tag || undefined,
-				vault: source === 'vaults' ? vault || undefined : undefined,
-				backend: source === 'remote' ? backend || undefined : undefined,
-				folder: folder || undefined,
-				expiring_within_days: days,
-				limit,
-				sort
-			};
-			const result = await searchItems(filters);
-			hits = result.hits;
-			incomplete = result.incomplete;
-		} catch {
-			error = 'Search could not be completed.';
+			const daysNum = days.trim() === '' ? undefined : Number(days);
+			const limitNum = Number(limit);
+			const response = await searchItems({
+				q: query.trim() === '' ? undefined : query.trim(),
+				kind: kind === '' ? undefined : kind,
+				vault: vault.trim() === '' ? undefined : vault.trim(),
+				backend: backend.trim() === '' ? undefined : backend.trim(),
+				group: group.trim() === '' ? undefined : group.trim(),
+				secret_type: secretType.trim() === '' ? undefined : secretType.trim(),
+				url_origin: urlOrigin.trim() === '' ? undefined : urlOrigin.trim(),
+				tag: tag.trim() === '' ? undefined : tag.trim(),
+				status: status === '' ? undefined : status,
+				expiring_within_days:
+					daysNum !== undefined && Number.isFinite(daysNum) ? daysNum : undefined,
+				sort,
+				limit: Number.isFinite(limitNum) && limitNum > 0 ? limitNum : 50
+			});
+			if (seq !== runSeq) return;
+			result = response;
+		} catch (caught) {
+			if (seq === runSeq) error = describeVaultError(caught);
 		} finally {
-			busy = false;
+			if (seq === runSeq) busy = false;
 		}
 	}
+
 	onMount(() => {
 		void run();
 	});
+
+	function openHit(hit: SearchHitDto) {
+		if (hit.vault_id) onvault(hit);
+		else onremote(hit);
+	}
 </script>
 
-<section class="flex flex-col gap-4" aria-label="Global search">
+<section class="flex flex-col gap-4" aria-label="Search">
 	<form
-		class="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-4"
-		onsubmit={(e) => {
-			e.preventDefault();
+		class="flex min-w-0 flex-col gap-3 border-b border-border pb-4"
+		onsubmit={(event) => {
+			event.preventDefault();
 			void run();
 		}}
 	>
-		<Search class="size-4 text-muted-foreground" aria-hidden="true" />
-		<input
-			aria-label="Search all vaults and remote stores"
-			bind:value={query}
-			placeholder="Search paths, titles, tags…"
-			class="h-10 min-w-48 flex-1 rounded-md border border-input px-3 text-sm"
-		/>
-		<button
-			class="h-10 rounded-md border border-border px-4 text-sm font-medium hover:bg-muted"
-			disabled={busy}
-		>
-			Search
-		</button>
-		<details class="w-full">
-			<summary class="cursor-pointer py-2 text-sm text-muted-foreground">Filters</summary>
-			<div class="flex flex-wrap items-center gap-3">
-				{#each [['Kind', kind, [['', 'All'], ['secret', 'Secret'], ['login', 'Login'], ['key', 'Key'], ['certificate', 'Certificate'], ['note', 'Note'], ['passkey', 'Passkey'], ['pki', 'PKI'], ['jit', 'JIT'], ['*', 'Any']]], ['Source', source, [['', 'All'], ['vaults', 'Vaults'], ['remote', 'Remote stores']]], ['Status', status, [['', 'All'], ['live', 'Live'], ['disabled', 'Disabled'], ['expired', 'Expired'], ['revoked', 'Revoked'], ['trashed', 'Trashed']]], ['Sort', sort, [['path', 'Path'], ['updated', 'Updated'], ['expiry', 'Expiry'], ['kind', 'Kind']]]] as facet (facet[0])}
-					<label class="flex items-center gap-1 text-xs text-muted-foreground">
-						{facet[0]}
-						<select
-							class="h-9 rounded-md border border-input px-2 text-foreground"
-							value={facet[1]}
-							onchange={(e) => {
-								const v = e.currentTarget.value;
-								if (facet[0] === 'Kind') kind = v;
-								else if (facet[0] === 'Source') source = v;
-								else if (facet[0] === 'Status') status = v;
-								else sort = v;
-							}}
-						>
-							{#each facet[2] as option (option[0])}<option value={option[0]}>
-									{option[1]}
-								</option>{/each}
-						</select>
-					</label>
-				{/each}
-				{#if source === 'vaults'}<label class="text-xs">
-						Vault slug or UUID <input
-							bind:value={vault}
-							class="h-9 rounded-md border border-input px-2"
-						/>
-					</label>{/if}
-				{#if source === 'remote'}<label class="text-xs">
-						Backend name <input
-							bind:value={backend}
-							class="h-9 rounded-md border border-input px-2"
-						/>
-					</label>{/if}
-				<label class="text-xs">
-					Folder path or UUID <input
-						bind:value={folder}
-						class="h-9 rounded-md border border-input px-2"
-					/>
+		<div class="flex flex-wrap items-center gap-2">
+			<label class="sr-only" for="global-search-q">Search all vaults and remote stores</label>
+			<input
+				id="global-search-q"
+				aria-label="Search all vaults and remote stores"
+				bind:value={query}
+				placeholder="Search keys, names, and tags…"
+				class="h-10 min-w-48 flex-1 rounded-md border border-input px-3 text-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+			/>
+			<button
+				type="submit"
+				class="h-10 rounded-md border border-border px-4 text-sm font-medium hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:opacity-50"
+				disabled={busy}
+			>
+				Search
+			</button>
+		</div>
+		<details>
+			<summary
+				class="cursor-pointer py-1 text-sm text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+			>
+				Filters
+			</summary>
+			<div class="mt-2 flex flex-wrap items-end gap-3">
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Kind
+					<select class={selectClass} bind:value={kind}>
+						<option value="">All</option>
+						<option value="secret">Secret</option>
+						<option value="cert">Cert</option>
+						<option value="key">Key</option>
+						<option value="login">Login</option>
+						<option value="note">Note</option>
+						<option value="passkey">Passkey</option>
+						<option value="pki">PKI</option>
+						<option value="jit">JIT</option>
+						<option value="*">Any</option>
+					</select>
 				</label>
-				<label class="text-xs">
-					Expiring within days <input
-						type="number"
-						min="1"
-						max="365"
-						bind:value={days}
-						class="h-9 w-20 rounded-md border border-input px-2"
-					/>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Status
+					<select class={selectClass} bind:value={status}>
+						<option value="">All</option>
+						<option value="live">Live</option>
+						<option value="disabled">Disabled</option>
+						<option value="trashed">Trashed</option>
+						<option value="expired">Expired</option>
+						<option value="revoked">Revoked</option>
+					</select>
 				</label>
-				<label class="text-xs">
-					Result limit <input
-						type="number"
-						min="1"
-						max="200"
-						bind:value={limit}
-						class="h-9 w-20 rounded-md border border-input px-2"
-					/>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Sort
+					<select class={selectClass} bind:value={sort}>
+						<option value="path">Path</option>
+						<option value="updated">Updated</option>
+						<option value="expiry">Expiry</option>
+						<option value="kind">Kind</option>
+					</select>
 				</label>
-				<label class="flex items-center gap-1 text-xs text-muted-foreground">
-					Tag <input
-						bind:value={tag}
-						placeholder="key=value"
-						class="h-9 w-32 rounded-md border border-input px-2 text-foreground"
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Vault slug or UUID
+					<input class={inputClass} bind:value={vault} />
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Remote store name
+					<input class={inputClass} bind:value={backend} />
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Group path or UUID
+					<input class={inputClass} bind:value={group} placeholder="prod/api" />
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Type
+					<input
+						class={inputClass}
+						bind:value={secretType}
+						placeholder="login"
+						list="search-types"
 					/>
+					<datalist id="search-types">
+						{#each ['login', 'api_key', 'ssh', 'device', 'wifi', 'database', 'credit_card', 'bank_account', 'ssn'] as t (t)}
+							<option value={t}></option>
+						{/each}
+					</datalist>
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					URL origin
+					<input class={inputClass} bind:value={urlOrigin} placeholder="https://example.com" />
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Tag
+					<input class={inputClass} bind:value={tag} placeholder="env=prod" />
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Expiring within days
+					<input type="number" min="1" max="365" class="{inputClass} w-24" bind:value={days} />
+				</label>
+				<label class="flex flex-col gap-1 text-xs text-muted-foreground">
+					Result limit
+					<input type="number" min="1" max="200" class="{inputClass} w-24" bind:value={limit} />
 				</label>
 			</div>
 		</details>
 	</form>
-	{#if error}<p role="alert" class="text-sm text-destructive">{error}</p>{/if}
-	{#if incomplete}<p class="text-xs text-muted-foreground">
+
+	{#if error}
+		<p role="alert" class="text-sm text-destructive">{error}</p>
+	{/if}
+	{#if result?.incomplete}
+		<p class="text-xs text-muted-foreground">
 			Some remote listings are bounded and may be incomplete.
-		</p>{/if}
-	{#if visibleHits.length === 0 && !busy}<p class="py-8 text-center text-sm text-muted-foreground">
-			No matching entries.
-		</p>{/if}
+		</p>
+	{/if}
+
+	{#if facetEntries.length > 0}
+		<div class="flex flex-wrap gap-x-6 gap-y-2" aria-label="Result facets">
+			{#each facetEntries as facet (facet.label)}
+				<div>
+					<span class="text-xs font-medium text-muted-foreground">{facet.label}:</span>
+					{#each facet.items as [name, count] (name)}
+						<span class="ml-2 text-xs">
+							{name} ({count})
+						</span>
+					{/each}
+				</div>
+			{/each}
+		</div>
+	{/if}
+
+	{#if result && hits.length === 0 && !busy}
+		<p class="py-8 text-center text-sm text-muted-foreground">No matching entries.</p>
+	{/if}
+	{#if busy}
+		<p class="text-sm text-muted-foreground" role="status">Searching…</p>
+	{/if}
+
 	<ul class="divide-y divide-border">
-		{#each visibleHits as hit (`${hit.source}:${hit.id}`)}
+		{#each hits as hit (hit.secret_id + ':' + hit.key)}
 			<li>
 				<button
-					class="flex min-h-14 w-full items-center justify-between gap-3 py-2 text-left hover:bg-muted/40"
-					onclick={() => (hit.source === 'vault' ? onvault(hit) : onremote(hit))}
+					type="button"
+					class="flex min-h-14 w-full items-center justify-between gap-3 py-2 text-left hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+					onclick={() => openHit(hit)}
 				>
 					<span class="min-w-0">
-						<span class="block truncate text-sm font-medium">{hit.title ?? hit.path}</span><span
-							class="block truncate font-mono text-xs text-muted-foreground"
-						>
-							{hit.source_name} · {hit.path}
+						<span class="block truncate text-sm font-medium">{hit.leaf_key}</span>
+						<span class="block truncate font-mono text-xs text-muted-foreground">
+							{hit.key}
+							{#if hit.username}· {hit.username}{/if}
+							{#if hit.url_origin}· {hit.url_origin}{/if}
 						</span>
 					</span>
-					<span class="shrink-0 text-xs text-muted-foreground">
-						{humanize(hit.kind)}{hit.status === 'live' ? '' : ` · ${humanize(hit.status)}`}
+					<span class="shrink-0 text-right text-xs text-muted-foreground">
+						{humanize(hit.secret_type)}
+						{#each hit.tags as tagPair (tagPair.key + '=' + tagPair.value)}
+							<span class="block">{tagPair.key}={tagPair.value}</span>
+						{/each}
 					</span>
 				</button>
 			</li>

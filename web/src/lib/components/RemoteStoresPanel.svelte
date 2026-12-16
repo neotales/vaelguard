@@ -2,11 +2,16 @@
 	import { onMount, onDestroy } from 'svelte';
 	import {
 		listBackends,
+		listRemoteItems,
 		listVaults,
+		uploadRemoteKdbx,
 		workflowRequest,
 		exportKdbx,
+		importKdbx,
 		describeVaultError,
 		type BackendDto,
+		type KdbxExportRequestDto,
+		type KdbxImportRequestDto,
 		type VaultDto,
 		type WorkflowRecord
 	} from '#lib/vault-api';
@@ -34,7 +39,6 @@
 	let epoch = 0;
 	let alive = true;
 	const backend = $derived(backends.find((row) => row.name === selected));
-	const base = $derived(`backends/${encodeURIComponent(selected)}`);
 	function itemRoute() {
 		return remoteItemRoute(selected, path);
 	}
@@ -53,10 +57,8 @@
 		items = [];
 		if (!selected) return;
 		try {
-			const response = await workflowRequest<{ items: WorkflowRecord[] }>(
-				`${base}/items?${new URLSearchParams({ kind, prefix: query, limit: '200' })}`
-			);
-			if (alive && ticket === epoch) items = response.items;
+			const rows = await listRemoteItems(selected, { kind, prefix: query, limit: 200 });
+			if (alive && ticket === epoch) items = rows as WorkflowRecord[];
 		} catch (e) {
 			if (alive && ticket === epoch) error = describeVaultError(e);
 		}
@@ -87,7 +89,12 @@
 		const unregister = registerWorkflowWipe(clearReveal);
 		selected = initialBackend;
 		path = initialPath;
-		kind = initialKind === 'certificate' ? 'cert' : initialKind;
+		kind =
+			initialKind === 'certificate'
+				? 'cert'
+				: ['secret', 'cert', 'key'].includes(initialKind)
+					? initialKind
+					: 'secret';
 		void (async () => {
 			try {
 				[backends, vaults] = await Promise.all([listBackends(), listVaults()]);
@@ -193,7 +200,7 @@
 						{ name: 'keyfile', label: 'Key file', type: 'file', optional: true }
 					]}
 					submit={async (body) => {
-						await workflowRequest(`${base}/kdbx`, 'POST', body);
+						await uploadRemoteKdbx(selected, body);
 						await browse();
 					}}
 				/>
@@ -216,7 +223,7 @@
 			{ name: 'password', label: 'Database password', type: 'secret' },
 			{ name: 'keyfile', label: 'Key file', type: 'file', optional: true }
 		]}
-		submit={(body) => workflowRequest('kdbx/import', 'POST', body)}
+		submit={(body) => importKdbx(body as KdbxImportRequestDto)}
 	/>
 	<WorkflowForm
 		title="Export KeePass database"
@@ -232,6 +239,6 @@
 			},
 			{ name: 'password', label: 'New database password', type: 'secret' }
 		]}
-		submit={(body) => exportKdbx(body)}
+		submit={(body) => exportKdbx(body as KdbxExportRequestDto)}
 	/>
 </section>

@@ -65,8 +65,13 @@ void test('policy templates match the canonical versioned rule shape', () => {
 	assert.equal(document.version, 1);
 	assert.deepEqual(document.rules[0].targets, ['slug:vault1', 'slug:vault2', 'slug:vault3']);
 	assert.deepEqual(document.rules[0].path_patterns, ['x', 'y', 'z']);
-	assert.deepEqual(document.rules[0].capabilities, ['read']);
+	assert.deepEqual(document.rules[0].capabilities, ['read_metadata']);
 	assert.deepEqual(document.rules[1].capabilities, ['write']);
+	assert.deepEqual(document.rules[0].secret_ids, []);
+	assert.deepEqual(document.rules[0].secret_types, []);
+	assert.deepEqual(document.rules[0].all_tags, []);
+	assert.deepEqual(document.rules[0].field_keys, []);
+	assert.deepEqual(document.rules[0].field_ids, []);
 	assert.deepEqual(policyTemplate(true).rules[0].targets, ['backend:store-name']);
 });
 

@@ -101,7 +101,7 @@
 				name: cleanName,
 				scopes: selectedScopes
 			});
-			issuedKeyBuffer = SecretBuffer.fromUtf8(res.key);
+			issuedKeyBuffer = res.key;
 			issuedKeyMeta = res.api_key;
 			keyName = '';
 			onannounce(`Issued API key "${res.api_key.name}".`);
@@ -177,9 +177,7 @@
 	<Card.Root>
 		<Card.Header>
 			<Card.Title class="text-base">Issue API Key</Card.Title>
-			<Card.Description>
-				Create a scoped key for CLI or service automation (<code>vg</code> prefix).
-			</Card.Description>
+			<Card.Description>Create a scoped key for CLI or service automation.</Card.Description>
 		</Card.Header>
 		<Card.Content>
 			<form class="flex flex-col gap-4" onsubmit={handleCreate}>
@@ -286,7 +284,7 @@
 										{#if key.revoked_at}
 											<Badge variant="destructive">Revoked</Badge>
 										{:else}
-											<Badge variant="default">Active</Badge>
+											<span class="text-muted-foreground">—</span>
 										{/if}
 									</td>
 									<td class="py-2.5 text-right">

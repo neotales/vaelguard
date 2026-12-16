@@ -7,6 +7,7 @@
 	 * dropped by the API module before it reaches this component.
 	 */
 	import { ApiError, describe, type Named } from '#lib/api';
+	import { VaultApiError } from '#lib/vault-api';
 	import { Button } from '#lib/components/ui/button/index.js';
 	import * as Card from '#lib/components/ui/card/index.js';
 	import { Input } from '#lib/components/ui/input/index.js';
@@ -32,11 +33,12 @@
 	let name = $state('');
 
 	function fail(error: unknown) {
-		if (error instanceof ApiError && error.status === 401) {
+		if ((error instanceof ApiError || error instanceof VaultApiError) && error.status === 401) {
 			onunauthorized();
 			return;
 		}
-		failure = describe(error);
+		failure =
+			error instanceof VaultApiError ? 'The request could not be completed.' : describe(error);
 	}
 
 	async function refresh() {

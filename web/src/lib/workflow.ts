@@ -77,11 +77,16 @@ export function policyTemplate(remote = false) {
 		entry_ids: [],
 		path_patterns: paths,
 		kinds: ['*'],
-		capabilities
+		capabilities,
+		secret_ids: [],
+		secret_types: [],
+		all_tags: [],
+		field_keys: [],
+		field_ids: []
 	});
 	return {
 		version: 1,
-		rules: [rule(['read'], ['x', 'y', 'z']), rule(['write'], ['a', 'b'])]
+		rules: [rule(['read_metadata'], ['x', 'y', 'z']), rule(['write'], ['a', 'b'])]
 	};
 }
 

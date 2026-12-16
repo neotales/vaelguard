@@ -2,17 +2,23 @@
 	const newline = '\n';
 	import { onMount } from 'svelte';
 	import { Plus } from '@lucide/svelte';
-	import { tokenizeJson, type PolicyEditorContext } from '#lib/policy-schema';
+	import { tokenizeJson, validatePolicyJson, type PolicyEditorContext } from '#lib/policy-schema';
 	import {
+		ACCESS_CAPABILITIES,
+		bindPolicy,
+		createPolicy,
+		evaluatePolicy,
 		listPolicies,
 		listVaults,
 		listBackends,
 		listPolicyBindings,
 		revokePolicy,
 		unbindPolicy,
-		workflowRequest,
+		updatePolicy,
 		describeVaultError,
+		type EvaluatePolicyRequestDto,
 		type PolicyDto,
+		type PolicyDocumentDto,
 		type PolicyBindingDto
 	} from '#lib/vault-api';
 	import { policyTemplate } from '#lib/workflow';
@@ -71,23 +77,32 @@
 			error = 'Check the numbers and JSON fields.';
 			return;
 		}
-		const body = {
-			name: (data.get('name') as string) ?? '',
-			...(data.get('description') ? { description: data.get('description') as string } : {}),
-			priority,
-			document,
-			...(!selected
-				? { bind_caller: data.has('bind_caller') }
-				: { row_version: selected.row_version })
-		};
+		const validation = validatePolicyJson(rawDocument);
+		if (!validation.valid) {
+			const first = validation.diagnostics.find((d) => d.severity === 'error');
+			error = first
+				? `${first.message} (${first.path}, line ${first.line}).`
+				: 'Check the policy document.';
+			return;
+		}
 		busy = true;
 		error = '';
 		try {
-			const row = await workflowRequest<PolicyDto>(
-				selected ? `policies/${selected.id}` : 'policies',
-				selected ? 'PUT' : 'POST',
-				body
-			);
+			const row = selected
+				? await updatePolicy(selected.id, {
+						name: (data.get('name') as string) ?? '',
+						description: data.get('description') ? (data.get('description') as string) : undefined,
+						priority,
+						document: document as PolicyDocumentDto,
+						row_version: selected.row_version
+					})
+				: await createPolicy({
+						name: (data.get('name') as string) ?? '',
+						description: data.get('description') ? (data.get('description') as string) : undefined,
+						priority,
+						document: document as PolicyDocumentDto,
+						bind_caller: data.has('bind_caller')
+					});
 			await refresh();
 			await choose(row);
 		} catch (e) {
@@ -310,11 +325,12 @@
 								label: bindingKind === 'external' ? 'External group name' : 'Principal UUID'
 							}
 						]}
-						submit={async (body) => {
+						submit={async (body: Record<string, unknown>) => {
 							if (!selected) return;
-							await workflowRequest(`policies/${selected.id}/bindings`, 'POST', {
-								...body,
-								principal_kind: bindingKind === 'external' ? 'group' : bindingKind
+							await bindPolicy(selected.id, {
+								principal_kind: bindingKind === 'external' ? 'group' : bindingKind,
+								principal_id: typeof body.principal_id === 'string' ? body.principal_id : null,
+								external_name: typeof body.external_name === 'string' ? body.external_name : null
 							});
 							await choose(selected);
 						}}
@@ -335,20 +351,7 @@
 					{
 						name: 'capability',
 						label: 'Capability',
-						options: [
-							'read',
-							'reveal',
-							'write',
-							'delete',
-							'use',
-							'sign',
-							'issue_cert',
-							'revoke_cert',
-							'jit_request',
-							'jit_approve',
-							'jit_revoke',
-							'admin'
-						]
+						options: [...ACCESS_CAPABILITIES]
 					},
 					{
 						name: 'principal',
@@ -358,7 +361,7 @@
 						optional: true
 					}
 				]}
-				submit={(body) => workflowRequest('policies/evaluate', 'POST', body)}
+				submit={(body) => evaluatePolicy(body as EvaluatePolicyRequestDto)}
 			/>
 		</div>
 	</div>

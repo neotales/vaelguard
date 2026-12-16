@@ -35,11 +35,6 @@
 	border-color: var(--vael-accent-solid);
 	color: var(--vael-text-primary);
 }
-@media (max-width: 1023px) {
-	.workspace-nav {
-		mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1rem), transparent);
-	}
-}
 .workflow {
 	display: flex;
 	flex-direction: column;
