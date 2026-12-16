@@ -1,38 +1,36 @@
-//! Typed secret commands (`secret`, `cert`, `key`, `login`, `note`) and `resolve`.
+//! Typed secret commands (`secret`, `cert`, `key`, typed templates, `template`,
+//! `member-share`, `version`) and `resolve` (Mark 2).
 
+use std::collections::HashSet;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
 use clap::ArgMatches;
 use serde::Serialize;
 use vaelguard::error::CliError;
 use vaelguard::fs_safe::read_bounded_regular_file;
 use vaelguard::key_import::{
-    infer_cert_export_format, infer_key_export_format, load_certificate_payload, load_key_payload,
+    infer_cert_export_format, infer_key_export_format, load_certificate, load_key,
     parse_cert_encoding, parse_cert_export_format, parse_key_export_format, parse_key_kind,
-    parse_key_usage, parse_key_visibility, parse_secret_link_kind,
+    parse_key_usage, parse_key_visibility,
 };
-use vaelguard_client::{
-    ClientError, ImportBundleOutcome, ImportPassphraseSource, LocalVaultClient, RemoteClient,
-};
+use vaelguard_client::{ClientError, LocalVaultClient, RemoteClient};
 use vaelguard_core::api::{
-    CertMetaInputDto, CreateSecretLinkRequestDto, CreateSecretRequestDto, KeyMetaInputDto,
-    LoginPayloadDto, NotePayloadDto, RevealSecretResponseDto, SecretFieldDto, SecretLinkDto,
-    SecretPayloadDto, SecretSummaryDto, SecretVersionMetaDto, SyncSeqResponseDto,
-    UpdateSecretRequestDto, VaultPayloadDto, WireSecretBytes, WireSecretText,
+    CertSummaryDto, CreateCertDto, CreateKeyDto, CreateSecretDto, KeySummaryDto,
+    MemberShareCreateDto, MemberShareRedeemDto, PatchField, RevealSecretRequestDto, SecretFieldDto,
+    SecretFieldUpdateDto, SecretSummaryDto, SecretTagDto, TemplateDto, UpdateCertDto,
+    UpdateSecretDto, WireSecretBytes, WireSecretText,
 };
 use vaelguard_core::{
-    CertEncoding, Id, KeyKind, KeyUsage, SecretLinkKind, SecretText, StoreError, VaultPath,
-    VaultSecretKind, VaultStore as _, VgUri, format_rfc3339_micros,
+    FieldStorage, FieldTypeHint, Id, KeyKind, KeyUsage, PathSegment, SecretBytes, SecretKey,
+    SecretTemplateManifest, SecretText, ShareDomain, VgUri,
 };
 use vaelguard_seal::MAX_CRYPTO_FILE_BYTES;
-use zeroize::Zeroizing;
 
+use crate::commands::entries::{RevealedView, extract_revealed_field};
 use crate::commands::{
-    TargetClient, ensure_local_only, open_target, resolve_any_local_secret, resolve_local_group,
-    resolve_local_secret, resolve_local_vault, resolve_remote_vault, resolve_remote_vault_ref,
+    TargetClient, ensure_local_only, open_target, resolve_local_group_id, resolve_local_secret,
+    resolve_remote_group_id, resolve_remote_secret, resolve_remote_vault,
 };
 use crate::factors::{
     MAX_PASSWORD_STDIN_BYTES, MAX_SECRET_STDIN_BYTES, PasswordSource, UnlockPasswordOverride,
@@ -41,64 +39,77 @@ use crate::factors::{
 use crate::output::{emit, write_raw_stdout};
 
 const MAX_NOTE_FILE_BYTES: usize = 1024 * 1024;
+const MAX_TEMPLATE_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Serialize)]
-struct DeleteSecretOut {
-    secret_id: Id,
+struct VersionRowOut {
+    row_version: u64,
+    secret_type: String,
+    recorded_at: String,
+}
+
+#[derive(Serialize)]
+struct TypedOut {
+    id: Id,
+    key: String,
+    secret_type: String,
+    row_version: u64,
+}
+
+#[derive(Serialize)]
+struct DeleteOut {
+    id: Id,
     purged: bool,
-    sync_seq: u64,
-}
-
-#[derive(Serialize)]
-struct RevokeKeyOut {
-    secret_id: Id,
-    revoked: bool,
-    sync_seq: u64,
-}
-
-#[derive(Serialize)]
-struct ImportBundleOut {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<SecretSummaryDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    certificate: Option<SecretSummaryDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    passphrase_secret: Option<SecretSummaryDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    linked_passphrase_secret_id: Option<Id>,
-}
-
-impl From<ImportBundleOutcome> for ImportBundleOut {
-    fn from(o: ImportBundleOutcome) -> Self {
-        Self {
-            key: o.key,
-            certificate: o.certificate,
-            passphrase_secret: o.passphrase_secret,
-            linked_passphrase_secret_id: o.linked_passphrase_secret_id,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct KeyGenerateOut {
-    key: SecretSummaryDto,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    passphrase_secret: Option<SecretSummaryDto>,
 }
 
 #[derive(Serialize)]
 struct ExportOut {
-    secret_id: Id,
+    id: Id,
     export_file: String,
     format: String,
 }
 
 #[derive(Serialize)]
-struct DeleteLinkOut {
-    link_kind: SecretLinkKind,
-    source_id: Id,
-    target_id: Id,
-    sync_seq: u64,
+struct RevokeOut {
+    id: Id,
+    revoked: bool,
+}
+
+fn cert_meta_json(c: &vaelguard_core::VaultCertMeta) -> serde_json::Value {
+    serde_json::json!({
+        "id": c.id,
+        "vault_id": c.vault_id,
+        "name": c.name,
+        "description": c.description,
+        "encoding": c.encoding.as_str(),
+        "fingerprint": c.fingerprint,
+        "subject": c.subject,
+        "issuer": c.issuer,
+        "serial": c.serial,
+        "not_before": vaelguard_core::format_rfc3339_micros(c.not_before).unwrap_or_default(),
+        "not_after": vaelguard_core::format_rfc3339_micros(c.not_after).unwrap_or_default(),
+        "key_id": c.key_id,
+        "disabled": c.disabled,
+        "row_version": c.row_version,
+    })
+}
+
+fn key_meta_json(k: &vaelguard_core::VaultKeyMeta) -> serde_json::Value {
+    serde_json::json!({
+        "id": k.id,
+        "vault_id": k.vault_id,
+        "name": k.name,
+        "description": k.description,
+        "key_usage": k.key_usage.as_str(),
+        "key_kind": k.key_kind.map(vaelguard_core::KeyKind::as_str),
+        "visibility": k.visibility.as_str(),
+        "algorithm": k.algorithm,
+        "fingerprint": k.fingerprint,
+        "comment": k.comment,
+        "disabled": k.disabled,
+        "revoked_at": k.revoked_at.map(|t| vaelguard_core::format_rfc3339_micros(t).unwrap_or_default()),
+        "row_version": k.row_version,
+    })
 }
 
 #[derive(Serialize)]
@@ -109,6 +120,537 @@ struct ResolveJsonOut {
     base64: WireSecretBytes,
 }
 
+/// Normalize a CLI template name to the Mark 2 `secret_type` (`social_security` -> `ssn`).
+pub fn normalize_secret_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "social_security" | "social-security" | "ssn" => "ssn".to_owned(),
+        "api-key" | "api_key" | "apikey" => "api_key".to_owned(),
+        "credit-card" | "credit_card" => "credit_card".to_owned(),
+        "bank-account" | "bank_account" => "bank_account".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Write addressing for a secret upsert.
+enum Addressing {
+    Tree {
+        group_id: Option<Id>,
+        leaf_key: String,
+    },
+    Flat {
+        key: String,
+        create_missing_groups: bool,
+    },
+}
+
+impl Addressing {
+    fn apply_to_create(&self, dto: &mut CreateSecretDto) {
+        match self {
+            Self::Tree { group_id, leaf_key } => {
+                dto.group_id = *group_id;
+                dto.leaf_key = Some(leaf_key.clone());
+            }
+            Self::Flat {
+                key,
+                create_missing_groups,
+            } => {
+                dto.key = Some(key.clone());
+                dto.create_missing_groups = *create_missing_groups;
+            }
+        }
+    }
+
+    fn apply_to_update(&self, dto: &mut UpdateSecretDto) {
+        match self {
+            Self::Tree { group_id, leaf_key } => {
+                dto.group_id = *group_id;
+                dto.leaf_key = Some(leaf_key.clone());
+            }
+            Self::Flat {
+                key,
+                create_missing_groups,
+            } => {
+                dto.key = Some(key.clone());
+                dto.create_missing_groups = *create_missing_groups;
+            }
+        }
+    }
+}
+
+async fn resolve_addressing(
+    target: &TargetClient,
+    path_opt: Option<&str>,
+    title_opt: Option<&str>,
+    group_opt: Option<&str>,
+) -> Result<Addressing, CliError> {
+    let group_id = match (target, group_opt) {
+        (TargetClient::Local(local), Some(g)) => resolve_local_group_id(local, Some(g)).await?,
+        (TargetClient::Remote(remote), Some(g)) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            resolve_remote_group_id(remote, vault.id, Some(g)).await?
+        }
+        _ => None,
+    };
+
+    if let Some(p) = path_opt {
+        let trimmed = p.trim_matches('/');
+        if group_opt.is_some() {
+            let leaf = trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned();
+            let _ = PathSegment::parse(&leaf)?;
+            return Ok(Addressing::Tree {
+                group_id,
+                leaf_key: leaf,
+            });
+        }
+        let _ = SecretKey::parse(trimmed)?;
+        return Ok(Addressing::Flat {
+            key: trimmed.to_owned(),
+            create_missing_groups: false,
+        });
+    }
+
+    let title = title_opt.ok_or_else(|| {
+        CliError::InvalidArgs("specify a PATH positional argument or --title".to_owned())
+    })?;
+    let leaf = PathSegment::parse(title)?.as_str().to_owned();
+    if group_opt.is_some() {
+        Ok(Addressing::Tree {
+            group_id,
+            leaf_key: leaf,
+        })
+    } else {
+        Ok(Addressing::Flat {
+            key: leaf,
+            create_missing_groups: false,
+        })
+    }
+}
+
+async fn template_manifest(
+    target: &TargetClient,
+    secret_type: &str,
+) -> Result<SecretTemplateManifest, CliError> {
+    match target {
+        TargetClient::Local(local) => Ok(local.get_template(secret_type, 1).await?),
+        TargetClient::Remote(remote) => {
+            let dto = remote.get_template(secret_type, 1).await?;
+            Ok(dto
+                .to_manifest()
+                .map_err(|_| CliError::InvalidArgs("invalid template manifest".to_owned()))?)
+        }
+    }
+}
+
+/// Build a template-conformant field DTO (hint/encryption from the manifest def when present).
+fn conform_field(
+    manifest: &SecretTemplateManifest,
+    name: &str,
+    value: SecretText,
+    encrypted_default: bool,
+) -> SecretFieldDto {
+    let (type_hint, encrypted) = match manifest.field(name) {
+        Some(def) => (def.type_hint, def.storage == FieldStorage::Sealed),
+        None => (FieldTypeHint::Text, encrypted_default),
+    };
+    SecretFieldDto {
+        field_id: None,
+        name: name.to_owned(),
+        label: None,
+        type_hint,
+        encrypted,
+        sort_order: 0,
+        value: Some(WireSecretText::new(value)),
+        sealed_value: None,
+        seal_id: None,
+        key_id: None,
+        outer_key_id: None,
+    }
+}
+
+/// Upsert a typed secret; returns a uniform summary projection.
+///
+/// # Errors
+/// Propagates client errors (sanitized).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+async fn upsert_typed(
+    target: &TargetClient,
+    secret_type: &str,
+    addressing: Addressing,
+    value: Option<SecretBytes>,
+    notes: Option<SecretText>,
+    username: Option<String>,
+    url: Option<String>,
+    fields: Vec<SecretFieldDto>,
+    tags: Vec<SecretTagDto>,
+) -> Result<TypedOut, CliError> {
+    match target {
+        TargetClient::Local(local) => {
+            let key_for_lookup = match &addressing {
+                Addressing::Flat { key, .. } => Some(SecretKey::parse(key)?),
+                Addressing::Tree { group_id, leaf_key } => {
+                    let leaf = PathSegment::parse(leaf_key)?;
+                    let prefix = match group_id {
+                        Some(gid) => local
+                            .list_groups()
+                            .await?
+                            .into_iter()
+                            .find(|g| g.id == *gid)
+                            .map(|g| g.full_prefix),
+                        None => None,
+                    };
+                    Some(SecretKey::from_parts(prefix.as_ref(), &leaf)?)
+                }
+            };
+            let existing = match &key_for_lookup {
+                Some(k) => local.get_secret_by_key(k).await.ok(),
+                None => None,
+            };
+            if let Some(row) = existing {
+                let existing_fields = local.list_secret_fields(row.id).await?;
+                let provided_names: HashSet<String> =
+                    fields.iter().map(|f| f.name.clone()).collect();
+                let mut field_updates: Vec<SecretFieldUpdateDto> = Vec::new();
+                for ef in &existing_fields {
+                    if !provided_names.contains(ef.field_key.as_str()) {
+                        field_updates.push(SecretFieldUpdateDto::keep(ef.field_key.as_str()));
+                    }
+                }
+                for f in fields {
+                    field_updates.push(SecretFieldUpdateDto::set(f));
+                }
+                let mut dto = UpdateSecretDto {
+                    expected_row_version: row.row_version,
+                    group_id: None,
+                    leaf_key: None,
+                    key: None,
+                    create_missing_groups: false,
+                    secret_type: Some(secret_type.to_owned()),
+                    template_revision: Some(1),
+                    url: match &url {
+                        Some(u) => PatchField::Set(u.clone()),
+                        None => PatchField::Unchanged,
+                    },
+                    username: match &username {
+                        Some(u) => PatchField::Set(u.clone()),
+                        None => PatchField::Unchanged,
+                    },
+                    icon_id: PatchField::Unchanged,
+                    sort_order: None,
+                    disabled: None,
+                    expires_at: PatchField::Unchanged,
+                    value: value.map(WireSecretBytes::new),
+                    notes: match &notes {
+                        Some(n) => {
+                            PatchField::Set(WireSecretText::new(SecretText::new(n.as_str())))
+                        }
+                        None => PatchField::Unchanged,
+                    },
+                    fields: Some(field_updates),
+                    tags: Some(tags),
+                    value_cipher: None,
+                    value_seal_id: None,
+                    value_key_id: None,
+                    value_outer_key_id: None,
+                    notes_cipher: None,
+                    notes_seal_id: None,
+                    notes_key_id: None,
+                    notes_outer_key_id: None,
+                };
+                addressing.apply_to_update(&mut dto);
+                let updated = local.update_secret(row.id, dto).await?;
+                let key = full_key(updated.leaf_key.as_str(), local, &updated).await;
+                return Ok(TypedOut {
+                    id: updated.id,
+                    key,
+                    secret_type: secret_type.to_owned(),
+                    row_version: updated.row_version,
+                });
+            }
+            let mut dto = CreateSecretDto {
+                secret_type: secret_type.to_owned(),
+                template_revision: 1,
+                url,
+                username,
+                value: value.map(WireSecretBytes::new),
+                notes: notes.map(WireSecretText::new),
+                fields,
+                tags,
+                ..CreateSecretDto::default()
+            };
+            addressing.apply_to_create(&mut dto);
+            let created = local.create_secret(dto).await?;
+            let key = full_key(created.leaf_key.as_str(), local, &created).await;
+            Ok(TypedOut {
+                id: created.id,
+                key,
+                secret_type: secret_type.to_owned(),
+                row_version: created.row_version,
+            })
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let key_str = match &addressing {
+                Addressing::Flat { key, .. } => key.clone(),
+                Addressing::Tree { group_id, leaf_key } => {
+                    let groups = remote.list_groups(vault.id).await?;
+                    let prefix = group_id
+                        .and_then(|gid| groups.iter().find(|g| g.id == gid))
+                        .map(|g| g.full_prefix.clone());
+                    match prefix {
+                        Some(p) if !p.is_empty() => format!("{p}/{leaf_key}"),
+                        _ => leaf_key.clone(),
+                    }
+                }
+            };
+            let existing = remote
+                .list_secrets(vault.id, false)
+                .await?
+                .into_iter()
+                .find(|s| s.key == key_str);
+            if let Some(summary) = existing {
+                let detail = remote.get_secret(vault.id, summary.id).await?;
+                let provided_names: HashSet<String> =
+                    fields.iter().map(|f| f.name.clone()).collect();
+                let mut field_updates: Vec<SecretFieldUpdateDto> = Vec::new();
+                for ef in &detail.fields {
+                    if !provided_names.contains(&ef.name) {
+                        field_updates.push(SecretFieldUpdateDto::keep(ef.name.clone()));
+                    }
+                }
+                for f in fields {
+                    field_updates.push(SecretFieldUpdateDto::set(f));
+                }
+                let mut dto = UpdateSecretDto {
+                    expected_row_version: summary.row_version,
+                    group_id: None,
+                    leaf_key: None,
+                    key: None,
+                    create_missing_groups: false,
+                    secret_type: Some(secret_type.to_owned()),
+                    template_revision: Some(1),
+                    url: match &url {
+                        Some(u) => PatchField::Set(u.clone()),
+                        None => PatchField::Unchanged,
+                    },
+                    username: match &username {
+                        Some(u) => PatchField::Set(u.clone()),
+                        None => PatchField::Unchanged,
+                    },
+                    icon_id: PatchField::Unchanged,
+                    sort_order: None,
+                    disabled: None,
+                    expires_at: PatchField::Unchanged,
+                    value: value.map(WireSecretBytes::new),
+                    notes: match &notes {
+                        Some(n) => {
+                            PatchField::Set(WireSecretText::new(SecretText::new(n.as_str())))
+                        }
+                        None => PatchField::Unchanged,
+                    },
+                    fields: Some(field_updates),
+                    tags: Some(tags),
+                    value_cipher: None,
+                    value_seal_id: None,
+                    value_key_id: None,
+                    value_outer_key_id: None,
+                    notes_cipher: None,
+                    notes_seal_id: None,
+                    notes_key_id: None,
+                    notes_outer_key_id: None,
+                };
+                addressing.apply_to_update(&mut dto);
+                let updated = remote.update_secret(vault.id, summary.id, &dto).await?;
+                return Ok(TypedOut {
+                    id: updated.id,
+                    key: updated.key,
+                    secret_type: secret_type.to_owned(),
+                    row_version: updated.row_version,
+                });
+            }
+            let mut dto = CreateSecretDto {
+                secret_type: secret_type.to_owned(),
+                template_revision: 1,
+                url,
+                username,
+                value: value.map(WireSecretBytes::new),
+                notes: notes.map(WireSecretText::new),
+                fields,
+                tags,
+                ..CreateSecretDto::default()
+            };
+            addressing.apply_to_create(&mut dto);
+            let created = remote.create_secret(vault.id, &dto).await?;
+            Ok(TypedOut {
+                id: created.id,
+                key: created.key,
+                secret_type: secret_type.to_owned(),
+                row_version: created.row_version,
+            })
+        }
+    }
+}
+
+async fn full_key(
+    _leaf: &str,
+    local: &LocalVaultClient,
+    row: &vaelguard_core::VaultSecret,
+) -> String {
+    let groups = local.list_groups().await.unwrap_or_default();
+    let prefix = row
+        .group_id
+        .and_then(|gid| groups.iter().find(|g| g.id == gid))
+        .map(|g| &g.full_prefix);
+    row.key(prefix).map_or_else(
+        |_| row.leaf_key.as_str().to_owned(),
+        |k| k.as_str().to_owned(),
+    )
+}
+
+/// Reveal a secret (local or remote) into a [`RevealedView`].
+async fn reveal_view(
+    target: &TargetClient,
+    name_or_id: &str,
+    version: Option<u64>,
+) -> Result<RevealedView, CliError> {
+    match target {
+        TargetClient::Local(local) => {
+            let row = resolve_local_secret(local, name_or_id).await?;
+            let revealed = match version {
+                Some(v) => local.reveal_secret_version(row.id, v).await?,
+                None => local.reveal_secret(row.id).await?,
+            };
+            Ok(RevealedView {
+                value: revealed.value,
+                notes: revealed.notes,
+                username: row.username.clone(),
+                url: row.url.clone(),
+                fields: revealed
+                    .fields
+                    .into_iter()
+                    .map(|f| (f.field_key, f.value))
+                    .collect(),
+            })
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
+            let revealed = remote
+                .reveal_secret(
+                    vault.id,
+                    summary.id,
+                    &RevealSecretRequestDto {
+                        row_version: version,
+                    },
+                )
+                .await?;
+            Ok(RevealedView {
+                value: SecretBytes::from_slice(revealed.value.as_secret().expose()),
+                notes: revealed
+                    .notes
+                    .as_ref()
+                    .map(|n| SecretText::new(n.as_secret().as_str())),
+                username: summary.username.clone(),
+                url: summary.url.clone(),
+                fields: revealed
+                    .fields
+                    .into_iter()
+                    .filter_map(|f| {
+                        f.value
+                            .map(|v| (f.name, SecretText::new(v.as_secret().as_str())))
+                    })
+                    .collect(),
+            })
+        }
+    }
+}
+
+fn parse_version_arg(raw: Option<&str>) -> Result<Option<u64>, CliError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("latest") {
+        return Ok(None);
+    }
+    let n = raw.parse::<u64>().map_err(|_| {
+        CliError::InvalidArgs(format!(
+            "invalid --version '{raw}'; expected integer row_version"
+        ))
+    })?;
+    if n == 0 {
+        return Err(CliError::InvalidArgs("version must be >= 1".to_owned()));
+    }
+    Ok(Some(n))
+}
+
+fn read_primary_value(args: &ArgMatches) -> Result<Option<SecretBytes>, CliError> {
+    let value_env = args.try_get_one::<String>("value-env").ok().flatten();
+    let value_stdin = args
+        .try_get_one::<bool>("value-stdin")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    let file_arg = args.try_get_one::<PathBuf>("file").ok().flatten();
+    let modes = usize::from(value_env.is_some())
+        + usize::from(value_stdin)
+        + usize::from(file_arg.is_some());
+    if modes > 1 {
+        return Err(CliError::InvalidArgs(
+            "specify at most one of --value-env, --value-stdin, or --file".to_owned(),
+        ));
+    }
+    if let Some(var) = value_env {
+        Ok(Some(read_env_secret_bytes(var)?))
+    } else if value_stdin {
+        Ok(Some(read_stdin_bytes(false, MAX_SECRET_STDIN_BYTES)?))
+    } else if let Some(fp) = file_arg {
+        Ok(Some(SecretBytes::from_zeroizing(
+            read_bounded_regular_file(fp, 1024 * 1024, "secret value file")?,
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_kv_env_fields(args: &ArgMatches) -> Result<Vec<(String, SecretText)>, CliError> {
+    let mut out = Vec::new();
+    let kv_args: Vec<&String> = args
+        .try_get_many::<String>("kv")
+        .ok()
+        .flatten()
+        .map_or_default(Iterator::collect);
+    let field_args: Vec<&String> = args
+        .try_get_many::<String>("field")
+        .ok()
+        .flatten()
+        .map_or_default(Iterator::collect);
+    for raw in kv_args.iter().chain(field_args.iter()) {
+        let (k, v) = raw.split_once('=').ok_or_else(|| {
+            CliError::InvalidArgs("--kv/--field entries must be KEY=ENV".to_owned())
+        })?;
+        if k.is_empty() {
+            return Err(CliError::InvalidArgs(
+                "--kv key name must not be empty".to_owned(),
+            ));
+        }
+        out.push((k.to_owned(), read_env_secret_text(v)?));
+    }
+    Ok(out)
+}
+
+fn parse_tags(args: &ArgMatches) -> Result<Vec<SecretTagDto>, CliError> {
+    let mut out = Vec::new();
+    if let Some(vals) = args.try_get_many::<String>("tag").ok().flatten() {
+        for raw in vals {
+            out.push(SecretTagDto::parse_pair(raw).map_err(|_| {
+                CliError::InvalidArgs(format!("invalid tag '{raw}'; expected key=value"))
+            })?);
+        }
+    }
+    Ok(out)
+}
+
 /// Handle `vaelguard secret <subcommand>`.
 pub async fn handle_secret(
     root: &ArgMatches,
@@ -117,474 +659,550 @@ pub async fn handle_secret(
 ) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => {
-            handle_list(&target, root, VaultSecretKind::Secret, args, json).await
-        }
-        Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Secret, args, json).await,
-        Some(("set", args)) => handle_secret_set(&target, root, args, json).await,
-        Some(("reveal", args)) => handle_secret_reveal(&target, root, args, json).await,
-        Some(("versions", args)) => {
-            handle_versions(&target, root, VaultSecretKind::Secret, args, json).await
-        }
-        Some(("version-get", args)) => {
-            handle_version_get(&target, root, VaultSecretKind::Secret, args, json).await
-        }
-        Some(("version-restore", args)) => {
-            handle_version_restore(&target, root, VaultSecretKind::Secret, args, json).await
-        }
-        Some(("delete", args)) => handle_secret_delete(&target, root, args, json).await,
+        Some(("list", args)) => handle_secret_list(&target, args, json, None).await,
+        Some(("get", args)) => handle_secret_get(&target, args, json).await,
+        Some(("set", args)) => handle_secret_set(&target, args, json).await,
+        Some(("reveal", args)) => handle_secret_reveal(&target, args, json).await,
+        Some(("versions", args)) => handle_versions(&target, args, json).await,
+        Some(("version-get", args)) => handle_version_get(&target, args, json).await,
+        Some(("version-restore", args)) => handle_version_restore(&target, args, json).await,
+        Some(("delete", args)) => handle_secret_delete(&target, args, json).await,
         _ => Err(CliError::InvalidArgs(
             "unknown secret subcommand".to_owned(),
         )),
     }
 }
 
-async fn handle_secret_set(
+async fn handle_secret_list(
     target: &TargetClient,
-    root: &ArgMatches,
+    args: &ArgMatches,
+    json: bool,
+    type_filter: Option<&str>,
+) -> Result<(), CliError> {
+    let include_deleted = args.get_flag("include-deleted");
+    let query = args.get_one::<String>("query").map(String::as_str);
+    let summaries: Vec<SecretSummaryDto> = match target {
+        TargetClient::Local(local) => {
+            let groups = local.list_groups().await?;
+            let mut out = Vec::new();
+            for row in local.list_secrets(include_deleted).await? {
+                let prefix = row
+                    .group_id
+                    .and_then(|gid| groups.iter().find(|g| g.id == gid))
+                    .map(|g| &g.full_prefix);
+                let key = row.key(prefix).map_or_else(
+                    |_| row.leaf_key.as_str().to_owned(),
+                    |k| k.as_str().to_owned(),
+                );
+                if query.is_none_or(|q| key.contains(q))
+                    && type_filter.is_none_or(|t| row.secret_type == t)
+                {
+                    out.push(SecretSummaryDto {
+                        id: row.id,
+                        vault_id: row.vault_id,
+                        group_id: row.group_id,
+                        leaf_key: row.leaf_key.as_str().to_owned(),
+                        key,
+                        secret_type: row.secret_type.clone(),
+                        template_revision: row.template_revision,
+                        url: row.url.clone(),
+                        url_origin: row.url_origin.as_ref().map(|u| u.as_str().to_owned()),
+                        username: row.username.clone(),
+                        icon_id: row.icon_id.clone(),
+                        sort_order: row.sort_order,
+                        tags: Vec::new(),
+                        disabled: row.disabled,
+                        expires_at: row
+                            .expires_at
+                            .map(vaelguard_core::format_rfc3339_micros)
+                            .transpose()?,
+                        deleted_at: row
+                            .deleted_at
+                            .map(vaelguard_core::format_rfc3339_micros)
+                            .transpose()?,
+                        created_at: vaelguard_core::format_rfc3339_micros(row.created_at)?,
+                        updated_at: vaelguard_core::format_rfc3339_micros(row.updated_at)?,
+                        row_version: row.row_version,
+                    });
+                }
+            }
+            out
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let mut items = remote.list_secrets(vault.id, include_deleted).await?;
+            if let Some(q) = query {
+                items.retain(|s| s.key.contains(q) || s.leaf_key.contains(q));
+            }
+            if let Some(t) = type_filter {
+                items.retain(|s| s.secret_type == t);
+            }
+            items
+        }
+    };
+    emit(json, &summaries, |list| {
+        for s in list {
+            println!("{}\t{}\t{}\tv{}", s.id, s.secret_type, s.key, s.row_version);
+        }
+    })
+}
+
+async fn handle_secret_get(
+    target: &TargetClient,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let path_opt = args.get_one::<String>("path").map(String::as_str);
-    let title = args.get_one::<String>("title").cloned();
-    let group_opt = args.get_one::<String>("group").map(String::as_str);
-    let value_env = args.get_one::<String>("value-env");
-    let value_stdin = args.get_flag("value-stdin");
-    let kv_args: Vec<&String> = args
-        .get_many::<String>("kv")
-        .map_or_default(Iterator::collect);
-    let urls: Vec<WireSecretText> = args
+    let name_or_id = required_str(args, "name-or-id")?;
+    match target {
+        TargetClient::Local(local) => {
+            let row = resolve_local_secret(local, name_or_id).await?;
+            let key = full_key(row.leaf_key.as_str(), local, &row).await;
+            let out = TypedOut {
+                id: row.id,
+                key,
+                secret_type: row.secret_type.clone(),
+                row_version: row.row_version,
+            };
+            emit(json, &out, |v| {
+                println!(
+                    "id={} type={} key={} row_version={}",
+                    v.id, v.secret_type, v.key, v.row_version
+                );
+            })
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
+            emit(json, &summary, |s| {
+                println!(
+                    "id={} type={} key={} row_version={}",
+                    s.id, s.secret_type, s.key, s.row_version
+                );
+            })
+        }
+    }
+}
+
+async fn handle_secret_set(
+    target: &TargetClient,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let secret_type = normalize_secret_type(
+        args.get_one::<String>("type")
+            .map_or("login", String::as_str),
+    );
+    let manifest = template_manifest(target, &secret_type).await?;
+    let value = read_primary_value(args)?;
+    let kv_fields = parse_kv_env_fields(args)?;
+    let mut fields: Vec<SecretFieldDto> = Vec::new();
+    for (k, v) in kv_fields {
+        // Skip primary-target fields (value/username/url/notes) — handled as headers.
+        if matches!(k.as_str(), "value" | "username" | "url" | "notes") {
+            continue;
+        }
+        fields.push(conform_field(&manifest, &k, v, true));
+    }
+    let urls: Vec<&String> = args
         .get_many::<String>("url")
-        .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
+        .map_or_default(Iterator::collect);
+    let url = urls.first().map(|s| (*s).clone());
+    let username = args.get_one::<String>("username").cloned();
     let notes = args
         .get_one::<String>("note")
-        .map(|name| read_env_secret_text(name).map(WireSecretText::new))
-        .transpose()?
-        .unwrap_or_default();
-
-    let modes = usize::from(value_env.is_some())
-        + usize::from(value_stdin)
-        + usize::from(!kv_args.is_empty());
-    if modes != 1 {
-        return Err(CliError::InvalidArgs(
-            "specify exactly one of --value-env, --value-stdin, or --kv".to_owned(),
-        ));
-    }
-
-    let secret_payload = if let Some(var) = value_env {
-        SecretPayloadDto::Opaque {
-            value: WireSecretBytes::new(read_env_secret_bytes(var)?),
-            urls,
-            notes,
-            custom_fields: Vec::new(),
-        }
-    } else if value_stdin {
-        SecretPayloadDto::Opaque {
-            value: WireSecretBytes::new(read_stdin_bytes(false, MAX_SECRET_STDIN_BYTES)?),
-            urls,
-            notes,
-            custom_fields: Vec::new(),
-        }
-    } else {
-        let mut fields = Vec::with_capacity(kv_args.len());
-        for raw in kv_args {
-            let (k, v) = raw
-                .split_once('=')
-                .ok_or_else(|| CliError::InvalidArgs("--kv entries must be KEY=ENV".to_owned()))?;
-            if k.is_empty() {
-                return Err(CliError::InvalidArgs(
-                    "--kv key name must not be empty".to_owned(),
-                ));
-            }
-            fields.push(SecretFieldDto {
-                name: k.to_owned(),
-                value: WireSecretBytes::new(read_env_secret_bytes(v)?),
-            });
-        }
-        SecretPayloadDto::KvFields {
-            fields,
-            urls,
-            notes,
-            custom_fields: Vec::new(),
-        }
-    };
-
-    let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
+        .map(|name| read_env_secret_text(name))
+        .transpose()?;
+    let tags = parse_tags(args)?;
+    let addressing = resolve_addressing(
         target,
-        root,
-        VaultSecretKind::Secret,
-        path_opt,
-        title,
-        group_opt,
+        args.get_one::<String>("key")
+            .or_else(|| args.get_one::<String>("path"))
+            .map(String::as_str),
+        args.get_one::<String>("title").map(String::as_str),
+        args.get_one::<String>("group").map(String::as_str),
     )
     .await?;
-
-    let summary = upsert_secret(
+    let out = upsert_typed(
         target,
-        root,
-        VaultSecretKind::Secret,
-        folder_id,
-        &resolved_path,
-        merged_title,
-        VaultPayloadDto::Secret(secret_payload),
-        None,
-        None,
+        &secret_type,
+        addressing,
+        value,
+        notes,
+        username,
+        url,
+        fields,
+        tags,
     )
     .await?;
-    emit_secret_summary(json, &summary)
+    emit(json, &out, |v| {
+        println!("Saved {} {} (key={})", v.secret_type, v.id, v.key);
+    })
 }
 
 async fn handle_secret_reveal(
     target: &TargetClient,
-    root: &ArgMatches,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
-    let version = args.get_one::<String>("version").map(String::as_str);
+    let version = parse_version_arg(args.get_one::<String>("version").map(String::as_str))?;
     let field = args.get_one::<String>("field").map(String::as_str);
-    let payload =
-        reveal_payload(target, root, VaultSecretKind::Secret, name_or_id, version).await?;
-    let VaultPayloadDto::Secret(secret) = payload else {
-        return Err(CliError::Client(ClientError::Decode));
-    };
-    match (secret, field) {
-        (SecretPayloadDto::Opaque { .. }, Some(_)) => Err(CliError::InvalidArgs(
-            "opaque secret does not support --field".to_owned(),
-        )),
-        (
-            SecretPayloadDto::Opaque {
-                value,
-                urls,
-                notes,
-                custom_fields,
+    let view = reveal_view(target, name_or_id, version).await?;
+    let bytes = extract_revealed_field(&view, field)?;
+    if json {
+        #[derive(Serialize)]
+        struct RevealOut {
+            utf8: Option<WireSecretText>,
+            base64: WireSecretBytes,
+        }
+        let utf8 = SecretText::from_utf8(bytes.expose())
+            .ok()
+            .map(WireSecretText::new);
+        return emit(
+            true,
+            &RevealOut {
+                utf8,
+                base64: WireSecretBytes::new(bytes),
             },
-            None,
-        ) => {
-            if json {
-                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::Opaque {
-                    value,
-                    urls,
-                    notes,
-                    custom_fields,
-                });
-                emit(true, &wrap, |_| {})
-            } else {
-                write_raw_stdout(value.as_secret().expose())
-            }
-        }
-        (SecretPayloadDto::KvFields { fields, .. }, Some(target_field)) => {
-            let found = fields
-                .into_iter()
-                .find(|f| f.name == target_field)
-                .ok_or(CliError::Client(ClientError::NotFound))?;
-            if json {
-                #[derive(Serialize)]
-                struct FieldOut<'a> {
-                    field: &'a str,
-                    value: WireSecretBytes,
-                }
-                emit(
-                    true,
-                    &FieldOut {
-                        field: target_field,
-                        value: found.value,
-                    },
-                    |_| {},
-                )
-            } else {
-                write_raw_stdout(found.value.as_secret().expose())
-            }
-        }
-        (
-            SecretPayloadDto::KvFields {
-                fields,
-                urls,
-                notes,
-                custom_fields,
-            },
-            None,
-        ) => {
-            if json {
-                let wrap = VaultPayloadDto::Secret(SecretPayloadDto::KvFields {
-                    fields,
-                    urls,
-                    notes,
-                    custom_fields,
-                });
-                emit(true, &wrap, |_| {})
-            } else {
-                let mut stdout = std::io::stdout().lock();
-                for f in fields {
-                    let raw = f.value.as_secret().expose();
-                    stdout
-                        .write_all(f.name.as_bytes())
-                        .and_then(|()| stdout.write_all(b"="))
-                        .map_err(|e| {
-                            CliError::Io(format!("failed writing stdout: {}", e.kind()))
-                        })?;
-                    if std::str::from_utf8(raw).is_ok() {
-                        stdout.write_all(raw)
-                    } else {
-                        let b64 = Zeroizing::new(B64.encode(raw));
-                        stdout.write_all(b64.as_bytes())
-                    }
-                    .and_then(|()| stdout.write_all(b"\n"))
-                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
-                }
-                stdout
-                    .flush()
-                    .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
-            }
-        }
+            |_| {},
+        );
     }
+    if field.is_none() && !view.fields.is_empty() {
+        // Print primary value followed by each custom field as NAME=VALUE lines
+        // (values are text fields in Mark 2; non-UTF8 primary falls back to raw).
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(view.value.expose())
+            .and_then(|()| stdout.write_all(b"\n"))
+            .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+        for (k, v) in &view.fields {
+            stdout
+                .write_all(k.as_bytes())
+                .and_then(|()| stdout.write_all(b"="))
+                .and_then(|()| stdout.write_all(v.as_bytes()))
+                .and_then(|()| stdout.write_all(b"\n"))
+                .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+        }
+        return stdout
+            .flush()
+            .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())));
+    }
+    write_raw_stdout(bytes.expose())
 }
 
 async fn handle_versions(
     target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
-    let versions = match target {
+    let out: Vec<VersionRowOut> = match target {
         TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
-            let metas = local
-                .list_secret_versions(vault.id, detail.secret.id)
-                .await?;
-            let mut dtos = Vec::with_capacity(metas.len());
-            for m in metas {
-                dtos.push(SecretVersionMetaDto {
-                    id: m.id,
-                    secret_id: m.secret_id,
-                    version_num: m.version_num,
-                    dek_id: m.dek_id,
-                    dek_epoch: m.dek_epoch,
-                    field_manifest: m.field_manifest,
-                    created_at: format_rfc3339_micros(m.created_at)?,
-                });
-            }
-            dtos
+            let row = resolve_local_secret(local, name_or_id).await?;
+            local
+                .list_secret_versions(row.id)
+                .await?
+                .into_iter()
+                .map(|m| VersionRowOut {
+                    row_version: m.row_version,
+                    secret_type: m.secret_type,
+                    recorded_at: vaelguard_core::format_rfc3339_micros(m.recorded_at)
+                        .unwrap_or_default(),
+                })
+                .collect()
         }
         TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
             remote
-                .list_versions_by_name_or_id(&vault_ref, kind, name_or_id)
+                .list_secret_versions(vault.id, summary.id)
                 .await?
                 .versions
+                .into_iter()
+                .map(|v| VersionRowOut {
+                    row_version: v.row_version,
+                    secret_type: v.secret_type,
+                    recorded_at: v.recorded_at,
+                })
+                .collect()
         }
     };
-    emit(json, &versions, |list| {
+    emit(json, &out, |list| {
         for v in list {
-            println!("v{}\t{}\t{}", v.version_num, v.id, v.created_at);
+            println!("v{}\t{}\t{}", v.row_version, v.secret_type, v.recorded_at);
         }
     })
+}
+
+fn parse_row_version(raw: &str) -> Result<u64, CliError> {
+    let n: u64 = raw.parse().map_err(|_| {
+        CliError::InvalidArgs(format!(
+            "invalid version '{raw}'; expected integer row_version"
+        ))
+    })?;
+    if n == 0 {
+        return Err(CliError::InvalidArgs("version must be >= 1".to_owned()));
+    }
+    Ok(n)
 }
 
 async fn handle_version_get(
     target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let version_raw = required_str(args, "version")?;
-    let payload_dto = match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
-            let ver_num =
-                match parse_local_version(local, vault.id, detail.secret.id, Some(version_raw))
-                    .await?
-                {
-                    Some(n) => n,
-                    None => detail.secret.current_version_num,
-                };
-            let domain = local
-                .reveal_secret_version(vault.id, detail.secret.id, ver_num)
-                .await?;
-            VaultPayloadDto::from_payload(domain)?
+    let version = parse_row_version(version_raw)?;
+    let view = reveal_view(target, name_or_id, Some(version)).await?;
+    if json {
+        #[derive(Serialize)]
+        struct VersionOut {
+            version: u64,
+            utf8: Option<WireSecretText>,
+            base64: WireSecretBytes,
         }
-        TargetClient::Remote(_) => {
-            reveal_payload(target, root, kind, name_or_id, Some(version_raw)).await?
-        }
-    };
-    emit(json, &payload_dto, |dto| {
-        println!(
-            "Revealed {} version {}",
-            dto.secret_kind().as_str(),
-            version_raw
+        let bytes = SecretBytes::from_slice(view.value.expose());
+        let utf8 = SecretText::from_utf8(bytes.expose())
+            .ok()
+            .map(WireSecretText::new);
+        return emit(
+            true,
+            &VersionOut {
+                version,
+                utf8,
+                base64: WireSecretBytes::new(bytes),
+            },
+            |_| {},
         );
-    })
+    }
+    write_raw_stdout(view.value.expose())
 }
 
 async fn handle_version_restore(
     target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let version_raw = required_str(args, "version")?;
+    let version = parse_row_version(version_raw)?;
     let expected = args.get_one::<u64>("expected-row-version").copied();
-    let restored = match target {
+    match target {
         TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
-            let ver_num =
-                match parse_local_version(local, vault.id, detail.secret.id, Some(version_raw))
-                    .await?
-                {
-                    Some(n) => n,
-                    None => detail.secret.current_version_num,
-                };
-            let row_ver = expected.unwrap_or(detail.secret.row_version);
-            local
-                .restore_secret_version(vault.id, detail.secret.id, ver_num, row_ver)
-                .await?
+            let row = resolve_local_secret(local, name_or_id).await?;
+            let exp = expected.unwrap_or(row.row_version);
+            let new_version = local.restore_secret_version(row.id, version, exp).await?;
+            let updated = local.get_secret(row.id).await?;
+            let out = TypedOut {
+                id: updated.id,
+                key: full_key(updated.leaf_key.as_str(), local, &updated).await,
+                secret_type: updated.secret_type.clone(),
+                row_version: new_version,
+            };
+            emit(json, &out, |v| {
+                println!("Restored version {} -> row_version={}", v.id, v.row_version);
+            })
         }
         TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-            remote
-                .restore_version_by_name_or_id(&vault_ref, kind, name_or_id, version_raw, expected)
-                .await?
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
+            let resp = remote
+                .restore_secret_version(vault.id, summary.id, version, expected)
+                .await?;
+            let out = TypedOut {
+                id: summary.id,
+                key: summary.key.clone(),
+                secret_type: summary.secret_type.clone(),
+                row_version: resp.sync_seq,
+            };
+            emit(json, &out, |v| {
+                println!("Restored version {} (sync_seq={})", v.id, v.row_version);
+            })
         }
-    };
-    emit_secret_summary(json, &restored)
+    }
 }
 
 async fn handle_secret_delete(
     target: &TargetClient,
-    root: &ArgMatches,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let purge = args.get_flag("purge");
     let expected = args.get_one::<u64>("expected-row-version").copied();
-    let (secret_id, sync_seq) = match target {
+    let id = match target {
         TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let detail =
-                resolve_local_secret(local, vault.id, VaultSecretKind::Secret, name_or_id).await?;
-            let row_ver = expected.unwrap_or(detail.secret.row_version);
-            let seq = if purge {
-                local
-                    .purge_secret(vault.id, detail.secret.id, row_ver)
-                    .await?
+            let row = resolve_local_secret(local, name_or_id).await?;
+            let ver = expected.unwrap_or(row.row_version);
+            if purge {
+                local.purge_secret(row.id, ver).await?;
             } else {
-                local
-                    .trash_secret(vault.id, detail.secret.id, row_ver)
-                    .await?
-            };
-            (detail.secret.id, seq)
+                local.trash_secret(row.id, ver).await?;
+            }
+            row.id
         }
         TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-            let detail = remote
-                .get_by_name_or_id(&vault_ref, VaultSecretKind::Secret, name_or_id)
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
+            remote
+                .delete_secret(vault.id, summary.id, purge, expected)
                 .await?;
-            let SyncSeqResponseDto { sync_seq } = remote
-                .delete_by_name_or_id(
-                    &vault_ref,
-                    VaultSecretKind::Secret,
-                    name_or_id,
-                    purge,
-                    expected,
-                )
-                .await?;
-            (detail.secret.id, sync_seq)
+            summary.id
         }
     };
-    emit(
-        json,
-        &DeleteSecretOut {
-            secret_id,
-            purged: purge,
-            sync_seq,
-        },
-        |out| {
-            let verb = if out.purged { "Purged" } else { "Trashed" };
-            println!(
-                "{verb} secret {} (sync_seq={})",
-                out.secret_id, out.sync_seq
-            );
-        },
-    )
+    emit(json, &DeleteOut { id, purged: purge }, |v| {
+        println!(
+            "{} secret {}",
+            if v.purged { "Purged" } else { "Trashed" },
+            v.id
+        );
+    })
 }
 
 /// Handle `vaelguard cert <subcommand>`.
 pub async fn handle_cert(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => {
-            handle_list(&target, root, VaultSecretKind::Certificate, args, json).await
-        }
-        Some(("get", args)) => {
-            handle_get(&target, root, VaultSecretKind::Certificate, args, json).await
-        }
+        Some(("list", args)) => handle_cert_list(&target, args, json).await,
+        Some(("get", args)) => handle_cert_get(&target, args, json).await,
         Some(("import", args)) => handle_cert_import(&target, root, args, json).await,
         Some(("export", args)) => handle_cert_export(&target, root, args, json).await,
-        Some(("versions", args)) => {
-            handle_versions(&target, root, VaultSecretKind::Certificate, args, json).await
-        }
-        Some(("version-get", args)) => {
-            handle_version_get(&target, root, VaultSecretKind::Certificate, args, json).await
-        }
-        Some(("version-restore", args)) => {
-            handle_version_restore(&target, root, VaultSecretKind::Certificate, args, json).await
-        }
-        Some(("reveal", args)) => {
-            let name_or_id = required_str(args, "name-or-id")?;
-            let version = args.get_one::<String>("version").map(String::as_str);
-            let payload = reveal_payload(
-                &target,
-                root,
-                VaultSecretKind::Certificate,
-                name_or_id,
-                version,
-            )
-            .await?;
-            let VaultPayloadDto::Certificate(cert) = payload else {
-                return Err(CliError::Client(ClientError::Decode));
-            };
-            if json {
-                emit(true, &cert, |_| {})
-            } else if cert.encoding == CertEncoding::Pem && !cert.chain.is_empty() {
-                let mut stdout = std::io::stdout().lock();
-                stdout
-                    .write_all(&cert.leaf.0)
-                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
-                if !cert.leaf.0.ends_with(b"\n") {
-                    stdout.write_all(b"\n").map_err(|e| {
-                        CliError::Io(format!("failed writing stdout: {}", e.kind()))
-                    })?;
-                }
-                for link_cert in &cert.chain {
-                    stdout.write_all(&link_cert.0).map_err(|e| {
-                        CliError::Io(format!("failed writing stdout: {}", e.kind()))
-                    })?;
-                    if !link_cert.0.ends_with(b"\n") {
-                        stdout.write_all(b"\n").map_err(|e| {
-                            CliError::Io(format!("failed writing stdout: {}", e.kind()))
-                        })?;
-                    }
-                }
-                stdout
-                    .flush()
-                    .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
-            } else {
-                write_raw_stdout(&cert.leaf.0)
-            }
-        }
-        Some(("link-key", args)) => handle_cert_link_key(&target, root, args, json).await,
+        Some(("reveal", args)) => handle_cert_reveal(&target, args, json).await,
+        Some(("link-key", args)) => handle_cert_link_key(&target, args, json).await,
+        Some(("versions" | "version-get" | "version-restore", _)) => Err(CliError::InvalidArgs(
+            "standalone certificates do not have version history in Mark 2".to_owned(),
+        )),
         _ => Err(CliError::InvalidArgs("unknown cert subcommand".to_owned())),
     }
+}
+
+async fn resolve_local_cert(
+    local: &LocalVaultClient,
+    name_or_id: &str,
+) -> Result<vaelguard_core::VaultCertMeta, CliError> {
+    if let Ok(id) = Id::parse_str(name_or_id) {
+        return Ok(local.get_cert_meta(id).await?);
+    }
+    let certs = local.list_certs(false).await?;
+    certs
+        .into_iter()
+        .find(|c| c.name == name_or_id)
+        .ok_or(CliError::Client(ClientError::NotFound))
+}
+
+async fn resolve_remote_cert(
+    remote: &RemoteClient,
+    vault_id: Id,
+    name_or_id: &str,
+) -> Result<CertSummaryDto, CliError> {
+    if let Ok(id) = Id::parse_str(name_or_id) {
+        return Ok(remote.get_cert(vault_id, id).await?.cert);
+    }
+    remote
+        .list_certs(vault_id, false)
+        .await?
+        .into_iter()
+        .find(|c| c.name == name_or_id)
+        .ok_or(CliError::Client(ClientError::NotFound))
+}
+
+async fn handle_cert_list(
+    target: &TargetClient,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let include_deleted = args.get_flag("include-deleted");
+    let query = args.get_one::<String>("query").map(String::as_str);
+    let rows: Vec<String> = match target {
+        TargetClient::Local(local) => local
+            .list_certs(include_deleted)
+            .await?
+            .into_iter()
+            .filter(|c| query.is_none_or(|q| c.name.contains(q)))
+            .map(|c| format!("{}\t{}\t{}\tv{}", c.id, c.name, c.subject, c.row_version))
+            .collect(),
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            remote
+                .list_certs(vault.id, include_deleted)
+                .await?
+                .into_iter()
+                .filter(|c| query.is_none_or(|q| c.name.contains(q)))
+                .map(|c| format!("{}\t{}\t{}\tv{}", c.id, c.name, c.subject, c.row_version))
+                .collect()
+        }
+    };
+    if json {
+        return emit(true, &rows, |_| {});
+    }
+    for r in &rows {
+        println!("{r}");
+    }
+    Ok(())
+}
+
+async fn handle_cert_get(
+    target: &TargetClient,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let name_or_id = required_str(args, "name-or-id")?;
+    match target {
+        TargetClient::Local(local) => {
+            let meta = resolve_local_cert(local, name_or_id).await?;
+            let out = cert_meta_json(&meta);
+            emit(json, &out, |_| {
+                println!(
+                    "id={} name={} subject={} issuer={} serial={} fp={}",
+                    meta.id, meta.name, meta.subject, meta.issuer, meta.serial, meta.fingerprint
+                );
+            })
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_cert(remote, vault.id, name_or_id).await?;
+            emit(json, &summary, |c| {
+                println!(
+                    "id={} name={} subject={} issuer={} serial={} fp={}",
+                    c.id, c.name, c.subject, c.issuer, c.serial, c.fingerprint
+                );
+            })
+        }
+    }
+}
+
+fn derive_entry_name(
+    path_opt: Option<&str>,
+    title_opt: Option<&str>,
+    file: &Path,
+) -> Result<String, CliError> {
+    if let Some(t) = title_opt
+        && !t.trim().is_empty()
+    {
+        return Ok(t.to_owned());
+    }
+    if let Some(p) = path_opt
+        && !p.trim().is_empty()
+    {
+        let last = p.trim_matches('/').rsplit('/').next().unwrap_or(p);
+        if !last.is_empty() {
+            return Ok(last.to_owned());
+        }
+    }
+    file.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            CliError::InvalidArgs("specify --title or a PATH positional argument".to_owned())
+        })
+}
+
+fn is_pfx_file(file: &Path) -> bool {
+    file.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pfx") || e.eq_ignore_ascii_case("p12"))
 }
 
 async fn handle_cert_import(
@@ -593,71 +1211,80 @@ async fn handle_cert_import(
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
-    let path_opt = args.get_one::<String>("path").map(String::as_str);
-    let title = args.get_one::<String>("title").cloned();
-    let group_opt = args.get_one::<String>("group").map(String::as_str);
+    let _ = root;
     let file = args
         .get_one::<PathBuf>("file")
         .ok_or_else(|| CliError::InvalidArgs("--file / --import-file is required".to_owned()))?;
+    let passphrase = read_optional_passphrase(args)?;
+    let entry_name = derive_entry_name(
+        args.get_one::<String>("path").map(String::as_str),
+        args.get_one::<String>("title").map(String::as_str),
+        file,
+    )?;
 
-    let has_all_legacy_meta = args.contains_id("subject")
-        && args.contains_id("issuer")
-        && args.contains_id("serial")
-        && args.contains_id("not-before")
-        && args.contains_id("not-after");
+    // Bundle/PFX/passphrase imports go through the local bundle importer.
     if let TargetClient::Local(local) = target
-        && (is_bundle_or_passphrase_import(file, args) || !has_all_legacy_meta)
+        && (is_pfx_file(file) || passphrase.is_some())
     {
-        return import_local_bundle(
-            local,
-            root,
-            args,
-            file,
-            path_opt,
-            title.as_deref(),
-            group_opt,
-            None,
-            json,
-        )
-        .await;
+        let raw = read_bounded_regular_file(file, MAX_CRYPTO_FILE_BYTES, "certificate bundle")?;
+        let outcome = local
+            .import_key_or_cert_bundle(&entry_name, &raw, None, passphrase)
+            .await?;
+        return match (outcome.certificate, outcome.key) {
+            (Some(cert), _) => {
+                let out = cert_meta_json(&cert);
+                emit(json, &out, |_| {
+                    println!("Imported certificate {} (name={})", cert.id, cert.name);
+                })
+            }
+            (None, Some(key)) => {
+                let out = key_meta_json(&key);
+                emit(json, &out, |_| {
+                    println!("Imported key {} (name={})", key.id, key.name);
+                })
+            }
+            (None, None) => Err(CliError::Client(ClientError::NotFound)),
+        };
     }
 
     let encoding_opt = args
         .get_one::<String>("encoding")
         .map(|raw| parse_cert_encoding(raw))
         .transpose()?;
-    let cert_payload = load_certificate_payload(file, encoding_opt)?;
-    let cert_meta = CertMetaInputDto {
-        encoding: Some(cert_payload.encoding),
-        fingerprint: None,
-        subject: required_str(args, "subject")?.to_owned(),
-        issuer: required_str(args, "issuer")?.to_owned(),
-        serial: required_str(args, "serial")?.to_owned(),
-        not_before: required_str(args, "not-before")?.to_owned(),
-        not_after: required_str(args, "not-after")?.to_owned(),
-    };
-    let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
-        target,
-        root,
-        VaultSecretKind::Certificate,
-        path_opt,
-        title,
-        group_opt,
-    )
-    .await?;
-    let summary = upsert_secret(
-        target,
-        root,
-        VaultSecretKind::Certificate,
-        folder_id,
-        &resolved_path,
-        merged_title,
-        VaultPayloadDto::Certificate(cert_payload),
-        None,
-        Some(cert_meta),
-    )
-    .await?;
-    emit_secret_summary(json, &summary)
+    let parsed = load_certificate(file, encoding_opt)?;
+    let mut dto: CreateCertDto = parsed.into_create_dto(entry_name.clone());
+    if let Some(s) = args.get_one::<String>("subject") {
+        dto.subject = s.clone();
+    }
+    if let Some(s) = args.get_one::<String>("issuer") {
+        dto.issuer = s.clone();
+    }
+    if let Some(s) = args.get_one::<String>("serial") {
+        dto.serial = s.clone();
+    }
+    if let Some(s) = args.get_one::<String>("not-before") {
+        dto.not_before = s.clone();
+    }
+    if let Some(s) = args.get_one::<String>("not-after") {
+        dto.not_after = s.clone();
+    }
+
+    match target {
+        TargetClient::Local(local) => {
+            let meta = local.create_cert(dto).await?;
+            let out = cert_meta_json(&meta);
+            emit(json, &out, |_| {
+                println!("Imported certificate {} (name={})", meta.id, meta.name);
+            })
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let detail = remote.create_cert(vault.id, &dto).await?;
+            emit(json, &detail.cert, |c| {
+                println!("Imported certificate {} (name={})", c.id, c.name);
+            })
+        }
+    }
 }
 
 async fn handle_cert_export(
@@ -681,114 +1308,292 @@ async fn handle_cert_export(
         None => infer_cert_export_format(dest),
     };
     let passphrase = read_optional_passphrase(args)?;
-    let vault = resolve_local_vault(root, local).await?;
-    let detail =
-        resolve_local_secret(local, vault.id, VaultSecretKind::Certificate, name_or_id).await?;
+    let meta = resolve_local_cert(local, name_or_id).await?;
     local
-        .export_key_or_cert(
-            vault.id,
-            detail.secret.id,
-            format,
-            passphrase.as_ref(),
-            dest,
-        )
+        .export_key_or_cert(meta.id, format, passphrase.as_ref(), dest)
         .await?;
     let out = ExportOut {
-        secret_id: detail.secret.id,
+        id: meta.id,
         export_file: dest.display().to_string(),
         format: format!("{format:?}"),
     };
     emit(json, &out, |v| {
         println!(
             "Exported certificate {} -> {} ({})",
-            v.secret_id, v.export_file, v.format
+            v.id, v.export_file, v.format
         );
     })
 }
 
+async fn handle_cert_reveal(
+    target: &TargetClient,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let name_or_id = required_str(args, "name-or-id")?;
+    if let Some(v) = args.get_one::<String>("version")
+        && !v.eq_ignore_ascii_case("latest")
+    {
+        return Err(CliError::InvalidArgs(
+            "standalone certificates do not have versions; omit --version".to_owned(),
+        ));
+    }
+    match target {
+        TargetClient::Local(local) => {
+            let meta = resolve_local_cert(local, name_or_id).await?;
+            let body = local.reveal_cert(meta.id).await?;
+            if json {
+                #[derive(Serialize)]
+                struct CertRevealJson {
+                    encoding: String,
+                    leaf_base64: String,
+                    chain_base64: Vec<String>,
+                }
+                use base64::Engine as _;
+                let out = CertRevealJson {
+                    encoding: body.encoding.as_str().to_owned(),
+                    leaf_base64: base64::engine::general_purpose::STANDARD.encode(&body.leaf),
+                    chain_base64: body
+                        .chain
+                        .iter()
+                        .map(|c| base64::engine::general_purpose::STANDARD.encode(c))
+                        .collect(),
+                };
+                return emit(true, &out, |_| {});
+            }
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(&body.leaf)
+                .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+            if body.encoding == vaelguard_core::CertEncoding::Pem && !body.leaf.ends_with(b"\n") {
+                stdout
+                    .write_all(b"\n")
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+            }
+            for c in &body.chain {
+                stdout
+                    .write_all(c)
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+                if body.encoding == vaelguard_core::CertEncoding::Pem && !c.ends_with(b"\n") {
+                    stdout.write_all(b"\n").map_err(|e| {
+                        CliError::Io(format!("failed writing stdout: {}", e.kind()))
+                    })?;
+                }
+            }
+            stdout
+                .flush()
+                .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_cert(remote, vault.id, name_or_id).await?;
+            let detail = remote.reveal_cert(vault.id, summary.id).await?;
+            if json {
+                return emit(true, &detail, |_| {});
+            }
+            let mut stdout = std::io::stdout().lock();
+            if let Some(leaf) = &detail.leaf {
+                stdout
+                    .write_all(&leaf.0)
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+            }
+            for c in &detail.chain {
+                stdout
+                    .write_all(&c.0)
+                    .map_err(|e| CliError::Io(format!("failed writing stdout: {}", e.kind())))?;
+            }
+            stdout
+                .flush()
+                .map_err(|e| CliError::Io(format!("failed flushing stdout: {}", e.kind())))
+        }
+    }
+}
+
+fn update_cert_dto(expected: u64, key_id: Id) -> UpdateCertDto {
+    UpdateCertDto {
+        expected_row_version: expected,
+        name: None,
+        description: None,
+        encoding: None,
+        fingerprint: None,
+        subject: None,
+        issuer: None,
+        serial: None,
+        not_before: None,
+        not_after: None,
+        key_id: Some(key_id),
+        leaf: None,
+        chain: None,
+        cert_cipher: None,
+        seal_id: None,
+        key_id_dek: None,
+        outer_key_id: None,
+        disabled: None,
+        expires_at: None,
+    }
+}
+
 async fn handle_cert_link_key(
     target: &TargetClient,
-    root: &ArgMatches,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let cert_ref = required_str(args, "cert-id")?;
     let key_ref = required_str(args, "key-id")?;
-    let link = match target {
+    match target {
         TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let cert =
-                resolve_local_secret(local, vault.id, VaultSecretKind::Certificate, cert_ref)
-                    .await?;
-            let key = resolve_local_secret(local, vault.id, VaultSecretKind::Key, key_ref).await?;
-            let l = local
-                .create_link(
-                    vault.id,
-                    SecretLinkKind::CertKey,
-                    cert.secret.id,
-                    VaultSecretKind::Certificate,
-                    key.secret.id,
-                    VaultSecretKind::Key,
-                )
+            let cert = resolve_local_cert(local, cert_ref).await?;
+            let key = resolve_local_key(local, key_ref).await?;
+            let updated = local
+                .update_cert(cert.id, update_cert_dto(cert.row_version, key.id))
                 .await?;
-            SecretLinkDto {
-                link_kind: l.link_kind,
-                source_id: l.source_id,
-                source_kind: l.source_kind,
-                target_id: l.target_id,
-                target_kind: l.target_kind,
-                created_at: format_rfc3339_micros(l.created_at)?,
-            }
+            let out = cert_meta_json(&updated);
+            let updated_id = updated.id;
+            emit(json, &out, |_| {
+                println!("Linked cert {} -> key {}", updated_id, key.id);
+            })
         }
         TargetClient::Remote(remote) => {
-            let vault_arg = root.get_one::<String>("vault").map(String::as_str);
-            let vault = resolve_remote_vault(remote, vault_arg).await?;
-            let cert = remote
-                .get_by_name_or_id(&vault.slug, VaultSecretKind::Certificate, cert_ref)
-                .await?;
-            let key = remote
-                .get_by_name_or_id(&vault.slug, VaultSecretKind::Key, key_ref)
-                .await?;
-            remote
-                .create_link(
+            let vault = resolve_remote_vault(remote, None).await?;
+            let cert = resolve_remote_cert(remote, vault.id, cert_ref).await?;
+            let key = resolve_remote_key(remote, vault.id, key_ref).await?;
+            let updated = remote
+                .update_cert(
                     vault.id,
-                    &CreateSecretLinkRequestDto {
-                        link_kind: SecretLinkKind::CertKey,
-                        source_id: cert.secret.id,
-                        source_kind: VaultSecretKind::Certificate,
-                        target_id: key.secret.id,
-                        target_kind: VaultSecretKind::Key,
-                    },
+                    cert.id,
+                    &update_cert_dto(cert.row_version, key.id),
                 )
-                .await?
+                .await?;
+            emit(json, &updated.cert, |c| {
+                println!("Linked cert {} -> key {}", c.id, key.id);
+            })
         }
-    };
-    emit(json, &link, |l| {
-        println!("Linked cert {} -> key {}", l.source_id, l.target_id);
-    })
+    }
+}
+
+async fn resolve_local_key(
+    local: &LocalVaultClient,
+    name_or_id: &str,
+) -> Result<vaelguard_core::VaultKeyMeta, CliError> {
+    if let Ok(id) = Id::parse_str(name_or_id) {
+        return Ok(local.get_key_meta(id).await?);
+    }
+    local
+        .list_keys(false)
+        .await?
+        .into_iter()
+        .find(|k| k.name == name_or_id)
+        .ok_or(CliError::Client(ClientError::NotFound))
+}
+
+async fn resolve_remote_key(
+    remote: &RemoteClient,
+    vault_id: Id,
+    name_or_id: &str,
+) -> Result<KeySummaryDto, CliError> {
+    if let Ok(id) = Id::parse_str(name_or_id) {
+        return Ok(remote.get_key(vault_id, id).await?);
+    }
+    remote
+        .list_keys(vault_id, false)
+        .await?
+        .into_iter()
+        .find(|k| k.name == name_or_id)
+        .ok_or(CliError::Client(ClientError::NotFound))
 }
 
 /// Handle `vaelguard key <subcommand>`.
 pub async fn handle_key(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_list(&target, root, VaultSecretKind::Key, args, json).await,
-        Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Key, args, json).await,
+        Some(("list", args)) => handle_key_list(&target, args, json).await,
+        Some(("get", args)) => handle_key_get(&target, args, json).await,
         Some(("generate", args)) => handle_key_generate(&target, root, args, json).await,
         Some(("import", args)) => handle_key_import(&target, root, args, json).await,
         Some(("export", args)) => handle_key_export(&target, root, args, json).await,
-        Some(("reveal", args)) => handle_key_reveal(&target, root, args, json).await,
-        Some(("versions", args)) => {
-            handle_versions(&target, root, VaultSecretKind::Key, args, json).await
-        }
-        Some(("version-get", args)) => {
-            handle_version_get(&target, root, VaultSecretKind::Key, args, json).await
-        }
-        Some(("version-restore", args)) => {
-            handle_version_restore(&target, root, VaultSecretKind::Key, args, json).await
-        }
-        Some(("revoke", args)) => handle_key_revoke(&target, root, args, json).await,
+        Some(("reveal", args)) => handle_key_reveal(&target, args, json).await,
+        Some(("revoke", args)) => handle_key_revoke(&target, args, json).await,
+        Some(("versions" | "version-get" | "version-restore", _)) => Err(CliError::InvalidArgs(
+            "standalone keys do not have version history in Mark 2".to_owned(),
+        )),
         _ => Err(CliError::InvalidArgs("unknown key subcommand".to_owned())),
+    }
+}
+
+async fn handle_key_list(
+    target: &TargetClient,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let include_deleted = args.get_flag("include-deleted");
+    let query = args.get_one::<String>("query").map(String::as_str);
+    let rows: Vec<String> = match target {
+        TargetClient::Local(local) => local
+            .list_keys(include_deleted)
+            .await?
+            .into_iter()
+            .filter(|k| query.is_none_or(|q| k.name.contains(q)))
+            .map(|k| format!("{}\t{}\t{}\tv{}", k.id, k.name, k.algorithm, k.row_version))
+            .collect(),
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            remote
+                .list_keys(vault.id, include_deleted)
+                .await?
+                .into_iter()
+                .filter(|k| query.is_none_or(|q| k.name.contains(q)))
+                .map(|k| format!("{}\t{}\t{}\tv{}", k.id, k.name, k.algorithm, k.row_version))
+                .collect()
+        }
+    };
+    if json {
+        return emit(true, &rows, |_| {});
+    }
+    for r in &rows {
+        println!("{r}");
+    }
+    Ok(())
+}
+
+async fn handle_key_get(
+    target: &TargetClient,
+    args: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let name_or_id = required_str(args, "name-or-id")?;
+    match target {
+        TargetClient::Local(local) => {
+            let meta = resolve_local_key(local, name_or_id).await?;
+            let out = key_meta_json(&meta);
+            emit(json, &out, |_| {
+                println!(
+                    "id={} name={} usage={} kind={} alg={} fp={} revoked={}",
+                    meta.id,
+                    meta.name,
+                    meta.key_usage.as_str(),
+                    meta.key_kind.map_or("-", |kk| kk.as_str()),
+                    meta.algorithm,
+                    meta.fingerprint,
+                    meta.revoked_at.map_or("no", |_| "yes")
+                );
+            })
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_key(remote, vault.id, name_or_id).await?;
+            emit(json, &summary, |k| {
+                println!(
+                    "id={} name={} usage={} kind={} alg={} fp={} revoked={}",
+                    k.id,
+                    k.name,
+                    k.key_usage.as_str(),
+                    k.key_kind.map_or("-", |kk| kk.as_str()),
+                    k.algorithm,
+                    k.fingerprint,
+                    k.revoked_at.as_deref().unwrap_or("no")
+                );
+            })
+        }
     }
 }
 
@@ -799,12 +1604,12 @@ fn default_usage_for_key_kind(key_kind: KeyKind) -> KeyUsage {
         KeyKind::Symmetric128 | KeyKind::Symmetric192 | KeyKind::Symmetric256 => {
             KeyUsage::Symmetric
         }
-        KeyKind::Rsa2048
-        | KeyKind::Rsa3072
-        | KeyKind::Rsa4096
-        | KeyKind::EcP256
+        KeyKind::EcP256
         | KeyKind::EcP384
-        | KeyKind::EcP521 => KeyUsage::Tls,
+        | KeyKind::EcP521
+        | KeyKind::Rsa2048
+        | KeyKind::Rsa3072
+        | KeyKind::Rsa4096 => KeyUsage::Tls,
     }
 }
 
@@ -820,52 +1625,29 @@ async fn handle_key_generate(
             "key generate operates on local .vgdb databases".to_owned(),
         ));
     };
-    let path_opt = args.get_one::<String>("path").map(String::as_str);
-    let title = args.get_one::<String>("title").map(String::as_str);
-    let entry_title = derive_entry_title_from_args(path_opt, title)?;
-    let key_kind_raw = required_str(args, "key-kind")?;
-    let key_kind = parse_key_kind(key_kind_raw)?;
+    let entry_name = derive_entry_name(
+        args.get_one::<String>("path").map(String::as_str),
+        args.get_one::<String>("title").map(String::as_str),
+        Path::new("key"),
+    )?;
+    let key_kind = parse_key_kind(required_str(args, "key-kind")?)?;
     let usage = match args.get_one::<String>("usage").map(String::as_str) {
         Some(raw) => parse_key_usage(raw)?,
         None => default_usage_for_key_kind(key_kind),
     };
     let comment = args.get_one::<String>("comment").map_or("", String::as_str);
-    let passphrase = read_optional_passphrase(args)?;
-    let vault = resolve_local_vault(root, local).await?;
-    let folder_id = if let Some(g_raw) = args.get_one::<String>("group").map(String::as_str) {
-        Some(resolve_local_group(local, vault.id, g_raw).await?.id)
-    } else {
-        None
-    };
-
-    let (key_summary, pp_summary) = local
-        .generate_and_store_key(
-            vault.id,
-            folder_id,
-            &entry_title,
-            key_kind,
-            usage,
-            comment,
-            passphrase.as_ref(),
-            Vec::new(),
-            None,
-        )
+    let meta = local
+        .generate_and_store_key(&entry_name, key_kind, usage, comment)
         .await?;
-    let out = KeyGenerateOut {
-        key: key_summary,
-        passphrase_secret: pp_summary,
-    };
-    emit(json, &out, |v| {
+    let out = key_meta_json(&meta);
+    emit(json, &out, |_| {
         println!(
-            "Generated key {} (path={}, kind={:?}, usage={})",
-            v.key.id,
-            v.key.path,
-            v.key.key_kind,
-            v.key.key_usage.map_or("unknown", |u| u.as_str())
+            "Generated key {} (name={}, kind={}, usage={})",
+            meta.id,
+            meta.name,
+            meta.key_kind.map_or("-", |kk| kk.as_str()),
+            meta.key_usage.as_str()
         );
-        if let Some(ref pp) = v.passphrase_secret {
-            println!("  passphrase secret: {} (path={})", pp.id, pp.path);
-        }
     })
 }
 
@@ -884,94 +1666,81 @@ async fn handle_key_import(
         return handle_key_generate(target, root, args, json).await;
     }
 
-    let path_opt = args.get_one::<String>("path").map(String::as_str);
-    let title = args.get_one::<String>("title").cloned();
-    let group_opt = args.get_one::<String>("group").map(String::as_str);
     let file = args
         .get_one::<PathBuf>("file")
         .ok_or_else(|| CliError::InvalidArgs("--file / --import-file is required".to_owned()))?;
+    let entry_name = derive_entry_name(
+        args.get_one::<String>("path").map(String::as_str),
+        args.get_one::<String>("title").map(String::as_str),
+        file,
+    )?;
+    let passphrase = read_optional_passphrase(args)?;
     let usage_opt = args
         .get_one::<String>("usage")
         .map(|raw| parse_key_usage(raw))
         .transpose()?;
-    let algorithm_opt = args.get_one::<String>("algorithm").map(String::as_str);
 
     if let TargetClient::Local(local) = target
-        && (is_bundle_or_passphrase_import(file, args) || algorithm_opt.is_none())
+        && (is_pfx_file(file) || passphrase.is_some() || usage_opt.is_none())
     {
-        return import_local_bundle(
-            local,
-            root,
-            args,
-            file,
-            path_opt,
-            title.as_deref(),
-            group_opt,
-            usage_opt,
-            json,
-        )
-        .await;
+        let raw = read_bounded_regular_file(file, MAX_CRYPTO_FILE_BYTES, "key bundle")?;
+        let outcome = local
+            .import_key_or_cert_bundle(&entry_name, &raw, usage_opt, passphrase)
+            .await?;
+        return match (outcome.key, outcome.certificate) {
+            (Some(key), _) => {
+                let out = key_meta_json(&key);
+                emit(json, &out, |_| {
+                    println!("Imported key {} (name={})", key.id, key.name);
+                })
+            }
+            (None, Some(cert)) => {
+                let out = cert_meta_json(&cert);
+                emit(json, &out, |_| {
+                    println!("Imported certificate {} (name={})", cert.id, cert.name);
+                })
+            }
+            (None, None) => Err(CliError::Client(ClientError::NotFound)),
+        };
     }
 
     let usage = usage_opt.ok_or_else(|| CliError::InvalidArgs("--usage is required".to_owned()))?;
-    let algorithm =
-        algorithm_opt.ok_or_else(|| CliError::InvalidArgs("--algorithm is required".to_owned()))?;
-    let visibility = parse_key_visibility(required_str(args, "visibility")?)?;
+    let algorithm = args.get_one::<String>("algorithm").map_or(
+        match usage {
+            KeyUsage::Ssh => "ssh-ed25519",
+            KeyUsage::Tls => "ec-p256",
+            KeyUsage::Age => "age-x25519",
+            _ => "generic",
+        },
+        String::as_str,
+    );
+    let visibility = parse_key_visibility(
+        args.get_one::<String>("visibility")
+            .map_or("private", String::as_str),
+    )?;
     let public_file = args.get_one::<PathBuf>("public-file").map(PathBuf::as_path);
     let comment = args.get_one::<String>("comment").map(String::as_str);
-
-    let fips_active =
-        root.get_flag("fips") || matches!(target, TargetClient::Local(l) if l.is_fips_mode());
-    if fips_active {
-        if usage == KeyUsage::Age {
-            return Err(CliError::Client(ClientError::FipsDisallowed(
-                "age keys are disallowed in FIPS mode",
-            )));
+    let parsed = load_key(file, public_file, usage, visibility, algorithm, comment)?;
+    let mut dto: CreateKeyDto = parsed.into_create_dto(entry_name.clone());
+    if let Some(raw_kind) = args.get_one::<String>("key-kind") {
+        dto.key_kind = Some(parse_key_kind(raw_kind)?);
+    }
+    match target {
+        TargetClient::Local(local) => {
+            let meta = local.create_key(dto).await?;
+            let out = key_meta_json(&meta);
+            emit(json, &out, |_| {
+                println!("Imported key {} (name={})", meta.id, meta.name);
+            })
         }
-        let alg_lower = algorithm.to_ascii_lowercase();
-        if alg_lower.contains("ed25519") || alg_lower.contains("x25519") || alg_lower == "age" {
-            return Err(CliError::Client(ClientError::FipsDisallowed(
-                "Ed25519/X25519/age keys are disallowed in FIPS mode",
-            )));
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = remote.create_key(vault.id, &dto).await?;
+            emit(json, &summary, |k| {
+                println!("Imported key {} (name={})", k.id, k.name);
+            })
         }
     }
-
-    let key_payload = load_key_payload(file, public_file, usage, visibility, algorithm, comment)?;
-    if fips_active
-        && matches!(
-            key_payload.body,
-            vaelguard_core::api::KeyFormatDto::SshParsed {
-                alg: vaelguard_core::api::SshKeyAlgDto::Ed25519,
-                ..
-            }
-        )
-    {
-        return Err(CliError::Client(ClientError::FipsDisallowed(
-            "Ed25519 SSH keys are disallowed in FIPS mode",
-        )));
-    }
-    let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
-        target,
-        root,
-        VaultSecretKind::Key,
-        path_opt,
-        title,
-        group_opt,
-    )
-    .await?;
-    let summary = upsert_secret(
-        target,
-        root,
-        VaultSecretKind::Key,
-        folder_id,
-        &resolved_path,
-        merged_title,
-        VaultPayloadDto::Key(key_payload),
-        None,
-        None,
-    )
-    .await?;
-    emit_secret_summary(json, &summary)
 }
 
 async fn handle_key_export(
@@ -991,66 +1760,93 @@ async fn handle_key_export(
         .get_one::<PathBuf>("export-file")
         .ok_or_else(|| CliError::InvalidArgs("--export-file is required".to_owned()))?;
     let passphrase = read_optional_passphrase(args)?;
-    let vault = resolve_local_vault(root, local).await?;
-    let detail = resolve_local_secret(local, vault.id, VaultSecretKind::Key, name_or_id).await?;
+    let meta = resolve_local_key(local, name_or_id).await?;
     let format = match args.get_one::<String>("format").map(String::as_str) {
         Some(raw) => parse_key_export_format(raw)?,
-        None => infer_key_export_format(
-            dest,
-            passphrase.is_some(),
-            detail.key_meta.as_ref().map(|km| km.key_usage),
-        ),
+        None => infer_key_export_format(dest, passphrase.is_some(), Some(meta.key_usage)),
     };
     local
-        .export_key_or_cert(
-            vault.id,
-            detail.secret.id,
-            format,
-            passphrase.as_ref(),
-            dest,
-        )
+        .export_key_or_cert(meta.id, format, passphrase.as_ref(), dest)
         .await?;
     let out = ExportOut {
-        secret_id: detail.secret.id,
+        id: meta.id,
         export_file: dest.display().to_string(),
         format: format!("{format:?}"),
     };
     emit(json, &out, |v| {
-        println!(
-            "Exported key {} -> {} ({})",
-            v.secret_id, v.export_file, v.format
-        );
+        println!("Exported key {} -> {} ({})", v.id, v.export_file, v.format);
     })
 }
 
 async fn handle_key_reveal(
     target: &TargetClient,
-    root: &ArgMatches,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
-    let version = args.get_one::<String>("version").map(String::as_str);
-    let payload = reveal_payload(target, root, VaultSecretKind::Key, name_or_id, version).await?;
-    let VaultPayloadDto::Key(key) = payload else {
-        return Err(CliError::Client(ClientError::Decode));
-    };
-    if json {
-        emit(true, &key, |_| {})
-    } else {
-        match key.body {
-            vaelguard_core::api::KeyFormatDto::GenericRaw { bytes } => {
-                write_raw_stdout(bytes.as_secret().expose())
+    if let Some(v) = args.get_one::<String>("version")
+        && !v.eq_ignore_ascii_case("latest")
+    {
+        return Err(CliError::InvalidArgs(
+            "standalone keys do not have versions; omit --version".to_owned(),
+        ));
+    }
+    match target {
+        TargetClient::Local(local) => {
+            let meta = resolve_local_key(local, name_or_id).await?;
+            let body = local.reveal_key(meta.id).await?;
+            if let vaelguard_core::KeyBodyFormat::GenericRaw(bytes) = &body.format {
+                if json {
+                    #[derive(Serialize)]
+                    struct KeyRevealJson {
+                        base64: WireSecretBytes,
+                    }
+                    return emit(
+                        true,
+                        &KeyRevealJson {
+                            base64: WireSecretBytes::new(SecretBytes::from_slice(bytes.expose())),
+                        },
+                        |_| {},
+                    );
+                }
+                write_raw_stdout(bytes.expose())
+            } else {
+                // Structured (Unified/SshParsed) plaintext is exported via `key export`;
+                // reveal prints redacted metadata only.
+                #[derive(Serialize)]
+                struct KeyMetaJson {
+                    algorithm: String,
+                    has_private: bool,
+                }
+                emit(
+                    json,
+                    &KeyMetaJson {
+                        algorithm: body.algorithm.clone(),
+                        has_private: true,
+                    },
+                    |v| {
+                        println!(
+                            "key: alg={} (structured material; use 'key export' to write PEM material)",
+                            v.algorithm
+                        );
+                    },
+                )
             }
-            other @ (vaelguard_core::api::KeyFormatDto::SshParsed { .. }
-            | vaelguard_core::api::KeyFormatDto::Unified { .. }) => {
-                let wrap = vaelguard_core::api::KeyPayloadDto {
-                    key_usage: key.key_usage,
-                    visibility: key.visibility,
-                    algorithm: key.algorithm,
-                    body: other,
-                };
-                emit(true, &wrap, |_| {})
+        }
+        TargetClient::Remote(remote) => {
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_key(remote, vault.id, name_or_id).await?;
+            let detail = remote.reveal_key(vault.id, summary.id).await?;
+            match &detail.private_key {
+                Some(bytes) => {
+                    if json {
+                        return emit(true, &detail, |_| {});
+                    }
+                    write_raw_stdout(bytes.as_secret().expose())
+                }
+                None => emit(json, &detail, |_| {
+                    println!("key has no plaintext private material (public or sealed)");
+                }),
             }
         }
     }
@@ -1058,159 +1854,230 @@ async fn handle_key_reveal(
 
 async fn handle_key_revoke(
     target: &TargetClient,
-    root: &ArgMatches,
     args: &ArgMatches,
     json: bool,
 ) -> Result<(), CliError> {
     let name_or_id = required_str(args, "name-or-id")?;
     let expected = args.get_one::<u64>("expected-row-version").copied();
-    let (secret_id, sync_seq) = match target {
+    let id = match target {
         TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let detail =
-                resolve_local_secret(local, vault.id, VaultSecretKind::Key, name_or_id).await?;
-            let row_ver = match expected {
-                Some(v) => v,
-                None => {
-                    detail
-                        .key_meta
-                        .ok_or(CliError::Client(ClientError::NotFound))?
-                        .row_version
-                }
-            };
-            let seq = local
-                .revoke_key_secret(vault.id, detail.secret.id, row_ver)
-                .await?;
-            (detail.secret.id, seq)
+            let meta = resolve_local_key(local, name_or_id).await?;
+            let ver = expected.unwrap_or(meta.row_version);
+            local.revoke_key(meta.id, ver).await?;
+            meta.id
         }
         TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-            let detail = remote
-                .get_by_name_or_id(&vault_ref, VaultSecretKind::Key, name_or_id)
-                .await?;
-            let SyncSeqResponseDto { sync_seq } = remote
-                .revoke_key_by_name_or_id(&vault_ref, name_or_id, expected)
-                .await?;
-            (detail.secret.id, sync_seq)
+            let vault = resolve_remote_vault(remote, None).await?;
+            let summary = resolve_remote_key(remote, vault.id, name_or_id).await?;
+            remote.revoke_key(vault.id, summary.id, expected).await?;
+            summary.id
         }
     };
-    emit(
-        json,
-        &RevokeKeyOut {
-            secret_id,
-            revoked: true,
-            sync_seq,
-        },
-        |out| println!("Revoked key {} (sync_seq={})", out.secret_id, out.sync_seq),
-    )
+    emit(json, &RevokeOut { id, revoked: true }, |v| {
+        println!("Revoked key {}", v.id);
+    })
 }
 
-/// Handle `vaelguard login <subcommand>`.
-#[allow(clippy::too_many_lines)]
-pub async fn handle_login(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
-    match sub.subcommand() {
-        Some(("list", args)) => {
+/// Handle typed template commands (`login`, `note`, `ssh`, `device`, `wifi`,
+/// `database`, `credit-card`, `bank-account`, `ssn`, `apikey`).
+pub async fn handle_typed(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
+    let (command, args) = sub
+        .subcommand()
+        .ok_or_else(|| CliError::InvalidArgs("typed subcommand required".to_owned()))?;
+    let command_name = root.subcommand().map_or("", |(n, _)| n);
+    let secret_type = typed_command_type(command_name);
+    match command {
+        "list" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_list(&target, root, VaultSecretKind::Login, args, json).await
+            handle_secret_list(&target, args, json, Some(&secret_type)).await
         }
-        Some(("get", args)) => {
+        "get" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_get(&target, root, VaultSecretKind::Login, args, json).await
+            handle_secret_get(&target, args, json).await
         }
-        Some(("versions", args)) => {
+        "set" => handle_typed_set(root, args, &secret_type, command_name, json).await,
+        "reveal" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_versions(&target, root, VaultSecretKind::Login, args, json).await
+            handle_secret_reveal(&target, args, json).await
         }
-        Some(("version-get", args)) => {
+        "versions" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_version_get(&target, root, VaultSecretKind::Login, args, json).await
+            handle_versions(&target, args, json).await
         }
-        Some(("version-restore", args)) => {
+        "version-get" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            handle_version_restore(&target, root, VaultSecretKind::Login, args, json).await
+            handle_version_get(&target, args, json).await
         }
-        Some(("set", args)) => {
-            let (unlock_pw_override, secret_pw_source) = split_login_set_passwords(root)?;
-            let target = open_target(root, &unlock_pw_override).await?;
-
-            let path_opt = args.get_one::<String>("path").map(String::as_str);
-            let username = required_str(args, "username")?;
-            if username.trim().is_empty() {
-                return Err(CliError::InvalidArgs(
-                    "login --username cannot be empty or whitespace".to_owned(),
-                ));
-            }
-            let title = args.get_one::<String>("title").cloned();
-            let group_opt = args.get_one::<String>("group").map(String::as_str);
-            let urls: Vec<WireSecretText> = args
-                .get_many::<String>("url")
-                .map_or_default(|iter| iter.map(|u| WireSecretText::from_str_slice(u)).collect());
-            let notes = args
-                .get_one::<String>("notes")
-                .map(|name| read_env_secret_text(name))
-                .transpose()?
-                .unwrap_or_default();
-
-            let secret_password = match secret_pw_source {
-                PasswordSource::Env(var) => read_env_secret_text(&var)?,
-                PasswordSource::Stdin => read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?,
-            };
-
-            let login_payload = LoginPayloadDto {
-                username: WireSecretText::from_str_slice(username),
-                password: WireSecretText::new(secret_password),
-                totp: None,
-                hotp: None,
-                urls,
-                recovery_codes: Vec::new(),
-                custom_fields: Vec::new(),
-                notes: WireSecretText::new(notes),
-            };
-            let (folder_id, resolved_path, merged_title) = resolve_target_path_and_folder(
-                &target,
-                root,
-                VaultSecretKind::Login,
-                path_opt,
-                title,
-                group_opt,
-            )
-            .await?;
-            let summary = upsert_secret(
-                &target,
-                root,
-                VaultSecretKind::Login,
-                folder_id,
-                &resolved_path,
-                merged_title,
-                VaultPayloadDto::Login(login_payload),
-                None,
-                None,
-            )
-            .await?;
-            emit_secret_summary(json, &summary)
-        }
-        Some(("reveal", args)) => {
+        "version-restore" => {
             let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            let name_or_id = required_str(args, "name-or-id")?;
-            let version = args.get_one::<String>("version").map(String::as_str);
-            let payload =
-                reveal_payload(&target, root, VaultSecretKind::Login, name_or_id, version).await?;
-            let VaultPayloadDto::Login(login) = payload else {
-                return Err(CliError::Client(ClientError::Decode));
-            };
-            emit(json, &login, |l| {
-                println!("username: {}", l.username.as_secret().as_str());
-                println!("password: {}", l.password.as_secret().as_str());
-                for u in &l.urls {
-                    println!("url: {}", u.as_secret().as_str());
-                }
-                if !l.notes.as_secret().is_empty() {
-                    println!("notes: {}", l.notes.as_secret().as_str());
-                }
-            })
+            handle_version_restore(&target, args, json).await
         }
-        _ => Err(CliError::InvalidArgs("unknown login subcommand".to_owned())),
+        _ => Err(CliError::InvalidArgs("unknown typed subcommand".to_owned())),
     }
+}
+
+fn typed_command_type(command_name: &str) -> String {
+    match command_name {
+        "login" | "note" => "login".to_owned(),
+        "ssh" => "ssh".to_owned(),
+        "device" => "device".to_owned(),
+        "wifi" => "wifi".to_owned(),
+        "database" => "database".to_owned(),
+        "credit-card" => "credit_card".to_owned(),
+        "bank-account" => "bank_account".to_owned(),
+        "ssn" | "social-security" => "ssn".to_owned(),
+        "apikey" => "api_key".to_owned(),
+        other => normalize_secret_type(other),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_typed_set(
+    root: &ArgMatches,
+    args: &ArgMatches,
+    secret_type: &str,
+    command_name: &str,
+    json: bool,
+) -> Result<(), CliError> {
+    // Login keeps the Mark 1 password disambiguation (unlock vs login password).
+    if command_name == "login" {
+        let (override_, source) = split_login_set_passwords(root)?;
+        let target = open_target(root, &override_).await?;
+        let username = required_str(args, "username")?;
+        if username.trim().is_empty() {
+            return Err(CliError::InvalidArgs(
+                "login --username cannot be empty or whitespace".to_owned(),
+            ));
+        }
+        let password = match source {
+            PasswordSource::Env(var) => {
+                SecretBytes::from_slice(read_env_secret_text(&var)?.as_bytes())
+            }
+            PasswordSource::Stdin => read_stdin_bytes(true, MAX_PASSWORD_STDIN_BYTES)?,
+        };
+        let manifest = template_manifest(&target, "login").await?;
+        let kv_fields = parse_kv_env_fields(args)?;
+        let mut fields: Vec<SecretFieldDto> = Vec::new();
+        for (k, v) in kv_fields {
+            if !matches!(
+                k.as_str(),
+                "value" | "password" | "username" | "url" | "notes"
+            ) {
+                fields.push(conform_field(&manifest, &k, v, true));
+            }
+        }
+        let urls: Vec<&String> = args
+            .get_many::<String>("url")
+            .map_or_default(Iterator::collect);
+        let notes = args
+            .get_one::<String>("notes")
+            .map(|name| read_env_secret_text(name))
+            .transpose()?;
+        let addressing = resolve_addressing(
+            &target,
+            args.get_one::<String>("path").map(String::as_str),
+            args.get_one::<String>("title").map(String::as_str),
+            args.get_one::<String>("group").map(String::as_str),
+        )
+        .await?;
+        let out = upsert_typed(
+            &target,
+            "login",
+            addressing,
+            Some(password),
+            notes,
+            Some(username.to_owned()),
+            urls.first().map(|u| (*u).clone()),
+            fields,
+            Vec::new(),
+        )
+        .await?;
+        return emit(json, &out, |v| {
+            println!("Saved login {} (key={})", v.id, v.key);
+        });
+    }
+
+    if command_name == "note" {
+        let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+        let path = required_str(args, "path")?;
+        let body_file = args.get_one::<PathBuf>("body-file");
+        let body_stdin = args.get_flag("body-stdin");
+        if body_file.is_some() == body_stdin {
+            return Err(CliError::InvalidArgs(
+                "specify exactly one of --body-file or --body-stdin".to_owned(),
+            ));
+        }
+        let body_text = if let Some(file) = body_file {
+            let raw = read_bounded_regular_file(file, MAX_NOTE_FILE_BYTES, "note body file")?;
+            SecretText::from_utf8(&raw).map_err(|_| {
+                CliError::InvalidArgs("note body file must be valid UTF-8".to_owned())
+            })?
+        } else {
+            read_stdin_text(false, MAX_SECRET_STDIN_BYTES)?
+        };
+        let tags = parse_tags(args)?;
+        let addressing = resolve_addressing(
+            &target,
+            Some(path),
+            args.get_one::<String>("title").map(String::as_str),
+            None,
+        )
+        .await?;
+        let out = upsert_typed(
+            &target,
+            "login",
+            addressing,
+            Some(SecretBytes::from_slice(body_text.as_bytes())),
+            None,
+            None,
+            None,
+            Vec::new(),
+            tags,
+        )
+        .await?;
+        return emit(json, &out, |v| {
+            println!("Saved note {} (key={})", v.id, v.key);
+        });
+    }
+
+    // Generic typed set for ssh/device/wifi/database/credit-card/bank-account/ssn/api_key.
+    let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+    let manifest = template_manifest(&target, secret_type).await?;
+    let value = read_primary_value(args)?;
+    let kv_fields = parse_kv_env_fields(args)?;
+    let mut fields: Vec<SecretFieldDto> = Vec::new();
+    for (k, v) in kv_fields {
+        if matches!(k.as_str(), "value" | "username" | "url" | "notes") {
+            continue;
+        }
+        fields.push(conform_field(&manifest, &k, v, true));
+    }
+    let username = args.get_one::<String>("username").cloned();
+    let urls: Vec<&String> = args
+        .get_many::<String>("url")
+        .map_or_default(Iterator::collect);
+    let addressing = resolve_addressing(
+        &target,
+        args.get_one::<String>("path").map(String::as_str),
+        args.get_one::<String>("title").map(String::as_str),
+        args.get_one::<String>("group").map(String::as_str),
+    )
+    .await?;
+    let out = upsert_typed(
+        &target,
+        secret_type,
+        addressing,
+        value,
+        None,
+        username,
+        urls.first().map(|u| (*u).clone()),
+        fields,
+        parse_tags(args)?,
+    )
+    .await?;
+    emit(json, &out, |v| {
+        println!("Saved {} {} (key={})", v.secret_type, v.id, v.key);
+    })
 }
 
 /// Disambiguate `--password-env` / `--password-stdin` between local DB unlock and `login set`.
@@ -1307,70 +2174,338 @@ fn split_login_set_passwords(
     }
 }
 
-/// Handle `vaelguard note <subcommand>`.
-pub async fn handle_note(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
+/// Handle `vaelguard template <ls|get|create|retire>`.
+pub async fn handle_template(
+    root: &ArgMatches,
+    sub: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
     let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
     match sub.subcommand() {
-        Some(("list", args)) => handle_list(&target, root, VaultSecretKind::Note, args, json).await,
-        Some(("get", args)) => handle_get(&target, root, VaultSecretKind::Note, args, json).await,
-        Some(("set", args)) => {
-            let path = required_str(args, "path")?;
-            let title = args.get_one::<String>("title").cloned();
-            let body_file = args.get_one::<PathBuf>("body-file");
-            let body_stdin = args.get_flag("body-stdin");
-            if body_file.is_some() == body_stdin {
-                return Err(CliError::InvalidArgs(
-                    "specify exactly one of --body-file or --body-stdin".to_owned(),
-                ));
-            }
-            let body_text = if let Some(file) = body_file {
-                let raw = read_bounded_regular_file(file, MAX_NOTE_FILE_BYTES, "note body file")?;
-                SecretText::from_utf8(&raw).map_err(|_| {
-                    CliError::InvalidArgs("note body file must be valid UTF-8".to_owned())
-                })?
-            } else {
-                read_stdin_text(false, MAX_SECRET_STDIN_BYTES)?
+        Some(("ls" | "list", _)) => {
+            let dtos: Vec<TemplateDto> = match &target {
+                TargetClient::Local(local) => local
+                    .list_templates(false)
+                    .await?
+                    .iter()
+                    .map(TemplateDto::from_manifest)
+                    .collect(),
+                TargetClient::Remote(remote) => remote.list_templates(false).await?,
             };
-            let tags: Vec<WireSecretText> = args
-                .get_many::<String>("tag")
-                .map_or_default(|iter| iter.map(|t| WireSecretText::from_str_slice(t)).collect());
-            let summary = upsert_secret(
-                &target,
-                root,
-                VaultSecretKind::Note,
-                None,
-                path,
-                title,
-                VaultPayloadDto::Note(NotePayloadDto {
-                    body: WireSecretText::new(body_text),
-                    tags,
-                    custom_fields: Vec::new(),
-                }),
-                None,
-                None,
+            emit(json, &dtos, |list| {
+                for t in list {
+                    println!(
+                        "{}\tr{}\t{}\tfields={}",
+                        t.secret_type,
+                        t.revision,
+                        t.display_name,
+                        t.fields.len()
+                    );
+                }
+            })
+        }
+        Some(("get", args)) => {
+            let secret_type = normalize_secret_type(required_str(args, "secret-type")?);
+            let revision = args.get_one::<i64>("revision").copied().unwrap_or(1);
+            let dto = match &target {
+                TargetClient::Local(local) => {
+                    TemplateDto::from_manifest(&local.get_template(&secret_type, revision).await?)
+                }
+                TargetClient::Remote(remote) => remote.get_template(&secret_type, revision).await?,
+            };
+            emit(json, &dto, |t| {
+                println!("{} rev{}: {}", t.secret_type, t.revision, t.display_name);
+                for f in &t.fields {
+                    println!(
+                        "  {} ({:?}, {:?}, {:?}) required={}",
+                        f.field_key, f.target, f.type_hint, f.storage, f.required
+                    );
+                }
+            })
+        }
+        Some(("create" | "publish", args)) => {
+            let file = args
+                .get_one::<PathBuf>("file")
+                .ok_or_else(|| CliError::InvalidArgs("--file is required".to_owned()))?;
+            let raw = read_bounded_regular_file(file, MAX_TEMPLATE_FILE_BYTES, "template file")?;
+            let dto: TemplateDto = serde_json::from_slice(&raw).map_err(|_| {
+                CliError::InvalidArgs("template file is not a valid TemplateDto JSON".to_owned())
+            })?;
+            match &target {
+                TargetClient::Local(local) => {
+                    let manifest = dto.to_manifest().map_err(|_| {
+                        CliError::InvalidArgs("invalid template manifest".to_owned())
+                    })?;
+                    vaelguard_core::validate_template_manifest(&manifest).map_err(|_| {
+                        CliError::InvalidArgs("template manifest failed validation".to_owned())
+                    })?;
+                    local.publish_template(&manifest).await?;
+                }
+                TargetClient::Remote(remote) => {
+                    remote.publish_template(&dto).await?;
+                }
+            }
+            emit(json, &dto, |t| {
+                println!("Published template {} rev{}", t.secret_type, t.revision);
+            })
+        }
+        Some(("retire", args)) => {
+            let secret_type = normalize_secret_type(required_str(args, "secret-type")?);
+            let revision = args.get_one::<i64>("revision").copied().unwrap_or(1);
+            match &target {
+                TargetClient::Local(local) => {
+                    local.retire_template(&secret_type, revision).await?;
+                }
+                TargetClient::Remote(remote) => {
+                    remote.retire_template(&secret_type, revision).await?;
+                }
+            }
+            emit(
+                json,
+                &serde_json::json!({"secret_type": secret_type, "revision": revision, "retired": true}),
+                |_| println!("Retired template {secret_type} rev{revision}"),
             )
-            .await?;
-            emit_secret_summary(json, &summary)
         }
-        Some(("reveal", args)) => {
-            let name_or_id = required_str(args, "name-or-id")?;
-            let version = args.get_one::<String>("version").map(String::as_str);
-            let payload =
-                reveal_payload(&target, root, VaultSecretKind::Note, name_or_id, version).await?;
-            let VaultPayloadDto::Note(note) = payload else {
-                return Err(CliError::Client(ClientError::Decode));
-            };
-            if json {
-                emit(true, &note, |_| {})
-            } else {
-                write_raw_stdout(note.body.as_secret().as_bytes())
-            }
-        }
-        _ => Err(CliError::InvalidArgs("unknown note subcommand".to_owned())),
+        _ => Err(CliError::InvalidArgs(
+            "unknown template subcommand".to_owned(),
+        )),
     }
 }
 
-/// Handle `vaelguard resolve <vg://vault/kind/path[#field]>`.
+/// Handle `vaelguard member-share <create|revoke|redeem|ls>`.
+#[allow(clippy::too_many_lines)]
+pub async fn handle_member_share(
+    root: &ArgMatches,
+    sub: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let TargetClient::Remote(remote) =
+        open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?
+    else {
+        return Err(CliError::InvalidArgs(
+            "member-share operates on remote --server vaults".to_owned(),
+        ));
+    };
+    match sub.subcommand() {
+        Some(("create", args)) => {
+            let recipient = parse_id_arg(args, "recipient")?;
+            let domain = match required_str(args, "domain")?.to_ascii_lowercase().as_str() {
+                "secret" => ShareDomain::Secret,
+                "cert" | "certificate" => ShareDomain::Cert,
+                "key" => ShareDomain::Key,
+                other => {
+                    return Err(CliError::InvalidArgs(format!(
+                        "invalid --domain '{other}'; expected secret, cert, or key"
+                    )));
+                }
+            };
+            let item_id = parse_id_arg(args, "item")?;
+            let vault = resolve_remote_vault(
+                &remote,
+                args.get_one::<String>("vault")
+                    .map(String::as_str)
+                    .or_else(|| root.get_one::<String>("vault").map(String::as_str)),
+            )
+            .await?;
+            let pinned = match args.get_one::<u64>("pinned-row-version").copied() {
+                Some(v) => v,
+                None => match domain {
+                    ShareDomain::Secret => {
+                        remote
+                            .get_secret(vault.id, item_id)
+                            .await?
+                            .secret
+                            .row_version
+                    }
+                    ShareDomain::Cert => remote.get_cert(vault.id, item_id).await?.cert.row_version,
+                    ShareDomain::Key => remote.get_key(vault.id, item_id).await?.row_version,
+                },
+            };
+            let projection: Vec<String> = args
+                .get_many::<String>("projection")
+                .map_or_else(|| vec!["value".to_owned()], |vals| vals.cloned().collect());
+            let dto = MemberShareCreateDto {
+                recipient_principal_id: recipient,
+                vault_id: vault.id,
+                domain,
+                item_id,
+                pinned_row_version: pinned,
+                projection,
+                ttl_secs: args.get_one::<u64>("ttl").copied(),
+                max_views: args.get_one::<u64>("max-views").copied(),
+                expires_at: args.get_one::<String>("expires-at").cloned(),
+            };
+            let created = remote.create_member_share(&dto).await?;
+            // The share token is shown exactly once (explicit share creation).
+            emit(json, &created, |c| {
+                println!(
+                    "Created member-share {} (expires={}, pinned_row_version={})",
+                    c.share_id, c.expires_at, c.pinned_row_version
+                );
+                println!("Share token (shown once): {}", c.token.as_secret().as_str());
+            })
+        }
+        Some(("revoke", args)) => {
+            let share_id = parse_id_arg(args, "id")?;
+            remote.revoke_member_share(share_id).await?;
+            emit(
+                json,
+                &serde_json::json!({"share_id": share_id, "revoked": true}),
+                |_| println!("Revoked member-share {share_id}"),
+            )
+        }
+        Some(("redeem", args)) => {
+            let token_env = required_str(args, "token-env")?;
+            let token = read_env_secret_text(token_env)?;
+            let resp = remote
+                .redeem_member_share(&MemberShareRedeemDto {
+                    token: WireSecretText::new(token),
+                })
+                .await?;
+            if json {
+                return emit(true, &resp, |_| {});
+            }
+            if let Some(value) = &resp.value {
+                write_raw_stdout(value.as_secret().expose())?;
+            } else if let Some(leaf) = &resp.leaf {
+                write_raw_stdout(&leaf.0)?;
+            } else if let Some(blob) = &resp.public_blob {
+                write_raw_stdout(&blob.0)?;
+            } else {
+                println!("Redeemed share {} (no value in projection)", resp.share_id);
+            }
+            Ok(())
+        }
+        Some(("ls" | "list", _)) => {
+            let shares = remote.list_member_shares().await?;
+            let values: Vec<serde_json::Value> = shares
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "share_id": s.share_id,
+                        "vault_id": s.vault_id,
+                        "domain": format!("{:?}", s.domain),
+                        "item_id": s.item_id,
+                        "expires_at": s.expires_at,
+                    })
+                })
+                .collect();
+            emit(json, &values, |list| {
+                for s in list {
+                    println!(
+                        "{}\tvault={} domain={} item={} expires={}",
+                        s["share_id"], s["vault_id"], s["domain"], s["item_id"], s["expires_at"]
+                    );
+                }
+            })
+        }
+        _ => Err(CliError::InvalidArgs(
+            "unknown member-share subcommand".to_owned(),
+        )),
+    }
+}
+
+fn parse_id_arg(args: &ArgMatches, id: &str) -> Result<Id, CliError> {
+    let raw = required_str(args, id)?;
+    Id::parse_str(raw).map_err(|_| CliError::InvalidArgs(format!("invalid --{id} UUID")))
+}
+
+/// Handle `vaelguard version <ls|get|restore>`.
+pub async fn handle_version(
+    root: &ArgMatches,
+    sub: &ArgMatches,
+    json: bool,
+) -> Result<(), CliError> {
+    let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+    match sub.subcommand() {
+        Some(("ls" | "list", args)) => {
+            let name_or_id = required_str(args, "secret")?;
+            let out: Vec<VersionRowOut> = match &target {
+                TargetClient::Local(local) => {
+                    let row = resolve_local_secret(local, name_or_id).await?;
+                    local
+                        .list_secret_versions(row.id)
+                        .await?
+                        .into_iter()
+                        .map(|m| VersionRowOut {
+                            row_version: m.row_version,
+                            secret_type: m.secret_type,
+                            recorded_at: vaelguard_core::format_rfc3339_micros(m.recorded_at)
+                                .unwrap_or_default(),
+                        })
+                        .collect()
+                }
+                TargetClient::Remote(remote) => {
+                    let vault = resolve_remote_vault(remote, None).await?;
+                    let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
+                    remote
+                        .list_secret_versions(vault.id, summary.id)
+                        .await?
+                        .versions
+                        .into_iter()
+                        .map(|v| VersionRowOut {
+                            row_version: v.row_version,
+                            secret_type: v.secret_type,
+                            recorded_at: v.recorded_at,
+                        })
+                        .collect()
+                }
+            };
+            emit(json, &out, |list| {
+                for v in list {
+                    println!("v{}\t{}\t{}", v.row_version, v.secret_type, v.recorded_at);
+                }
+            })
+        }
+        Some(("get", args)) => {
+            let name_or_id = required_str(args, "secret")?;
+            let version_raw = required_str(args, "version")?;
+            let version = parse_row_version(version_raw)?;
+            let view = reveal_view(&target, name_or_id, Some(version)).await?;
+            write_raw_stdout(view.value.expose())
+        }
+        Some(("restore", args)) => {
+            let name_or_id = required_str(args, "secret")?;
+            let version_raw = required_str(args, "version")?;
+            let version = parse_row_version(version_raw)?;
+            let expected = args.get_one::<u64>("expected-row-version").copied();
+            match &target {
+                TargetClient::Local(local) => {
+                    let row = resolve_local_secret(local, name_or_id).await?;
+                    let exp = expected.unwrap_or(row.row_version);
+                    let new_version = local.restore_secret_version(row.id, version, exp).await?;
+                    emit(
+                        json,
+                        &serde_json::json!({"secret_id": row.id, "row_version": new_version}),
+                        |_| println!("Restored secret {} to row_version={new_version}", row.id),
+                    )
+                }
+                TargetClient::Remote(remote) => {
+                    let vault = resolve_remote_vault(remote, None).await?;
+                    let summary = resolve_remote_secret(remote, vault.id, name_or_id).await?;
+                    let resp = remote
+                        .restore_secret_version(vault.id, summary.id, version, expected)
+                        .await?;
+                    emit(
+                        json,
+                        &serde_json::json!({"secret_id": summary.id, "sync_seq": resp.sync_seq}),
+                        |_| {
+                            println!(
+                                "Restored secret {} (sync_seq={})",
+                                summary.id, resp.sync_seq
+                            );
+                        },
+                    )
+                }
+            }
+        }
+        _ => Err(CliError::InvalidArgs(
+            "unknown version subcommand".to_owned(),
+        )),
+    }
+}
+
+/// Handle `vaelguard resolve <vg://(<vault>|~<mount>)/<key>[#<selector>]>`.
 pub async fn handle_resolve(
     root: &ArgMatches,
     sub: &ArgMatches,
@@ -1399,370 +2534,6 @@ pub async fn handle_resolve(
     }
 }
 
-async fn handle_list(
-    target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    args: &ArgMatches,
-    json: bool,
-) -> Result<(), CliError> {
-    let include_deleted = args.get_flag("include-deleted");
-    let query = args.get_one::<String>("query").map(String::as_str);
-    let secrets = match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            local
-                .list_secrets(vault.id, Some(kind), include_deleted, query)
-                .await?
-        }
-        TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-            remote
-                .list_by_kind(&vault_ref, kind, include_deleted, query)
-                .await?
-        }
-    };
-    emit(json, &secrets, |list| {
-        for secret in list {
-            println!(
-                "{}\t{}\t{}\tv{}\trow={}",
-                secret.id,
-                secret.path,
-                secret.title.as_deref().unwrap_or(""),
-                secret.current_version_num,
-                secret.row_version
-            );
-        }
-    })
-}
-
-fn is_bundle_or_passphrase_import(file: &std::path::Path, args: &ArgMatches) -> bool {
-    let has_pp_flags = args.contains_id("passphrase-secret")
-        || args.contains_id("passphrase")
-        || args.contains_id("passphrase-env")
-        || args.get_flag("passphrase-stdin");
-    let is_pfx_ext = file
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("pfx") || e.eq_ignore_ascii_case("p12"));
-    has_pp_flags || is_pfx_ext
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn import_local_bundle(
-    local: &LocalVaultClient,
-    root: &ArgMatches,
-    args: &ArgMatches,
-    file: &std::path::Path,
-    path_opt: Option<&str>,
-    title_opt: Option<&str>,
-    group_opt: Option<&str>,
-    usage_hint: Option<KeyUsage>,
-    json: bool,
-) -> Result<(), CliError> {
-    let raw = read_bounded_regular_file(file, MAX_CRYPTO_FILE_BYTES, "key/certificate bundle")?;
-    let vault = resolve_local_vault(root, local).await?;
-    let folder_id = if let Some(g_raw) = group_opt {
-        Some(resolve_local_group(local, vault.id, g_raw).await?.id)
-    } else {
-        None
-    };
-    let entry_title = derive_entry_title_from_args(path_opt, title_opt)?;
-    let pp_source = resolve_import_passphrase_source(local, vault.id, args).await?;
-    let outcome = local
-        .import_key_or_cert_bundle(
-            vault.id,
-            folder_id,
-            &entry_title,
-            &raw,
-            usage_hint,
-            pp_source,
-            Vec::new(),
-            None,
-        )
-        .await?;
-    let out = ImportBundleOut::from(outcome);
-    emit_import_bundle_out(json, &out)
-}
-
-/// Handle `vaelguard link <ls|add|rm>`.
-pub async fn handle_link(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
-    let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-    match sub.subcommand() {
-        Some(("ls", args)) => handle_link_ls(&target, root, args, json).await,
-        Some(("add", args)) => handle_link_add(&target, root, args, json).await,
-        Some(("rm", args)) => handle_link_rm(&target, root, args, json).await,
-        _ => Err(CliError::InvalidArgs("unknown link subcommand".to_owned())),
-    }
-}
-
-async fn handle_link_ls(
-    target: &TargetClient,
-    root: &ArgMatches,
-    args: &ArgMatches,
-    json: bool,
-) -> Result<(), CliError> {
-    let entry_opt = args.get_one::<String>("entry").map(String::as_str);
-    let links: Vec<SecretLinkDto> = match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let secret_id = match entry_opt {
-                Some(r) => Some(
-                    resolve_any_local_secret(local, vault.id, r, None)
-                        .await?
-                        .secret
-                        .id,
-                ),
-                None => None,
-            };
-            let rows = local.list_links(vault.id, secret_id).await?;
-            let mut out = Vec::with_capacity(rows.len());
-            for l in rows {
-                out.push(SecretLinkDto {
-                    link_kind: l.link_kind,
-                    source_id: l.source_id,
-                    source_kind: l.source_kind,
-                    target_id: l.target_id,
-                    target_kind: l.target_kind,
-                    created_at: format_rfc3339_micros(l.created_at)?,
-                });
-            }
-            out
-        }
-        TargetClient::Remote(remote) => {
-            let vault =
-                resolve_remote_vault(remote, root.get_one::<String>("vault").map(String::as_str))
-                    .await?;
-            let secret_id = match entry_opt {
-                Some(r) => {
-                    let items = remote.list_items(vault.id, None, false, Some(r)).await?;
-                    Some(find_remote_secret(&items, r)?.id)
-                }
-                None => None,
-            };
-            remote.list_links(vault.id, secret_id).await?
-        }
-    };
-    emit(json, &links, |list| {
-        if list.is_empty() {
-            println!("No secret links.");
-        } else {
-            for l in list {
-                println!(
-                    "{}\t{}:{}\t->\t{}:{}",
-                    l.link_kind.as_str(),
-                    l.source_kind.as_str(),
-                    l.source_id,
-                    l.target_kind.as_str(),
-                    l.target_id
-                );
-            }
-        }
-    })
-}
-
-async fn handle_link_add(
-    target: &TargetClient,
-    root: &ArgMatches,
-    args: &ArgMatches,
-    json: bool,
-) -> Result<(), CliError> {
-    let link_kind = parse_secret_link_kind(required_str(args, "kind")?)?;
-    let src_ref = required_str(args, "source")?;
-    let dst_ref = required_str(args, "target")?;
-    let dto = match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let src = resolve_any_local_secret(local, vault.id, src_ref, None).await?;
-            let dst = resolve_any_local_secret(local, vault.id, dst_ref, None).await?;
-            let l = local
-                .create_link(
-                    vault.id,
-                    link_kind,
-                    src.secret.id,
-                    src.secret.secret_kind,
-                    dst.secret.id,
-                    dst.secret.secret_kind,
-                )
-                .await?;
-            SecretLinkDto {
-                link_kind: l.link_kind,
-                source_id: l.source_id,
-                source_kind: l.source_kind,
-                target_id: l.target_id,
-                target_kind: l.target_kind,
-                created_at: format_rfc3339_micros(l.created_at)?,
-            }
-        }
-        TargetClient::Remote(remote) => {
-            let vault =
-                resolve_remote_vault(remote, root.get_one::<String>("vault").map(String::as_str))
-                    .await?;
-            let items = remote.list_items(vault.id, None, false, None).await?;
-            let src = find_remote_secret(&items, src_ref)?;
-            let dst = find_remote_secret(&items, dst_ref)?;
-            remote
-                .create_link(
-                    vault.id,
-                    &CreateSecretLinkRequestDto {
-                        link_kind,
-                        source_id: src.id,
-                        source_kind: src.secret_kind,
-                        target_id: dst.id,
-                        target_kind: dst.secret_kind,
-                    },
-                )
-                .await?
-        }
-    };
-    emit(json, &dto, |l| {
-        println!(
-            "Linked {} {} -> {}",
-            l.link_kind.as_str(),
-            l.source_id,
-            l.target_id
-        );
-    })
-}
-
-async fn handle_link_rm(
-    target: &TargetClient,
-    root: &ArgMatches,
-    args: &ArgMatches,
-    json: bool,
-) -> Result<(), CliError> {
-    let link_kind = parse_secret_link_kind(required_str(args, "kind")?)?;
-    let src_ref = required_str(args, "source")?;
-    let dst_ref = required_str(args, "target")?;
-    let out = match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let src = resolve_any_local_secret(local, vault.id, src_ref, None).await?;
-            let dst = resolve_any_local_secret(local, vault.id, dst_ref, None).await?;
-            let sync_seq = local
-                .delete_link(vault.id, link_kind, src.secret.id, dst.secret.id)
-                .await?;
-            DeleteLinkOut {
-                link_kind,
-                source_id: src.secret.id,
-                target_id: dst.secret.id,
-                sync_seq,
-            }
-        }
-        TargetClient::Remote(remote) => {
-            let vault =
-                resolve_remote_vault(remote, root.get_one::<String>("vault").map(String::as_str))
-                    .await?;
-            let links = remote.list_links(vault.id, None).await?;
-            let items = remote.list_items(vault.id, None, false, None).await?;
-            let src_id = find_remote_secret(&items, src_ref)?.id;
-            let dst_id = find_remote_secret(&items, dst_ref)?.id;
-            let link_dto = links
-                .into_iter()
-                .find(|l| {
-                    l.link_kind == link_kind && l.source_id == src_id && l.target_id == dst_id
-                })
-                .ok_or(CliError::Client(ClientError::NotFound))?;
-            let SyncSeqResponseDto { sync_seq } = remote.delete_link(vault.id, &link_dto).await?;
-            DeleteLinkOut {
-                link_kind,
-                source_id: src_id,
-                target_id: dst_id,
-                sync_seq,
-            }
-        }
-    };
-    emit(json, &out, |v| {
-        println!(
-            "Removed link {} {} -> {} (sync_seq={})",
-            v.link_kind.as_str(),
-            v.source_id,
-            v.target_id,
-            v.sync_seq
-        );
-    })
-}
-
-fn find_remote_secret<'a>(
-    items: &'a [SecretSummaryDto],
-    target_ref: &str,
-) -> Result<&'a SecretSummaryDto, CliError> {
-    items
-        .iter()
-        .find(|s| s.path == target_ref || s.id.to_string() == target_ref)
-        .ok_or(CliError::Client(ClientError::NotFound))
-}
-
-async fn resolve_target_path_and_folder(
-    target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    path_opt: Option<&str>,
-    title_opt: Option<String>,
-    group_opt: Option<&str>,
-) -> Result<(Option<Id>, String, Option<String>), CliError> {
-    match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let folder_id = match group_opt {
-                Some(g) => Some(resolve_local_group(local, vault.id, g).await?.id),
-                None => None,
-            };
-            match (path_opt, title_opt) {
-                (Some(p), t) => {
-                    let parsed = VaultPath::parse(p)?;
-                    Ok((folder_id, parsed.as_str().to_owned(), t))
-                }
-                (None, Some(t)) => {
-                    let derived = local
-                        .derive_unique_path(vault.id, folder_id, kind, &t)
-                        .await?;
-                    Ok((folder_id, derived.as_str().to_owned(), Some(t)))
-                }
-                (None, None) => Err(CliError::InvalidArgs(
-                    "specify a PATH positional argument or --title".to_owned(),
-                )),
-            }
-        }
-        TargetClient::Remote(_) => {
-            if group_opt.is_some() {
-                return Err(CliError::InvalidArgs(
-                    "--group path derivation is supported in local mode; specify explicit PATH for remote"
-                        .to_owned(),
-                ));
-            }
-            let p = path_opt.ok_or_else(|| {
-                CliError::InvalidArgs(
-                    "PATH positional argument is required in remote mode".to_owned(),
-                )
-            })?;
-            Ok((None, p.to_owned(), title_opt))
-        }
-    }
-}
-
-fn derive_entry_title_from_args(
-    path_opt: Option<&str>,
-    title_opt: Option<&str>,
-) -> Result<String, CliError> {
-    if let Some(t) = title_opt
-        && !t.trim().is_empty()
-    {
-        return Ok(t.to_owned());
-    }
-    if let Some(p) = path_opt
-        && !p.trim().is_empty()
-    {
-        let last_seg = p.trim_matches('/').rsplit('/').next().unwrap_or(p);
-        if !last_seg.is_empty() {
-            return Ok(last_seg.to_owned());
-        }
-    }
-    Err(CliError::InvalidArgs(
-        "specify --title or a PATH positional argument".to_owned(),
-    ))
-}
-
 fn read_optional_passphrase(args: &ArgMatches) -> Result<Option<SecretText>, CliError> {
     let pp_literal = args.get_one::<String>("passphrase");
     let pp_env = args.get_one::<String>("passphrase-env");
@@ -1785,380 +2556,6 @@ fn read_optional_passphrase(args: &ArgMatches) -> Result<Option<SecretText>, Cli
         return Ok(Some(read_stdin_text(true, MAX_PASSWORD_STDIN_BYTES)?));
     }
     Ok(None)
-}
-
-async fn resolve_import_passphrase_source(
-    local: &LocalVaultClient,
-    vault_id: Id,
-    args: &ArgMatches,
-) -> Result<ImportPassphraseSource, CliError> {
-    let secret_ref = args
-        .get_one::<String>("passphrase-secret")
-        .map(String::as_str);
-    let explicit = read_optional_passphrase(args)?;
-    match (secret_ref, explicit) {
-        (Some(sref), Some(override_pp)) => {
-            let detail =
-                resolve_local_secret(local, vault_id, VaultSecretKind::Secret, sref).await?;
-            Ok(ImportPassphraseSource::LinkedSecretWithOverride {
-                secret_id: detail.secret.id,
-                override_passphrase: override_pp,
-            })
-        }
-        (Some(sref), None) => {
-            let detail =
-                resolve_local_secret(local, vault_id, VaultSecretKind::Secret, sref).await?;
-            Ok(ImportPassphraseSource::LinkedSecret {
-                secret_id: detail.secret.id,
-            })
-        }
-        (None, Some(pp)) => Ok(ImportPassphraseSource::ExplicitNew { passphrase: pp }),
-        (None, None) => Ok(ImportPassphraseSource::None),
-    }
-}
-
-fn emit_import_bundle_out(json: bool, out: &ImportBundleOut) -> Result<(), CliError> {
-    emit(json, out, |v| {
-        if let Some(ref cert) = v.certificate {
-            println!("Imported cert {} (path={})", cert.id, cert.path);
-        }
-        if let Some(ref key) = v.key {
-            println!("Imported key {} (path={})", key.id, key.path);
-        }
-        if let Some(ref pp) = v.passphrase_secret {
-            println!("  passphrase secret: {} (path={})", pp.id, pp.path);
-        } else if let Some(pp_id) = v.linked_passphrase_secret_id {
-            println!("  linked passphrase secret: {pp_id}");
-        }
-    })
-}
-
-async fn handle_get(
-    target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    args: &ArgMatches,
-    json: bool,
-) -> Result<(), CliError> {
-    let name_or_id = required_str(args, "name-or-id")?;
-    let detail = match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            resolve_local_secret(local, vault.id, kind, name_or_id).await?
-        }
-        TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-            remote
-                .get_by_name_or_id(&vault_ref, kind, name_or_id)
-                .await?
-        }
-    };
-    emit(json, &detail, |d| {
-        println!(
-            "id={} kind={} path={} version={} row_version={}",
-            d.secret.id,
-            d.secret.secret_kind.as_str(),
-            d.secret.path,
-            d.secret.current_version_num,
-            d.secret.row_version
-        );
-        if let Some(ref km) = d.key_meta {
-            println!(
-                "key: usage={} kind={} visibility={} alg={} fp={} revoked={}",
-                km.key_usage.as_str(),
-                d.secret.key_kind.map_or("legacy", |k| k.as_str()),
-                km.visibility.as_str(),
-                km.algorithm,
-                km.fingerprint,
-                km.revoked_at.as_deref().unwrap_or("no")
-            );
-        }
-        if let Some(ref cm) = d.cert_meta {
-            println!(
-                "cert: encoding={} subject={} issuer={} serial={} fp={}",
-                cm.encoding.as_str(),
-                cm.subject,
-                cm.issuer,
-                cm.serial,
-                cm.fingerprint
-            );
-        }
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn upsert_secret(
-    target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    folder_id: Option<Id>,
-    path: &str,
-    title: Option<String>,
-    payload: VaultPayloadDto,
-    key_meta: Option<KeyMetaInputDto>,
-    cert_meta: Option<CertMetaInputDto>,
-) -> Result<SecretSummaryDto, CliError> {
-    match target {
-        TargetClient::Local(local) => {
-            upsert_local_secret(
-                local, root, kind, folder_id, path, title, payload, key_meta, cert_meta,
-            )
-            .await
-        }
-        TargetClient::Remote(remote) => {
-            upsert_remote_secret(
-                remote, root, kind, path, title, payload, key_meta, cert_meta,
-            )
-            .await
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn upsert_local_secret(
-    local: &LocalVaultClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    folder_id: Option<Id>,
-    path: &str,
-    title: Option<String>,
-    payload: VaultPayloadDto,
-    key_meta: Option<KeyMetaInputDto>,
-    cert_meta: Option<CertMetaInputDto>,
-) -> Result<SecretSummaryDto, CliError> {
-    let vault = resolve_local_vault(root, local).await?;
-    let parsed_path = VaultPath::parse(path)?;
-    match local
-        .store()
-        .get_secret_by_path(local.tenant_id(), vault.id, kind, &parsed_path)
-        .await
-    {
-        Ok(existing) => {
-            let detail = local.get_secret(vault.id, existing.id).await?;
-            let merged_title = title.or(detail.secret.title);
-            let target_folder = folder_id.or(existing.folder_id);
-            Ok(local
-                .update_secret(
-                    vault.id,
-                    existing.id,
-                    UpdateSecretRequestDto {
-                        expected_row_version: existing.row_version,
-                        version_id: None,
-                        path: path.to_owned(),
-                        folder_id: target_folder,
-                        title: merged_title,
-                        tags: detail.secret.tags,
-                        summary: detail.secret.summary,
-                        payload: Some(payload),
-                        inner_ciphertext: None,
-                        inner_metadata_cipher: None,
-                        dek_id: None,
-                        dek_epoch: None,
-                        key_meta,
-                        cert_meta,
-                        login_index: Vec::new(),
-                    },
-                )
-                .await?)
-        }
-        Err(StoreError::NotFound) => Ok(local
-            .create_secret(
-                vault.id,
-                CreateSecretRequestDto {
-                    id: None,
-                    version_id: None,
-                    secret_kind: kind,
-                    path: path.to_owned(),
-                    folder_id,
-                    title,
-                    tags: Vec::new(),
-                    summary: None,
-                    disabled: false,
-                    expires_at: None,
-                    payload: Some(payload),
-                    inner_ciphertext: None,
-                    inner_metadata_cipher: None,
-                    dek_id: None,
-                    dek_epoch: None,
-                    key_meta,
-                    cert_meta,
-                    login_index: Vec::new(),
-                },
-            )
-            .await?),
-        Err(e) => Err(e.into()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn upsert_remote_secret(
-    remote: &RemoteClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    path: &str,
-    title: Option<String>,
-    payload: VaultPayloadDto,
-    key_meta: Option<KeyMetaInputDto>,
-    cert_meta: Option<CertMetaInputDto>,
-) -> Result<SecretSummaryDto, CliError> {
-    let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-    // A missing typed path can deliberately return 403 to entry-scoped callers.
-    // Use the permission-filtered metadata listing to choose create vs update;
-    // never reinterpret a denied lookup as NotFound.
-    let existing = remote
-        .list_by_kind(&vault_ref, kind, false, Some(path))
-        .await?
-        .into_iter()
-        .find(|entry| entry.path == path);
-    let lookup = if let Some(existing) = existing {
-        remote
-            .get_by_name_or_id(&vault_ref, kind, &existing.id.to_string())
-            .await
-    } else {
-        Err(ClientError::NotFound)
-    };
-    match lookup {
-        Ok(detail) => {
-            let merged_title = title.or(detail.secret.title);
-            Ok(remote
-                .update_by_name_or_id(
-                    &vault_ref,
-                    kind,
-                    path,
-                    &UpdateSecretRequestDto {
-                        expected_row_version: detail.secret.row_version,
-                        version_id: None,
-                        path: path.to_owned(),
-                        folder_id: detail.secret.folder_id,
-                        title: merged_title,
-                        tags: detail.secret.tags,
-                        summary: detail.secret.summary,
-                        payload: Some(payload),
-                        inner_ciphertext: None,
-                        inner_metadata_cipher: None,
-                        dek_id: None,
-                        dek_epoch: None,
-                        key_meta,
-                        cert_meta,
-                        login_index: Vec::new(),
-                    },
-                )
-                .await?)
-        }
-        Err(ClientError::NotFound) => Ok(remote
-            .create_by_kind(
-                &vault_ref,
-                kind,
-                &CreateSecretRequestDto {
-                    id: None,
-                    version_id: None,
-                    secret_kind: kind,
-                    path: path.to_owned(),
-                    folder_id: None,
-                    title,
-                    tags: Vec::new(),
-                    summary: None,
-                    disabled: false,
-                    expires_at: None,
-                    payload: Some(payload),
-                    inner_ciphertext: None,
-                    inner_metadata_cipher: None,
-                    dek_id: None,
-                    dek_epoch: None,
-                    key_meta,
-                    cert_meta,
-                    login_index: Vec::new(),
-                },
-            )
-            .await?),
-        Err(e) => Err(e.into()),
-    }
-}
-
-async fn reveal_payload(
-    target: &TargetClient,
-    root: &ArgMatches,
-    kind: VaultSecretKind,
-    name_or_id: &str,
-    version: Option<&str>,
-) -> Result<VaultPayloadDto, CliError> {
-    match target {
-        TargetClient::Local(local) => {
-            let vault = resolve_local_vault(root, local).await?;
-            let detail = resolve_local_secret(local, vault.id, kind, name_or_id).await?;
-            let ver_num = parse_local_version(local, vault.id, detail.secret.id, version).await?;
-            Ok(local
-                .reveal_secret(vault.id, detail.secret.id, ver_num)
-                .await?)
-        }
-        TargetClient::Remote(remote) => {
-            let vault_ref = resolve_remote_vault_ref(root, remote).await?;
-            let resp = match version {
-                Some(ver) => {
-                    remote
-                        .reveal_version(&vault_ref, kind, name_or_id, ver)
-                        .await?
-                }
-                None => {
-                    remote
-                        .reveal_by_name_or_id(&vault_ref, kind, name_or_id, None)
-                        .await?
-                }
-            };
-            match resp {
-                RevealSecretResponseDto::ServerSealed { payload, .. } => Ok(payload),
-                RevealSecretResponseDto::ClientE2eeDouble { .. } => Err(CliError::InvalidArgs(
-                    "client_e2ee_double secrets require client vault DEK".to_owned(),
-                )),
-            }
-        }
-    }
-}
-
-async fn parse_local_version(
-    local: &LocalVaultClient,
-    vault_id: Id,
-    secret_id: Id,
-    version: Option<&str>,
-) -> Result<Option<u64>, CliError> {
-    let Some(raw) = version else {
-        return Ok(None);
-    };
-    if raw.eq_ignore_ascii_case("latest") {
-        return Ok(None);
-    }
-    if let Ok(num) = raw.parse::<u64>() {
-        if num == 0 {
-            return Err(CliError::InvalidArgs(
-                "version number must be >= 1".to_owned(),
-            ));
-        }
-        return Ok(Some(num));
-    }
-    if let Ok(ver_id) = Id::parse_str(raw) {
-        let versions = local.list_secret_versions(vault_id, secret_id).await?;
-        let found = versions
-            .into_iter()
-            .find(|v| v.id == ver_id)
-            .ok_or(CliError::Client(ClientError::NotFound))?;
-        return Ok(Some(found.version_num));
-    }
-    Err(CliError::InvalidArgs(format!(
-        "invalid --version '{raw}'; expected integer, 'latest', or UUID"
-    )))
-}
-
-fn emit_secret_summary(json: bool, summary: &SecretSummaryDto) -> Result<(), CliError> {
-    emit(json, summary, |s| {
-        println!(
-            "Saved {} {} (path={}, v{}, row_version={})",
-            s.secret_kind.as_str(),
-            s.id,
-            s.path,
-            s.current_version_num,
-            s.row_version
-        );
-    })
 }
 
 fn required_str<'a>(args: &'a ArgMatches, id: &str) -> Result<&'a str, CliError> {

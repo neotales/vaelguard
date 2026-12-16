@@ -9,22 +9,12 @@ use vaelguard::error::CliError;
 use vaelguard::fs_safe::ensure_existing_local_db_file;
 use vaelguard_client::{
     ClientError, DbProfile, DetectedContainer, InitVgdbOptions, LocalVaultClient,
-    OsKeyringProvider as _, SystemKeyringProvider, VgdbContainerMode, YkmanCliProvider,
-    YubiKeyProvider as _, default_vgdb_path, read_vgdb1_header_unverified, save_config,
-    sniff_container_format, store_unlock_password_in_keyring, upsert_slot_factor_hint,
-    validate_config_path,
+    OsKeyringProvider as _, SystemKeyringProvider, VgdbContainerMode, default_vgdb_path,
+    read_vgdb1_header_unverified, save_config, sniff_container_format,
+    store_unlock_password_in_keyring, validate_config_path,
 };
-use vaelguard_core::{
-    ActorKind, AuditOutcome, Id, KeyBytes, KeyStatus, LocalFactorKind, SecretBytes, StoreKind,
-    Timestamp, VaultAuditInput, VaultKind, VaultLocalUnlockSlot, VaultSlug, VaultStore as _,
-    floor_micros,
-};
-use vaelguard_seal::{
-    CipherId, FactorManifest, LocalFactorDescriptor, LocalFactorInput, LocalPasswordParams,
-    MAX_LOCAL_FACTORS, Vgdb1CipherSuite, seal_local_mk_with_manifest, yubikey_domain_challenge,
-};
-use vaelguard_store::sqlite::{OpenOptions, open_with_options};
-use zeroize::Zeroizing;
+use vaelguard_core::{Id, SecretBytes, VaultSlug};
+use vaelguard_seal::{LocalPasswordParams, Vgdb1CipherSuite};
 
 use crate::commands::{
     SlotOverride, archive_merge, ensure_local_only, load_config_strict, open_local,
@@ -38,8 +28,9 @@ struct InitOut {
     alias: String,
     db_path: String,
     active_vault: String,
-    tenant_id: Id,
-    slot_id: Id,
+    scope_id: Id,
+    vault_id: Id,
+    slot_id: Option<Id>,
     slot_label: String,
     keyring_cached: bool,
     is_vgdb1: bool,
@@ -155,6 +146,14 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
                 "--yubikey-slot must be 1 or 2".to_owned(),
             ));
         }
+        // Mark 2 init cannot enroll a hardware YubiKeyChallenge factor: the
+        // domain-bound challenge depends on the slot manifest created during
+        // sealing. YubiKey slots enrolled by other means still unlock through
+        // provider discovery; initialize with software factors instead.
+        return Err(CliError::InvalidArgs(
+            "--yubikey-slot enrollment at init is not supported in Mark 2; initialize with --password-env/--keyfile/--fido2-prf-env factors"
+                .to_owned(),
+        ));
     }
     if fips && suite_opt == Some(Vgdb1CipherSuite::XChaCha20Poly1305) {
         return Err(CliError::Client(ClientError::FipsDisallowed(
@@ -173,7 +172,7 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     }
 
     let owned = collect_unlock_factors(root, true, true, &UnlockPasswordOverride::UseGlobalFlags)?;
-    let password_copy = owned.iter().find_map(|f| match f {
+    let password_copy: Option<SecretBytes> = owned.iter().find_map(|f| match f {
         OwnedFactor::Password(pw) => Some(SecretBytes::from_slice(pw.expose())),
         _ => None,
     });
@@ -212,34 +211,20 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
     };
 
     let existed_before = db_path.exists();
-    let client = if let Some(yk_slot) = yk_slot_opt {
-        init_vgdb_with_yubikey(
-            &db_path,
-            trimmed_label,
-            &owned,
-            yk_slot,
-            LocalPasswordParams::default(),
-            litestream,
-            plain_sqlite,
-            suite_opt,
-        )
-        .await?
-    } else {
-        let inputs: Vec<_> = owned.iter().map(OwnedFactor::as_input).collect();
-        LocalVaultClient::init_vgdb_with_options(
-            &db_path,
-            trimmed_label,
-            &inputs,
-            LocalPasswordParams::default(),
-            InitVgdbOptions {
-                container,
-                cipher_suite: suite_opt,
-                litestream_managed: litestream,
-                ..InitVgdbOptions::default()
-            },
-        )
-        .await?
-    };
+    let inputs: Vec<_> = owned.iter().map(OwnedFactor::as_input).collect();
+    let client = LocalVaultClient::init_vgdb_with_options(
+        &db_path,
+        trimmed_label,
+        &inputs,
+        LocalPasswordParams::default(),
+        InitVgdbOptions {
+            container,
+            cipher_suite: suite_opt,
+            litestream_managed: litestream,
+            ..InitVgdbOptions::default()
+        },
+    )
+    .await?;
 
     let mut keyring_cached = false;
     if want_keyring_cache {
@@ -247,8 +232,10 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             .as_ref()
             .expect("pre-validated password_copy for --keyring");
         let kr = SystemKeyringProvider::new();
-        if let Err(err) =
-            store_unlock_password_in_keyring(&client, client.active_slot_id(), &kr, pw).await
+        let slot_for_keyring = client.active_slot_id().ok_or_else(|| {
+            CliError::InvalidArgs("initialized client has no active unlock slot".to_owned())
+        })?;
+        if let Err(err) = store_unlock_password_in_keyring(&client, slot_for_keyring, &kr, pw).await
         {
             drop(client);
             if !existed_before {
@@ -275,7 +262,8 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
         alias,
         db_path: db_path.display().to_string(),
         active_vault: "default".to_owned(),
-        tenant_id: client.tenant_id(),
+        scope_id: client.scope_id(),
+        vault_id: client.vault_id(),
         slot_id: client.active_slot_id(),
         slot_label: trimmed_label.to_owned(),
         keyring_cached,
@@ -288,195 +276,12 @@ pub async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Re
             v.db_path,
             v.alias,
             v.active_vault,
-            v.slot_id,
+            v.slot_id
+                .map_or_else(|| "n/a".to_owned(), |id| id.to_string()),
             if v.is_vgdb1 { "vgdb1" } else { "sqlite" },
             if v.fips_mode { ", fips=true" } else { "" }
         );
     })
-}
-
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-async fn init_vgdb_with_yubikey(
-    db_path: &Path,
-    slot_label: &str,
-    owned: &[OwnedFactor],
-    yk_slot: u8,
-    password_params: LocalPasswordParams,
-    litestream_managed: bool,
-    plain_sqlite: bool,
-    suite_opt: Option<Vgdb1CipherSuite>,
-) -> Result<LocalVaultClient, CliError> {
-    if owned.len() + 1 > MAX_LOCAL_FACTORS {
-        return Err(CliError::InvalidArgs(format!(
-            "at most {MAX_LOCAL_FACTORS} unlock factors are supported"
-        )));
-    }
-    let slot_id = Id::now_v7();
-    let db_id = *slot_id.as_bytes();
-    let yk_idx = owned.len();
-    let yk_idx_u8 =
-        u8::try_from(yk_idx).map_err(|_| CliError::InvalidArgs("too many factors".to_owned()))?;
-
-    let mut manifest_challenge = [0u8; 32];
-    getrandom::fill(&mut manifest_challenge).map_err(|_| CliError::Io("rng failure".to_owned()))?;
-    let domain_chal = yubikey_domain_challenge(&db_id, slot_id, yk_idx, &manifest_challenge)?;
-
-    // Invoke hardware YubiKey BEFORE creating any file on disk.
-    let yk = YkmanCliProvider::new();
-    let yk_resp = yk.challenge_response(yk_slot, &domain_chal).await?;
-
-    let mut mk_raw = Zeroizing::new([0u8; 32]);
-    getrandom::fill(&mut *mk_raw).map_err(|_| CliError::Io("rng failure".to_owned()))?;
-    let local_mk = KeyBytes::from_zeroizing(mk_raw);
-
-    let mut descriptors = Vec::with_capacity(owned.len() + 1);
-    for factor in owned {
-        let mut salt = [0u8; 32];
-        getrandom::fill(&mut salt).map_err(|_| CliError::Io("rng failure".to_owned()))?;
-        let desc = match factor {
-            OwnedFactor::Password(_) => LocalFactorDescriptor::Password {
-                mem_kib: password_params.mem_kib,
-                time: password_params.time,
-                parallelism: password_params.parallelism,
-                salt,
-            },
-            OwnedFactor::KeyFilePath(_) => LocalFactorDescriptor::KeyFile { salt },
-            OwnedFactor::Fido2Prf(_) => LocalFactorDescriptor::Fido2HmacSecret { salt },
-            OwnedFactor::OsKeyring(_) => LocalFactorDescriptor::OsKeyring { salt },
-            OwnedFactor::Recovery(_) => LocalFactorDescriptor::Recovery { salt },
-        };
-        descriptors.push(desc);
-    }
-    descriptors.push(LocalFactorDescriptor::YubiKeyChallenge {
-        slot: yk_slot,
-        challenge: manifest_challenge,
-    });
-    let manifest = FactorManifest { descriptors };
-
-    let mut inputs: Vec<LocalFactorInput<'_>> = owned.iter().map(OwnedFactor::as_input).collect();
-    inputs.push(LocalFactorInput::YubiKeyResponse(&yk_resp));
-
-    let (factor_manifest, wrapped_local_mk) = seal_local_mk_with_manifest(
-        &db_id,
-        slot_id,
-        1,
-        &local_mk,
-        &manifest,
-        &inputs,
-        CipherId::XChaCha20Poly1305,
-    )?;
-
-    let existed_before = db_path.exists();
-    let store = open_with_options(
-        db_path,
-        OpenOptions {
-            store_kind: StoreKind::LocalSingleUser,
-            litestream_managed,
-            ..OpenOptions::default()
-        },
-    )
-    .await?;
-    let init_res = async {
-        if !store.list_local_unlock_slots().await?.is_empty() {
-            return Err(CliError::Client(ClientError::Conflict));
-        }
-
-        let now = floor_micros(Timestamp::now_utc())?;
-        store
-            .create_local_unlock_slot(&VaultLocalUnlockSlot {
-                id: slot_id,
-                slot_label: slot_label.to_owned(),
-                factor_manifest,
-                wrapped_local_mk,
-                status: KeyStatus::Active,
-                created_at: now,
-                updated_at: now,
-                revoked_at: None,
-                row_version: 1,
-            })
-            .await?;
-        store
-            .append_audit(VaultAuditInput {
-                id: Id::now_v7(),
-                tenant_id: Some(slot_id),
-                vault_id: None,
-                actor_kind: ActorKind::User,
-                actor_id: Some(slot_id),
-                token_id: None,
-                action: "local.init".to_owned(),
-                subject_kind: Some("local_unlock_slot".to_owned()),
-                subject_id: Some(slot_id),
-                outcome: AuditOutcome::Ok,
-                ip: None,
-                user_agent: None,
-                detail_code: None,
-                created_at: now,
-            })
-            .await?;
-        Ok(())
-    }
-    .await;
-    drop(store);
-    if let Err(err) = init_res {
-        if !existed_before {
-            let _ = std::fs::remove_file(db_path);
-        }
-        return Err(err);
-    }
-
-    let client =
-        LocalVaultClient::unlock(db_path, Some(slot_id), &inputs, litestream_managed).await?;
-    let finish_res = async {
-        upsert_slot_factor_hint(
-            &client,
-            slot_id,
-            yk_idx_u8,
-            LocalFactorKind::YubiKeyChallenge,
-            "{}",
-        )
-        .await?;
-        let _ = client
-            .create_vault("default", "Default", None, VaultKind::Personal)
-            .await?;
-        Ok::<(), CliError>(())
-    }
-    .await;
-    if let Err(err) = finish_res {
-        drop(client);
-        if !existed_before {
-            let _ = std::fs::remove_file(db_path);
-        }
-        return Err(err);
-    }
-    if !plain_sqlite && !litestream_managed {
-        drop(client);
-        let sealed = match LocalVaultClient::seal_plaintext_vgdb_with_options(
-            db_path,
-            Some(slot_id),
-            &inputs,
-            false,
-            suite_opt,
-            password_params,
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                if !existed_before {
-                    let _ = std::fs::remove_file(db_path);
-                    if let Some(name) = db_path.file_name().and_then(|n| n.to_str()) {
-                        let _ = std::fs::remove_file(db_path.with_file_name(format!("{name}-wal")));
-                        let _ = std::fs::remove_file(db_path.with_file_name(format!("{name}-shm")));
-                        let _ =
-                            std::fs::remove_file(db_path.with_file_name(format!(".{name}.lock")));
-                    }
-                }
-                return Err(err.into());
-            }
-        };
-        return Ok(sealed);
-    }
-    Ok(client)
 }
 
 /// Handle `vaelguard use <alias-or-vgdb-path> [vault]`.

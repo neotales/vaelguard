@@ -10,20 +10,15 @@ use clap::ArgMatches;
 use clap::parser::ValueSource;
 use serde::Serialize;
 use vaelguard::error::CliError;
-use vaelguard_client::{
-    ClientError, DotenvValue, extract_vg_field_from_payload, read_dotenv_file, sync_vault,
-};
-use vaelguard_core::{
-    Id, PayloadCodec, SecretBytes, Timestamp, VgUri, floor_micros, parse_rfc3339_micros,
-};
+use vaelguard_client::{ClientError, DotenvValue, read_dotenv_file, sync_vault};
+use vaelguard_core::{Id, SecretBytes, VgUri};
 use vaelguard_daemon::exec::{validate_extra_env_pair, validate_target_env_var};
 use vaelguard_daemon::protocol::AgentEnvBinding;
 use vaelguard_daemon::{DaemonClient, DaemonError, DaemonRequest, DaemonResponse};
 
 use crate::commands::{
-    LocalOrDaemon, SlotOverride, TargetClient, TargetMode, connect_remote, open_local,
-    open_local_or_daemon, open_target, resolve_local_db_context, resolve_remote_vault,
-    resolve_target_mode,
+    SlotOverride, TargetClient, TargetMode, connect_remote, local_vault_slug, open_local,
+    open_target, resolve_local_db_context, resolve_remote_vault, resolve_target_mode,
 };
 use crate::factors::{UnlockPasswordOverride, read_env_secret_text};
 use crate::output::emit;
@@ -53,7 +48,6 @@ fn emit_exec_json(
 
 #[derive(Serialize)]
 struct SyncConflictOut {
-    secret_kind: String,
     path: String,
     conflict_path: String,
 }
@@ -99,16 +93,20 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
     .await?;
     let remote = connect_remote(root, true)?;
 
-    let local_vault = if let Ok(id) = Id::parse_str(local_vault_arg) {
-        local.get_vault(id).await?
-    } else {
-        local.get_vault_by_slug(local_vault_arg).await?
-    };
+    let local_slug = local_vault_slug(&local).await?;
+    if *local_vault_arg != local_slug
+        && Id::parse_str(local_vault_arg).ok() != Some(local.vault_id())
+    {
+        return Err(CliError::InvalidArgs(
+            "local databases hold exactly one vault; --local-vault must match its slug or UUID"
+                .to_owned(),
+        ));
+    }
     let remote_vault = resolve_remote_vault(&remote, Some(remote_vault_arg)).await?;
 
-    let report = sync_vault(&local, local_vault.id, &remote, remote_vault.id).await?;
+    let report = sync_vault(&local, &remote, remote_vault.id).await?;
     let out = SyncOut {
-        local_vault_id: local_vault.id,
+        local_vault_id: local.vault_id(),
         remote_vault_id: remote_vault.id,
         pulled: report.pulled,
         pushed: report.pushed,
@@ -116,7 +114,6 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
             .conflicts
             .into_iter()
             .map(|c| SyncConflictOut {
-                secret_kind: c.secret_kind.as_str().to_owned(),
                 path: c.path,
                 conflict_path: c.conflict_path,
             })
@@ -136,8 +133,8 @@ pub async fn handle_sync(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
         );
         for c in &r.conflicts {
             println!(
-                "  conflict ({}): {} -> preserved local copy at {}",
-                c.secret_kind, c.path, c.conflict_path
+                "  conflict: {} -> preserved local copy at {}",
+                c.path, c.conflict_path
             );
         }
     })
@@ -155,11 +152,6 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     let factor_env_vars = collect_factor_env_var_names(root, sub);
     let agent_mode = sub.contains_id("token-env");
 
-    // Precedence (last write wins):
-    // 1. Explicit -E / --env-file
-    // 2. Implicit positional .env files
-    // 3. Explicit -e / --env and -B / --bind (in CLI index order)
-    // 4. Implicit positional KEY=VALUE bindings
     let mut merged: BTreeMap<String, PendingValue> = BTreeMap::new();
 
     if let Some(explicit_files) = sub.get_many::<PathBuf>("env-file") {
@@ -175,7 +167,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     for spec in collect_ordered_explicit_env_specs(sub) {
         let (name, raw_val) = spec.split_once('=').ok_or_else(|| {
             CliError::InvalidArgs(
-                "-e/--env/-B/--bind must be in NAME=VALUE or NAME=vg://vault/kind/path[#field] format"
+                "-e/--env/-B/--bind must be in NAME=VALUE or NAME=vg://vault/key[#selector] format"
                     .to_owned(),
             )
         })?;
@@ -200,7 +192,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
             match val {
                 PendingValue::VgUri { uri, raw } => {
                     if first_vault_slug.is_none() {
-                        first_vault_slug = Some(uri.vault_slug.as_str().to_owned());
+                        first_vault_slug = Some(uri.authority().slug().to_owned());
                     }
                     bindings.push(AgentEnvBinding {
                         env_var,
@@ -290,123 +282,58 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
         };
     }
 
-    // Direct human mode: resolve vg:// bindings (if any) and retain literal SecretBytes without bare Strings.
+    // Direct mode: resolve vg:// bindings locally or remotely.
     let has_vg_uris = merged
         .values()
         .any(|v| matches!(v, PendingValue::VgUri { .. }));
     let mut resolved: Vec<(String, SecretBytes)> = Vec::with_capacity(merged.len());
 
     if has_vg_uris {
-        if resolve_target_mode(root)? == TargetMode::Local {
-            match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
-                LocalOrDaemon::Daemon {
-                    mut client,
-                    db_path,
-                } => {
-                    let now = floor_micros(Timestamp::now_utc())?;
-                    for (name, val) in merged {
-                        match val {
-                            PendingValue::Literal(sec) => {
-                                if sec.expose().contains(&0) {
-                                    return Err(CliError::InvalidArgs(format!(
-                                        "env var {name} contains NUL byte"
-                                    )));
-                                }
-                                resolved.push((name, sec));
+        match resolve_target_mode(root)? {
+            TargetMode::Local => {
+                let mut local = open_local(
+                    root,
+                    None,
+                    SlotOverride::FromGlobal,
+                    &UnlockPasswordOverride::UseGlobalFlags,
+                )
+                .await?;
+                for (name, val) in merged {
+                    match val {
+                        PendingValue::Literal(sec) => {
+                            check_no_nul(&name, &sec)?;
+                            resolved.push((name, sec));
+                        }
+                        PendingValue::VgUri { uri, .. } => {
+                            if uri.authority().is_mount() {
+                                return Err(CliError::Client(ClientError::Unsupported(
+                                    "remote mount vg:// URIs require --server",
+                                )));
                             }
-                            PendingValue::VgUri { uri, .. } => {
-                                let vault_slug = uri.vault_slug.as_str().to_owned();
-                                let detail = crate::commands::resolve_any_daemon_secret(
-                                    &mut client,
-                                    &db_path,
-                                    &vault_slug,
-                                    uri.path.as_str(),
-                                    Some(uri.kind),
-                                )
-                                .await?;
-                                if detail.secret.disabled {
-                                    return Err(CliError::Client(ClientError::Forbidden));
-                                }
-                                if let Some(ref exp_str) = detail.secret.expires_at {
-                                    let exp = parse_rfc3339_micros(exp_str)?;
-                                    if exp <= now {
-                                        return Err(CliError::Client(ClientError::Forbidden));
-                                    }
-                                }
-                                let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
-                                    .request(&DaemonRequest::RevealSecret {
-                                        db_path: db_path.clone(),
-                                        vault_slug,
-                                        secret_id: detail.secret.id,
-                                        version_num: None,
-                                    })
-                                    .await?
-                                else {
-                                    return Err(CliError::Io(
-                                        "unexpected daemon RevealSecret response".to_owned(),
-                                    ));
-                                };
-                                let payload = PayloadCodec::decode(payload_bytes.expose())?;
-                                let secret =
-                                    extract_vg_field_from_payload(payload, uri.field.as_deref())?;
-                                if secret.expose().contains(&0) {
-                                    return Err(CliError::InvalidArgs(format!(
-                                        "resolved secret for env var {name} contains NUL byte"
-                                    )));
-                                }
-                                resolved.push((name, secret));
-                            }
+                            let secret = local.resolve_vg_uri(&uri).await?;
+                            check_no_nul(&name, &secret)?;
+                            resolved.push((name, secret));
                         }
                     }
                 }
-                LocalOrDaemon::Local(mut local) => {
-                    for (name, val) in merged {
-                        match val {
-                            PendingValue::Literal(sec) => {
-                                if sec.expose().contains(&0) {
-                                    return Err(CliError::InvalidArgs(format!(
-                                        "env var {name} contains NUL byte"
-                                    )));
-                                }
-                                resolved.push((name, sec));
-                            }
-                            PendingValue::VgUri { uri, .. } => {
-                                let secret = local.resolve_vg_uri(&uri).await?;
-                                if secret.expose().contains(&0) {
-                                    return Err(CliError::InvalidArgs(format!(
-                                        "resolved secret for env var {name} contains NUL byte"
-                                    )));
-                                }
-                                resolved.push((name, secret));
-                            }
-                        }
-                    }
-                    local.lock();
-                }
+                local.lock();
             }
-        } else {
-            let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            let TargetClient::Remote(remote) = target else {
-                unreachable!();
-            };
-            for (name, val) in merged {
-                match val {
-                    PendingValue::Literal(sec) => {
-                        if sec.expose().contains(&0) {
-                            return Err(CliError::InvalidArgs(format!(
-                                "env var {name} contains NUL byte"
-                            )));
+            TargetMode::Remote => {
+                let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+                let TargetClient::Remote(remote) = target else {
+                    unreachable!();
+                };
+                for (name, val) in merged {
+                    match val {
+                        PendingValue::Literal(sec) => {
+                            check_no_nul(&name, &sec)?;
+                            resolved.push((name, sec));
                         }
-                        resolved.push((name, sec));
-                    }
-                    PendingValue::VgUri { uri, .. } => {
-                        let secret = remote.resolve_vg_uri(&uri).await?;
-                        if secret.expose().contains(&0) {
-                            return Err(CliError::InvalidArgs(format!(
-                                "resolved secret for env var {name} contains NUL byte"
-                            )));
+                        PendingValue::VgUri { uri, .. } => {
+                            let secret = remote.resolve_vg_uri(&uri).await?;
+                            check_no_nul(&name, &secret)?;
+                            resolved.push((name, secret));
                         }
-                        resolved.push((name, secret));
                     }
                 }
             }
@@ -414,11 +341,7 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     } else {
         for (name, val) in merged {
             if let PendingValue::Literal(sec) = val {
-                if sec.expose().contains(&0) {
-                    return Err(CliError::InvalidArgs(format!(
-                        "env var {name} contains NUL byte"
-                    )));
-                }
+                check_no_nul(&name, &sec)?;
                 resolved.push((name, sec));
             }
         }
@@ -427,8 +350,6 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     let mut child = Command::new(&program);
     child.args(&args);
 
-    // Scrub all loader, interpreter, shell-startup, tool-injection, and vault variables
-    // (case-insensitive) plus any factor/token env vars so the child never inherits credentials.
     for (key, _) in std::env::vars_os() {
         let key_str = key.to_string_lossy();
         if is_scrubbed_inherited_env(&key_str)
@@ -486,6 +407,15 @@ pub async fn handle_run(root: &ArgMatches, sub: &ArgMatches) -> Result<(), CliEr
     } else {
         Err(CliError::ChildExit(extract_exit_code(status)))
     }
+}
+
+fn check_no_nul(name: &str, sec: &SecretBytes) -> Result<(), CliError> {
+    if sec.expose().contains(&0) {
+        return Err(CliError::InvalidArgs(format!(
+            "env var {name} contains NUL byte"
+        )));
+    }
+    Ok(())
 }
 
 fn tokenize_exec_cmd(

@@ -57,12 +57,12 @@ fn search() -> Command {
         .visible_aliases(["find", "q"])
         .arg(flag("q").help("Case-insensitive metadata text (maximum 256 bytes)"))
         .arg(flag("kind").value_parser(["secret", "cert", "certificate", "key", "login", "note", "passkey", "pki", "jit", "*"]))
-        .arg(flag("backend")).arg(flag("folder")).arg(flag("tag"))
+        .arg(flag("backend")).arg(flag("group").visible_alias("folder")).arg(flag("tag"))
         .arg(flag("status").value_parser(["live", "disabled", "trashed", "expired", "revoked"]))
         .arg(number("expiring").value_parser(clap::value_parser!(u64).range(1..=365)))
         .arg(flag("sort").value_parser(["path", "updated", "expiry", "kind"]).default_value("path"))
         .arg(number("limit").value_parser(clap::value_parser!(u64).range(1..=200)).default_value("50"))
-        .after_help("Examples:\n  vg search --q database --tag env=prod\n  vg search --kind cert --expiring 30 --sort expiry\n  vg --server https://vault.example search --backend shared")
+        .after_help("Examples:\n  vg search --q database --tag env=prod\n  vg search --kind cert --expiring 30 --sort expiry\n  vg --server https://vault.example search --backend shared\n  vg search --group infra/db")
 }
 
 fn policies() -> Command {

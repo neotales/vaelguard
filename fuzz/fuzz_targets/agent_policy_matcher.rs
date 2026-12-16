@@ -5,7 +5,7 @@
 use libfuzzer_sys::fuzz_target;
 use vaelguard_core::{
     AgentCapability, AgentPolicyEvalContext, AgentPolicyMatcher, GrantEffect, Id, KeyBytes,
-    LocalFactorKind, VaultAgentPolicy, VaultAgentToken, VaultPath, evaluate_agent_policies,
+    LocalFactorKind, SecretKey, VaultAgentPolicy, VaultAgentToken, evaluate_agent_policies,
     parse_agent_allowed_commands, parse_agent_allowed_fields, parse_agent_policy_ids,
     parse_rfc3339_micros, validate_local_factor_hint_json,
 };
@@ -38,7 +38,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = validate_local_factor_hint_json(kind, raw);
     }
 
-    if let Ok(path) = VaultPath::parse("prod/db/passkey") {
+    if let Ok(path) = SecretKey::parse("prod/db/passkey") {
         let _ = AgentPolicyMatcher::matches_path(raw, &path);
     }
 
@@ -51,13 +51,13 @@ fuzz_target!(|data: &[u8]| {
     let now = parse_rfc3339_micros("2026-01-01T00:00:00.000000000Z").expect("ts");
     let policy = VaultAgentPolicy {
         id: pid,
-        tenant_id: tid,
+        scope_id: tid,
         vault_id: vid,
         name: "use-only".to_owned(),
         description: None,
         effect: GrantEffect::Allow,
-        folder_id: None,
-        include_subfolders: true,
+        group_id: None,
+        include_subgroups: true,
         secret_id: None,
         path_pattern: Some("**".to_owned()),
         tag_key: None,
@@ -77,7 +77,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let token = VaultAgentToken {
         id: Id::from_bytes([0x01, 0x90, 0, 0, 0, 0, 0x70, 0, 0x80, 0, 0, 0, 0, 0, 0, 5]),
-        tenant_id: tid,
+        scope_id: tid,
         vault_id: vid,
         label: "fuzz-token".to_owned(),
         token_prefix: "vgc_aaaaaaaaaaaa".to_owned(),
@@ -91,13 +91,13 @@ fuzz_target!(|data: &[u8]| {
         revoked_at: None,
         row_version: 0,
     };
-    let path = VaultPath::parse("prod/db/key").expect("valid path");
+    let path = SecretKey::parse("prod/db/key").expect("valid path");
     let ctx_reveal = AgentPolicyEvalContext {
-        tenant_id: tid,
+        scope_id: tid,
         vault_id: vid,
         secret_id: Some(iid),
-        secret_path: Some(&path),
-        folder_ancestors: &[],
+        secret_key: Some(&path),
+        group_ancestors: &[],
         tags: &[],
         capability: AgentCapability::ReadSecret,
         field_name: Some(raw),
@@ -112,11 +112,11 @@ fuzz_target!(|data: &[u8]| {
     let mut reveal_all = policy;
     reveal_all.can_reveal = true;
     let ctx_pk = AgentPolicyEvalContext {
-        tenant_id: tid,
+        scope_id: tid,
         vault_id: vid,
         secret_id: Some(iid),
-        secret_path: Some(&path),
-        folder_ancestors: &[],
+        secret_key: Some(&path),
+        group_ancestors: &[],
         tags: &[],
         capability: AgentCapability::ReadSecret,
         field_name: Some("private_key"),

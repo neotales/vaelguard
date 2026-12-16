@@ -12,6 +12,7 @@ use vaelguard::cli::parse_cli_from;
 use vaelguard::error::CliError;
 
 #[tokio::main]
+#[allow(clippy::large_futures)]
 async fn main() -> ExitCode {
     let matches = parse_cli_from(std::env::args_os());
     match commands::dispatch(&matches).await {

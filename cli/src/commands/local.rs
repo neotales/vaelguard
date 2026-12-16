@@ -1,4 +1,4 @@
-//! `vaelguard local ...` command handlers for 1-file single-user SQLite vaults.
+//! `vaelguard local ...` command handlers for 1-file single-user SQLite vaults (Mark 2 singleton).
 
 use std::path::PathBuf;
 
@@ -14,7 +14,9 @@ use vaelguard_client::{
 use vaelguard_core::{Id, format_rfc3339_micros};
 use vaelguard_seal::{FactorManifest, LocalPasswordParams, OpenLimits};
 
-use crate::commands::{SlotOverride, open_local, resolve_local_db_path};
+use crate::commands::{
+    SlotOverride, ensure_local_only, open_local, parse_first_slot_id, resolve_local_db_path,
+};
 use crate::factors::{
     UnlockPasswordOverride, collect_new_slot_factors, collect_unlock_factors,
     has_any_unlock_factor_flags,
@@ -24,8 +26,9 @@ use crate::output::emit;
 #[derive(Serialize)]
 struct LocalInitOut {
     db_path: String,
-    tenant_id: Id,
-    slot_id: Id,
+    scope_id: Id,
+    vault_id: Id,
+    slot_id: Option<Id>,
     slot_label: String,
     litestream: bool,
 }
@@ -58,15 +61,43 @@ struct RevokeSlotOut {
     revoked: bool,
 }
 
+#[derive(Serialize)]
+struct SealOut {
+    db_path: String,
+    is_vgdb1: bool,
+    fips_mode: bool,
+}
+
+#[derive(Serialize)]
+struct StatusOut {
+    db_path: String,
+    vault_id: Id,
+    vault_slug: String,
+    vault_name: String,
+    scope_id: Id,
+    slot_id: Option<Id>,
+    slot_label: Option<String>,
+    is_vgdb1: bool,
+    fips_mode: bool,
+    litestream: bool,
+    secret_count: usize,
+    group_count: usize,
+    cert_count: usize,
+    key_count: usize,
+}
+
 /// Handle `vaelguard local <subcommand>`.
 pub async fn handle(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("init", args)) => handle_init(root, args, json).await,
+        Some(("seal", args)) => handle_seal(root, args, json).await,
         Some(("add-slot", args)) => handle_add_slot(root, args, json).await,
         Some(("list-slots", args)) => handle_list_slots(root, args, json).await,
         Some(("revoke-slot", args)) => handle_revoke_slot(root, args, json).await,
+        Some(("factors", args)) => handle_factors(root, args, json).await,
         Some(("backup", args)) => handle_backup(root, args, json).await,
-        Some(("litestream-config", args)) => handle_litestream(root, args, json),
+        Some(("litestream-config" | "litestream", args)) => handle_litestream(root, args, json),
+        Some(("status", args)) => handle_status(root, args, json).await,
         _ => Err(CliError::InvalidArgs("unknown local subcommand".to_owned())),
     }
 }
@@ -106,7 +137,8 @@ async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result
     .await?;
     let out = LocalInitOut {
         db_path: db_path.display().to_string(),
-        tenant_id: client.tenant_id(),
+        scope_id: client.scope_id(),
+        vault_id: client.vault_id(),
         slot_id: client.active_slot_id(),
         slot_label: label.to_owned(),
         litestream,
@@ -114,9 +146,59 @@ async fn handle_init(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result
     emit(json, &out, |v| {
         println!(
             "Initialized local vault {} (slot_id={}, label={}, litestream={})",
-            v.db_path, v.slot_id, v.slot_label, v.litestream
+            v.db_path,
+            v.slot_id
+                .map_or_else(|| "n/a".to_owned(), |id| id.to_string()),
+            v.slot_label,
+            v.litestream
         );
     })
+}
+
+async fn handle_seal(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
+    ensure_local_only(root, "local seal")?;
+    let db_path = resolve_local_db_path(root, args)?;
+    ensure_existing_local_db_file(&db_path)?;
+    let fips = root.get_flag("fips");
+    let suite_opt = parse_suite(args.get_one::<u8>("suite").copied())?;
+    if fips && suite_opt == Some(vaelguard_seal::Vgdb1CipherSuite::XChaCha20Poly1305) {
+        return Err(CliError::Client(ClientError::FipsDisallowed(
+            "VGDB1 Suite 1 (XChaCha20-Poly1305) is disallowed in FIPS mode",
+        )));
+    }
+    let slot_id = parse_first_slot_id(root)?;
+    let owned = collect_unlock_factors(root, true, false, &UnlockPasswordOverride::UseGlobalFlags)?;
+    let inputs: Vec<_> = owned.iter().map(|f| f.as_input()).collect();
+    let mut client = LocalVaultClient::seal_plaintext_vgdb_with_options(
+        &db_path,
+        slot_id,
+        &inputs,
+        fips,
+        suite_opt,
+        LocalPasswordParams::default(),
+    )
+    .await?;
+    let out = SealOut {
+        db_path: db_path.display().to_string(),
+        is_vgdb1: client.is_vgdb1_container(),
+        fips_mode: client.is_fips_mode(),
+    };
+    client.lock();
+    emit(json, &out, |v| {
+        println!("Sealed {} as VGDB1 (fips_mode={})", v.db_path, v.fips_mode);
+    })
+}
+
+fn parse_suite(raw: Option<u8>) -> Result<Option<vaelguard_seal::Vgdb1CipherSuite>, CliError> {
+    match raw {
+        None => Ok(None),
+        Some(1) => Ok(Some(vaelguard_seal::Vgdb1CipherSuite::XChaCha20Poly1305)),
+        Some(2) => Ok(Some(vaelguard_seal::Vgdb1CipherSuite::Aes256CtrHmacSha256)),
+        Some(3) => Ok(Some(vaelguard_seal::Vgdb1CipherSuite::Aes256Gcm)),
+        Some(other) => Err(CliError::InvalidArgs(format!(
+            "invalid --suite '{other}'; expected 1, 2, or 3"
+        ))),
+    }
 }
 
 async fn handle_add_slot(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
@@ -201,6 +283,14 @@ async fn handle_list_slots(
             );
         }
     })
+}
+
+async fn handle_factors(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
+    match args.subcommand() {
+        Some(("add", sub)) => handle_add_slot(root, sub, json).await,
+        Some(("revoke", sub)) => handle_revoke_slot(root, sub, json).await,
+        _ => handle_list_slots(root, args, json).await,
+    }
 }
 
 async fn handle_revoke_slot(
@@ -316,6 +406,56 @@ fn handle_litestream(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result
         print!("{yaml}");
         Ok(())
     }
+}
+
+async fn handle_status(root: &ArgMatches, args: &ArgMatches, json: bool) -> Result<(), CliError> {
+    let db_path = resolve_local_db_path(root, args)?;
+    let client = open_local(
+        root,
+        Some(db_path.clone()),
+        SlotOverride::FromGlobal,
+        &UnlockPasswordOverride::UseGlobalFlags,
+    )
+    .await?;
+    let vault = client.vault().await?;
+    let slot_label = match client.active_slot_id() {
+        Some(sid) => client
+            .list_unlock_slots()
+            .await
+            .ok()
+            .and_then(|slots| slots.into_iter().find(|s| s.id == sid))
+            .map(|s| s.slot_label),
+        None => None,
+    };
+    let out = StatusOut {
+        db_path: db_path.display().to_string(),
+        vault_id: vault.id,
+        vault_slug: vault.slug.as_str().to_owned(),
+        vault_name: vault.name.clone(),
+        scope_id: client.scope_id(),
+        slot_id: client.active_slot_id(),
+        slot_label,
+        is_vgdb1: client.is_vgdb1_container(),
+        fips_mode: client.is_fips_mode(),
+        litestream: root.get_flag("litestream"),
+        secret_count: client.list_secrets(false).await?.len(),
+        group_count: client.list_groups().await?.len(),
+        cert_count: client.list_certs(false).await?.len(),
+        key_count: client.list_keys(false).await?.len(),
+    };
+    emit(json, &out, |v| {
+        println!(
+            "vault={} ({}) id={} format={} secrets={} groups={} certs={} keys={}",
+            v.vault_slug,
+            v.vault_name,
+            v.vault_id,
+            if v.is_vgdb1 { "vgdb1" } else { "sqlite" },
+            v.secret_count,
+            v.group_count,
+            v.cert_count,
+            v.key_count
+        );
+    })
 }
 
 fn slot_to_out(

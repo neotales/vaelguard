@@ -1,17 +1,21 @@
 //! Parsers for certificate (`PEM` / `DER` / `OpenSSH`) and key (`SSH` / `generic`) imports.
+//!
+//! Mark 2 removed the Mark 1 `CertificatePayloadDto` / `KeyPayloadDto` wire types;
+//! imports now produce the parsed components needed to build the top-level
+//! [`CreateCertDto`] / [`CreateKeyDto`] requests accepted by both the local
+//! singleton client and the remote `/api/v1` client.
 
+use std::fmt;
 use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::SigningKey;
 use vaelguard_client::KeyOrCertExportFormat;
-use vaelguard_core::api::{
-    Base64Bytes, CertificatePayloadDto, KeyFormatDto, KeyPayloadDto, SshKeyAlgDto,
-    SshPrivateKeyDto, WireKeyBytes, WireSecretBytes,
-};
+use vaelguard_core::api::{Base64Bytes, CreateCertDto, CreateKeyDto, WireSecretBytes};
 use vaelguard_core::{
-    CertEncoding, KeyBytes, KeyKind, KeyUsage, KeyVisibility, SecretBytes, SecretLinkKind,
+    CertEncoding, KeyBytes, KeyKind, KeyUsage, KeyVisibility, SecretBytes, SshKeyAlg,
+    SshPrivateKey, format_rfc3339_micros,
 };
 use zeroize::Zeroizing;
 
@@ -196,32 +200,66 @@ pub fn infer_cert_export_format(dest: &Path) -> KeyOrCertExportFormat {
     }
 }
 
-/// Parse a `SecretLinkKind` CLI string (`cert-key`, `login-ssh-key`, `rotates-with`, `passphrase`, `login-passkey`).
-///
-/// # Errors
-/// Returns [`CliError::InvalidArgs`] if `raw` is not a recognized link kind.
-pub fn parse_secret_link_kind(raw: &str) -> Result<SecretLinkKind, CliError> {
-    match raw.to_ascii_lowercase().as_str() {
-        "cert-key" | "cert_key" => Ok(SecretLinkKind::CertKey),
-        "login-ssh-key" | "login_ssh_key" => Ok(SecretLinkKind::LoginSshKey),
-        "rotates-with" | "rotates_with" => Ok(SecretLinkKind::RotatesWith),
-        "passphrase" => Ok(SecretLinkKind::Passphrase),
-        "login-passkey" | "login_passkey" => Ok(SecretLinkKind::LoginPasskey),
-        _ => Err(CliError::InvalidArgs(format!(
-            "unsupported link kind '{raw}'; expected cert-key, login-ssh-key, rotates-with, passphrase, or login-passkey"
-        ))),
+/// Parsed certificate components ready to be assembled into a [`CreateCertDto`].
+#[derive(Clone)]
+pub struct ParsedCertificate {
+    /// Certificate encoding (`pem`, `der`, or `openssh_cert`).
+    pub encoding: CertEncoding,
+    /// Leaf certificate bytes in the stored encoding.
+    pub leaf: Vec<u8>,
+    /// Chain certificate entries in the stored encoding.
+    pub chain: Vec<Vec<u8>>,
+    /// Lowercase SHA-256 hex fingerprint of the leaf.
+    pub fingerprint: String,
+    /// Certificate subject DN (or OpenSSH key ID).
+    pub subject: String,
+    /// Certificate issuer DN (or OpenSSH CA key fingerprint).
+    pub issuer: String,
+    /// Certificate serial in lowercase hex.
+    pub serial: String,
+    /// Validity start (RFC3339).
+    pub not_before: String,
+    /// Validity end (RFC3339).
+    pub not_after: String,
+}
+
+impl ParsedCertificate {
+    /// Assemble a [`CreateCertDto`] with `name` as the per-vault cert label.
+    #[must_use]
+    pub fn into_create_dto(self, name: String) -> CreateCertDto {
+        CreateCertDto {
+            id: None,
+            name,
+            description: None,
+            encoding: self.encoding,
+            fingerprint: Some(self.fingerprint),
+            subject: self.subject,
+            issuer: self.issuer,
+            serial: self.serial,
+            not_before: self.not_before,
+            not_after: self.not_after,
+            key_id: None,
+            leaf: Some(Base64Bytes(self.leaf)),
+            chain: self.chain.into_iter().map(Base64Bytes).collect(),
+            cert_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: false,
+            expires_at: None,
+        }
     }
 }
 
-/// Load a certificate file into a [`CertificatePayloadDto`], splitting PEM chains if present
-/// and decoding text-line OpenSSH certificates into SSH wire bytes.
+/// Load a certificate file, splitting PEM chains if present and decoding text-line
+/// OpenSSH certificates into SSH wire bytes, with metadata parsed from the leaf.
 ///
 /// # Errors
 /// Returns [`CliError`] if the file is missing/oversized/symlinked or fails certificate parsing.
-pub fn load_certificate_payload(
+pub fn load_certificate(
     file: &Path,
     encoding_opt: Option<CertEncoding>,
-) -> Result<CertificatePayloadDto, CliError> {
+) -> Result<ParsedCertificate, CliError> {
     let raw = read_bounded_regular_file(file, MAX_CERT_FILE_BYTES, "certificate file")?;
     if raw.is_empty() {
         return Err(CliError::InvalidArgs(
@@ -230,7 +268,7 @@ pub fn load_certificate_payload(
     }
 
     let encoding = encoding_opt.unwrap_or_else(|| detect_cert_encoding(&raw));
-    match encoding {
+    let (leaf, chain) = match encoding {
         CertEncoding::Pem => {
             let text = std::str::from_utf8(&raw).map_err(|_| {
                 CliError::InvalidArgs("PEM certificate file must be valid UTF-8".to_owned())
@@ -240,27 +278,24 @@ pub fn load_certificate_payload(
             let leaf = iter.next().ok_or_else(|| {
                 CliError::InvalidArgs("no CERTIFICATE PEM block found in file".to_owned())
             })?;
-            let chain = iter.map(Base64Bytes).collect();
-            Ok(CertificatePayloadDto {
-                encoding: CertEncoding::Pem,
-                leaf: Base64Bytes(leaf),
-                chain,
-            })
+            (leaf, iter.collect::<Vec<Vec<u8>>>())
         }
-        CertEncoding::Der => Ok(CertificatePayloadDto {
-            encoding: CertEncoding::Der,
-            leaf: Base64Bytes(raw.to_vec()),
-            chain: Vec::new(),
-        }),
-        CertEncoding::OpensshCert => {
-            let wire = decode_openssh_cert_bytes(&raw)?;
-            Ok(CertificatePayloadDto {
-                encoding: CertEncoding::OpensshCert,
-                leaf: Base64Bytes(wire),
-                chain: Vec::new(),
-            })
-        }
-    }
+        CertEncoding::Der => (raw.to_vec(), Vec::new()),
+        CertEncoding::OpensshCert => (decode_openssh_cert_bytes(&raw)?, Vec::new()),
+    };
+
+    let meta = vaelguard_seal::parse_cert_metadata(&raw, Some(encoding))?;
+    Ok(ParsedCertificate {
+        encoding,
+        leaf,
+        chain,
+        fingerprint: meta.fingerprint,
+        subject: meta.subject,
+        issuer: meta.issuer,
+        serial: meta.serial,
+        not_before: format_rfc3339_micros(meta.not_before)?,
+        not_after: format_rfc3339_micros(meta.not_after)?,
+    })
 }
 
 /// Infer certificate encoding (`PEM`, `OpenSSH`, or `DER`) from raw untrusted bytes.
@@ -333,30 +368,91 @@ pub fn decode_openssh_cert_bytes(raw: &[u8]) -> Result<Vec<u8>, CliError> {
     Ok(raw.to_vec())
 }
 
-/// Load a key file (and optional public key file) into a [`KeyPayloadDto`].
+/// Parsed key components ready to be assembled into a [`CreateKeyDto`].
+pub struct ParsedKey {
+    /// Key usage classification.
+    pub key_usage: KeyUsage,
+    /// Public or private visibility.
+    pub visibility: KeyVisibility,
+    /// Algorithm label.
+    pub algorithm: String,
+    /// SSH wire public key blob, when known.
+    pub public_blob: Option<Vec<u8>>,
+    /// Non-secret key comment, when known.
+    pub comment: Option<String>,
+    /// Private/symmetric key bytes in importable form (`OpenSSH` PEM for SSH keys,
+    /// raw file bytes otherwise); held in a zeroizing buffer.
+    pub private_key: Option<SecretBytes>,
+}
+
+impl fmt::Debug for ParsedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedKey")
+            .field("key_usage", &self.key_usage)
+            .field("visibility", &self.visibility)
+            .field("algorithm", &self.algorithm)
+            .field("has_public_blob", &self.public_blob.is_some())
+            .field("comment", &self.comment)
+            .field("has_private_key", &self.private_key.is_some())
+            .finish()
+    }
+}
+
+impl ParsedKey {
+    /// Assemble a [`CreateKeyDto`] with `name` as the per-vault key label.
+    #[must_use]
+    pub fn into_create_dto(self, name: String) -> CreateKeyDto {
+        CreateKeyDto {
+            id: None,
+            name,
+            description: None,
+            key_usage: self.key_usage,
+            key_kind: None,
+            visibility: self.visibility,
+            algorithm: self.algorithm,
+            fingerprint: None,
+            public_blob: self.public_blob.map(Base64Bytes),
+            comment: self.comment,
+            private_key: self.private_key.map(WireSecretBytes::new),
+            private_cipher: None,
+            seal_id: None,
+            key_id_dek: None,
+            outer_key_id: None,
+            disabled: false,
+            expires_at: None,
+        }
+    }
+}
+
+/// Load a key file (and optional public key file) into [`ParsedKey`] components.
+///
+/// SSH private keys must be unencrypted `OPENSSH PRIVATE KEY` PEM (validated here
+/// and passed through verbatim) or a raw 32-byte Ed25519 seed / NIST P-256 scalar
+/// (re-encoded as an unencrypted OpenSSH PEM, since Mark 2 stores unified key
+/// material parsed from PEM/DER).
 ///
 /// # Errors
 /// Returns [`CliError`] if the file is missing/oversized/symlinked or fails key parsing.
-pub fn load_key_payload(
+pub fn load_key(
     file: &Path,
     public_file: Option<&Path>,
     usage: KeyUsage,
     visibility: KeyVisibility,
     algorithm: &str,
     comment_override: Option<&str>,
-) -> Result<KeyPayloadDto, CliError> {
+) -> Result<ParsedKey, CliError> {
     if usage != KeyUsage::Ssh {
         let secret = read_secret_file(file)?;
         if secret.is_empty() {
             return Err(CliError::InvalidArgs("key file is empty".to_owned()));
         }
-        return Ok(KeyPayloadDto {
+        return Ok(ParsedKey {
             key_usage: usage,
             visibility,
             algorithm: algorithm.to_owned(),
-            body: KeyFormatDto::GenericRaw {
-                bytes: WireSecretBytes::new(secret),
-            },
+            public_blob: None,
+            comment: comment_override.map(str::to_owned),
+            private_key: Some(secret),
         });
     }
 
@@ -366,16 +462,13 @@ pub fn load_key_payload(
             let pub_source = public_file.unwrap_or(file);
             let (pub_blob, file_comment) = load_openssh_public_blob(pub_source)?;
             let comment = comment_override.unwrap_or(&file_comment).to_owned();
-            Ok(KeyPayloadDto {
+            Ok(ParsedKey {
                 key_usage: KeyUsage::Ssh,
                 visibility: KeyVisibility::Public,
                 algorithm: ssh_alg_name(alg).to_owned(),
-                body: KeyFormatDto::SshParsed {
-                    alg,
-                    pub_blob: Base64Bytes(pub_blob),
-                    comment,
-                    private: None,
-                },
+                public_blob: Some(pub_blob),
+                comment: Some(comment),
+                private_key: None,
             })
         }
         KeyVisibility::Private => {
@@ -383,20 +476,20 @@ pub fn load_key_payload(
             if secret.is_empty() {
                 return Err(CliError::InvalidArgs("key file is empty".to_owned()));
             }
-            load_ssh_private_payload(&secret, public_file, alg, comment_override)
+            load_ssh_private_key(&secret, public_file, alg, comment_override)
         }
     }
 }
 
-fn load_ssh_private_payload(
+fn load_ssh_private_key(
     secret: &SecretBytes,
     public_file: Option<&Path>,
-    alg: SshKeyAlgDto,
+    alg: SshKeyAlg,
     comment_override: Option<&str>,
-) -> Result<KeyPayloadDto, CliError> {
+) -> Result<ParsedKey, CliError> {
     let trimmed = secret.expose().trim_ascii();
     if trimmed.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----") {
-        let (parsed_alg, pub_blob, file_comment, priv_dto) = parse_openssh_private_key(trimmed)?;
+        let (parsed_alg, pub_blob, file_comment, _) = parse_openssh_private_key(trimmed)?;
         if parsed_alg != alg {
             return Err(CliError::InvalidArgs(
                 "SSH private key algorithm does not match --algorithm".to_owned(),
@@ -408,20 +501,17 @@ fn load_ssh_private_payload(
             pub_blob
         };
         let comment = comment_override.unwrap_or(&file_comment).to_owned();
-        return Ok(KeyPayloadDto {
+        return Ok(ParsedKey {
             key_usage: KeyUsage::Ssh,
             visibility: KeyVisibility::Private,
             algorithm: ssh_alg_name(alg).to_owned(),
-            body: KeyFormatDto::SshParsed {
-                alg,
-                pub_blob: Base64Bytes(final_pub),
-                comment,
-                private: Some(priv_dto),
-            },
+            public_blob: Some(final_pub),
+            comment: Some(comment),
+            private_key: Some(SecretBytes::from_slice(trimmed)),
         });
     }
 
-    if alg == SshKeyAlgDto::Ed25519 && secret.len() == 32 {
+    if alg == SshKeyAlg::Ed25519 && secret.len() == 32 {
         let seed_key = KeyBytes::from_slice(secret.expose())
             .ok_or_else(|| CliError::InvalidArgs("invalid Ed25519 seed".to_owned()))?;
         let (pub_blob, file_comment) = if let Some(pub_path) = public_file {
@@ -433,22 +523,18 @@ fn load_ssh_private_payload(
             )
         };
         let comment = comment_override.unwrap_or(&file_comment).to_owned();
-        return Ok(KeyPayloadDto {
+        let pem = encode_openssh_ed25519_pem(&seed_key, &pub_blob, &comment)?;
+        return Ok(ParsedKey {
             key_usage: KeyUsage::Ssh,
             visibility: KeyVisibility::Private,
             algorithm: ssh_alg_name(alg).to_owned(),
-            body: KeyFormatDto::SshParsed {
-                alg,
-                pub_blob: Base64Bytes(pub_blob),
-                comment,
-                private: Some(SshPrivateKeyDto::Ed25519 {
-                    seed: WireKeyBytes::new(seed_key),
-                }),
-            },
+            public_blob: Some(pub_blob),
+            comment: Some(comment),
+            private_key: Some(SecretBytes::from_zeroizing(pem)),
         });
     }
 
-    if alg == SshKeyAlgDto::EcdsaNistP256 && secret.len() == 32 {
+    if alg == SshKeyAlg::EcdsaNistP256 && secret.len() == 32 {
         let pub_path = public_file.ok_or_else(|| {
             CliError::InvalidArgs(
                 "--public-file is required when importing raw NIST P-256 scalar".to_owned(),
@@ -458,18 +544,14 @@ fn load_ssh_private_payload(
         let scalar_key = KeyBytes::from_slice(secret.expose())
             .ok_or_else(|| CliError::InvalidArgs("invalid P-256 scalar".to_owned()))?;
         let comment = comment_override.unwrap_or(&file_comment).to_owned();
-        return Ok(KeyPayloadDto {
+        let pem = encode_openssh_p256_pem(&scalar_key, &pub_blob, &comment)?;
+        return Ok(ParsedKey {
             key_usage: KeyUsage::Ssh,
             visibility: KeyVisibility::Private,
             algorithm: ssh_alg_name(alg).to_owned(),
-            body: KeyFormatDto::SshParsed {
-                alg,
-                pub_blob: Base64Bytes(pub_blob),
-                comment,
-                private: Some(SshPrivateKeyDto::EcdsaNistP256 {
-                    scalar: WireKeyBytes::new(scalar_key),
-                }),
-            },
+            public_blob: Some(pub_blob),
+            comment: Some(comment),
+            private_key: Some(SecretBytes::from_zeroizing(pem)),
         });
     }
 
@@ -484,23 +566,124 @@ fn read_secret_file(path: &Path) -> Result<SecretBytes, CliError> {
     Ok(SecretBytes::from_zeroizing(raw))
 }
 
-fn parse_ssh_alg(raw: &str) -> Result<SshKeyAlgDto, CliError> {
+fn parse_ssh_alg(raw: &str) -> Result<SshKeyAlg, CliError> {
     match raw.to_ascii_lowercase().as_str() {
-        "ssh-ed25519" | "ed25519" => Ok(SshKeyAlgDto::Ed25519),
-        "ecdsa-sha2-nistp256" | "nistp256" | "ecdsa-nistp256" => Ok(SshKeyAlgDto::EcdsaNistP256),
-        "ssh-rsa" | "rsa" => Ok(SshKeyAlgDto::Rsa),
+        "ssh-ed25519" | "ed25519" => Ok(SshKeyAlg::Ed25519),
+        "ecdsa-sha2-nistp256" | "nistp256" | "ecdsa-nistp256" => Ok(SshKeyAlg::EcdsaNistP256),
+        "ssh-rsa" | "rsa" => Ok(SshKeyAlg::Rsa),
         _ => Err(CliError::InvalidArgs(format!(
             "unsupported SSH algorithm '{raw}'; expected ssh-ed25519, ecdsa-sha2-nistp256, or ssh-rsa"
         ))),
     }
 }
 
-const fn ssh_alg_name(alg: SshKeyAlgDto) -> &'static str {
+const fn ssh_alg_name(alg: SshKeyAlg) -> &'static str {
     match alg {
-        SshKeyAlgDto::Ed25519 => "ssh-ed25519",
-        SshKeyAlgDto::EcdsaNistP256 => "ecdsa-sha2-nistp256",
-        SshKeyAlgDto::Rsa => "ssh-rsa",
+        SshKeyAlg::Ed25519 => "ssh-ed25519",
+        SshKeyAlg::EcdsaNistP256 => "ecdsa-sha2-nistp256",
+        SshKeyAlg::Rsa => "ssh-rsa",
     }
+}
+
+fn ssh_string(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CliError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| CliError::InvalidArgs("SSH string exceeds bound".to_owned()))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn openssh_pem_wrap(der: &[u8]) -> Zeroizing<Vec<u8>> {
+    let encoded = B64.encode(der);
+    let mut out = String::with_capacity(encoded.len() + 128);
+    out.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    let mut idx = 0;
+    while idx < encoded.len() {
+        let end = (idx + 70).min(encoded.len());
+        out.push_str(&encoded[idx..end]);
+        out.push('\n');
+        idx = end;
+    }
+    out.push_str("-----END OPENSSH PRIVATE KEY-----\n");
+    Zeroizing::new(out.into_bytes())
+}
+
+fn encode_openssh_ed25519_pem(
+    seed: &KeyBytes,
+    pub_blob: &[u8],
+    comment: &str,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let vk = SigningKey::from_bytes(seed.expose()).verifying_key();
+    let mut priv_key = Zeroizing::new(Vec::with_capacity(64));
+    priv_key.extend_from_slice(seed.expose());
+    priv_key.extend_from_slice(vk.as_bytes());
+    let mut section = Vec::new();
+    let mut check = Zeroizing::new([0u8; 4]);
+    let _ = getrandom::fill(&mut *check);
+    section.extend_from_slice(&*check);
+    section.extend_from_slice(&*check);
+    ssh_string(&mut section, b"ssh-ed25519")?;
+    ssh_string(&mut section, vk.as_bytes())?;
+    ssh_string(&mut section, &priv_key)?;
+    ssh_string(&mut section, comment.as_bytes())?;
+    finish_openssh_section(&mut section);
+    openssh_wire_pem(pub_blob, &section)
+}
+
+fn encode_openssh_p256_pem(
+    scalar: &KeyBytes,
+    pub_blob: &[u8],
+    comment: &str,
+) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    // Extract the uncompressed point Q from the ecdsa-sha2-nistp256 wire blob.
+    let mut reader = WireReader::new(pub_blob);
+    let _alg = reader.read_str()?;
+    let _curve = reader.read_str()?;
+    let point = reader.read_bytes()?.to_vec();
+    if point.len() != 65 || point.first() != Some(&0x04) {
+        return Err(CliError::InvalidArgs(
+            "invalid NIST P-256 public point in public key file".to_owned(),
+        ));
+    }
+    let d = strip_leading_zero_bytes(scalar.expose());
+    let mut mpint = Vec::with_capacity(d.len() + 1);
+    if d.first().is_some_and(|b| b & 0x80 != 0) {
+        mpint.push(0);
+    }
+    mpint.extend_from_slice(d);
+
+    let mut section = Vec::new();
+    let mut check = Zeroizing::new([0u8; 4]);
+    let _ = getrandom::fill(&mut *check);
+    section.extend_from_slice(&*check);
+    section.extend_from_slice(&*check);
+    ssh_string(&mut section, b"ecdsa-sha2-nistp256")?;
+    ssh_string(&mut section, b"nistp256")?;
+    ssh_string(&mut section, &point)?;
+    ssh_string(&mut section, &mpint)?;
+    ssh_string(&mut section, comment.as_bytes())?;
+    finish_openssh_section(&mut section);
+    openssh_wire_pem(pub_blob, &section)
+}
+
+fn finish_openssh_section(section: &mut Vec<u8>) {
+    let mut pad = 1u8;
+    while !section.len().is_multiple_of(8) {
+        section.push(pad);
+        pad = pad.wrapping_add(1);
+    }
+}
+
+fn openssh_wire_pem(pub_blob: &[u8], priv_section: &[u8]) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"openssh-key-v1\0");
+    ssh_string(&mut wire, b"none")?;
+    ssh_string(&mut wire, b"none")?;
+    ssh_string(&mut wire, b"")?;
+    wire.extend_from_slice(&1u32.to_be_bytes());
+    ssh_string(&mut wire, pub_blob)?;
+    ssh_string(&mut wire, priv_section)?;
+    Ok(openssh_pem_wrap(&wire))
 }
 
 fn ed25519_pub_blob_from_seed(seed: &KeyBytes) -> Vec<u8> {
@@ -584,13 +767,13 @@ impl<'a> WireReader<'a> {
     }
 }
 
-/// Parse an unencrypted `OPENSSH PRIVATE KEY` PEM into `(alg, pub_blob, comment, private_dto)`.
+/// Parse an unencrypted `OPENSSH PRIVATE KEY` PEM into `(alg, pub_blob, comment, private_key)`.
 ///
 /// # Errors
 /// Returns [`CliError::InvalidArgs`] if the PEM is oversized, encrypted, malformed, or unsupported.
 pub fn parse_openssh_private_key(
     pem_bytes: &[u8],
-) -> Result<(SshKeyAlgDto, Vec<u8>, String, SshPrivateKeyDto), CliError> {
+) -> Result<(SshKeyAlg, Vec<u8>, String, SshPrivateKey), CliError> {
     if pem_bytes.len() > MAX_KEY_FILE_BYTES {
         return Err(CliError::InvalidArgs(
             "OPENSSH PRIVATE KEY PEM exceeds 1 MiB limit".to_owned(),
@@ -638,13 +821,13 @@ pub fn parse_openssh_private_key(
             "corrupt OpenSSH private key checkints".to_owned(),
         ));
     }
-    let (alg, comment, priv_dto) = parse_openssh_priv_section(&mut pr)?;
-    Ok((alg, pub_blob, comment, priv_dto))
+    let (alg, comment, priv_key) = parse_openssh_priv_section(&mut pr)?;
+    Ok((alg, pub_blob, comment, priv_key))
 }
 
 fn parse_openssh_priv_section(
     pr: &mut WireReader<'_>,
-) -> Result<(SshKeyAlgDto, String, SshPrivateKeyDto), CliError> {
+) -> Result<(SshKeyAlg, String, SshPrivateKey), CliError> {
     let key_type = pr.read_str()?;
     match key_type {
         "ssh-ed25519" => {
@@ -658,13 +841,7 @@ fn parse_openssh_priv_section(
             let comment = pr.read_str()?.to_owned();
             let seed = KeyBytes::from_slice(&sk[..32])
                 .ok_or_else(|| CliError::InvalidArgs("invalid Ed25519 seed".to_owned()))?;
-            Ok((
-                SshKeyAlgDto::Ed25519,
-                comment,
-                SshPrivateKeyDto::Ed25519 {
-                    seed: WireKeyBytes::new(seed),
-                },
-            ))
+            Ok((SshKeyAlg::Ed25519, comment, SshPrivateKey::Ed25519 { seed }))
         }
         "ecdsa-sha2-nistp256" => {
             let _curve = pr.read_str()?;
@@ -681,11 +858,9 @@ fn parse_openssh_priv_section(
             scalar.expose_mut()[offset..].copy_from_slice(stripped);
             let comment = pr.read_str()?.to_owned();
             Ok((
-                SshKeyAlgDto::EcdsaNistP256,
+                SshKeyAlg::EcdsaNistP256,
                 comment,
-                SshPrivateKeyDto::EcdsaNistP256 {
-                    scalar: WireKeyBytes::new(scalar),
-                },
+                SshPrivateKey::EcdsaNistP256 { scalar },
             ))
         }
         "ssh-rsa" => {
@@ -697,12 +872,12 @@ fn parse_openssh_priv_section(
             let q = strip_leading_zero_bytes(pr.read_bytes()?);
             let comment = pr.read_str()?.to_owned();
             Ok((
-                SshKeyAlgDto::Rsa,
+                SshKeyAlg::Rsa,
                 comment,
-                SshPrivateKeyDto::Rsa {
-                    e_be: WireSecretBytes::new(SecretBytes::from_slice(e)),
-                    p_be: WireSecretBytes::new(SecretBytes::from_slice(p)),
-                    q_be: WireSecretBytes::new(SecretBytes::from_slice(q)),
+                SshPrivateKey::Rsa {
+                    e_be: SecretBytes::from_slice(e),
+                    p_be: SecretBytes::from_slice(p),
+                    q_be: SecretBytes::from_slice(q),
                 },
             ))
         }

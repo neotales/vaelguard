@@ -1,4 +1,4 @@
-//! Subcommand dispatch and unified local/daemon/remote client resolution.
+//! Subcommand dispatch and unified local/remote client resolution (Mark 2).
 
 pub mod access_policy;
 pub mod api;
@@ -16,12 +16,12 @@ pub mod rich;
 pub mod search;
 pub mod server;
 pub mod shell_cmd;
+pub mod ssh_agent;
 pub mod sync_run;
 pub mod typed_secrets;
 pub mod vault;
 pub mod wrap;
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,13 +37,11 @@ use vaelguard_client::{
     default_config_path, default_vgdb_path, load_config, read_vgdb1_header_unverified,
     sniff_container_format,
 };
-use vaelguard_core::api::{FolderDto, SecretDetailDto, VaultDto};
-use vaelguard_core::{Id, SecretText, Vault, VaultPath, VaultSecretKind, VaultStore as _};
+use vaelguard_core::api::{SecretSummaryDto, VaultDto};
+use vaelguard_core::{Id, SecretKey, SecretText, VaultSecret, format_rfc3339_micros};
 use vaelguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse, default_runtime_dir};
 
-use crate::factors::{
-    UnlockPasswordOverride, collect_unlock_factors, has_any_unlock_factor_flags, resolve_api_key,
-};
+use crate::factors::{UnlockPasswordOverride, collect_unlock_factors, resolve_api_key};
 
 /// How [`open_local`] selects the unlock slot ID.
 #[derive(Debug, Clone, Copy)]
@@ -56,23 +54,10 @@ pub enum SlotOverride {
 
 /// Resolved target backend for commands that support both local SQLite and remote HTTP.
 pub enum TargetClient {
-    /// Local single-user SQLite database (`StoreKind::LocalSingleUser`).
+    /// Local single-user SQLite database (singleton Mark 2 vault).
     Local(LocalVaultClient),
     /// Remote `vaelguard-server` HTTP API.
     Remote(RemoteClient),
-}
-
-/// Local access backend: either an unlocked daemon session or a direct [`LocalVaultClient`].
-pub enum LocalOrDaemon {
-    /// Direct in-process unlocked database client.
-    Local(LocalVaultClient),
-    /// Transparently routed through a running `vaelguard-daemon` (`daemon.sock`).
-    Daemon {
-        /// Connected human IPC client.
-        client: DaemonClient,
-        /// Canonicalized `.vgdb` path key inside the daemon.
-        db_path: PathBuf,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,7 +169,7 @@ pub fn resolve_local_db_context(
     ))
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
+pub fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
@@ -291,64 +276,7 @@ pub async fn open_local(
     .await?)
 }
 
-/// Attempt to connect to a running `vaelguard-daemon` that already has `db_path` unlocked.
-pub async fn try_connect_unlocked_daemon(
-    root: &ArgMatches,
-    db_path: &Path,
-) -> Option<(DaemonClient, PathBuf)> {
-    if has_any_unlock_factor_flags(root) {
-        return None;
-    }
-    let require_fips = root.get_flag("fips");
-    let canon = std::fs::canonicalize(db_path).ok()?;
-    let runtime_dir = resolve_runtime_dir(root).ok()?;
-    let mut client = DaemonClient::connect_human(&runtime_dir).await.ok()?;
-    let resp = client.request(&DaemonRequest::Ping).await.ok()?;
-    match resp {
-        DaemonResponse::Ping(status) if status.unlocked_dbs.iter().any(|p| p == &canon) => {
-            if require_fips
-                && (!status.fips_only || !status.dbs.iter().any(|d| d.path == canon && d.fips_mode))
-            {
-                return None;
-            }
-            Some((client, canon))
-        }
-        _ => None,
-    }
-}
-
-/// Prefer a running daemon session with the target `.vgdb` unlocked; otherwise unlock locally.
-pub async fn open_local_or_daemon(
-    root: &ArgMatches,
-    password_override: &UnlockPasswordOverride,
-) -> Result<LocalOrDaemon, CliError> {
-    let (db_path, litestream, _) = resolve_local_db_context(root)?;
-    ensure_existing_local_db_file(&db_path)?;
-    let require_fips = root.get_flag("fips");
-    if require_fips {
-        ensure_vgdb_satisfies_fips(&db_path)?;
-    }
-    if matches!(password_override, UnlockPasswordOverride::UseGlobalFlags)
-        && let Some((client, canon)) = try_connect_unlocked_daemon(root, &db_path).await
-    {
-        return Ok(LocalOrDaemon::Daemon {
-            client,
-            db_path: canon,
-        });
-    }
-    let slot_id = parse_first_slot_id(root)?;
-    let owned_factors = collect_unlock_factors(root, true, false, password_override)?;
-    let inputs: Vec<_> = owned_factors
-        .iter()
-        .map(crate::factors::OwnedFactor::as_input)
-        .collect();
-    let local =
-        LocalVaultClient::unlock_with_options(&db_path, slot_id, &inputs, litestream, require_fips)
-            .await?;
-    Ok(LocalOrDaemon::Local(local))
-}
-
-fn parse_first_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
+pub fn parse_first_slot_id(root: &ArgMatches) -> Result<Option<Id>, CliError> {
     let Some(vals) = root.get_many::<String>("slot-id") else {
         return Ok(None);
     };
@@ -402,95 +330,39 @@ pub async fn open_target(
     }
 }
 
-/// Resolve the target vault in a [`LocalVaultClient`] from `--vault` (slug or UUID),
-/// active config vault (when using the configured DB), or single-vault default.
-pub async fn resolve_local_vault(
-    root: &ArgMatches,
-    local: &LocalVaultClient,
-) -> Result<Vault, CliError> {
-    if let Some(arg) = root.get_one::<String>("vault") {
-        if let Ok(id) = Id::parse_str(arg) {
-            return Ok(local.get_vault(id).await?);
-        }
-        return Ok(local.get_vault_by_slug(arg).await?);
-    }
-    if let Ok((_, _, Some(cfg_vault))) = resolve_local_db_context(root) {
-        return Ok(local.get_vault_by_slug(&cfg_vault).await?);
-    }
-    let vaults = local.list_vaults().await?;
-    if vaults.len() == 1 {
-        return Ok(vaults.into_iter().next().expect("single vault"));
-    }
-    Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
-    ))
+/// Slug of the local singleton vault.
+pub async fn local_vault_slug(local: &LocalVaultClient) -> Result<String, CliError> {
+    Ok(local.vault().await?.slug.as_str().to_owned())
 }
 
-/// Resolve the target vault slug for a daemon-unlocked `.vgdb`.
-pub async fn resolve_daemon_vault_slug(
-    root: &ArgMatches,
-    client: &mut DaemonClient,
-    db_path: &Path,
-) -> Result<String, CliError> {
-    if let Some(arg) = root.get_one::<String>("vault") {
-        if let Ok(id) = Id::parse_str(arg) {
-            let DaemonResponse::Vaults(vaults) = client
-                .request(&DaemonRequest::ListVaults {
-                    db_path: db_path.to_path_buf(),
-                })
-                .await?
-            else {
-                return Err(CliError::Io(
-                    "unexpected daemon ListVaults response".to_owned(),
-                ));
-            };
-            return vaults
-                .into_iter()
-                .find(|v| v.id == id)
-                .map(|v| v.slug)
-                .ok_or(CliError::Client(ClientError::NotFound));
-        }
-        return Ok(arg.clone());
-    }
-    if let Ok((_, _, Some(cfg_vault))) = resolve_local_db_context(root) {
-        return Ok(cfg_vault);
-    }
-    let DaemonResponse::Vaults(vaults) = client
-        .request(&DaemonRequest::ListVaults {
-            db_path: db_path.to_path_buf(),
-        })
-        .await?
-    else {
-        return Err(CliError::Io(
-            "unexpected daemon ListVaults response".to_owned(),
-        ));
-    };
-    if vaults.len() == 1 {
-        return Ok(vaults.into_iter().next().expect("single vault").slug);
-    }
-    Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
-    ))
+/// Project a local singleton [`vaelguard_core::Vault`] onto the wire [`VaultDto`].
+///
+/// # Errors
+/// Returns [`CliError`] on timestamp formatting failure.
+pub fn local_vault_to_dto(v: &vaelguard_core::Vault) -> Result<VaultDto, CliError> {
+    Ok(VaultDto {
+        id: v.id,
+        scope_id: v.scope_id,
+        slug: v.slug.as_str().to_owned(),
+        name: v.name.clone(),
+        description: v.description.clone(),
+        vault_kind: v.vault_kind,
+        encryption_mode: v.encryption_mode,
+        current_inner_key_id: v.current_inner_key_id,
+        current_outer_key_id: v.current_outer_key_id,
+        rekey_required: v.rekey_required,
+        sync_seq: v.sync_seq,
+        created_at: format_rfc3339_micros(v.created_at)?,
+        updated_at: format_rfc3339_micros(v.updated_at)?,
+        deleted_at: v.deleted_at.map(format_rfc3339_micros).transpose()?,
+        row_version: v.row_version,
+    })
 }
 
-/// Resolve the target vault identifier (slug or UUID) for remote typed routes, or single-vault default.
-pub async fn resolve_remote_vault_ref(
-    root: &ArgMatches,
-    remote: &RemoteClient,
-) -> Result<String, CliError> {
-    if let Some(arg) = root.get_one::<String>("vault") {
-        return Ok(arg.clone());
-    }
-    let vaults = remote.list_vaults().await?;
-    if vaults.len() == 1 {
-        return Ok(vaults.into_iter().next().expect("single vault").slug);
-    }
-    Err(CliError::InvalidArgs(
-        "--vault <slug-or-id> (or VAELGUARD_VAULT) is required".to_owned(),
-    ))
-}
-
-/// Resolve a remote vault full [`VaultDto`] by slug or UUID.
+/// Resolve a remote vault full [`VaultDto`] by slug or UUID, falling back to the single accessible vault.
+///
+/// # Errors
+/// Returns [`CliError`] when ambiguous or not found.
 pub async fn resolve_remote_vault(
     remote: &RemoteClient,
     vault_ref: Option<&str>,
@@ -520,231 +392,149 @@ pub async fn resolve_remote_vault(
     }
 }
 
-/// Resolve a local secret of `kind` by UUID or path.
+/// Resolve a local secret by UUID, full secret key (`a/b/leaf`), or unique leaf segment.
+///
+/// # Errors
+/// Returns not-found / ambiguity errors without echoing secret material.
 pub async fn resolve_local_secret(
     local: &LocalVaultClient,
-    vault_id: Id,
-    kind: VaultSecretKind,
     name_or_id: &str,
-) -> Result<SecretDetailDto, CliError> {
+) -> Result<VaultSecret, CliError> {
     if let Ok(id) = Id::parse_str(name_or_id) {
-        let detail = local.get_secret(vault_id, id).await?;
-        if detail.secret.secret_kind != kind {
-            return Err(CliError::Client(ClientError::NotFound));
-        }
-        return Ok(detail);
+        return Ok(local.get_secret(id).await?);
     }
-    let path = VaultPath::parse(name_or_id)?;
-    let secret = local
-        .store()
-        .get_secret_by_path(local.tenant_id(), vault_id, kind, &path)
-        .await?;
-    Ok(local.get_secret(vault_id, secret.id).await?)
-}
-
-/// Resolve a local secret across any kind (or constrained to `kind_opt`) by UUID or path.
-pub async fn resolve_any_local_secret(
-    local: &LocalVaultClient,
-    vault_id: Id,
-    name_or_id: &str,
-    kind_opt: Option<VaultSecretKind>,
-) -> Result<SecretDetailDto, CliError> {
-    resolve_any_local_secret_with_deleted(local, vault_id, name_or_id, kind_opt, false).await
-}
-
-/// Resolve a local secret (optionally including trashed entries) by UUID or path.
-pub async fn resolve_any_local_secret_with_deleted(
-    local: &LocalVaultClient,
-    vault_id: Id,
-    name_or_id: &str,
-    kind_opt: Option<VaultSecretKind>,
-    include_deleted: bool,
-) -> Result<SecretDetailDto, CliError> {
-    if let Ok(id) = Id::parse_str(name_or_id) {
-        let detail = local.get_secret(vault_id, id).await?;
-        if let Some(k) = kind_opt
-            && detail.secret.secret_kind != k
-        {
-            return Err(CliError::Client(ClientError::NotFound));
-        }
-        return Ok(detail);
-    }
-    if let Some(k) = kind_opt
-        && !include_deleted
+    if let Ok(key) = SecretKey::parse(name_or_id)
+        && let Ok(secret) = local.get_secret_by_key(&key).await
     {
-        return resolve_local_secret(local, vault_id, k, name_or_id).await;
+        return Ok(secret);
     }
-    let parsed = VaultPath::parse(name_or_id)?;
-    let secrets = local
-        .list_secrets(vault_id, kind_opt, include_deleted, None)
-        .await?;
-    let matches: Vec<_> = secrets
-        .into_iter()
-        .filter(|i| i.path == parsed.as_str())
-        .collect();
-    match matches.len() {
-        0 => Err(CliError::Client(ClientError::NotFound)),
-        1 => Ok(local.get_secret(vault_id, matches[0].id).await?),
-        _ => Err(CliError::InvalidArgs(format!(
-            "multiple entry kinds share path '{}'; pass --kind or secret UUID",
-            parsed.as_str()
-        ))),
-    }
-}
-
-/// Resolve a secret through a running daemon (`ListSecrets` + `GetSecret`).
-pub async fn resolve_any_daemon_secret(
-    client: &mut DaemonClient,
-    db_path: &Path,
-    vault_slug: &str,
-    name_or_id: &str,
-    kind_opt: Option<VaultSecretKind>,
-) -> Result<SecretDetailDto, CliError> {
-    resolve_any_daemon_secret_with_deleted(client, db_path, vault_slug, name_or_id, kind_opt, false)
-        .await
-}
-
-/// Resolve a secret through a running daemon (optionally including trashed entries).
-pub async fn resolve_any_daemon_secret_with_deleted(
-    client: &mut DaemonClient,
-    db_path: &Path,
-    vault_slug: &str,
-    name_or_id: &str,
-    kind_opt: Option<VaultSecretKind>,
-    include_deleted: bool,
-) -> Result<SecretDetailDto, CliError> {
-    if let Ok(id) = Id::parse_str(name_or_id) {
-        let DaemonResponse::SecretDetail(detail) = client
-            .request(&DaemonRequest::GetSecret {
-                db_path: db_path.to_path_buf(),
-                vault_slug: vault_slug.to_owned(),
-                secret_id: id,
-            })
-            .await?
-        else {
-            return Err(CliError::Io(
-                "unexpected daemon GetSecret response".to_owned(),
-            ));
-        };
-        if let Some(k) = kind_opt
-            && detail.secret.secret_kind != k
-        {
-            return Err(CliError::Client(ClientError::NotFound));
-        }
-        return Ok(detail);
-    }
-
-    let parsed = VaultPath::parse(name_or_id)?;
-    let DaemonResponse::SecretsList(secrets) = client
-        .request(&DaemonRequest::ListSecrets {
-            db_path: db_path.to_path_buf(),
-            vault_slug: vault_slug.to_owned(),
-            kind: kind_opt,
-            include_deleted,
-            query: None,
-        })
-        .await?
-    else {
-        return Err(CliError::Io(
-            "unexpected daemon ListSecrets response".to_owned(),
-        ));
-    };
-    let matches: Vec<_> = secrets
-        .into_iter()
-        .filter(|i| i.path == parsed.as_str())
-        .collect();
-    let secret_id = match matches.len() {
-        0 => return Err(CliError::Client(ClientError::NotFound)),
-        1 => matches[0].id,
-        _ => {
-            return Err(CliError::InvalidArgs(format!(
-                "multiple entry kinds share path '{}'; pass --kind or secret UUID",
-                parsed.as_str()
-            )));
-        }
-    };
-    let DaemonResponse::SecretDetail(detail) = client
-        .request(&DaemonRequest::GetSecret {
-            db_path: db_path.to_path_buf(),
-            vault_slug: vault_slug.to_owned(),
-            secret_id,
-        })
-        .await?
-    else {
-        return Err(CliError::Io(
-            "unexpected daemon GetSecret response".to_owned(),
-        ));
-    };
-    Ok(detail)
-}
-
-/// Compute hierarchical `a/b/c` paths for a slice of [`FolderDto`]s.
-#[must_use]
-pub fn build_folder_path_map(folders: &[FolderDto]) -> HashMap<Id, String> {
-    let by_id: HashMap<Id, &FolderDto> = folders.iter().map(|f| (f.id, f)).collect();
-    let mut out = HashMap::with_capacity(folders.len());
-    for f in folders {
-        let mut parts = Vec::new();
-        let mut cur = Some(f);
-        let mut depth = 0usize;
-        while let Some(node) = cur
-            && depth < vaelguard_core::MAX_FOLDER_DEPTH
-        {
-            parts.push(node.name.as_deref().unwrap_or("?"));
-            cur = node.parent_id.and_then(|pid| by_id.get(&pid).copied());
-            depth += 1;
-        }
-        parts.reverse();
-        out.insert(f.id, parts.join("/"));
-    }
-    out
-}
-
-/// Resolve a group by UUID, full `a/b` path, or unique leaf name.
-pub async fn resolve_local_group(
-    local: &LocalVaultClient,
-    vault_id: Id,
-    path_or_id: &str,
-) -> Result<FolderDto, CliError> {
-    let groups = local.list_groups(vault_id, false).await?;
-    if let Ok(id) = Id::parse_str(path_or_id) {
-        return groups
-            .into_iter()
-            .find(|g| g.id == id)
-            .ok_or(CliError::Client(ClientError::NotFound));
-    }
-    let trimmed = path_or_id.trim_matches('/');
-    let path_map = build_folder_path_map(&groups);
-    if let Some(found) = groups
+    let groups = local.list_groups().await?;
+    let prefix_by_id: std::collections::HashMap<Id, String> = groups
         .iter()
-        .find(|g| path_map.get(&g.id).is_some_and(|p| p == trimmed))
-    {
+        .map(|g| (g.id, g.full_prefix.as_str().to_owned()))
+        .collect();
+    let secrets = local.list_secrets(false).await?;
+    let leaf_matches: Vec<&VaultSecret> = secrets
+        .iter()
+        .filter(|s| s.leaf_key.as_str() == name_or_id)
+        .collect();
+    match leaf_matches.len() {
+        1 => Ok(leaf_matches.into_iter().next().expect("single").clone()),
+        0 => Err(CliError::Client(ClientError::NotFound)),
+        _ => {
+            let _ = prefix_by_id;
+            Err(CliError::InvalidArgs(format!(
+                "multiple entries share leaf '{name_or_id}'; pass the full key or secret UUID"
+            )))
+        }
+    }
+}
+
+/// Resolve a remote secret summary by UUID, full key, or unique leaf segment.
+///
+/// # Errors
+/// Returns not-found / ambiguity errors.
+pub async fn resolve_remote_secret(
+    remote: &RemoteClient,
+    vault_id: Id,
+    name_or_id: &str,
+) -> Result<SecretSummaryDto, CliError> {
+    if let Ok(id) = Id::parse_str(name_or_id) {
+        let detail = remote.get_secret(vault_id, id).await?;
+        return Ok(detail.secret);
+    }
+    let secrets = remote.list_secrets(vault_id, false).await?;
+    if let Some(found) = secrets.iter().find(|s| s.key == name_or_id) {
         return Ok(found.clone());
     }
-    let name_matches: Vec<_> = groups
-        .into_iter()
-        .filter(|g| g.name.as_deref() == Some(trimmed))
+    let leaf_matches: Vec<&SecretSummaryDto> = secrets
+        .iter()
+        .filter(|s| s.leaf_key == name_or_id)
         .collect();
-    match name_matches.len() {
-        1 => Ok(name_matches.into_iter().next().expect("single group")),
+    match leaf_matches.len() {
+        1 => Ok(leaf_matches.into_iter().next().expect("single").clone()),
         0 => Err(CliError::Client(ClientError::NotFound)),
         _ => Err(CliError::InvalidArgs(format!(
-            "ambiguous group name '{trimmed}'; specify full path or UUID"
+            "multiple entries share leaf '{name_or_id}'; pass the full key or secret UUID"
         ))),
     }
 }
 
-/// Parse a secret kind string (`secret`, `login`, `key`, `cert`, `note`, `passkey`).
-pub fn parse_secret_kind(raw: &str) -> Result<VaultSecretKind, CliError> {
-    match raw.to_ascii_lowercase().as_str() {
-        "secret" | "secrets" => Ok(VaultSecretKind::Secret),
-        "login" | "logins" => Ok(VaultSecretKind::Login),
-        "key" | "keys" => Ok(VaultSecretKind::Key),
-        "cert" | "certs" | "certificate" | "certificates" => Ok(VaultSecretKind::Certificate),
-        "note" | "notes" => Ok(VaultSecretKind::Note),
-        "passkey" | "passkeys" | "pk" => Ok(VaultSecretKind::Passkey),
+/// Resolve a local group argument (`None`/`root` = root, UUID, full prefix, or unique slug/name).
+///
+/// # Errors
+/// Returns not-found / ambiguity errors.
+pub async fn resolve_local_group_id(
+    local: &LocalVaultClient,
+    raw: Option<&str>,
+) -> Result<Option<Id>, CliError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "root" {
+        return Ok(None);
+    }
+    let groups = local.list_groups().await?;
+    if let Ok(id) = Id::parse_str(trimmed) {
+        return groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| Some(g.id))
+            .ok_or(CliError::Client(ClientError::NotFound));
+    }
+    if let Some(found) = groups.iter().find(|g| g.full_prefix.as_str() == trimmed) {
+        return Ok(Some(found.id));
+    }
+    let name_matches: Vec<_> = groups
+        .iter()
+        .filter(|g| g.name == trimmed || g.slug.as_str() == trimmed)
+        .collect();
+    match name_matches.len() {
+        1 => Ok(Some(name_matches.into_iter().next().expect("single").id)),
+        0 => Err(CliError::Client(ClientError::NotFound)),
         _ => Err(CliError::InvalidArgs(format!(
-            "invalid secret kind '{raw}'; expected secret, login, key, cert, note, or passkey"
+            "ambiguous group '{trimmed}'; specify full prefix or UUID"
+        ))),
+    }
+}
+
+/// Resolve a remote group argument (`None`/`root` = root, UUID, full prefix, or unique slug/name).
+///
+/// # Errors
+/// Returns not-found / ambiguity errors.
+pub async fn resolve_remote_group_id(
+    remote: &RemoteClient,
+    vault_id: Id,
+    raw: Option<&str>,
+) -> Result<Option<Id>, CliError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "root" {
+        return Ok(None);
+    }
+    let groups = remote.list_groups(vault_id).await?;
+    if let Ok(id) = Id::parse_str(trimmed) {
+        return groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| Some(g.id))
+            .ok_or(CliError::Client(ClientError::NotFound));
+    }
+    if let Some(found) = groups.iter().find(|g| g.full_prefix == trimmed) {
+        return Ok(Some(found.id));
+    }
+    let name_matches: Vec<_> = groups
+        .iter()
+        .filter(|g| g.name == trimmed || g.slug == trimmed)
+        .collect();
+    match name_matches.len() {
+        1 => Ok(Some(name_matches.into_iter().next().expect("single").id)),
+        0 => Err(CliError::Client(ClientError::NotFound)),
+        _ => Err(CliError::InvalidArgs(format!(
+            "ambiguous group '{trimmed}'; specify full prefix or UUID"
         ))),
     }
 }
@@ -860,6 +650,7 @@ pub async fn copy_to_clipboard(
 }
 
 /// Dispatch the parsed CLI command tree.
+#[allow(clippy::large_futures)]
 pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
     let json = matches.get_flag("json");
     match matches.subcommand() {
@@ -879,7 +670,6 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("set", sub)) => entries::handle_set(matches, sub, json).await,
         Some(("mv", sub)) => entries::handle_mv(matches, sub, json).await,
         Some(("rm", sub)) => entries::handle_rm(matches, sub, json).await,
-        Some(("link", sub)) => typed_secrets::handle_link(matches, sub, json).await,
         Some(("gen", sub)) => entries::handle_gen(matches, sub, json).await,
         Some(("otp", sub)) => entries::handle_otp(matches, sub, json).await,
         Some(("leak", sub)) => entries::handle_leak(matches, sub, json).await,
@@ -889,7 +679,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("files", sub)) => rich::handle_files(matches, sub, json).await,
         Some(("icon", sub)) => rich::handle_icon(matches, sub, json).await,
         Some(("passkey", sub)) => rich::handle_passkey(matches, sub, json).await,
-        Some(("export", sub)) => archive_merge::handle_export(matches, sub, json).await,
+        Some(("export" | "archive", sub)) => archive_merge::handle_export(matches, sub, json).await,
         Some(("import", sub)) => archive_merge::handle_import(matches, sub, json).await,
         Some(("merge", sub)) => archive_merge::handle_merge(matches, sub, json).await,
         Some(("policy", sub)) => daemon_cmd::handle_policy(matches, sub, json).await,
@@ -897,6 +687,7 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("inject", sub)) => inject_cmd::handle_inject(matches, sub).await,
         Some(("shell", sub)) => shell_cmd::handle_shell(matches, sub, json).await,
         Some(("daemon", sub)) => daemon_cmd::handle_daemon(matches, sub, json).await,
+        Some(("ssh-agent", sub)) => ssh_agent::handle(matches, sub, json).await,
         Some(("unlock", sub)) => daemon_cmd::handle_unlock(matches, sub, json).await,
         Some(("lock", sub)) => daemon_cmd::handle_lock(matches, sub, json).await,
         Some(("local", sub)) => local::handle(matches, sub, json).await,
@@ -907,8 +698,14 @@ pub async fn dispatch(matches: &ArgMatches) -> Result<(), CliError> {
         Some(("secret", sub)) => typed_secrets::handle_secret(matches, sub, json).await,
         Some(("cert", sub)) => typed_secrets::handle_cert(matches, sub, json).await,
         Some(("key", sub)) => typed_secrets::handle_key(matches, sub, json).await,
-        Some(("login", sub)) => typed_secrets::handle_login(matches, sub, json).await,
-        Some(("note", sub)) => typed_secrets::handle_note(matches, sub, json).await,
+        Some((
+            "login" | "note" | "ssh" | "device" | "wifi" | "database" | "credit-card"
+            | "bank-account" | "ssn" | "social-security" | "apikey",
+            sub,
+        )) => typed_secrets::handle_typed(matches, sub, json).await,
+        Some(("template", sub)) => typed_secrets::handle_template(matches, sub, json).await,
+        Some(("member-share", sub)) => typed_secrets::handle_member_share(matches, sub, json).await,
+        Some(("version", sub)) => typed_secrets::handle_version(matches, sub, json).await,
         Some(("resolve", sub)) => typed_secrets::handle_resolve(matches, sub, json).await,
         Some(("sync", sub)) => sync_run::handle_sync(matches, sub, json).await,
         _ => Err(CliError::InvalidArgs("unknown subcommand".to_owned())),

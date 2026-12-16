@@ -5,7 +5,7 @@ use serde::Serialize;
 use vaelguard::error::CliError;
 use vaelguard_client::ClientError;
 use vaelguard_core::Id;
-use vaelguard_core::api::{CreateApiKeyRequestDto, CreateApiKeyResponseDto, MeResponseDto};
+use vaelguard_core::api::{CreateApiKeyRequestDto, CreateApiKeyResponseDto, MeDto};
 
 use crate::commands::connect_remote;
 use crate::factors::{
@@ -19,7 +19,7 @@ const DEFAULT_CLI_KEY_SCOPES: [&str; 4] =
 
 #[derive(Serialize)]
 struct ServerLoginOut {
-    me: MeResponseDto,
+    me: MeDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     issued_api_key: Option<CreateApiKeyResponseDto>,
 }
@@ -45,9 +45,19 @@ pub async fn handle_server(
 ) -> Result<(), CliError> {
     match sub.subcommand() {
         Some(("auth-mode", _)) => {
-            let api = super::api::Api::new(root, false)?;
-            let mode: serde_json::Value = api.get(&["auth", "mode"], &[]).await?;
-            super::api::show(json, &mode)
+            let client = connect_remote(root, false)?;
+            let mode = client.auth_mode().await?;
+            let value = serde_json::json!({
+                "mode": mode.mode,
+                "standalone_enabled": mode.standalone_enabled,
+                "vaelspire_enabled": mode.vaelspire_enabled,
+            });
+            emit(json, &value, |_| {
+                println!(
+                    "mode={} standalone={} vaelspire={}",
+                    mode.mode, mode.standalone_enabled, mode.vaelspire_enabled
+                );
+            })
         }
         Some(("health", _)) => {
             let client = connect_remote(root, false)?;
@@ -176,10 +186,8 @@ async fn handle_server_login(
     let out = ServerLoginOut { me, issued_api_key };
     emit(json, &out, |v| {
         println!(
-            "Signed in: user_id={} tenant_id={} roles=[{}]",
-            v.me.user_id,
-            v.me.tenant_id,
-            v.me.roles.join(",")
+            "Signed in: principal_id={} scope_id={} admin={}",
+            v.me.principal_id, v.me.scope_id, v.me.is_admin
         );
         if let Some(ref k) = v.issued_api_key {
             println!(
@@ -279,8 +287,19 @@ pub async fn handle_role(root: &ArgMatches, sub: &ArgMatches, json: bool) -> Res
         }
         Some(("members", _)) => {
             let resp = client.list_members().await?;
-            emit(json, &resp, |r| {
-                for m in &r.members {
+            let values: Vec<serde_json::Value> = resp
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "user_id": m.user_id,
+                        "email": m.email,
+                        "status": m.status,
+                        "roles": m.roles,
+                    })
+                })
+                .collect();
+            emit(json, &values, |_| {
+                for m in &resp {
                     println!(
                         "{}\t{}\t{}\t[{}]",
                         m.user_id,

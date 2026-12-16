@@ -9,16 +9,11 @@ use vaelguard::error::CliError;
 use vaelguard::inject::{
     MAX_TEMPLATE_BYTES, TemplateSegment, parse_template_segments, render_template_with,
 };
-use vaelguard_client::{ClientError, extract_vg_field_from_payload};
-use vaelguard_core::{
-    PayloadCodec, SecretBytes, Timestamp, VgUri, floor_micros, parse_rfc3339_micros,
-};
-use vaelguard_daemon::{DaemonRequest, DaemonResponse};
+use vaelguard_client::ClientError;
+use vaelguard_core::{SecretBytes, VgUri};
 use zeroize::Zeroizing;
 
-use crate::commands::{
-    LocalOrDaemon, TargetClient, TargetMode, open_local_or_daemon, open_target, resolve_target_mode,
-};
+use crate::commands::{TargetClient, open_target};
 use crate::factors::UnlockPasswordOverride;
 
 fn read_template_input(in_path: Option<&Path>) -> Result<String, CliError> {
@@ -164,70 +159,23 @@ pub async fn handle_inject(root: &ArgMatches, sub: &ArgMatches) -> Result<(), Cl
 
     let mut resolved_map: HashMap<String, SecretBytes> = HashMap::with_capacity(unique_uris.len());
     if !unique_uris.is_empty() {
-        if resolve_target_mode(root)? == TargetMode::Local {
-            match open_local_or_daemon(root, &UnlockPasswordOverride::UseGlobalFlags).await? {
-                LocalOrDaemon::Daemon {
-                    mut client,
-                    db_path,
-                } => {
-                    let now = floor_micros(Timestamp::now_utc())?;
-                    for (raw, uri) in unique_uris {
-                        let vault_slug = uri.vault_slug.as_str().to_owned();
-                        let detail = crate::commands::resolve_any_daemon_secret(
-                            &mut client,
-                            &db_path,
-                            &vault_slug,
-                            uri.path.as_str(),
-                            Some(uri.kind),
-                        )
-                        .await?;
-                        if detail.secret.disabled {
-                            return Err(CliError::Client(ClientError::Forbidden));
-                        }
-                        if let Some(ref exp_str) = detail.secret.expires_at
-                            && parse_rfc3339_micros(exp_str)? <= now
-                        {
-                            return Err(CliError::Client(ClientError::Forbidden));
-                        }
-                        let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
-                            .request(&DaemonRequest::RevealSecret {
-                                db_path: db_path.clone(),
-                                vault_slug,
-                                secret_id: detail.secret.id,
-                                version_num: None,
-                            })
-                            .await?
-                        else {
-                            return Err(CliError::Io(
-                                "unexpected daemon RevealSecret response".to_owned(),
-                            ));
-                        };
-                        let payload = PayloadCodec::decode(payload_bytes.expose())?;
-                        let sec = extract_vg_field_from_payload(payload, uri.field.as_deref())?;
-                        resolved_map.insert(raw, sec);
+        let target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
+        match &target {
+            TargetClient::Local(local) => {
+                for (raw, uri) in unique_uris {
+                    if uri.authority().is_mount() {
+                        return Err(CliError::Client(ClientError::Unsupported(
+                            "remote mount vg:// URIs require --server",
+                        )));
                     }
-                }
-                LocalOrDaemon::Local(local) => {
-                    for (raw, uri) in unique_uris {
-                        let sec = local.resolve_vg_uri(&uri).await?;
-                        resolved_map.insert(raw, sec);
-                    }
+                    let sec = local.resolve_vg_uri(&uri).await?;
+                    resolved_map.insert(raw, sec);
                 }
             }
-        } else {
-            let mut target = open_target(root, &UnlockPasswordOverride::UseGlobalFlags).await?;
-            match &mut target {
-                TargetClient::Local(local) => {
-                    for (raw, uri) in unique_uris {
-                        let sec = local.resolve_vg_uri(&uri).await?;
-                        resolved_map.insert(raw, sec);
-                    }
-                }
-                TargetClient::Remote(remote) => {
-                    for (raw, uri) in unique_uris {
-                        let sec = remote.resolve_vg_uri(&uri).await?;
-                        resolved_map.insert(raw, sec);
-                    }
+            TargetClient::Remote(remote) => {
+                for (raw, uri) in unique_uris {
+                    let sec = remote.resolve_vg_uri(&uri).await?;
+                    resolved_map.insert(raw, sec);
                 }
             }
         }

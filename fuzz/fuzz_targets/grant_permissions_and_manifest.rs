@@ -1,4 +1,4 @@
-//! Fuzz canonical ACL permission JSON, KV field manifests, RFC3339 timestamps, and SQLite open paths.
+//! Fuzz canonical ACL permission JSON, agent allowed-field manifests, RFC3339 timestamps, and SQLite open paths.
 
 #![no_main]
 
@@ -6,8 +6,8 @@ use std::path::Path;
 
 use libfuzzer_sys::fuzz_target;
 use vaelguard_core::{
-    encode_canonical_permissions, encode_field_manifest, format_rfc3339_micros,
-    parse_canonical_permissions, parse_field_manifest, parse_rfc3339_micros,
+    encode_agent_allowed_fields, encode_canonical_permissions, format_rfc3339_micros,
+    parse_agent_allowed_fields, parse_canonical_permissions, parse_rfc3339_micros,
 };
 use vaelguard_store::sqlite::validate_sqlite_open_path;
 
@@ -42,15 +42,16 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(reparsed, caps);
     }
 
-    // 3. KV field manifest JSON parser.
-    if let Ok(fields) = parse_field_manifest(raw) {
-        assert!(fields.len() <= 32);
+    // 3. Agent allowed-field manifest JSON parser (Mark 2 replacement for the
+    // removed KV field-manifest codec).
+    if let Ok(fields) = parse_agent_allowed_fields(raw) {
+        assert!(fields.len() <= 64);
         for f in &fields {
             assert!(!f.is_empty() && f.len() <= 128);
             assert!(!f.bytes().any(|b| b < 0x20 || b == 0x7F));
             assert!(!f.chars().any(char::is_control));
         }
-        let _ = encode_field_manifest(&fields).expect("parsed manifest re-encodes");
+        let _ = encode_agent_allowed_fields(&fields).expect("parsed manifest re-encodes");
     }
 
     // 4. Microsecond-floored RFC3339 timestamp parser.

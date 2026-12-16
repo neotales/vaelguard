@@ -171,7 +171,6 @@ pub fn build_cli() -> Command {
         .subcommand(set_cmd())
         .subcommand(mv_cmd())
         .subcommand(rm_cmd())
-        .subcommand(link_cmd())
         .subcommand(gen_cmd())
         .subcommand(otp_cmd())
         .subcommand(leak_cmd())
@@ -189,6 +188,7 @@ pub fn build_cli() -> Command {
         .subcommand(inject_cmd())
         .subcommand(shell_cmd())
         .subcommand(daemon_cmd())
+        .subcommand(ssh_agent_cmd())
         .subcommand(unlock_cmd())
         .subcommand(lock_cmd())
         .subcommands(crate::cli_v2::commands())
@@ -202,9 +202,24 @@ pub fn build_cli() -> Command {
         .subcommand(key_cmd())
         .subcommand(login_cmd())
         .subcommand(note_cmd())
+        .subcommand(typed_cmd("ssh", "Manage SSH key secrets (ssh template)"))
+        .subcommand(typed_cmd("device", "Manage device secrets (device template)"))
+        .subcommand(typed_cmd("wifi", "Manage Wi-Fi secrets (wifi template)"))
+        .subcommand(typed_cmd("database", "Manage database secrets (database template)"))
+        .subcommand(typed_cmd("credit-card", "Manage credit-card secrets (credit_card template)"))
+        .subcommand(typed_cmd("bank-account", "Manage bank-account secrets (bank_account template)"))
+        .subcommand(
+            typed_cmd("ssn", "Manage Social Security Number secrets (ssn template)")
+                .visible_alias("social-security"),
+        )
+        .subcommand(typed_cmd("apikey", "Manage API-key secrets (api_key template)"))
+        .subcommand(template_cmd())
+        .subcommand(member_share_cmd())
+        .subcommand(version_cmd())
+        .subcommand(archive_cmd())
         .subcommand(
             Command::new("resolve")
-                .about("Resolve a vg://vault/kind/path[#field] URI and write secret bytes to stdout")
+                .about("Resolve a vg://(<vault>|~<mount>)/<key>[#<selector>] URI and write secret bytes to stdout")
                 .arg(
                     Arg::new("uri")
                         .required(true)
@@ -597,39 +612,6 @@ fn mv_cmd() -> Command {
                 .long("kind")
                 .value_name("KIND")
                 .help("Disambiguate secret kind"),
-        )
-}
-
-fn link_cmd() -> Command {
-    Command::new("link")
-        .about("Manage directional secret links (cert-key, login-ssh-key, rotates-with, passphrase, login-passkey)")
-        .subcommand_required(true)
-        .subcommand(
-            Command::new("ls")
-                .alias("list")
-                .about("List secret links in the vault or for a specific entry")
-                .arg(Arg::new("entry").value_name("PATH_OR_ID")),
-        )
-        .subcommand(
-            Command::new("add")
-                .alias("create")
-                .about("Create a directional link between two vault entries")
-                .arg(
-                    Arg::new("kind")
-                        .required(true)
-                        .value_name("KIND")
-                        .help("cert-key, login-ssh-key, rotates-with, passphrase, or login-passkey"),
-                )
-                .arg(Arg::new("source").required(true).value_name("SOURCE"))
-                .arg(Arg::new("target").required(true).value_name("TARGET")),
-        )
-        .subcommand(
-            Command::new("rm")
-                .alias("remove")
-                .about("Delete a directional link")
-                .arg(Arg::new("kind").required(true).value_name("KIND"))
-                .arg(Arg::new("source").required(true).value_name("SOURCE"))
-                .arg(Arg::new("target").required(true).value_name("TARGET")),
         )
 }
 
@@ -1103,7 +1085,7 @@ fn passkey_cmd() -> Command {
 fn export_cmd() -> Command {
     Command::new("export")
         .alias("exp")
-        .about("Export active vault to an age-encrypted VGA1 archive")
+        .about("Export active vault to an age-encrypted VGA2 archive")
         .arg(
             Arg::new("out")
                 .required(true)
@@ -1140,7 +1122,7 @@ fn export_cmd() -> Command {
 fn import_cmd() -> Command {
     Command::new("import")
         .alias("imp")
-        .about("Decrypt an age-encrypted VGA1 archive and merge into active vault")
+        .about("Decrypt an age-encrypted VGA2 archive and merge into active vault")
         .arg(
             Arg::new("in")
                 .required(true)
@@ -1604,6 +1586,7 @@ fn lock_cmd() -> Command {
         )
 }
 
+#[allow(clippy::too_many_lines)]
 fn local_cmd() -> Command {
     Command::new("local")
         .about("Manage single-user 1-file SQLite vaults")
@@ -1658,6 +1641,7 @@ fn local_cmd() -> Command {
         )
         .subcommand(
             Command::new("litestream-config")
+                .alias("litestream")
                 .about("Generate a validated Litestream YAML replication configuration")
                 .arg(db_arg())
                 .arg(
@@ -1667,6 +1651,87 @@ fn local_cmd() -> Command {
                         .value_name("URL")
                         .help("Litestream replica URL (s3://, file://, gcs://, abs://, sftp://, nats://)"),
                 ),
+        )
+        .subcommand(
+            Command::new("seal")
+                .about("Upgrade a legacy plaintext SQLite .vgdb into an encrypted VGDB1 container atomically")
+                .arg(db_arg())
+                .arg(
+                    Arg::new("suite")
+                        .long("suite")
+                        .value_name("1|2|3")
+                        .value_parser(clap::value_parser!(u8))
+                        .help("VGDB1 cipher suite (1=XChaCha20-Poly1305, 2=AES-256-CTR+HMAC-SHA256, 3=AES-256-GCM)"),
+                ),
+        )
+        .subcommand(
+            Command::new("factors")
+                .about("List, add, or revoke composite unlock factors (slots)")
+                .subcommand_required(false)
+                .arg(db_arg())
+                .arg(Arg::new("label").long("label").value_name("NAME"))
+                .arg(
+                    Arg::new("unlock-slot-id")
+                        .long("unlock-slot-id")
+                        .value_name("UUID"),
+                )
+                .arg(
+                    Arg::new("expected-row-version")
+                        .long("expected-row-version")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("new-password-env")
+                        .long("new-password-env")
+                        .value_name("VAR"),
+                )
+                .arg(
+                    Arg::new("new-password-stdin")
+                        .long("new-password-stdin")
+                        .action(ArgAction::SetTrue),
+                )
+                .arg(
+                    Arg::new("new-keyfile")
+                        .long("new-keyfile")
+                        .value_name("PATH")
+                        .action(ArgAction::Append)
+                        .value_parser(clap::value_parser!(PathBuf)),
+                )
+                .arg(
+                    Arg::new("new-recovery-key-env")
+                        .long("new-recovery-key-env")
+                        .value_name("VAR")
+                        .action(ArgAction::Append),
+                )
+                .arg(
+                    Arg::new("new-keyring-key-env")
+                        .long("new-keyring-key-env")
+                        .value_name("VAR")
+                        .action(ArgAction::Append),
+                )
+                .arg(
+                    Arg::new("new-fido2-prf-env")
+                        .long("new-fido2-prf-env")
+                        .value_name("VAR")
+                        .action(ArgAction::Append),
+                )
+                .subcommand(
+                    Command::new("ls")
+                        .alias("list")
+                        .about("List unlock factor slots"),
+                )
+                .subcommand(
+                    Command::new("add")
+                        .about("Add a new unlock factor slot")
+                        .arg(Arg::new("label").long("label").required(true).value_name("NAME")),
+                )
+                .subcommand(Command::new("revoke").about("Revoke an unlock factor slot")),
+        )
+        .subcommand(
+            Command::new("status")
+                .about("Show local vault status (singleton vault metadata and counts)")
+                .arg(db_arg()),
         )
 }
 
@@ -1872,6 +1937,15 @@ fn vault_cmd() -> Command {
                 .arg(Arg::new("slug").required(true).value_name("SLUG")),
         )
         .subcommand(
+            Command::new("get")
+                .about("Get a vault by slug or UUID")
+                .arg(
+                    Arg::new("vault-id-or-slug")
+                        .required(true)
+                        .value_name("VAULT"),
+                ),
+        )
+        .subcommand(
             Command::new("delete")
                 .alias("rm")
                 .about("Soft-delete (trash) a vault")
@@ -1930,6 +2004,7 @@ fn version_history_subcommands(cmd: Command) -> Command {
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn secret_cmd() -> Command {
     version_history_subcommands(
         Command::new("secret")
@@ -1943,8 +2018,15 @@ fn secret_cmd() -> Command {
             )
             .subcommand(
                 Command::new("set")
-                    .about("Create or update a secret (opaque or KV fields)")
-                    .arg(Arg::new("path").value_name("PATH"))
+                    .about("Create or update a secret (flat --key or tree --group + --title)")
+                    .arg(Arg::new("path").value_name("PATH").help("Full secret key (flat addressing)"))
+                    .arg(
+                        Arg::new("key")
+                            .long("key")
+                            .value_name("KEY")
+                            .help("Full canonical secret key (flat addressing; mutually exclusive with --group)",
+                        ),
+                    )
                     .arg(Arg::new("title").long("title").value_name("TITLE"))
                     .arg(
                         Arg::new("group")
@@ -1952,6 +2034,26 @@ fn secret_cmd() -> Command {
                             .long("group")
                             .value_name("GROUP"),
                     )
+                    .arg(
+                        Arg::new("type")
+                            .long("type")
+                            .value_name("TEMPLATE")
+                            .value_parser([
+                                "login",
+                                "api_key",
+                                "ssh",
+                                "device",
+                                "wifi",
+                                "database",
+                                "credit_card",
+                                "bank_account",
+                                "ssn",
+                                "social_security",
+                            ])
+                            .default_value("login")
+                            .help("Secret template (secret_type)"),
+                    )
+                    .arg(Arg::new("username").long("username").value_name("USER"))
                     .arg(Arg::new("value-env").long("value-env").value_name("VAR"))
                     .arg(
                         Arg::new("value-stdin")
@@ -1959,10 +2061,31 @@ fn secret_cmd() -> Command {
                             .action(ArgAction::SetTrue),
                     )
                     .arg(
+                        Arg::new("file")
+                            .long("file")
+                            .value_name("PATH")
+                            .value_parser(clap::value_parser!(PathBuf))
+                            .help("Read primary value bytes from a regular non-symlink file"),
+                    )
+                    .arg(
                         Arg::new("kv")
                             .long("kv")
                             .value_name("KEY=ENV")
                             .action(ArgAction::Append),
+                    )
+                    .arg(
+                        Arg::new("field")
+                            .long("field")
+                            .value_name("KEY=ENV")
+                            .action(ArgAction::Append)
+                            .help("Set a custom field from a named environment variable (repeatable)"),
+                    )
+                    .arg(
+                        Arg::new("tag")
+                            .long("tag")
+                            .value_name("KEY=VALUE")
+                            .action(ArgAction::Append)
+                            .help("Attach a strict key=value tag (repeatable)"),
                     )
                     .arg(
                         Arg::new("url")
@@ -2352,6 +2475,309 @@ fn note_cmd() -> Command {
                 .about("Reveal note payload")
                 .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
                 .arg(Arg::new("version").long("version").value_name("VERSION")),
+        )
+}
+
+fn typed_cmd(name: &'static str, about: &'static str) -> Command {
+    version_history_subcommands(
+        Command::new(name)
+            .about(about)
+            .subcommand_required(true)
+            .subcommand(list_args(Command::new("list").about("List entries of this type")))
+            .subcommand(
+                Command::new("get")
+                    .about("Get entry metadata")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM")),
+            )
+            .subcommand(
+                Command::new("set")
+                    .about("Create or update an entry of this type")
+                    .arg(Arg::new("path").value_name("PATH"))
+                    .arg(Arg::new("title").long("title").value_name("TITLE"))
+                    .arg(
+                        Arg::new("group")
+                            .short('g')
+                            .long("group")
+                            .value_name("GROUP"),
+                    )
+                    .arg(Arg::new("username").long("username").value_name("USER"))
+                    .arg(
+                        Arg::new("url")
+                            .long("url")
+                            .value_name("URL")
+                            .action(ArgAction::Append),
+                    )
+                    .arg(Arg::new("value-env").long("value-env").value_name("VAR"))
+                    .arg(
+                        Arg::new("value-stdin")
+                            .long("value-stdin")
+                            .action(ArgAction::SetTrue),
+                    )
+                    .arg(
+                        Arg::new("file")
+                            .long("file")
+                            .value_name("PATH")
+                            .value_parser(clap::value_parser!(PathBuf)),
+                    )
+                    .arg(
+                        Arg::new("field")
+                            .long("field")
+                            .value_name("KEY=ENV")
+                            .action(ArgAction::Append)
+                            .help("Set a custom template field from a named environment variable (repeatable)"),
+                    )
+                    .arg(
+                        Arg::new("kv")
+                            .long("kv")
+                            .value_name("KEY=ENV")
+                            .action(ArgAction::Append),
+                    )
+                    .arg(
+                        Arg::new("tag")
+                            .long("tag")
+                            .value_name("KEY=VALUE")
+                            .action(ArgAction::Append),
+                    ),
+            )
+            .subcommand(
+                Command::new("reveal")
+                    .about("Reveal entry value to stdout")
+                    .arg(Arg::new("name-or-id").required(true).value_name("ITEM"))
+                    .arg(Arg::new("version").long("version").value_name("VERSION"))
+                    .arg(Arg::new("field").long("field").value_name("FIELD")),
+            ),
+    )
+}
+
+fn template_cmd() -> Command {
+    Command::new("template")
+        .about("Manage secret templates (list, inspect, publish custom revisions, retire)")
+        .subcommand_required(true)
+        .subcommand(Command::new("ls").alias("list").about("List templates"))
+        .subcommand(
+            Command::new("get")
+                .about("Show one template revision")
+                .arg(Arg::new("secret-type").required(true).value_name("TYPE"))
+                .arg(
+                    Arg::new("revision")
+                        .long("revision")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(i64)),
+                ),
+        )
+        .subcommand(
+            Command::new("create")
+                .alias("publish")
+                .about("Publish a template revision from a TemplateDto JSON file")
+                .arg(
+                    Arg::new("file")
+                        .long("file")
+                        .required(true)
+                        .value_name("FILE.json")
+                        .value_parser(clap::value_parser!(PathBuf)),
+                ),
+        )
+        .subcommand(
+            Command::new("retire")
+                .about("Retire a published template revision")
+                .arg(Arg::new("secret-type").required(true).value_name("TYPE"))
+                .arg(
+                    Arg::new("revision")
+                        .long("revision")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(i64)),
+                ),
+        )
+}
+
+fn member_share_cmd() -> Command {
+    Command::new("member-share")
+        .about("Manage one-time member shares (remote server vaults)")
+        .subcommand_required(true)
+        .subcommand(Command::new("ls").alias("list").about("List member shares"))
+        .subcommand(
+            Command::new("create")
+                .about("Create a member share (token printed once)")
+                .arg(
+                    Arg::new("recipient")
+                        .long("recipient")
+                        .required(true)
+                        .value_name("PRINCIPAL_ID"),
+                )
+                .arg(Arg::new("vault").long("vault").value_name("SLUG_OR_ID"))
+                .arg(
+                    Arg::new("domain")
+                        .long("domain")
+                        .required(true)
+                        .value_parser(["secret", "cert", "key"])
+                        .value_name("DOMAIN"),
+                )
+                .arg(
+                    Arg::new("item")
+                        .long("item")
+                        .required(true)
+                        .value_name("ITEM_ID"),
+                )
+                .arg(
+                    Arg::new("pinned-row-version")
+                        .long("pinned-row-version")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Pinned row_version (defaults to the item's current row_version)"),
+                )
+                .arg(
+                    Arg::new("projection")
+                        .long("projection")
+                        .value_name("TARGET")
+                        .action(ArgAction::Append)
+                        .help("Projection target (value, notes, or field key; repeatable)"),
+                )
+                .arg(
+                    Arg::new("ttl")
+                        .long("ttl")
+                        .value_name("SECS")
+                        .value_parser(clap::value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("max-views")
+                        .long("max-views")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64)),
+                )
+                .arg(
+                    Arg::new("expires-at")
+                        .long("expires-at")
+                        .value_name("RFC3339"),
+                ),
+        )
+        .subcommand(
+            Command::new("revoke")
+                .about("Revoke a member share")
+                .arg(Arg::new("id").required(true).value_name("SHARE_ID")),
+        )
+        .subcommand(
+            Command::new("redeem")
+                .about("Redeem a member share token from a named environment variable")
+                .arg(
+                    Arg::new("token-env")
+                        .long("token-env")
+                        .required(true)
+                        .value_name("VAR")
+                        .help("Env var holding the share token (never a raw argument)"),
+                ),
+        )
+}
+
+fn version_cmd() -> Command {
+    Command::new("version")
+        .about("Inspect and restore secret version history")
+        .subcommand_required(true)
+        .subcommand(
+            Command::new("ls")
+                .alias("list")
+                .about("List version history for a secret")
+                .arg(Arg::new("secret").required(true).value_name("ITEM")),
+        )
+        .subcommand(
+            Command::new("get")
+                .about("Reveal a specific historical version")
+                .arg(Arg::new("secret").required(true).value_name("ITEM"))
+                .arg(Arg::new("version").required(true).value_name("ROW_VERSION")),
+        )
+        .subcommand(
+            Command::new("restore")
+                .about("Restore an older version as the latest")
+                .arg(Arg::new("secret").required(true).value_name("ITEM"))
+                .arg(Arg::new("version").required(true).value_name("ROW_VERSION"))
+                .arg(
+                    Arg::new("expected-row-version")
+                        .long("expected-row-version")
+                        .value_name("N")
+                        .value_parser(clap::value_parser!(u64)),
+                ),
+        )
+}
+
+fn archive_cmd() -> Command {
+    Command::new("archive")
+        .about("Age-encrypted VGA2 vault archives (aliases of export/import)")
+        .subcommand_required(true)
+        .subcommand(export_cmd())
+        .subcommand(import_cmd())
+}
+
+fn ssh_agent_cmd() -> Command {
+    Command::new("ssh-agent")
+        .about("Control the daemon's dedicated OpenSSH ssh-agent (ssh-agent.sock)")
+        .subcommand_required(true)
+        .subcommand(Command::new("status").about("Show ssh-agent status from the daemon"))
+        .subcommand(
+            Command::new("env")
+                .about("Print export SSH_AUTH_SOCK='...' for the daemon ssh-agent socket"),
+        )
+        .subcommand(
+            Command::new("list")
+                .about("List identities offered by ssh-agent.sock (public keys only)"),
+        )
+        .subcommand(
+            Command::new("attach-remote")
+                .about("Attach a remote server vault to the ssh-agent (API key via global --api-key-env <VAR> or --api-key-stdin)")
+                .arg(
+                    Arg::new("vault")
+                        .long("vault")
+                        .required(true)
+                        .value_name("VAULT_ID"),
+                )
+                .arg(
+                    Arg::new("url")
+                        .long("url")
+                        .value_name("URL")
+                        .help("Remote server base URL (defaults to --server / VAELGUARD_SERVER)"),
+                )
+                .arg(
+                    Arg::new("api-key-stdin")
+                        .long("api-key-stdin")
+                        .action(ArgAction::SetTrue)
+                        .help("Read the remote API key from stdin (single line)"),
+                )
+                .arg(
+                    Arg::new("ttl")
+                        .long("ttl")
+                        .value_name("SECS")
+                        .value_parser(clap::value_parser!(u64).range(1..=86400))
+                        .default_value("900")
+                        .help("Lease TTL in seconds"),
+                ),
+        )
+        .subcommand(
+            Command::new("detach-remote")
+                .about("Detach a remote vault (or all remote sessions) from ssh-agent")
+                .arg(Arg::new("vault").long("vault").value_name("VAULT_ID"))
+                .arg(
+                    Arg::new("all")
+                        .long("all")
+                        .action(ArgAction::SetTrue)
+                        .help("Detach every remote ssh-agent session"),
+                ),
+        )
+        .subcommand(
+            Command::new("lease")
+                .about("Set, refresh, or revoke (ttl 0) an ssh-agent lease on unlocked local databases")
+                .arg(
+                    Arg::new("db")
+                        .long("db")
+                        .value_name("PATH.vgdb")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Target unlocked .vgdb (defaults to all unlocked)"),
+                )
+                .arg(
+                    Arg::new("ttl")
+                        .long("ttl")
+                        .required(true)
+                        .value_name("SECS")
+                        .value_parser(clap::value_parser!(u64))
+                        .help("Lease TTL in seconds; 0 revokes"),
+                ),
         )
 }
 

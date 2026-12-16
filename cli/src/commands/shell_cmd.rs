@@ -12,14 +12,13 @@ use vaelguard::cli::build_cli;
 use vaelguard::error::CliError;
 use vaelguard_client::{
     MAX_EXPORTED_VARS_BYTES, SHELL_CONFIG_FILENAME, ShellTrustStatus, default_shell_trust_path,
-    discover_shell_config, extract_vg_field_from_payload, load_shell_trust_store,
-    parse_exported_env_names, parse_shell_config_toml, read_bounded_shell_config_bytes,
-    save_shell_trust_store, validate_shell_env_var,
+    discover_shell_config, load_shell_trust_store, parse_exported_env_names,
+    parse_shell_config_toml, read_bounded_shell_config_bytes, save_shell_trust_store,
+    validate_shell_env_var,
 };
 use vaelguard_core::api::SecretSummaryDto;
 use vaelguard_core::{
-    PayloadCodec, SecretBytes, Timestamp, VaultPath, VaultSecretKind, VgUri, floor_micros,
-    parse_rfc3339_micros,
+    SecretBytes, Timestamp, VgSelector, VgUri, floor_micros, parse_rfc3339_micros,
 };
 use vaelguard_daemon::{DaemonClient, DaemonRequest, DaemonResponse};
 use zeroize::Zeroizing;
@@ -485,25 +484,26 @@ async fn resolve_shell_vg_via_daemon(
     let vault_slugs: HashSet<String> = vaults.into_iter().map(|v| v.slug).collect();
 
     let now = floor_micros(Timestamp::now_utc()).map_err(|_| "clock error")?;
-    let mut secrets_cache: HashMap<(String, VaultSecretKind), Vec<SecretSummaryDto>> =
-        HashMap::new();
+    let mut secrets_cache: HashMap<String, Vec<SecretSummaryDto>> = HashMap::new();
     let mut out = Vec::with_capacity(vg_bindings.len());
 
     for (env_key, uri) in vg_bindings {
         validate_shell_env_var(env_key).map_err(|_| "blocked env var name")?;
-        let vault_slug = uri.vault_slug.as_str().to_owned();
+        let vault_slug = uri.authority().slug().to_owned();
         if !vault_slugs.contains(&vault_slug) {
             return Err("target vault not found in unlocked DB");
         }
+        if uri.authority().is_mount() {
+            return Err("remote mount URIs are not resolvable via the local daemon");
+        }
 
-        let cache_key = (vault_slug.clone(), uri.kind);
-        if !secrets_cache.contains_key(&cache_key) {
+        if !secrets_cache.contains_key(&vault_slug) {
             let DaemonResponse::SecretsList(secrets) = client
                 .request_with_timeout(
                     &DaemonRequest::ListSecrets {
                         db_path: canon_db.to_path_buf(),
                         vault_slug: vault_slug.clone(),
-                        kind: Some(uri.kind),
+                        secret_type: None,
                         include_deleted: false,
                         query: None,
                     },
@@ -514,16 +514,16 @@ async fn resolve_shell_vg_via_daemon(
             else {
                 return Err("unexpected daemon ListSecrets response");
             };
-            secrets_cache.insert(cache_key.clone(), secrets);
+            secrets_cache.insert(vault_slug.clone(), secrets);
         }
 
-        let parsed_path = VaultPath::parse(uri.path.as_str()).map_err(|_| "invalid vault path")?;
+        let key_str = uri.key().as_str();
         let secrets = secrets_cache
-            .get(&cache_key)
+            .get(&vault_slug)
             .ok_or("missing secrets cache entry")?;
         let summary = secrets
             .iter()
-            .find(|it| it.path == parsed_path.as_str())
+            .find(|it| it.key == key_str)
             .ok_or("secret not found")?;
         if summary.disabled {
             return Err("referenced secret is disabled");
@@ -535,7 +535,7 @@ async fn resolve_shell_vg_via_daemon(
             }
         }
 
-        let DaemonResponse::RevealedPayload { payload_bytes, .. } = client
+        let DaemonResponse::RevealedSecret(revealed) = client
             .request_with_timeout(
                 &DaemonRequest::RevealSecret {
                     db_path: canon_db.to_path_buf(),
@@ -551,10 +551,34 @@ async fn resolve_shell_vg_via_daemon(
             return Err("unexpected daemon RevealSecret response");
         };
 
-        let payload = PayloadCodec::decode(payload_bytes.expose())
-            .map_err(|_| "failed decoding secret payload")?;
-        let secret = extract_vg_field_from_payload(payload, uri.field.as_deref())
-            .map_err(|_| "secret field extraction failed")?;
+        let secret = match uri.selector() {
+            None => SecretBytes::from_slice(revealed.value.expose()),
+            Some(VgSelector::Field(field_key)) => {
+                let name = field_key.as_str();
+                match name {
+                    "value" => SecretBytes::from_slice(revealed.value.expose()),
+                    "username" => match &summary.username {
+                        Some(u) => SecretBytes::from_slice(u.as_bytes()),
+                        None => return Err("secret has no username"),
+                    },
+                    "url" => match &summary.url {
+                        Some(u) => SecretBytes::from_slice(u.as_bytes()),
+                        None => return Err("secret has no url"),
+                    },
+                    "notes" => match &revealed.notes {
+                        Some(n) => SecretBytes::from_slice(n.as_bytes()),
+                        None => return Err("secret has no notes"),
+                    },
+                    other => match revealed.fields.iter().find(|f| f.field_key == other) {
+                        Some(f) => SecretBytes::from_slice(f.value.as_bytes()),
+                        None => return Err("secret field extraction failed"),
+                    },
+                }
+            }
+            Some(VgSelector::Attachment(_)) => {
+                return Err("attachment selectors are not supported in shell export");
+            }
+        };
         if secret.expose().contains(&0) || std::str::from_utf8(secret.expose()).is_err() {
             return Err("secret value must be NUL-free valid UTF-8 for shell export");
         }

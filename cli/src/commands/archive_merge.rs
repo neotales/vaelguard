@@ -1,4 +1,4 @@
-//! Encrypted `age` archive export/import (`export`/`import`) and `.vgdb` merge (`merge`).
+//! Encrypted `age` archive export/import (`VGA2`) and `.vgdb` merge (`merge`).
 
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
@@ -9,13 +9,13 @@ use vaelguard::error::CliError;
 use vaelguard::fs_safe::{ensure_bounded_regular_file, read_bounded_regular_file};
 use vaelguard_client::{
     AgeExportTarget, AgeImportIdentity, ClientError, LocalVaultClient, MAX_ARCHIVE_BYTES,
-    MergeReport, MergeStrategy, decode_vga1_archive, decrypt_age_bytes, export_vault_age,
-    merge_vga1_archive, merge_vgdb_with_options, validate_config_path,
+    MergeReport, MergeStrategy, export_vault_age, import_vault_age, merge_vgdb_with_options,
+    validate_config_path,
 };
 use vaelguard_core::SecretText;
 use vaelguard_seal::MAX_LOCAL_FACTORS;
 
-use crate::commands::{SlotOverride, ensure_local_only, open_local, resolve_local_vault};
+use crate::commands::{SlotOverride, ensure_local_only, local_vault_slug, open_local};
 use crate::factors::{
     MAX_PASSWORD_STDIN_BYTES, OwnedFactor, UnlockPasswordOverride, prompt_secret_bytes,
     prompt_secret_text, read_env_hex_32, read_env_secret_bytes, read_env_secret_text,
@@ -23,7 +23,6 @@ use crate::factors::{
 };
 use crate::output::emit;
 
-const MAX_IDENTITY_FILE_BYTES: usize = 64 * 1024;
 const MAX_AGE_ARCHIVE_READ_BYTES: usize = MAX_ARCHIVE_BYTES + 24 * 1024 * 1024;
 const MAX_MERGE_VGDB_BYTES: u64 = (MAX_ARCHIVE_BYTES as u64) + 64 * 1024 * 1024;
 const MAX_KEYFILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -37,7 +36,6 @@ struct ExportOut {
 
 #[derive(Serialize)]
 struct MergeConflictSummaryOut {
-    secret_kind: String,
     path: String,
     conflict_path: String,
 }
@@ -48,10 +46,12 @@ struct MergeReportOut {
     updated: usize,
     skipped: usize,
     conflicts: Vec<MergeConflictSummaryOut>,
-    folders_created: usize,
+    groups_created: usize,
     icons_imported: usize,
     attachments_imported: usize,
-    links_imported: usize,
+    certs_imported: usize,
+    keys_imported: usize,
+    templates_imported: usize,
 }
 
 impl From<MergeReport> for MergeReportOut {
@@ -64,20 +64,21 @@ impl From<MergeReport> for MergeReportOut {
                 .conflicts
                 .into_iter()
                 .map(|c| MergeConflictSummaryOut {
-                    secret_kind: c.secret_kind.as_str().to_owned(),
                     path: c.path,
                     conflict_path: c.conflict_path,
                 })
                 .collect(),
-            folders_created: r.folders_created,
+            groups_created: r.groups_created,
             icons_imported: r.icons_imported,
             attachments_imported: r.attachments_imported,
-            links_imported: r.links_imported,
+            certs_imported: r.certs_imported,
+            keys_imported: r.keys_imported,
+            templates_imported: r.templates_imported,
         }
     }
 }
 
-/// Handle `vaelguard export <out.age>`.
+/// Handle `vaelguard export <out.age>` / `vaelguard archive export <out.age>`.
 pub async fn handle_export(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -145,11 +146,11 @@ pub async fn handle_export(
         &UnlockPasswordOverride::UseGlobalFlags,
     )
     .await?;
-    let vault = resolve_local_vault(root, &local).await?;
-    export_vault_age(&local, vault.id, out_path, &target, armored).await?;
+    let vault_slug = local_vault_slug(&local).await?;
+    export_vault_age(&local, out_path, &target, armored).await?;
 
     let out = ExportOut {
-        vault_slug: vault.slug.as_str().to_owned(),
+        vault_slug,
         out_path: out_path.display().to_string(),
         armored,
     };
@@ -161,7 +162,7 @@ pub async fn handle_export(
     })
 }
 
-/// Handle `vaelguard import <in.age>`.
+/// Handle `vaelguard import <in.age>` / `vaelguard archive import <in.age>`.
 pub async fn handle_import(
     root: &ArgMatches,
     args: &ArgMatches,
@@ -197,7 +198,8 @@ pub async fn handle_import(
     }
 
     let identity = if let Some(path) = id_file {
-        let bytes = read_bounded_regular_file(path, MAX_IDENTITY_FILE_BYTES, "age identity file")?;
+        // Peek at the bounded file to classify X25519 vs OpenSSH identity text.
+        let bytes = read_bounded_regular_file(path, 64 * 1024, "age identity file")?;
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             CliError::InvalidArgs("age identity file must be valid UTF-8".to_owned())
         })?;
@@ -206,13 +208,9 @@ pub async fn handle_import(
             .map(str::trim)
             .find(|l| l.starts_with("AGE-SECRET-KEY-1") || l.starts_with("AGE-SECRET-KEY-PQ-1"))
         {
-            AgeImportIdentity::X25519Identity(SecretText::from_utf8(key_line.as_bytes()).map_err(
-                |_| CliError::InvalidArgs("age identity file must be valid UTF-8".to_owned()),
-            )?)
+            AgeImportIdentity::X25519Identity(SecretText::new(key_line))
         } else {
-            AgeImportIdentity::SshIdentityText(SecretText::from_utf8(&bytes).map_err(|_| {
-                CliError::InvalidArgs("SSH identity file must be valid UTF-8".to_owned())
-            })?)
+            AgeImportIdentity::SshIdentityFile(path.clone())
         }
     } else if let Some(var) = id_env {
         let sec = read_env_secret_text(var)?;
@@ -234,9 +232,7 @@ pub async fn handle_import(
         ));
     };
 
-    let encrypted = read_bounded_regular_file(in_path, MAX_AGE_ARCHIVE_READ_BYTES, "age archive")?;
-    let plaintext = decrypt_age_bytes(&encrypted, &identity)?;
-    let archive = decode_vga1_archive(plaintext.expose())?;
+    let _ = read_bounded_regular_file(in_path, MAX_AGE_ARCHIVE_READ_BYTES, "age archive")?;
 
     let local = open_local(
         root,
@@ -245,8 +241,7 @@ pub async fn handle_import(
         &UnlockPasswordOverride::UseGlobalFlags,
     )
     .await?;
-    let vault = resolve_local_vault(root, &local).await?;
-    let report = merge_vga1_archive(&local, &archive, vault.slug.as_str(), strategy).await?;
+    let report = import_vault_age(&local, in_path, &identity, strategy).await?;
     emit_merge_report(json, report)
 }
 
@@ -274,7 +269,6 @@ pub async fn handle_merge(
         &UnlockPasswordOverride::UseGlobalFlags,
     )
     .await?;
-    let vault = resolve_local_vault(root, &dst).await?;
 
     let other_factors = collect_other_vgdb_factors(args)?;
     let other_inputs: Vec<_> = other_factors.iter().map(OwnedFactor::as_input).collect();
@@ -289,8 +283,7 @@ pub async fn handle_merge(
     )
     .await?;
 
-    let report =
-        merge_vgdb_with_options(&dst, &src, vault.slug.as_str(), strategy, require_fips).await?;
+    let report = merge_vgdb_with_options(&dst, &src, strategy, require_fips).await?;
     emit_merge_report(json, report)
 }
 
@@ -345,21 +338,20 @@ fn emit_merge_report(json: bool, report: MergeReport) -> Result<(), CliError> {
     let out = MergeReportOut::from(report);
     emit(json, &out, |r| {
         println!(
-            "Merged: created={} updated={} skipped={} conflicts={} folders={} icons={} attachments={} links={}",
+            "Merged: created={} updated={} skipped={} conflicts={} groups={} icons={} attachments={} certs={} keys={} templates={}",
             r.created,
             r.updated,
             r.skipped,
             r.conflicts.len(),
-            r.folders_created,
+            r.groups_created,
             r.icons_imported,
             r.attachments_imported,
-            r.links_imported
+            r.certs_imported,
+            r.keys_imported,
+            r.templates_imported
         );
         for c in &r.conflicts {
-            println!(
-                "  conflict ({}): {} -> {}",
-                c.secret_kind, c.path, c.conflict_path
-            );
+            println!("  conflict: {} -> {}", c.path, c.conflict_path);
         }
     })
 }

@@ -1,7 +1,7 @@
 //! Fail-closed `{{ vg://... }}` template/script secret injection parser and renderer.
 //!
 //! Security invariants:
-//! - Only canonical `vg://vault/kind/path[#field]` references parsed by
+//! - Only canonical `vg://(<vault>|~<mount>)/<key>[#<selector>]` references parsed by
 //!   [`vaelguard_core::VgUri::parse`] are accepted inside `{{ ... }}`; arbitrary template
 //!   expressions or shell expansions are never evaluated.
 //! - Supports escaping literal braces via `\{{` -> `{{`.
@@ -168,13 +168,13 @@ mod tests {
 
     #[test]
     fn parses_valid_placeholders_and_escaped_braces() {
-        let tpl = "#!/usr/bin/env bash\nexport DB_PASS='{{ vg://prod/secrets/db/pass }}'\necho '\\{{literal}}'\n";
+        let tpl = "#!/usr/bin/env bash\nexport DB_PASS='{{ vg://prod/db/pass#password }}'\necho '\\{{literal}}'\n";
         let segs = parse_template_segments(tpl).expect("parse");
         assert_eq!(segs.len(), 3);
         assert!(matches!(&segs[0], TemplateSegment::Literal(s) if s.ends_with("DB_PASS='")));
         assert!(matches!(
             &segs[1],
-            TemplateSegment::SecretRef { raw, .. } if raw == "vg://prod/secrets/db/pass"
+            TemplateSegment::SecretRef { raw, .. } if raw == "vg://prod/db/pass#password"
         ));
         assert!(matches!(&segs[2], TemplateSegment::Literal(s) if s.contains("{{literal}}")));
 
@@ -190,7 +190,7 @@ mod tests {
     #[test]
     fn rejects_unclosed_and_non_vg_placeholders() {
         assert_eq!(
-            parse_template_segments("hello {{ vg://prod/secrets/a").unwrap_err(),
+            parse_template_segments("hello {{ vg://prod/db/a").unwrap_err(),
             TemplateError::UnclosedPlaceholder
         );
         assert_eq!(
