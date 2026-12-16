@@ -2561,6 +2561,101 @@ async fn member_share_policy_denied_redeem_burns_no_view_and_writes_no_ok_audit(
 }
 
 #[tokio::test]
+async fn member_share_issuer_grant_deny_overrides_policy_allow_without_burning_view() {
+    let dir = canonical_tempdir().unwrap();
+    let built = boot(
+        dir.path(),
+        "shares-issuer-deny.sqlite",
+        InstanceFlavor::Business,
+    )
+    .await;
+    let mut admin = Client::new(built.router.clone());
+    admin.login("owner@example.test").await;
+    let (recipient_id, _) = create_user(&mut admin, "issuer-deny-recipient@example.test").await;
+    add_vault_member(&mut admin, recipient_id).await;
+    let vault = make_vault(&mut admin, "issuerdenyvault").await;
+    let vault_id = vault["id"].as_str().unwrap().to_owned();
+    let secret = make_secret(
+        &mut admin,
+        &vault_id,
+        json!({"leaf_key":"issuer-deny-item","secret_type":"login","value":b64_text("issuer-deny-value")}),
+    )
+    .await;
+    let sid = secret_id(&secret);
+
+    let (status, _h, issued) = issue_share(
+        &mut admin,
+        recipient_id,
+        &vault_id,
+        "secret",
+        &sid,
+        secret_rv(&secret),
+        json!(["value"]),
+        Some(1),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{issued}");
+    let share_id = issued["share_id"].as_str().unwrap().to_owned();
+    let token = issued["token"].as_str().unwrap().to_owned();
+
+    // A live policy bound to the issuer explicitly allows Share/RevealField;
+    // an explicit vault_grant deny on the issuer must still override it.
+    admin
+        .ok(
+            Method::POST,
+            "/api/v1/policies",
+            Some(json!({
+                "name":"issuer-share-allow","bind_caller":true,
+                "document":{"version":1,"rules":[{
+                    "effect":"allow","targets":["*"],"entry_ids":[],"path_patterns":[],
+                    "kinds":["*"],"capabilities":["admin","share","read_metadata","reveal_field"],
+                    "secret_ids":[],"secret_types":[],"all_tags":[],"field_keys":[],"field_ids":[]
+                }]}
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let me = admin
+        .ok(Method::GET, "/api/v1/me", None, StatusCode::OK)
+        .await;
+    let issuer_id: Id = serde_json::from_value(me["principal_id"].clone()).unwrap();
+    let grant = admin
+        .ok(
+            Method::POST,
+            &format!("/api/v1/vaults/{vault_id}/grants"),
+            Some(json!({
+                "grant_scope":"secret","secret_id":sid,
+                "principal_kind":"user","principal_id":issuer_id,
+                "effect":"deny","permissions":["share"]
+            })),
+            StatusCode::CREATED,
+        )
+        .await;
+    let grant_id = grant["id"].as_str().unwrap().to_owned();
+
+    let mut recipient = Client::new(built.router.clone());
+    recipient.login("issuer-deny-recipient@example.test").await;
+    let (status, _h, value) = redeem_share(&mut recipient, &token).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+    assert_eq!(value["error"], "forbidden");
+    assert_eq!(share_view_count(&mut admin, &share_id).await, 0);
+
+    // Removing the deny lets the policy allow redeem the single view.
+    admin
+        .ok(
+            Method::DELETE,
+            &format!("/api/v1/vaults/{vault_id}/grants/{grant_id}"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+    let (status, _h, redeemed) = redeem_share(&mut recipient, &token).await;
+    assert_eq!(status, StatusCode::OK, "{redeemed}");
+    assert_eq!(wire_value(&redeemed["value"]), b"issuer-deny-value");
+    assert_eq!(share_view_count(&mut admin, &share_id).await, 1);
+}
+
+#[tokio::test]
 async fn member_share_cert_chain_projection_rejected_at_issuance_and_redemption() {
     use sha2::{Digest as _, Sha256};
 

@@ -794,7 +794,9 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         {
             return Err(StoreError::Refused);
         }
-        require_active_member_tx(&mut tx, share.scope_id, share.issuer_principal_id).await?;
+        let issuer_member =
+            require_active_member_tx(&mut tx, share.scope_id, share.issuer_principal_id).await?;
+        let issuer_is_admin = matches!(issuer_member.role, MemberRole::Owner | MemberRole::Admin);
         require_active_member_tx(&mut tx, share.scope_id, share.recipient_principal_id).await?;
         let vault = super::require_live_vault_tx(&mut tx, share.scope_id, share.vault_id).await?;
         if vault.encryption_mode == EncryptionMode::ClientE2eeDouble {
@@ -805,7 +807,8 @@ impl<P: VaultSessionProvider> DbapiVaultStore<P> {
         // transaction: a denial aborts before `view_count` is incremented
         // or any `Ok` audit row is written (the tx rolls back cleanly).
         if req.enforce_live_policy {
-            enforce_live_share_policy_tx(&mut tx, req, &share, &vault, now).await?;
+            enforce_live_share_policy_tx(&mut tx, req, &share, &vault, issuer_is_admin, now)
+                .await?;
         }
         // Atomic increment guarded by the observed view_count.
         let params = [id(share.scope_id), id(share.id), u64_p(share.view_count)?];
@@ -1969,9 +1972,6 @@ async fn share_secret_cap_allowed_tx(
         &request,
         EmptyPolicy::DeferToLegacyGrant,
     );
-    if !decision.defer_legacy {
-        return Ok(decision.effect == Effect::Allow);
-    }
     let (allowed, denied) = share_grants_tx(
         tx,
         vault.scope_id,
@@ -1985,6 +1985,9 @@ async fn share_secret_cap_allowed_tx(
     .await?;
     if denied.contains(&vault_cap) {
         return Ok(false);
+    }
+    if !decision.defer_legacy {
+        return Ok(decision.effect == Effect::Allow);
     }
     Ok(is_admin || allowed.contains(&vault_cap))
 }
@@ -2050,9 +2053,6 @@ async fn share_resource_cap_allowed_tx(
         &request,
         EmptyPolicy::DeferToLegacyGrant,
     );
-    if !decision.defer_legacy {
-        return Ok(decision.effect == Effect::Allow);
-    }
     let (allowed, denied) = share_grants_tx(
         tx,
         vault.scope_id,
@@ -2066,6 +2066,9 @@ async fn share_resource_cap_allowed_tx(
     .await?;
     if denied.contains(&vault_cap) {
         return Ok(false);
+    }
+    if !decision.defer_legacy {
+        return Ok(decision.effect == Effect::Allow);
     }
     Ok(is_admin || allowed.contains(&vault_cap))
 }
@@ -2175,6 +2178,7 @@ async fn enforce_live_share_policy_tx(
     req: &RedeemMemberShareRequest,
     share: &VaultMemberShare,
     vault: &Vault,
+    issuer_is_admin: bool,
     now: Timestamp,
 ) -> Result<(), StoreError> {
     let (policies, bindings) = load_live_policies_tx(tx, req.scope_id).await?;
@@ -2220,7 +2224,7 @@ async fn enforce_live_share_policy_tx(
             let fields =
                 super::fields_tags::load_live_fields_tx(tx, share.vault_id, secret.id).await?;
             let tags = super::fields_tags::load_live_tags_tx(tx, share.vault_id, secret.id).await?;
-            let secret_key = secret_key_for_tx(tx, &secret).await.ok();
+            let secret_key = Some(secret_key_for_tx(tx, &secret).await?);
             let canonicals = canonicalize_stored_secret_projection(&entries, &template, &fields)?;
             let issuer_share_ok = share_secret_cap_allowed_tx(
                 tx,
@@ -2228,7 +2232,7 @@ async fn enforce_live_share_policy_tx(
                 &bindings,
                 &issuer_principal,
                 &issuer_groups,
-                req.issuer_is_admin,
+                issuer_is_admin,
                 vault,
                 &secret,
                 secret_key.clone(),
@@ -2278,7 +2282,7 @@ async fn enforce_live_share_policy_tx(
                     &bindings,
                     &issuer_principal,
                     &issuer_groups,
-                    req.issuer_is_admin,
+                    issuer_is_admin,
                     vault,
                     &secret,
                     secret_key.clone(),
@@ -2302,9 +2306,9 @@ async fn enforce_live_share_policy_tx(
             }
             share_resource_policy_tx(
                 tx,
-                req,
                 share,
                 vault,
+                issuer_is_admin,
                 now,
                 AccessKind::Cert,
                 &policies,
@@ -2322,9 +2326,9 @@ async fn enforce_live_share_policy_tx(
             }
             share_resource_policy_tx(
                 tx,
-                req,
                 share,
                 vault,
+                issuer_is_admin,
                 now,
                 AccessKind::Key,
                 &policies,
@@ -2344,9 +2348,9 @@ async fn enforce_live_share_policy_tx(
 #[allow(clippy::too_many_arguments)]
 async fn share_resource_policy_tx(
     tx: &mut DialectTx<'_>,
-    req: &RedeemMemberShareRequest,
     share: &VaultMemberShare,
     vault: &Vault,
+    issuer_is_admin: bool,
     now: Timestamp,
     kind: AccessKind,
     policies: &[Policy],
@@ -2386,7 +2390,7 @@ async fn share_resource_policy_tx(
             bindings,
             issuer_principal,
             issuer_groups,
-            req.issuer_is_admin,
+            issuer_is_admin,
             vault,
             kind,
             share.item_id,

@@ -381,12 +381,6 @@ pub struct RedeemMemberShareRequest {
     pub recipient_extra_group_ids: Vec<Id>,
     /// Recipient's verified external group names for live policy evaluation.
     pub recipient_external_groups: Vec<String>,
-    /// Whether the issuer holds scope Owner/Admin authority (deferred-policy
-    /// admin fallback inside the consume transaction).
-    pub issuer_is_admin: bool,
-    /// Whether the recipient holds scope Owner/Admin authority at request
-    /// time (carried for parity with the server-side live evaluation).
-    pub recipient_is_admin: bool,
     /// When `true`, the store re-evaluates live policy and `vault_grant`
     /// inside the serialized consume transaction and fails closed with
     /// [`StoreError::Denied`] before incrementing `view_count` or writing
@@ -416,8 +410,6 @@ impl RedeemMemberShareRequest {
             issuer_extra_group_ids: Vec::new(),
             recipient_extra_group_ids: Vec::new(),
             recipient_external_groups: Vec::new(),
-            issuer_is_admin: false,
-            recipient_is_admin: false,
             enforce_live_policy: false,
         }
     }

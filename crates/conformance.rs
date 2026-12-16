@@ -2830,8 +2830,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
             issuer_extra_group_ids: Vec::new(),
             recipient_extra_group_ids: Vec::new(),
             recipient_external_groups: Vec::new(),
-            issuer_is_admin: false,
-            recipient_is_admin: false,
             enforce_live_policy: false,
         })
         .await
@@ -2850,8 +2848,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 issuer_extra_group_ids: Vec::new(),
                 recipient_extra_group_ids: Vec::new(),
                 recipient_external_groups: Vec::new(),
-                issuer_is_admin: false,
-                recipient_is_admin: false,
                 enforce_live_policy: false,
             })
             .await
@@ -2871,8 +2867,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 issuer_extra_group_ids: Vec::new(),
                 recipient_extra_group_ids: Vec::new(),
                 recipient_external_groups: Vec::new(),
-                issuer_is_admin: false,
-                recipient_is_admin: false,
                 enforce_live_policy: false,
             })
             .await
@@ -2891,8 +2885,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 issuer_extra_group_ids: Vec::new(),
                 recipient_extra_group_ids: Vec::new(),
                 recipient_external_groups: Vec::new(),
-                issuer_is_admin: false,
-                recipient_is_admin: false,
                 enforce_live_policy: false,
             })
             .await
@@ -2933,8 +2925,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                     issuer_extra_group_ids: Vec::new(),
                     recipient_extra_group_ids: Vec::new(),
                     recipient_external_groups: Vec::new(),
-                    issuer_is_admin: false,
-                    recipient_is_admin: false,
                     enforce_live_policy: false,
                 })
                 .await
@@ -3004,8 +2994,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 issuer_extra_group_ids: Vec::new(),
                 recipient_extra_group_ids: Vec::new(),
                 recipient_external_groups: Vec::new(),
-                issuer_is_admin: false,
-                recipient_is_admin: false,
                 enforce_live_policy: false,
             })
             .await
@@ -3045,8 +3033,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 issuer_extra_group_ids: Vec::new(),
                 recipient_extra_group_ids: Vec::new(),
                 recipient_external_groups: Vec::new(),
-                issuer_is_admin: false,
-                recipient_is_admin: false,
                 enforce_live_policy: false,
             })
             .await
@@ -3084,8 +3070,6 @@ async fn test_members_grants_shares<S: ResealKekStore>(store_arc: &Arc<S>, ctx: 
                 issuer_extra_group_ids: Vec::new(),
                 recipient_extra_group_ids: Vec::new(),
                 recipient_external_groups: Vec::new(),
-                issuer_is_admin: false,
-                recipient_is_admin: false,
                 enforce_live_policy: false,
             })
             .await

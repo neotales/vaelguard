@@ -449,11 +449,26 @@ fn parse_expected_public_line(expected_pub_line: &str) -> Result<(String, String
     {
         return Err(SealError::InvalidInput);
     }
-    let mut parts = expected_pub_line.split(' ').filter(|part| !part.is_empty());
-    let alg_token = parts.next().ok_or(SealError::InvalidInput)?;
-    let b64_token = parts.next().ok_or(SealError::InvalidInput)?;
-    let comment = parts.collect::<Vec<_>>().join(" ");
-    validate_openssh_comment(&comment)?;
+    if expected_pub_line.starts_with(' ') {
+        return Err(SealError::InvalidInput);
+    }
+    let (alg_token, rest) = expected_pub_line
+        .split_once(' ')
+        .ok_or(SealError::InvalidInput)?;
+    if alg_token.is_empty() || rest.is_empty() {
+        return Err(SealError::InvalidInput);
+    }
+    let rest_after_alg = rest.trim_start_matches(' ');
+    let (b64_token, comment) = match rest_after_alg.split_once(' ') {
+        Some((b64_token, raw_comment)) => (b64_token, Some(raw_comment)),
+        None => (rest_after_alg, None),
+    };
+    if b64_token.is_empty() {
+        return Err(SealError::InvalidInput);
+    }
+    if let Some(raw_comment) = comment {
+        validate_openssh_comment(raw_comment)?;
+    }
     Ok((alg_token.to_owned(), b64_token.to_owned()))
 }
 
@@ -461,7 +476,7 @@ fn parse_expected_public_line(expected_pub_line: &str) -> Result<(String, String
 /// bounded length, `<alg> <base64>[ <comment>]` shape, a decodable base64
 /// wire blob whose leading SSH algorithm string matches the algorithm
 /// token, and a legal comment.
-fn validate_expected_public_key(expected_public_key: &str) -> Result<(), SealError> {
+fn validate_expected_public_key(expected_public_key: &str, fips: bool) -> Result<(), SealError> {
     let (alg_token, b64_token) = parse_expected_public_line(expected_public_key)?;
     let decoded = B64
         .decode(&b64_token)
@@ -472,9 +487,37 @@ fn validate_expected_public_key(expected_public_key: &str) -> Result<(), SealErr
     if decoded.len() > MAX_CRYPTO_FILE_BYTES {
         return Err(SealError::Oversized);
     }
-    let wire_alg = SshCursor::new(&decoded).read_utf8()?;
+    let mut cursor = SshCursor::new(&decoded);
+    let wire_alg = cursor.read_utf8().map_err(|_| SealError::InvalidInput)?;
     if alg_token != wire_alg {
         return Err(SealError::InvalidInput);
+    }
+    match wire_alg {
+        "ssh-ed25519" => {
+            let key_bytes = cursor.read_bytes().map_err(|_| SealError::InvalidInput)?;
+            if cursor.remaining() != 0 {
+                return Err(SealError::InvalidInput);
+            }
+            let key_arr: [u8; 32] = key_bytes.try_into().map_err(|_| SealError::InvalidInput)?;
+            VerifyingKey::from_bytes(&key_arr).map_err(|_| SealError::InvalidInput)?;
+            if fips {
+                return Err(SealError::FipsDisallowed(
+                    "Ed25519 is disallowed in FIPS mode",
+                ));
+            }
+        }
+        "ecdsa-sha2-nistp256" => {
+            let curve = cursor.read_utf8().map_err(|_| SealError::InvalidInput)?;
+            if curve != "nistp256" {
+                return Err(SealError::InvalidInput);
+            }
+            let point = cursor.read_bytes().map_err(|_| SealError::InvalidInput)?;
+            if cursor.remaining() != 0 {
+                return Err(SealError::InvalidInput);
+            }
+            P256PublicKey::from_sec1_bytes(point).map_err(|_| SealError::InvalidInput)?;
+        }
+        _ => return Err(SealError::UnsupportedAlgorithm),
     }
     Ok(())
 }
@@ -511,7 +554,7 @@ pub fn sign_ssh_message(
     validate_openssh_passphrase(passphrase)?;
     // Validate the expected public key (shape, base64 wire blob, comment)
     // before any key parsing or `bcrypt_pbkdf` work can run.
-    validate_expected_public_key(expected_public_key)?;
+    validate_expected_public_key(expected_public_key, fips)?;
     if data.is_empty() {
         return Err(SealError::InvalidInput);
     }
@@ -2025,6 +2068,124 @@ mod tests {
             sign_ssh_message(b"not a pem", None, &mismatched, MESSAGE, false).unwrap_err(),
             SealError::InvalidInput
         );
+    }
+
+    fn expected_line_for_wire(alg: &str, wire: &[u8]) -> String {
+        use base64::Engine as _;
+        format!("{alg} {}", B64.encode(wire))
+    }
+
+    fn ssh_wire(parts: &[&[u8]]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for part in parts {
+            crate::keygen::push_ssh_string(&mut wire, part).expect("ssh wire string");
+        }
+        wire
+    }
+
+    #[test]
+    fn sign_and_matches_reject_uncollapsed_multispace_comment_before_key_processing() {
+        let material = unified_ssh_key(KeyKind::Ed25519);
+        let wire = material.public_key.as_deref().expect("wire blob");
+        let line = format_openssh_public_key(&material).expect("line");
+        let oversized = format!("{line} a{}b", " ".repeat(MAX_OPENSSH_COMMENT_BYTES));
+        assert_eq!(
+            openssh_public_key_matches(&oversized, wire).unwrap_err(),
+            SealError::Oversized
+        );
+        assert_eq!(
+            sign_ssh_message(b"not a pem", None, &oversized, MESSAGE, false).unwrap_err(),
+            SealError::Oversized
+        );
+    }
+
+    #[test]
+    fn sign_rejects_trailing_bytes_in_expected_wire_before_kdf() {
+        for (kind, alg) in [
+            (KeyKind::Ed25519, "ssh-ed25519"),
+            (KeyKind::EcP256, "ecdsa-sha2-nistp256"),
+        ] {
+            let material = unified_ssh_key(kind);
+            let wire = material.public_key.as_deref().expect("wire blob");
+            let mut trailing = wire.to_vec();
+            trailing.push(0xAA);
+            let line = expected_line_for_wire(alg, &trailing);
+            assert_eq!(
+                sign_ssh_message(b"not a pem", None, &line, MESSAGE, false).unwrap_err(),
+                SealError::InvalidInput,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_rejects_malformed_expected_wire_before_kdf() {
+        let truncated = ssh_wire(&[b"ssh-ed25519", &[1, 2, 3]]);
+        assert_eq!(
+            sign_ssh_message(
+                b"not a pem",
+                None,
+                &expected_line_for_wire("ssh-ed25519", &truncated),
+                MESSAGE,
+                false,
+            )
+            .unwrap_err(),
+            SealError::InvalidInput
+        );
+        let wrong_curve = ssh_wire(&[b"ecdsa-sha2-nistp256", b"nistp384", &[0x04u8; 65]]);
+        assert_eq!(
+            sign_ssh_message(
+                b"not a pem",
+                None,
+                &expected_line_for_wire("ecdsa-sha2-nistp256", &wrong_curve),
+                MESSAGE,
+                false,
+            )
+            .unwrap_err(),
+            SealError::InvalidInput
+        );
+        let invalid_point = ssh_wire(&[b"ecdsa-sha2-nistp256", b"nistp256", &[0xFFu8; 65]]);
+        assert_eq!(
+            sign_ssh_message(
+                b"not a pem",
+                None,
+                &expected_line_for_wire("ecdsa-sha2-nistp256", &invalid_point),
+                MESSAGE,
+                false,
+            )
+            .unwrap_err(),
+            SealError::InvalidInput
+        );
+    }
+
+    #[test]
+    fn sign_rejects_unsupported_expected_wire_algorithm_before_kdf() {
+        let rsa_wire = ssh_wire(&[b"ssh-rsa", &[1, 0, 1], &[0xA0u8; 128]]);
+        let p384_wire = ssh_wire(&[b"ecdsa-sha2-nistp384", b"nistp384", &[0x04u8; 97]]);
+        for (alg, wire) in [("ssh-rsa", &rsa_wire), ("ecdsa-sha2-nistp384", &p384_wire)] {
+            assert_eq!(
+                sign_ssh_message(
+                    b"not a pem",
+                    None,
+                    &expected_line_for_wire(alg, wire),
+                    MESSAGE,
+                    false,
+                )
+                .unwrap_err(),
+                SealError::UnsupportedAlgorithm,
+                "{alg}"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_rejects_ed25519_expected_wire_in_fips_mode_before_kdf() {
+        let material = unified_ssh_key(KeyKind::Ed25519);
+        let line = format_openssh_public_key(&material).expect("line");
+        assert!(matches!(
+            sign_ssh_message(b"not a pem", None, &line, MESSAGE, true).unwrap_err(),
+            SealError::FipsDisallowed(_)
+        ));
     }
 
     #[test]

@@ -1682,8 +1682,6 @@ pub(super) async fn redeem_member_share_handler(
             issuer_extra_group_ids,
             recipient_extra_group_ids: caller.group_ids.clone(),
             recipient_external_groups: caller.groups.clone(),
-            issuer_is_admin: issuer_caller.is_admin,
-            recipient_is_admin: caller.is_admin,
             enforce_live_policy: true,
         })
         .await
